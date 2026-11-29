@@ -318,7 +318,7 @@ describe("console quota versions page", () => {
     expect(body).toContain(absentLine);
     expect(body).toContain(unlimitedCeiling);
     expect(body).not.toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: absentLine }),
+      t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" }) + " RP monthly",
     );
     await surface.close();
   });

@@ -207,9 +207,10 @@ function QuotaVersionDetails({
         {plans.map((plan) => {
           // An absent own key — Object.hasOwn, matching the server's coverage
           // test — means this version does not cover the plan at all; an
-          // explicit null means covered without a ceiling. The coverage
-          // statement is its own sentence: the RP unit attaches only to a
-          // published number, so no key passes it through a template hole.
+          // explicit null means covered without a ceiling. A covered plan
+          // renders through the unit-bearing ceiling template — either as its
+          // number or as the unlimited spelling — while an uncovered plan gets
+          // its own unitless sentence.
           const covered = Object.hasOwn(row.monthlyRp, plan.id);
           const line = covered
             ? t(locale, "admin.quotaVersions.detailsCeiling", {
