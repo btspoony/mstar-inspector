@@ -562,6 +562,7 @@ export const zhCN: Dictionary = {
     metricReviewOff: "审查关闭",
     metricRejected24h: "24h 拒收",
     createUnavailable: {
+      plan: "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       role: "只有工作区所有者或管理员可以在此创建 App。",
       workspace: "请先进入某个工作区 — 此部署有多个工作区，App 需要归属其中一个。",
     },
@@ -1162,6 +1163,8 @@ export const zhCN: Dictionary = {
       alreadyConnected: "此 GitHub App 已在此部署上连接 — 未做任何更改。",
       appCapReached:
         "无法连接该 App — 此工作区已有 {limit} 个 App，达到其套餐上限，因此没有存储任何内容。请先移除一个 App，或将工作区迁移到额度更高的套餐，然后重新开始。",
+      appPlanRefuses:
+        "未创建该 App — 创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       dbRejected: "无法存储该 App — 控制台数据库拒绝了写入。你可以重新提交。",
       dbUnbound: "控制台存储未配置 — 无法存储该 App。",
       workspaceFloorUnreadable:

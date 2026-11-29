@@ -2015,24 +2015,81 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
   }
 
   const appCapCopy = (limit: number) => t("en", "manifest.error.appCapReached", { limit }).replaceAll("'", "&#39;");
+  const planRefusalCopy = t("en", "manifest.error.appPlanRefuses").replaceAll("'", "&#39;");
 
-  test("saas: a free workspace's second App is refused before any row is written", async () => {
+  /**
+   * Free owns no App (its cap is the product constant 0), so a saas fixture that
+   * expects a commit to WRITE needs a paid plan. Pro is the tier the operator's
+   * cap governs; `storeProAppLimit` writes that setting the way the runtime
+   * settings route stores it.
+   */
+  function seedPro(env: Env): void {
+    dbOf(env)
+      .raw.prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`,
+      )
+      .run();
+  }
+
+  function storeProAppLimit(env: Env, limit: number): void {
+    dbOf(env)
+      .raw.prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.pro_app_limit', ?, datetime('now'), 'test')`,
+      )
+      .run(String(limit));
+  }
+
+  test("saas: a free workspace's App creation is refused with the plan page, never a cap number", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
-    await seedApps(env, 1);
-    expect(appRowCount(env)).toBe(1);
 
     const refused = await doCommit({ env, holdValue: await freshHold() });
 
-    expect(refused.status).toBe(409);
-    expect(appRowCount(env)).toBe(1);
-    expect(relatedRowCount(env, "app_workspaces")).toBe(1);
-    expect(relatedRowCount(env, "review_targets")).toBe(0);
-    expect(await refused.text()).toContain(appCapCopy(1));
+    const body = await refused.text();
+    expect(refused.status).toBe(403);
+    expect(appRowCount(env)).toBe(0);
+    expect(body).toContain(planRefusalCopy);
+    // The plan rule has no number to count down to — not even the resolved 0.
+    expect(body).not.toContain(appCapCopy(0));
     expectHoldExpired(refused);
+
+    // A workspace DOWNGRADED to free keeps its Apps; the refusal is still the
+    // plan rule, not a cap of 0 dressed up.
+    await seedApps(env, 1);
+    const downgraded = await doCommit({ env, holdValue: await freshHold() });
+    expect(downgraded.status).toBe(403);
+    expect(appRowCount(env)).toBe(1);
+    const downgradedBody = await downgraded.text();
+    expect(downgradedBody).toContain(planRefusalCopy);
+    expect(downgradedBody).not.toContain(appCapCopy(1));
+  });
+
+  test("saas: a free workspace's callback auto-commit refuses on the plan page too", async () => {
+    stubGitHubConversionOnly();
+    const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const state = await createManifestStateValue(SESSION_SECRET, START_APP_ID, "default");
+
+    const refused = await worker.fetch(
+      dashboardRequest(
+        `/dashboard/manifest/callback?code=manifest-code&state=${state}`,
+        `${SESSION_COOKIE}=${session}; ${MANIFEST_STATE_COOKIE}=${state}`,
+      ),
+      env,
+    );
+
+    expect(refused.status).toBe(403);
+    expect(appRowCount(env)).toBe(0);
+    const body = await refused.text();
+    expect(body).toContain(planRefusalCopy);
+    expect(body).not.toContain(appCapCopy(0));
   });
 
   test("saas: two concurrent capped commits create exactly one App and one refusal", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    seedPro(env);
+    storeProAppLimit(env, 1);
     expect(appRowCount(env)).toBe(0);
     const [a, b] = await Promise.all([
       doCommit({
@@ -2078,6 +2135,8 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
 
   test("saas: a same-hold resubmit racing for the last slot is refused, never a mapping fault", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    seedPro(env);
+    storeProAppLimit(env, 1);
     const holdValue = await freshHold();
     const [a, b] = await Promise.all([
       doCommit({ env: staleCountEnv(env), holdValue }),
@@ -2094,6 +2153,8 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
 
   test("saas: the insert's own count refuses when the fast-path read saw zero", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    seedPro(env);
+    storeProAppLimit(env, 1);
     await seedApps(env, 1);
     const staleCount = staleCountEnv(env);
 
@@ -2106,14 +2167,10 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expectHoldExpired(refused);
   });
 
-  test("saas: a pro workspace's tenth App succeeds and the eleventh is refused", async () => {
+  test("saas: a pro workspace's tenth App succeeds and the eleventh is refused at the operator's cap", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
-    dbOf(env)
-      .raw.prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`,
-      )
-      .run();
+    seedPro(env);
+    storeProAppLimit(env, 10);
     await seedApps(env, 9);
 
     const accepted = await doCommit({ env, holdValue: await freshHold() });
@@ -2138,6 +2195,7 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
 
   test("a soft-deleted App frees its slot", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    seedPro(env);
     await seedApps(env, 1);
     const seeded = dbOf(env)
       .raw.query("SELECT id FROM github_apps ORDER BY created_at, rowid LIMIT 1")

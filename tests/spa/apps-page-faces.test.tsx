@@ -76,7 +76,7 @@ const BOOT: SpaBoot = {
   name: "The Octocat",
   workspaceRef: "acme",
   canCreateApp: true,
-  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro" }],
 };
 
 const SHARED_INSTALLED: SharedAppCard = {

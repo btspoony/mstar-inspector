@@ -110,6 +110,7 @@ import {
   MemberCapError,
   WORKSPACE_CREATION_CLOSED_REFUSAL,
   checkEntitlement,
+  isFreeTierPlan,
   UNLIMITED_PLAN_ID,
   resolveWorkspacePlan,
   resolveWorkspacePlans,
@@ -1227,6 +1228,9 @@ dashboardApp.get("/manifest/callback", async (c) => {
         manifestErrorPage(t(locale, "manifest.error.appCapReached", { limit: outcome.limit }), false, locale),
         409,
       );
+    case "plan_refuses_app":
+      c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE), { append: true });
+      return c.html(manifestErrorPage(t(locale, "manifest.error.appPlanRefuses"), false, locale), 403);
     case "workspace_gate_unreadable":
       parkHold();
       return c.html(workspaceFloorUnreadablePage(locale, outcome.reason, target), 500);
@@ -1288,6 +1292,9 @@ dashboardApp.post("/manifest/commit", async (c) => {
         manifestErrorPage(t(locale, "manifest.error.appCapReached", { limit: outcome.limit }), false, locale),
         409,
       );
+    case "plan_refuses_app":
+      c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE));
+      return c.html(manifestErrorPage(t(locale, "manifest.error.appPlanRefuses"), false, locale), 403);
     case "workspace_gate_unreadable":
       return c.html(workspaceFloorUnreadablePage(locale, outcome.reason, target), 500);
     case "db_rejected":
@@ -1304,6 +1311,11 @@ type ManifestCommitOutcome =
   | { kind: "already_connected" }
   | { kind: "workspace_gate_unreadable"; reason?: DegradedReason }
   | { kind: "app_cap_reached"; limit: number }
+  /**
+   * Free owns no App at all (the cap is the product constant 0), so its refusal
+   * is a plan rule with no number in it — never `app_cap_reached` with a 0.
+   */
+  | { kind: "plan_refuses_app" }
   | { kind: "db_rejected" };
 
 async function commitManifestApp(args: {
@@ -1353,6 +1365,10 @@ async function commitManifestApp(args: {
     liveAppCount: () => apps.countLiveApps(workspaceId),
   });
   if (!verdict.ok && verdict.refusal.kind === "app-count") {
+    if (isFreeTierPlan(verdict.plan.id)) {
+      logManifestFailure("commit", "plan_refuses_app", { plan_id: verdict.plan.id });
+      return { kind: "plan_refuses_app" };
+    }
     logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: verdict.refusal.limit });
     return { kind: "app_cap_reached", limit: verdict.refusal.limit };
   }
