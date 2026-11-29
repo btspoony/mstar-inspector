@@ -10,7 +10,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { createSecretbox } from "../../src/dashboard/secretbox";
-import { SESSION_COOKIE, createSessionValue, verifyValue } from "../../src/dashboard/session";
+import {
+  OAUTH_STATE_COOKIE,
+  SESSION_COOKIE,
+  createSessionValue,
+  verifyStateValue,
+  verifyValue,
+} from "../../src/dashboard/session";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
@@ -325,8 +331,11 @@ describe("GET /setup/{appId}", () => {
   });
 
   test("several managed candidates render a chooser whose options re-enter with the chosen workspace", async () => {
-    const db = await world({ scope: "shared", second: true });
+    // The row is missing and GitHub would confirm it: a chooser is not a claim, so
+    // closing it must leave no installation row behind.
+    const db = await world({ scope: "shared", second: true, missingRow: true });
     const before = written(db);
+    stubInstallationAccount("reports");
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
@@ -446,12 +455,13 @@ describe("the setup step-up completes the claim", () => {
 });
 
 describe("the install race: the browser may arrive before the webhook", () => {
-  test("the route confirms a not-yet-recorded installation with the App JWT and then binds it", async () => {
+  test("the route PROBES a not-yet-recorded installation, writes nothing, and the callback records then binds it", async () => {
     const db = await world({ scope: "shared", second: true, missingRow: true });
     expect(
       db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get(),
     ).toEqual({ n: 0 });
     const github = stubInstallationAccount("reports");
+    const before = written(db);
 
     // The browser lands here before `installation.created` has been delivered.
     const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
@@ -459,15 +469,12 @@ describe("the install race: the browser may arrive before the webhook", () => {
     // The App JWT probe ran; no user token was asked for at this stage.
     expect(github.calls).toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
     expect(github.calls).not.toContain("https://github.com/login/oauth/access_token");
-
-    // The confirmed installation is recorded as INFERRED: the account login is
-    // GitHub's, the binding is not, and the webhook still owns seen_at/removed_at.
-    const row = db.raw
-      .query(
-        "SELECT account_login, bound_workspace_id, removed_at FROM github_app_installations WHERE app_id = ? AND installation_id = ?",
-      )
-      .get(APP, INSTALLATION) as { account_login: string | null; bound_workspace_id: string | null; removed_at: string | null };
-    expect(row).toEqual({ account_login: "acme-org", bound_workspace_id: null, removed_at: null });
+    // A plain GET is not a claim: the probe confirms and writes NOTHING, so an
+    // abandoned chooser or a rejected step-up cannot leave an installation row.
+    expect(written(db)).toBe(before);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get(),
+    ).toEqual({ n: 0 });
 
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
     const callback = await worker.fetch(
@@ -488,6 +495,81 @@ describe("the install race: the browser may arrive before the webhook", () => {
         .query("SELECT bound_workspace_id FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
         .get(APP, INSTALLATION) as { bound_workspace_id: string | null }).bound_workspace_id,
     ).toBe(SECOND);
+  });
+
+  test("a rejected OAuth step-up leaves the probed installation unrecorded", async () => {
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    const github = stubInstallationAccount("reports");
+    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(started.status).toBe(302);
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    // GitHub answers the token exchange with an error, so the callback never
+    // reaches the account proof and never records the installation.
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      github.calls.push(url);
+      if (url === "https://github.com/login/oauth/access_token") {
+        return new Response(JSON.stringify({ error: "bad_verification_code" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+    const callback = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+        {
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+          },
+        },
+      ),
+      makeEnv(db),
+    );
+    expect(callback.status).toBeGreaterThanOrEqual(400);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get(),
+    ).toEqual({ n: 0 });
+  });
+
+  test("a signed-out chooser link returns to the same setup URL, workspace choice intact", async () => {
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    stubInstallationAccount("reports");
+    const chooserLink = setupPath(INSTALLATION, SECOND);
+
+    // 1. Signed out, the chosen workspace bounces to login with the WHOLE path.
+    const bounced = await call(db, chooserLink, null);
+    expect(bounced.status).toBe(302);
+    const login = new URL(bounced.headers.get("Location") ?? "", "https://worker.local");
+    expect(login.pathname).toBe("/dashboard/login");
+    expect(login.searchParams.get("return_to")).toBe(chooserLink);
+
+    // 2. The login carries it through the OAuth state...
+    const started = await worker.fetch(
+      new Request(`https://worker.local${login.pathname}${login.search}`, { method: "POST" }),
+      makeEnv(db),
+    );
+    expect(started.status).toBe(302);
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    const stateCookie = (started.headers.getSetCookie().find((v) => v.startsWith(OAUTH_STATE_COOKIE)) ?? "")
+      .split(";")[0]!
+      .slice(OAUTH_STATE_COOKIE.length + 1);
+    expect(await verifyStateValue(stateCookie, state, SESSION_SECRET)).toEqual({ returnTo: chooserLink });
+
+    // 3. ...and the callback hands the browser back to that exact URL.
+    const callback = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `${OAUTH_STATE_COOKIE}=${state}` } },
+      ),
+      makeEnv(db),
+    );
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("Location")).toBe(chooserLink);
+    const returned = new URL(callback.headers.get("Location") ?? "", "https://worker.local");
+    expect(returned.searchParams.get("workspace")).toBe(SECOND);
+    expect(returned.searchParams.get("installation_id")).toBe(String(INSTALLATION));
   });
 
   test("the route refuses and writes nothing when GitHub does not know the installation", async () => {

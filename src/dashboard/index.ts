@@ -5184,41 +5184,34 @@ function setupWorkspaceChooserPage(
 /**
  * A browser can reach the setup URL before GitHub's `installation` webhook has
  * written `github_app_installations`. The App's own JWT is proof enough that
- * the installation belongs to this App — `GET /app/installations/{id}` — so a
- * confirmed installation is recorded as INFERRED (the webhook still owns
- * `seen_at`/`removed_at`, and no binding is claimed here). No user token is
- * involved: the account-admin proof stays in the OAuth callback.
- * Answers whether the row now exists; anything GitHub refuses stays unwritten.
+ * the installation belongs to this App — `GET /app/installations/{id}` — which
+ * is all this read needs: it rejects an installation that is not ours.
+ *
+ * It deliberately writes NOTHING. A plain GET is not a claim: a closed chooser
+ * or a rejected OAuth step-up would otherwise leave an installation row behind.
+ * The row is recorded by `completeInstallationBind`, after the account-admin
+ * proof, so only a completed claim ever writes one.
+ * `null` means "not ours, or no usable answer".
  */
-async function recordInstallationFromGithub(
-  apps: ReturnType<typeof createReviewBotsStore>,
+async function installationAccountOf(
   app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">,
   installationId: number,
   encryptionKey: string | undefined,
-): Promise<boolean> {
-  if (!encryptionKey) return false;
-  let account: InstallationAccount | null;
+): Promise<InstallationAccount | null> {
+  if (!encryptionKey) return null;
   try {
     const pem = await createSecretbox(encryptionKey).decryptSecret(
       app.private_key_enc,
       `github_apps.private_key_enc:${app.id}`,
     );
-    account = await fetchInstallationAccount(
+    return await fetchInstallationAccount(
       installationId,
       await mintInstallationJwt(app.github_app_id, pem),
     );
   } catch (err) {
     logSettingsFailure("installation_setup_key", app.id, err);
-    return false;
+    return null;
   }
-  if (account === null) return false;
-  await apps.upsertInstallation({
-    appId: app.id,
-    installationId,
-    accountLogin: account.login,
-    authoritative: false,
-  });
-  return true;
 }
 
 /**
@@ -5246,13 +5239,16 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const app = await apps.getAppById(appPath);
   if (app === null || app.deleted_at !== null) return c.html(notFoundPage(locale), 404);
 
-  const setupPath = `/setup/${appPath}?installation_id=${installationId}`;
+  // The login bounce must be the SAME decision input, so the whole setup query
+  // rides along — `installation_id` AND a chosen `workspace=`, not the path alone.
+  const setupRequest = new URL(c.req.url);
+  const setupPath = `${setupRequest.pathname}${setupRequest.search}`;
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
 
-  // Refusals come first and write nothing: the App-JWT probe below can record an
-  // inferred row, so a caller with no claimable workspace — or with a `workspace`
-  // it does not manage — must be turned away before it runs.
+  // Refusals come first and write nothing; the probe below is read-only too, but
+  // a caller with no claimable workspace — or with a `workspace` it does not
+  // manage — is turned away before any GitHub call.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
   const requested = c.req.query("workspace");
@@ -5262,20 +5258,18 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
 
   // The browser can beat GitHub's `installation` webhook here. A missing row is
   // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
-  // the installation, and only a CONFIRMED one is recorded (as inferred).
-  let binding = await apps.getInstallationBinding(app.id, installationId);
+  // the installation. This READ writes nothing — the row is recorded by the
+  // callback, after the account-admin proof, so an abandoned chooser or a
+  // rejected step-up leaves no installation behind.
+  const binding = await apps.getInstallationBinding(app.id, installationId);
   if (binding === null) {
-    const confirmed = await recordInstallationFromGithub(
-      apps,
-      app,
-      installationId,
-      c.env.DASHBOARD_ENCRYPTION_KEY,
-    );
-    if (!confirmed) return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
-    binding = await apps.getInstallationBinding(app.id, installationId);
-  }
-
-  if (binding !== null && binding.removed_at === null && binding.bound_workspace_id !== null) {
+    const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
+    if (account === null) {
+      return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+    }
+  } else if (binding.removed_at !== null) {
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+  } else if (binding.bound_workspace_id !== null) {
     const claimedBy = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
     if (claimedBy !== undefined) {
       return c.redirect(
@@ -5284,9 +5278,6 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       );
     }
     return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
-  }
-  if (binding === null || binding.removed_at !== null) {
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
   }
 
   if (requested === undefined && candidates.length > 1) {
@@ -5377,10 +5368,15 @@ async function completeInstallationBind(
   if (app === null) {
     return fail("common.oauth.bindUnavailable", 404, "unknown_app");
   }
-  const admission = await bindAdmission(apps, app, state.installationId, state.workspaceId);
-  if (admission.kind === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
-  if (admission.kind !== "pending") {
-    return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
+  // A row that exists is admitted by its own state; a MISSING row is the install
+  // race the setup route could only probe, so it proceeds to the account proof
+  // below and is recorded there. A REMOVED row still fails closed here.
+  if ((await apps.getInstallationBinding(app.id, state.installationId)) !== null) {
+    const admission = await bindAdmission(apps, app, state.installationId, state.workspaceId);
+    if (admission.kind === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
+    if (admission.kind !== "pending") {
+      return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
+    }
   }
   if (!c.env.DASHBOARD_ENCRYPTION_KEY) return c.text("dashboard encryption is not configured", 500);
   let account: Awaited<ReturnType<typeof fetchInstallationAccount>>;
@@ -5404,6 +5400,18 @@ async function completeInstallationBind(
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
   const actorUserId = await manager();
   if (actorUserId === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
+  // The installation row may still be missing: the browser can reach the setup
+  // URL before GitHub's `installation` webhook lands, and the setup route only
+  // PROBES. The claim is the moment to record it — the account above is GitHub's
+  // own answer, so no second call is needed. `authoritative: false` keeps the
+  // webhook the owner of `seen_at`/`removed_at`; the upsert sets no binding and
+  // never clears `removed_at`, so a removed installation still fails closed.
+  await apps.upsertInstallation({
+    appId: app.id,
+    installationId: state.installationId,
+    accountLogin: account.login,
+    authoritative: false,
+  });
   const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId);
   if (outcome === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
   if (outcome === "not_manager") return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
