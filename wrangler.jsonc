@@ -314,7 +314,7 @@
       // Workers Routes, not a Custom Domain: the marketing Worker owns
       // `inspector.mstar.page/*` (the landing page), and a Custom Domain would
       // claim that whole hostname so the second Worker could not exist. These
-      // five patterns are every path this Worker answers; Cloudflare resolves
+      // six patterns are every path this Worker answers; Cloudflare resolves
       // the longest match, so each one wins over the marketing route. The
       // `mstar.page` zone must be active here, and a proxied DNS record for
       // `inspector.mstar.page` must exist — `zone_name` routes never create one.
@@ -340,6 +340,12 @@
         },
         {
           "pattern": "inspector.mstar.page/app-assets/*",
+          "zone_name": "mstar.page"
+        },
+        {
+          // The manifest's App-level setup URL. It sits outside `/dashboard/*`
+          // (no workspace segment to classify), so it needs its own pattern.
+          "pattern": "inspector.mstar.page/setup/*",
           "zone_name": "mstar.page"
         }
       ],

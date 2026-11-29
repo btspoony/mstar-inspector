@@ -5150,49 +5150,74 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/** The intent cookie's lifetime: enough to read the page, short enough to expire. */
+const SETUP_INTENT_COOKIE = "__Host-mstar-setup-intent";
+const SETUP_INTENT_MAX_AGE_SEC = 600;
+const SETUP_INTENT_KIND = "installation-setup-intent";
+
+type SetupIntentPayload = {
+  kind: typeof SETUP_INTENT_KIND;
+  nonce: string;
+  login: string;
+  installationId: number;
+  exp: number;
+};
+
 /**
- * Workspace chooser for the App-level setup URL: one GitHub App has one setup
- * URL, so a manager of several claimable workspaces must say which one claims
- * this installation. Zero-JS links re-enter the route with the chosen
- * workspace; the page writes nothing and starts no OAuth step-up. Plain
- * semantic HTML, because `views.ts` is outside this task's files.
+ * The confirmation page for the App-level setup URL. A GET never starts OAuth:
+ * the caller must submit one of these zero-JS forms, which carry the signed
+ * intent as a hidden token. One candidate renders one form; several render one
+ * form each, so the workspace is an explicit choice rather than a redirect
+ * parameter. Plain semantic HTML, because `views.ts` is outside this task's
+ * files.
  */
-function setupWorkspaceChooserPage(
-  user: { login: string; name?: string },
-  appName: string,
-  installationId: number,
-  appPath: string,
-  candidates: Array<{ id: string; name: string }>,
-  locale: Locale,
-): string {
-  const options = candidates
+function setupConfirmPage(input: {
+  user: { login: string; name?: string };
+  appName: string;
+  installationId: number;
+  appPath: string;
+  candidates: Array<{ id: string; name: string }>;
+  /** Pre-select/highlight only: the POST still re-checks eligibility. */
+  preselected: string | null;
+  intentToken: string;
+  locale: Locale;
+}): string {
+  const forms = input.candidates
     .map((workspace) => {
-      const href = `/setup/${encodeURIComponent(appPath)}?installation_id=${installationId}&workspace=${encodeURIComponent(workspace.id)}`;
-      return `<li><a class="primary" href="${escapeHtml(href)}">${escapeHtml(workspace.name)}</a></li>`;
+      const selected = input.preselected === workspace.id;
+      const installationField = `<input type="hidden" name="installation_id" value="${input.installationId}">`;
+      return `<li${selected ? ' class="selected"' : ""}>
+          <form method="post" action="/setup/${escapeHtml(encodeURIComponent(input.appPath))}">
+            ${installationField}
+            <input type="hidden" name="workspace" value="${escapeHtml(workspace.id)}">
+            <input type="hidden" name="intent" value="${escapeHtml(input.intentToken)}">
+            <button type="submit" class="primary">${escapeHtml(t(input.locale, "settings.claimAction"))} — ${escapeHtml(workspace.name)}</button>
+          </form>
+        </li>`;
     })
     .join("\n        ");
   // Copy rides keys the SPA already ships in both locales: this task owns no
-  // i18n surface, and the claim vocabulary is exactly what the choice states.
-  const title = t(locale, "settings.claimPendingHeading");
-  const display = user.name ? `${user.name} (${user.login})` : user.login;
+  // i18n surface, and the claim vocabulary is exactly what the confirmation states.
+  const title = t(input.locale, "settings.claimPendingHeading");
+  const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
   return `<!doctype html>
-<html lang="${locale === "zh_CN" ? "zh-CN" : "en"}">
+<html lang="${input.locale === "zh_CN" ? "zh-CN" : "en"}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
+<title>${escapeHtml(t(input.locale, "common.pageTitle", { page: title, brand: t(input.locale, "nav.brand") }))}</title>
 </head>
 <body>
 <main>
   <section>
     <h2>${escapeHtml(title)}</h2>
-    <p>${escapeHtml(t(locale, "settings.claimExclusive"))}</p>
-    <p class="status">${escapeHtml(appName)} · ${escapeHtml(t(locale, "nav.signedInAs", { name: display }))}</p>
+    <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>
+    <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(t(input.locale, "nav.signedInAs", { name: display }))}</p>
     <ul>
-        ${options}
+        ${forms}
     </ul>
-    <p class="note">${escapeHtml(t(locale, "settings.claimIrreversible"))}</p>
-    <p class="note">${escapeHtml(t(locale, "settings.claimConflict"))}</p>
+    <p class="note">${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>
+    <p class="note">${escapeHtml(t(input.locale, "settings.claimConflict"))}</p>
   </section>
 </main>
 </body>
@@ -5205,10 +5230,9 @@ function setupWorkspaceChooserPage(
  * the installation belongs to this App — `GET /app/installations/{id}` — which
  * is all this read needs: it rejects an installation that is not ours.
  *
- * It deliberately writes NOTHING. A plain GET is not a claim: a closed chooser
- * or a rejected OAuth step-up would otherwise leave an installation row behind.
- * The row is recorded by `completeInstallationBind`, after the account-admin
- * proof, so only a completed claim ever writes one.
+ * It deliberately writes NOTHING. Neither a plain GET nor a refused
+ * confirmation is a claim: the row is recorded by `completeInstallationBind`,
+ * after the account-admin proof, so only a completed claim ever writes one.
  * `null` means "not ours, or no usable answer".
  */
 async function installationAccountOf(
@@ -5232,13 +5256,56 @@ async function installationAccountOf(
   }
 }
 
+async function mintSetupIntent(
+  secret: string,
+  login: string,
+  installationId: number,
+  nowMs = Date.now(),
+): Promise<string> {
+  const payload: SetupIntentPayload = {
+    kind: SETUP_INTENT_KIND,
+    nonce: randomToken(),
+    login,
+    installationId,
+    exp: Math.floor(nowMs / 1000) + SETUP_INTENT_MAX_AGE_SEC,
+  };
+  return signValue(JSON.stringify(payload), secret);
+}
+
+/** Cookie === token, valid signature, unexpired, and naming the same login + install. */
+async function readSetupIntent(
+  cookieValue: string | undefined,
+  token: string,
+  secret: string,
+  login: string,
+  installationId: number,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!cookieValue || cookieValue !== token) return false;
+  const raw = await verifyValue(token, secret);
+  if (raw === null) return false;
+  try {
+    const payload = JSON.parse(raw) as Partial<SetupIntentPayload>;
+    return (
+      payload.kind === SETUP_INTENT_KIND &&
+      payload.login === login &&
+      payload.installationId === installationId &&
+      typeof payload.exp === "number" &&
+      payload.exp > Math.floor(nowMs / 1000)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The manifest's `setup_url`: GitHub returns a fresh installation here with
- * the untrusted `installation_id`. The URL names the App only — one GitHub App
- * has one setup URL, so every consumer installing a shared App arrives here —
- * and the route resolves WHICH of the caller's managed workspaces claims it.
- * It hands the claim to the existing bind step-up and writes nothing itself, so
- * `completeInstallationBind` stays the only writer.
+ * `GET /setup/{appId}`: the manifest's `setup_url`. GitHub returns a fresh
+ * installation here with the untrusted `installation_id`. The URL names the App
+ * only — one GitHub App has one setup URL, so every consumer installing a
+ * shared App arrives here — and the route resolves WHICH of the caller's managed
+ * workspaces may claim it. It never starts OAuth: it renders a confirmation page
+ * whose zero-JS forms POST the chosen workspace back. Nothing here writes; the
+ * row is recorded by `completeInstallationBind`, after the account-admin proof.
  */
 export async function installationSetupRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -5269,16 +5336,14 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   // manage — is turned away before any GitHub call.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
-  const requested = c.req.query("workspace");
-  if (requested !== undefined && !candidates.some((workspace) => workspace.id === requested)) {
+  const preselected = c.req.query("workspace");
+  if (preselected !== undefined && !candidates.some((workspace) => workspace.id === preselected)) {
     return c.html(forbiddenPage(session.login, locale), 403);
   }
 
   // The browser can beat GitHub's `installation` webhook here. A missing row is
   // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
-  // the installation. This READ writes nothing — the row is recorded by the
-  // callback, after the account-admin proof, so an abandoned chooser or a
-  // rejected step-up leaves no installation behind.
+  // the installation. This READ writes nothing.
   const binding = await apps.getInstallationBinding(app.id, installationId);
   if (binding === null) {
     const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
@@ -5298,12 +5363,85 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
     return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
   }
 
-  if (requested === undefined && candidates.length > 1) {
-    return c.html(
-      setupWorkspaceChooserPage(session, app.name, installationId, appPath, candidates, locale),
-    );
+  const intentToken = await mintSetupIntent(secrets.sessionSecret, session.login, installationId);
+  c.header("Set-Cookie", serializeCookie(SETUP_INTENT_COOKIE, intentToken, SETUP_INTENT_MAX_AGE_SEC));
+  return c.html(
+    setupConfirmPage({
+      user: session,
+      appName: app.name,
+      installationId,
+      appPath,
+      candidates,
+      preselected: preselected ?? null,
+      intentToken,
+      locale,
+    }),
+  );
+}
+
+/**
+ * `POST /setup/{appId}`: the explicit confirmation. The intent cookie, the
+ * hidden token, the session login and the chosen workspace must all agree
+ * before the existing bind step-up starts — otherwise 403 with no write and no
+ * OAuth. This is the only half that can start the claim.
+ */
+export async function installationSetupConfirmRoute(c: DashboardContext): Promise<Response> {
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const locale = requestLocale(c);
+  const db = dashboardD1(c.env);
+  if (!db) return c.text("dashboard storage is not configured", 500);
+  const apps = createReviewBotsStore(db);
+  const appPath = c.req.param("appId") ?? "";
+  const app = await apps.getAppById(appPath);
+  if (app === null || app.deleted_at !== null) return c.html(notFoundPage(locale), 404);
+
+  const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
+  if (!session) return c.html(forbiddenPage("", locale), 403);
+
+  const form = await c.req.parseBody();
+  const installationId = Number(form["installation_id"] ?? "");
+  const workspaceId = typeof form["workspace"] === "string" ? form["workspace"] : "";
+  const token = typeof form["intent"] === "string" ? form["intent"] : "";
+  if (!Number.isSafeInteger(installationId) || installationId <= 0 || workspaceId === "" || token === "") {
+    return c.html(forbiddenPage(session.login, locale), 403);
   }
-  const chosen = requested === undefined ? candidates[0]! : candidates.find((w) => w.id === requested)!;
+  const intentOk = await readSetupIntent(
+    getCookie(c, SETUP_INTENT_COOKIE),
+    token,
+    secrets.sessionSecret,
+    session.login,
+    installationId,
+  );
+  if (!intentOk) return c.html(forbiddenPage(session.login, locale), 403);
+
+  // The workspace must be a CURRENT candidate: the page's list is a suggestion,
+  // and a role removed after it rendered must not authorize anything.
+  const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
+  const chosen = candidates.find((workspace) => workspace.id === workspaceId);
+  if (chosen === undefined) return c.html(forbiddenPage(session.login, locale), 403);
+
+  const binding = await apps.getInstallationBinding(app.id, installationId);
+  if (binding === null) {
+    const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
+    if (account === null) {
+      return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+    }
+  } else if (binding.removed_at !== null) {
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+  } else if (binding.bound_workspace_id !== null) {
+    const claimedBy = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
+    if (claimedBy !== undefined) {
+      return c.redirect(
+        `/dashboard/${encodeURIComponent(claimedBy.id)}/apps/${app.github_app_id}?from=installed`,
+        302,
+      );
+    }
+    return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
+  }
+
+  // The intent is single-use: drop the cookie as the step-up starts.
+  c.header("Set-Cookie", expireCookie(SETUP_INTENT_COOKIE));
   const { authorizeUrl } = await mintBindState(c, secrets, {
     login: session.login,
     workspaceId: chosen.id,

@@ -15,6 +15,7 @@ import {
   OAUTH_STATE_COOKIE,
   SESSION_COOKIE,
   createSessionValue,
+  signValue,
   verifyStateValue,
   verifyValue,
 } from "../../src/dashboard/session";
@@ -191,6 +192,55 @@ const written = (db: TestD1): string =>
       .all(),
   });
 
+const INTENT_COOKIE = "__Host-mstar-setup-intent";
+
+/** The hidden `intent` token the confirmation page rendered, plus its cookie. */
+async function formOf(
+  db: TestD1,
+  login: string,
+  workspace?: string,
+): Promise<{ intent: string; cookie: string; installationId: string; workspaces: string[] }> {
+  const res = await call(db, setupPath(INSTALLATION, workspace), login);
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  const intent = /name="intent" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  const cookieHeader = res.headers.getSetCookie().find((value) => value.startsWith(`${INTENT_COOKIE}=`)) ?? "";
+  const installationId = /name="installation_id" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  const workspaces = [...html.matchAll(/name="workspace" value="([^"]+)"/g)].map((match) => match[1]!);
+  return {
+    intent,
+    cookie: `${INTENT_COOKIE}=${(cookieHeader.split(";")[0] ?? "").slice(INTENT_COOKIE.length + 1)}`,
+    installationId,
+    workspaces,
+  };
+}
+
+/** Submit the confirmation form exactly as the zero-JS page does. */
+async function confirm(
+  db: TestD1,
+  login: string | null,
+  form: { intent: string; cookie: string; installationId: string; workspace: string },
+  extraCookie = "",
+): Promise<Response> {
+  const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
+  const cookies = [login === null ? "" : `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`, form.cookie, extraCookie]
+    .filter((value) => value !== "")
+    .join("; ");
+  if (cookies !== "") headers.Cookie = cookies;
+  return worker.fetch(
+    new Request(`https://worker.local/setup/${APP}`, {
+      method: "POST",
+      headers,
+      body: new URLSearchParams({
+        installation_id: form.installationId,
+        workspace: form.workspace,
+        intent: form.intent,
+      }).toString(),
+    }),
+    makeEnv(db),
+  );
+}
+
 /** GitHub's own answer for one installation, reached with the App JWT. */
 function stubInstallationAccount(answer: "reports" | "missing"): { calls: string[] } {
   const calls: string[] = [];
@@ -317,67 +367,124 @@ describe("GET /setup/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
-  test("one managed candidate goes straight to GitHub authorize with the bind state", async () => {
+  test("one managed candidate: GET renders a confirmation form and writes nothing", async () => {
     const db = await world();
     const before = written(db);
     const res = await call(db, setupPath(), "alice");
-    expect(res.status).toBe(302);
-    const location = new URL(res.headers.get("Location") ?? "");
-    expect(location.origin).toBe("https://github.com");
-    expect(location.pathname).toBe("/login/oauth/authorize");
-    const state = location.searchParams.get("state") ?? "";
-    expect(state.length).toBeGreaterThan(0);
-    expect(res.headers.getSetCookie().some((cookie) => cookie.startsWith(`${BIND_COOKIE}=${state}`))).toBe(true);
-
-    // The signed state is the POST route's payload: one shape for the callback.
-    const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
-    expect(decoded).toMatchObject({
-      kind: "installation-bind",
-      login: "alice",
-      workspaceId: OWNER,
-      botId: APP,
-      githubAppId: GITHUB_APP_ID,
-      installationId: INSTALLATION,
-      returnTo: `/dashboard/${OWNER}/apps/${GITHUB_APP_ID}?from=installed`,
-    });
-    // Starting the step-up is not a claim: nothing is written until the callback.
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Location")).toBeNull();
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const html = await res.text();
+    // One form, one candidate, the token the POST will have to echo back.
+    expect([...html.matchAll(/name="workspace" value="([^"]+)"/g)].map((m) => m[1])).toEqual([OWNER]);
+    expect(html).toMatch(/name="intent" value="[^"]+"/);
+    expect(html).toContain('method="post"');
+    expect(
+      res.headers.getSetCookie().some((value) => value.startsWith(`${INTENT_COOKIE}=`)),
+    ).toBe(true);
+    // A GET is not a claim and starts no OAuth.
     expect(written(db)).toBe(before);
   });
 
-  test("several managed candidates render a chooser whose options re-enter with the chosen workspace", async () => {
-    // The row is missing and GitHub would confirm it: a chooser is not a claim, so
-    // closing it must leave no installation row behind.
+  test("several managed candidates render one confirmation form per candidate", async () => {
+    // The row is missing and GitHub would confirm it: a confirmation page is not a
+    // claim, so leaving it must leave no installation row behind.
     const db = await world({ scope: "shared", second: true, missingRow: true });
     const before = written(db);
     stubInstallationAccount("reports");
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("Location")).toBeNull();
     const body = await res.text();
-    // Each candidate is offered, carrying the same installation and its own id.
+    // Every candidate is offered, each carrying the same installation and its id.
     for (const workspace of [OWNER, SECOND]) {
-      expect(body).toContain(`workspace=${workspace}`);
+      expect(body).toContain(`name="workspace" value="${workspace}"`);
     }
-    expect(body).toContain(`installation_id=${INSTALLATION}`);
+    expect(body.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    expect(body).toContain(`name="installation_id" value="${INSTALLATION}"`);
     expect(body).toContain("Owner workspace");
     expect(body).toContain("Second workspace");
     // The foreign workspace is not a candidate, so it is not offered.
-    expect(body).not.toContain(`workspace=${FOREIGN}`);
-    // A chooser writes nothing and starts no step-up.
-    expect(res.headers.get("Location")).toBeNull();
+    expect(body).not.toContain(`value="${FOREIGN}"`);
+    // A confirmation page writes nothing and starts no step-up.
     expect(written(db)).toBe(before);
   });
 
-  test("?workspace= naming a candidate starts the step-up for exactly that workspace", async () => {
+  test("?workspace= pre-selects a candidate; only the POST starts its step-up", async () => {
     const db = await world({ scope: "shared", second: true });
-    const res = await call(db, setupPath(INSTALLATION, SECOND), "alice");
-    expect(res.status).toBe(302);
-    const location = new URL(res.headers.get("Location") ?? "");
+    const page = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(page.status).toBe(200);
+    expect(page.headers.get("Location")).toBeNull();
+    // Pre-selection is presentation only: the page marks the candidate, it does
+    // not act on it.
+    expect(await page.text()).toContain('class="selected"');
+
+    const form = await formOf(db, "alice", SECOND);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
+    const location = new URL(started.headers.get("Location") ?? "");
     expect(location.origin).toBe("https://github.com");
     const state = location.searchParams.get("state") ?? "";
     const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
     expect(decoded.workspaceId).toBe(SECOND);
     expect(decoded.returnTo).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+  });
+
+  test("a POST without a matching intent answers 403, starts no OAuth and writes nothing", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const before = written(db);
+    const form = await formOf(db, "alice", SECOND);
+    const submitted = { ...form, workspace: SECOND };
+    const post = async (intent: string, cookie: string): Promise<Response> =>
+      worker.fetch(
+        new Request(`https://worker.local/setup/${APP}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Cookie: [
+              `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}`,
+              cookie,
+            ]
+              .filter((value) => value !== "")
+              .join("; "),
+          },
+          body: new URLSearchParams({
+            installation_id: submitted.installationId,
+            workspace: submitted.workspace,
+            intent,
+          }).toString(),
+        }),
+        makeEnv(db),
+      );
+
+    // A token the page never issued.
+    const tampered = await post(`${submitted.intent}x`, submitted.cookie);
+    expect(tampered.status, "tampered token").toBe(403);
+    expect(tampered.headers.get("Location"), "tampered token").toBeNull();
+
+    // A genuine token but no intent cookie at all.
+    const noCookie = await post(submitted.intent, "");
+    expect(noCookie.status, "missing cookie").toBe(403);
+    expect(noCookie.headers.get("Location"), "missing cookie").toBeNull();
+
+    // A cookie that is not the token the form carries.
+    const wrongCookie = await post(submitted.intent, `${INTENT_COOKIE}=not-this-token`);
+    expect(wrongCookie.status, "wrong cookie").toBe(403);
+    expect(wrongCookie.headers.get("Location"), "wrong cookie").toBeNull();
+
+    expect(written(db)).toBe(before);
+  });
+
+  test("a multi-candidate POST is refused for a workspace that is not an eligible candidate", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const before = written(db);
+    const form = await formOf(db, "alice");
+    for (const workspace of [FOREIGN, "ws-does-not-exist"]) {
+      const res = await confirm(db, "alice", { ...form, workspace });
+      expect(res.status, workspace).toBe(403);
+      expect(res.headers.get("Location"), workspace).toBeNull();
+    }
+    expect(written(db)).toBe(before);
   });
 
   test("?workspace= naming a workspace I do not manage answers 403 before any probe or write", async () => {
@@ -391,6 +498,30 @@ describe("GET /setup/{appId}", () => {
     }
     // Neither refusal reached GitHub, and neither wrote the inferred row.
     expect(github.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+    expect(written(db)).toBe(before);
+  });
+
+  test("an expired intent answers 403 even with a matching cookie and token", async () => {
+    const db = await world();
+    const before = written(db);
+    // A correctly signed intent whose exp has already passed.
+    const stale = await signValue(
+      JSON.stringify({
+        kind: "installation-setup-intent",
+        nonce: "stale",
+        login: "alice",
+        installationId: INSTALLATION,
+        exp: Math.floor(Date.now() / 1000) - 60,
+      }),
+      SESSION_SECRET,
+    );
+    const res = await confirm(
+      db,
+      "alice",
+      { intent: stale, cookie: `${INTENT_COOKIE}=${stale}`, installationId: String(INSTALLATION), workspace: OWNER },
+    );
+    expect(res.status).toBe(403);
+    expect(res.headers.get("Location")).toBeNull();
     expect(written(db)).toBe(before);
   });
 
@@ -409,7 +540,8 @@ describe("the setup step-up completes the claim", () => {
   test("setup → authorize → callback binds the installation and lands on the App detail", async () => {
     const db = await world({ scope: "shared", second: true });
     const before = written(db);
-    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    const form = await formOf(db, "alice", SECOND);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
     expect(state.length).toBeGreaterThan(0);
@@ -478,8 +610,8 @@ describe("the install race: the browser may arrive before the webhook", () => {
     const before = written(db);
 
     // The browser lands here before `installation.created` has been delivered.
-    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
-    expect(started.status).toBe(302);
+    // The GET confirms and renders the form; the POST is the claim's start.
+    const form = await formOf(db, "alice", SECOND);
     // The App JWT probe ran; no user token was asked for at this stage.
     expect(github.calls).toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
     expect(github.calls).not.toContain("https://github.com/login/oauth/access_token");
@@ -490,6 +622,8 @@ describe("the install race: the browser may arrive before the webhook", () => {
       db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get(),
     ).toEqual({ n: 0 });
 
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
     const callback = await worker.fetch(
       new Request(
@@ -514,7 +648,8 @@ describe("the install race: the browser may arrive before the webhook", () => {
   test("a rejected OAuth step-up leaves the probed installation unrecorded", async () => {
     const db = await world({ scope: "shared", second: true, missingRow: true });
     const github = stubInstallationAccount("reports");
-    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    const form = await formOf(db, "alice", SECOND);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
     // GitHub answers the token exchange with an error, so the callback never
@@ -617,10 +752,11 @@ describe("the install race: the browser may arrive before the webhook", () => {
       throw new Error(`unexpected fetch: ${url}`);
     }) as unknown as typeof fetch;
 
-    // The setup GET probes and writes nothing.
-    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
-    expect(started.status).toBe(302);
+    // The setup GET probes and writes nothing; the POST starts the step-up.
+    const form = await formOf(db, "alice", SECOND);
     expect(db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get()).toEqual({ n: 0 });
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
 
     insertOnProbe = true;
@@ -669,7 +805,8 @@ describe("the install race: the browser may arrive before the webhook", () => {
       throw new Error(`unexpected fetch: ${url}`);
     }) as unknown as typeof fetch;
 
-    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    const form = await formOf(db, "alice", SECOND);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
 
