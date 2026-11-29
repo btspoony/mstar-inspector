@@ -62,17 +62,28 @@ configuration.
 - Write: trimmed, pattern-checked, and verified against a live workspace inside the batch. The value and its `platform_audit_events` row commit together; a refused write appends nothing.
 - Audit action `runtime.official_workspace.set`, target `runtime`, detail `{before, after}`.
 
-**The platform App is the official workspace's stored default.** An official
-workspace is only complete when it stores a default App (`workspaces.default_app_id`,
-migration `0128_workspace_default_app.sql`) naming an App it owns and shares;
-that stored App is what the platform shares with every Free workspace.
-`resolvePlatformApp` reads exactly that id — one statement joining the setting,
-the live workspace and a live `shared` App — and the oldest-visible fallback
-never stands in for it, so an id that has since been deleted, unshared or left
-unowned resolves to "no platform App". That is a state the surfaces report
-(the add-repository dialog's blocked copy, the default-App control) rather than
-a value anything re-derives. Every other workspace treats the same column as an
-ordinary default-App choice.
+**The platform App is the official workspace's stored default.**
+`workspaces.default_app_id` (migration `0128_workspace_default_app.sql`) is the
+reference. Choosing it on the official workspace requires an App that workspace
+owns and shares — `setDefaultApp` refuses the write otherwise — and the
+read-time resolution accepts the stored id only while the App is live and
+`shared`:
+
+- **One query, shared.** `PLATFORM_APP_SQL` joins the setting, the live official
+  workspace and the App, so the answer cannot be half-true; `platformAppRow` is
+  its (internal) query and `resolvePlatformApp` is its public face, while
+  `resolveDefaultApp` calls the same query and the delete/unshare guards inspect
+  the same stored reference (`officialDefaultAppConditionSql`) instead of
+  deriving a second answer.
+- **Ownership is a write-time requirement, not a read-time check.** The read
+  does not join `app_workspaces`: an App stored while owned stays the platform
+  App on the strength of being live and `shared`, and the surfaces never
+  re-litigate the owner at read time.
+- **The oldest-visible fallback never stands in.** An id that has since been
+  deleted or unshared resolves to "no platform App" — a state the surfaces
+  report (the add-repository blocked copy, the default-App control) rather than
+  a value anything re-derives. Every other workspace treats the column as an
+  ordinary default-App choice.
 
 - **Deleting it is refused.** `softDeleteApp` answers `official_default_app`,
   mapped to a `409` (`settings.deleteRefusedOfficialDefault`), and the guard
@@ -84,11 +95,15 @@ ordinary default-App choice.
   `official_default_app` (`409`, "choose another default first"), checked in
   the batch that would write `scope = 'owned'`. The repair in both cases is the
   same: choose another default App on the official workspace first.
-- The column is unindexed by design: it is read by primary key (the official
-  workspace's row) or beside the workspace's own App set, never looked up by
-  value. `0129_app_visibility_indexes.sql` adds the workspace-keyed probes that
-  read (`app_workspaces`, `app_installations`) already needed; the default-App
-  read itself adds none.
+- **The column is unindexed, not never-matched.** The read takes it by primary
+  key (the official workspace's live row) or beside the workspace's own App set;
+  `softDeleteApp`'s cascade also filters on it by value
+  (`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?`) to
+  clear the reference in the workspaces that named a deleted App — a scan of
+  live workspaces, bounded by the deployment's workspace count.
+  `0129_app_visibility_indexes.sql` adds the workspace-keyed probes the
+  visible-App reads and the last-App veto needed; the default-App reads add
+  none.
 
 The store is not renamed: `review_runtime_settings` is the platform parameter store, and keys group by domain prefix (`review.*`, `platform.*`). A future rename is its own mechanical migration.
 
@@ -182,7 +197,7 @@ refuses `no-review-bot`.
 - A wrong installation is repaired at the installation level; no per-target binding column exists to clear. No route unbinds an installation bound to a live workspace. Deleting the wrongly bound workspace is the full repair: its binding then counts as unbound and the same batch retires its targets. Uninstalling and reinstalling the App gives a new installation id that arrives unbound, but the wrongly bound workspace's live targets keep their repository claims (delivery resolution reads targets, not bindings) until they are removed in that workspace.
 - The webhook writes installations and deliveries; it claims a null repository identity on its target and writes no installation binding.
 - A delivery whose repository matches no live target, and one matching two unclaimed rows, resolves to nothing; silently falling back would re-attribute a review.
-- The platform App is one stored reference — the official workspace's `default_app_id` while that App is live and `shared` — and `resolvePlatformApp` is its only reader; no fallback App ever stands in for it.
+- The platform App is one stored reference — the official workspace's `default_app_id`, accepted while that App is live and `shared` — answered by one statement (`PLATFORM_APP_SQL`) every reader shares: `resolvePlatformApp` publicly, `resolveDefaultApp` internally, and the delete/unshare guards over the same reference. No fallback App ever stands in for it.
 
 ## Where it lives
 

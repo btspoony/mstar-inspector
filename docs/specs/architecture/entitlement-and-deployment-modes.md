@@ -13,8 +13,8 @@ Plan catalogue, nullable seat limits, membership-based free slots, and SaaS/self
 `0032_unlimited_plan.sql` after `0061_plan_shared_bot_allowed.sql` adds the
 capability and `0063_quota_profiles.sql` drops the two consumption columns.
 Entitlement decisions read two of those columns directly — `included_members`
-and `shared_bot_allowed`. `apps_per_workspace` stays a catalogue value that no
-tier's live App cap is read from.
+and `shared_bot_allowed`. `apps_per_workspace` is the live App cap for every
+plan except `free` and `pro`, whose cap is resolved elsewhere (below).
 
 NULL on a nullable limit means unlimited: for example, the `unlimited` row's
 `included_members` and `apps_per_workspace` are NULL. Migration
@@ -41,7 +41,7 @@ row cannot disagree:
 
 | tier | live App cap |
 |------|--------------|
-| `free` | `0` — a Free workspace owns no App; it reviews through the platform App |
+| `free` | `0` — Free cannot create an App; it reviews through the platform App, and Apps it owned before a downgrade stay |
 | `pro` | the operator setting `platform.pro_app_limit` (integer `1..100` in the Runtime console; absent row = `5`; an unreadable stored value answers the default and is marked degraded) |
 | every other plan | its own `apps_per_workspace` column, where NULL alone means no cap |
 
@@ -390,8 +390,11 @@ ordinal, its charge and its bot can never disagree.
 
 The App cap (a plan capability, not consumption) is enforced at App creation
 only, against the RESOLVED cap rather than the catalogue column. A pre-check
-(`checkEntitlement` `app-count`) gives an early refusal; `free` refuses at every
-count without counting anything, because its cap is `0` on every plan. The
+(`checkEntitlement` `app-count`) gives an early refusal; the Free cap is zero, so
+`free` refuses every new creation without counting anything (`count` is `0`
+because nothing was counted) and the write-time guard's `count < 0` can never
+hold. A Free workspace that owned Apps before a downgrade keeps them — the cap
+refuses creation and deletes nothing. The
 authoritative guard is inside the App insert, counting the workspace's live Apps
 (`app_workspaces` joined live `github_apps`, so a soft-deleted App frees its
 slot). The ownership insert is conditional on that App existing in the same
@@ -451,7 +454,7 @@ to `5` rather than refusing App creation.
 - `src/dashboard/quota-faces.ts`: the tenant quota face's read of the same resolver.
 - `src/admin/quota-versions.ts`: the version list, `uncoveredPlanIds`, `previewQuotaImpact` (which counts only unbound workspaces).
 - `migrations/0031_plans_usage.sql`, `migrations/0032_unlimited_plan.sql`, `migrations/0061_plan_shared_bot_allowed.sql`: catalogue, nullable column, capability.
-- `migrations/0063_quota_profiles.sql`, `migrations/0064_usage_events_rp.sql`: the profile tables, the `apps_per_workspace` seed (kept as a catalogue value only — §1 resolves the live cap per tier), and the metered ledger column.
+- `migrations/0063_quota_profiles.sql`, `migrations/0064_usage_events_rp.sql`: the profile tables, the `apps_per_workspace` seed (the live cap for plans other than `free`/`pro` — §1), and the metered ledger column.
 - `migrations/0117_usage_events_bot_id.sql`, `migrations/0119_workspace_quota_binding.sql`, `migrations/0120_quota_profile_source_drop.sql`, `migrations/0121_quota_base_large.sql`, `migrations/0122_bot_quota_overrides.sql`, `migrations/0123_review_failures_quota_scope.sql`: bot attribution, the per-workspace month binding and its backfill, the dropped source multipliers, the large base and 1000-RP credit, the per-workspace bot ceiling, and the quota refusal's `quota_scope`/`quota_bot_id`.
 - `migrations/0065_usage_events_source.sql`: the charge-time source; older NULL sources remain unattributed in the monthly split.
 - `src/dashboard/apps-store.ts`: `createApp` write-time App cap and conditional ownership insert.
