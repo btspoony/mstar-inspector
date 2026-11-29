@@ -368,7 +368,11 @@ describe("installed face — manager", () => {
   });
 
   test("a manager gets the copyable setup URL; every other face does not", () => {
-    const url = "https://inspector.example/setup/ws_0123456789abcdefghijkl/app-demo";
+    // The setup URL names the App alone: one GitHub App has one setup URL, and
+    // every workspace installs that same shared App. `claim_setup_url` is served
+    // ready-made, so the block renders it verbatim — no workspace segment.
+    const url = "https://inspector.example/setup/app-demo";
+    expect(url).not.toMatch(/\/setup\/[^/]+\//);
     const withUrl = renderFace({ ...managerPayload(), claim_setup_url: url }, "installed");
     expect(withUrl).toContain(t("en", "settings.setupUrlLabel"));
     expect(withUrl).toContain(url);
