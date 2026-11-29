@@ -2746,6 +2746,9 @@ const officialWorkspaceConditionSql = (workspaceRef: string) => `EXISTS (
 const STORED_DEFAULT_APP_SQL = `
   SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`;
 
+/** One App row by primary key — a row read, never a platform resolution. */
+const APP_ROW_BY_ID_SQL = `SELECT * FROM github_apps WHERE id = ?1 AND deleted_at IS NULL`;
+
 /**
  * The platform App: the official workspace's STORED default App while it is
  * live and `shared`. The oldest-visible fallback never stands in for it — an
@@ -2760,16 +2763,33 @@ const PLATFORM_APP_SQL = `
    WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
    LIMIT 1`;
 
-const DEFAULT_APP_WRITE_PRE_READ_SQL = `
+/**
+ * Free-ness stated as SQL, for the guard that must run inside the mutation:
+ * `saas` needs an ACTIVE subscription whose plan is not `free` (an absent row
+ * resolves to Free), and `self-hosted` is unlimited by definition — `?3 = 1`.
+ */
+const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
+           SELECT 1 FROM workspace_subscriptions s
+            WHERE s.workspace_id = ?1 AND s.status = 'active' AND s.plan_id <> 'free'))`;
+
+/**
+ * Everything the write decides on, in one statement: workspace liveness (no
+ * row = gone), the plan gate, visible-set membership, and the official/shared
+ * pair. The same statement classifies a zero-change result afterwards.
+ */
+const DEFAULT_APP_WRITE_FACTS_SQL = `
   SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
          EXISTS (SELECT 1 FROM github_apps a
-                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared,
+         ${visibleAppConditionSql("?2")} AS visible,
+         ${paidPlanConditionSql} AS plan_open
     FROM workspaces w
    WHERE w.id = ?1 AND w.deleted_at IS NULL`;
 
 const SET_DEFAULT_APP_SQL = `
   UPDATE workspaces SET default_app_id = ?2
    WHERE id = ?1 AND deleted_at IS NULL
+     AND ${paidPlanConditionSql}
      AND ${visibleAppConditionSql("?2")}
      AND (NOT ${officialWorkspaceConditionSql("?1")}
           OR EXISTS (SELECT 1 FROM github_apps a
@@ -2797,7 +2817,10 @@ export async function readStoredDefaultApp(
   return row?.default_app_id ?? null;
 }
 
-/** The platform App, or NULL when the official workspace or its shared default is missing. */
+/**
+ * The platform App, or NULL when the official workspace or its shared default
+ * is missing. THE platform-App reader: every other caller comes through here.
+ */
 export async function resolvePlatformApp(db: AppsStoreD1): Promise<PlatformApp | null> {
   const row = await db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
   return row === null ? null : platformAppOf(row);
@@ -2815,39 +2838,45 @@ export async function resolveDefaultApp(
   workspaceId: string,
   mode: DeploymentMode,
 ): Promise<ResolvedDefaultApp> {
-  const [plan, visible, stored, platformRow] = await Promise.all([
+  const [plan, visible, stored, platformApp] = await Promise.all([
     resolveWorkspacePlan(db, workspaceId, mode),
     visibleApps(db, workspaceId),
     readStoredDefaultApp(db, workspaceId),
-    db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>(),
+    resolvePlatformApp(db),
   ]);
   const platform =
-    platformRow === null
+    platformApp === null
       ? null
-      : { app: platformAppOf(platformRow), visible: visible.some((app) => app.id === platformRow.id) };
+      : { app: platformApp, visible: visible.some((app) => app.id === platformApp.id) };
   const app = isFreeTierPlan(plan.id)
-    ? platformRow
+    ? platformApp === null
+      ? null
+      : await db.prepare(APP_ROW_BY_ID_SQL).bind(platformApp.id).first<GithubAppRow>()
     : (visible.find((candidate) => candidate.id === stored) ?? visible[0] ?? null);
   return { plan, app, platform };
 }
 
 /**
  * Choose the default App. Refusals are read first because each names its own
- * reason, and the write itself repeats the same conditions INSIDE its UPDATE:
- * a workspace may lose the App (or the operator may unshare it) between the
- * read and the write, and only the guarded statement can notice. Zero changes
- * then re-reads once to classify, mirroring `scopeTransition`.
+ * reason, and the write carries the SAME conditions inside its UPDATE: the
+ * workspace may lose the App, lose its paid plan or have the App unshared
+ * between the read and the write, and only the guarded statement can notice.
+ * Zero changes then re-reads the same facts once and classifies them in the
+ * documented precedence — plan, visibility, share, liveness — mirroring
+ * `scopeTransition`'s persisted re-read.
  */
 export async function setDefaultApp(
   db: AppsStoreD1,
   input: { workspaceId: string; appId: string; mode: DeploymentMode },
 ): Promise<DefaultAppOutcome> {
   const { workspaceId, appId, mode } = input;
+  const selfHosted = mode === "self-hosted" ? 1 : 0;
+  type WriteFacts = { official: number; app_shared: number; visible: number; plan_open: number };
   const readFacts = () =>
     db
-      .prepare(DEFAULT_APP_WRITE_PRE_READ_SQL)
-      .bind(workspaceId, appId)
-      .first<{ official: number; app_shared: number }>();
+      .prepare(DEFAULT_APP_WRITE_FACTS_SQL)
+      .bind(workspaceId, appId, selfHosted)
+      .first<WriteFacts>();
 
   const facts = await readFacts();
   if (facts === null) return { outcome: "workspace_not_found" };
@@ -2858,15 +2887,18 @@ export async function setDefaultApp(
   if (app === undefined) return { outcome: "app_not_visible" };
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
 
-  const [write] = await db.batch([db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId)]);
+  const [write] = await db
+    .batch([db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted)]);
   if ((write?.meta.changes ?? 0) > 0) return { outcome: "ok", app };
 
   const persisted = await readFacts();
   if (persisted === null) return { outcome: "workspace_not_found" };
+  if (persisted.plan_open !== 1) return { outcome: "plan_default_app_fixed" };
+  if (persisted.visible !== 1) return { outcome: "app_not_visible" };
   if (persisted.official === 1 && persisted.app_shared !== 1) {
     return { outcome: "official_app_not_shared" };
   }
-  return { outcome: "app_not_visible" };
+  return { outcome: "workspace_not_found" };
 }
 
 type PullRequestBaseRow = {

@@ -1268,3 +1268,110 @@ describe("the platform App (contract § 7.2)", () => {
     expect(await resolvePlatformApp(db)).toBeNull();
   });
 });
+
+
+/**
+ * A D1 double that runs `race` once, immediately before the first `batch()` —
+ * the window between a resolver's pre-read and its guarded write.
+ */
+function racingD1(db: TestD1, race: () => void): TestD1 {
+  let raced = false;
+  return {
+    raw: db.raw,
+    prepare: (query: string) => db.prepare(query),
+    batch: (statements) => {
+      if (!raced) {
+        raced = true;
+        race();
+      }
+      return db.batch(statements);
+    },
+  } as TestD1;
+}
+
+describe("the default-App write is guarded at mutation time (contract § 7.2)", () => {
+  test("a Free downgrade between the pre-read and the UPDATE cannot be written", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    // Pro is what the pre-read sees; the downgrade lands before the batch runs.
+    const raced = racingD1(db, () => {
+      db.raw.prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?").run(WS);
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("self-hosted is never gated by a subscription row", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "self-hosted" })).toMatchObject({
+      outcome: "ok",
+    });
+    expect(storedDefaultApp(db, WS)).toBe("app-own");
+  });
+
+  test("an App whose ownership and install relation both vanish before the batch cannot be written", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedWorkspace(db, "ws-other");
+    seedScopedBot(db, "app-installed", { workspaceId: "ws-other" });
+    installState(db, "app-installed", WS);
+
+    // The pre-read sees both Apps; the App being written loses every relation.
+    const raced = racingD1(db, () => {
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-own'").run();
+      db.raw.prepare("DELETE FROM app_installations WHERE github_app_id = 'app-own' AND workspace_id = ?").run(WS);
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    // The other App is untouched and still resolvable.
+    expect((await resolveDefaultApp(db, WS, "saas")).app?.id).toBe("app-installed");
+  });
+
+  test("an unshare between the pre-read and the UPDATE is reported as official_app_not_shared", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, WS);
+
+    const raced = racingD1(db, () => {
+      db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-own'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "official_app_not_shared",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+});
+
+
+describe("zero-change classification precedence (contract § 7.2)", () => {
+  test("a simultaneous disappearance and unshare reports app_not_visible", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, WS);
+
+    const raced = racingD1(db, () => {
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-own'").run();
+      db.raw.prepare("DELETE FROM app_installations WHERE github_app_id = 'app-own' AND workspace_id = ?").run(WS);
+      db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-own'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+});
