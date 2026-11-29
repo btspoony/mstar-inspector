@@ -1862,7 +1862,7 @@ and the settings model faces write and read.
    (`src/dashboard/manifest.ts` `buildManifest`); the same manifest sets the
    App's **setup URL** to `{origin}/setup/{app_id}` — one URL per App, since
    every consumer installing a shared App arrives at it — so a fresh install
-   returns to mstar and claims itself for one of the installer's managed
+   returns to mstar and offers the claim for one of the installer's managed
    workspaces (§ 2c). Confirm the requested
    permissions on GitHub — `contents: write`, `metadata: read`,
    `pull_requests: write`, `issues: write`, `checks: write` (rationale, the
@@ -1938,8 +1938,9 @@ cannot write it: GitHub's REST API exposes `GET /app` and no `PATCH /app`.
 2. In the GitHub App settings (`https://github.com/settings/apps/<app-name>`),
    under **Post installation**, set **Setup URL** to that value and save. Leave
    **Redirect on update** off — only a fresh install redirects.
-3. Verify: a new installation returns to mstar and claims itself for one of the
-   signed-in manager's workspaces (a chooser when several qualify). Nothing is
+3. Verify: a new installation returns to a confirmation page, where the
+   signed-in manager picks one of their claimable workspaces (one form per
+   candidate), confirms, and finishes the GitHub authorize step-up. Nothing is
    backfilled for installations that already exist.
 
 What an App without the setting keeps, and what it does not:
