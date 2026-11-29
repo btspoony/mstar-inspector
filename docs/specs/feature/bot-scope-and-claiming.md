@@ -98,9 +98,11 @@ read-time resolution accepts the stored id only while the App is live and
 - **The column is unindexed, not never-matched.** The read takes it by primary
   key (the official workspace's live row) or beside the workspace's own App set;
   `softDeleteApp`'s cascade also filters on it by value
-  (`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?`) to
-  clear the reference in the workspaces that named a deleted App — a scan of
-  live workspaces, bounded by the deployment's workspace count.
+  (`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?` plus
+  the App-deletable condition) to clear the reference in the workspaces that
+  named a deleted App. That statement carries no `workspaces.deleted_at`
+  predicate, so the scan is bounded by the workspace table's total row count —
+  live workspaces and soft-deleted ones alike — not by a live count.
   `0129_app_visibility_indexes.sql` adds the workspace-keyed probes the
   visible-App reads and the last-App veto needed; the default-App reads add
   none.
@@ -197,7 +199,7 @@ refuses `no-review-bot`.
 - A wrong installation is repaired at the installation level; no per-target binding column exists to clear. No route unbinds an installation bound to a live workspace. Deleting the wrongly bound workspace is the full repair: its binding then counts as unbound and the same batch retires its targets. Uninstalling and reinstalling the App gives a new installation id that arrives unbound, but the wrongly bound workspace's live targets keep their repository claims (delivery resolution reads targets, not bindings) until they are removed in that workspace.
 - The webhook writes installations and deliveries; it claims a null repository identity on its target and writes no installation binding.
 - A delivery whose repository matches no live target, and one matching two unclaimed rows, resolves to nothing; silently falling back would re-attribute a review.
-- The platform App is one stored reference — the official workspace's `default_app_id`, accepted while that App is live and `shared` — answered by one statement (`PLATFORM_APP_SQL`) every reader shares: `resolvePlatformApp` publicly, `resolveDefaultApp` internally, and the delete/unshare guards over the same reference. No fallback App ever stands in for it.
+- The platform App is one stored reference — the official workspace's `default_app_id`, accepted while that App is live and `shared` — and every reader of the accepted value goes through the same query (`PLATFORM_APP_SQL`, behind `platformAppRow`/`resolvePlatformApp` and called by `resolveDefaultApp`). The delete/unshare guards ask a narrower question about the same reference: `officialDefaultAppConditionSql` is an EXISTS naming the stored id that does not re-check the App's live/shared state. No fallback App ever stands in for it.
 
 ## Where it lives
 
