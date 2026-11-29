@@ -1789,6 +1789,7 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     withSession?: boolean;
     sessionLogin?: string;
     holdValue?: string | null;
+    locale?: "en" | "zh_CN";
     extraHeaders?: Record<string, string>;
   }): Promise<Response> {
     const cookies: string[] = [];
@@ -1798,6 +1799,7 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
       );
     }
     if (args.holdValue) cookies.push(`${MANIFEST_HOLD_COOKIE}=${args.holdValue}`);
+    if (args.locale) cookies.push(`${LOCALE_COOKIE}=${args.locale}`);
     return worker.fetch(
       new Request("https://worker.local/dashboard/manifest/commit", {
         method: "POST",
@@ -2063,6 +2065,10 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(refused.status).toBe(403);
     expect(appRowCount(env)).toBe(0);
     expect(body).toContain(planRefusalCopy);
+    // The literal sentence, so a copy rewrite cannot silently pass.
+    expect(body).toContain(
+      "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
+    );
     // The plan rule has no number to count down to — not even the resolved 0.
     expect(body).not.toContain(appCapCopy(0));
     // The App may already exist on GitHub at the commit stage; the copy never
@@ -2094,7 +2100,7 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(refused.headers.getSetCookie()).toEqual([]);
   });
 
-  test("saas: the operator's cap change reaches the next commit and start in the same instance", async () => {
+  test("saas: the operator's cap change reaches the next commit, and the entry re-reads it", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas", PLATFORM_OPERATORS: "octocat" });
     seedPro(env);
     storeProAppLimit(env, 1);
@@ -2133,18 +2139,37 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(raised.status).toBe(200);
     expect(await raised.json()).toEqual({ proAppLimit: 2 });
 
-    const started = await startManifest(env);
-    expect(started.status).toBe(200);
-    expect(await started.text()).toContain("https://github.com/settings/apps/new");
-    expect(
-      started.headers.getSetCookie().some((c) => c.startsWith(`${MANIFEST_STATE_COOKIE}=`)),
-    ).toBe(true);
-
+    // The NEXT commit reads the stored cap: exactly one more App, in the same
+    // workspace — proven before any start call reloads anything.
     const committed = await doCommit({ env, holdValue: await freshHold() });
     expect(committed.status).toBe(302);
-    // Exactly one more App, in the same workspace.
     expect(appRowCount(env)).toBe(2);
     expect(relatedRowCount(env, "app_workspaces")).toBe(2);
+
+    // The entry reads the same cap on its own: the slot the raise opened is now
+    // filled, so the next start refuses at 2.
+    const startAfterFill = await startManifest(env);
+    expect(startAfterFill.status).toBe(409);
+    expect(await startAfterFill.text()).toContain(appCapCopy(2));
+  });
+
+  test("saas: the plan and cap refusal pages render the zh-CN copy", async () => {
+    const free = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    const freeRefused = await doCommit({ env: free, holdValue: await freshHold(), locale: "zh_CN" });
+    expect(freeRefused.status).toBe(403);
+    expect(await freeRefused.text()).toContain(
+      "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
+    );
+
+    const capped = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    seedPro(capped);
+    storeProAppLimit(capped, 1);
+    await seedApps(capped, 1);
+    const capRefused = await doCommit({ env: capped, holdValue: await freshHold(), locale: "zh_CN" });
+    expect(capRefused.status).toBe(409);
+    expect(await capRefused.text()).toContain(
+      "此工作区的应用数量已达上限（1 个），请删除一个应用或联系运营方调整上限。",
+    );
   });
 
   test("saas: the free refusal lands before encryption and before the workspace floor read", async () => {
