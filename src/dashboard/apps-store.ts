@@ -2831,6 +2831,7 @@ export type DefaultAppOutcome =
   | { outcome: "app_not_visible" }
   | { outcome: "official_app_not_shared" }
   | { outcome: "official_app_not_owned" }
+  | { outcome: "app_row_missing_after_write" }
   | { outcome: "workspace_not_found" };
 
 /**
@@ -2916,6 +2917,19 @@ const SET_DEFAULT_APP_SQL = `
               AND EXISTS (SELECT 1 FROM app_workspaces ao
                            WHERE ao.app_id = ?2 AND ao.workspace_id = ?1)))`;
 
+/**
+ * The row the success answer carries, selected INSIDE the batch that wrote it:
+ * the App by id while it is live, with the caller's ownership marker attached
+ * the way the visible-set read attaches it. Nothing can delete the row between
+ * the UPDATE and this statement (one transaction), so a landed write always has
+ * its payload — and a post-commit delete elsewhere cannot take it away.
+ */
+const DEFAULT_APP_PAYLOAD_SQL = `
+  SELECT g.*, w.workspace_id
+    FROM github_apps g
+    LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1
+   WHERE g.id = ?2 AND g.deleted_at IS NULL`;
+
 function platformAppOf(row: GithubAppRow): PlatformApp {
   return { id: row.id, githubAppId: row.github_app_id, slug: row.github_slug, name: row.name };
 }
@@ -2997,8 +3011,11 @@ export async function resolveDefaultApp(
  * then states the same facts as conditions, and the batch's trailing statement
  * re-reads them INSIDE the transaction that refused, so a change landing after
  * it cannot rewrite the reason either. `workspace_not_found` stays reserved for
- * a workspace that was genuinely absent when it refused, and the success
- * payload's read happens only after the write landed.
+ * a workspace that was genuinely absent when it refused. The success payload is
+ * the batch's OWN trailing SELECT, so it is read in the transaction that wrote
+ * it: a delete landing after the commit cannot turn a landed write into an
+ * error, and a landed write without a row is an invariant violation, named
+ * rather than reported as a refusal.
  */
 export async function setDefaultApp(
   db: AppsStoreD1,
@@ -3017,22 +3034,15 @@ export async function setDefaultApp(
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
   if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
 
-  const [write, trailing] = await db.batch([
+  const [write, payload, trailing] = await db.batch([
     db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
+    db.prepare(DEFAULT_APP_PAYLOAD_SQL).bind(workspaceId, appId),
     factsStatement(),
   ]);
   if ((write?.meta.changes ?? 0) > 0) {
-    // The row the success answer carries, read only after the write landed, so
-    // this read never decides a refusal. App rows are soft-deleted, never
-    // removed, so an App that left the visible set between the write and this
-    // read is still named by its own row.
-    const app =
-      (await visibleApps(db, workspaceId)).find((candidate) => candidate.id === appId) ??
-      (await db
-        .prepare(`SELECT * FROM github_apps WHERE id = ?1 AND deleted_at IS NULL`)
-        .bind(appId)
-        .first<GithubAppRow>());
-    if (app !== null) return { outcome: "ok", app };
+    const app = payload?.results[0] as GithubAppRow | undefined;
+    if (app === undefined) return { outcome: "app_row_missing_after_write" };
+    return { outcome: "ok", app };
   }
 
   const refusal = trailing?.results[0] as WriteFacts | undefined;

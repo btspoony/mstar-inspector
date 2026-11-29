@@ -1286,6 +1286,26 @@ describe("the default-App write (contract § 7.2)", () => {
     expect(storedDefaultApp(db, WS)).toBeNull();
   });
 
+  test("an App deleted right after the write still answers ok with the batch's own row", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedScopedBot(db, "app-keep", { workspaceId: WS });
+
+    // The write commits, then another request deletes the App before anything
+    // outside the batch could read it back.
+    const raced = racingD1(db, () => {}, () =>
+      db.raw.prepare("UPDATE github_apps SET deleted_at = '2026-03-01 00:00:00' WHERE id = 'app-own'").run(),
+    );
+
+    const outcome = await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" });
+
+    expect(outcome.outcome).toBe("ok");
+    expect(outcome.outcome === "ok" ? outcome.app.id : null).toBe("app-own");
+    expect(outcome.outcome === "ok" ? outcome.app.deleted_at : null).toBeNull();
+    expect(storedDefaultApp(db, WS)).toBe("app-own");
+  });
+
   test("answers workspace_not_found for a missing or retired workspace", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");
@@ -1377,11 +1397,11 @@ function factsCapturingD1(db: TestD1, afterFacts: () => void): TestD1 {
 
 /**
  * A D1 double that runs `race` once, immediately before the first `batch()` —
- * the window between a resolver's pre-read and its guarded write — and `heal`
- * once right after that batch settles: a blocker that clears the moment the
- * write is refused.
+ * the window between a resolver's pre-read and its guarded write — and `after`
+ * once that batch has settled: a blocker that clears the moment the write is
+ * refused, or a delete that lands right after the write commits.
  */
-function racingD1(db: TestD1, race: () => void, heal?: () => void): TestD1 {
+function racingD1(db: TestD1, race: () => void, after?: () => void): TestD1 {
   let raced = false;
   return {
     raw: db.raw,
@@ -1392,7 +1412,7 @@ function racingD1(db: TestD1, race: () => void, heal?: () => void): TestD1 {
         race();
       }
       const results = await db.batch(statements);
-      if (heal !== undefined) heal();
+      if (after !== undefined) after();
       return results;
     },
   } as TestD1;
