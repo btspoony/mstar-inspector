@@ -50,8 +50,11 @@ function seedProAppLimit(db: TestD1, value: string): void {
 }
 
 describe("resolveWorkspacePlan", () => {
-  test("a workspace without a subscription row resolves to the seeded free limits, with no App cap", async () => {
+  test("a workspace without a subscription row resolves the seeded free limits, with a zero App cap", async () => {
     const db = createMigratedTestD1();
+    // The catalogue column does not decide the live cap: Free is 0 even when
+    // its row is configured to allow Apps.
+    db.raw.prepare("UPDATE plans SET apps_per_workspace = 42 WHERE id = 'free'").run();
     expect(await resolveWorkspacePlan(db, "default", "saas")).toEqual({
       id: "free",
       name: "Free",
@@ -59,17 +62,14 @@ describe("resolveWorkspacePlan", () => {
       sharedBotAllowed: false,
       appsPerWorkspace: 0,
     });
-    // The catalogue column is the tier's sold cap, not the live one: Free owns
-    // no App however the catalogue was seeded.
-    expect(
-      db.raw.prepare("SELECT apps_per_workspace AS apps FROM plans WHERE id = 'free'").get(),
-    ).toEqual({ apps: 1 });
     db.raw.close();
   });
 
   test("an active pro subscription resolves the operator's default App cap, not the catalogue column", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, "default", "pro");
+    // A configured catalogue value must not leak through: an absent setting is 5.
+    db.raw.prepare("UPDATE plans SET apps_per_workspace = 37 WHERE id = 'pro'").run();
     expect(await resolveWorkspacePlan(db, "default", "saas")).toEqual({
       id: "pro",
       name: "Pro",
@@ -77,9 +77,6 @@ describe("resolveWorkspacePlan", () => {
       sharedBotAllowed: true,
       appsPerWorkspace: 5,
     });
-    expect(
-      db.raw.prepare("SELECT apps_per_workspace AS apps FROM plans WHERE id = 'pro'").get(),
-    ).toEqual({ apps: 10 });
     db.raw.close();
   });
 
