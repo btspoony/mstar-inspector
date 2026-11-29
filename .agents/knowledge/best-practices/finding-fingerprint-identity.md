@@ -47,4 +47,4 @@ tags:
 
 - 实现：`src/store/fingerprint.ts`（纯函数、零 import）+ `artifact-store.ts` 的写入侧消费点：persist 写入时算指纹（put），apply 按指纹复用既有 finding 行 id —— 身份只在写入时生成，读取端只查 `findings.fingerprint`
 - 测试 pin 形状：`tests/store/fingerprint.test.ts`（golden 向量 `c3f136c3fe89ebbb`、REDACTED 双 finding 不等、CJK 标点）
-- QC 交互发现全文：v0.8 第二席 QC 深审 F-001
+- QC 交互发现全文：第二席 QC 深审 F-001

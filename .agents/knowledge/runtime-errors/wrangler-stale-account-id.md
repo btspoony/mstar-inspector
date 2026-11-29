@@ -39,7 +39,7 @@ The token is fine; the operation succeeds from other machines.
 
 - Error appears only on machines/shells where `CLOUDFLARE_ACCOUNT_ID` is exported.
 - The `accountTag` in the error names an account that is NOT the one owning the Worker/D1 (stale after an account migration or re-org).
-- Recurred in this repo across v0.7→v0.9 (flagged in the v0.8 retrospective: the stale value sat in env for several iterations until a pre-flight caught it).
+- Recurred in this repo across three iteration passes (hit live 2026-08-31 — `docs/deploy.md` records the account-id trap and the CI account-verification step that now guards it; the stale value sat in env for several iterations until a pre-flight caught it).
 
 ## What Didn't Work
 

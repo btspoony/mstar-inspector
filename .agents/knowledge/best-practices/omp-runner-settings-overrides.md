@@ -45,7 +45,7 @@ The natural-looking mechanisms (config file drop, env vars) silently no-op with 
 
 ## When to Apply
 
-Any `createAgentSession`-based runner needing per-agent/per-role models; any "why didn't my config.yml/PI_* env take effect" debugging on omp SDK integrations; re-verify on every SDK pin bump (recorded in v0.6 compass Risk Register).
+Any `createAgentSession`-based runner needing per-agent/per-role models; any "why didn't my config.yml/PI_* env take effect" debugging on omp SDK integrations; re-verify on every SDK pin bump.
 
 ## Examples
 

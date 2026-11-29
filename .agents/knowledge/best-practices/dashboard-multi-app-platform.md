@@ -22,9 +22,9 @@ applies_when:
   - extending the per-App configuration model to new setting kinds
 ---
 
-# Multi-App audit platform — durable data & contract summary (promoted from v0.5 spec)
+# Multi-App audit platform — durable data & contract summary
 
-> Promoted to: this doc (structured condensation of the v0.5 dashboard multi-app platform spec; the source snapshot was process-local and is not tracked). Source recorded per compound Phase 4 trace.
+> Promoted to: this doc (structured condensation of the 2026-08-29 dashboard multi-app platform spec; the source snapshot was process-local and is not tracked). Source recorded per compound Phase 4 trace.
 
 ## Context
 
