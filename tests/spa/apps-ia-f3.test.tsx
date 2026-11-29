@@ -531,10 +531,16 @@ describe("default-App selector (mounted)", () => {
   test("the write re-renders from the returned block, not the chosen row", async () => {
     const view = await mountApps(
       PRO_BOOT,
-      selectorPayload({ default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null } }),
-      // The server re-resolves to its own value (bot-1) even though bot-2 was
-      // chosen: a local echo would leave "Second App" on screen.
-      { default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null } },
+      selectorPayload({
+        apps: [
+          ...selectorPayload().apps,
+          app({ github_app_id: 103, bot_id: "bot-3", github_name: "Third App", github_slug: "third" }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null },
+      }),
+      // The server re-resolves to a third App: neither the initial bot-1 nor
+      // the chosen bot-2, so an echo of either (or an ignored answer) shows.
+      { default_app: { bot_id: "bot-3", github_app_id: 103, platform_app: null } },
     );
     try {
       expect(view.trigger()).toContain("First App");
@@ -542,10 +548,9 @@ describe("default-App selector (mounted)", () => {
       const write = view.sent.find((wire) => wire.method === "PATCH");
       expect(write?.url).toBe("/dashboard/acme/api/default-app");
       expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-2" }));
-      expect(view.trigger()).toContain("First App");
+      expect(view.trigger()).toContain("Third App");
+      expect(view.trigger()).not.toContain("First App");
       expect(view.trigger()).not.toContain("Second App");
-      // Only a consumed 200 answer sets this line, so it also rules out an
-      // ignored response.
       expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
     } finally {
       await view.unmount();
