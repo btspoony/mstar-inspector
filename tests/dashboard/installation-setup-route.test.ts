@@ -475,6 +475,42 @@ describe("GET /setup/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
+  test("the POST success carries BOTH cookies: the bind state and the intent's expiry", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const form = await formOf(db, "alice", SECOND);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
+
+    const cookies = started.headers.getSetCookie();
+    // Two headers: minting the bind state must not swallow the expiry...
+    expect(cookies.filter((value) => value.startsWith(`${BIND_COOKIE}=`))).toHaveLength(1);
+    const expire = cookies.filter((value) => value.startsWith(`${INTENT_COOKIE}=`));
+    expect(expire).toHaveLength(1);
+    // ...and the intent one really expires, so the form is not replayable.
+    expect(expire[0]).toContain("Max-Age=0");
+    expect(cookies).toHaveLength(2);
+
+    // Replaying the same form after the intent is gone is refused: the browser
+    // dropped the cookie, so only the hidden token remains.
+    const replay = await worker.fetch(
+      new Request(`https://worker.local/setup/${APP}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}`,
+        },
+        body: new URLSearchParams({
+          installation_id: form.installationId,
+          workspace: SECOND,
+          intent: form.intent,
+        }).toString(),
+      }),
+      makeEnv(db),
+    );
+    expect(replay.status).toBe(403);
+    expect(replay.headers.get("Location")).toBeNull();
+  });
+
   test("a multi-candidate POST is refused for a workspace that is not an eligible candidate", async () => {
     const db = await world({ scope: "shared", second: true });
     const before = written(db);

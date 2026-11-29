@@ -5445,8 +5445,10 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
   }
 
-  // The intent is single-use: drop the cookie as the step-up starts.
-  c.header("Set-Cookie", expireCookie(SETUP_INTENT_COOKIE));
+  // The intent is single-use: the step-up starts and the confirmation form must
+  // not stay replayable. `mintBindState` WRITES the bind cookie with
+  // `c.header(...)`, so the expiry has to be APPENDED after it — appending first
+  // would be replaced.
   const { authorizeUrl } = await mintBindState(c, secrets, {
     login: session.login,
     workspaceId: chosen.id,
@@ -5454,6 +5456,7 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     app,
     installationId,
   });
+  c.header("Set-Cookie", expireCookie(SETUP_INTENT_COOKIE), { append: true });
   return c.redirect(authorizeUrl, 302);
 }
 
