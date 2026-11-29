@@ -16,6 +16,7 @@ tags:
   - category-mapping
   - catalog-completeness
   - audit-technique
+last_updated: 2026-11-29
 ---
 
 # A passing schema check is not corpus conformance
@@ -105,3 +106,17 @@ done | awk '$1 != $2'
 # 3. documents with no catalog row (reports every violation, not just the first)
 mstar compound validate .agents/knowledge/<category>/<slug>.md --knowledge-dir .agents/knowledge
 ```
+
+## The acceptance criterion has the same defect as the validator
+
+The round that removed the undeclared keys and the local citations (2026-11-29) stated its acceptance as two properties — "every frontmatter key is a schema key", "no tracked prose cites a local identifier" — and then executed each as a list: the 37 documents carrying `topic:`, six enumerated citation sites. Three independent review seats and five fix waves passed before the corpus met the property. That gap is the same one this document describes one level down, and it is worth separating from the validator question:
+
+1. **A property-shaped criterion needs a property-shaped first probe.** The task named `topic`, so the implementer ran `grep -rl '^topic:'` and found exactly the 37 documents the task already knew about. The criterion said "declares only schema keys". The key census in "The audit the checker does not run" above answers that in one pass over the same corpus; run once, it reports the declared set plus seven undeclared names — `title`, `source`, `status`, `verified`, `created_at`, `iteration`, `description` — at 34 sites across nine documents. A prose grep can only confirm the shape its pattern names; a key census enumerates the domain of the claim.
+
+2. **A negative grep finds only what its author thought of.** The citation probe was a single alternation over bare `plan`/`iteration` numbers and reported zero. Five shapes passed it without a match: a quoted plan title, a workflow number inside full-width parentheses, a symbolic plan-directory pointer, a feature-branch name carrying its numeric prefix, and a two-digit residual label. Worse, the pattern had been copied from the task's own examples into the verification row of the acceptance table, so the check was structurally unable to fail — it was the list asserting the list. The repair is a family of wider probes with each hit judged rather than assumed: case-insensitive, tolerant of whitespace and punctuation, plus separate probes for quoted titles, branch-name prefixes, directory segments, residual labels, and zero-padded three-digit tokens. `0024` as a migration number and `0.3.5` as a version are ordinary text; a residual label is not.
+
+3. **The validator's green is not evidence about parseability.** `mstar compound validate` extracts frontmatter fields and compares them against each other; loading the block as YAML is not part of the check, so a document whose fence does not parse at all can still answer `ok:true`. One document carried a `>` blockquote inside its frontmatter fence, and the per-document sweep returned `105 pass / 0 fail` for it on every run — including the run that closed the round. Parse the fence as a separate assertion: load every block with a real YAML parser and treat the first exception as a failure. Field agreement and parseability are two checks, and only one of them was ever being run.
+
+4. **The wave count is the cost of not probing the property first.** Each fix wave closed exactly the sites it named, and the next probe found the next shape: five identifier sites in the first fix, seven in the second, then two, then three, then one — five commits to reach eighteen sites beyond the six the task list enumerated. The implementing pass was not careless; it was faithful to a criterion that described a property with a list. A property probed as a property converges in one pass, because the probe's output is the full set of offenders rather than the intersection of the offenders with the author's memory.
+
+The practice that follows: write the criterion as the property ("the key set is a subset of the declared set", "every citation resolves at the commit"), then write the probe that enumerates the property's whole domain — every key over every fence, every fence through a YAML loader, every identifier family as its own pattern — and let the raw counts and the unjudged hit list be the evidence. When a verification row and the task description quote the same pattern, the gate is closed.
