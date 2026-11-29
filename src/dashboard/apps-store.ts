@@ -1204,60 +1204,56 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
-      // One batch, four statements: the App row's own guarded update decides the
-      // outcome; bot, targets and the dangling `default_app_id` follow only when
-      // THIS batch stamped the App. Every follower is gated on the batch's own
-      // `now` stamp, never on `changes()` (an App without a bot row would skip
-      // its targets) and never on `deleted_at IS NOT NULL` (an App already
-      // deleted by an earlier request would mutate rows for a refused delete).
-      // Seconds precision: the column's existing shape (`datetime('now')`), so a
-      // batch stamp stays comparable with rows earlier writers stamped.
-      const now = (await readClock(db)).slice(0, 19);
-      const [appResult] = await db.batch([
-        db
-          .prepare(
-            `UPDATE github_apps SET deleted_at = ?2, updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL
-               AND NOT ${officialDefaultAppConditionSql("?1")}
-               AND NOT ${lastVisibleAppConditionSql("?1")}`,
-          )
-          .bind(id, now),
-        db
-          .prepare(
-            `UPDATE review_bots SET deleted_at = ?2, updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL
-               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at = ?2)`,
-          )
-          .bind(id, now),
-        db
-          .prepare(
-            `UPDATE review_targets SET deleted_at = ?2, updated_at = ?2
-             WHERE app_id = ?1 AND deleted_at IS NULL
-               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at = ?2)`,
-          )
-          .bind(id, now),
-        db
-          .prepare(
-            `UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1
-               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at = ?2)`,
-          )
-          .bind(id, now),
-      ]);
-      if ((appResult?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
-
-      // Zero changes: one read names the reason, in refusal precedence order.
-      const facts = await db
+      // Two phases, because a single batch cannot prove "THIS call deleted it":
+      // a stamp is not unique, and `changes()` cannot gate a later statement.
+      // Phase A is the whole decision in one guarded statement; zero changes
+      // classify from persisted state and write NOTHING else. Phase B runs only
+      // for a one-change A, and its statements name this App alone — safe even
+      // though the App is already deleted, since nothing can re-create it.
+      const appUpdate = await db
         .prepare(
-          `SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
-                  ${officialDefaultAppConditionSql("?1")} AS official_default,
-                  ${lastVisibleAppConditionSql("?1")} AS last_app`,
+          `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ?1 AND deleted_at IS NULL
+             AND NOT ${officialDefaultAppConditionSql("?1")}
+             AND NOT ${lastVisibleAppConditionSql("?1")}`,
         )
         .bind(id)
-        .first<{ live: number; official_default: number; last_app: number }>();
-      if (facts === null || facts.live !== 1) return { outcome: "not_found" };
-      if (facts.official_default === 1) return { outcome: "official_default_app" };
-      if (facts.last_app === 1) return { outcome: "last_app" };
-      return { outcome: "not_found" };
+        .run();
+      if (appUpdate.meta.changes === 0) {
+        const facts = await db
+          .prepare(
+            `SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
+                    ${officialDefaultAppConditionSql("?1")} AS official_default,
+                    ${lastVisibleAppConditionSql("?1")} AS last_app`,
+          )
+          .bind(id)
+          .first<{ live: number; official_default: number; last_app: number }>();
+        if (facts === null || facts.live !== 1) return { outcome: "not_found" };
+        if (facts.official_default === 1) return { outcome: "official_default_app" };
+        if (facts.last_app === 1) return { outcome: "last_app" };
+        return { outcome: "not_found" };
+      }
+
+      // Neither cascade is gated on the bot row: an App without a bot still
+      // must take its targets with it.
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL`,
+          )
+          .bind(id),
+        db
+          .prepare(
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE app_id = ?1 AND deleted_at IS NULL`,
+          )
+          .bind(id),
+        db
+          .prepare(`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1`)
+          .bind(id),
+      ]);
+      return { outcome: "deleted" };
     },
 
     async touchLastWebhook(id: string): Promise<void> {

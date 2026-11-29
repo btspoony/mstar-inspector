@@ -660,18 +660,37 @@ describe("App delete and unshare guards (route mapping)", () => {
     });
   });
 
-  test("a second delete of an App an earlier request already soft-deleted is the unknown-App 404", async () => {
+  test("a delete whose App disappears between the route's lookup and the store's update is the unknown-App 404", async () => {
     const { db, env } = await guardWorld([
-      { rowId: "app-stale", githubAppId: 7306 },
-      { rowId: "app-stale-keeper", githubAppId: 7307 },
+      { rowId: "app-raced", githubAppId: 7306 },
+      { rowId: "app-raced-keeper", githubAppId: 7307 },
     ]);
-    // The App row is gone; the store's own lookup still reaches it, so the
-    // refusal comes from `softDeleteApp`'s `not_found`, not from the route gate.
-    db.raw
-      .prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-stale'")
-      .run();
+    // The scoped lookup the route makes still sees the App; another request
+    // deletes it before the store's own UPDATE runs. The wrapper fires on the
+    // delete UPDATE itself, so the race is deterministic.
+    let raced = false;
+    const racing = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== "prepare") return Reflect.get(target, prop, receiver);
+        return (query: string) => {
+          if (!raced && query.startsWith("UPDATE github_apps SET deleted_at")) {
+            raced = true;
+            db.raw
+              .prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-raced'")
+              .run();
+          }
+          return target.prepare(query);
+        };
+      },
+    }) as TestD1;
 
-    const res = await postJson("/dashboard/default/apps/7306/delete", "POST", {}, env);
+    const res = await postJson(
+      "/dashboard/default/apps/7306/delete",
+      "POST",
+      {},
+      makeEnv(racing),
+    );
+    expect(raced).toBe(true);
     expect(res.status).toBe(404);
     expect(await res.text()).toBe("unknown app");
   });
