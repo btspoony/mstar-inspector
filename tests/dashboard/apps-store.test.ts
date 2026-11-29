@@ -13,6 +13,7 @@ import {
 } from "../../src/dashboard/apps-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import { setOfficialWorkspace } from "../../src/dashboard/runtime-config-store";
+import type { D1StatementLike } from "../../src/store/types";
 import type { TestD1 } from "../store/helpers";
 
 const WS = "default";
@@ -1248,6 +1249,25 @@ describe("the default-App write (contract § 7.2)", () => {
     expect(await resolvePlatformApp(db)).toBeNull();
   });
 
+  test("a visibility change after the facts read cannot turn into official_app_not_owned", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedWorkspace(db, "ws-owner");
+    seedScopedBot(db, "app-foreign", { workspaceId: "ws-owner", scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, WS);
+
+    // At the facts read the official workspace is neither the owner nor able to
+    // see the App; the install relation lands right after it, so a later
+    // visible-set read would find the App. Official and visible never held
+    // together, so the refusal must stay `app_not_visible`.
+    const raced = factsCapturingD1(db, () => installState(db, "app-foreign", WS));
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-foreign", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
   test("answers workspace_not_found for a missing or retired workspace", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");
@@ -1305,6 +1325,37 @@ describe("the platform App (contract § 7.2)", () => {
   });
 });
 
+
+/**
+ * A D1 double that runs `afterFacts` once, immediately after the default-App
+ * facts row comes back — the window between the snapshot the refusals are read
+ * from and the visible-set read that follows it.
+ */
+function factsCapturingD1(db: TestD1, afterFacts: () => void): TestD1 {
+  let captured = false;
+  const intercept = (statement: D1StatementLike): D1StatementLike =>
+    ({
+      bind: (...values: unknown[]) => intercept(statement.bind(...values)),
+      first: async <T>() => {
+        const row = await statement.first<T>();
+        if (!captured) {
+          captured = true;
+          afterFacts();
+        }
+        return row;
+      },
+      all: <T>() => statement.all<T>(),
+      run: <T>() => statement.run<T>(),
+    });
+  return {
+    raw: db.raw,
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      return query.includes("AS plan_open") ? intercept(statement) : statement;
+    },
+    batch: (statements) => db.batch(statements),
+  } as TestD1;
+}
 
 /**
  * A D1 double that runs `race` once, immediately before the first `batch()` —
@@ -1482,7 +1533,7 @@ function platformRowCapturingD1(
   let reads = 0;
   const intercept = (statement: Prepared): Prepared =>
     ({
-      bind: (...values: unknown[]) => intercept(statement.bind(...values) as Prepared),
+      bind: (...values: unknown[]) => intercept(statement.bind(...values)),
       first: async <T>() => {
         const row = await statement.first<T>();
         reads += 1;

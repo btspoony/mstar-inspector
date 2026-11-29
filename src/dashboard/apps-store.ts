@@ -1245,7 +1245,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       // precedence order. Its facts came from inside the refusing batch, so a
       // later write cannot turn a live App into `not_found`.
       const facts = results[4]?.results[0] as
-        | { live: number; official_default: number; last_app: number }
+        | { live: number; official_default: number }
         | undefined;
       if (facts === undefined || facts.live !== 1) return { outcome: "not_found" };
       if (facts.official_default === 1) return { outcome: "official_default_app" };
@@ -2320,14 +2320,15 @@ const appDeletableConditionSql = (appRef: string) => `EXISTS (
               AND NOT ${lastVisibleAppConditionSql(appRef)})`;
 
 /**
- * The zero-change classification, read as the batch's LAST statement: one row
- * of the facts the refusals are made of, taken inside the transaction that
- * refused, so no later write can rewrite the reason.
+ * The zero-change classification, read as the batch's LAST statement: the
+ * liveness and official-default facts a refusal is made of, taken inside the
+ * transaction that refused, so no later write can rewrite the reason. Only the
+ * facts the classifier reads are selected — the last-App veto is answered by
+ * the stamp changing no row while these two are clear.
  */
 const DELETE_APP_FACTS_SQL = `
   SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
-         ${officialDefaultAppConditionSql("?1")} AS official_default,
-         ${lastVisibleAppConditionSql("?1")} AS last_app`;
+         ${officialDefaultAppConditionSql("?1")} AS official_default`;
 
 /**
  * The App delete's outcome. Refusals are VALUES, not thrown strings: the route
@@ -2988,15 +2989,15 @@ export async function resolveDefaultApp(
 }
 
 /**
- * Choose the default App. Refusals are read first because each names its own
- * reason, and the write carries the SAME conditions inside its UPDATE: the
- * workspace may lose the App, lose its paid plan, have the App unshared or
- * un-owned, between the read and the write, and only the guarded statement can
- * notice. The batch's trailing statement then re-reads those facts INSIDE the
- * same transaction and classifies a zero-change result in the documented
- * precedence — plan, visibility, share, ownership — so a write that lands
- * after the batch cannot rewrite the reason, and `workspace_not_found` stays
- * reserved for a workspace that was genuinely absent when it refused.
+ * Choose the default App. Every refusal before the write is read from ONE
+ * facts row — liveness, plan gate, visibility, share and ownership — so no
+ * reason is assembled from two snapshots: an official designation or an install
+ * relation that lands between two reads would otherwise claim an ownership
+ * problem for an App the workspace could not see. The guarded UPDATE then
+ * states those same facts as conditions, and the batch's trailing statement
+ * re-reads them INSIDE the transaction that refused, so a later write cannot
+ * rewrite the reason either. `workspace_not_found` stays reserved for a
+ * workspace that was genuinely absent when it refused.
  */
 export async function setDefaultApp(
   db: AppsStoreD1,
@@ -3010,13 +3011,15 @@ export async function setDefaultApp(
 
   const facts = await factsStatement().first<WriteFacts>();
   if (facts === null) return { outcome: "workspace_not_found" };
-  const plan = await resolveWorkspacePlan(db, workspaceId, mode);
-  if (isFreeTierPlan(plan.id)) return { outcome: "plan_default_app_fixed" };
-
-  const app = (await visibleApps(db, workspaceId)).find((candidate) => candidate.id === appId);
-  if (app === undefined) return { outcome: "app_not_visible" };
+  if (facts.plan_open !== 1) return { outcome: "plan_default_app_fixed" };
+  if (facts.visible !== 1) return { outcome: "app_not_visible" };
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
   if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
+
+  // The row the success answer carries; the guarded write below still decides
+  // whether it may be stored.
+  const app = (await visibleApps(db, workspaceId)).find((candidate) => candidate.id === appId);
+  if (app === undefined) return { outcome: "app_not_visible" };
 
   const [write, trailing] = await db.batch([
     db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
