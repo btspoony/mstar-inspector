@@ -42,4 +42,4 @@ tags:
 
 - ❌ `Working branch: feat/<topic> (created from main; checked out in the worktree)`
 - ✅ `Working branch: feat/<topic>`（来历说明写正文）
-- 复盘记录：应用详情页反馈交付收尾 + coordination note（2026-09-19）；教训在 2026-09-20 收口时结晶。
+- 写错没有 reset 动词：2026-09-19 应用详情页反馈交付的 workflow 因头部 `Working branch` 带 prose，`complete` 分支校验拒绝、只能废弃重注册；2026-09-20 收口时把该发现前移成 prepare 之前逐字核对。
