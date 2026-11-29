@@ -2116,6 +2116,7 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(atCapBody).toContain("App limit (1)");
     expect(atCapBody).toContain("ask the operator to raise the limit");
     expect(atCapBody).not.toContain("was not created");
+    expect(atCapBody).not.toContain("was not connected");
     expect(atCapBody).not.toContain("upgrade");
     expect(appRowCount(env)).toBe(1);
 
@@ -2153,13 +2154,16 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(await startAfterFill.text()).toContain(appCapCopy(2));
   });
 
-  test("saas: the plan and cap refusal pages render the zh-CN copy", async () => {
+  test("saas: the plan and cap refusal pages render the zh-CN copy, with no phase claim", async () => {
     const free = commitEnv({ DEPLOYMENT_MODE: "saas" });
     const freeRefused = await doCommit({ env: free, holdValue: await freshHold(), locale: "zh_CN" });
     expect(freeRefused.status).toBe(403);
-    expect(await freeRefused.text()).toContain(
+    const freeBody = await freeRefused.text();
+    expect(freeBody).toContain(
       "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
     );
+    // `toContain` alone would accept the old "未创建该 App — " prefix.
+    expect(freeBody).not.toContain("未创建该 App");
 
     const capped = commitEnv({ DEPLOYMENT_MODE: "saas" });
     seedPro(capped);
@@ -2167,9 +2171,11 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     await seedApps(capped, 1);
     const capRefused = await doCommit({ env: capped, holdValue: await freshHold(), locale: "zh_CN" });
     expect(capRefused.status).toBe(409);
-    expect(await capRefused.text()).toContain(
+    const capBody = await capRefused.text();
+    expect(capBody).toContain(
       "此工作区的应用数量已达上限（1 个），请删除一个应用或联系运营方调整上限。",
     );
+    expect(capBody).not.toContain("未创建该 App");
   });
 
   test("saas: the free refusal lands before encryption and before the workspace floor read", async () => {
