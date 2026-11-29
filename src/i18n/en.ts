@@ -613,6 +613,9 @@ export const en = {
       officialNotShared:
         "The platform App must be an App the official workspace owns and shares.",
       invalid: "Choose an App to use by default.",
+      label: "Default App for new repositories.",
+      saved: "Saved.",
+      saveFailed: "Could not save the default App. Try again.",
     },
     appId: "App id {id}",
     by: "by {login}",

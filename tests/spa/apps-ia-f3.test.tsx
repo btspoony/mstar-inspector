@@ -10,10 +10,13 @@
  *     effective; a shared bot's stored multiplier shows through.
  */
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { Window as DomWindow } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
-import { AppsView } from "../../src/spa/pages/AppsPage";
+import { AppsPage, AppsView, type DefaultAppWrite } from "../../src/spa/pages/AppsPage";
+import type { SpaBoot } from "../../src/spa/boot";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { BotsView, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { usageCeilingCell } from "../../src/spa/pages/credits";
@@ -22,6 +25,7 @@ import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { SettingsPayload } from "../../src/spa/pages/data";
 import { legacyBotsTabRedirect } from "../../src/spa/routes";
 import { withLocation } from "./browser-stub";
+import { installDom } from "./dom";
 
 // --------------------------------------------------------------------- item 9
 
@@ -290,5 +294,161 @@ describe("item 13 — the shared cell helper", () => {
     expect(
       usageCeilingCell("en", null, { owned: false, quotaError: false, ceilingRp: 5000 }),
     ).toBe(t("en", "bots.monthNone"));
+  });
+});
+
+// ------------------------------------------ default-App selector (S5/S6/S9)
+
+const selectorPayload = (overrides: Partial<AppsPayload> = {}): AppsPayload => ({
+  viewer: { login: "mallory", role: "admin" },
+  apps: [
+    app({ github_app_id: 101, bot_id: "bot-1", github_name: "First App", github_slug: "first" }),
+    app({ github_app_id: 102, bot_id: "bot-2", github_name: "Second App", github_slug: "second" }),
+  ],
+  shared_bots: [],
+  shared_apps: [],
+  default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null },
+  month_plan_rp: null,
+  quota_error: false,
+  ...overrides,
+});
+
+function renderApps(payload: AppsPayload, write: Partial<DefaultAppWrite> = {}): string {
+  return withLocation("/dashboard/acme/apps", () =>
+    renderToStaticMarkup(
+      createElement(AppsView, {
+        locale: "en",
+        state: "ok",
+        payload,
+        canCreate: true,
+        unavailableReason: "",
+        tab: "installed",
+        onRetry: () => {},
+        defaultApp: {
+          planFixed: false,
+          saving: false,
+          saved: false,
+          failed: false,
+          onChoose: () => {},
+          ...write,
+        },
+      }),
+    ),
+  );
+}
+
+describe("default-App selector", () => {
+  test("marks the payload's resolved default, not the first row", () => {
+    const markup = renderApps(selectorPayload());
+    expect(markup).toContain('data-slot="default-app"');
+    expect(markup).toContain('data-default-app="bot-2"');
+    expect(markup).not.toContain('data-default-app="bot-1"');
+    expect(markup).toContain(t("en", "apps.defaultApp.label"));
+  });
+
+  test("a stale stored default reads as the first visible App (D14/S9)", () => {
+    const markup = renderApps(
+      selectorPayload({ default_app: { bot_id: "bot-gone", github_app_id: 999, platform_app: null } }),
+    );
+    expect(markup).toContain('data-default-app="bot-1"');
+  });
+
+  test("Free states the fixed rule and renders no control (S5)", () => {
+    const markup = renderApps(selectorPayload(), { planFixed: true });
+    expect(markup).toContain(t("en", "apps.defaultApp.planFixed"));
+    expect(markup).not.toContain('data-slot="default-app"');
+    expect(markup).not.toContain('role="combobox"');
+  });
+
+  test("a member renders neither the control nor the Free statement", () => {
+    for (const planFixed of [false, true]) {
+      const markup = renderApps(selectorPayload({ viewer: { login: "mallory", role: "member" } }), {
+        planFixed,
+      });
+      expect(markup).not.toContain('role="combobox"');
+      expect(markup).not.toContain(t("en", "apps.defaultApp.planFixed"));
+    }
+  });
+});
+
+const PRO_BOOT: SpaBoot = {
+  locale: "en",
+  login: "mallory",
+  name: null,
+  workspaceRef: "acme",
+  memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "admin", plan: "Pro", planId: "pro" }],
+};
+
+async function pickDefaultApp(win: DomWindow, label: string): Promise<void> {
+  const trigger = win.document.querySelector('[role="combobox"]');
+  await act(async () => {
+    trigger?.dispatchEvent(
+      new win.PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerType: "mouse",
+      }),
+    );
+    trigger?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  const option = [...win.document.querySelectorAll('[role="option"]')].find(
+    (node) => node.textContent === label,
+  );
+  await act(async () => {
+    option?.dispatchEvent(
+      new win.PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerType: "mouse",
+      }),
+    );
+    option?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+}
+
+describe("default-App selector (mounted)", () => {
+  test("choosing an App PATCHes the default and renders the answer's block", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const sent: Array<{ url: string; method: string; body: string | null }> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      sent.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: typeof init?.body === "string" ? init.body : null,
+      });
+      const body = JSON.stringify(
+        init?.method === "PATCH"
+          ? { default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null } }
+          : selectorPayload(),
+      );
+      return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: PRO_BOOT })));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(
+        container.querySelector('[role="combobox"]')?.textContent ?? "",
+      ).toContain("Second App");
+
+      await pickDefaultApp(win, "First App");
+      const write = sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(container.querySelector('[data-slot="default-app"]')?.getAttribute("data-default-app")).toBe(
+        "bot-1",
+      );
+      expect(container.textContent ?? "").toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 });

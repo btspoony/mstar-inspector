@@ -1492,6 +1492,72 @@ describe("the Free add-repository face (mounted)", () => {
   });
 });
 
+describe("add-repository dialog preselect (S7)", () => {
+  test("opens on the resolved default and keeps every visible App switchable", async () => {
+    const view = await mountTargets(
+      createElement(AddRepositoryDialog, {
+        locale: "en",
+        open: true,
+        apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App", slug: "second-app" })],
+        defaultApp: { bot_id: "bot-2", github_app_id: 9402, platform_app: null },
+        locked: false,
+        existingRepoIds: new Set<number>(),
+        onAdded: () => {},
+        onClose: () => {},
+      }),
+      (wire) =>
+        wire.url.endsWith("/api/apps/9401") || wire.url.endsWith("/api/apps/9402")
+          ? settingsWith(INSTALLED)
+          : wire.url.endsWith("/installation-repositories")
+            ? listing([{ repo_id: 501, owner: "acme", name: "api" }])
+            : wireJson({}),
+    );
+    try {
+      expect(view.win.document.querySelector('[role="dialog"] [role="combobox"]')?.textContent ?? "").toContain(
+        "Second App",
+      );
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9402"))).toBe(true);
+
+      await view.pickApp("Acme Inspector");
+      expect(view.win.document.querySelector('[role="dialog"] [role="combobox"]')?.textContent ?? "").toContain(
+        "Acme Inspector",
+      );
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9401"))).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("falls back to the first row when the payload names an App no longer visible", async () => {
+    const view = await mountTargets(
+      createElement(AddRepositoryDialog, {
+        locale: "en",
+        open: true,
+        apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App", slug: "second-app" })],
+        defaultApp: { bot_id: "bot-gone", github_app_id: 9999, platform_app: null },
+        locked: false,
+        existingRepoIds: new Set<number>(),
+        onAdded: () => {},
+        onClose: () => {},
+      }),
+      (wire) =>
+        wire.url.endsWith("/api/apps/9401")
+          ? settingsWith(INSTALLED)
+          : wire.url.endsWith("/installation-repositories")
+            ? listing([{ repo_id: 501, owner: "acme", name: "api" }])
+            : wireJson({}),
+    );
+    try {
+      const trigger = view.win.document.querySelector('[role="dialog"] [role="combobox"]');
+      expect(trigger?.textContent ?? "").toContain("Acme Inspector");
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9401"))).toBe(true);
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9999"))).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
 function targetPayload(
   follow: 0 | 1,
   overrides: { review_enabled?: 0 | 1; verdictsReadable?: boolean; review_drafts?: boolean } = {},

@@ -706,10 +706,15 @@ export function AddRepositoryDialog({
 }) {
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
-  // Locked is Free's resolved default, which the resolver already pins to the
-  // platform App — the choice comes from the payload, never from the user.
+  // S7: preselect the resolved default when it is still in the loaded list, so
+  // the dialog opens on the same App the Apps page marks. Locked is Free's
+  // default, which the resolver already pins to the platform App. A stale
+  // stored default simply falls through to the first row (S9).
   const selectedApp =
-    apps.find((app) => app.app_id === (locked ? (defaultApp?.github_app_id ?? null) : pickedAppId)) ??
+    (locked
+      ? apps.find((app) => app.app_id === defaultApp?.github_app_id)
+      : apps.find((app) => app.app_id === pickedAppId) ??
+        apps.find((app) => app.app_id === defaultApp?.github_app_id)) ??
     apps[0] ??
     null;
   const appId = selectedApp === null ? "" : String(selectedApp.app_id);
