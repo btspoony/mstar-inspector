@@ -714,10 +714,14 @@ export function AddRepositoryDialog({
   const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
+  // Rows this dialog saw committed. They stay locked even when the list
+  // refresh after a partial refusal fails, so nothing committed is selectable.
+  const [landed, setLanded] = useState<ReadonlySet<number>>(new Set());
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const resetDialog = useCallback((): void => {
     setSelected(new Set());
+    setLanded(new Set());
     setNotice(null);
   }, []);
   const requestRef = useRef(0);
@@ -809,14 +813,21 @@ export function AddRepositoryDialog({
             ? "targets.addDialog.platformInstallRequired"
             : null;
       if (status >= 400) {
-        // Rows committed before the refusal stay written: refresh the list, drop
-        // them from the selection, and state the rule for the remainder.
+        // Rows committed before the refusal stay written. Lock them locally as
+        // well as through the refreshed list, so a failed refresh never leaves
+        // a committed repository selectable again; duplicates are settled too.
         if (parsed.created.length > 0) {
-          const landed = new Set(parsed.created.map((row) => row.repo_id));
-          setSelected((current) => new Set([...current].filter((id) => !landed.has(id))));
+          const landedIds = parsed.created.map((row) => row.repo_id);
+          setLanded((current) => new Set([...current, ...landedIds]));
+          const settled = new Set([...landedIds, ...parsed.duplicates.map((row) => row.repo_id)]);
+          setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
           onAdded();
           setNotice({ kind: "warn", message: t(locale, refusalKey ?? "common.saveFailed") });
           return;
+        }
+        if (parsed.duplicates.length > 0) {
+          const settled = new Set(parsed.duplicates.map((row) => row.repo_id));
+          setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
         }
         setNotice({ kind: "error", message: t(locale, refusalKey ?? "common.saveFailed") });
         return;
@@ -864,7 +875,7 @@ export function AddRepositoryDialog({
           defaultAppId={defaultApp?.github_app_id ?? null}
           installations={installations}
           repositories={repositories}
-          existingRepoIds={existingRepoIds}
+          existingRepoIds={landed.size === 0 ? existingRepoIds : new Set([...existingRepoIds, ...landed])}
           selectedRepoIds={selected}
           notice={notice}
           busy={busy}

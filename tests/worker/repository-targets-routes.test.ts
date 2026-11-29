@@ -632,7 +632,7 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "platform_app_required", created: [] });
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable", created: [], duplicates: [], refused: [{ repo_id: 801, owner: "acme", name: "api" }] });
     expect(defaultTargets(db)).toBe(0);
   });
 
@@ -664,8 +664,41 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "platform_app_not_installed", created: [] });
+    expect(await res.json()).toEqual({ error: "platform_app_not_installed", created: [], duplicates: [], refused: [{ repo_id: 801, owner: "acme", name: "api" }] });
     expect(defaultTargets(db)).toBe(0);
+  });
+
+  test("a partial refusal keeps the duplicates found before it and names the refused remainder", async () => {
+    const { db, botId } = await seededWorld({ installations: [INSTALLATION] });
+    seedSubscription(db, "pro");
+    grant([
+      { id: 555001, owner: "acme", name: "api" },
+      { id: 801, owner: "acme", name: "new" },
+    ]);
+    const upstream = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const response = await upstream(input, init);
+      db.raw
+        .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = 'default'")
+        .run();
+      return response;
+    }) as typeof fetch;
+
+    const res = await postSaas(db, "/dashboard/default/api/targets", "mallory", {
+      bot_id: botId,
+      repositories: [
+        { repo_id: 555001, owner: "acme", name: "api" },
+        { repo_id: 801, owner: "acme", name: "new" },
+      ],
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "platform_app_unavailable",
+      created: [],
+      duplicates: [{ repo_id: 555001, owner: "acme", name: "api" }],
+      refused: [{ repo_id: 801, owner: "acme", name: "new" }],
+    });
   });
 
   test("one target per selected repository, each inheriting the workspace defaults", async () => {

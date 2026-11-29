@@ -230,7 +230,7 @@ describe("create (one repository, one workspace)", () => {
     expect(targetCount(db)).toBe(1);
   });
 
-  test("a free plan refuses a non-platform App at the write, and a duplicate stays a duplicate", async () => {
+  test("a free plan with no platform App refuses as unavailable, and a duplicate stays a duplicate", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-refuse");
     const store = createTargetsStore(db);
@@ -243,7 +243,7 @@ describe("create (one repository, one workspace)", () => {
       createdBy: "octocat",
     };
 
-    expect(await store.create({ ...input, mode: "saas" })).toEqual({ outcome: "platform_app_required" });
+    expect(await store.create({ ...input, mode: "saas" })).toEqual({ outcome: "platform_app_unavailable" });
     expect(targetCount(db)).toBe(0);
 
     expect((await store.create({ ...input, mode: "self-hosted" })).outcome).toBe("created");

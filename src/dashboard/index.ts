@@ -5746,7 +5746,8 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const created: Array<{ target_id: string; repo_id: number; repo_owner: string; repo_name: string }> = [];
   const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
-  for (const repository of repositories) {
+  const refused: Array<{ repo_id: number; owner: string; name: string }> = [];
+  for (const [index, repository] of repositories.entries()) {
     const outcome = await store.create({
       workspaceId: member.scope.workspaceId,
       botId: app.id,
@@ -5767,12 +5768,15 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     }
     // The write re-checked the plan/platform rule inside its own batch: a
     // downgrade during the installation walk refuses here, not as a duplicate,
-    // and the code says which rule failed.
+    // and the code says which rule failed. Rows already created stay written,
+    // and every repository the request did not attempt is named as refused.
     if (
+      outcome.outcome === "platform_app_unavailable" ||
       outcome.outcome === "platform_app_required" ||
       outcome.outcome === "platform_app_not_installed"
     ) {
-      return c.json({ error: outcome.outcome, created }, 409);
+      refused.push(...repositories.slice(index));
+      return c.json({ error: outcome.outcome, created, duplicates, refused }, 409);
     }
     duplicates.push(repository);
   }

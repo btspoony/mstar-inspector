@@ -261,16 +261,22 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       : createBlock === "workspace"
         ? t(locale, "apps.createUnavailable.workspace")
         : t(locale, "apps.createUnavailable.role");
+  const appsRequestRef = useRef(0);
   const load = useCallback(async (): Promise<void> => {
+    const request = ++appsRequestRef.current;
+    const addressed = base;
     setApps({ kind: "loading" });
     try {
       const parsed = await loadApps(base);
+      // A late read from a previous workspace must not replace this one's list.
+      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
       setApps(
         parsed === null
           ? { kind: "error", message: t(locale, "common.loadFailed") }
           : { kind: "ok", payload: parsed },
       );
     } catch (err) {
+      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
       setApps({
         kind: "error",
         message: err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed"),

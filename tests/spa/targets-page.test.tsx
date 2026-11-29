@@ -1632,71 +1632,126 @@ describe("add-repository dialog preselect (S7)", () => {
 });
 
 describe("partial target creation (F-002/F-005)", () => {
-  test("committed rows leave the selection and the refusal states the rule for the rest", async () => {
-    const boot: SpaBoot = {
-      ...BOOT,
-      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
-    };
-    let createdOne = false;
-    let targetReads = 0;
-    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+  const proBoot: SpaBoot = {
+    ...BOOT,
+    memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+  };
+
+  const appsWire = () =>
+    wireJson({
+      viewer: { login: "mallory", role: "owner" },
+      apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+      default_app: null,
+      shared_bots: [],
+    });
+
+  const installWire = (wire: Wire) =>
+    wire.url.endsWith("/api/apps/9401")
+      ? settingsWith(INSTALLED)
+      : wire.url.endsWith("/installation-repositories")
+        ? listing([
+            { repo_id: 501, owner: "acme", name: "api" },
+            { repo_id: 502, owner: "acme", name: "web" },
+            { repo_id: 503, owner: "acme", name: "site" },
+          ])
+        : wireJson({});
+
+  const selectAll = async (
+    win: DomWindow,
+    click: (node: DomElement | null | undefined) => Promise<void>,
+  ): Promise<void> => {
+    const addButton = [...win.document.querySelectorAll("button")].find(
+      (button) => button.textContent === t("en", "targets.add"),
+    );
+    await click(addButton as unknown as DomElement | undefined);
+    await filter(win, "acme");
+    for (const box of [...win.document.querySelectorAll('[role="dialog"] input[type="checkbox"]')]) {
+      await click(box as unknown as DomElement);
+    }
+    await click(confirmButton(win));
+  };
+
+  const boxFor = (dialog: DomElement | null, label: string): HTMLInputElement | undefined =>
+    [...(dialog?.querySelectorAll('input[type="checkbox"]') ?? [])].find((node) =>
+      (node.parentElement?.textContent ?? "").includes(label),
+    ) as unknown as HTMLInputElement | undefined;
+
+  test("created, duplicate and refused rows are all preserved and rendered", async () => {
+    let afterPost = false;
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
       if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
-        createdOne = true;
+        afterPost = true;
         return wireJson(
           {
             error: "platform_app_required",
             created: [{ target_id: "t-new", repo_id: 501, repo_owner: "acme", repo_name: "api" }],
+            duplicates: [{ repo_id: 502, owner: "acme", name: "web" }],
+            refused: [{ repo_id: 503, owner: "acme", name: "site" }],
           },
           409,
         );
       }
       if (wire.url.endsWith("/api/targets")) {
-        targetReads += 1;
-        return wireJson({ targets: createdOne ? [row({ repo_id: 501, repo_name: "api" })] : [] });
-      }
-      if (wire.url.endsWith("/api/apps")) {
         return wireJson({
-          viewer: { login: "mallory", role: "owner" },
-          apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
-          default_app: null,
-          shared_bots: [],
+          targets: afterPost
+            ? [
+                row({ target_id: "t-501", repo_id: 501, repo_name: "api" }),
+                row({ target_id: "t-502", repo_id: 502, repo_name: "web" }),
+              ]
+            : [],
         });
       }
-      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
-      if (wire.url.endsWith("/installation-repositories")) {
-        return listing([
-          { repo_id: 501, owner: "acme", name: "api" },
-          { repo_id: 502, owner: "acme", name: "web" },
-        ]);
-      }
-      return wireJson({});
+      if (wire.url.endsWith("/api/apps")) return appsWire();
+      return installWire(wire);
     });
     try {
-      const addButton = [...view.win.document.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "targets.add"),
-      );
-      await view.click(addButton as unknown as DomElement | undefined);
-      await filter(view.win, "acme");
-      for (const box of [...view.win.document.querySelectorAll('[role="dialog"] input[type="checkbox"]')]) {
-        await view.click(box as unknown as DomElement);
-      }
-      await view.click(confirmButton(view.win));
-
+      await selectAll(view.win, view.click);
       const dialog = view.dialog();
       expect(dialog).not.toBeNull();
       expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
-      const boxFor = (label: string): HTMLInputElement | undefined =>
-        [...(dialog?.querySelectorAll('input[type="checkbox"]') ?? [])].find((node) =>
-          (node.parentElement?.textContent ?? "").includes(label),
-        ) as unknown as HTMLInputElement | undefined;
-      // The committed row is now an existing target: checked and locked.
-      expect(boxFor("acme/api")?.checked).toBe(true);
-      expect(boxFor("acme/api")?.disabled).toBe(true);
+      expect(boxFor(dialog, "acme/api")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/api")?.disabled).toBe(true);
+      expect(boxFor(dialog, "acme/web")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/web")?.disabled).toBe(true);
       // The refused remainder stays selected and actionable.
-      expect(boxFor("acme/web")?.checked).toBe(true);
-      expect(boxFor("acme/web")?.disabled).toBe(false);
-      // The list was refreshed after the refusal.
-      expect(targetReads).toBeGreaterThanOrEqual(2);
+      expect(boxFor(dialog, "acme/site")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/site")?.disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a failed refresh still locks committed rows and says they were added", async () => {
+    let afterPost = false;
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        afterPost = true;
+        return wireJson(
+          {
+            error: "platform_app_required",
+            created: [{ target_id: "t-new", repo_id: 501, repo_owner: "acme", repo_name: "api" }],
+            duplicates: [],
+            refused: [{ repo_id: 502, owner: "acme", name: "web" }],
+          },
+          409,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return afterPost ? wireJson({ error: "boom" }, 500) : wireJson({ targets: [] });
+      }
+      if (wire.url.endsWith("/api/apps")) return appsWire();
+      return installWire(wire);
+    });
+    try {
+      await selectAll(view.win, view.click);
+      const dialog = view.dialog();
+      expect(dialog).not.toBeNull();
+      // The refresh failed, so only the local lock can keep the row safe.
+      expect(boxFor(dialog, "acme/api")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/api")?.disabled).toBe(true);
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.alreadyAdded"));
+      expect(boxFor(dialog, "acme/web")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/web")?.disabled).toBe(false);
     } finally {
       await view.unmount();
     }

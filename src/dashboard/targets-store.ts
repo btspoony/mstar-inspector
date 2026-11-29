@@ -184,6 +184,7 @@ export type CreateTargetInput = {
 export type CreateTargetOutcome =
   | { outcome: "created"; target: ReviewTargetRow }
   | { outcome: "duplicate" }
+  | { outcome: "platform_app_unavailable" }
   | { outcome: "platform_app_required" }
   | { outcome: "platform_app_not_installed" };
 
@@ -249,6 +250,11 @@ const CREATE_TARGET_CLASSIFY_SQL = `
   SELECT (?2 = 1
           OR EXISTS (SELECT 1 FROM workspace_subscriptions s
                       WHERE s.workspace_id = ?1 AND s.status = 'active' AND s.plan_id <> 'free')) AS plan_open,
+         (EXISTS (SELECT 1 FROM review_runtime_settings rs
+                    JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
+                    JOIN github_apps pa ON pa.id = ow.default_app_id
+                   WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
+                     AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS platform_exists,
          (EXISTS (SELECT 1 FROM review_runtime_settings rs
                     JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                     JOIN github_apps pa ON pa.id = ow.default_app_id
@@ -571,13 +577,20 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         return { outcome: "created", target: row };
       }
       const facts = classify?.results?.[0] as
-        | { plan_open: number; is_platform: number; platform_installed: number; duplicate: number }
+        | {
+            plan_open: number;
+            platform_exists: number;
+            is_platform: number;
+            platform_installed: number;
+            duplicate: number;
+          }
         | undefined;
       if (facts === undefined) {
         throw new Error("targets-store: create changed no row and left no classification");
       }
       if (facts.duplicate === 1) return { outcome: "duplicate" };
       if (facts.plan_open !== 1) {
+        if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
         if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
         if (facts.platform_installed !== 1) return { outcome: "platform_app_not_installed" };
       }

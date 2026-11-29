@@ -706,3 +706,57 @@ describe("default-App write after an A→B→A switch (F6)", () => {
     }
   });
 });
+
+describe("Apps list read after a workspace switch (F-006)", () => {
+  test("a late read from the workspace left behind cannot replace the current list", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    let releaseAcme: (value: Response) => void = () => {};
+    const heldAcme = new Promise<Response>((resolve) => {
+      releaseAcme = resolve;
+    });
+    const acmePayload = selectorPayload();
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown) => {
+      return String(input).includes("/dashboard/beta/")
+        ? new Response(JSON.stringify(betaPayload), { status: 200, headers: { "Content-Type": "application/json" } })
+        : heldAcme;
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      releaseAcme(
+        new Response(JSON.stringify(acmePayload), { status: 200, headers: { "Content-Type": "application/json" } }),
+      );
+      await settle();
+      expect(trigger()).toContain("Beta App");
+      expect(trigger()).not.toContain("Second App");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});

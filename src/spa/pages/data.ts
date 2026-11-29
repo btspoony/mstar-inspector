@@ -2194,9 +2194,12 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
  * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
  */
-export function parseTargetCreate(
-  body: string,
-): { created: CreatedTarget[]; duplicates: InstallationRepositoryOption[]; error: string | null } | null {
+export function parseTargetCreate(body: string): {
+  created: CreatedTarget[];
+  duplicates: InstallationRepositoryOption[];
+  refused: InstallationRepositoryOption[];
+  error: string | null;
+} | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
@@ -2218,16 +2221,23 @@ export function parseTargetCreate(
     }
     created.push({ target_id, repo_id, repo_owner, repo_name });
   }
-  const duplicates: InstallationRepositoryOption[] = [];
-  if (Array.isArray(parsed.duplicates)) {
-    for (const value of parsed.duplicates) {
-      if (!isRecord(value)) continue;
-      const { repo_id, owner, name } = value;
+  const parseRows = (value: unknown): InstallationRepositoryOption[] => {
+    const rows: InstallationRepositoryOption[] = [];
+    if (!Array.isArray(value)) return rows;
+    for (const entry of value) {
+      if (!isRecord(entry)) continue;
+      const { repo_id, owner, name } = entry;
       if (typeof repo_id !== "number" || typeof owner !== "string" || typeof name !== "string") continue;
-      duplicates.push({ repo_id, owner, name });
+      rows.push({ repo_id, owner, name });
     }
-  }
-  return { created, duplicates, error: typeof parsed.error === "string" ? parsed.error : null };
+    return rows;
+  };
+  return {
+    created,
+    duplicates: parseRows(parsed.duplicates),
+    refused: parseRows(parsed.refused),
+    error: typeof parsed.error === "string" ? parsed.error : null,
+  };
 }
 /**
  * `POST /api/workspaces` 201 body — the new workspace's ref plus the page the
