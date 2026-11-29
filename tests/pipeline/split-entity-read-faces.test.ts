@@ -26,6 +26,9 @@ async function seededSplitWorld() {
   const db = createMigratedTestD1();
   seedBot(db, APP_ID, 8801);
   await mapAppToDefaultWorkspace(db, APP_ID);
+  // A workspace keeps at least one visible App, so the delete case needs a keeper.
+  seedBot(db, "app-readface-keep", 8802);
+  await mapAppToDefaultWorkspace(db, "app-readface-keep");
   seedTarget(db, APP_ID, { id: "target-readface", repoOwner: "acme", repoName: "widgets" });
   return db;
 }
@@ -124,7 +127,7 @@ describe("the split-schema read faces (task 3 entity conversion)", () => {
     expect(() => store.setSandboxImage(APP_ID, "no-such-image")).toThrow(/not an enabled registry entry/);
 
     // A soft-deleted bot is not writable and resolves no image.
-    await store.softDeleteApp(APP_ID);
+    expect(await store.softDeleteApp(APP_ID)).toEqual({ outcome: "deleted" });
     const bot = db.raw.query("SELECT deleted_at FROM review_bots WHERE id = ?").get(APP_ID) as {
       deleted_at: string | null;
     };

@@ -575,3 +575,141 @@ describe("Target insights read-face permission matrix", () => {
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
   });
 });
+
+describe("App delete and unshare guards (route mapping)", () => {
+  async function guardWorld(
+    apps: Array<{ rowId: string; githubAppId: number; scope?: "owned" | "shared" }>,
+    officialDefault: string | null = null,
+  ): Promise<{ db: TestD1; env: Env }> {
+    const db = createMigratedTestD1();
+    await createUser(db, { login: "octocat", role: "admin" });
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'default', id, 'owner', '2026-01-01T00:00:00.000Z' FROM users`,
+      )
+      .run();
+    for (const app of apps) {
+      const scope = app.scope ?? "owned";
+      db.raw
+        .prepare(
+          `INSERT INTO github_apps
+             (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
+              created_by, status, scope, shared_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'enc', 'enc', 'octocat', 'active', ?, ?, datetime('now'), datetime('now'))`,
+        )
+        .run(app.rowId, app.rowId, app.githubAppId, app.rowId, scope, scope === "shared" ? "2026-01-01T00:00:00.000Z" : null);
+      syncSplitPair(db);
+      db.raw.prepare("INSERT OR REPLACE INTO app_workspaces (app_id, workspace_id) VALUES (?, 'default')").run(app.rowId);
+      db.raw.prepare("UPDATE review_bots SET scope = ? WHERE id = ?").run(scope, app.rowId);
+    }
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'default', '2026-01-01T00:00:00.000Z', 'fixture')
+         ON CONFLICT(key) DO UPDATE SET value = 'default'`,
+      )
+      .run();
+    if (officialDefault !== null) {
+      db.raw.prepare("UPDATE workspaces SET default_app_id = ? WHERE id = 'default'").run(officialDefault);
+    }
+    return { db, env: makeEnv(db) };
+  }
+
+  async function postJson(path: string, method: "POST" | "PATCH", body: unknown, env: Env): Promise<Response> {
+    return worker.fetch(
+      new Request(`https://worker.local${path}`, {
+        method,
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("octocat", null, SESSION_SECRET)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      env,
+    );
+  }
+
+  test("deleting the workspace's last App is a keyed 409 and deletes nothing", async () => {
+    const { db, env } = await guardWorld([{ rowId: "app-only", githubAppId: 7301 }]);
+
+    const res = await postJson("/dashboard/default/apps/7301/delete", "POST", {}, env);
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { key: string }).toMatchObject({ key: "settings.deleteRefusedLastApp" });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-only'").get()).toEqual({
+      deleted_at: null,
+    });
+  });
+
+  test("deleting the official workspace's default App is a keyed 409", async () => {
+    const { db, env } = await guardWorld(
+      [
+        { rowId: "app-platform", githubAppId: 7302, scope: "shared" },
+        { rowId: "app-second", githubAppId: 7303 },
+      ],
+      "app-platform",
+    );
+
+    const res = await postJson("/dashboard/default/apps/7302/delete", "POST", {}, env);
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { key: string }).toMatchObject({
+      key: "settings.deleteRefusedOfficialDefault",
+    });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-platform'").get()).toEqual({
+      deleted_at: null,
+    });
+  });
+
+  test("a delete whose App disappears between the route's lookup and the store's update is the unknown-App 404", async () => {
+    const { db, env } = await guardWorld([
+      { rowId: "app-raced", githubAppId: 7306 },
+      { rowId: "app-raced-keeper", githubAppId: 7307 },
+    ]);
+    // The scoped lookup the route makes still sees the App; another request
+    // deletes it before the store's own UPDATE runs. The wrapper fires on the
+    // delete UPDATE itself, so the race is deterministic.
+    let raced = false;
+    const racing = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== "prepare") return Reflect.get(target, prop, receiver);
+        return (query: string) => {
+          if (!raced && query.startsWith("UPDATE github_apps SET deleted_at")) {
+            raced = true;
+            db.raw
+              .prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-raced'")
+              .run();
+          }
+          return target.prepare(query);
+        };
+      },
+    }) as TestD1;
+
+    const res = await postJson(
+      "/dashboard/default/apps/7306/delete",
+      "POST",
+      {},
+      makeEnv(racing),
+    );
+    expect(raced).toBe(true);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe("unknown app");
+  });
+
+  test("unsharing the official default App is a keyed 409 and writes no audit row", async () => {
+    const { db, env } = await guardWorld(
+      [
+        { rowId: "app-platform", githubAppId: 7304, scope: "shared" },
+        { rowId: "app-second", githubAppId: 7305 },
+      ],
+      "app-platform",
+    );
+
+    const res = await postJson("/dashboard/default/api/apps/7304/scope", "PATCH", { scope: "owned", confirm: true }, env);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("default App");
+    expect(db.raw.query("SELECT scope FROM github_apps WHERE id = 'app-platform'").get()).toEqual({
+      scope: "shared",
+    });
+    expect(rawCount(db, "platform_audit_events")).toBe(0);
+  });
+});

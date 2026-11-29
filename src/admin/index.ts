@@ -32,6 +32,7 @@ import {
   SEATS_SMALL_DIFF_SEATS_MIN,
   REVIEW_ATTEMPT_CAP_MIN_MS,
   RuntimeConfigError,
+  OfficialWorkspaceRefusalError,
   SWEEP_LIMITS,
   SYSTEM_CONCURRENCY_MAX,
   UnknownWorkspaceError,
@@ -641,10 +642,16 @@ async function assignOfficialWorkspace(c: AdminContext): Promise<Response> {
         workspaceId: value,
         actor: login,
         now: new Date().toISOString(),
+        // The operator console is mounted only on `saas` (`src/worker/index.ts`),
+        // so this route never runs in the unlimited `self-hosted` shape.
+        mode: "saas",
       }),
     });
   } catch (error) {
     if (error instanceof UnknownWorkspaceError) return c.json({ error: "workspace not found" }, 400);
+    if (error instanceof OfficialWorkspaceRefusalError) {
+      return c.json({ error: error.message, code: error.reason }, 409);
+    }
     throw error;
   }
 }
@@ -692,6 +699,9 @@ function assignScopeSwitch(kind: "app" | "bot") {
     }
     if (outcome.outcome === "outside_official_workspace") {
       return c.json({ error: `${noun} is outside the official workspace` }, 409);
+    }
+    if (outcome.outcome === "official_default_app") {
+      return c.json({ error: `${noun} is the official workspace's default App` }, 409);
     }
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "unsharing requires confirm: true" }, 400);
