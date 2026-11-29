@@ -4,16 +4,13 @@ date: 2026-10-29
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: app info header
 tags:
-  - github-app
   - jwt
   - webcrypto
   - fail-open
   - d1-cache
   - lazy-refresh
   - secretbox
-  - workerd
   - app-icon
   - webhook-url
 related_components:

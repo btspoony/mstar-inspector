@@ -8,8 +8,16 @@ applies_when:
   - "A failure message is persisted inside a truncated log window (a tail slice, a byte cap, a last-N-lines column)"
   - "An attribution explains which configured candidate or component did not serve, and why"
   - "A diagnostic error message can itself be arbitrarily long"
-tags: [failure-reporting, bounded-output, observability, attribution, log-tail]
-related_components: ["packages/runner/src/seat-failover-probe.ts", "packages/runner/src/runner.ts", "src/pipeline/consumer.ts"]
+tags:
+  - failure-reporting
+  - bounded-output
+  - observability
+  - attribution
+  - log-tail
+related_components:
+  - packages/runner/src/seat-failover-probe.ts
+  - packages/runner/src/runner.ts
+  - src/pipeline/consumer.ts
 ---
 
 # Bounded failure text inside a truncated log tail

@@ -2,9 +2,14 @@
 module: review harness (plan QC, per-task review, CI gates)
 date: 2026-11-11
 problem_type: best_practice
-category: workflow-patterns
+category: best-practices
 severity: medium
-tags: [plan-qc, task-review, ci-gate, review-scope, cross-task-contract]
+tags:
+  - plan-qc
+  - task-review
+  - ci-gate
+  - review-scope
+  - cross-task-contract
 applies_when:
   - "Composing a plan whose tasks each carry their own acceptance checklist"
   - "Deciding whether per-task reviews are enough before a merge"

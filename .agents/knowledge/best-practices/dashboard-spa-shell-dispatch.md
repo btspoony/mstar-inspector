@@ -5,9 +5,20 @@ last_updated: 2026-11-14
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dashboard shell & i18n
-tags: [spa, vite, assets, i18n, open-redirect, per-app, review-enabled]
-related_components: [src/worker/spa-dispatch.ts, src/worker/redirects.ts, src/i18n/, src/dashboard/provider-verify.ts, github_apps.review_enabled]
+tags:
+  - spa
+  - vite
+  - assets
+  - i18n
+  - open-redirect
+  - per-app
+  - review-enabled
+related_components:
+  - src/worker/spa-dispatch.ts
+  - src/worker/redirects.ts
+  - src/i18n/
+  - src/dashboard/provider-verify.ts
+  - github_apps.review_enabled
 applies_when:
   - serving a built SPA from the existing Hono Worker without a framework router
   - adding server-resolved locale or per-request membership checks to SPA shell routes

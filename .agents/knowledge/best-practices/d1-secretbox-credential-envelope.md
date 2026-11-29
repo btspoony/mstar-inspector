@@ -4,9 +4,17 @@ date: 2026-08-29
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: dashboard multi-app
-tags: [d1, aes-gcm, secretbox, credential-storage, webcrypto, workers]
-related_components: [github_apps, app_provider_keys, manifest-hold-cookie]
+tags:
+  - d1
+  - aes-gcm
+  - secretbox
+  - credential-storage
+  - webcrypto
+  - workers
+related_components:
+  - github_apps
+  - app_provider_keys
+  - manifest-hold-cookie
 ---
 
 # AES-256-GCM credential envelope for D1-stored secrets (secretbox)

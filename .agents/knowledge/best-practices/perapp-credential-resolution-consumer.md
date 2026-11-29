@@ -4,9 +4,18 @@ date: 2026-08-29
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: dashboard multi-app
-tags: [queue-consumer, octokit, app-auth, per-app, instance-cache, comment-upsert]
-related_components: [review-job-contract, comment.ts, webhooks.ts, artifact-store]
+tags:
+  - queue-consumer
+  - octokit
+  - app-auth
+  - per-app
+  - instance-cache
+  - comment-upsert
+related_components:
+  - review-job-contract
+  - comment.ts
+  - webhooks.ts
+  - artifact-store
 ---
 
 # Per-App credential resolution in a single queue consumer

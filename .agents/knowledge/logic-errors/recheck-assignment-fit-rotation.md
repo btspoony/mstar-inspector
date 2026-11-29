@@ -3,7 +3,7 @@ module: review-pipeline
 date: 2026-11-14
 last_updated: 2026-11-14
 problem_type: logic_error
-category: best-practices
+category: logic-errors
 severity: high
 plan_id: recheck-adaptive-fit
 symptoms:
