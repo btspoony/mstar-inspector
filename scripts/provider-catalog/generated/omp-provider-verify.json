@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.2.1",
-    "extracted": "2026-11-26",
+    "version": "19.3.0",
+    "extracted": "2026-11-29",
     "upstream": [
       "src/compat/rules/auth/*.kdl — every `login \"api-key\"` block carrying a `validate \"models-endpoint\"` entry",
       "src/compat/rules.json — the compiled auth rules (login kind + validate entry)"
@@ -25,6 +25,10 @@
     {
       "id": "aiand",
       "url": "https://api.aiand.com/v1/models"
+    },
+    {
+      "id": "arkanecloud",
+      "url": "https://console.arkanecloud.com/api/v2/models"
     },
     {
       "id": "baseten",
@@ -99,6 +103,10 @@
     {
       "id": "nanogpt",
       "url": "https://nano-gpt.com/api/v1/models"
+    },
+    {
+      "id": "refuseless",
+      "url": "https://api.refuseless.com/v1/models"
     },
     {
       "id": "sakana",

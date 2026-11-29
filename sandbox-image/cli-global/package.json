@@ -1,5 +1,5 @@
 {
   "dependencies": {
-    "@mstar-harness/cli": "4.9.0"
+    "@mstar-harness/cli": "5.0.0"
   }
 }
