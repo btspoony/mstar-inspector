@@ -6,6 +6,33 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-29
+
+### Added
+
+- **Checks 页的 Re-run 现在会真正触发审查。** `check_run.rerequested` 按该 run 自己的 head
+  走一次审查，而不是被静默忽略；投递的 PR 身份来自该 run id 对应的 `review_checks` 行（fork
+  PR 的 payload 不带 `pull_requests`），并新建一个 check run（GitHub 不会重新排队已结束的
+  run），同时受与其他触发相同的暂停 / 审查开关 / 权益门禁约束。持有 `checks: write` 的 App
+  本已自动订阅，无需改设置。
+- **rerun 审查 PR 的当前 head。** 重跑已被超越的提交没有意义，因此入队 head 取
+  pull_requests 水印记录，检出跟随 PR ref，与自动触发完全一致；PR 再次前进时审查
+  落在当前 head 上。当前 head 已存在审查时，新 check 以既有结论收敛为跳过。
+- **按 run id 去重。** KV 声明新增 `:rerun:{check_run_id}` 维度，rerun 的声明不会与同一
+  head 上普通触发的声明相撞；同一 Re-run 事件的 GitHub 重投另有 delivery id 去重，
+  只入队一次；普通触发的键保持逐字节不变，`reviews.id` 仍是严格五段式。
+
+### Changed
+
+- **harness 升至 5.0.0，omp SDK 升至 19.3.0**：根目录与 `packages/runner` 的 `@mstar-harness/engine` 从 4.9.0 升到 5.0.0（根目录保留 caret，runner 仍精确 pin），`@oh-my-pi/pi-coding-agent` 从 19.2.1 升到 19.3.0，两个 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.3.0 副本。沙箱镜像 CLI pin、`HARNESS_VERSION` 与镜像 clone ref 同步到 5.0.0 / `69aa8ab2783789442e5b5dc1d2b83e044c4a7cfa`（tag v5.0.0 解引用）。harness 5.0.0 声明的破坏性变更（协作状态迁出 execution store）未被本仓库的 engine 审查类型、校验器或 runner 使用；19.3.0 声明的破坏性变更（bash/eval 的 `cwd`、斜杠命令开关、snapcompact 布局、`providers.fetch`、logout 的 `disconnect`、自动导入其他 agent 配置、Moonshot/Kimi 环境变量名，以及 `display.toolActivity`）也未被 session 选项或 review runner 使用，因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.3.0 按既有 models.dev 输入重新提取了 vendored provider-catalog 快照，并纳入该包带来的词汇更新（含 `kimi-code-global`）。同一提交中刷新了 `# image-inputs:` 指纹，因为 `packages/runner/package.json` 及其 lock 是镜像输入。
+- **omp SDK 升至 19.2.1（根与 runner）**：根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 均从 `19.2.0` 升到 `19.2.1`，两个 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.2.1 副本。harness engine、CLI 与镜像 ref 仍停留在 4.9.0。19.2.1 声明的破坏性变更（coding-agent 包移除了若干内部 utility 导出）未被本仓库的 session 选项或 review runner 使用，因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.2.1 重新提取了 vendored provider-catalog 快照；提供方与模型词汇未变，仅记录的源版本与提取日期更新。同一提交中刷新了 `# image-inputs:` 指纹，因为 `packages/runner/package.json` 及其 lock 是镜像输入。
+- **额度版本行现在可以展开查看已发布的数值。** 运营端额度版本页面上每个版本行现在是一个切换
+  按钮：激活后在该行下方渲染一个详情行，列出级别权重（快速 / 标准 / 深度）、每额度 RP，以及
+  每个套餐的月度上限，空值上限以"无上限"呈现而不是打印 `null`，版本未覆盖的套餐则以
+  "此版本不覆盖"呈现——两者不再混为一读。再次激活即收起，激活另一个版本的切换则移动
+  详情行。此前表格只显示序号、区间与状态——版本实际发布的数值只能在创建表单的预填值中
+  看到。
+
 ## [1.1.1] - 2026-11-24
 
 ### Changed
