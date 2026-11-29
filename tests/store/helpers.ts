@@ -131,11 +131,11 @@ export function splitSqlStatements(script: string): string[] {
  * Apply one migration script the way D1 does: statement by statement, the
  * first failure aborting the migration.
  *
- * `Database.exec` runs the whole string as one script, and on bun 1.4.0 —
- * the version CI pins — a statement that fails inside a multi-statement string
- * is silently SKIPPED while the rest of the script still runs (1.4.4 throws).
- * A guard that exists to fail a migration would then pass on CI and fail
- * everywhere else, and a fixture would silently come up half-migrated.
+ * `Database.exec` runs the whole string as one script, and before bun 1.4.4 a
+ * statement that fails inside a multi-statement string was silently SKIPPED
+ * while the rest of the script still ran. A guard that exists to fail a
+ * migration would then pass on that runtime and fail everywhere else, and a
+ * fixture would silently come up half-migrated.
  */
 export function execMigrationScript(db: Database, script: string): void {
   for (const statement of splitSqlStatements(script)) db.run(statement);
