@@ -796,8 +796,29 @@ export function AddRepositoryDialog({
         })),
       });
       const parsed = parseTargetCreate(body);
-      if (status >= 400 || parsed === null) {
+      if (parsed === null) {
         setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+        return;
+      }
+      // The plan/platform refusal is the rule the dialog already states; the
+      // plain server code is never rendered as prose.
+      const refusalKey =
+        parsed.error === "platform_app_required"
+          ? "targets.addDialog.platformFixed"
+          : parsed.error === "platform_app_not_installed"
+            ? "targets.addDialog.platformInstallRequired"
+            : null;
+      if (status >= 400) {
+        // Rows committed before the refusal stay written: refresh the list, drop
+        // them from the selection, and state the rule for the remainder.
+        if (parsed.created.length > 0) {
+          const landed = new Set(parsed.created.map((row) => row.repo_id));
+          setSelected((current) => new Set([...current].filter((id) => !landed.has(id))));
+          onAdded();
+          setNotice({ kind: "warn", message: t(locale, refusalKey ?? "common.saveFailed") });
+          return;
+        }
+        setNotice({ kind: "error", message: t(locale, refusalKey ?? "common.saveFailed") });
         return;
       }
       setSelected(new Set(parsed.duplicates.map((repository) => repository.repo_id)));

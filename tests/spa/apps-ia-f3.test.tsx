@@ -632,3 +632,77 @@ describe("default-App write across a workspace switch (F6)", () => {
     }
   });
 });
+
+describe("default-App write after an A→B→A switch (F6)", () => {
+  test("a stale A response that arrives last cannot overwrite the newer A save", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const pendingWrites: Array<(value: Response) => void> = [];
+    const acmePayload = selectorPayload();
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        return await new Promise<Response>((resolve) => pendingWrites.push(resolve));
+      }
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    const answer = (botId: string, githubAppId: number): Response =>
+      new Response(JSON.stringify({ default_app: { bot_id: botId, github_app_id: githubAppId, platform_app: null } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Second App");
+
+      // First A save; its answer is held.
+      await pickDefaultApp(win, "First App");
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      win.history.pushState(null, "", "/dashboard/acme/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Second App");
+
+      // Second A save; its answer lands first, then the older one lands last.
+      await pickDefaultApp(win, "First App");
+      pendingWrites[1]?.(answer("bot-1", 101));
+      await settle();
+      expect(trigger()).toContain("First App");
+
+      pendingWrites[0]?.(answer("bot-2", 102));
+      await settle();
+      expect(trigger()).toContain("First App");
+      expect(trigger()).not.toContain("Second App");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -281,20 +281,24 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     void load();
   }, [load]);
   const [defaultWrite, setDefaultWrite] = useState({ saving: false, saved: false, failed: false });
+  // Monotonic request id: only the LATEST default-App write may render. A base
+  // comparison alone cannot reject an A→B→A response that lands after a newer
+  // A write (both were addressed to A).
+  const defaultAppRequestRef = useRef(0);
   // A switch re-addresses the page: the previous workspace's feedback is not
-  // this workspace's state.
+  // this workspace's state, and any answer already in flight is stale.
   useEffect(() => {
+    defaultAppRequestRef.current += 1;
     setDefaultWrite({ saving: false, saved: false, failed: false });
   }, [base]);
   const chooseDefaultApp = useCallback(
     async (botId: string): Promise<void> => {
+      const request = ++defaultAppRequestRef.current;
       setDefaultWrite({ saving: true, saved: false, failed: false });
+      const current = (): boolean => defaultAppRequestRef.current === request && apiBase() === base;
       try {
         const answer = await saveDefaultApp(base, botId);
-        // The answer belongs to the workspace this call was made for. After a
-        // pushState switch it must not overwrite the current workspace's value
-        // or feedback.
-        if (apiBase() !== base) return;
+        if (!current()) return;
         const resolvedDefault = answer.status === 200 ? readDefaultAppAnswer(answer.body) : null;
         if (resolvedDefault === null) {
           setDefaultWrite({ saving: false, saved: false, failed: true });
@@ -309,7 +313,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         );
         setDefaultWrite({ saving: false, saved: true, failed: false });
       } catch {
-        if (apiBase() !== base) return;
+        if (!current()) return;
         setDefaultWrite({ saving: false, saved: false, failed: true });
       }
     },

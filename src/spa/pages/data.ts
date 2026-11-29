@@ -2196,7 +2196,7 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
  */
 export function parseTargetCreate(
   body: string,
-): { created: CreatedTarget[]; duplicates: InstallationRepositoryOption[] } | null {
+): { created: CreatedTarget[]; duplicates: InstallationRepositoryOption[]; error: string | null } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
@@ -2227,7 +2227,7 @@ export function parseTargetCreate(
       duplicates.push({ repo_id, owner, name });
     }
   }
-  return { created, duplicates };
+  return { created, duplicates, error: typeof parsed.error === "string" ? parsed.error : null };
 }
 /**
  * `POST /api/workspaces` 201 body — the new workspace's ref plus the page the

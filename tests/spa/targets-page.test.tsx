@@ -1631,6 +1631,78 @@ describe("add-repository dialog preselect (S7)", () => {
   });
 });
 
+describe("partial target creation (F-002/F-005)", () => {
+  test("committed rows leave the selection and the refusal states the rule for the rest", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+    };
+    let createdOne = false;
+    let targetReads = 0;
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        createdOne = true;
+        return wireJson(
+          {
+            error: "platform_app_required",
+            created: [{ target_id: "t-new", repo_id: 501, repo_owner: "acme", repo_name: "api" }],
+          },
+          409,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        targetReads += 1;
+        return wireJson({ targets: createdOne ? [row({ repo_id: 501, repo_name: "api" })] : [] });
+      }
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+          default_app: null,
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([
+          { repo_id: 501, owner: "acme", name: "api" },
+          { repo_id: 502, owner: "acme", name: "web" },
+        ]);
+      }
+      return wireJson({});
+    });
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      await filter(view.win, "acme");
+      for (const box of [...view.win.document.querySelectorAll('[role="dialog"] input[type="checkbox"]')]) {
+        await view.click(box as unknown as DomElement);
+      }
+      await view.click(confirmButton(view.win));
+
+      const dialog = view.dialog();
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
+      const boxFor = (label: string): HTMLInputElement | undefined =>
+        [...(dialog?.querySelectorAll('input[type="checkbox"]') ?? [])].find((node) =>
+          (node.parentElement?.textContent ?? "").includes(label),
+        ) as unknown as HTMLInputElement | undefined;
+      // The committed row is now an existing target: checked and locked.
+      expect(boxFor("acme/api")?.checked).toBe(true);
+      expect(boxFor("acme/api")?.disabled).toBe(true);
+      // The refused remainder stays selected and actionable.
+      expect(boxFor("acme/web")?.checked).toBe(true);
+      expect(boxFor("acme/web")?.disabled).toBe(false);
+      // The list was refreshed after the refusal.
+      expect(targetReads).toBeGreaterThanOrEqual(2);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
 function targetPayload(
   follow: 0 | 1,
   overrides: { review_enabled?: 0 | 1; verdictsReadable?: boolean; review_drafts?: boolean } = {},

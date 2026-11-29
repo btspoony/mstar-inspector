@@ -636,6 +636,38 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     expect(defaultTargets(db)).toBe(0);
   });
 
+  test("a downgrade that also hides the platform App answers platform_app_not_installed", async () => {
+    const { db, botId } = await seededWorld({ target: false, installations: [INSTALLATION] });
+    seedSubscription(db, "pro");
+    makePlatformApp(db, botId);
+    grant([{ id: 801, owner: "acme", name: "api" }]);
+    const upstream = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const response = await upstream(input, init);
+      db.raw
+        .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = 'default'")
+        .run();
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = ?").run(botId);
+      // The chain row references the install state, so it goes first.
+      db.raw
+        .prepare("DELETE FROM app_install_bots WHERE github_app_id = ? AND workspace_id = 'default'")
+        .run(botId);
+      db.raw
+        .prepare("DELETE FROM app_installations WHERE github_app_id = ? AND workspace_id = 'default'")
+        .run(botId);
+      return response;
+    }) as typeof fetch;
+
+    const res = await postSaas(db, "/dashboard/default/api/targets", "mallory", {
+      bot_id: botId,
+      repositories: [{ repo_id: 801, owner: "acme", name: "api" }],
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_not_installed", created: [] });
+    expect(defaultTargets(db)).toBe(0);
+  });
+
   test("one target per selected repository, each inheriting the workspace defaults", async () => {
     const { db } = await seededWorld({ target: false, installations: [INSTALLATION] });
     grant([

@@ -5766,9 +5766,13 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       continue;
     }
     // The write re-checked the plan/platform rule inside its own batch: a
-    // downgrade during the installation walk refuses here, not as a duplicate.
-    if (outcome.outcome === "platform_app_required") {
-      return c.json({ error: "platform_app_required", created }, 409);
+    // downgrade during the installation walk refuses here, not as a duplicate,
+    // and the code says which rule failed.
+    if (
+      outcome.outcome === "platform_app_required" ||
+      outcome.outcome === "platform_app_not_installed"
+    ) {
+      return c.json({ error: outcome.outcome, created }, 409);
     }
     duplicates.push(repository);
   }
