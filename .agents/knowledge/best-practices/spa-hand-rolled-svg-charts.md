@@ -4,7 +4,6 @@ date: 2026-09-08
 problem_type: best_practice
 category: best-practices
 severity: low
-topic: insights charts
 tags:
   - svg
   - charts

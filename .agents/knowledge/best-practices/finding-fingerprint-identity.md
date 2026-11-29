@@ -9,7 +9,6 @@ applies_when:
   - "Designing finding/fingerprint identity across PRs or review rounds"
   - "Any identity/hash field that consumes model-controlled text"
   - "Deduplicating LLM review output stored in D1"
-topic: finding fingerprint dedup
 tags:
   - fingerprint
   - dedup

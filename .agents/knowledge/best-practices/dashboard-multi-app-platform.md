@@ -5,7 +5,6 @@ last_updated: 2026-09-18
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dashboard multi-app
 tags:
   - multi-app
   - data-model

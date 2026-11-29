@@ -6,7 +6,6 @@ description: "Pages with URL-derived state must re-derive from location via one 
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dashboard polish round 2
 source: dashboard polish round 2 (T2 task; ruling AD-1)
 status: active
 tags:

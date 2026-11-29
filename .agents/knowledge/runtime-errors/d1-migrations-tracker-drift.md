@@ -13,7 +13,6 @@ symptoms:
   - "wrangler d1 migrations apply --remote fails with duplicate column/table [code 7500]"
   - "d1_migrations rows far fewer than local migrations/ files"
   - "schema objects verifiably exist despite tracker showing them unapplied"
-topic: multi-app platform go-live
 tags:
   - cloudflare-d1
   - wrangler

@@ -10,7 +10,6 @@ applies_when:
   - "Transporting per-App provider key pools into the sandbox runner (exec env → stdin payload → in-memory store; no agent.db on disk)"
   - "Generating omp models.yml at runtime"
   - "Adding modules to the in-image runner (packages/runner/src) — import graph rules"
-topic: dashboard consolidation
 related_components:
   - "sandbox image registry (always-synthesize cutover; registry capability hosts)"
 tags:

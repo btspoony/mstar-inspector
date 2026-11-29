@@ -43,7 +43,7 @@ Exactly-once pins are acceptable only for something the product itself freezes a
 ## Evidence
 
 - The Dependabot PRs that broke on this: the allow-list moved from 45 exact-version rows to name-only, then still reddened when a devDependency bump added `lucide-react` and an SDK bump moved the whole `@oh-my-pi/*` subtree into the drift set. Name sets taken from a resolved graph inherit the graph's churn.
-- The design-system case: `tests/spa/tokens.test.ts` pinned `0.3.5` and failed against `0.4` until plan 102's follow-up made it structural.
+- The design-system case: `tests/spa/tokens.test.ts` pinned `0.3.5` and failed against `0.4` until the follow-up made the assertion structural.
 - The user's standing instruction across several PRs: CI must not follow version numbers; lock behaviour and sets, not literals.
 
 ## Check before adding an assertion

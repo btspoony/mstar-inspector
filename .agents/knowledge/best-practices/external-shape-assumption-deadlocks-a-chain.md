@@ -5,7 +5,6 @@ last_updated: 2026-11-13
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: review-thread discovery and identity matching across GitHub REST/GraphQL shapes
 applies_when:
   - "a gate compares an external API value against an identity or anchor the code assumed rather than measured"
   - "one logical entity (user, comment, row) has different field shapes on two endpoints of the same provider"

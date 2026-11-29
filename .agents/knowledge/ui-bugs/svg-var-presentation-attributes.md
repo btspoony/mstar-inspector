@@ -4,7 +4,6 @@ date: 2026-09-08
 problem_type: ui_bug
 category: ui-bugs
 severity: medium
-topic: insights charts
 tags:
   - svg
   - css-vars

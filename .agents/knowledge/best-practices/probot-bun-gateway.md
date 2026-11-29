@@ -6,7 +6,6 @@ date: 2026-08-25
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: probot gateway spike
 tags:
   - probot
   - bun

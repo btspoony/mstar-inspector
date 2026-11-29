@@ -5,7 +5,6 @@ last_updated: 2026-11-07
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: recheck seat budget and failure attribution
 tags:
   - recheck
   - sandbox

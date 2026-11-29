@@ -5,7 +5,6 @@ last_updated: 2026-08-29
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dev dashboard scaffold
 applies_when:
   - "Adding GitHub OAuth login on a Cloudflare Worker"
   - "Using __Host- cookies on workers.dev"

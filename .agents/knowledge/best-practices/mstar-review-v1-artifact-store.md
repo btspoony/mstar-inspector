@@ -4,7 +4,6 @@ date: 2026-08-28
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: review engine
 applies_when:
   - "Persisting cloud PR reviews from mstar-harness"
   - "Implementing ArtifactStore kind review on D1"

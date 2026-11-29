@@ -16,7 +16,7 @@ tags:
 
 ## Context
 
-The webhook face needs a hard request-body cap (413) before signature verification. The pre-buffer implementation trusted the client-supplied `content-length` header and called `c.req.text()` when the header was absent — chunked or lying-header requests buffered the full body before any cap applied. Registered as residual 61-R1 (2026-09-10) and closed by plan 73 (iteration 022-review-trigger-hardening, 2026-09-17).
+The webhook face needs a hard request-body cap (413) before signature verification. The pre-buffer implementation trusted the client-supplied `content-length` header and called `c.req.text()` when the header was absent — chunked or lying-header requests buffered the full body before any cap applied. Registered as residual 61-R1 (2026-09-10) and closed on 2026-09-17.
 
 ## Guidance
 
@@ -42,5 +42,5 @@ Any workerd/Hono request face that must bound body memory before parsing (webhoo
 
 ## Examples
 
-- `src/worker/index.ts` `readBodyWithinLimit` (plan 73, commit `53e529e` + fix wave `b000091`): limit+1 accumulation, early cancel, single decode; tests in `tests/worker/webhook-routing.test.ts` pin gate attribution via the warn `detail` and a `"漢"`-padded byte-exact at-limit HMAC case.
+- `src/worker/index.ts` `readBodyWithinLimit` (commit `53e529e` + fix wave `b000091`): limit+1 accumulation, early cancel, single decode; tests in `tests/worker/webhook-routing.test.ts` pin gate attribution via the warn `detail` and a `"漢"`-padded byte-exact at-limit HMAC case.
 - Post-deploy settings assertion (pattern, currently unused): `.github/workflows/deploy.yml` no longer runs one — the only check of this shape went with the retired bootstrap allowlist. If one is reintroduced, read the settings API with `--max-time 30 --connect-timeout 5` and a `jq -e '.success == true'` guard; a failed read or unparseable payload must fail the job (fail-closed) instead of being read as an observed state. wrangler's `--var NAME:VALUE` splits on the first colon only (behaviour relied on at the root `package.json` pin, which is what `bunx` resolves), so a comma-separated `PLATFORM_OPERATORS` value survives.

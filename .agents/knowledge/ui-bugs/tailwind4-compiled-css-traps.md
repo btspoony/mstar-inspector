@@ -4,7 +4,6 @@ date: 2026-09-10
 problem_type: ui_bug
 category: ui-bugs
 severity: high
-topic: design language v2
 tags:
   - tailwind-v4
   - css-first-config

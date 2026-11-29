@@ -6,7 +6,6 @@ description: "Plain-text server 400s localize via a compile-gated key inventory:
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dashboard UI/UX polish
 source: dashboard UI/UX polish (T4 task; contract amendments ratified in the same pass)
 status: active
 tags:

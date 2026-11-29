@@ -4,7 +4,6 @@ date: 2026-11-13
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: Workers Routes cutover (inspector.mstar.page)
 tags:
   - cloudflare-workers
   - workers-routes

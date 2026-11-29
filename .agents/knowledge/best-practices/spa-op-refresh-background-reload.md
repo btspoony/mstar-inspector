@@ -8,7 +8,6 @@ applies_when:
   - "Settings/dashboard SPA pages where mutations trigger a data refetch"
   - "Any SPA page with a global loading gate that swaps the whole view"
   - "Designing form flows that must survive a failed verification"
-topic: provider configuration flow
 related_components:
   - "app detail model chains (contract reused by chain/seat ops)"
   - "apps default polish (delete branch reload:false exception)"

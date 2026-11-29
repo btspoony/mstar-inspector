@@ -5,7 +5,6 @@ last_updated: 2026-11-01
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: design system app shell
 tags:
   - shadcn
   - tailwind-v4

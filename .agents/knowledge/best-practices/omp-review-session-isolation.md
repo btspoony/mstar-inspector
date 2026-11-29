@@ -4,7 +4,6 @@ date: 2026-08-25
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: omp review spike
 tags:
   - omp
   - pi-coding-agent

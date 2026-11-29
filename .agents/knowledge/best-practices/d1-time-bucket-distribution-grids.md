@@ -4,7 +4,6 @@ date: 2026-09-12
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: insights daily stacked charts
 tags:
   - d1
   - insights

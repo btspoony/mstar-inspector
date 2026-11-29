@@ -4,7 +4,6 @@ date: 2026-10-22
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: workspace tenant attribution (single read path)
 tags:
   - multi-tenant
   - workspace

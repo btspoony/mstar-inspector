@@ -8,7 +8,6 @@ severity: high
 applies_when:
   - "Sizing Cloudflare Queue consumer timeouts for sandbox review jobs"
   - "Setting EXEC/runner budgets larger than 10 minutes"
-topic: review deep-run budget
 tags:
   - cloudflare-queues
   - wall-clock

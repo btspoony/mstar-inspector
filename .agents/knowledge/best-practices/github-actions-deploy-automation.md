@@ -4,7 +4,6 @@ date: 2026-09-01
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: deploy automation
 tags:
   - github-actions
   - wrangler
