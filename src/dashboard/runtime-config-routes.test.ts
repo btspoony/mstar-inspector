@@ -285,6 +285,35 @@ function rowShape(row: { value?: unknown } | null): Parameters<typeof getProAppL
   return { prepare: () => statement } as unknown as Parameters<typeof getProAppLimit>[0];
 }
 
+/**
+ * The settings DB with the Pro-cap row read throwing: every other statement
+ * passes through, so a degraded answer is attributable to that one read. The
+ * single-key `?1` lookup is the shape the cap reader binds its key into.
+ */
+function throwingProLimitRead(db: TestD1): TestD1 {
+  return {
+    ...db,
+    prepare(query: string) {
+      const stmt = db.prepare(query);
+      if (!query.includes("FROM review_runtime_settings WHERE key = ?1")) return stmt;
+      let bound: readonly unknown[] = [];
+      const wrapped: typeof stmt = {
+        ...stmt,
+        bind(...values: unknown[]) {
+          bound = values;
+          return wrapped;
+        },
+        first<T = Record<string, unknown>>() {
+          return bound[0] === "platform.pro_app_limit"
+            ? Promise.reject(new Error("D1_ERROR: settings read failed"))
+            : stmt.first<T>();
+        },
+      };
+      return wrapped;
+    },
+  };
+}
+
 async function putConcurrency(
   db: TestD1,
   ref: string,
@@ -751,6 +780,18 @@ describe("PATCH /_internal_admin/api/runtime proAppLimit", () => {
       reason: "malformed",
     });
     expect(await getProAppLimit(rowShape(null))).toEqual({ value: 5, degraded: false });
+  });
+
+  test("a throwing settings read degrades the Pro cap to 5 and the operator read reports it", async () => {
+    const { db } = fixture();
+    const broken = throwingProLimitRead(db);
+
+    expect(await getProAppLimit(broken)).toEqual({ value: 5, degraded: true, reason: "read-failed" });
+
+    const body = (await (await runtimeApi(broken, { method: "GET" })).json()) as {
+      proAppLimit: Record<string, unknown>;
+    };
+    expect(body.proAppLimit).toEqual({ value: 5, min: 1, max: 100, degraded: true });
   });
 });
 

@@ -1455,11 +1455,24 @@ export const PRO_APP_LIMIT_MAX = 100;
 export type ProAppLimitRead = { value: number; degraded: boolean; reason?: DegradedReason };
 
 /**
+ * The one statement a platform setting read needs — `prepare().bind().first()`.
+ * Narrower than `DashboardD1` on purpose: the entitlement resolver's workspace
+ * store face satisfies it, so the cap is read there without a cast.
+ */
+type SettingReadD1 = {
+  prepare(query: string): {
+    bind(...values: unknown[]): {
+      first<T = Record<string, unknown>>(): Promise<T | null>;
+    };
+  };
+};
+
+/**
  * The Pro App cap on its own. Only an absent row is the default; an untrusted
  * stored value or a read failure answers the default with `degraded: true` and
  * never throws — an entitlement comparison must still run.
  */
-export async function getProAppLimit(db: DashboardD1): Promise<ProAppLimitRead> {
+export async function getProAppLimit(db: SettingReadD1): Promise<ProAppLimitRead> {
   try {
     const row = await db
       .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)

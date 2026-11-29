@@ -54,6 +54,7 @@ import { createSecretbox } from "../../src/dashboard/secretbox";
 import { applyMigration as applyMigrationShared, migrationNumber, migrationsAfter, syncReviewBotColumn } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { normalizePrivateKey } from "../../src/dashboard/private-key";
+import { setProAppLimit } from "../../src/dashboard/runtime-config-store";
 import { normalizePrivateKey as pipelineNormalizePrivateKey } from "../../src/pipeline/comment";
 import { LOCALE_COOKIE, t } from "../../src/i18n";
 import { SPA_BOOT_MARKER, htmlGet, withSpaAssets } from "../helpers/spa";
@@ -1780,7 +1781,8 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     key:
       | "manifest.error.workspaceFloorUnreadable"
       | "manifest.error.workspaceFloorMalformed"
-      | "manifest.error.workspaceFloorReadFailed",
+      | "manifest.error.workspaceFloorReadFailed"
+      | "manifest.error.noEncryptionKey",
   ) => t("en", key).replaceAll("'", "&#39;");
 
   async function doCommit(args: {
@@ -1803,6 +1805,18 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
         headers: { Cookie: cookies.join("; "), ...args.extraHeaders },
       }),
       args.env ?? commitEnv(),
+    );
+  }
+
+  /** One manifest-start POST as the given login — the flow's first step. */
+  async function startManifest(env: Env, login = "octocat"): Promise<Response> {
+    const session = await createSessionValue(login, null, SESSION_SECRET);
+    return worker.fetch(
+      new Request("https://worker.local/dashboard/manifest/start", {
+        method: "POST",
+        headers: { Cookie: `${SESSION_COOKIE}=${session}` },
+      }),
+      env,
     );
   }
 
@@ -2063,6 +2077,69 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     const downgradedBody = await downgraded.text();
     expect(downgradedBody).toContain(planRefusalCopy);
     expect(downgradedBody).not.toContain(appCapCopy(1));
+  });
+
+  test("saas: a free workspace cannot even start the App-creation flow", async () => {
+    const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+
+    const refused = await startManifest(env);
+
+    const body = await refused.text();
+    expect(refused.status).toBe(403);
+    expect(body).toContain(planRefusalCopy);
+    // Never handed to GitHub, and no state minted for a flow that cannot finish.
+    expect(body).not.toContain("https://github.com/settings/apps/new");
+    expect(refused.headers.getSetCookie()).toEqual([]);
+  });
+
+  test("saas: a capped workspace cannot start the flow, and a raised cap reaches the next start and commit", async () => {
+    const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+    seedPro(env);
+    storeProAppLimit(env, 1);
+    await seedApps(env, 1);
+
+    const atCap = await startManifest(env);
+    const atCapBody = await atCap.text();
+    expect(atCap.status).toBe(409);
+    expect(atCapBody).toContain(appCapCopy(1));
+    // S10: the configured limit as the WORKSPACE's cap, changeable by the operator — no ownership count, no purchase.
+    expect(atCapBody).toContain("App limit (1)");
+    expect(atCapBody).toContain("ask the operator to raise the limit");
+    expect(atCapBody).not.toContain("upgrade");
+    expect(atCap.headers.getSetCookie()).toEqual([]);
+
+    // The operator raises the cap through the audited settings write; the same
+    // instance must observe it on the NEXT attempt — no restart, no cache.
+    expect(await setProAppLimit(dbOf(env), 2, "operator")).toBe(2);
+
+    const started = await startManifest(env);
+    expect(started.status).toBe(200);
+    expect(await started.text()).toContain("https://github.com/settings/apps/new");
+    expect(
+      started.headers.getSetCookie().some((c) => c.startsWith(`${MANIFEST_STATE_COOKIE}=`)),
+    ).toBe(true);
+
+    const committed = await doCommit({ env, holdValue: await freshHold() });
+    expect(committed.status).toBe(302);
+    expect(appRowCount(env)).toBe(2);
+  });
+
+  test("saas: the free refusal lands before encryption and before the workspace floor read", async () => {
+    // Both later steps are broken on purpose: the plan rule must answer first.
+    const env = commitEnv({ DEPLOYMENT_MODE: "saas", DASHBOARD_ENCRYPTION_KEY: "not-a-valid-key" });
+    const db = dbOf(env);
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 'abc' WHERE id = 'default'").run();
+    db.raw.run("PRAGMA ignore_check_constraints = OFF");
+
+    const refused = await doCommit({ env, holdValue: await freshHold() });
+
+    expect(refused.status).toBe(403);
+    const body = await refused.text();
+    expect(body).toContain(planRefusalCopy);
+    expect(body).not.toContain(bannerCopy("manifest.error.noEncryptionKey"));
+    expect(body).not.toContain(bannerCopy("manifest.error.workspaceFloorUnreadable"));
+    expect(appRowCount(env)).toBe(0);
   });
 
   test("saas: a free workspace's callback auto-commit refuses on the plan page too", async () => {

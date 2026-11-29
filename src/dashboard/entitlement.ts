@@ -183,9 +183,7 @@ export async function resolveWorkspacePlans(
   let proApps: number | null = null;
   for (const limits of resolved.values()) {
     if (limits.id !== PRO_PLAN_ID) continue;
-    // getProAppLimit declares the wider DashboardD1 face, but its single
-    // statement is a prepare().bind().first() the workspace store face covers.
-    proApps = (await getProAppLimit(db as DashboardD1)).value;
+    proApps = (await getProAppLimit(db)).value;
     break;
   }
   for (const [id, limits] of resolved) resolved.set(id, withAppCap(limits, proApps));
@@ -328,6 +326,17 @@ export async function checkEntitlement(
     case "app-count": {
       const limits = await plan(ctx.workspaceId);
       if (limits.appsPerWorkspace === null) return { ok: true, plan: limits };
+      // Free owns no App on any plan: its zero cap refuses at EVERY count, so
+      // the counter — creation-specific work the caller supplies — is never
+      // read for it. `count` is 0 because nothing was counted; callers key the
+      // Free refusal off `plan.id`, never off these numbers.
+      if (isFreeTierPlan(limits.id)) {
+        return {
+          ok: false,
+          plan: limits,
+          refusal: { kind: "app-count", limit: limits.appsPerWorkspace, count: 0 },
+        };
+      }
       const count = await ctx.liveAppCount();
       return count < limits.appsPerWorkspace
         ? { ok: true, plan: limits }

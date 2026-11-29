@@ -116,6 +116,7 @@ import {
   resolveWorkspacePlans,
   SHARED_BOT_REFUSAL,
   sharedBotAvailability,
+  type PlanLimits,
 } from "./entitlement";
 import { readReviewUsage, reviewUsageMonth } from "./review-usage-store";
 import { readWorkspaceQuota } from "./quota-faces";
@@ -1123,6 +1124,29 @@ async function manifestStartRoute(c: DashboardContext, workspaceRef: string | un
   const target = await resolveCreationTarget(c.env, session.login, workspaceRef);
   if (target.kind === "db_unbound") return c.text("dashboard storage is not configured", 500);
   if (target.kind !== "ok") return creationRefusal(c, session.login, target);
+  const locale = requestLocale(c);
+  const db = dashboardD1(c.env);
+  if (db === null) return c.text("dashboard storage is not configured", 500);
+  // The SAME plan + App-cap answer the commit uses, BEFORE minting a state or
+  // rendering the GitHub form: a workspace that would be refused at commit is
+  // never sent to GitHub to create an App.
+  const gate = await appCreationGate({
+    db,
+    mode: deploymentModeOf(c.env.DEPLOYMENT_MODE),
+    workspaceId: target.workspaceId,
+    apps: createReviewBotsStore(db),
+  });
+  if (gate.kind === "plan_refuses_app") {
+    logManifestFailure("start", "plan_refuses_app", { plan_id: gate.plan.id });
+    return c.html(manifestErrorPage(t(locale, "manifest.error.appPlanRefuses"), false, locale), 403);
+  }
+  if (gate.kind === "app_cap_reached") {
+    logManifestFailure("start", "app_cap_reached", { apps_per_workspace: gate.limit });
+    return c.html(
+      manifestErrorPage(t(locale, "manifest.error.appCapReached", { limit: gate.limit }), false, locale),
+      409,
+    );
+  }
   const appId = crypto.randomUUID();
   const state = await createManifestStateValue(secrets.sessionSecret, appId, target.workspaceId);
   c.header("Set-Cookie", serializeCookie(MANIFEST_STATE_COOKIE, state, MANIFEST_STATE_MAX_AGE_SEC));
@@ -1138,7 +1162,7 @@ async function manifestStartRoute(c: DashboardContext, workspaceRef: string | un
       manifest.name,
       JSON.stringify(manifest),
       buildManifestCreateUrl(state),
-      requestLocale(c),
+      locale,
       target.workspaceRef,
     ),
   );
@@ -1323,6 +1347,42 @@ type ManifestCommitOutcome =
   | { kind: "plan_refuses_app" }
   | { kind: "db_rejected" };
 
+/**
+ * The ONE plan + App-cap answer an App-creation attempt needs, taken before
+ * any creation-specific work: Free is refused without counting a single App
+ * (its zero cap refuses every count), and a plan at its configured cap is
+ * refused with that cap. Both the manifest start and the commit call it, so a
+ * user is never sent to GitHub for an App that would be refused, and the
+ * commit keeps its own guarded insert as the write-time backstop.
+ */
+async function appCreationGate(args: {
+  db: DashboardDb;
+  mode: DeploymentMode;
+  workspaceId: string;
+  apps: { countLiveApps(workspaceId: string): Promise<number> };
+}): Promise<
+  | { kind: "ok"; plan: PlanLimits }
+  | { kind: "plan_refuses_app"; plan: PlanLimits }
+  | { kind: "app_cap_reached"; plan: PlanLimits; limit: number }
+> {
+  const verdict = await checkEntitlement({
+    db: args.db,
+    mode: args.mode,
+    workspaceId: args.workspaceId,
+    kind: "app-count",
+    liveAppCount: () => args.apps.countLiveApps(args.workspaceId),
+  });
+  if (verdict.ok) return { kind: "ok", plan: verdict.plan };
+  if (verdict.refusal.kind !== "app-count") {
+    // checkEntitlement answers THIS question only with app-count refusals.
+    throw new Error(`app-count entitlement answered a ${verdict.refusal.kind} refusal`);
+  }
+  if (isFreeTierPlan(verdict.plan.id)) {
+    return { kind: "plan_refuses_app", plan: verdict.plan };
+  }
+  return { kind: "app_cap_reached", plan: verdict.plan, limit: verdict.refusal.limit };
+}
+
 async function commitManifestApp(args: {
   db: DashboardDb | null;
   encryptionKey: string | undefined;
@@ -1337,6 +1397,19 @@ async function commitManifestApp(args: {
     return { kind: "login_mismatch" };
   }
   if (!db || workspaceId === null) return { kind: "db_unbound" };
+  const apps = createReviewBotsStore(db);
+  // Plan + App cap BEFORE any creation-specific work: a Free workspace is
+  // refused without counting, sealing credentials or reading its floor, and a
+  // capped one before the GitHub round trip's secrets are touched.
+  const gate = await appCreationGate({ db, mode, workspaceId, apps });
+  if (gate.kind === "plan_refuses_app") {
+    logManifestFailure("commit", "plan_refuses_app", { plan_id: gate.plan.id });
+    return { kind: "plan_refuses_app" };
+  }
+  if (gate.kind === "app_cap_reached") {
+    logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: gate.limit });
+    return { kind: "app_cap_reached", limit: gate.limit };
+  }
   let privateKeyEnc: string;
   let webhookSecretEnc: string;
   try {
@@ -1356,26 +1429,10 @@ async function commitManifestApp(args: {
     });
     return { kind: "encrypt_failed" };
   }
-  const apps = createReviewBotsStore(db);
   const workspaceFloor = await getWorkspaceCheckMinScore(db, workspaceId);
   if (workspaceFloor.degraded) {
     logManifestFailure("commit", "db_error", { error_type: "workspace_gate_unreadable" });
     return { kind: "workspace_gate_unreadable", reason: workspaceFloor.reason };
-  }
-  const verdict = await checkEntitlement({
-    db,
-    mode,
-    workspaceId,
-    kind: "app-count",
-    liveAppCount: () => apps.countLiveApps(workspaceId),
-  });
-  if (!verdict.ok && verdict.refusal.kind === "app-count") {
-    if (isFreeTierPlan(verdict.plan.id)) {
-      logManifestFailure("commit", "plan_refuses_app", { plan_id: verdict.plan.id });
-      return { kind: "plan_refuses_app" };
-    }
-    logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: verdict.refusal.limit });
-    return { kind: "app_cap_reached", limit: verdict.refusal.limit };
   }
   try {
     const row = await apps.createApp({
@@ -1387,7 +1444,7 @@ async function commitManifestApp(args: {
       webhookSecretEnc,
       createdBy: login,
       workspaceId,
-      maxApps: verdict.plan.appsPerWorkspace,
+      maxApps: gate.plan.appsPerWorkspace,
     });
     return { kind: "success", row, workspaceId };
   } catch (err) {

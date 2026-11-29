@@ -161,17 +161,24 @@ describe("checkEntitlement — free-workspace-slot", () => {
 describe("checkEntitlement — app-count", () => {
   test("Free resolves a 0 App cap and refuses any live count, even zero", async () => {
     const db = migrated(null);
+    let reads = 0;
     const verdict = await checkEntitlement({
       db,
       mode: "saas",
       workspaceId: WS,
       kind: "app-count",
-      liveAppCount: async () => 0,
+      liveAppCount: async () => {
+        reads += 1;
+        return 0;
+      },
     });
     expect(verdict.plan.id).toBe("free");
     expect(verdict.plan.appsPerWorkspace).toBe(0);
     expect(verdict.ok).toBe(false);
     if (!verdict.ok) expect(verdict.refusal).toEqual({ kind: "app-count", limit: 0, count: 0 });
+    // Free's zero cap refuses every count, so the counter is creation-specific
+    // work the refusal must never depend on.
+    expect(reads).toBe(0);
     db.raw.close();
   });
 

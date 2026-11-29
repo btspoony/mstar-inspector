@@ -1249,7 +1249,7 @@ export const en = {
         "This deployment has no valid DASHBOARD_ENCRYPTION_KEY to store App credentials with — ask the operator to configure it, then resubmit.",
       alreadyConnected: "This GitHub App is already connected on this deployment — no changes were made.",
       appCapReached:
-        "This App was not connected — this workspace already owns {limit} Apps, which is its plan's limit, so nothing was stored. Remove an App, or move the workspace to a plan with a higher allowance, then start again.",
+        "This App was not created — this workspace has reached its App limit ({limit}). Delete an App, or ask the operator to raise the limit, then start again.",
       appPlanRefuses:
         "This App was not created — creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       dbRejected: "The App could not be stored — the dashboard database rejected the write. You can resubmit.",
