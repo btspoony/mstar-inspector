@@ -327,9 +327,19 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   );
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
+  // Monotonic bind request id, like the default-App write: an A→B→A switch
+  // leaves the first A bind stale even though its base matches again.
+  const bindRequestRef = useRef(0);
+  useEffect(() => {
+    bindRequestRef.current += 1;
+    setBinding(null);
+    setBindFailed(false);
+  }, [base]);
   const bindPendingInstallation = useCallback(
     async (row: PendingBindRow): Promise<void> => {
+      const request = ++bindRequestRef.current;
       const addressed = base;
+      const isCurrent = (): boolean => bindRequestRef.current === request && apiBase() === addressed;
       setBinding(row.installation_id);
       setBindFailed(false);
       try {
@@ -337,11 +347,11 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
           base,
           row.app_github_app_id,
           row.installation_id,
-          () => apiBase() === addressed,
+          isCurrent,
         );
         // A bind that completes after a workspace switch belongs to the
         // workspace left behind: it must not refresh (or blank) this page.
-        if (apiBase() !== addressed) return;
+        if (!isCurrent()) return;
         if (outcome === "failed") {
           setBindFailed(true);
           return;

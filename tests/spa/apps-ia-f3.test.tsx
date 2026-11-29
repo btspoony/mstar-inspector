@@ -921,3 +921,91 @@ describe("installation bind OAuth redirect across a workspace switch (QC3-F-007)
     }
   });
 });
+
+describe("stale bind OAuth redirect after A→B→A (QC3-F-007)", () => {
+  test("the first A authorize answer arriving last cannot navigate", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const pendingBinds: Array<(value: Response) => void> = [];
+    const acmePayload = selectorPayload({
+      apps: [],
+      default_app: null,
+      pending_installations: [
+        {
+          installation_id: 9,
+          account_login: "acme",
+          seen_at: "2026-01-01 00:00:00",
+          app_id: "bot-1",
+          app_github_app_id: 9401,
+          app_name: "Acme Inspector",
+          can_bind: true,
+        },
+      ],
+    });
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return await new Promise<Response>((resolve) => pendingBinds.push(resolve));
+      }
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const clickBind = async (): Promise<void> => {
+      const bind = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.installPendingBind"),
+      );
+      await act(async () => {
+        bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+    };
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      await clickBind();
+
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+
+      win.history.pushState(null, "", "/dashboard/acme/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(pendingBinds).toHaveLength(1);
+
+      // The bind started in A answers only now, after A→B→A: stale by request
+      // id even though the addressed base is A again.
+      pendingBinds[0]?.(
+        new Response(
+          JSON.stringify({ authorize_url: "https://github.com/login/oauth/authorize?client_id=x" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await settle();
+      expect(win.location.href).toContain("/dashboard/acme/apps");
+      expect(win.location.href).not.toContain("github.com/login");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});

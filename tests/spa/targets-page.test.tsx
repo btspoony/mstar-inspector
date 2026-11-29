@@ -1727,7 +1727,7 @@ describe("partial target creation (F-002/F-005)", () => {
             error: "platform_app_required",
             created: [],
             duplicates: [{ repo_id: 502, owner: "acme", name: "web" }],
-            refused: [],
+            refused: [{ repo_id: 501, owner: "acme", name: "api" }],
           },
           409,
         );
