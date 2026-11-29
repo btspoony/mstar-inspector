@@ -562,6 +562,7 @@ export const zhCN: Dictionary = {
     metricReviewOff: "审查关闭",
     metricRejected24h: "24h 拒收",
     createUnavailable: {
+      plan: "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       role: "只有工作区所有者或管理员可以在此创建 App。",
       workspace: "请先进入某个工作区 — 此部署有多个工作区，App 需要归属其中一个。",
     },
@@ -1161,7 +1162,9 @@ export const zhCN: Dictionary = {
         "此部署没有有效的 DASHBOARD_ENCRYPTION_KEY 来存储 App 凭据 — 请让运维配置后再提交。",
       alreadyConnected: "此 GitHub App 已在此部署上连接 — 未做任何更改。",
       appCapReached:
-        "无法连接该 App — 此工作区已有 {limit} 个 App，达到其套餐上限，因此没有存储任何内容。请先移除一个 App，或将工作区迁移到额度更高的套餐，然后重新开始。",
+        "此工作区的应用数量已达上限（{limit} 个），请删除一个应用或联系运营方调整上限。",
+      appPlanRefuses:
+        "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       dbRejected: "无法存储该 App — 控制台数据库拒绝了写入。你可以重新提交。",
       dbUnbound: "控制台存储未配置 — 无法存储该 App。",
       workspaceFloorUnreadable:
@@ -1232,6 +1235,16 @@ export const zhCN: Dictionary = {
       concurrencyCurrent: "下一次审查生效值：{value}。",
       concurrencyUnreadable:
         "无法读取已存储的系统并发数，因此每个工作区都在逐个运行审查。输入范围内的值可保存为新的并发数，重新读取会重新检查该行。",
+      proAppLimitTitle: "Pro 套餐 App 上限",
+      proAppLimitDescription: "Pro 套餐的工作区最多可以拥有多少个 App。修改保存在此处，无需部署即可生效。",
+      proAppLimitLabel: "Pro 套餐 App 数",
+      proAppLimitRange: "允许范围：{min}–{max} 个 App。超出范围的值会被拒绝。",
+      proAppLimitSave: "保存",
+      proAppLimitSaved: "已保存。",
+      proAppLimitFailed: "修改 Pro 套餐 App 上限失败。",
+      proAppLimitCurrent: "对新 App 生效的上限：{value}。",
+      proAppLimitUnreadable:
+        "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       checkTitle: "检查预算",
       checkDescription:
         "审查等待其 GitHub Check 的时长：terminalize hook 与唯一一次终态 update。审查不会被这两个上限阻塞。",

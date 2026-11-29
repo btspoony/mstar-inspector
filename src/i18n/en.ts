@@ -597,6 +597,7 @@ export const en = {
     metricReviewOff: "Review off",
     metricRejected24h: "24h rejected",
     createUnavailable: {
+      plan: "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       role: "Only a workspace owner or admin can create an App here.",
       workspace: "Open a workspace first — this deployment has more than one, so an App needs to know which it belongs to.",
     },
@@ -1248,7 +1249,9 @@ export const en = {
         "This deployment has no valid DASHBOARD_ENCRYPTION_KEY to store App credentials with — ask the operator to configure it, then resubmit.",
       alreadyConnected: "This GitHub App is already connected on this deployment — no changes were made.",
       appCapReached:
-        "This App was not connected — this workspace already owns {limit} Apps, which is its plan's limit, so nothing was stored. Remove an App, or move the workspace to a plan with a higher allowance, then start again.",
+        "This workspace has reached its App limit ({limit}). Delete an App or ask the operator to raise the limit.",
+      appPlanRefuses:
+        "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       dbRejected: "The App could not be stored — the dashboard database rejected the write. You can resubmit.",
       dbUnbound: "Dashboard storage is not configured — the App could not be stored.",
       workspaceFloorUnreadable:
@@ -1324,6 +1327,17 @@ export const en = {
       concurrencyCurrent: "Effective on the next review: {value}.",
       concurrencyUnreadable:
         "The stored system concurrency could not be read, so every workspace is running one review at a time. Entering a value in range saves a new one, and retrying the read re-checks the stored row.",
+      proAppLimitTitle: "Pro App cap",
+      proAppLimitDescription:
+        "How many Apps a workspace on the Pro plan may own. A change is stored here and applies without a deploy.",
+      proAppLimitLabel: "Apps on Pro",
+      proAppLimitRange: "Accepted range: {min}–{max} Apps. A value outside it is refused.",
+      proAppLimitSave: "Save",
+      proAppLimitSaved: "Saved.",
+      proAppLimitFailed: "Could not change the Pro App cap.",
+      proAppLimitCurrent: "Effective for new Apps: {value}.",
+      proAppLimitUnreadable:
+        "The stored Pro App cap could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       checkTitle: "Check budgets",
       checkDescription:
         "How long the review waits on its GitHub Check: the terminalize hook and the single terminal update. The review is never blocked past these bounds.",

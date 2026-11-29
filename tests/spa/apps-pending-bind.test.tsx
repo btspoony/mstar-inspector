@@ -24,7 +24,7 @@ const BOOT: SpaBoot = {
   name: "The Octocat",
   workspaceRef: "acme",
   canCreateApp: true,
-  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
 const payload = (extra: Partial<AppsPayload> = {}): AppsPayload => ({

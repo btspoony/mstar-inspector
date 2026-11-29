@@ -20,6 +20,7 @@ import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { fetchJson } from "../api";
+import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
 import { appInstallHref } from "../components/AppInstallIdentity";
@@ -48,20 +49,42 @@ import { postInstallationBind } from "./SettingsPage";
 import { legacyBotsTabRedirect } from "../routes";
 import { apiBase } from "../workspace-base";
 /**
- * Create eligibility for the workspace the PATH addresses, recomputed per
- * render — the once-injected `boot.canCreateApp` snapshot goes stale on the
- * first switcher navigation (pushState, no new document). The addressed ref
- * matches a membership on either identifier (id or slug); a page with no
- * ref (the legacy single-workspace mount) keeps trusting the snapshot, as
- * does a ref no membership names (nothing better is known client-side).
- * `workspaceRequired` (multi-workspace, no target) disables creation
- * regardless — the deployment cannot say which workspace an App would join.
+ * Why the create entry is unavailable for the workspace the PATH addresses,
+ * recomputed per render — the once-injected `boot.canCreateApp` snapshot goes
+ * stale on the first switcher navigation (pushState, no new document). The
+ * addressed ref matches a membership on either identifier (id or slug).
+ *
+ * A resolved membership answers for itself, most specific fact first: a member
+ * cannot create on ANY plan, so the role outranks the plan; an owner or admin on
+ * the Free tier is refused by the plan, through the same `isFreeTierPlan` the
+ * server uses, against the row's plan ID (never its display name).
+ *
+ * Only when no membership row answers — no ref (the legacy single-workspace
+ * mount) or a ref this login no longer lists — do the boot's snapshot facts
+ * speak: `workspaceRequired` (multi-workspace, no target) disables creation
+ * because the deployment cannot say which workspace an App would join, and
+ * otherwise the snapshot's role stands. A ref-less mount therefore keeps the
+ * role copy for a Free workspace — the server refusal holds either way.
  */
+export function appCreateBlockFor(
+  boot: SpaBoot,
+  addressedRef: string | null,
+): "plan" | "role" | "workspace" | null {
+  if (addressedRef !== null) {
+    const membership = boot.memberships?.find(
+      (m) => m.id === addressedRef || m.slug === addressedRef,
+    );
+    if (membership !== undefined) {
+      if (membership.role === "member") return "role";
+      return isFreeTierPlan(membership.planId) ? "plan" : null;
+    }
+  }
+  if (boot.workspaceRequired === true) return "workspace";
+  return boot.canCreateApp === false ? "role" : null;
+}
+/** The boolean spelling the create controls consume: nothing blocks creation. */
 export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boolean {
-  if (boot.workspaceRequired === true) return false;
-  if (addressedRef === null) return boot.canCreateApp !== false;
-  const membership = boot.memberships?.find((m) => m.id === addressedRef || m.slug === addressedRef);
-  return membership === undefined ? boot.canCreateApp !== false : membership.role !== "member";
+  return appCreateBlockFor(boot, addressedRef) === null;
 }
 /**
  * One Apps list read under the given base. The base is a parameter, not
@@ -136,11 +159,17 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const [apps, setApps] = useState<AppsReadState>({ kind: "loading" });
   const [tab, setTab] = useState<AppsTab>(() => appsTabOf(window.location.search));
   const base = apiBase();
-  const canCreate = canCreateAppFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
+  const createBlock = appCreateBlockFor(
+    boot,
+    base === "/dashboard" ? null : base.slice("/dashboard/".length),
+  );
+  const canCreate = createBlock === null;
   const unavailableReason =
-    boot.workspaceRequired === true
-      ? t(locale, "apps.createUnavailable.workspace")
-      : t(locale, "apps.createUnavailable.role");
+    createBlock === "plan"
+      ? t(locale, "apps.createUnavailable.plan")
+      : createBlock === "workspace"
+        ? t(locale, "apps.createUnavailable.workspace")
+        : t(locale, "apps.createUnavailable.role");
   const load = useCallback(async (): Promise<void> => {
     setApps({ kind: "loading" });
     try {

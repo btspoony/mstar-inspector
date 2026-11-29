@@ -492,7 +492,7 @@ const SURFACES: readonly Surface[] = [
               login: "dana",
               name: "Dana",
               workspaceRef: "ws_acme",
-              memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+              memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
             },
           }),
         ),

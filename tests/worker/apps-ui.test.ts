@@ -164,7 +164,7 @@ describe("the Apps page shell (workspace-scoped SPA route)", () => {
     const body = await res.text();
     expect(body).toContain("window.__BOOT__=");
     expect(body).toContain('"login":"hubot"');
-    expect(body).toContain('"memberships":[{"id":"default","slug":"default","name":"Default","role":"member","plan":"Unlimited"}]');
+    expect(body).toContain('"memberships":[{"id":"default","slug":"default","name":"Default","role":"member","plan":"Unlimited","planId":"unlimited"}]');
   });
 
   test("the retired deployment-level /dashboard/apps spelling is a dashboard root: no session → login", async () => {

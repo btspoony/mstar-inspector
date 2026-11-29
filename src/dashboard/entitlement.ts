@@ -1,6 +1,7 @@
 import type { DeploymentMode } from "../worker/env";
 import type { D1Like } from "../store/types";
 import { quotaSpent, resolveWorkspaceMonthlyQuota } from "../store/quota-store";
+import { getProAppLimit } from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
 
 /**
@@ -13,6 +14,10 @@ import type { WorkspaceStoreD1 } from "./workspace-store";
  * `0061_plan_shared_bot_allowed.sql`): a boolean, not a quota, so NULL is not
  * another spelling of unlimited — a plan either includes the shared bot or it
  * does not.
+ *
+ * `appsPerWorkspace` is the RESOLVED App cap, never the catalogue column:
+ * `free` is `0` (it owns no App at all), `pro` is the operator's stored cap,
+ * and only a plan that truly has no cap is NULL.
  */
 export type PlanLimits = {
   id: string;
@@ -43,6 +48,9 @@ export const FREE_PLAN_ID = "free";
 /** The no-seat-cap plan id; its `included_members` is NULL by design. */
 export const UNLIMITED_PLAN_ID = "unlimited";
 
+/** The tier whose App cap is an operator setting rather than a catalogue column. */
+const PRO_PLAN_ID = "pro";
+
 /**
  * Whether a resolved plan id is the free tier. THE one spelling of that rule:
  * the acceptance gate, the free-membership counter and the creation guard all
@@ -61,6 +69,18 @@ const UNLIMITED_LIMITS: PlanLimits = {
 };
 
 const PLAN_QUERY_CHUNK = 100;
+
+/**
+ * A resolved row with its LIVE App cap: `free` owns none, `pro` follows the
+ * operator's setting, and every other plan keeps its catalogue column (NULL =
+ * unlimited). Applied once over the whole map, so the seeded-`free` fallback
+ * and a real subscription row cannot diverge.
+ */
+function withAppCap(limits: PlanLimits, proApps: number | null): PlanLimits {
+  if (limits.id === FREE_PLAN_ID) return { ...limits, appsPerWorkspace: 0 };
+  if (limits.id === PRO_PLAN_ID && proApps !== null) return { ...limits, appsPerWorkspace: proApps };
+  return limits;
+}
 
 /**
  * The workspace's active plan limits, or the seeded `free` limits when it has
@@ -94,6 +114,9 @@ export async function resolveWorkspacePlan(
  * - An active subscription row wins; absence falls back to the seeded `free`
  *   row. A missing `free` row means migration 0031 did not apply, so it throws
  *   instead of inventing limits.
+ * - The App cap is then resolved per tier ({@link withAppCap}): `free` is `0`,
+ *   `pro` is the operator's stored cap (5 when unset), other plans keep their
+ *   catalogue column, and NULL stays the one spelling of unlimited.
  *
  * The id set is bound one placeholder per workspace and D1 caps a statement at
  * 100 bound parameters, while a login's membership count is bounded by nothing:
@@ -151,6 +174,18 @@ export async function resolveWorkspacePlans(
     }
     resolved.set(id, free);
   }
+
+  // The App cap is not the catalogue column for every tier: `free` owns none
+  // and `pro` follows the operator's setting, read at most ONCE per call and
+  // only when a pro row resolved. `checkEntitlement` compares against `0`
+  // directly — no sentinel — so Free refuses at any live count.
+  let proApps: number | null = null;
+  for (const limits of resolved.values()) {
+    if (limits.id !== PRO_PLAN_ID) continue;
+    proApps = (await getProAppLimit(db)).value;
+    break;
+  }
+  for (const [id, limits] of resolved) resolved.set(id, withAppCap(limits, proApps));
   return resolved;
 }
 
@@ -290,6 +325,17 @@ export async function checkEntitlement(
     case "app-count": {
       const limits = await plan(ctx.workspaceId);
       if (limits.appsPerWorkspace === null) return { ok: true, plan: limits };
+      // Free owns no App on any plan: its zero cap refuses at EVERY count, so
+      // the counter — creation-specific work the caller supplies — is never
+      // read for it. `count` is 0 because nothing was counted; callers key the
+      // Free refusal off `plan.id`, never off these numbers.
+      if (isFreeTierPlan(limits.id)) {
+        return {
+          ok: false,
+          plan: limits,
+          refusal: { kind: "app-count", limit: limits.appsPerWorkspace, count: 0 },
+        };
+      }
       const count = await ctx.liveAppCount();
       return count < limits.appsPerWorkspace
         ? { ok: true, plan: limits }

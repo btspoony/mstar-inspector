@@ -41,29 +41,50 @@ function seedSubscription(db: TestD1, workspaceId: string, planId: string, statu
     .run(workspaceId, planId, status, TS, TS);
 }
 
+function seedProAppLimit(db: TestD1, value: string): void {
+  db.raw
+    .prepare(
+      "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES ('platform.pro_app_limit', ?, ?, NULL)",
+    )
+    .run(value, TS);
+}
+
 describe("resolveWorkspacePlan", () => {
-  test("a workspace without a subscription row resolves to the seeded free limits", async () => {
+  test("a workspace without a subscription row resolves the seeded free limits, with a zero App cap", async () => {
     const db = createMigratedTestD1();
+    // The catalogue column does not decide the live cap: Free is 0 even when
+    // its row is configured to allow Apps.
+    db.raw.prepare("UPDATE plans SET apps_per_workspace = 42 WHERE id = 'free'").run();
     expect(await resolveWorkspacePlan(db, "default", "saas")).toEqual({
       id: "free",
       name: "Free",
       includedMembers: 5,
       sharedBotAllowed: false,
-      appsPerWorkspace: 1,
+      appsPerWorkspace: 0,
     });
     db.raw.close();
   });
 
-  test("an active pro subscription resolves to pro limits", async () => {
+  test("an active pro subscription resolves the operator's default App cap, not the catalogue column", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, "default", "pro");
+    // A configured catalogue value must not leak through: an absent setting is 5.
+    db.raw.prepare("UPDATE plans SET apps_per_workspace = 37 WHERE id = 'pro'").run();
     expect(await resolveWorkspacePlan(db, "default", "saas")).toEqual({
       id: "pro",
       name: "Pro",
       includedMembers: 5,
       sharedBotAllowed: true,
-      appsPerWorkspace: 10,
+      appsPerWorkspace: 5,
     });
+    db.raw.close();
+  });
+
+  test("an active pro subscription resolves the operator's stored App cap", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, "default", "pro");
+    seedProAppLimit(db, "8");
+    expect((await resolveWorkspacePlan(db, "default", "saas")).appsPerWorkspace).toBe(8);
     db.raw.close();
   });
 
@@ -121,6 +142,23 @@ describe("resolveWorkspacePlan — the mode decides before any read", () => {
     db.raw.prepare("DELETE FROM quota_profile_plans").run();
     db.raw.prepare("DELETE FROM plans WHERE id = 'free'").run();
     expect((await resolveWorkspacePlan(db, "default", "self-hosted")).includedMembers).toBeNull();
+    db.raw.close();
+  });
+
+  test("self-hosted never reads the operator's Pro cap, even with an active pro row", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, "default", "pro");
+    const queries: string[] = [];
+    const observed = {
+      ...db,
+      prepare(query: string) {
+        queries.push(query);
+        return db.prepare(query);
+      },
+    } as TestD1;
+    const resolved = await resolveWorkspacePlans(observed, ["default"], "self-hosted");
+    expect(resolved.get("default")?.appsPerWorkspace).toBeNull();
+    expect(queries).toEqual([]);
     db.raw.close();
   });
 });
@@ -328,6 +366,19 @@ describe("resolveWorkspacePlans — a membership list larger than one D1 stateme
     expect(subscriptionReads.map((entry) => entry.binds)).toEqual([100, 1]);
     expect(Math.max(...bindCounts.map((entry) => entry.binds))).toBeLessThanOrEqual(100);
     expect(bindCounts.filter((entry) => entry.sql.includes("FROM plans WHERE id = ?"))).toHaveLength(1);
+    // One Pro cap read answers every pro row in the list.
+    expect(bindCounts.filter((entry) => entry.sql.includes("review_runtime_settings"))).toHaveLength(1);
+    expect(plans.get(proIds[0]!)?.appsPerWorkspace).toBe(5);
+    expect(plans.get(ids[60]!)?.appsPerWorkspace).toBe(0);
+    db.raw.close();
+  });
+
+  test("a list with no pro row never reads the Pro cap setting", async () => {
+    const db = createMigratedTestD1();
+    const { observed, bindCounts } = countingDb(db);
+    const plans = await resolveWorkspacePlans(observed, ["ws-free"], "saas");
+    expect(plans.get("ws-free")?.appsPerWorkspace).toBe(0);
+    expect(bindCounts.filter((entry) => entry.sql.includes("review_runtime_settings"))).toHaveLength(0);
     db.raw.close();
   });
 });

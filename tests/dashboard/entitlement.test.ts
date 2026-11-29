@@ -159,21 +159,44 @@ describe("checkEntitlement — free-workspace-slot", () => {
 });
 
 describe("checkEntitlement — app-count", () => {
-  test("the plan's App cap admits below it and refuses at it", async () => {
-    const db = migrated(SHAPES[0]!);
-    const count = (n: number) => async () => n;
-    expect((await checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "app-count", liveAppCount: count(0) })).ok).toBe(
-      true,
-    );
+  test("Free resolves a 0 App cap and refuses any live count, even zero", async () => {
+    const db = migrated(null);
+    let reads = 0;
     const verdict = await checkEntitlement({
       db,
       mode: "saas",
       workspaceId: WS,
       kind: "app-count",
-      liveAppCount: count(1),
+      liveAppCount: async () => {
+        reads += 1;
+        return 0;
+      },
     });
+    expect(verdict.plan.id).toBe("free");
+    expect(verdict.plan.appsPerWorkspace).toBe(0);
     expect(verdict.ok).toBe(false);
-    if (!verdict.ok) expect(verdict.refusal).toEqual({ kind: "app-count", limit: 1, count: 1 });
+    if (!verdict.ok) expect(verdict.refusal).toEqual({ kind: "app-count", limit: 0, count: 0 });
+    // Free's zero cap refuses every count, so the counter is creation-specific
+    // work the refusal must never depend on.
+    expect(reads).toBe(0);
+    db.raw.close();
+  });
+
+  test("Pro follows the operator's saved cap: seven Apps fit, the eighth does not", async () => {
+    const db = migrated(SHAPES[2]!);
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES ('platform.pro_app_limit', '8', ?, NULL)",
+      )
+      .run(TS);
+    const at = (n: number) =>
+      checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "app-count", liveAppCount: async () => n });
+
+    expect((await at(7)).ok).toBe(true);
+    const verdict = await at(8);
+    expect(verdict.plan.appsPerWorkspace).toBe(8);
+    expect(verdict.ok).toBe(false);
+    if (!verdict.ok) expect(verdict.refusal).toEqual({ kind: "app-count", limit: 8, count: 8 });
     db.raw.close();
   });
 
@@ -191,6 +214,7 @@ describe("checkEntitlement — app-count", () => {
       },
     });
     expect(verdict.ok).toBe(true);
+    expect(verdict.plan.appsPerWorkspace).toBeNull();
     expect(reads).toBe(0);
     db.raw.close();
   });

@@ -1443,6 +1443,90 @@ export async function setSweepSettings(
   return values;
 }
 
+/** PK of the operator Pro App cap: how many Apps a Pro workspace may own. */
+export const PRO_APP_LIMIT_KEY = "platform.pro_app_limit";
+/** Absent row: a Pro workspace owns five Apps. */
+export const PRO_APP_LIMIT_DEFAULT = 5;
+/** Range of a stored cap. */
+export const PRO_APP_LIMIT_MIN = 1;
+export const PRO_APP_LIMIT_MAX = 100;
+
+/** The Pro App cap and whether the stored row could be trusted. */
+export type ProAppLimitRead = { value: number; degraded: boolean; reason?: DegradedReason };
+
+/**
+ * The one statement a platform setting read needs — `prepare().bind().first()`.
+ * Narrower than `DashboardD1` on purpose: the entitlement resolver's workspace
+ * store face satisfies it, so the cap is read there without a cast.
+ */
+type SettingReadD1 = {
+  prepare(query: string): {
+    bind(...values: unknown[]): {
+      first<T = Record<string, unknown>>(): Promise<T | null>;
+    };
+  };
+};
+
+/**
+ * The Pro App cap on its own. Only an absent row is the default; an untrusted
+ * stored value or a read failure answers the default with `degraded: true` and
+ * never throws — an entitlement comparison must still run.
+ */
+export async function getProAppLimit(db: SettingReadD1): Promise<ProAppLimitRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(PRO_APP_LIMIT_KEY)
+      .first<RuntimeSettingRow>();
+    if (row === null) return { value: PRO_APP_LIMIT_DEFAULT, degraded: false };
+    if (row.value === undefined) {
+      return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "malformed" };
+    }
+    const parsed = parseInRange(row.value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX);
+    if (parsed === undefined || Number.isNaN(parsed)) {
+      // A present row that is not a stored integer — NULL, empty text, out of range — is not the absent default.
+      return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "untrusted" };
+    }
+    return { value: parsed, degraded: false };
+  } catch {
+    return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+}
+
+const PRO_APP_LIMIT_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.pro_app_limit.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the Pro App cap. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setProAppLimit(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `pro_app_limit must be an integer in ${PRO_APP_LIMIT_MIN}..${PRO_APP_LIMIT_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(PRO_APP_LIMIT_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, PRO_APP_LIMIT_KEY, value, PRO_APP_LIMIT_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(PRO_APP_LIMIT_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
 /**
  * The platform's official workspace: the one tenant whose bots may be offered
  * platform-wide. It is a global parameter, not a switch and not a tenant

@@ -552,7 +552,7 @@ const BOOT: SpaBoot = {
   login: "mallory",
   name: null,
   workspaceRef: "acme",
-  memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
 async function mountTargets(
@@ -1603,7 +1603,7 @@ describe("all-repositories detail (mounted)", () => {
   test("a non-manager gets the same defaults read-only", async () => {
     const member = {
       ...BOOT,
-      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member" as const, plan: "Free" }],
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member" as const, plan: "Free", planId: "free" }],
     };
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos/all");
     const realFetch = globalThis.fetch;
