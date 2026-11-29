@@ -331,7 +331,8 @@ describe("installed face — manager", () => {
     expect(t("en", "settings.claimIrreversible").toLowerCase()).toContain("cannot be undone");
     // The install hint says GitHub comes back here to finish the claim.
     expect(unbound).toContain(t("en", "apps.installReturnHint"));
-    expect(t("en", "apps.installReturnHint")).toContain("claim");
+    expect(unbound).toContain("A newly created App returns you automatically");
+    expect(unbound).toContain("needs you to come back and claim it");
   });
 
   test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {

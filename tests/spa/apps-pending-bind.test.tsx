@@ -168,7 +168,10 @@ describe("claim copy on the pending row", () => {
     const html = render(payload({ pending_installations: [pendingRow()] }));
     expect(html).toContain(t("en", "settings.installPending"));
     expect(html).toContain(t("en", "apps.installReturnHint"));
-    expect(t("en", "apps.installReturnHint").toLowerCase()).toContain("claim");
+    // The hint states both paths: a new App returns here, an older one the
+    // reader must come back for — no setup URL exists to redirect them.
+    expect(html).toContain("A newly created App returns you automatically");
+    expect(html).toContain("an existing App needs you to come back and claim it");
     // AC-6: the row states the claim is exclusive, next to the action itself.
     expect(html).toContain(t("en", "settings.claimExclusive"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));

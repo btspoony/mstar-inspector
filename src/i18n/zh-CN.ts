@@ -516,7 +516,8 @@ export const zhCN: Dictionary = {
     },
     cardOwner: "所属 {workspace}",
     cardInstall: "安装",
-    installReturnHint: "在 GitHub 完成安装后，会自动回到这里完成认领。",
+    installReturnHint:
+      "在 GitHub 完成安装后，回到这里完成认领。新建的 App 会自动返回；已有 App 需要你返回本页手动认领。",
     chain: {
       empty: "该应用还没有挂载机器人。",
       pendingBind: "安装绑定到本工作区后，才会出现机器人链。",
