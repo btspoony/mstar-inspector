@@ -43,6 +43,16 @@ function seedOfficialRow(db: TestD1, value: string): void {
     .run(OFFICIAL_WORKSPACE_KEY, value, NOW);
 }
 
+/** An ACTIVE subscription on `planId`; a workspace with no row resolves Free. */
+function seedPlan(db: TestD1, workspaceId: string, planId = "pro"): void {
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+       VALUES (?, ?, 'active', ?, ?)`,
+    )
+    .run(workspaceId, planId, NOW, NOW);
+}
+
 function storedValue(db: TestD1): string | null {
   const row = db.raw
     .query("SELECT value FROM review_runtime_settings WHERE key = ?")
@@ -141,7 +151,9 @@ describe("official workspace write (contract § 7.2.2)", () => {
   test("an accepted id is stored, publishes its default App, and audits both", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
     seedWorkspace(db, "other");
+    seedPlan(db, "other");
     seedApp(db, "app-acme", "acme", 6101);
     seedApp(db, "app-other", "other", 6102);
     setStoredDefault(db, "acme", "app-acme");
@@ -192,6 +204,7 @@ describe("official workspace write (contract § 7.2.2)", () => {
   test("a padded id is stored trimmed", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
     seedApp(db, "app-acme", "acme", 6111);
     setStoredDefault(db, "acme", "app-acme");
 
@@ -204,6 +217,7 @@ describe("official workspace write (contract § 7.2.2)", () => {
   test("an already-shared App is not re-audited", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
     seedApp(db, "app-acme", "acme", 6121);
     db.raw
       .prepare("UPDATE github_apps SET scope = 'shared', shared_at = '2026-01-05T00:00:00.000Z' WHERE id = ?")
@@ -233,6 +247,7 @@ describe("official workspace write (contract § 7.2.2)", () => {
   test("a target with no stored default App is refused with zero writes", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
 
     await expect(
       setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW }),
@@ -241,30 +256,121 @@ describe("official workspace write (contract § 7.2.2)", () => {
     expect(audits(db)).toEqual([]);
   });
 
-  test("a Free target is refused — it can hold no stored default App", async () => {
+  test("a Free target is refused before anything else, with zero writes", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "free");
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('free', 'free', 'active', ?, ?)`,
-      )
-      .run(NOW, NOW);
+    seedPlan(db, "free", "free");
     seedApp(db, "app-free", "free", 6121);
+    setStoredDefault(db, "free", "app-free");
 
-    // `setDefaultApp` refuses a Free workspace's write, so a Free target reaches
-    // this guard in its only reachable state: no stored default App.
     await expect(
       setOfficialWorkspace(db, { workspaceId: "free", actor: "operator", now: NOW }),
-    ).rejects.toMatchObject({ reason: "official_workspace_requires_default_app" });
+    ).rejects.toMatchObject({ reason: "official_workspace_requires_paid_plan" });
     expect(storedValue(db)).toBeNull();
     expect(scopeOf(db, "app-free")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("an absent subscription is Free: the target is refused with zero writes", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "unpaid");
+    seedApp(db, "app-unpaid", "unpaid", 6122);
+    setStoredDefault(db, "unpaid", "app-unpaid");
+
+    await expect(
+      setOfficialWorkspace(db, { workspaceId: "unpaid", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_requires_paid_plan" });
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-unpaid")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("a workspace that downgrades to Free after choosing its default is refused", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
+    seedApp(db, "app-acme", "acme", 6123);
+    setStoredDefault(db, "acme", "app-acme");
+
+    // The downgrade keeps the stored id on purpose (resolution ignores it), so the
+    // designation must re-check the plan rather than trust the App's presence.
+    db.raw
+      .prepare("UPDATE workspace_subscriptions SET plan_id = 'free', updated_at = ? WHERE workspace_id = 'acme'")
+      .run(LATER);
+
+    await expect(
+      setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: LATER }),
+    ).rejects.toMatchObject({ reason: "official_workspace_requires_paid_plan" });
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("self-hosted skips the plan gate: no subscription still designates", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedApp(db, "app-acme", "acme", 6124);
+    setStoredDefault(db, "acme", "app-acme");
+
+    expect(
+      await setOfficialWorkspace(db, {
+        workspaceId: "acme",
+        actor: "operator",
+        now: NOW,
+        mode: "self-hosted",
+      }),
+    ).toBe("acme");
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: NOW });
+  });
+
+  test("a default App gained after the refusal read cannot relabel the refusal", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
+
+    // The App and its ownership mapping land right after the pre-read returns —
+    // the moment a post-batch classification would have seen them.
+    let gained = false;
+    const racingDb: TestD1 = {
+      raw: db.raw,
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        if (!query.includes("AS plan_open")) return statement;
+        return {
+          ...statement,
+          bind(...values: unknown[]) {
+            const bound = statement.bind(...values);
+            return {
+              ...bound,
+              async first<T = Record<string, unknown>>(): Promise<T | null> {
+                const row = await bound.first<T>();
+                if (!gained) {
+                  gained = true;
+                  seedApp(db, "app-late", "acme", 6125);
+                  setStoredDefault(db, "acme", "app-late");
+                }
+                return row;
+              },
+            };
+          },
+        };
+      },
+      batch: async (statements) => db.batch(statements),
+    };
+
+    await expect(
+      setOfficialWorkspace(racingDb, { workspaceId: "acme", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_requires_default_app" });
+    expect(gained).toBe(true);
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-late")).toEqual({ scope: "owned", shared_at: null });
     expect(audits(db)).toEqual([]);
   });
 
   test("a target whose default App it only installs is refused with zero writes", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
     seedApp(db, "app-installed", "acme", 6131, true);
     setStoredDefault(db, "acme", "app-installed");
 
@@ -279,6 +385,7 @@ describe("official workspace write (contract § 7.2.2)", () => {
   test("clearing deletes the row, audits it once and is idempotent", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
     seedApp(db, "app-acme", "acme", 6141);
     setStoredDefault(db, "acme", "app-acme");
     await setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW });

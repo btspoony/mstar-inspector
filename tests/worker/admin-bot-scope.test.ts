@@ -383,6 +383,12 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     seedWorkspace(db, "acme");
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('acme', 'pro', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run();
     seedBot(db, "app-acme", { githubAppId: 7201, workspaceId: "acme" });
     db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-acme' WHERE id = 'acme'").run();
 

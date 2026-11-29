@@ -625,6 +625,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertSubscription(db, "ws-alpha", "pro");
     insertApp(db, "app-alpha", 7301, "ws-alpha");
     db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-alpha' WHERE id = 'ws-alpha'").run();
 
@@ -647,6 +648,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertSubscription(db, "ws-alpha", "pro");
 
     const res = await api(db, { method: "PATCH", path, body: setBody });
     expect(res.status).toBe(409);
@@ -658,10 +660,31 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     expect(auditRows(db)).toEqual([]);
   });
 
+  test("a Free target answers the paid-plan 409 and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertSubscription(db, "ws-alpha", "free");
+    insertApp(db, "app-alpha", 7304, "ws-alpha");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-alpha' WHERE id = 'ws-alpha'").run();
+
+    const res = await api(db, { method: "PATCH", path, body: setBody });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error:
+        "the Free plan reviews through the platform App, so it cannot be the official workspace — move it to a paid plan first",
+      code: "official_workspace_requires_paid_plan",
+    });
+    expect(storedDefault(db, "ws-alpha")).toBe("app-alpha");
+    expect(officialId(db)).toBeNull();
+    expect(auditRows(db)).toEqual([]);
+  });
+
   test("a target that only installs its default App answers the not-owned 409 and writes nothing", async () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertSubscription(db, "ws-alpha", "pro");
     insertApp(db, "app-alien", 7302, null);
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)")
@@ -683,6 +706,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertSubscription(db, "ws-alpha", "pro");
     insertApp(db, "app-alpha", 7303, "ws-alpha");
     db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-alpha' WHERE id = 'ws-alpha'").run();
     expect((await api(db, { method: "PATCH", path, body: setBody })).status).toBe(200);
