@@ -440,7 +440,7 @@ describe("/dashboard routes", () => {
     const body = await shell.text();
     expect(body).toContain("window.__BOOT__=");
     expect(body).toContain('"login":"octocat"');
-    expect(body).toContain('"memberships":[{"id":"default","slug":"default","name":"Default","role":"owner","plan":"Unlimited"}]');
+    expect(body).toContain('"memberships":[{"id":"default","slug":"default","name":"Default","role":"owner","plan":"Unlimited","planId":"unlimited"}]');
     expect(body).toContain(
       '{"locale":"en","login":"octocat","name":"octocat","deploymentMode":"self-hosted","isOperator":false,"workspaceRef":"default","canCreateApp":true',
     );
@@ -472,7 +472,7 @@ describe("/dashboard routes", () => {
     expect(member.status).toBe(200);
     const memberBody = await member.text();
     expect(memberBody).toContain('"login":"mallory"');
-    expect(memberBody).toContain('"memberships":[{"id":"default","slug":"default","name":"Default","role":"member","plan":"Unlimited"}]');
+    expect(memberBody).toContain('"memberships":[{"id":"default","slug":"default","name":"Default","role":"member","plan":"Unlimited","planId":"unlimited"}]');
   });
 
   test("GET /dashboard with a tampered session cookie → 302 to login (treated as logged out)", async () => {
@@ -2196,6 +2196,9 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
   test("a soft-deleted App frees its slot", async () => {
     const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
     seedPro(env);
+    // A cap of ONE: the seeded App fills the only slot, so the commit below
+    // succeeds only if the soft-deleted row stops counting.
+    storeProAppLimit(env, 1);
     await seedApps(env, 1);
     const seeded = dbOf(env)
       .raw.query("SELECT id FROM github_apps ORDER BY created_at, rowid LIMIT 1")

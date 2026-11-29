@@ -22,7 +22,7 @@ const operatorModel = buildSidebarModel(
     login: "mallory",
     name: null,
     isOperator: true,
-    memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+    memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
   },
   "/dashboard/acme/apps",
 );

@@ -412,8 +412,8 @@ describe("SPA boot payload — workspace memberships (2026-10)", () => {
     expect(res.status).toBe(200);
     const boot = bootOf(await res.text());
     expect(boot.memberships).toEqual([
-      { id: "ws-acme", slug: "acme", name: "Acme", role: "owner", plan: "Unlimited" },
-      { id: "ws_7d41", slug: "ws_7d41", name: "Side project", role: "member", plan: "Unlimited" },
+      { id: "ws-acme", slug: "acme", name: "Acme", role: "owner", plan: "Unlimited", planId: "unlimited" },
+      { id: "ws_7d41", slug: "ws_7d41", name: "Side project", role: "member", plan: "Unlimited", planId: "unlimited" },
     ]);
   });
 

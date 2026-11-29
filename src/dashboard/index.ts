@@ -409,12 +409,14 @@ export async function workspaceBoot(
  *
  * The plans are resolved for the whole list at once ({@link resolveWorkspacePlans}),
  * so the switcher costs one subscription read however many workspaces it names;
- * resolving row by row would repeat that read per row.
+ * resolving row by row would repeat that read per row. `plan` is the chip's
+ * display name; `planId` is the resolved tier id the SPA gates creation with,
+ * so a client-side rule never has to match on a display string.
  */
 export async function workspaceMembershipsWithPlans(
   env: Env,
   rows: WorkspaceMembershipOption[],
-): Promise<Array<WorkspaceMembershipOption & { plan: string }>> {
+): Promise<Array<WorkspaceMembershipOption & { plan: string; planId: string }>> {
   const db = dashboardD1(env);
   if (db === null) return [];
   const mode = deploymentModeOf(env.DEPLOYMENT_MODE);
@@ -423,7 +425,10 @@ export async function workspaceMembershipsWithPlans(
     rows.map((row) => row.id),
     mode,
   );
-  return rows.map((row) => ({ ...row, plan: plans.get(row.id)!.name }));
+  return rows.map((row) => {
+    const plan = plans.get(row.id)!;
+    return { ...row, plan: plan.name, planId: plan.id };
+  });
 }
 
 /**

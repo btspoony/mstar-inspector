@@ -192,7 +192,7 @@ describe("shell models", () => {
     const sidebar = buildSidebarModel(
       {
         ...admin,
-        memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+        memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
       },
       "/dashboard/apps",
     );
@@ -220,7 +220,7 @@ describe("shell models", () => {
   test("workspaceMembershipForRef resolves by id or slug and carries the role", () => {
     const boot: SpaBoot = {
       ...member,
-      memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free" }],
+      memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
     };
     expect(workspaceMembershipForRef(boot, "ws-1")?.slug).toBe("acme");
     expect(workspaceMembershipForRef(boot, "acme")?.role).toBe("member");

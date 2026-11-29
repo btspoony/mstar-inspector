@@ -17,8 +17,8 @@ const boot: SpaBoot = {
   workspaceRef: "acme",
   canCreateApp: true,
   memberships: [
-    { id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro" },
-    { id: "ws_b", slug: "beta", name: "Beta", role: "member", plan: "Pro" },
+    { id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+    { id: "ws_b", slug: "beta", name: "Beta", role: "member", plan: "Pro", planId: "pro" },
   ],
 };
 
@@ -82,9 +82,14 @@ describe("AppsPage create eligibility — addressed workspace", () => {
     expect(canCreateAppFor({ ...boot, canCreateApp: false }, null)).toBe(false);
   });
 
-  test("workspaceRequired disables creation regardless of role", () => {
-    expect(canCreateAppFor({ ...boot, workspaceRequired: true }, "acme")).toBe(false);
+  test("workspaceRequired disables creation only where no membership row answers", () => {
+    // No ref, or a ref this login does not list: the deployment cannot say which
+    // workspace an App would join.
     expect(canCreateAppFor({ ...boot, workspaceRequired: true }, null)).toBe(false);
+    expect(canCreateAppFor({ ...boot, workspaceRequired: true }, "ghost")).toBe(false);
+    // A ref the login DOES list is a real workspace, and its own row outranks
+    // the stale document snapshot the shell booted with.
+    expect(canCreateAppFor({ ...boot, workspaceRequired: true }, "acme")).toBe(true);
   });
 
   test("the read follows the addressed workspace after the switch", async () => {
@@ -101,11 +106,11 @@ describe("AppsPage create eligibility — addressed workspace", () => {
 
 const freeManagerBoot: SpaBoot = {
   ...boot,
-  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 const proMemberBoot: SpaBoot = {
   ...boot,
-  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "member", plan: "Pro" }],
+  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "member", plan: "Pro", planId: "pro" }],
 };
 
 /** The real page's create gate: the reason copy it renders and whether Create is disabled. */
@@ -143,12 +148,13 @@ describe("AppsPage create eligibility — plan arm", () => {
     expect(canCreateAppFor(freeManagerBoot, "acme")).toBe(false);
   });
 
-  test("a Free member reads the plan reason too — the plan rule outranks the role", () => {
+  test("a Free member is blocked by the role, not the plan", () => {
     const member: SpaBoot = {
       ...freeManagerBoot,
-      memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "member", plan: "Free" }],
+      memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
     };
-    expect(appCreateBlockFor(member, "acme")).toBe("plan");
+    expect(appCreateBlockFor(member, "acme")).toBe("role");
+    expect(canCreateAppFor(member, "acme")).toBe(false);
   });
 
   test("a member on a Pro workspace reads the role reason; the owner there is unblocked", () => {
@@ -156,9 +162,13 @@ describe("AppsPage create eligibility — plan arm", () => {
     expect(appCreateBlockFor(boot, "acme")).toBeNull();
   });
 
-  test("workspaceRequired answers its own reason before any plan or role fact", () => {
-    expect(appCreateBlockFor({ ...boot, workspaceRequired: true }, "acme")).toBe("workspace");
+  test("workspaceRequired answers only when no membership row can", () => {
+    // No ref or an unmatched ref: the deployment cannot say which workspace an App would join.
+    expect(appCreateBlockFor({ ...boot, workspaceRequired: true }, "ghost")).toBe("workspace");
     expect(appCreateBlockFor({ ...freeManagerBoot, workspaceRequired: true }, null)).toBe("workspace");
+    // A resolved membership row outranks the document's stale snapshot.
+    expect(appCreateBlockFor({ ...boot, workspaceRequired: true }, "acme")).toBeNull();
+    expect(appCreateBlockFor({ ...freeManagerBoot, workspaceRequired: true }, "acme")).toBe("plan");
   });
 
   test("a Free manager's page shows the plan reason and disables Create", async () => {

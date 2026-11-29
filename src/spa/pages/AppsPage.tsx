@@ -52,30 +52,35 @@ import { apiBase } from "../workspace-base";
  * Why the create entry is unavailable for the workspace the PATH addresses,
  * recomputed per render — the once-injected `boot.canCreateApp` snapshot goes
  * stale on the first switcher navigation (pushState, no new document). The
- * addressed ref matches a membership on either identifier (id or slug); a page
- * with no ref (the legacy single-workspace mount) keeps trusting the snapshot,
- * as does a ref no membership names (nothing better is known client-side), so
- * those mounts keep the role copy — the server refuses a Free creation either
- * way. `workspaceRequired` (multi-workspace, no target) disables creation
- * regardless — the deployment cannot say which workspace an App would join.
+ * addressed ref matches a membership on either identifier (id or slug).
  *
- * The plan arm is the server's own rule through the same `isFreeTierPlan`; a
- * boot row carries the plan NAME (the switcher chip), and the catalogue seeds
- * every name as its id capitalized, so lowercase is what bridges the two.
- * shortcut: name equals id, upgrade to a plan id on the boot row if a plan is
- * ever renamed. The plan arm outranks the role one: a Free manager is blocked
- * by the plan, not by their role.
+ * A resolved membership answers for itself, most specific fact first: a member
+ * cannot create on ANY plan, so the role outranks the plan; an owner or admin on
+ * the Free tier is refused by the plan, through the same `isFreeTierPlan` the
+ * server uses, against the row's plan ID (never its display name).
+ *
+ * Only when no membership row answers — no ref (the legacy single-workspace
+ * mount) or a ref this login no longer lists — do the boot's snapshot facts
+ * speak: `workspaceRequired` (multi-workspace, no target) disables creation
+ * because the deployment cannot say which workspace an App would join, and
+ * otherwise the snapshot's role stands. A ref-less mount therefore keeps the
+ * role copy for a Free workspace — the server refusal holds either way.
  */
 export function appCreateBlockFor(
   boot: SpaBoot,
   addressedRef: string | null,
 ): "plan" | "role" | "workspace" | null {
+  if (addressedRef !== null) {
+    const membership = boot.memberships?.find(
+      (m) => m.id === addressedRef || m.slug === addressedRef,
+    );
+    if (membership !== undefined) {
+      if (membership.role === "member") return "role";
+      return isFreeTierPlan(membership.planId) ? "plan" : null;
+    }
+  }
   if (boot.workspaceRequired === true) return "workspace";
-  if (addressedRef === null) return boot.canCreateApp === false ? "role" : null;
-  const membership = boot.memberships?.find((m) => m.id === addressedRef || m.slug === addressedRef);
-  if (membership === undefined) return boot.canCreateApp === false ? "role" : null;
-  if (isFreeTierPlan(membership.plan?.toLowerCase())) return "plan";
-  return membership.role === "member" ? "role" : null;
+  return boot.canCreateApp === false ? "role" : null;
 }
 /** The boolean spelling the create controls consume: nothing blocks creation. */
 export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boolean {
