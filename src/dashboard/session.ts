@@ -24,7 +24,8 @@ const FIRST_INSTANCE_KIND = "first-instance";
  * token stand in for another. `readSessionValue` requires `"session"`.
  */
 export type SessionPayload = {
-  kind: "session";
+  /** Absent only on a legacy cookie minted before the marker existed. */
+  kind?: "session";
   login: string;
   name?: string;
   iat: number;
@@ -112,7 +113,30 @@ export async function createSessionValue(
   return signValue(JSON.stringify(payload), secret);
 }
 
-/** Valid signature + shape + not expired → payload; anything else → null. */
+/**
+ * The keys a pre-`kind` session could carry. A legacy token must use ONLY these:
+ * every other same-secret payload (setup intent, bind state, manifest state,
+ * first-instance marker) has different keys or its own `kind`, so this shape
+ * check cannot widen into accepting one of them.
+ */
+const LEGACY_SESSION_KEYS: Record<string, true> = {
+  login: true,
+  name: true,
+  iat: true,
+  exp: true,
+};
+
+/**
+ * Valid signature + shape + not expired → payload; anything else → null.
+ *
+ * Two accepted shapes, both strict:
+ * - `kind: "session"` (what this release mints);
+ * - a LEGACY session, signed before `kind` existed: no `kind` key at all, keys a
+ *   subset of `{login, name, iat, exp}`, and a span no longer than the cookie's
+ *   own lifetime. It exists so a cookie already in a browser keeps working for
+ *   its remaining seven days instead of forcing a re-login. Any other `kind`,
+ *   or a legacy-shaped token carrying an extra key, is refused.
+ */
 export async function readSessionValue(
   value: string | undefined,
   secret: string,
@@ -121,17 +145,27 @@ export async function readSessionValue(
   if (!value) return null;
   const raw = await verifyValue(value, secret);
   if (!raw) return null;
-  let payload: SessionPayload;
+  let payload: Partial<SessionPayload> & Record<string, unknown>;
   try {
-    payload = JSON.parse(raw) as SessionPayload;
+    payload = JSON.parse(raw) as Partial<SessionPayload> & Record<string, unknown>;
   } catch {
     return null;
   }
-  if (payload.kind !== SESSION_KIND) return null;
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
   if (typeof payload.login !== "string" || payload.login.length === 0) return null;
   if (typeof payload.exp !== "number") return null;
-  if (payload.exp <= Math.floor(nowMs / 1000)) return null;
-  return payload;
+  const nowSec = Math.floor(nowMs / 1000);
+  if (payload.exp <= nowSec) return null;
+
+  if (payload.kind === SESSION_KIND) return payload as SessionPayload;
+  if ("kind" in payload) return null;
+
+  // Legacy shape: the previous issuer wrote exactly these keys and nothing else.
+  const keys = Object.keys(payload);
+  if (!keys.every((key) => LEGACY_SESSION_KEYS[key] === true)) return null;
+  if (typeof payload.iat !== "number") return null;
+  if (payload.exp - payload.iat > SESSION_MAX_AGE_SEC) return null;
+  return payload as SessionPayload;
 }
 
 
