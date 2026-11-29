@@ -12,10 +12,7 @@ import {
 } from "./entitlement";
 import {
   OFFICIAL_WORKSPACE_KEY,
-  PRO_APP_LIMIT_DEFAULT,
-  PRO_APP_LIMIT_KEY,
-  PRO_APP_LIMIT_MAX,
-  PRO_APP_LIMIT_MIN,
+  getProAppLimit,
 } from "./runtime-config-store";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
@@ -573,19 +570,20 @@ const effectivePlanIdSql = (workspaceRef: string): string => `COALESCE(
              '${FREE_PLAN_ID}')`;
 
 /**
- * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` follows the
- * operator setting (its default when absent/untrusted), every other plan keeps
- * its catalogue column. The twin of `withAppCap` in `entitlement.ts`; the two
- * spellings are one rule and must change together.
+ * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` is the
+ * caller's trusted integer (`getProAppLimit` — never a CAST of the stored
+ * string), every other plan keeps its catalogue column. The twin of
+ * `withAppCap` in `entitlement.ts`; the two spellings are one rule and must
+ * change together.
  */
-const effectiveAppCapSql = (workspaceRef: string, selfHostedRef: string): string => `CASE
+const effectiveAppCapSql = (
+  workspaceRef: string,
+  selfHostedRef: string,
+  proCapRef: string,
+): string => `CASE
              WHEN ${selfHostedRef} = 1 THEN NULL
              WHEN ${effectivePlanIdSql(workspaceRef)} = '${FREE_PLAN_ID}' THEN 0
-             WHEN ${effectivePlanIdSql(workspaceRef)} = '${PRO_PLAN_ID}' THEN COALESCE(
-               (SELECT CAST(rs.value AS INTEGER) FROM review_runtime_settings rs
-                 WHERE rs.key = '${PRO_APP_LIMIT_KEY}'
-                   AND CAST(rs.value AS INTEGER) BETWEEN ${PRO_APP_LIMIT_MIN} AND ${PRO_APP_LIMIT_MAX}),
-               ${PRO_APP_LIMIT_DEFAULT})
+             WHEN ${effectivePlanIdSql(workspaceRef)} = '${PRO_PLAN_ID}' THEN ${proCapRef}
              ELSE (SELECT p.apps_per_workspace FROM plans p
                     WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
            END`;
@@ -595,7 +593,7 @@ const effectiveAppCapSql = (workspaceRef: string, selfHostedRef: string): string
  * the reason is the plan/cap snapshot the insert tested — never a later read.
  */
 const APP_WRITE_FACTS_SQL = `
-  SELECT ${effectiveAppCapSql("?1", "?2")} AS app_cap,
+  SELECT ${effectiveAppCapSql("?1", "?2", "?3")} AS app_cap,
          ${effectivePlanIdSql("?1")} AS plan_id`;
 
 function installStateFromInstallations(
@@ -944,18 +942,21 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         throw new Error("apps-store: createApp target workspace is not live");
       }
       const selfHosted = input.mode === "self-hosted" ? 1 : 0;
-      // With `mode`, the guard reads the LIVE plan and cap inside the batch —
-      // the caller's start-time verdict cannot hold across the GitHub round
-      // trip. Without it, the caller's resolved `maxApps` is the guard.
+      // With `mode`, the guard reads the LIVE plan inside the batch, while the
+      // Pro cap comes from its ONE trusted parser (a bound integer, never a
+      // CAST of the stored string). The caller's start-time verdict cannot hold
+      // across the GitHub round trip; without `mode`, `maxApps` is the guard.
+      const proCap =
+        input.mode === undefined || selfHosted === 1 ? null : (await getProAppLimit(db)).value;
       const capGuard =
         input.mode !== undefined
           ? `
-              AND (${effectiveAppCapSql("?8", "?9")} IS NULL
+              AND (${effectiveAppCapSql("?8", "?9", "?10")} IS NULL
                    OR (SELECT COUNT(*)
                          FROM app_workspaces w
                          JOIN github_apps b ON b.id = w.app_id
                         WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL)
-                      < ${effectiveAppCapSql("?8", "?9")})`
+                      < ${effectiveAppCapSql("?8", "?9", "?10")})`
           : input.maxApps === null
             ? ""
             : `
@@ -965,7 +966,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                     WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL) < ?9`;
       const capBind =
         input.mode !== undefined
-          ? [selfHosted]
+          ? [selfHosted, proCap]
           : input.maxApps === null
             ? []
             : [input.maxApps];
@@ -1024,7 +1025,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .bind(id, input.workspaceId),
         ...(input.mode === undefined
           ? []
-          : [db.prepare(APP_WRITE_FACTS_SQL).bind(input.workspaceId, selfHosted)]),
+          : [db.prepare(APP_WRITE_FACTS_SQL).bind(input.workspaceId, selfHosted, proCap)]),
       ]);
       if (results[0]!.meta.changes === 0) {
         const stillLive = await db

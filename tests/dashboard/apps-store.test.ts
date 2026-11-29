@@ -14,7 +14,12 @@ import {
   type GithubAppRow,
 } from "../../src/dashboard/apps-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
-import { setOfficialWorkspace } from "../../src/dashboard/runtime-config-store";
+import { checkEntitlement } from "../../src/dashboard/entitlement";
+import {
+  PRO_APP_LIMIT_KEY,
+  getProAppLimit,
+  setOfficialWorkspace,
+} from "../../src/dashboard/runtime-config-store";
 import type { D1StatementLike } from "../../src/store/types";
 import type { TestD1 } from "../store/helpers";
 
@@ -1088,6 +1093,12 @@ function storedDefaultApp(db: TestD1, workspaceId: string): string | null {
   ).default_app_id;
 }
 
+/** Live App rows in the fixture database (the entitlement's app-count input). */
+function appCount(db: TestD1): number {
+  const row = db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get();
+  return row !== null && typeof row === "object" && "n" in row && typeof row.n === "number" ? row.n : 0;
+}
+
 /** SQLite's cumulative row-change counter — the "did anything write?" probe. */
 function totalChanges(db: TestD1): number {
   const row = db.raw.query("SELECT total_changes() AS n").get() as { n: number } | null;
@@ -1429,6 +1440,59 @@ describe("app creation re-resolves the plan and cap at write time", () => {
     expect((await createReviewBotsStore(db).createApp({ ...input(), mode: "saas" })).id).toBe(
       "app-write-time",
     );
+  });
+
+  test("the write-time Pro cap is the entitlement's trusted parse, not a SQL CAST", async () => {
+    // `1junk` is untrusted (the default 5) and `1e1` is ten; a CAST would read
+    // both as 1 and let the write decision diverge from the entitlement.
+    for (const stored of ["1junk", "1e1"]) {
+      const probe = createMigratedTestD1();
+      seedSubscription(probe, WS, "pro");
+      probe.raw
+        .prepare(
+          `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+           VALUES (?1, ?2, ?, 'fixture')`,
+        )
+        .run(PRO_APP_LIMIT_KEY, stored, NOW);
+      const trusted = (await getProAppLimit(probe)).value;
+      expect(trusted).toBe(stored === "1junk" ? 5 : 10);
+
+      for (const count of [trusted - 1, trusted]) {
+        const db = createMigratedTestD1();
+        seedSubscription(db, WS, "pro");
+        db.raw
+          .prepare(
+            `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+             VALUES (?1, ?2, ?, 'fixture')`,
+          )
+          .run(PRO_APP_LIMIT_KEY, stored, NOW);
+        for (let at = 0; at < count; at += 1) {
+          seedScopedBot(db, `app-seed-${at}`, { workspaceId: WS });
+        }
+        const verdict = await checkEntitlement({
+          db,
+          mode: "saas",
+          workspaceId: WS,
+          kind: "app-count",
+          liveAppCount: async () => appCount(db),
+        });
+        expect(verdict.ok).toBe(count < trusted);
+
+        const id = `app-${stored}-${count}`;
+        const write = createReviewBotsStore(db).createApp({
+          ...input(),
+          id,
+          githubAppId: 5400 + count,
+          mode: "saas",
+          maxApps: 99,
+        });
+        if (verdict.ok) {
+          expect((await write).id).toBe(id);
+        } else {
+          await expect(write).rejects.toMatchObject({ name: "AppCountExceededError", limit: trusted });
+        }
+      }
+    }
   });
 });
 
