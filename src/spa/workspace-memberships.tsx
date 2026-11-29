@@ -33,4 +33,21 @@ export function useRenameMembership(): (ref: string | null, name: string) => voi
   return useContext(WorkspaceMembershipsContext)?.rename ?? noopRename;
 }
 
+/**
+ * The membership a page acts for: the PATH's ref when it resolves, else the
+ * boot's addressed workspace, else the first row — so the supported ref-less
+ * `/dashboard` mount still names a plan. Undefined only when this boot lists no
+ * memberships at all, which is the one case a plan-derived control must fail
+ * closed on.
+ */
+export function effectiveMembership(
+  boot: SpaBoot,
+  addressedRef: string | null,
+): NonNullable<SpaBoot["memberships"]>[number] | undefined {
+  const rows = boot.memberships ?? [];
+  const byRef = (ref: string | null | undefined) =>
+    ref == null ? undefined : rows.find((m) => m.id === ref || m.slug === ref);
+  return byRef(addressedRef) ?? byRef(boot.workspaceRef) ?? rows[0];
+}
+
 function noopRename(): void {}

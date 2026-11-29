@@ -2373,9 +2373,9 @@ function defaultAppPayload(resolved: ResolvedDefaultApp) {
 
 /**
  * The only default-App mutation. The store decides every refusal from one
- * facts row inside the write's transaction; the route maps the outcome to its
- * frozen status and answers the re-resolved block so the caller needs no
- * second read.
+ * facts row inside the write's transaction, and answers the App plus the
+ * platform face it read in that same batch — the route never resolves again
+ * after the commit, so a write that landed cannot surface as a failure.
  */
 const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   const gate = await requireMember(c);
@@ -2414,9 +2414,11 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
     return c.json({ error: "default App write landed without its row" }, 500);
   }
   return c.json({
-    default_app: defaultAppPayload(
-      await resolveDefaultApp(gate.db, gate.scope.workspaceId, mode),
-    ),
+    default_app: {
+      bot_id: outcome.app.id,
+      github_app_id: outcome.app.github_app_id,
+      platform_app: outcome.platform,
+    },
   });
 };
 
@@ -5741,6 +5743,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     return c.json({ error: SHARED_BOT_REFUSAL(verdict.refusal.planId) }, 400);
   }
   const store = createTargetsStore(member.db);
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const created: Array<{ target_id: string; repo_id: number; repo_owner: string; repo_name: string }> = [];
   const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
   for (const repository of repositories) {
@@ -5751,6 +5754,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       repoOwner: repository.owner,
       repoName: repository.name,
       createdBy: member.user.github_login,
+      mode,
     });
     if (outcome.outcome === "created") {
       created.push({
@@ -5759,9 +5763,14 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
         repo_owner: repository.owner,
         repo_name: repository.name,
       });
-    } else {
-      duplicates.push(repository);
+      continue;
     }
+    // The write re-checked the plan/platform rule inside its own batch: a
+    // downgrade during the installation walk refuses here, not as a duplicate.
+    if (outcome.outcome === "platform_app_required") {
+      return c.json({ error: "platform_app_required", created }, 409);
+    }
+    duplicates.push(repository);
   }
   return c.json({ created, duplicates }, 201);
 };

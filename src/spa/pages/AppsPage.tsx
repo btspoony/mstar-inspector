@@ -55,6 +55,7 @@ import { GitHubMark } from "./LoginPage";
 import { postInstallationBind } from "./SettingsPage";
 import { legacyBotsTabRedirect } from "../routes";
 import { apiBase } from "../workspace-base";
+import { effectiveMembership } from "../workspace-memberships";
 /**
  * Why the create entry is unavailable for the workspace the PATH addresses,
  * recomputed per render — the once-injected `boot.canCreateApp` snapshot goes
@@ -92,22 +93,6 @@ export function appCreateBlockFor(
 /** The boolean spelling the create controls consume: nothing blocks creation. */
 export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boolean {
   return appCreateBlockFor(boot, addressedRef) === null;
-}
-/**
- * The membership the page acts for: the PATH's ref when it resolves, else the
- * boot's addressed workspace, else the first row — so the supported ref-less
- * `/dashboard` mount still renders its workspace's default-App face rather than
- * falling silent. Undefined only when this boot lists no memberships at all;
- * that is the one case the writable control fails closed on.
- */
-function effectiveMembership(
-  boot: SpaBoot,
-  addressedRef: string | null,
-): NonNullable<SpaBoot["memberships"]>[number] | undefined {
-  const rows = boot.memberships ?? [];
-  const byRef = (ref: string | null | undefined) =>
-    ref == null ? undefined : rows.find((m) => m.id === ref || m.slug === ref);
-  return byRef(addressedRef) ?? byRef(boot.workspaceRef) ?? rows[0];
 }
 /**
  * One Apps list read under the given base. The base is a parameter, not
@@ -296,11 +281,20 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     void load();
   }, [load]);
   const [defaultWrite, setDefaultWrite] = useState({ saving: false, saved: false, failed: false });
+  // A switch re-addresses the page: the previous workspace's feedback is not
+  // this workspace's state.
+  useEffect(() => {
+    setDefaultWrite({ saving: false, saved: false, failed: false });
+  }, [base]);
   const chooseDefaultApp = useCallback(
     async (botId: string): Promise<void> => {
       setDefaultWrite({ saving: true, saved: false, failed: false });
       try {
         const answer = await saveDefaultApp(base, botId);
+        // The answer belongs to the workspace this call was made for. After a
+        // pushState switch it must not overwrite the current workspace's value
+        // or feedback.
+        if (apiBase() !== base) return;
         const resolvedDefault = answer.status === 200 ? readDefaultAppAnswer(answer.body) : null;
         if (resolvedDefault === null) {
           setDefaultWrite({ saving: false, saved: false, failed: true });
@@ -315,6 +309,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         );
         setDefaultWrite({ saving: false, saved: true, failed: false });
       } catch {
+        if (apiBase() !== base) return;
         setDefaultWrite({ saving: false, saved: false, failed: true });
       }
     },

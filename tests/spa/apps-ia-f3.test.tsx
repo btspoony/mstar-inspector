@@ -569,3 +569,66 @@ describe("default-App selector (mounted)", () => {
     }
   });
 });
+
+describe("default-App write across a workspace switch (F6)", () => {
+  test("a late answer for the previous workspace is dropped", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    let release: (value: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const acmePayload = selectorPayload();
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "PATCH") return held;
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Second App");
+
+      await pickDefaultApp(win, "First App");
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      release(
+        new Response(
+          JSON.stringify({ default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await settle();
+      expect(trigger()).toContain("Beta App");
+      expect(container.textContent ?? "").not.toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});

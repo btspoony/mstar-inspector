@@ -540,8 +540,31 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
       .query("SELECT COUNT(*) AS n FROM review_targets WHERE workspace_id = 'default' AND deleted_at IS NULL")
       .get() as { n: number }).n;
 
+  /** Pin the seeded App as the platform App, so the Free add-repository gate admits it. */
+  function makePlatformApp(db: TestD1, appId: string): void {
+    db.raw
+      .prepare("UPDATE github_apps SET scope = 'shared', shared_at = datetime('now') WHERE id = ?")
+      .run(appId);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'default', datetime('now'), 'fixture')
+         ON CONFLICT(key) DO UPDATE SET value = 'default'`,
+      )
+      .run();
+    db.raw.prepare("UPDATE workspaces SET default_app_id = ? WHERE id = 'default'").run(appId);
+    // A shared App's installations are read through their workspace binding, so
+    // the fixture's installation must be bound for the walk to see it.
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = 'default' WHERE app_id = ?")
+      .run(appId);
+  }
+
   test("a chain that can only execute through a shared bot refuses under a plan without the capability", async () => {
     const { db, botId } = await seededWorld({ target: false, installations: [INSTALLATION] });
+    // The Free add-repository gate only admits the platform App; make this one
+    // it, so the refusal under test is the shared-bot entitlement itself.
+    makePlatformApp(db, botId);
     mountSharedBotOnly(db, botId);
     // The fixture's point: the chain really does need the plan's capability.
     expect(await createReviewBotsStore(db).chainNeedsSharedBot(botId, "default")).toBe(true);
@@ -574,7 +597,7 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     expect(defaultTargets(db)).toBe(1);
   });
 
-  test("a chain holding the workspace's own bot creates on the free plan, exactly as the relay admits it", async () => {
+  test("the free plan no longer creates through its own App: the platform requirement refuses it", async () => {
     const { db, botId } = await seededWorld({ target: false, installations: [INSTALLATION] });
     expect(await createReviewBotsStore(db).chainNeedsSharedBot(botId, "default")).toBe(false);
     grant([{ id: 801, owner: "acme", name: "api" }]);
@@ -584,8 +607,33 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
       repositories: [{ repo_id: 801, owner: "acme", name: "api" }],
     });
 
-    expect(res.status).toBe(201);
-    expect(defaultTargets(db)).toBe(1);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable" });
+    expect(defaultTargets(db)).toBe(0);
+  });
+
+  test("a downgrade during the installation walk refuses the insert, not a duplicate", async () => {
+    const { db, botId } = await seededWorld({ target: false, installations: [INSTALLATION] });
+    // Paid at the route's pre-check; the walk is where the downgrade lands.
+    seedSubscription(db, "pro");
+    grant([{ id: 801, owner: "acme", name: "api" }]);
+    const upstream = globalThis.fetch;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const response = await upstream(input, init);
+      db.raw
+        .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = 'default'")
+        .run();
+      return response;
+    }) as typeof fetch;
+
+    const res = await postSaas(db, "/dashboard/default/api/targets", "mallory", {
+      bot_id: botId,
+      repositories: [{ repo_id: 801, owner: "acme", name: "api" }],
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_required", created: [] });
+    expect(defaultTargets(db)).toBe(0);
   });
 
   test("one target per selected repository, each inheriting the workspace defaults", async () => {

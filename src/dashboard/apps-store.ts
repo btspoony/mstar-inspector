@@ -2821,12 +2821,17 @@ export type ResolvedDefaultApp = {
   platform: { app: PlatformApp; visible: boolean } | null;
 };
 
+/** The platform App as the write answer states it: link slug + usability here. */
+export type DefaultAppPlatform = { slug: string | null; installed: boolean };
+
 /**
  * The default-App write's outcome. Same value-not-message rule as
- * {@link BotScopeOutcome}: the route maps each value to its frozen status.
+ * {@link BotScopeOutcome}: the route maps each value to its frozen status. The
+ * `ok` value carries BOTH faces the response needs, read in the writing batch,
+ * so the route never resolves again after commit.
  */
 export type DefaultAppOutcome =
-  | { outcome: "ok"; app: GithubAppRow }
+  | { outcome: "ok"; app: GithubAppRow; platform: DefaultAppPlatform | null }
   | { outcome: "plan_default_app_fixed" }
   | { outcome: "app_not_visible" }
   | { outcome: "official_app_not_shared" }
@@ -2930,6 +2935,20 @@ const DEFAULT_APP_PAYLOAD_SQL = `
     LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1
    WHERE g.id = ?2 AND g.deleted_at IS NULL`;
 
+/**
+ * The platform App face of the same answer, read INSIDE the write's batch so a
+ * committed write never depends on a post-commit resolution: the official
+ * workspace's live shared stored default, plus whether this workspace can use
+ * it. `?1` is the writing workspace.
+ */
+const DEFAULT_APP_PLATFORM_SQL = `
+  SELECT a.github_slug AS slug, ${visibleAppConditionSql("a.id")} AS installed
+    FROM review_runtime_settings s
+    JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL AND a.scope = 'shared'
+   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
+   LIMIT 1`;
+
 function platformAppOf(row: GithubAppRow): PlatformApp {
   return { id: row.id, githubAppId: row.github_app_id, slug: row.github_slug, name: row.name };
 }
@@ -3015,11 +3034,29 @@ export type AddRepositoryAppVerdict =
     };
 
 /**
+ * The Free add-repository gate's ONE fact beyond the plan: the platform App id
+ * and whether this workspace can use it. No visible-set read and no sort — a
+ * paid workspace never pays for an unrelated Apps read, and a Free one asks
+ * exactly this question.
+ */
+const PLATFORM_APP_INSTALL_SQL = `
+  SELECT a.id,
+         (EXISTS (SELECT 1 FROM app_workspaces aw
+                   WHERE aw.app_id = a.id AND aw.workspace_id = ?1)
+          OR EXISTS (SELECT 1 FROM app_installations ai
+                      WHERE ai.github_app_id = a.id AND ai.workspace_id = ?1)) AS installed
+    FROM review_runtime_settings s
+    JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL AND a.scope = 'shared'
+   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
+   LIMIT 1`;
+
+/**
  * Whether this workspace may add a repository through the named App. A Free
  * workspace reviews through the platform App: it must exist, be installed
  * here, and be the one the request names. Pro/Unlimited pass and keep the
- * route's own visibility check. Nothing is re-derived — one
- * {@link resolveDefaultApp} call answers all three facts.
+ * route's own visibility check. Only the plan and the platform row are read —
+ * never the full visible set, so an unrelated Apps read cannot block creation.
  */
 export async function resolveAddRepositoryApp(
   db: AppsStoreD1,
@@ -3027,11 +3064,15 @@ export async function resolveAddRepositoryApp(
   mode: DeploymentMode,
   requestedAppId: string,
 ): Promise<AddRepositoryAppVerdict> {
-  const resolved = await resolveDefaultApp(db, workspaceId, mode);
-  if (!isFreeTierPlan(resolved.plan.id)) return { ok: true };
-  if (resolved.platform === null) return { ok: false, reason: "platform_app_unavailable" };
-  if (!resolved.platform.visible) return { ok: false, reason: "platform_app_not_installed" };
-  if (requestedAppId !== resolved.platform.app.id) return { ok: false, reason: "platform_app_required" };
+  const plan = await resolveWorkspacePlan(db, workspaceId, mode);
+  if (!isFreeTierPlan(plan.id)) return { ok: true };
+  const platform = await db
+    .prepare(PLATFORM_APP_INSTALL_SQL)
+    .bind(workspaceId)
+    .first<{ id: string; installed: number }>();
+  if (platform === null) return { ok: false, reason: "platform_app_unavailable" };
+  if (platform.installed !== 1) return { ok: false, reason: "platform_app_not_installed" };
+  if (requestedAppId !== platform.id) return { ok: false, reason: "platform_app_required" };
   return { ok: true };
 }
 
@@ -3067,15 +3108,24 @@ export async function setDefaultApp(
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
   if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
 
-  const [write, payload, trailing] = await db.batch([
+  const [write, payload, platform, trailing] = await db.batch([
     db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
     db.prepare(DEFAULT_APP_PAYLOAD_SQL).bind(workspaceId, appId),
+    db.prepare(DEFAULT_APP_PLATFORM_SQL).bind(workspaceId),
     factsStatement(),
   ]);
   if ((write?.meta.changes ?? 0) > 0) {
     const app = payload?.results[0] as GithubAppRow | undefined;
     if (app === undefined) return { outcome: "app_row_missing_after_write" };
-    return { outcome: "ok", app };
+    const platformRow = platform?.results[0] as { slug: string | null; installed: number } | undefined;
+    return {
+      outcome: "ok",
+      app,
+      platform:
+        platformRow === undefined
+          ? null
+          : { slug: platformRow.slug, installed: platformRow.installed === 1 },
+    };
   }
 
   const refusal = trailing?.results[0] as WriteFacts | undefined;

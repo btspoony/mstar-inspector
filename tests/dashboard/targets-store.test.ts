@@ -195,6 +195,7 @@ describe("create (one repository, one workspace)", () => {
       repoOwner: "acme",
       repoName: "widgets",
       createdBy: "octocat",
+      mode: "self-hosted",
     });
     expect(result.outcome).toBe("created");
     if (result.outcome !== "created") throw new Error("unreachable");
@@ -221,11 +222,34 @@ describe("create (one repository, one workspace)", () => {
       repoOwner: "acme",
       repoName: "widgets",
       createdBy: "octocat",
+      mode: "self-hosted" as const,
     };
 
     expect((await store.create(input)).outcome).toBe("created");
     expect(await store.create(input)).toEqual({ outcome: "duplicate" });
     expect(targetCount(db)).toBe(1);
+  });
+
+  test("a free plan refuses a non-platform App at the write, and a duplicate stays a duplicate", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-refuse");
+    const store = createTargetsStore(db);
+    const input = {
+      workspaceId: WS,
+      botId: "bot-refuse",
+      repoId: 9600,
+      repoOwner: "acme",
+      repoName: "widgets",
+      createdBy: "octocat",
+    };
+
+    expect(await store.create({ ...input, mode: "saas" })).toEqual({ outcome: "platform_app_required" });
+    expect(targetCount(db)).toBe(0);
+
+    expect((await store.create({ ...input, mode: "self-hosted" })).outcome).toBe("created");
+    // The gate fails again here, but the row already exists: the classifier
+    // reports the duplicate, not the plan refusal.
+    expect(await store.create({ ...input, mode: "saas" })).toEqual({ outcome: "duplicate" });
   });
 
   test("a migrated unclaimed row of the same repository is a duplicate", async () => {
@@ -242,6 +266,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).toEqual({ outcome: "duplicate" });
     expect(targetCount(db)).toBe(1);
@@ -277,6 +302,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).toEqual({ outcome: "duplicate" });
     expect(
@@ -287,6 +313,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "old",
         createdBy: "octocat",
+        mode: "self-hosted",
       })).outcome,
     ).toBe("created");
   });
@@ -296,7 +323,7 @@ describe("create (one repository, one workspace)", () => {
     seedBot(db, "bot-1");
     seedBot(db, "bot-2");
     const store = createTargetsStore(db);
-    const input = { workspaceId: WS, repoId: 9410, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
+    const input = { workspaceId: WS, repoId: 9410, repoOwner: "acme", repoName: "widgets", createdBy: "octocat", mode: "self-hosted" as const };
 
     expect((await store.create({ ...input, botId: "bot-1" })).outcome).toBe("created");
     expect((await store.create({ ...input, botId: "bot-2" })).outcome).toBe("created");
@@ -316,6 +343,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).rejects.toThrow(/repo id/);
     await expect(
@@ -326,6 +354,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: " ",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).rejects.toThrow(/owner and name/);
     expect(targetCount(db)).toBe(0);
@@ -428,6 +457,7 @@ describe("resolveByRepo (webhook resolution)", () => {
           repoOwner: "ACME",
           repoName: "WIDGETS",
           createdBy: "octocat",
+          mode: "self-hosted",
         })
       ).outcome,
     ).toBe("duplicate");

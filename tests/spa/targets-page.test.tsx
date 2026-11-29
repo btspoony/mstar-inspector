@@ -591,6 +591,33 @@ describe("add-repository dialog (static SSR)", () => {
     expect(confirmDisabled(markup)).toBe(true);
   });
 
+  test("an installed platform App with no slug proceeds — the missing destination only blocks installing", () => {
+    const markup = renderBody({
+      apps: [app()],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { slug: null, installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformFixed"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).toContain(t("en", "targets.addDialog.stepApp"));
+    expect(markup).not.toContain('role="combobox"');
+  });
+
+  test("the locked dialog never falls back to another row when the pinned App is missing", () => {
+    const markup = renderBody({
+      apps: [app({ app_id: 9402, bot_id: "bot-2", name: "Second App" })],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { slug: "acme-inspector", installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain("Second App");
+    expect(markup).not.toContain('role="combobox"');
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
   test("an unlocked dialog keeps its App selector whatever the platform block says", () => {
     const markup = renderBody({ apps: [app()], platformApp: null });
     expect(markup).toContain('role="combobox"');
@@ -621,8 +648,9 @@ const BOOT: SpaBoot = {
 async function mountTargets(
   element: ReturnType<typeof createElement>,
   respond: (wire: Wire) => Response | Promise<Response>,
+  url = "http://localhost/dashboard/acme/repos",
 ) {
-  const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos");
+  const { win, cleanup } = installDom(url);
   const realFetch = globalThis.fetch;
   const sent: Wire[] = [];
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
@@ -1433,6 +1461,51 @@ describe("the Free add-repository face (mounted)", () => {
       // are the ones offered, and the other App's never appear.
       await filter(view.win, "acme");
       expect(listed(view.win)).toEqual(["acme/api"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a ref-less /dashboard mount still locks the Free workspace to the platform App", async () => {
+    const boot: SpaBoot = {
+      locale: "en",
+      login: "mallory",
+      name: null,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+    };
+    const view = await mountTargets(
+      createElement(TargetsPage, { boot }),
+      (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return wireJson({
+            viewer: { login: "mallory", role: "owner" },
+            apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+            default_app: {
+              bot_id: "bot-1",
+              github_app_id: 9401,
+              platform_app: { slug: "acme-inspector", installed: true },
+            },
+            shared_bots: [],
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+        if (wire.url.endsWith("/installation-repositories")) {
+          return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+        }
+        return wireJson({});
+      },
+      "http://localhost/dashboard/repos",
+    );
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+
+      const dialog = view.dialog();
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
     } finally {
       await view.unmount();
     }

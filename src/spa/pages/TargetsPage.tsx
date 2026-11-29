@@ -36,6 +36,7 @@ import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
+import { effectiveMembership } from "../workspace-memberships";
 import { AppInsightsTab } from "./AppInsightsTab";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
@@ -419,13 +420,19 @@ export function AddRepositoryDialogBody({
   const selectedApp = apps.find((app) => String(app.app_id) === appId) ?? null;
   const fixedApp = apps.find((app) => app.app_id === defaultAppId) ?? null;
   const installed = installations.state === "ok" && installations.installations.length > 0;
-  // S3 (no platform App, or one with no install destination) or S2 (not
-  // installed here): nothing the dialog could submit would pass the server
-  // rule, so it explains the block instead. An install prompt always carries a
-  // destination, so a slugless App is never S2.
+  // S3 (no platform App, or one that still NEEDS installing with no install
+  // destination), S2 (not installed here), or S1's read disagreement (the
+  // locked platform App is absent from the list): nothing the dialog could
+  // submit would pass the server rule, so it explains the block instead. An
+  // installed App proceeds even without a slug — the destination only serves
+  // the install prompt.
   const platformInstallHref = appInstallHref(platformApp?.slug ?? null);
-  const platformUnavailable = platformApp === null || platformInstallHref === null;
-  const platformBlocked = locked && (platformUnavailable || !platformApp.installed);
+  const platformUnavailable = platformApp === null || (!platformApp.installed && platformInstallHref === null);
+  // S1: the locked face is the payload's platform App. A visible-App list that
+  // does not carry it is a read disagreement — block, never fall back to
+  // another App the server would refuse.
+  const pinnedMissing = locked && platformApp !== null && platformApp.installed && fixedApp === null;
+  const platformBlocked = locked && (platformUnavailable || !platformApp.installed || pinnedMissing);
   const confirmDisabled =
     platformBlocked ||
     apps.length === 0 ||
@@ -447,15 +454,15 @@ export function AddRepositoryDialogBody({
           <p className="text-sm text-muted-foreground">
             {t(
               locale,
-              platformUnavailable
+              platformUnavailable || pinnedMissing
                 ? "targets.addDialog.platformUnavailable"
                 : "targets.addDialog.platformInstallRequired",
             )}
           </p>
-          {platformInstallHref === null ? null : (
+          {platformUnavailable || pinnedMissing ? null : (
             <a
               className="text-sm text-primary underline-offset-4 hover:underline"
-              href={platformInstallHref}
+              href={platformInstallHref ?? undefined}
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -692,16 +699,17 @@ export function AddRepositoryDialog({
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
   // S7: preselect the resolved default when it is still in the loaded list, so
-  // the dialog opens on the same App the Apps page marks. Locked is Free's
-  // default, which the resolver already pins to the platform App. A stale
-  // stored default simply falls through to the first row (S9).
-  const selectedApp =
-    (locked
-      ? apps.find((app) => app.app_id === defaultApp?.github_app_id)
-      : apps.find((app) => app.app_id === pickedAppId) ??
-        apps.find((app) => app.app_id === defaultApp?.github_app_id)) ??
-    apps[0] ??
-    null;
+  // the dialog opens on the same App the Apps page marks. S1: a locked Free
+  // dialog is pinned to the payload's platform App — when the list does not
+  // carry it, select NOTHING (the body blocks) rather than another row the
+  // server would refuse. A stale unlocked default falls through to the first
+  // row (S9).
+  const selectedApp = locked
+    ? (apps.find((app) => app.app_id === defaultApp?.github_app_id) ?? null)
+    : (apps.find((app) => app.app_id === pickedAppId) ??
+        apps.find((app) => app.app_id === defaultApp?.github_app_id) ??
+        apps[0] ??
+        null);
   const appId = selectedApp === null ? "" : String(selectedApp.app_id);
   const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
@@ -870,14 +878,14 @@ function canManageHere(boot: SpaBoot): boolean {
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
 }
 /**
- * Free-ness for the add dialog, read from the workspace the PATH addresses —
- * the same `apiBase` source the reads use, so a `pushState` switch re-evaluates
- * it without a reload. No membership row means no plan knowledge: the dialog
- * keeps its selector and the server refusal is what holds the rule.
+ * Free-ness for the add dialog, read from the workspace this page acts for —
+ * the path ref, else the boot's addressed workspace, else the first membership
+ * (the ref-less `/dashboard` mount included). No membership row at all means no
+ * plan knowledge: the dialog keeps its selector and the server refusal holds.
  */
 function isFreeWorkspaceHere(boot: SpaBoot, base: string): boolean {
   const ref = base === "/dashboard" ? null : base.slice("/dashboard/".length);
-  const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
+  const membership = effectiveMembership(boot, ref);
   return membership !== undefined && isFreeTierPlan(membership.planId);
 }
 export function TargetsPage({ boot }: { boot: SpaBoot }) {

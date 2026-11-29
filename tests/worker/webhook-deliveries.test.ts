@@ -598,6 +598,7 @@ describe("per-App webhook face — best-effort delivery recording", () => {
       repoOwner: "test-owner",
       repoName: "test-repo",
       createdBy: "tester",
+      mode: "self-hosted",
     });
     if (target.outcome !== "created") throw new Error("the fixture target was not created");
     db.raw
