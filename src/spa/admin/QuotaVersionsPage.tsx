@@ -103,7 +103,7 @@ export function QuotaVersionsPage({ locale }: { locale: Locale }) {
             size="xs"
             className="font-medium tabular-nums text-foreground"
             aria-expanded={open}
-            aria-controls={`details-${row.id}`}
+            aria-controls={open ? `details-${row.id}` : undefined}
             aria-label={t(locale, "admin.quotaVersions.detailsToggle", { version: row.version })}
             onClick={() => setOpenVersionId(open ? null : row.id)}
           >
@@ -165,11 +165,8 @@ export function QuotaVersionsPage({ locale }: { locale: Locale }) {
               columns={columns}
               rows={data.versions}
               rowKey={(row) => row.id}
-              details={(row, close) => (
-                <QuotaVersionDetails locale={locale} row={row} plans={data.plans} close={close} />
-              )}
+              details={(row) => <QuotaVersionDetails locale={locale} row={row} plans={data.plans} />}
               expandedKey={openVersionId}
-              onToggleRow={(key) => setOpenVersionId((previous) => (previous === key ? null : key))}
             />
             <CreateQuotaVersionForm
               key={data.judgingVersion ?? 0}
@@ -188,12 +185,10 @@ function QuotaVersionDetails({
   locale,
   row,
   plans,
-  close,
 }: {
   locale: Locale;
   row: QuotaVersionRow;
   plans: QuotaVersionsData["plans"];
-  close: (() => void) | undefined;
 }) {
   return (
     <div className="flex flex-col gap-1.5">
@@ -209,20 +204,20 @@ function QuotaVersionDetails({
         {t(locale, "admin.quotaVersions.detailsRpPerCredit", { value: row.rpPerCredit })}
       </p>
       <ul className="flex flex-col gap-0.5">
-        {plans.map((plan) => (
-          <li key={plan.id} className="text-sm tabular-nums">
-            {t(locale, "admin.quotaVersions.detailsCeiling", {
-              plan: plan.name,
-              ceiling: row.monthlyRp[plan.id] ?? t(locale, "admin.quotaVersions.detailsUnlimited"),
-            })}
-          </li>
-        ))}
+        {plans.map((plan) => {
+          // An absent key means this version does not cover the plan at all;
+          // an explicit null means covered without a ceiling.
+          const ceiling =
+            plan.id in row.monthlyRp
+              ? (row.monthlyRp[plan.id] ?? t(locale, "admin.quotaVersions.detailsUnlimited"))
+              : t(locale, "admin.quotaVersions.detailsNotCovered");
+          return (
+            <li key={plan.id} className="text-sm tabular-nums">
+              {t(locale, "admin.quotaVersions.detailsCeiling", { plan: plan.name, ceiling })}
+            </li>
+          );
+        })}
       </ul>
-      {close === undefined ? null : (
-        <Button type="button" variant="ghost" size="xs" className="self-start" onClick={close}>
-          {t(locale, "admin.quotaVersions.detailsClose")}
-        </Button>
-      )}
     </div>
   );
 }

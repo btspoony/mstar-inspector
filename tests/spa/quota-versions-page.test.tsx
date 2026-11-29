@@ -246,18 +246,23 @@ describe("console quota versions page", () => {
     expect(toggle).not.toBeNull();
     expect(toggle?.getAttribute("type")).toBe("button");
     expect(toggle?.getAttribute("aria-expanded")).toBe("false");
-    expect(surface.container.querySelector('[role="region"]')).toBeNull();
+    // Label in Name: the accessible name starts with the visible `v{n}` token.
+    expect(toggle?.getAttribute("aria-label")).toContain("v1");
+    expect(surface.container.querySelector('[id^="details-"]')).toBeNull();
+    expect(toggle?.getAttribute("aria-controls")).toBeNull();
 
     await surface.click(toggle);
 
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
     const controls = toggle?.getAttribute("aria-controls");
     expect(controls).toBeTruthy();
-    const region = surface.container.querySelector(`#${controls}`);
-    expect(region).not.toBeNull();
-    expect(region?.getAttribute("role")).toBe("region");
+    const detailsCell = surface.container.querySelector(`#${controls}`);
+    expect(detailsCell).not.toBeNull();
+    // Native td semantics kept: no role override on the details cell.
+    expect(detailsCell?.getAttribute("role")).toBeNull();
+    expect(detailsCell?.tagName).toBe("TD");
 
-    const body = region?.textContent ?? "";
+    const body = detailsCell?.textContent ?? "";
     expect(body).toContain(t("en", "admin.quotaVersions.detailsTitle"));
     expect(body).toContain("1");
     expect(body).toContain("2");
@@ -275,11 +280,48 @@ describe("console quota versions page", () => {
       }),
     );
     expect(body).not.toContain("null");
+    // The panel holds no interactive control; the toggle is the way back.
+    expect(detailsCell?.querySelector("button")).toBeNull();
 
     await surface.click(toggle);
 
     expect(toggle?.getAttribute("aria-expanded")).toBe("false");
-    expect(surface.container.querySelector('[role="region"]')).toBeNull();
+    expect(toggle?.getAttribute("aria-controls")).toBeNull();
+    expect(surface.container.querySelector('[id^="details-"]')).toBeNull();
+    await surface.close();
+  });
+
+  test("a plan absent from the version reads as not covered, distinct from an unlimited null", async () => {
+    const gapped = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(gapped));
+
+    await surface.click(expandToggle(surface, 1));
+
+    const detailsCell = surface.container.querySelector('[id^="details-"]');
+    const body = detailsCell?.textContent ?? "";
+    const absentText = t("en", "admin.quotaVersions.detailsNotCovered");
+    const unlimitedText = t("en", "admin.quotaVersions.detailsUnlimited");
+    expect(absentText).not.toBe(unlimitedText);
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: absentText }),
+    );
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", {
+        plan: "Unlimited",
+        ceiling: unlimitedText,
+      }),
+    );
+    expect(body).not.toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: unlimitedText }),
+    );
     await surface.close();
   });
 
@@ -309,24 +351,27 @@ describe("console quota versions page", () => {
     expect(secondToggle).not.toBeNull();
     expect(firstToggle).not.toBe(secondToggle);
 
+    const detailsRows = (surface: Surface) =>
+      surface.container.querySelectorAll('[id^="details-"]');
+
     await surface.click(firstToggle);
-    expect(surface.container.querySelectorAll('[role="region"]').length).toBe(1);
-    const firstRegionId = surface.container
-      .querySelector('[role="region"]')
-      ?.getAttribute("id");
-    expect(firstToggle?.getAttribute("aria-controls")).toBe(firstRegionId);
-    expect(surface.container.querySelector('[role="region"]')?.textContent).toContain(
+    expect(detailsRows(surface).length).toBe(1);
+    const firstDetailsId = detailsRows(surface)[0]?.getAttribute("id");
+    expect(firstToggle?.getAttribute("aria-controls")).toBe(firstDetailsId);
+    expect(secondToggle?.getAttribute("aria-controls")).toBeNull();
+    expect(detailsRows(surface)[0]?.textContent).toContain(
       t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
     );
 
     await surface.click(secondToggle);
-    expect(surface.container.querySelectorAll('[role="region"]').length).toBe(1);
+    expect(detailsRows(surface).length).toBe(1);
     expect(firstToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(firstToggle?.getAttribute("aria-controls")).toBeNull();
     expect(secondToggle?.getAttribute("aria-expanded")).toBe("true");
     expect(secondToggle?.getAttribute("aria-controls")).toBe(
-      surface.container.querySelector('[role="region"]')?.getAttribute("id"),
+      detailsRows(surface)[0]?.getAttribute("id"),
     );
-    expect(surface.container.querySelector('[role="region"]')?.textContent).toContain(
+    expect(detailsRows(surface)[0]?.textContent).toContain(
       t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 1000 }),
     );
     await surface.close();

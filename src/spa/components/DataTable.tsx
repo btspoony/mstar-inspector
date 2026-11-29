@@ -16,16 +16,14 @@ export function DataTable<T>({
   rowProps,
   details,
   expandedKey,
-  onToggleRow,
 }: {
   columns: readonly DataTableColumn<T>[];
   rows: readonly T[];
   rowKey: (row: T) => string;
   empty?: ReactNode;
   rowProps?: (row: T) => ComponentProps<"tr">;
-  details?: (row: T, close: (() => void) | undefined) => ReactNode;
+  details?: (row: T) => ReactNode;
   expandedKey?: string | null;
-  onToggleRow?: (key: string) => void;
 }) {
   if (rows.length === 0 && empty !== undefined) return <>{empty}</>;
 
@@ -75,13 +73,8 @@ export function DataTable<T>({
                 </TableRow>
                 {open ? (
                   <TableRow className="hover:bg-inherit">
-                    <TableCell
-                      id={`details-${key}`}
-                      role="region"
-                      colSpan={columns.length}
-                      className="whitespace-normal"
-                    >
-                      {details(row, onToggleRow === undefined ? undefined : () => onToggleRow(key))}
+                    <TableCell id={`details-${key}`} colSpan={columns.length} className="whitespace-normal">
+                      {details(row)}
                     </TableCell>
                   </TableRow>
                 ) : null}

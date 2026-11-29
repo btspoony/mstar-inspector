@@ -47,6 +47,14 @@ describe("DataTable", () => {
     expect(html.match(/<td/g)).toHaveLength(rows.length * columns.length);
   });
 
+  test("without details props the plain table emits no aria-controls and no extra body row", () => {
+    const html = render({ columns, rows, rowKey: (row) => row.slug });
+    expect(html).not.toContain("aria-controls");
+    expect(html).not.toContain("details-");
+    const [, ...body] = rowTags(html);
+    expect(body).toHaveLength(rows.length);
+  });
+
   test("a page row class merges into the row face", () => {
     const html = render({
       columns,

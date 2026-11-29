@@ -1070,11 +1070,12 @@ their own beyond what the component layer already declares:
   `surface-raised` at `label-12`; cells `copy-14`; row hairline
   `border-subtle`; row hover `surface-inset`. Tabular figures on numeric
   columns. A row may expand to a details row: `DataTable` takes an opt-in
-  `details` renderer plus `expandedKey` / `onToggleRow`, and the open row is
-  followed by one row whose single cell spans every column and carries the
-  `role="region"` the toggle's `aria-controls` names. The page owns which
-  row is open — the primitive stays hook-free — and a caller passing neither
-  prop renders the plain table, byte-identical, with no second row.
+  `details` renderer plus `expandedKey`, and the open row is followed by
+  one row whose single cell spans every column — a plain cell the toggle's
+  `aria-controls` names while it is open, holding no interactive content;
+  the toggle that opened it is the way back. The page owns which row is
+  open — the primitive stays hook-free — and a caller passing neither prop
+  renders the plain table, byte-identical, with no second row.
 - **Sidebar / console chrome** — `surface-shell` band, `border-default`
   hairline, `label-14` labels. Active item: the accent tint through the
   bridge's `--sidebar-primary` with the `on-brand`-faced label; hover and
