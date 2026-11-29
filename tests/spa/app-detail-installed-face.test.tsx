@@ -376,8 +376,12 @@ describe("installed face — manager", () => {
     const withUrl = renderFace({ ...managerPayload(), claim_setup_url: url }, "installed");
     expect(withUrl).toContain(t("en", "settings.setupUrlLabel"));
     expect(withUrl).toContain(url);
-    // JSX escapes the apostrophe, so assert the fact rather than the sentence.
-    expect(withUrl).toContain("cannot update an App created before this field existed");
+    // The hint states the three operator facts: the Setup URL turns on the
+    // automatic claim for either kind of App, an existing shared App keeps the
+    // manual pending-list path, and an existing owned App needs no claim at all.
+    expect(withUrl).toContain("returns every fresh install here");
+    expect(withUrl).toContain("an existing shared App is still claimed by hand from the pending list");
+    expect(withUrl).toContain("an existing owned App has no claim action and needs none to review");
     // The creator face reuses the same install block and gets it too; a member
     // payload carries no field at all, and the block is absent for members.
     expect(renderFace({ ...managerPayload(), claim_setup_url: null }, "installed")).not.toContain(

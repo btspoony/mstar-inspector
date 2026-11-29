@@ -1193,7 +1193,7 @@ export const en = {
     claimBoundTo: "Taken by {workspace}",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
-      "Set this as the App's setup URL in its GitHub settings so a fresh install returns here and claims itself. This Worker cannot update an App created before this field existed — those keep the claim action on the installations tab.",
+      "Set the App's Setup URL in its GitHub settings to this address: GitHub then returns every fresh install here — of a shared App or an owned one — and the claim runs automatically. This Worker cannot set it for an App created before this field existed; an existing shared App is still claimed by hand from the pending list on the installations tab, and an existing owned App has no claim action and needs none to review.",
     installBindFailed: "The installation could not be claimed. Reload this page and try again.",
     reviewGate: "Review gate",
     reviewGateCopy: "The Check passes only when the verdict is one of these and the score meets the floor.",

@@ -1109,7 +1109,7 @@ export const zhCN: Dictionary = {
     claimBoundTo: "已由 {workspace} 占用",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
-      "把此地址填入该 App 的 GitHub 设置里的 setup URL，新安装就会自动回到本页完成认领。本 Worker 无法为早于此字段创建的 App 补写该值——那些 App 继续在「已安装」标签页使用认领操作。",
+      "把该 App 的 GitHub 设置里的 Setup URL 填成此地址：此后无论是共享 App 还是自有 App，新安装都会自动回到本页完成认领。本 Worker 无法为早于此字段创建的 App 补写该值；已有的共享 App 仍可在「已安装」标签页的待认领列表里手动认领，已有的自有 App 没有认领操作，也不需要认领即可评审。",
     installBindFailed: "安装认领失败。请刷新本页后重试。",
     reviewGate: "审查门禁",
     reviewGateCopy: "仅当结论属于以下之一且分数达到下限时，Check 才通过。",
