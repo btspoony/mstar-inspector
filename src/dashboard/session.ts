@@ -21,7 +21,8 @@ const FIRST_INSTANCE_KIND = "first-instance";
  * The session cookie's payload. `kind` is the namespace marker: the same secret
  * signs every other cookie (OAuth state, first-instance marker, the setup
  * intent), so a verifier that accepts any well-shaped payload would let one
- * token stand in for another. `readSessionValue` requires `"session"`.
+ * token stand in for another. `readSessionValue` accepts `"session"` or the
+ * strict legacy key set `{login, name?, iat, exp}` (span-bounded).
  */
 export type SessionPayload = {
   /** Absent only on a legacy cookie minted before the marker existed. */
