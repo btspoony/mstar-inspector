@@ -2389,6 +2389,9 @@ async function appStatusAction(
     if (outcome.outcome === "official_default_app") {
       return keyed400(c, "settings.deleteRefusedOfficialDefault", undefined, 409);
     }
+    if (outcome.outcome === "not_found") {
+      return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+    }
   } else {
     await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
   }

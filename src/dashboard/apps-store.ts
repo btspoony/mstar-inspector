@@ -1205,38 +1205,43 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
       // One batch, four statements: the App row's own guarded update decides the
-      // outcome; bot, targets and the dangling `default_app_id` follow only if
-      // that row is now deleted. The cascade is gated on the ROW, never on
-      // `changes()` — an App without a bot row would otherwise skip its targets.
+      // outcome; bot, targets and the dangling `default_app_id` follow only when
+      // THIS batch stamped the App. Every follower is gated on the batch's own
+      // `now` stamp, never on `changes()` (an App without a bot row would skip
+      // its targets) and never on `deleted_at IS NOT NULL` (an App already
+      // deleted by an earlier request would mutate rows for a refused delete).
+      // Seconds precision: the column's existing shape (`datetime('now')`), so a
+      // batch stamp stays comparable with rows earlier writers stamped.
+      const now = (await readClock(db)).slice(0, 19);
       const [appResult] = await db.batch([
         db
           .prepare(
-            `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
+            `UPDATE github_apps SET deleted_at = ?2, updated_at = ?2
              WHERE id = ?1 AND deleted_at IS NULL
                AND NOT ${officialDefaultAppConditionSql("?1")}
                AND NOT ${lastVisibleAppConditionSql("?1")}`,
           )
-          .bind(id),
+          .bind(id, now),
         db
           .prepare(
-            `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
+            `UPDATE review_bots SET deleted_at = ?2, updated_at = ?2
              WHERE id = ?1 AND deleted_at IS NULL
-               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NOT NULL)`,
+               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at = ?2)`,
           )
-          .bind(id),
+          .bind(id, now),
         db
           .prepare(
-            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+            `UPDATE review_targets SET deleted_at = ?2, updated_at = ?2
              WHERE app_id = ?1 AND deleted_at IS NULL
-               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NOT NULL)`,
+               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at = ?2)`,
           )
-          .bind(id),
+          .bind(id, now),
         db
           .prepare(
             `UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1
-               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NOT NULL)`,
+               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at = ?2)`,
           )
-          .bind(id),
+          .bind(id, now),
       ]);
       if ((appResult?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
 

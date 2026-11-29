@@ -1635,6 +1635,42 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
     expect(scopeAudits(db).map((audit) => audit.target_id)).toEqual(["app-plain"]);
   });
 
+  test("the target cascade does not ride on the bot update: an App with no bot row still deletes its targets", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-nobot", { workspaceId: WS });
+    seedScopedBot(db, "app-keeper", { workspaceId: WS });
+    seedTargetIn(db, "app-nobot", WS);
+    // No bot row at all: the `changes()`-gated cascade would skip the targets.
+    db.raw.prepare("DELETE FROM review_bots WHERE id = 'app-nobot'").run();
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-nobot")).toEqual({ outcome: "deleted" });
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM review_targets WHERE app_id = 'app-nobot' AND deleted_at IS NULL").get() as {
+        n: number;
+      }).n,
+    ).toBe(0);
+  });
+
+  test("an App an earlier request already deleted writes nothing when deleted again", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-earlier", { workspaceId: WS });
+    seedScopedBot(db, "app-keeper", { workspaceId: WS });
+    seedTargetIn(db, "app-earlier", WS);
+    // An earlier request stamped the App only; its bot, target and the workspace
+    // default are still live references.
+    db.raw.prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-earlier'").run();
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-earlier' WHERE id = ?").run(WS);
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-earlier")).toEqual({ outcome: "not_found" });
+    expect(db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-earlier'").get()).toEqual({
+      deleted_at: null,
+    });
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_targets WHERE app_id = 'app-earlier'").get(),
+    ).toEqual({ deleted_at: null });
+    expect(storedDefaultApp(db, WS)).toBe("app-earlier");
+  });
+
   test("an unknown or already-deleted App answers not_found", async () => {
     const db = createMigratedTestD1();
     seedScopedBot(db, "app-gone", { workspaceId: WS, deleted: true });
