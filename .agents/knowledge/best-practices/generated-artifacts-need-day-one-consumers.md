@@ -1,3 +1,19 @@
+---
+module: design system generation
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - design-system
+  - code-generation
+  - ci
+  - baseline
+applies_when:
+  - generating an artifact from a source of truth
+  - deciding whether a generated file is load-bearing
+---
+
 # A generated design system needs a day-one consumer for every artifact
 
 ## Problem

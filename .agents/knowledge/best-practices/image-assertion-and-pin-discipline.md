@@ -1,3 +1,19 @@
+---
+module: sandbox image
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: high
+tags:
+  - docker
+  - sandbox-image
+  - build-assertions
+  - dependency-pins
+applies_when:
+  - the image or its Dockerfile claims a runtime capability
+  - pinning a tool or dependency for a reproducible build
+---
+
 # Image-declared capabilities need build-time assertions
 
 **Status:** Active

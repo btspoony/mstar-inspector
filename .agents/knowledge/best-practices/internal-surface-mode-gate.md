@@ -1,3 +1,20 @@
+---
+module: internal admin surface
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: high
+tags:
+  - authorization
+  - deployment-mode
+  - allowlist
+  - routing
+  - spa
+applies_when:
+  - a surface must be invisible outside an allowlist
+  - adding a route or entry point to an internal admin app
+---
+
 # Gating an internal surface by deployment mode and allowlist
 
 A platform-operator console that must be invisible to everyone else needs three

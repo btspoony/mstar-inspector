@@ -1,3 +1,20 @@
+---
+module: entitlement limits
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: high
+tags:
+  - d1
+  - sql
+  - entitlements
+  - nullable-limits
+  - migrations
+applies_when:
+  - a quota column is nullable and NULL means unlimited
+  - a limit is enforced at more than one surface
+---
+
 # Nullable entitlement limits (NULL = unlimited)
 
 When a plan's quota column is nullable, `NULL` means **unlimited** and that must be

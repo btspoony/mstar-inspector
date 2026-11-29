@@ -1,3 +1,25 @@
+---
+module: review launch slot lifecycle
+date: 2026-11-26
+problem_type: logic_error
+category: logic-errors
+severity: high
+symptoms:
+  - a launch row stays in the launched state with no result outcome, so its queue slot is never released
+  - a re-executed settlement writes a second failure record and cannot recognise the first
+  - a settlement pass acts on a record it did not create because the existence read raced the write
+  - a diagnostic row carrying the attempt's track_id suppresses the real settlement record
+  - a revoked launch row makes setup cleanup refuse the container handle, so teardown is never proven
+root_cause: Settlement release was not co-located with the write that settles the attempt, and settlement existence was decided by a read taken before that write against a record keyed by a generated id, so a re-run could neither find its own record nor terminalize the launch row that holds the slot.
+resolution_type: code_fix
+tags:
+  - d1
+  - atomicity
+  - slot-release
+  - settlement
+  - idempotency
+---
+
 # A held slot is released by the write that settles the attempt
 
 ## The shape

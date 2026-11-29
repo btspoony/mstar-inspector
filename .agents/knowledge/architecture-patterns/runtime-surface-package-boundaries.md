@@ -1,8 +1,9 @@
 ---
-title: Runtime-surface package boundaries
+module: package boundaries
+date: 2026-11-10
+problem_type: architecture_pattern
 category: architecture-patterns
-status: active
-last_updated: 2026-10-23
+severity: medium
 ---
 
 # Runtime-surface package boundaries

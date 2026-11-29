@@ -1,3 +1,20 @@
+---
+module: review pipeline
+date: 2026-11-25
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+tags:
+  - review
+  - budget
+  - seat-fan-out
+  - coverage
+  - partial-delivery
+applies_when:
+  - a review fans seats out under a wall-clock budget
+  - a round stopped early but produced usable findings
+---
+
 # A review delivers what it found; the budget bounds the render
 
 ## The rule

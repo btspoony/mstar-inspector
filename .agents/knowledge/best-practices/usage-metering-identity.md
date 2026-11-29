@@ -1,3 +1,20 @@
+---
+module: usage metering
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: high
+tags:
+  - d1
+  - metering
+  - identity
+  - idempotency
+  - queue
+applies_when:
+  - minting an identity for a metered execution
+  - recording a metering failure
+---
+
 # Usage metering identity — mint it from the ledger, never from the queue
 
 A review ledger answers "how many review executions did this tenant start". Three plausible identity sources are wrong, and each fails in a different way.
