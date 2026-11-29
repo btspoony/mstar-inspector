@@ -15,6 +15,7 @@ import {
   OAUTH_STATE_COOKIE,
   SESSION_COOKIE,
   createSessionValue,
+  readSessionValue,
   signValue,
   verifyStateValue,
   verifyValue,
@@ -535,6 +536,38 @@ describe("GET /setup/{appId}", () => {
     // Neither refusal reached GitHub, and neither wrote the inferred row.
     expect(github.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
     expect(written(db)).toBe(before);
+  });
+
+  test("the confirmation page names the installation's GitHub account (probe and stored row)", async () => {
+    // A missing row: the App-JWT probe is the only source of the account.
+    const probed = await world({ scope: "shared" });
+    stubInstallationAccount("reports");
+    const probedPage = await call(probed, setupPath(), "alice");
+    expect(probedPage.status).toBe(200);
+    expect(await probedPage.text()).toContain("acme-org");
+
+    // An existing row: the stored `account_login` is the source, no probe needed.
+    const stored = await world({ scope: "shared" });
+    const github = stubInstallationAccount("missing");
+    const storedPage = await call(stored, setupPath(), "alice");
+    expect(storedPage.status).toBe(200);
+    expect(await storedPage.text()).toContain("acme-org");
+    expect(github.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+  });
+
+  test("the confirmation page is never cached", async () => {
+    const db = await world();
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  test("a setup-intent token is not a session", async () => {
+    // Both cookies share the session secret; only the `kind` marker separates them.
+    const db = await world();
+    const form = await formOf(db, "alice");
+    expect(await readSessionValue(form.intent, SESSION_SECRET)).toBeNull();
+    expect(await readSessionValue(await createSessionValue("alice", null, SESSION_SECRET), SESSION_SECRET)).not.toBeNull();
   });
 
   test("an expired intent answers 403 even with a matching cookie and token", async () => {

@@ -17,12 +17,21 @@ export const FIRST_INSTANCE_COOKIE = "__Host-mstar-first-instance";
 export const FIRST_INSTANCE_MAX_AGE_SEC = 120;
 const FIRST_INSTANCE_KIND = "first-instance";
 
+/**
+ * The session cookie's payload. `kind` is the namespace marker: the same secret
+ * signs every other cookie (OAuth state, first-instance marker, the setup
+ * intent), so a verifier that accepts any well-shaped payload would let one
+ * token stand in for another. `readSessionValue` requires `"session"`.
+ */
 export type SessionPayload = {
+  kind: "session";
   login: string;
   name?: string;
   iat: number;
   exp: number;
 };
+
+const SESSION_KIND = "session";
 
 
 export function base64urlEncode(bytes: Uint8Array): string {
@@ -94,6 +103,7 @@ export async function createSessionValue(
 ): Promise<string> {
   const nowSec = Math.floor(nowMs / 1000);
   const payload: SessionPayload = {
+    kind: SESSION_KIND,
     login,
     ...(name ? { name } : {}),
     iat: nowSec,
@@ -117,6 +127,7 @@ export async function readSessionValue(
   } catch {
     return null;
   }
+  if (payload.kind !== SESSION_KIND) return null;
   if (typeof payload.login !== "string" || payload.login.length === 0) return null;
   if (typeof payload.exp !== "number") return null;
   if (payload.exp <= Math.floor(nowMs / 1000)) return null;

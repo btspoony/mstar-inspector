@@ -209,6 +209,18 @@ describe("signed session cookie (session.ts)", () => {
     const session = await readSessionValue(value, SESSION_SECRET);
     expect(session?.login).toBe("octocat");
     expect(session?.name).toBe("The Octocat");
+    expect(session?.kind).toBe("session");
+  });
+
+  test("a payload without the session kind is not a session", async () => {
+    // Another cookie signed with the same secret must never stand in for a
+    // session: the kind marker is what separates them.
+    const now = Math.floor(Date.now() / 1000);
+    const impostor = await signValue(
+      JSON.stringify({ login: "octocat", iat: now, exp: now + 600 }),
+      SESSION_SECRET,
+    );
+    expect(await readSessionValue(impostor, SESSION_SECRET)).toBeNull();
   });
 });
 
@@ -3490,7 +3502,10 @@ describe("/dashboard/oauth/callback sign-in", () => {
     const value = cookie.split(";")[0]?.slice(SESSION_COOKIE.length + 1) ?? "";
     const payload = await readSessionValue(value, SESSION_SECRET);
     expect(payload?.login).toBe("octocat");
-    expect(Object.keys(payload ?? {}).sort()).toEqual(["exp", "iat", "login"]);
+    // `kind` is the namespace marker that keeps one cookie type from standing in
+    // for another; the rest of the payload is unchanged.
+    expect(Object.keys(payload ?? {}).sort()).toEqual(["exp", "iat", "kind", "login"]);
+    expect(payload?.kind).toBe("session");
   });
 
   test("missing D1 binding on the post-identity path → 500 fail-closed, no session cookie", async () => {
@@ -3981,7 +3996,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
       string,
       unknown
     >;
-    expect(Object.keys(payload).sort()).toEqual(["exp", "iat", "login"]);
+    expect(Object.keys(payload).sort()).toEqual(["exp", "iat", "kind", "login"]);
     expect(payload.login).toBe("octocat");
   });
 

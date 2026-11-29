@@ -349,6 +349,83 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     expect(listings.map((call) => call.authorization)).toEqual(["Bearer tok-11", "Bearer tok-12"]);
   });
 
+  test("a former consumer's retained target never walks an unclaimed row; the owner still does", async () => {
+    // After an unshare the consumer keeps its target, so it can still reach the
+    // App through that relation — but it must only ever act on ITS OWN claim, not
+    // on the unclaimed rows it could otherwise take.
+    const db = createMigratedTestD1();
+    await createUser(db, { login: "mallory", role: "member" });
+    await createUser(db, { login: "trudy", role: "member" });
+    await createUser(db, { login: "carl", role: "member" });
+    // mallory manages `default` (the former consumer) and OTHER_WS (the owner).
+    await createUser(db, { login: "carol", role: "member" });
+    seedDefaultMemberships(db, { mallory: "owner", carol: "member" });
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES (?, ?, ?, 'carl', datetime('now'))")
+      .run(OTHER_WS, OTHER_WS, OTHER_WS);
+    seedWorkspaceMember(db, OTHER_WS, "mallory", "owner");
+    seedWorkspaceMember(db, OTHER_WS, "trudy", "member");
+
+    const id = crypto.randomUUID();
+    const box = createSecretbox(TEST_KEY);
+    // An OWNED App of OTHER_WS: the consumer reaches it, it is not shared.
+    await createReviewBotsStore(db).createApp({
+      id,
+      githubSlug: "consumer-bot",
+      githubAppId: 9501,
+      name: "consumer-bot",
+      privateKeyEnc: await box.encryptSecret(await testAppPem(), `github_apps.private_key_enc:${id}`),
+      webhookSecretEnc: await box.encryptSecret("test-webhook", `github_apps.webhook_secret_enc:${id}`),
+      createdBy: "mallory",
+      workspaceId: OTHER_WS,
+      maxApps: null,
+    });
+    // `default`'s retained relation: a target that predates the unshare.
+    seedTarget(db, id, { workspaceId: "default", repoId: 990001, repoOwner: "acme", repoName: "kept" });
+    // Three live installations: one unclaimed, one claimed by the consumer
+    // itself, one claimed by the owner.
+    for (const installationId of [41, 42, 43]) {
+      await createReviewBotsStore(db).upsertInstallation({
+        appId: id,
+        installationId,
+        accountLogin: `org-${installationId}`,
+        authoritative: true,
+      });
+    }
+    await db
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = CASE installation_id WHEN 42 THEN 'default' ELSE ? END WHERE installation_id IN (42, 43)")
+      .bind(OTHER_WS)
+      .run();
+
+    const calls = stubRepositories({
+      41: [{ id: 990002, name: "unclaimed", owner: "acme" }],
+      42: [{ id: 990003, name: "own", owner: "acme" }],
+      43: [{ id: 990004, name: "owner", owner: "acme" }],
+    });
+
+    // The former consumer: only its own claim is walked.
+    const consumer = await get(db, `/dashboard/default/api/apps/9501/installation-repositories`, "mallory");
+    expect(consumer.status).toBe(200);
+    expect(await consumer.json()).toEqual({
+      repositories: [{ repo_id: 990003, owner: "acme", name: "own", claimed: false }],
+      degraded: false,
+    });
+    const consumerMints = calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url);
+    expect(consumerMints).toEqual(["https://api.github.com/app/installations/42/access_tokens"]);
+
+    // The owner of the App: its own claim plus the unclaimed row.
+    calls.length = 0;
+    const owner = await get(db, `/dashboard/${OTHER_WS}/api/apps/9501/installation-repositories`, "mallory");
+    expect(owner.status).toBe(200);
+    const ownerMints = calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url);
+    // The owner walks its OWN claim (43) and the unclaimed row (41) — never the
+    // former consumer's claim (42).
+    expect(ownerMints.sort()).toEqual([
+      "https://api.github.com/app/installations/41/access_tokens",
+      "https://api.github.com/app/installations/43/access_tokens",
+    ]);
+  });
+
   test("an owned App never walks an installation claimed by another live workspace", async () => {
     // DEBT-02: after an unshare, a consumer's claim survives. The owner's walker
     // must act on its own claim and the unclaimed rows only — never mint a token

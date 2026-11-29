@@ -4872,23 +4872,26 @@ async function requireTargetManagerJson(
 /**
  * The installations `workspaceId` may ACT ON — the authorization scope every
  * reader that walks GitHub needs, so keep it the narrow read: the repository
- * walker mints installation tokens from whatever it returns.
+ * walker mints installation tokens from whatever it returns. Every branch
+ * returns claims only (`bound_workspace_id = workspaceId`) except the one case
+ * that also owns unclaimed rows.
  *
- * - A SHARED App is reachable platform-wide, so its owner may act on the rows
- *   claimed elsewhere: `listInstallationsBoundTo`.
- * - An App that is not shared by THIS workspace (`owned`, or another
- *   workspace's unshared App) reveals only this workspace's own claim plus the
- *   rows nobody live has claimed (`listInstallationsClaimedOrUnclaimed`). A
- *   consumer's claim survives an unshare, and the owner must not act on it.
+ * - SHARED App → `listInstallationsBoundTo`: this workspace's own claims.
+ * - Non-shared App owned by THIS workspace → `listInstallationsClaimedOrUnclaimed`:
+ *   the owner's own claims plus genuinely unclaimed rows.
+ * - Non-shared App owned by someone else (a former consumer, which may still
+ *   hold a retained target) → `listInstallationsBoundTo`: this workspace's own
+ *   claims only, never the unclaimed rows it would then be able to take.
  */
 function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
   workspaceId: string,
 ) {
-  return app.scope === "shared"
-    ? apps.listInstallationsBoundTo(app.id, workspaceId)
-    : apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId);
+  if (app.scope === "shared") return apps.listInstallationsBoundTo(app.id, workspaceId);
+  return app.workspace_id === workspaceId
+    ? apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId)
+    : apps.listInstallationsBoundTo(app.id, workspaceId);
 }
 
 /**
@@ -5179,6 +5182,8 @@ type SetupIntentPayload = {
 function setupConfirmPage(input: {
   user: { login: string; name?: string };
   appName: string;
+  /** The installation's GitHub account, from the row or the App-JWT probe. */
+  accountLogin: string | null;
   installationId: number;
   appPath: string;
   candidates: Array<{ id: string; name: string }>;
@@ -5218,6 +5223,7 @@ function setupConfirmPage(input: {
     <h2>${escapeHtml(title)}</h2>
     <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>
     <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(t(input.locale, "nav.signedInAs", { name: display }))}</p>
+    ${input.accountLogin === null ? "" : `<p class="status">${escapeHtml(t(input.locale, "targets.addDialog.installationRow", { account: input.accountLogin, id: String(input.installationId), time: t(input.locale, "common.time.justNow") }))}</p>`}
     <ul>
         ${forms}
     </ul>
@@ -5286,7 +5292,11 @@ async function readSetupIntent(
   installationId: number,
   nowMs = Date.now(),
 ): Promise<boolean> {
-  if (!cookieValue || cookieValue !== token) return false;
+  if (!cookieValue) return false;
+  // Same byte-compare `readBindState` uses: a length/prefix difference must not
+  // be observable from timing.
+  const enc = new TextEncoder();
+  if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(token))) return false;
   const raw = await verifyValue(token, secret);
   if (raw === null) return false;
   try {
@@ -5350,11 +5360,16 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
   // the installation. This READ writes nothing.
   const binding = await apps.getInstallationBinding(app.id, installationId);
+  // The page names the GitHub account this installation lives on: the row's
+  // stored login when one exists, else GitHub's own answer to the App-JWT probe
+  // (the install race). A refusal on either path writes nothing.
+  let accountLogin: string | null;
   if (binding === null) {
     const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
     if (account === null) {
       return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
     }
+    accountLogin = account.login;
   } else if (binding.removed_at !== null) {
     return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
   } else if (binding.bound_workspace_id !== null) {
@@ -5366,14 +5381,19 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       );
     }
     return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
+  } else {
+    accountLogin = (await apps.getInstallation(app.id, installationId))?.account_login ?? null;
   }
 
   const intentToken = await mintSetupIntent(secrets.sessionSecret, session.login, installationId);
+  // The page carries a signed token and the caller's claim scope: never cache it.
+  c.header("Cache-Control", "private, no-store");
   c.header("Set-Cookie", serializeCookie(SETUP_INTENT_COOKIE, intentToken, SETUP_INTENT_MAX_AGE_SEC));
   return c.html(
     setupConfirmPage({
       user: session,
       appName: app.name,
+      accountLogin,
       installationId,
       appPath,
       candidates,
