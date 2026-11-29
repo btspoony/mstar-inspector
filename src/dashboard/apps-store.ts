@@ -685,13 +685,26 @@ const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
 
+/**
+ * The `installation` webhook's writes. `authoritative` is a created/confirmed
+ * event. It deliberately does NOT clear `removed_at`: GitHub mints a new
+ * installation id on reinstall, so a created event for an id the removal webhook
+ * already tombstoned is OUT-OF-ORDER delivery — reviving it would let a claim
+ * bind an installation GitHub no longer has. `seen_at` still advances, the
+ * account login still fills in, and a live row stays live.
+ *
+ * The invariant is about DELAYED EVENTS only. `reconcileInstallations` may still
+ * clear `removed_at`, because a fresh GitHub installation listing is current
+ * evidence rather than a message that may have overtaken the removal.
+ * `inferred` records a claim-time sighting without claiming authority over
+ * either timestamp.
+ */
 const UPSERT_INSTALLATION_SQL = {
   authoritative: `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
     VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))
     ON CONFLICT (app_id, installation_id) DO UPDATE SET
       account_login = COALESCE(excluded.account_login, account_login),
-      seen_at = strftime('%Y-%m-%d %H:%M:%f','now'),
-      removed_at = NULL`,
+      seen_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
   inferred: `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
     VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))
     ON CONFLICT (app_id, installation_id) DO UPDATE SET

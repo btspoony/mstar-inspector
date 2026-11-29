@@ -104,6 +104,13 @@ function count(db: TestD1, table: string, where = ""): number {
   return (db.raw.query(`SELECT COUNT(*) AS n FROM ${table} ${where}`).get() as { n: number }).n;
 }
 
+function removedAt(db: TestD1, appId: string, installationId: number): string | null {
+  const row = db.raw
+    .query("SELECT removed_at FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
+    .get(appId, installationId) as { removed_at: string | null } | null;
+  return row?.removed_at ?? null;
+}
+
 describe("createApp writes the owner's install state and its first chain row", () => {
   test("one state at zero installations and one chain row at position 1 naming the created bot", async () => {
     const db = createMigratedTestD1();
@@ -606,22 +613,23 @@ describe("F2 — a revived installation recreates its state and chain", () => {
     return { db, ownerChain: "app-shared" };
   }
 
-  test("the authoritative upsert restores the state and copies the owner's chain in one batch", async () => {
-    const { db, ownerChain } = await sweptWorld();
+  test("an authoritative upsert after a removal does NOT revive the row or its state", async () => {
+    // GitHub mints a NEW installation id on reinstall, so a `created` event for a
+    // tombstoned id is out-of-order delivery. Reviving it would let a claim bind
+    // an installation GitHub no longer has.
+    const { db } = await sweptWorld();
+    const store = createReviewBotsStore(db);
 
-    await createReviewBotsStore(db).upsertInstallation({
+    await store.upsertInstallation({
       appId: "app-shared",
       installationId: 1501,
       accountLogin: "acme",
       authoritative: true,
     });
 
-    expect(states(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([
-      { github_app_id: "app-shared", workspace_id: CONSUMER },
-    ]);
-    expect(chain(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([
-      { github_app_id: "app-shared", workspace_id: CONSUMER, position: 1, bot_id: ownerChain },
-    ]);
+    expect(removedAt(db, "app-shared", 1501)).not.toBeNull();
+    expect(states(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([]);
+    expect(chain(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([]);
     db.raw.close();
   });
 
@@ -630,6 +638,8 @@ describe("F2 — a revived installation recreates its state and chain", () => {
     const store = createReviewBotsStore(db);
     const input = { appId: "app-shared", installationId: 1501, accountLogin: "acme", authoritative: true };
 
+    // The row must be live for this case; a fresh listing is what makes it so.
+    db.raw.run("UPDATE github_app_installations SET removed_at = NULL WHERE app_id = 'app-shared' AND installation_id = 1501");
     await store.upsertInstallation(input);
     const afterRevival = { states: states(db), chain: chain(db) };
     await store.upsertInstallation(input);
@@ -728,9 +738,9 @@ describe("F2 R2 — the revival decision lives inside the batch", () => {
     return db;
   }
 
-  test("an authoritative upsert still restores the state after a concurrent sweep", async () => {
+  test("an authoritative upsert does not undo a removal that landed concurrently", async () => {
     const db = await sweptByRemoval();
-    // The race: the sweep runs between the writer's read and its batch.
+    // The race: the removal runs between the writer's read and its batch.
     await createReviewBotsStore(db).markInstallationRemoved("app-shared", 1701);
     expect(count(db, "app_installations", `WHERE workspace_id = '${CONSUMER}'`)).toBe(0);
 
@@ -741,12 +751,11 @@ describe("F2 R2 — the revival decision lives inside the batch", () => {
       authoritative: true,
     });
 
-    expect(states(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([
-      { github_app_id: "app-shared", workspace_id: CONSUMER },
-    ]);
-    expect(chain(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([
-      { github_app_id: "app-shared", workspace_id: CONSUMER, position: 1, bot_id: "app-shared" },
-    ]);
+    // The removal stands: the batch's own predicate reads `removed_at` and grants
+    // no state, so a refusal cannot be undone by a delayed event.
+    expect(removedAt(db, "app-shared", 1701)).not.toBeNull();
+    expect(states(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([]);
+    expect(chain(db).filter((row) => row.workspace_id === CONSUMER)).toEqual([]);
     db.raw.close();
   });
 

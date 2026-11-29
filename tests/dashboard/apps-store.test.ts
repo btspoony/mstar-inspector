@@ -1286,6 +1286,48 @@ describe("installation claim", () => {
     ).toEqual({ n: 0 });
   });
 
+  test("an out-of-order created event never revives a tombstoned id, so the claim still fails closed", async () => {
+    const db = claimWorld({ scope: "shared" });
+    const store = createReviewBotsStore(db);
+    const claimer = binder(db, FOREIGN);
+
+    // Removal webhook first (no row existed), then the delayed created event.
+    await store.markInstallationRemoved("app-claim", 706);
+    const removedAt = (
+      db.raw
+        .query("SELECT removed_at FROM github_app_installations WHERE installation_id = 706")
+        .get() as { removed_at: string | null }
+    ).removed_at;
+    expect(removedAt).not.toBeNull();
+    await store.upsertInstallation({
+      appId: "app-claim",
+      installationId: 706,
+      accountLogin: "acme-org",
+      authoritative: true,
+    });
+
+    // The account fills in, the removal stamp stands, and nothing is bound.
+    expect(
+      db.raw
+        .query("SELECT account_login, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 706")
+        .get(),
+    ).toEqual({ account_login: "acme-org", removed_at: removedAt, bound_workspace_id: null });
+
+    const stamp = await store.currentTimestamp();
+    expect(
+      await store.bindInstallation("app-claim", 706, FOREIGN, claimer, {
+        id: "claim-row-706",
+        accountLogin: "acme-org",
+        stamp,
+      }),
+    ).toBe("unknown");
+    expect(
+      db.raw
+        .query("SELECT account_login, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 706")
+        .get(),
+    ).toEqual({ account_login: "acme-org", removed_at: removedAt, bound_workspace_id: null });
+  });
+
   test("getClaimableAppById admits the App for its owner, and for anyone once it is shared", async () => {
     const db = claimWorld();
     const store = createReviewBotsStore(db);
