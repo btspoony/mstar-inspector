@@ -141,6 +141,7 @@ import {
   fetchInstallationAccount,
   mintInstallationAccessToken,
   mintInstallationJwt,
+  type InstallationAccount,
   type InstallationRepository,
 } from "./github-app-metadata";
 import { SecretboxKeyError, createSecretbox } from "./secretbox";
@@ -5181,6 +5182,46 @@ function setupWorkspaceChooserPage(
 }
 
 /**
+ * A browser can reach the setup URL before GitHub's `installation` webhook has
+ * written `github_app_installations`. The App's own JWT is proof enough that
+ * the installation belongs to this App — `GET /app/installations/{id}` — so a
+ * confirmed installation is recorded as INFERRED (the webhook still owns
+ * `seen_at`/`removed_at`, and no binding is claimed here). No user token is
+ * involved: the account-admin proof stays in the OAuth callback.
+ * Answers whether the row now exists; anything GitHub refuses stays unwritten.
+ */
+async function recordInstallationFromGithub(
+  apps: ReturnType<typeof createReviewBotsStore>,
+  app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">,
+  installationId: number,
+  encryptionKey: string | undefined,
+): Promise<boolean> {
+  if (!encryptionKey) return false;
+  let account: InstallationAccount | null;
+  try {
+    const pem = await createSecretbox(encryptionKey).decryptSecret(
+      app.private_key_enc,
+      `github_apps.private_key_enc:${app.id}`,
+    );
+    account = await fetchInstallationAccount(
+      installationId,
+      await mintInstallationJwt(app.github_app_id, pem),
+    );
+  } catch (err) {
+    logSettingsFailure("installation_setup_key", app.id, err);
+    return false;
+  }
+  if (account === null) return false;
+  await apps.upsertInstallation({
+    appId: app.id,
+    installationId,
+    accountLogin: account.login,
+    authoritative: false,
+  });
+  return true;
+}
+
+/**
  * The manifest's `setup_url`: GitHub returns a fresh installation here with
  * the untrusted `installation_id`. The URL names the App only — one GitHub App
  * has one setup URL, so every consumer installing a shared App arrives here —
@@ -5208,6 +5249,19 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const setupPath = `/setup/${appPath}?installation_id=${installationId}`;
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
+
+  // The browser can beat GitHub's `installation` webhook here. A missing row is
+  // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
+  // the installation, and only a CONFIRMED one is recorded (as inferred).
+  if ((await apps.getInstallationBinding(app.id, installationId)) === null) {
+    const confirmed = await recordInstallationFromGithub(
+      apps,
+      app,
+      installationId,
+      c.env.DASHBOARD_ENCRYPTION_KEY,
+    );
+    if (!confirmed) return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+  }
 
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);

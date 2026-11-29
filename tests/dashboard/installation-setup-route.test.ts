@@ -134,6 +134,8 @@ async function world(
     removed?: boolean;
     deleted?: boolean;
     second?: boolean;
+    /** No `github_app_installations` row yet — the webhook has not landed. */
+    missingRow?: boolean;
   } = {},
 ): Promise<TestD1> {
   const db = createMigratedTestD1();
@@ -144,7 +146,7 @@ async function world(
   seedWorkspaceMember(db, FOREIGN, "bob", "owner");
   if (options.second === true) seedWorkspaceMember(db, SECOND, "alice", "admin");
   await seedApp(db, OWNER, { scope: options.scope ?? "owned", deleted: options.deleted });
-  seedInstallation(db, options);
+  if (options.missingRow !== true) seedInstallation(db, options);
   return db;
 }
 
@@ -410,6 +412,86 @@ describe("the setup step-up completes the claim", () => {
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(written(db)).toBe(before);
+  });
+});
+
+describe("the install race: the browser may arrive before the webhook", () => {
+  /** GitHub's own answer for one installation, reached with the App JWT. */
+  function stubInstallationAccount(answer: "reports" | "missing"): { calls: string[] } {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
+      if (url === "https://api.github.com/user") return json({ login: "alice", name: null, avatar_url: null, id: 1 });
+      if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "tok" }, 201);
+      if (/\/app\/installations\/\d+$/.test(url)) {
+        return answer === "reports"
+          ? json({ id: INSTALLATION, account: { login: "acme-org", type: "Organization" } })
+          : json({ message: "Not Found" }, 404);
+      }
+      if (/\/user\/memberships\/orgs\//.test(url)) return json({ state: "active", role: "admin" });
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+    return { calls };
+  }
+
+  test("the route confirms a not-yet-recorded installation with the App JWT and then binds it", async () => {
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get(),
+    ).toEqual({ n: 0 });
+    const github = stubInstallationAccount("reports");
+
+    // The browser lands here before `installation.created` has been delivered.
+    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(started.status).toBe(302);
+    // The App JWT probe ran; no user token was asked for at this stage.
+    expect(github.calls).toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+    expect(github.calls).not.toContain("https://github.com/login/oauth/access_token");
+
+    // The confirmed installation is recorded as INFERRED: the account login is
+    // GitHub's, the binding is not, and the webhook still owns seen_at/removed_at.
+    const row = db.raw
+      .query(
+        "SELECT account_login, bound_workspace_id, removed_at FROM github_app_installations WHERE app_id = ? AND installation_id = ?",
+      )
+      .get(APP, INSTALLATION) as { account_login: string | null; bound_workspace_id: string | null; removed_at: string | null };
+    expect(row).toEqual({ account_login: "acme-org", bound_workspace_id: null, removed_at: null });
+
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    const callback = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+        {
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+          },
+        },
+      ),
+      makeEnv(db),
+    );
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(
+      (db.raw
+        .query("SELECT bound_workspace_id FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
+        .get(APP, INSTALLATION) as { bound_workspace_id: string | null }).bound_workspace_id,
+    ).toBe(SECOND);
+  });
+
+  test("the route refuses and writes nothing when GitHub does not know the installation", async () => {
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    const before = written(db);
+    const github = stubInstallationAccount("missing");
+    const res = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(res.status).toBe(404);
+    expect(github.calls).toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+    // An unconfirmed installation is never written, so the three tables stay as
+    // they were — the inferred upsert happens only after GitHub confirms it.
     expect(written(db)).toBe(before);
   });
 });
