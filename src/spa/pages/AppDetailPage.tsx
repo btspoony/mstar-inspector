@@ -57,7 +57,6 @@ import {
   type TargetSettingsPayload,
 } from "./data";
 import type { PendingAction } from "./SettingsPage";
-
 /**
  * Page wayfinding link back to the Apps list. The href is the page's own API
  * base, derived here so the rendered link is the real target on both the
@@ -76,7 +75,6 @@ export function BackToApps({ locale }: { locale: SpaBoot["locale"] }) {
     </a>
   );
 }
-
 /**
  * The shell's own fragment: the page wayfinding link plus the face below it.
  * A separate component (rather than inline JSX in the stateful page) so the
@@ -96,7 +94,6 @@ export function AppDetailShell({
     </div>
   );
 }
-
 /**
  * One App detail read: the settings payload under the page's own base. `base`
  * is a parameter, not `apiBase()` inside, so the caller decides which
@@ -106,7 +103,6 @@ export function AppDetailShell({
 export async function loadAppDetail(base: string, appId: string): Promise<SettingsPayload | null> {
   return parseSettings(await fetchJson(`${base}/api/apps/${encodeURIComponent(appId)}`));
 }
-
 async function loadModelGroups(base: string, appId: string): Promise<ModelOptionGroup[]> {
   try {
     return (
@@ -116,7 +112,6 @@ async function loadModelGroups(base: string, appId: string): Promise<ModelOption
     return [];
   }
 }
-
 /**
  * The App detail page: `/dashboard/apps/:appId` and its workspace twin, with
  * exactly two faces — 应用设置 (the App's own configuration, the default) and
@@ -146,9 +141,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const [groups, setGroups] = useState<ModelOptionGroup[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const loadSequence = useRef(0);
-  // Every bot this workspace may mount. Read ONCE beside the page: the editor's
-  // "add" list must exclude what the chain already carries, and the server's
-  // ordering (D18) is the order an operator expects.
   const [mountable, setMountable] = useState<Array<{ id: string; name: string; description?: string | null }>>([]);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
@@ -159,7 +151,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const [from, setFrom] = useState<AppDetailFrom | null>(() =>
     parseAppDetailFrom(window.location.search),
   );
-
   const load = useCallback(
     async ({ background = false }: { background?: boolean } = {}): Promise<boolean> => {
       const sequence = ++loadSequence.current;
@@ -200,20 +191,11 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     },
     [base, appId, locale],
   );
-
-  // F10/D45: an App whose cached GitHub metadata was never synced gets ONE
-  // first-load refresh — a POST to `/api/apps/:appId/refresh-metadata`, the
-  // only sanctioned refresh. The GET stays a pure read.
   const refreshedRef = useRef(false);
-
   useEffect(() => {
     let live = true;
     void loadUsableBots(base)
       .then((payload) => {
-        // Names only: the editor adds a bot by id and labels it by name. An
-        // ARCHIVED bot is never a NEW mount — the relay would not select it —
-        // so it stays out of the chooser; a row already in the chain keeps
-        // rendering from the chain read.
         if (live) {
           setMountable(
             payload.bots
@@ -223,14 +205,12 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
         }
       })
       .catch(() => {
-        // A failed read simply offers no "add" list; the chain stays editable.
         if (live) setMountable([]);
       });
     return () => {
       live = false;
     };
   }, [base]);
-
   useEffect(() => {
     cancelledRef.current = false;
     void load();
@@ -240,11 +220,9 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       cancelledRef.current = true;
     };
   }, [load]);
-
   useEffect(() => {
     if (refreshedRef.current) return;
     if (payload === null || payload.can_manage !== true || payload.blocked) return;
-    // The installed face is a mount, not a creation: no metadata refresh there.
     if (appDetailFace(payload.viewer_relation, from) === "installed") return;
     const meta = payload.app as { github_metadata_synced_at?: string | null };
     if (meta.github_metadata_synced_at !== null && meta.github_metadata_synced_at !== undefined) return;
@@ -252,7 +230,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     refreshedRef.current = true;
     void refreshAppMetadata(apiBase(), payload.app.github_app_id);
   }, [payload, from]);
-
   useEffect(() => {
     const onPop = () => {
       setSearch(parseAppDetailSearch(window.location.search));
@@ -261,16 +238,12 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
-
   function commitSearch(next: AppDetailSearch): void {
     const query = appDetailSearchQuery(next);
-    // Keep `from`: the shared query builder owns the tab grammar only, and a
-    // tab switch must not silently flip the face back to the served relation.
     const suffix = from === null ? query : `${query === "" ? "?" : `${query}&`}from=${from}`;
     window.history.replaceState(null, "", `${window.location.pathname}${suffix}`);
     setSearch(next);
   }
-
   if (state === "loading") {
     return (
       <AppDetailShell locale={locale}>
@@ -278,7 +251,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       </AppDetailShell>
     );
   }
-
   return (
     <AppDetailShell locale={locale}>
       {state === "error" ? <ErrorState locale={locale} onRetry={() => void load()} /> : null}
@@ -300,7 +272,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     </AppDetailShell>
   );
 }
-
 /**
  * F10/D45: the single first-load metadata refresh. It is a POST so the GET
  * stays pure; a failure is silent here — the App metadata controls carry the
@@ -317,25 +288,9 @@ export async function refreshAppMetadata(base: string, githubAppId: number): Pro
     return false;
   }
 }
-
-/** F11: the chain is the only App→bot relation; its row count is an App fact. */
 function mountedBotCount(chain: readonly AppChainEntry[]): number {
   return chain.length;
 }
-
-/**
- * The chain editor's write path: order only, because order is all the relay
- * reads. Every move rewrites the WHOLE order in one `PATCH
- * /api/apps/:appId/chain`, whose store clears and re-inserts positions
- * contiguously in one batch. The response carries the re-read chain, so the
- * table the operator sees is the list the next delivery will walk.
- *
- * It is unreachable unless the store also admits this workspace as the
- * installer; `can_manage` gates the UI, the store gates the write.
- *
- * One hook, one control surface: the installed face's in-table row
- * controls + section-header add ({@link InstalledChainSection}).
- */
 function useChainOrderEditor(
   locale: SpaBoot["locale"],
   appId: string,
@@ -344,8 +299,6 @@ function useChainOrderEditor(
 ) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
-  /** One PATCH for all three verbs: add, remove and reorder all rewrite the order. */
   async function save(order: readonly string[]): Promise<void> {
     setBusy(true);
     try {
@@ -356,8 +309,6 @@ function useChainOrderEditor(
         setNotice({ kind: "error", message: t(locale, "apps.chain.reorderFailed") });
       } else {
         setNotice(null);
-        // Re-read the CHAIN, not the page: the editor must never render an order
-        // the relay would not walk.
         await onReordered();
       }
     } catch {
@@ -366,7 +317,6 @@ function useChainOrderEditor(
       setBusy(false);
     }
   }
-
   function move(from: number, to: number): void {
     if (to < 0 || to >= chain.length) return;
     const order = chain.map((row) => row.bot_id);
@@ -375,18 +325,14 @@ function useChainOrderEditor(
     order.splice(to, 0, moved);
     void save(order);
   }
-
   function remove(botId: string): void {
     void save(chain.map((row) => row.bot_id).filter((id) => id !== botId));
   }
-
   function add(botId: string): void {
     void save([...chain.map((row) => row.bot_id), botId]);
   }
-
   return { busy, notice, move, remove, add };
 }
-
 /**
  * The installed face's chain section — ONE control surface: the row ↑↓✕
  * controls live in the table's actions column and 添加机器人 sits in the
@@ -406,24 +352,12 @@ export function InstalledChainSection({
   locale: SpaBoot["locale"];
   appId: string;
   chain: readonly AppChainEntry[];
-  /**
-   * The server's own answer to "would the chain write land" — an install row
-   * AND the owner/admin role, never `can_manage` alone: a target-only manager
-   * has no install row, so the write would 404 `not_installer`.
-   */
   canEditChain: boolean;
-  /** Bots this workspace may mount, already minus the mounted ones. */
   mountableBots: readonly { id: string; name: string; description?: string | null }[];
-  /** The payload's credit rate; absent ⇒ the documented 1,000 RP fallback. */
   rpPerCredit?: number;
   onReordered: () => Promise<unknown>;
 }) {
   const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, onReordered);
-  // One row states only the facts a reader picks a bot by; every other fact —
-  // order, origin, description, default chain, runtime, multiplier, cap — lives
-  // in that row's own disclosure, so a long chain stays scannable.
-  // The fixed columns need 30rem; below that the container scrolls sideways so
-  // the order controls stay reachable on a phone (they do not wrap).
   const rowGrid = canEditChain
     ? "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem_auto]"
     : "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem]";
@@ -480,9 +414,6 @@ export function InstalledChainSection({
             {chain.map((row, index) => {
               const href = `${apiBase()}/bots/${encodeURIComponent(row.bot_id)}`;
               const multiplier = row.owned || !row.available ? 1 : row.multiplier;
-              // The store withholds an unavailable row's ceiling
-              // (`effective_monthly_rp` is null: the relay skips it), so that row
-              // reads "no ceiling". Own-bot wording is reserved for `row.owned`.
               const ceiling = row.owned
                 ? t(locale, "credits.unboundedOwn")
                 : row.effective_monthly_rp === null
@@ -506,9 +437,6 @@ export function InstalledChainSection({
                         >
                           {row.name}
                         </a>
-                        {/* An archived bot stays mounted and listed; the relay never
-                            selects it, so the row says so instead of offering a bot
-                            that will not run. */}
                         {row.archived ? (
                           <span className="text-(--tone-warn-fg)">{t(locale, "appDetail.installed.archivedSkipped")}</span>
                         ) : row.available ? null : (
@@ -518,8 +446,6 @@ export function InstalledChainSection({
                       <span className="truncate text-muted-foreground">{row.provider_workspace}</span>
                       <span className="text-right tabular-nums">{formatCredits(row.month_used_rp, rpPerCredit)}</span>
                       {canEditChain ? (
-                        // A summary toggles on any click inside it: cancel the
-                        // default here so an order control never expands the row.
                         <span className="flex items-center gap-1" onClick={(event) => event.preventDefault()}>
                           <Button
                             type="button"
@@ -541,9 +467,6 @@ export function InstalledChainSection({
                           >
                             ↓
                           </Button>
-                          {/* D27: the LAST bot's row stays visible and cannot be
-                              removed — the UI never offers an empty chain, though
-                              the store would refuse one. */}
                           <Button
                             type="button"
                             variant="ghost"
@@ -589,7 +512,6 @@ export function InstalledChainSection({
     </section>
   );
 }
-
 /**
  * The installed face: an App opened from 已安装的应用 is a mount, not a
  * creation. Read-only identity header (name, creator, GitHub App ID — each
@@ -610,18 +532,12 @@ export function InstalledAppFace({
   appId: string;
   payload: SettingsPayload;
   notice: { kind: NoticeKind; message: string } | null;
-  /** Bots this workspace may mount, unfiltered — the face subtracts the chain. */
   mountable?: Array<{ id: string; name: string; description?: string | null }>;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const pill = appStatusPill(locale, payload.app);
   const chain = payload.chain ?? [];
-  // The band sums EVERY mounted row's recorded month spend: archiving stops
-  // future selection, it does not erase Credits already used this month. The
-  // archived row stays listed (marked unavailable) and still counts here.
   const monthSpendRp = chain.reduce((sum, row) => sum + row.month_used_rp, 0);
-  // The band states the number only. Ceiling state and budget live on the
-  // chain rows' own disclosures below; NO chain is nothing metered, not zero.
   const monthValue =
     chain.length === 0
       ? t(locale, "bots.monthNone")
@@ -659,18 +575,9 @@ export function InstalledAppFace({
         metrics={<MetricBand metrics={metrics} />}
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
-      {/* A Blocked App still reads as a mount: the operator must be told why this
-          chain reviews nothing, and still sees the install state they hold —
-          never the creator face's tabs or blocks (ADR § Two origins, two faces). */}
       {payload.blocked && payload.blocked_reason ? (
         <PageNotice kind="warn" message={t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])} />
       ) : null}
-      {/* The install/bind block reuses the settings sections: a manager gets the
-          bound row plus every pending installation with its bind action; the
-          read-only payload serves no pending rows, so a member gets the roster.
-          The header above already stated the App, so the block carries the bind
-          state only (ADR § App identity is stated once). A blocked App has no
-          bind action to offer, so the block is absent rather than empty. */}
       {payload.can_manage && !payload.blocked ? (
         <AppInstallSection
           locale={locale}
@@ -684,8 +591,6 @@ export function InstalledAppFace({
         />
       ) : null}
       <AppInstallationsSection locale={locale} installations={payload.installations ?? []} />
-      {/* F4/D47: the copy follows the REAL bind state — an empty chain with
-          pending installations means "the chain appears once bound". */}
       {chain.length === 0 && (payload.pending_installations ?? []).length > 0 ? (
         <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.pendingBind")}</p>
       ) : (
@@ -702,11 +607,9 @@ export function InstalledAppFace({
     </div>
   );
 }
-
 const BLOCKED_REASON_KEYS = {
   bot_not_shared: "appDetail.blockedBotNotShared",
 } as const satisfies Record<BlockedReason, string>;
-
 /**
  * The identity header both detail pages render: the GitHub display name (D6
  * fallback chain), the creator, the status pill and the four figures the
@@ -727,12 +630,6 @@ export function TargetHeader({
     payload.blocked && payload.blocked_reason
       ? t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])
       : null;
-
-  // F11: App-scoped facts ONLY. `keys.length` and `model_chains.length` were
-  // BOT configuration reached through an equal id — a different entity after
-  // the split — so the band carries installations and Apps mounted through
-  // the chain, nothing else. The 24h refusal count is the delivery tab's own
-  // figure; it never rides this band.
   const chain = payload.chain ?? [];
   const metrics: Metric[] = payload.can_manage && !payload.blocked
     ? [
@@ -740,7 +637,6 @@ export function TargetHeader({
         { key: t(locale, "appDetail.metricMountedBots"), value: mountedBotCount(chain) },
       ]
     : [];
-
   return (
     <>
       <PageHeader
@@ -753,7 +649,6 @@ export function TargetHeader({
     </>
   );
 }
-
 function TargetOpsZone({
   locale,
   payload,
@@ -767,7 +662,6 @@ function TargetOpsZone({
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
   async function onConfirm(): Promise<void> {
     if (!pending || busy) return;
     const action = pending;
@@ -788,9 +682,7 @@ function TargetOpsZone({
       setPending(null);
     }
   }
-
   const confirmCopy = pendingConfirmCopy(locale, appDisplayName(payload.app), pending);
-
   return (
     <>
       <OpsSection
@@ -835,7 +727,6 @@ function TargetOpsZone({
     </>
   );
 }
-
 /**
  * The App detail face — pure `t()` + data rendering, no window/router access,
  * so tests can static-render it. A valid `from` param wins over the served
@@ -866,16 +757,11 @@ export function AppDetailView({
   modelsLoading?: boolean;
   notice: { kind: NoticeKind; message: string } | null;
   search: AppDetailSearch;
-  /** The wayfinding param the page parsed off the URL; null when absent/invalid. */
   from?: AppDetailFrom | null;
-  /** Bots this workspace may mount, unfiltered — the view subtracts the chain. */
   mountable?: Array<{ id: string; name: string; description?: string | null }>;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onSearch: (next: AppDetailSearch) => void;
 }) {
-  // The face follows the ORIGIN, blocked or not: a Blocked App is still a mount,
-  // so it renders the installed face (read-only identity, the blocked warning,
-  // the install state) with no creator tabs.
   if (appDetailFace(payload.viewer_relation, from) === "installed") {
     return (
       <InstalledAppFace
@@ -888,7 +774,6 @@ export function AppDetailView({
       />
     );
   }
-
   if (!payload.can_manage) {
     return (
       <div className="flex flex-col gap-6">
@@ -898,19 +783,12 @@ export function AppDetailView({
       </div>
     );
   }
-
-  // The ops block (enable/disable/delete) is an APP fact: every unblocked
-  // manager face renders it, target or no target. A Blocked face still gates
-  // on target facts — the several-repository Blocked shape names no App
-  // operations target.
   const opsPayload = payload.blocked ? (hasTargetFacts(payload) ? payload : null) : payload;
   const bot = payload.blocked ? null : payload;
-
   function onTabChange(next: string): void {
     if (next !== "settings" && next !== "delivery" && next !== "installations") return;
     onSearch({ ...search, tab: next });
   }
-
   return (
     <div className="flex flex-col gap-6">
       <TargetHeader locale={locale} appId={appId} payload={payload} />
@@ -926,11 +804,6 @@ export function AppDetailView({
         </TabsList>
         <TabsContent value="settings" forceMount>
           <div className="flex flex-col">
-            {/* The App's own identity AND credential state are ONE GitHub App
-                section: the stored-credentials line folds into AppInfoSection
-                as a sub-row, never a separate block. A Blocked App (its bot is
-                no longer shared) renders neither: the payload carries no
-                App-side facts for it. */}
             {payload.blocked ? null : (
               <AppInfoSection
                 locale={locale}
@@ -946,13 +819,8 @@ export function AppDetailView({
               />
             )}
             {opsPayload === null ? null : (
-              // OpsSection reads only App facts (status, github_app_id); the
-              // target-owned review rows stay hidden (targetOwned=false), so
-              // the target-less manager face renders the same ops block.
               <TargetOpsZone locale={locale} payload={opsPayload as TargetSettingsPayload} onReload={onReload} />
             )}
-            {/* Sharing is an App property only the OFFICIAL workspace may flip;
-                any other workspace gets the state as a read-only line. */}
             {bot === null || bot.can_manage !== true ? null : bot.official_workspace === true ? (
               <AppShareSection locale={locale} appId={appId} app={payload.app} onReload={onReload} />
             ) : (
@@ -986,8 +854,6 @@ export function AppDetailView({
               installation={payload.installation}
               pendingInstallations={payload.blocked ? [] : payload.pending_installations}
               blocked={payload.blocked}
-              /* The page header already stated the App's identity — the block
-                 carries the bind state only (ADR: identity once). */
               showIdentity={false}
               onReload={onReload}
             />
@@ -1000,7 +866,6 @@ export function AppDetailView({
     </div>
   );
 }
-
 /**
  * "Share this app" (Task 5's second block): the one App-owned mutating
  * control the detail keeps, PATCHing `/api/apps/:appId/scope` behind the
@@ -1022,7 +887,6 @@ export function AppShareSection({
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
   async function submitScope(scope: "owned" | "shared"): Promise<void> {
     setBusy(true);
     try {
@@ -1046,7 +910,6 @@ export function AppShareSection({
       setPending(false);
     }
   }
-
   const sharing = app.scope === "shared";
   return (
     <div className="flex flex-col gap-2 py-3" data-slot="app-share">

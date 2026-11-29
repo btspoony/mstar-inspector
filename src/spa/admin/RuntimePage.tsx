@@ -47,20 +47,17 @@ import {
   type SeatSettingsConfig,
 } from "./api";
 import { ConsolePath, Screen, withDetail } from "./screen";
-
 const ADMISSION_DROP_FIELDS = [
   { reason: "pr-held", label: "admin.runtime.admissionDropsPrHeld" },
   { reason: "system-cap", label: "admin.runtime.admissionDropsSystemCap" },
   { reason: "workspace-cap", label: "admin.runtime.admissionDropsWorkspaceCap" },
   { reason: "error", label: "admin.runtime.admissionDropsError" },
 ] as const satisfies ReadonlyArray<{ reason: keyof AdmissionDropCounts; label: DictionaryKey }>;
-
 function oldestWait(locale: Locale, queue: QueueBacklog | null): string {
   if (queue === null) return t(locale, "admin.runtime.queueUnreadable");
   if (queue.oldestMessageTimestamp === null) return t(locale, "admin.runtime.queueEmpty");
   return formatRelativeTime(queue.oldestMessageTimestamp, locale);
 }
-
 function routeWorkflowStored(locale: Locale, gate: RouteWorkflowConfig): string {
   if (gate.reason === "untrusted") {
     return t(locale, "admin.runtime.routeWorkflowStoredUntrusted", { value: gate.rejected ?? "" });
@@ -70,7 +67,6 @@ function routeWorkflowStored(locale: Locale, gate: RouteWorkflowConfig): string 
     ? t(locale, "admin.runtime.routeWorkflowStoredSaved", { value: gate.mode })
     : t(locale, "admin.runtime.routeWorkflowStoredAbsent");
 }
-
 function routeWorkflowEffective(locale: Locale, gate: RouteWorkflowConfig): string {
   return t(
     locale,
@@ -79,12 +75,9 @@ function routeWorkflowEffective(locale: Locale, gate: RouteWorkflowConfig): stri
       : "admin.runtime.routeWorkflowEffectiveOff",
   );
 }
-
-/** A failed read trusts no stored value; an invalid row distrusts only its own field. */
 function sweepFieldUnreadable(sweep: SweepConfig, field: SweepField): boolean {
   return sweep.degraded && (sweep.invalid.length === 0 || sweep.invalid.includes(field));
 }
-
 const REVIEWS_ANSWER_KEYS: Record<ReviewsRunningAnswer, DictionaryKey> = {
   running: "admin.runtime.reviewsAnswerRunning",
   "paused-platform": "admin.runtime.reviewsAnswerPausedPlatform",
@@ -92,13 +85,11 @@ const REVIEWS_ANSWER_KEYS: Record<ReviewsRunningAnswer, DictionaryKey> = {
   "paused-maintenance": "admin.runtime.reviewsAnswerPausedMaintenance",
   "unreadable-state": "admin.runtime.reviewsAnswerUnreadableState",
 };
-
 const REVIEWS_UNREADABLE_KEYS: Record<string, DictionaryKey> = {
   maintenance: "admin.runtime.reviewsAnswerUnreadableMaintenance",
   platform: "admin.runtime.reviewsAnswerUnreadablePlatform",
   gate: "admin.runtime.reviewsAnswerUnreadableGate",
 };
-
 function reviewsPlatform(locale: Locale, platform: ReviewsRunningConfig["platform"]): string {
   if (platform.unreadable) return t(locale, "admin.runtime.reviewsPlatformUnreadable");
   return t(
@@ -106,12 +97,6 @@ function reviewsPlatform(locale: Locale, platform: ReviewsRunningConfig["platfor
     platform.enabled ? "admin.runtime.reviewsPlatformOn" : "admin.runtime.reviewsPlatformOff",
   );
 }
-
-/**
- * The one answer to "are reviews running": the derived sentence plus the three
- * gate facts behind it. The paused-App count links to the App list instead of
- * repeating its per-App toggles here.
- */
 function ReviewsRunningCard({
   locale,
   data,
@@ -152,8 +137,6 @@ function ReviewsRunningCard({
                 : routeWorkflow.reason === "read-failed"
                   ? "admin.runtime.reviewsRouteDegraded"
                   : routeWorkflow.degraded
-                    // Readable but not on/off: the gate's safe default is closed
-                    // and deliveries ARE settled as blocked — not unknowable.
                     ? "admin.runtime.reviewsRouteUntrusted"
                     : routeWorkflow.mode === "on"
                       ? "admin.runtime.reviewsRouteOn"
@@ -184,7 +167,6 @@ function ReviewsRunningCard({
     </SectionCard>
   );
 }
-
 function CardOutcome({
   notice,
   status,
@@ -206,7 +188,6 @@ function CardOutcome({
     </div>
   );
 }
-
 function DurationReportCard({ locale }: { locale: Locale }) {
   const [candidate, setCandidate] = useState("");
   const [capMs, setCapMs] = useState<number | null>(null);
@@ -219,7 +200,6 @@ function DurationReportCard({ locale }: { locale: Locale }) {
     candidateValue >= DURATION_REPORT_CAP_MIN_MS &&
     candidateValue <= DURATION_REPORT_CAP_MAX_MS;
   const formatMs = (value: number | null): string => (value === null ? "—" : `${Math.round(value)} ms`);
-
   return (
     <SectionCard tier="secondary">
       <CardHeader>
@@ -388,7 +368,6 @@ function DurationReportCard({ locale }: { locale: Locale }) {
     </SectionCard>
   );
 }
-
 export function RuntimePage({ locale }: { locale: Locale }) {
   const { state, reload, update } = useLoaded(readRuntime);
   const [draft, setDraft] = useState<string | null>(null);
@@ -436,7 +415,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "attemptCap"
       | "maintenance";
   } | null>(null);
-
   async function onSubmit(
     event: SubmitEvent<HTMLFormElement>,
     stored: number,
@@ -474,7 +452,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveBudgets(
     event: SubmitEvent<HTMLFormElement>,
     stored: CheckBudgetConfig,
@@ -518,7 +495,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveClaim(
     event: SubmitEvent<HTMLFormElement>,
     stored: CommentClaimConfig,
@@ -565,7 +541,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveReconcile(event: SubmitEvent<HTMLFormElement>, stored: ReconcileConfig): Promise<void> {
     event.preventDefault();
     if (busy || RECONCILE_FIELDS.some((field) => concurrencySubmitBlocked(stored.degraded, reconcileDraft[field] ?? null))) {
@@ -598,7 +573,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveSweep(event: SubmitEvent<HTMLFormElement>, stored: SweepConfig): Promise<void> {
     event.preventDefault();
     if (busy || SWEEP_FIELDS.some((field) => concurrencySubmitBlocked(sweepFieldUnreadable(stored, field), sweepDraft[field] ?? null))) {
@@ -631,7 +605,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveRecheck(
     event: SubmitEvent<HTMLFormElement>,
     stored: RecheckAssignmentConfig,
@@ -668,7 +641,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveSeats(
     event: SubmitEvent<HTMLFormElement>,
     stored: SeatSettingsConfig,
@@ -709,7 +681,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveLostReply(
     event: SubmitEvent<HTMLFormElement>,
     stored: LostReplySettleConfig,
@@ -746,7 +717,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function confirmAttemptCap(echo: number | null): Promise<boolean> {
     const fresh = await readRuntime().catch(() => null);
     if (!fresh?.attemptCap) return false;
@@ -761,7 +731,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
     );
     return true;
   }
-
   async function onRetryAttemptCap(): Promise<void> {
     if (busy || !attemptCapConfirming) return;
     setBusy(true);
@@ -771,7 +740,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   async function onSaveAttemptCap(
     event: SubmitEvent<HTMLFormElement>,
     stored: AttemptCapConfig,
@@ -851,7 +819,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
-
   return (
     <section className="flex flex-col gap-6">
       <PageHeader
@@ -982,7 +949,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
               </CardContent>
             </SectionCard>
             )}
-
             <SectionCard tier="secondary">
               <CardHeader>
                 <SectionCardTitle>{t(locale, "admin.runtime.concurrencyTitle")}</SectionCardTitle>
@@ -1425,7 +1391,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
               </CardContent>
             </SectionCard>
             )}
-
             {reconcile === null ? null : (
               <SectionCard tier="secondary">
                 <CardHeader>
@@ -1482,7 +1447,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 </CardContent>
               </SectionCard>
             )}
-
             {sweep === null ? null : (
               <SectionCard tier="secondary">
                 <CardHeader>
@@ -1560,7 +1524,6 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 </CardContent>
               </SectionCard>
             )}
-
             {recheck === null ? null : (
             <SectionCard tier="secondary">
               <CardHeader>

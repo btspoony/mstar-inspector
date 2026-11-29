@@ -33,10 +33,12 @@ export type ReviewTokenUsageWrite = {
   buckets: readonly TokenUsageRow[];
 };
 
+/** See `docs/specs/feature/review-lifecycle.md` § 7.8, the token-usage document. */
 const DELETE_ATTEMPT_TOKEN_USAGE_SQL = `
 DELETE FROM review_token_usage WHERE attempt_id = ?
 `;
 
+/** See `docs/specs/feature/review-lifecycle.md` § 7.8, the token-usage document. */
 const UPSERT_TOKEN_USAGE_SQL = `
 INSERT INTO review_token_usage (
   attempt_id, provider, model, target_id, workspace_id,
@@ -57,9 +59,8 @@ ON CONFLICT (attempt_id, provider, model) DO UPDATE SET
 `;
 
 /**
- * The statements persisting one attempt's buckets — the attempt-scoped wipe
- * first, then one upsert per (provider, model). The caller puts them in ONE
- * D1 batch with the launch completion, so a fault rolls back both sides and a
+ * The statements persisting one attempt's buckets, for the caller to put in the
+ * SAME D1 batch as the launch completion — so a fault rolls back both sides and a
  * successful execution is never recorded as finished without its usage rows.
  */
 export function tokenUsageStatements(db: D1Like, write: ReviewTokenUsageWrite): D1StatementLike[] {

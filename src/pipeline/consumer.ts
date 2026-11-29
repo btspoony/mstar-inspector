@@ -719,9 +719,6 @@ async function newerCommitHasJob(
         headSha,
       )
       .all<{ check_run_id: number | null; triggered_by: string; attempt_key: string }>();
-    // One head can hold SEVERAL nonterminal rows — e.g. a refused
-    // `pull_request` attach (no claim) beside a real `check_run` rerun — so
-    // every row gets a say, not just the first one LIMIT picked.
     const rerunIds = new Set<number>();
     for (const row of openRows.results) {
       if (row.triggered_by !== "check_run") continue;
@@ -1140,11 +1137,6 @@ export async function settleHaltedBatch(
     },
     halt.line,
   );
-  // Bounded pool: a worker takes the next unsettled message until the batch is
-  // drained. Every worker is awaited even after one rejects, so no settlement
-  // outlives the invocation; every worker's rejection is logged with its
-  // message's identity before the first reason is rethrown — a second,
-  // recurring cause would otherwise leave no trace.
   let next = 0;
   const drain = async (): Promise<void> => {
     while (next < batch.messages.length) {
@@ -1253,15 +1245,6 @@ export async function deferMaintenanceBatch(
         throw err;
       });
     if (settled !== null) {
-      // The halt settlement's full contract on the last-attempt row: hand the
-      // commit's claim back as `paused` (a resume re-enqueues it), hand the
-      // row straight to the replay outbox (the stamp IS the outbox mark — the
-      // operator route then answers it `repeat`, leaving the sweep's send gate
-      // the only sender lane), settle its Check paused like the halted path
-      // did before acking, and close the mention's comment claim so the
-      // outbox cannot resend it into a stopped platform. The row's stamp
-      // update and the claim close stay UNCAUGHT: a failed write must leave
-      // the delivery unacked for redelivery.
       if (body.head_sha) {
         try {
           await putAbandonClaim(
@@ -1316,9 +1299,10 @@ export function createReviewConsumer(
   const deps = createProcessDeps(env, log, overrides, background);
   const starter = overrides.startAttempt ?? startAttempt;
   return async (batch) => {
-    // The maintenance window (D20) defers the whole invocation: a mid-upgrade
-    // pipeline write could land on a ledger row the backfill just repointed.
-    // ONE read per invocation; nothing else in the batch runs.
+    // The maintenance window defers the whole invocation: a mid-upgrade pipeline
+    // write could land on a ledger row the backfill just repointed. ONE read per
+    // invocation; nothing else in the batch runs
+    // (docs/specs/feature/operator-data-upgrade.md).
     const maintenance = await getMaintenanceMode(env.DB);
     if (maintenanceClosed(maintenance)) {
       await deferMaintenanceBatch(batch, deps);
@@ -1409,18 +1393,6 @@ export async function ensureRunnerConfig(
   return config;
 }
 
-/**
- * @param attempts the delivery number of this message (1 = first delivery);
- *   only the value past the queue's retry budget matters — it stamps the
- *   idempotency key `failed` so a DLQ-bound commit stops counting as reviewed-
- *   or-pending proof.
- * @param queueSentAtMs the original Queue send stamp, already normalized at the
- *   boundary: `null` means the platform supplied none. It is recorded as the
- *   attempt's queue-wait origin (`enqueued_ms`) and never anchors the cap — an
- *   absent stamp stays absent rather than be invented for the report. A
- *   redelivery of an already-frozen attempt ignores it in favour of the
- *   recorded deadline.
- */
 async function processMessage(
   payload: ReviewJobPayload,
   deps: ProcessDeps,
@@ -1878,9 +1850,6 @@ async function processMessage(
   } catch (err) {
     if (handedOff) throw err;
     const detail = err instanceof Error ? err.message : String(err);
-    // The one cause this path can name from evidence: a GitHub rate limit, read
-    // by the classifier the row's own prefix already uses. The error TEXT stays
-    // as it was (operator counters read its prefix); the code rides beside it.
     const code: FailureCode =
       classifyGithubRateLimit(err) === null ? "review.internal.unclassified" : "review.github.rate_limited";
     deps.log.error(

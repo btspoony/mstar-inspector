@@ -91,8 +91,6 @@ async function readFrozenIdentityHead(env: ReviewRouteEnv, attemptId: string): P
   if (row?.attempt_key == null) return null;
   let tuple: unknown;
   try {
-    // A rerun key appends `#rerun:<id>` to the canonical tuple; `#` cannot
-    // occur in any tuple field, so the base is the prefix before it.
     tuple = JSON.parse(row.attempt_key.split("#rerun:")[0] as string);
   } catch {
     return null;
@@ -121,13 +119,6 @@ const MECHANISM_TERMS: readonly (readonly [RegExp, string])[] = [
   [/\b(?:\d+|thousands?)\s*ms\b/gi, "a short time"],
 ];
 
-/**
- * The cause an author can be shown, read as DATA off the observation: the
- * throw site carried it next to its composed message, so nothing here parses
- * the message back apart. The `Name:` prefix and the `(after <n>ms)` suffix
- * are the throw boundary's own envelope; what remains is elided term by term
- * and bounded.
- */
 function authorFacingCause(observed: AttemptObservation): string {
   let cause = (observed.cause ?? "")
     .replace(/^[A-Za-z]*Error:\s*/, "")
@@ -190,16 +181,10 @@ export type ReviewRouteEnv = {
 };
 
 /**
- * The head the settled row is attributed to — the head the attempt actually
- * REVIEWED, which its prepare recorded before any paid step. The delivery's own
- * head is only the fallback (a head can move between the delivery and the
- * checkout, and the review that failed ran on the newer one), and the frozen
- * Check identity is the LAST resort for a row written before that record
- * existed: admission can pin it to a commit the PR ledger already knew, so
- * attributing the failure to it stores the row under a commit nobody reviewed,
- * which hides it from the current-head view. Only a row that truly names no head
- * stays empty — the dashboard's empty-head rule keeps it out of the current-head
- * scope, as it must.
+ * The head the row is attributed to: the reviewed head first, the delivery's own
+ * head only as a fallback (the review that failed ran on whatever the checkout
+ * landed on), and the frozen Check identity last — see
+ * docs/specs/architecture/review-budget.md.
  */
 async function settledHeadSha(env: ReviewRouteEnv, handoff: AttemptHandoff): Promise<string> {
   if (handoff.reviewedHeadSha !== null) return handoff.reviewedHeadSha;
@@ -208,12 +193,6 @@ async function settledHeadSha(env: ReviewRouteEnv, handoff: AttemptHandoff): Pro
   return (await readFrozenIdentityHead(env, handoff.attemptId)) ?? "";
 }
 
-/**
- * The row a settlement records, composed from what is durable NOW: the phase's
- * observation (which wins over the caller's default code), the head the attempt
- * actually reviewed, and the author-facing sentence. Shared with the lane that
- * lands the record inside its own guarded batch.
- */
 async function settlementFailureInput(
   env: ReviewRouteEnv,
   handoff: AttemptHandoff,
@@ -239,38 +218,15 @@ async function settlementFailureInput(
 }
 
 /**
- * Land the effects a settlement owes that need no dead host's memory — the
- * failure row and the head's abandoned claim — then let the ONE settlement rule
- * decide completeness from durable facts: the Check must actually be terminal
- * (this pass never concludes it), and the failed-claim stamp is required only
- * when the lane names a commit. The effects this pass landed are the facts; it
- * never certifies the rest.
+ * Land the effects a settlement owes that need no dead host's memory, then let the
+ * ONE settlement rule decide completeness from durable facts
+ * (docs/specs/architecture/review-budget.md).
  *
- * The failure row and its landed fact are ONE persistence step (`landFailureEffect`
- * commits them in a single D1 batch): no interruption and no second pass can see
- * the row without the fact, and the insert carries the attempt's own existence
- * predicate (`SETTLEMENT_RECORD_MISSING`), so a concurrent pass, a replay, or a
- * row an older build wrote under a random id adds nothing. This pass is the ONLY
- * failure-row writer for a settlement (the phase records an observation instead),
- * so the insert's own `meta.changes` is the whole ownership proof.
- *
- * `failure.code` defaults to the unclassified crash-window code; a caller that
- * knows why it settled names it. The handoff's own `observation` — what the LIVE
- * settlement recorded before it could conclude anything — WINS over both, and it
- * is read HERE rather than taken from the selector's snapshot: a phase that
- * records its cause between this pass's selection and its insert must still be
- * described. That read is a GATE: if it fails, the read throws, the row is not
- * written, and the lane that selected the attempt retries on the next pass — a
- * lost read is never evidence that nothing was observed, so no snapshot is ever
- * settled in its place. What the read returns composes the row: its code names
- * the row, its composed text lands in `error`, and `message` carries the cause
- * in author-facing words (see `authorFacingMessage`), because `error` is the
- * operator's raw text. An observation recorded after the insert is applied to
- * the same row by the pass's own late-observation sync.
- *
- * One row per attempt, in every interleaving: the guarded insert writes only
- * when the attempt has no record yet, and `ON CONFLICT(id) DO NOTHING` absorbs
- * two simultaneous writers.
+ * `failure.code` defaults to the unclassified crash-window code, and the handoff's
+ * own `observation` WINS over it: that read happens HERE rather than from the
+ * selector's snapshot, because a phase that records its cause between this pass's
+ * selection and its insert must still be described. It is a GATE — a failed read
+ * throws, the row is not written, and the lane retries.
  */
 async function landSettlementEffects(
   env: ReviewRouteEnv,
@@ -287,12 +243,7 @@ async function landSettlementEffects(
    */
   created: boolean | null = null,
 ): Promise<void> {
-  // The refused round's accounting comes FIRST: its writes are not part of any
-  // claim (F6), so a fault here leaves the duty for the next pass without ever
-  // orphaning a landed claim.
   await ensureRecheckAccounting(env, handoff, nowMs);
-  // The pass that LANDS the record owns the head-wide claim; an overlapping pass
-  // that lost the insert race owns nothing and must not touch it.
   let owned = created === true;
   if (!landed.has("failure-row")) {
     const recorded = await landFailureEffect(
@@ -346,8 +297,6 @@ async function ensureRecheckAccounting(
   handoff: AttemptHandoff,
   nowMs: number,
 ): Promise<void> {
-  // Only a REFUSAL owes a round: the marker is the intent, the duty carries what
-  // to write, and an ordinary failure has neither.
   if (!(await readRefusalPending(env.DB, handoff.attemptId))) return;
   let duty = await readRecheckDuty(env.DB, handoff.attemptId);
   if (duty === null) {
@@ -405,27 +354,6 @@ async function ensureRecheckAccounting(
 }
 
 /**
- * Settle a row whose paid reply was lost and whose grace past its own deadline
- * has elapsed (I-000694). The live settlement cannot do this: it must leave the
- * row `launched` with no outcome, because a paid child MAY still be running,
- * and `PAID_STATE_UNKNOWN` is what holds the container and the capacity slot.
- * Only the attempt's own hard stop plus a post-deadline grace can say the
- * child is gone, and this pass is where that judgement lands. An anchored row
- * uses its frozen `deadline_ms`; a pre-column row with none uses the maximum
- * attempt cap as an upper bound on that stop.
- *
- * The guarded move to `failed` is the GATE: every other write in this pass is
- * issued only when its `changes` says this pass won the row — a row that
- * terminalized between the selector and the batch (its paid result persisted
- * and still publishable) gets no failure record and no revocation. The revoke
- * rides in front of the move because its own `state = 'launched'` predicate
- * can only match there, and the settlement-start mark trails the move (guarded
- * by `changes() > 0`) so a crash before the failure record still leaves the
- * row inside `listIncompleteSettlements`' lane. The settlement path itself is
- * the NEIGHBOURING one (`landSettlementEffects`), so the Check lane and the
- * head-wide claim behave exactly as they do for every other settled failure.
- */
-/**
  * The release batch's precondition, on the same `?1` (attempt) bind every
  * statement of that batch carries: the launch row still reads `launched` with no
  * outcome. The guarded insert and the landed fact AND it into their own guards,
@@ -436,6 +364,16 @@ async function ensureRecheckAccounting(
 const LAUNCH_STILL_LIVE_SQL = `EXISTS (SELECT 1 FROM review_launches l
   WHERE l.attempt_id = ?1 AND l.state = 'launched' AND l.result_outcome IS NULL)`;
 
+/**
+ * Settle a row whose paid reply was lost and whose grace past its own deadline has
+ * elapsed. The revoke rides in front of the guarded move because its own
+ * `state = 'launched'` predicate can only match there, and the settlement-start
+ * mark trails the move so a crash before the failure record still leaves the row
+ * inside `listIncompleteSettlements`' lane; from there the settlement is the
+ * NEIGHBOURING one (`landSettlementEffects`), so the Check lane and the head-wide
+ * claim behave as for every other settled failure
+ * (docs/specs/architecture/review-budget.md).
+ */
 async function settleLostReplies(
   env: ReviewRouteEnv,
   windowMs: number,
@@ -454,32 +392,11 @@ async function settleLostReplies(
   for (const handoff of candidates) {
     const detail =
       handoff.deadlineMs === null ? LOST_REPLY_FALLBACK_ERROR_UNANCHORED : LOST_REPLY_FALLBACK_ERROR;
-    // The RELEASE is all this pass owes unconditionally. The record may already
-    // exist (a settlement that got as far as its row and died before moving the
-    // launch row, or a previous build's row), and whoever wrote it owns its
-    // effects and its claim; what that record authorises here is the terminal
-    // move — and only that. Revoking a row this pass did not settle would retire
-    // the attempt, and a retired row can never be torn down
-    // (`reviewAttemptSandbox` refuses it), so the container's stop proof would be
-    // lost and the PR would stay held after its lease expired. The successor's
-    // own stop evidence takes a released row, exactly as after a live failure.
-    //
-    // Existence is therefore a PREDICATE of the batch, never a read before it.
-    // The guarded insert asks "does this attempt already have a record?" (any
-    // build's row: the attempt-keyed id, or a legacy random id carrying the
-    // attempt in `track_id`) and writes only when the answer is no; its `changes`
-    // is the proof THIS pass created the record, and the only proof a head-wide
-    // claim may rest on. The revoke asks the SAME question and rides in front of
-    // the insert over the same rows, so it fires exactly when the insert wins. A
-    // pass that loses the race — or that finds an older build's row — writes no
-    // second record, revokes nothing and claims nothing.
-    //
-    // The landed fact (`failure-row`) and the settlement start ride in this same
-    // batch: a stop before the effects can then never leave the next pass
-    // believing it may create the record or claim the head. What this pass leaves
-    // unlanded stays with its own lanes — a Check that never concludes keeps the
-    // handoff scheduled (the Check lane owns it), and once only the un-ownable
-    // stamp remains the handoff is closed instead of retried forever.
+    // The RELEASE is all this pass owes unconditionally. Revoking a row this pass
+    // did not settle would retire the attempt, and a retired row can never be torn
+    // down (`reviewAttemptSandbox` refuses it), so the container's stop proof would
+    // be lost and the PR would stay held after its lease expired
+    // (docs/specs/architecture/review-budget.md).
     let failure: ReviewFailureInput | null = null;
     try {
       failure = await settlementFailureInput(env, handoff, detail, { code: "review.paid.reply_lost" });
@@ -539,10 +456,6 @@ async function settleLostReplies(
           : `lost reply released past its attempt's hard-stop bound — its durable record already existed, so this pass wrote no second one, claimed nothing, and left the row to the stop proof`,
       );
     } catch (err) {
-      // The guarded batch above already made the row terminal (`failed`, revoked,
-      // settlement started), so this lane cannot retry it: only the
-      // incomplete-settlement lane can finish the failure row and the claim.
-      // Log the fault so it is observable instead of silently dropped.
       log?.info?.(
         {
           ...payloadIdentityFields(handoff.payload),
@@ -585,10 +498,11 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     limit: ROUTE_RECOVERY_LIMIT,
   })) {
     try {
-      // The attempt stamp is the bounded-retry mark (I-000709): this row's
-      // turn is spent even when the settlement below faults or skips, so on
-      // the next pass it yields to rows not yet attempted — and is retried
-      // after them, never dropped.
+      // The attempt stamp is the bounded-retry mark: this row's turn is spent
+      // even when the settlement below faults or skips, so on the next pass it
+      // yields to rows not yet attempted — and is retried after them, never
+      // dropped (docs/specs/architecture/review-budget.md, "What replays an
+      // incomplete settlement").
       await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs);
       const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
       if (landed.has("skip")) continue;
@@ -606,15 +520,13 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     } catch {
     }
   }
-  // The persisted-but-unpublished crash window (I-000684): the paid result is
-  // durable, the attempt's own hard stop has passed and NOTHING was ever staged
-  // for its scope/head, so no settlement ever started and the publication lane
-  // — which only walks journal rows — can never own it. Landing the same effects
-  // a failed review gets is what makes the loss VISIBLE and re-triggerable: a
-  // failure row the operator reads and the head's abandoned claim, instead of a
-  // paid result hidden behind a queued Check. It is a recorded terminal failure,
-  // not a publication: the staged body (diff/catalog/prepared state) is not
-  // durable anywhere, so nothing here can re-render what was never written.
+  // A durable paid result with NOTHING ever staged for its scope/head starts no
+  // settlement, and the publication lane walks journal rows only, so no lane can
+  // ever own it. Landing the effects a failed review gets is what makes the loss
+  // VISIBLE and re-triggerable, and it is a recorded terminal failure, not a
+  // publication: the staged body was never written anywhere, so nothing here can
+  // re-render it (docs/specs/architecture/review-budget.md).
+  //
   // The SELECTOR is contained with its family: a fault there (a corrupt JSON
   // payload, a store hiccup) yields this pass's selection only — the re-enqueue,
   // settlement and claim families below still run, and the next pass retries.
@@ -639,18 +551,11 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     } catch {
     }
   }
-  // The lost-reply observation window (I-000694). The live settlement must
-  // leave a lost reply `launched` with no outcome — a paid child may still be
-  // running, and that is exactly what holds the container and the capacity
-  // slot — so nothing moved the row afterwards: capacity stayed held and the
-  // Check never terminalized. The attempt's own deadline plus a post-deadline
-  // grace retires that last uncertainty; the settlement then takes the SAME
-  // path every other settled failure takes, and moving the launch row to
-  // `failed` is what releases the hold. The window is read once per pass, never
-  // cached: an operator change applies to the next sweep. No attempt cap is read
-  // here either: an anchored row settles from its frozen `deadline_ms`, and a
-  // pre-column row from the cap's constant validation ceiling, so neither can
-  // move a live child's stop earlier.
+  // The window is read once per pass, never cached: an operator change applies to
+  // the next sweep. No attempt cap is read here either — an anchored row settles
+  // from its frozen `deadline_ms`, and a pre-column row from the cap's constant
+  // validation ceiling, so neither can move a live child's stop earlier
+  // (docs/specs/architecture/review-budget.md).
   const lostReply = await getLostReplySettleMs(env.DB);
   await settleLostReplies(env, lostReply.settleMs, nowMs, env.log);
   let lateObserved: AttemptHandoff[] = [];

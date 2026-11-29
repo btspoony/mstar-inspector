@@ -20,9 +20,7 @@ export const SPA_PAGES = [
   "bot-detail",
   "bots",
 ] as const;
-
 export type SpaPageId = (typeof SPA_PAGES)[number];
-
 /**
  * `workspaceRef` is the workspace segment — an id or a slug — and is present
  * exactly on a workspace-scoped route: the legacy App paths carry no prefix and
@@ -37,7 +35,6 @@ export type SpaRoute =
   | { page: "app-detail"; pathname: string; appId: string; workspaceRef?: string }
   | { page: "bot-detail"; pathname: string; botId: string; workspaceRef: string }
   | { page: "bots"; pathname: string; workspaceRef: string };
-
 /**
  * First path segments that can never name a workspace (today's routes). ONE
  * set for the SPA matcher and the Worker's route-family gate
@@ -61,27 +58,14 @@ export const RESERVED_WORKSPACE_SLUGS: ReadonlySet<string> = new Set([
   "locale",
   "healthz",
 ]);
-
-/**
- * The workspace route family: the SECOND path segment that scopes a page or a
- * route to a workspace. ONE source for the SPA matcher below and the Worker's
- * route-family gate (`src/dashboard/index.ts`), which derives from it.
- */
-// `review-bots` joined the family with the App/bot split (the bot-config form
-// POSTs live at /dashboard/<ref>/review-bots/:botId/settings): without it the
-// tenant classifier answered `other` for those paths, workspaceOnly fell
-// through, and every bot-config form POST landed in the 405 wildcard.
 export const WORKSPACE_FAMILY_SEGMENTS = ["repos", "apps", "members", "settings", "api", "review-bots", "bots"] as const;
-
 const WORKSPACE_REF_PATH = new RegExp(
   `^/dashboard/([^/]+)/(?:${WORKSPACE_FAMILY_SEGMENTS.join("|")})(?:/|$)`,
 );
-
 export function workspaceRefOf(pathname: string): string | null {
   const ref = WORKSPACE_REF_PATH.exec(pathname)?.[1];
   return ref !== undefined && !RESERVED_WORKSPACE_SLUGS.has(ref) ? ref : null;
 }
-
 /**
  * The same path with its workspace segment replaced — every other segment and
  * the query are preserved, so a renamed workspace lands on the SAME page under
@@ -96,7 +80,6 @@ export function replaceWorkspaceRef(pathname: string, nextRef: string): string |
   if (!match || match[1] === undefined || RESERVED_WORKSPACE_SLUGS.has(match[1])) return null;
   return `/dashboard/${nextRef}${match[2] ?? ""}`;
 }
-
 const APP_DETAIL_PATH = /^\/dashboard\/apps\/([^/]+)$/;
 const WORKSPACE_REPOS_PATH = /^\/dashboard\/([^/]+)\/repos$/;
 const WORKSPACE_REPOS_DETAIL_PATH = /^\/dashboard\/([^/]+)\/repos\/([^/]+)$/;
@@ -108,7 +91,6 @@ const WORKSPACE_SETTINGS_PATH = /^\/dashboard\/([^/]+)\/settings$/;
 const WORKSPACE_APP_DETAIL_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)$/;
 const WORKSPACE_APP_SETTINGS_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)\/settings$/;
 const WORKSPACE_APP_BOT_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)\/bot$/;
-
 /**
  * The two dashboard root spellings — `/dashboard` and the retired
  * `/dashboard/apps` page. Neither is a page: the overview is workspace-scoped,
@@ -119,15 +101,12 @@ const WORKSPACE_APP_BOT_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)\/bot$/;
  * could decide.
  */
 export const DASHBOARD_ROOT_PATHS: ReadonlySet<string> = new Set(["/dashboard", "/dashboard/apps"]);
-
 /** The repository overview of `ref` — the landing every root request resolves to. */
 export function reposHomePath(ref: string): string {
   return `/dashboard/${ref}/repos`;
 }
-
 const RETIRED_TARGETS_LIST_PATH = /^\/dashboard\/([^/]+)\/targets$/;
 const RETIRED_TARGETS_DETAIL_PATH = /^\/dashboard\/([^/]+)\/targets\/([^/]+)$/;
-
 /**
  * The repository address a retired `targets` path resolves to, or null for any
  * other path. The family was renamed to `repos`; a bookmark from before the
@@ -147,7 +126,6 @@ export function targetsFamilyRedirect(pathname: string): string | null {
   }
   return null;
 }
-
 /**
  * The bot-directory address the legacy Apps `?tab=bots` spelling resolves to,
  * or null for any other path or tab. The bots tab retired into `/bots` when
@@ -161,7 +139,6 @@ export function legacyBotsTabRedirect(pathname: string, search: string): string 
   if (RESERVED_WORKSPACE_SLUGS.has(match[1])) return null;
   return `/dashboard/${match[1]}/bots`;
 }
-
 /**
  * The app-detail address a retired path spelling resolves to, or null for any
  * other path. Both spellings of the settings face — `…/apps/:appId/settings`
@@ -180,7 +157,6 @@ export function settingsTabRedirect(pathname: string, _search: string): string |
   }
   return null;
 }
-
 /**
  * ONE matcher entry / page id serves `/dashboard/apps/:appId` and its
  * workspace twin `/dashboard/<workspaceRef>/apps/:appId` — the App detail,
@@ -214,7 +190,6 @@ export function matchSpaRoute(pathname: string): SpaRoute | null {
   if (!legacyAppId) return null;
   return { page: "app-detail", pathname, appId: legacyAppId };
 }
-
 /**
  * HTML navigation vs API/test clients. Default Request Accept is star/star
  * (legacy tests, curl) and must NOT take the SPA path.
@@ -223,7 +198,6 @@ export function wantsHtml(acceptHeader: string | null): boolean {
   if (!acceptHeader) return false;
   return acceptHeader.split(",").some((part) => part.trim().toLowerCase().startsWith("text/html"));
 }
-
 export function isSpaAssetPath(pathname: string): boolean {
   return pathname.startsWith("/app-assets/");
 }

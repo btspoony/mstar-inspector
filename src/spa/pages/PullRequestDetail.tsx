@@ -57,7 +57,6 @@ import {
   type RecordFamily,
   type SeverityTone,
 } from "./pullRequestDetailModel";
-
 /**
  * One detail read, stamped with the pr it belongs to (S2/N1). A read whose
  * stamp mismatches the ACTIVE pr is a different PR's result — view, error
@@ -68,18 +67,13 @@ export type DetailRead =
   | { pr: string; kind: "ok"; data: PullRequestDetail }
   | { pr: string; kind: "error" }
   | { pr: string; kind: "loading" };
-
 /** The read for the active pr — null when the stamp mismatches or nothing was read. */
 export function currentDetailRead(read: DetailRead | null, pr: string): DetailRead | null {
   return read !== null && read.pr === pr ? read : null;
 }
-
 const RECORD_PAGE_SIZE = 10;
-
 const SEVERITY_ALL = "all";
-
 type SectionStatus = "idle" | "loading" | "ok" | "error";
-
 /** One section's read state: the requested window, the filter, the failures
  * scope (head vs all history — meaningful only on the failures section) and
  * the loaded page. */
@@ -91,12 +85,9 @@ export type SectionState<K extends RecordSection> = {
   page: RecordPage<RecordPageItems[K]> | null;
   newest: RecordPage<RecordPageItems[K]> | null;
 };
-
 /** Every section's state, keyed by family. */
 export type RecordSections = { [K in RecordSection]: SectionState<K> };
-
 type PageRequest = { offset: number; severity: string; history?: boolean };
-
 function useRecordSection<K extends RecordSection>(
   section: K,
   endpoint: (page: { offset: number; limit: number; severity?: string; history?: boolean }) => string,
@@ -160,7 +151,6 @@ function useRecordSection<K extends RecordSection>(
   };
   return [state, load];
 }
-
 function SectionPager<K extends RecordSection>({
   locale,
   section,
@@ -225,7 +215,6 @@ function SectionPager<K extends RecordSection>({
     </div>
   );
 }
-
 /**
  * The in-place detail face. Its read state lives HERE rather than in the tab,
  * so unmounting discards it: the tab renders this node only while a pr is
@@ -263,12 +252,9 @@ export function PullRequestDetail({
   );
   const [failures, loadFailures] = useRecordSection("failures", (page) => {
     const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "failures", page);
-    // `scope=all` is the failures route's all-history scope (no head predicate);
-    // everything else — head scope included — sends no scope parameter.
     return page.history === true ? `${url}&scope=all` : url;
   });
   const records: RecordSections = { findings, reviews, failures };
-
   const loadPage = (section: RecordSection, page: Partial<PageRequest>): void => {
     if (section === "findings") {
       loadFindings({ offset: page.offset ?? findings.offset, severity: page.severity ?? findings.severity });
@@ -282,13 +268,11 @@ export function PullRequestDetail({
       });
     }
   };
-
   const ensureSection = (section: RecordSection): void => {
     const state = section === "findings" ? findings : section === "reviews" ? reviews : failures;
     if (state.page !== null || state.status === "loading") return;
     loadPage(section, { offset: state.offset, severity: state.severity });
   };
-
   useEffect(() => {
     let cancelled = false;
     setRead({ pr: prKey, kind: "loading" });
@@ -311,14 +295,11 @@ export function PullRequestDetail({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeKey, prKey, owner, repo, number, nonce]);
-
   const retry = (): void => {
     setRead({ pr: prKey, kind: "loading" });
     setNonce((value) => value + 1);
   };
-
   return (
     <div className="flex flex-col gap-6">
       <Button type="button" variant="ghost" size="sm" className="self-start" onClick={onBack}>
@@ -345,22 +326,18 @@ export function PullRequestDetail({
     </div>
   );
 }
-
 const SEVERITY_RULE: Record<SeverityTone, string> = {
   danger: "border-l-(--tone-danger-fg)",
   warn: "border-l-(--tone-warn-fg)",
   neutral: "border-l-(--border-strong)",
 };
-
 const TIMELINE_DOT: Record<ActivityTone, string> = {
   danger: "bg-(--tone-danger-fg)",
   success: "bg-(--tone-success-fg)",
   neutral: "bg-(--border-strong)",
 };
-
 const ROUND_CHIP =
   "rounded-(--radius-pill) bg-(--surface-inset) px-1.5 py-0.5 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)";
-
 /**
  * The detail face — pure `t()` + data rendering, no window/router access.
  *
@@ -390,7 +367,6 @@ export function PullRequestDetailView({
   const [family, setFamily] = useState<RecordFamily>(() => defaultFamily(counts));
   const [openFindings, setOpenFindings] = useState<Readonly<Record<string, boolean>>>({});
   const baseId = useId();
-
   const findingsPage = records.findings.page;
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
@@ -434,7 +410,6 @@ export function PullRequestDetailView({
     setFamily(next);
     onEnsureSection(next);
   };
-
   const metrics: Metric[] = [
     {
       key: t(locale, "pullRequests.columnVerdict"),
@@ -469,7 +444,6 @@ export function PullRequestDetailView({
       ),
     },
   ];
-
   const facts: { label: string; value: ReactNode }[] = [
     {
       label: t(locale, "pullRequests.factRepo"),
@@ -513,7 +487,6 @@ export function PullRequestDetailView({
       ),
     },
   ];
-
   const reviewsNewest = records.reviews.newest;
   const failuresNewest = records.failures.newest;
   const timeline = timelineRows(
@@ -527,7 +500,6 @@ export function PullRequestDetailView({
       failures: failuresNewest === null ? 0 : counts.failures,
     },
   );
-
   return (
     <div className="flex flex-col">
       <header className="flex flex-col gap-2.5">
@@ -573,11 +545,9 @@ export function PullRequestDetailView({
           </div>
         )}
       </header>
-
       <div className="mt-(--spacing-6)">
         <MetricBand metrics={metrics} />
       </div>
-
       <Tabs value={family} onValueChange={selectFamily} className="mt-(--spacing-6)">
         <div
           data-slot="record-layout"
@@ -801,7 +771,6 @@ export function PullRequestDetailView({
                 </div>
               )}
             </TabsContent>
-
             <TabsContent value="reviews">
               {records.reviews.status === "error" ? (
                 <ErrorState
@@ -931,7 +900,6 @@ export function PullRequestDetailView({
                 </div>
               )}
             </TabsContent>
-
             <TabsContent value="failures">
               {records.failures.status === "error" ? (
                 <ErrorState
@@ -958,9 +926,6 @@ export function PullRequestDetailView({
                   <ul className="flex flex-col gap-2">
                     {failuresPage.items.map((failure, index) => {
                       const lines = failure.error.replace(/(\r?\n)+$/, "").split(/\r?\n/);
-                      // `error` stays the raw mechanism text every operator surface
-                      // reads by prefix; a classified row carries its PR-author
-                      // sentence in `message`, and older rows fall back to it.
                       const summary = failure.message ?? lines[0] ?? "";
                       const code = failure.error_code;
                       const track = failure.track_id;
@@ -1058,7 +1023,6 @@ export function PullRequestDetailView({
             </TabsContent>
           </div>
         </div>
-
           <aside
             aria-label={t(locale, "pullRequests.asideFacts")}
             className="flex w-full flex-col gap-(--spacing-4) xl:w-64"
@@ -1076,7 +1040,6 @@ export function PullRequestDetailView({
                 ))}
               </dl>
             </section>
-
             <section className="flex flex-col gap-2.5 rounded-(--radius-container) border border-(--border-default) bg-(--surface-card) px-4 py-3.5">
               <h2 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
                 {t(locale, "pullRequests.asideActivity")}

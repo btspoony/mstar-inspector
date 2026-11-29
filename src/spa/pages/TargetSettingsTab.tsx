@@ -29,7 +29,6 @@ import {
   type ReviewDepthChoice,
 } from "./SettingsPage";
 import type { OpNotice } from "./PageNotice";
-
 /**
  * The four policy answers as the server states them — `effective` and
  * `defaults` share this shape. `review_level: null` means "follow the operator
@@ -44,7 +43,6 @@ export type TargetPolicySettings = {
   review_drafts: boolean;
   review_enabled: boolean;
 };
-
 /**
  * `GET /:ref/api/targets/:targetId`. Named apart from `data.ts`'s
  * `TargetSettingsPayload`, which is the App-settings payload's manage/blocked
@@ -65,7 +63,6 @@ export type TargetPolicyPayload = {
   effective: TargetPolicySettings;
   defaults: TargetPolicySettings;
 };
-
 function isPolicySettings(value: unknown): value is TargetPolicySettings {
   if (typeof value !== "object" || value === null) return false;
   const row = value as Record<string, unknown>;
@@ -80,7 +77,6 @@ function isPolicySettings(value: unknown): value is TargetPolicySettings {
     typeof row.review_enabled === "boolean"
   );
 }
-
 /**
  * The detail read, all-or-nothing: a payload missing `effective` or `defaults`
  * would render a policy nobody stored, so a drifted body is no payload (the
@@ -124,15 +120,12 @@ export function parseTargetPolicyPayload(data: unknown): TargetPolicyPayload | n
     defaults,
   };
 }
-
 const TRIGGER_LABEL_KEYS: Record<ReviewTriggerMode, DictionaryKey> = {
   open: "settings.triggerModeOpen",
   every_push: "settings.triggerModeEveryPush",
   manual: "settings.triggerModeManual",
 };
-
 const SWITCH_CLASS = "size-4 accent-(--tone-accent-solid)";
-
 type ReviewPolicyProps = {
   locale: Locale;
   settings: TargetPolicySettings;
@@ -140,7 +133,6 @@ type ReviewPolicyProps = {
   readOnly: boolean;
   onSave: (fields: Record<string, unknown>) => Promise<void>;
 };
-
 export function ReviewTriggerField({
   locale,
   settings,
@@ -169,7 +161,6 @@ export function ReviewTriggerField({
     </div>
   );
 }
-
 /**
  * The two admission switches — draft PRs and the pause — as the server states
  * them. The pause checkbox is checked when reviews are paused, so it inverts
@@ -206,7 +197,6 @@ export function ReviewAdmissionFields({
     </>
   );
 }
-
 export function ReviewDepthField({
   locale,
   settings,
@@ -242,7 +232,6 @@ export function ReviewDepthField({
     </div>
   );
 }
-
 /**
  * The gate is the one cluster with a draft (two fields, one button): the score
  * and the verdict set stage locally until the save. The fieldset's visible
@@ -260,10 +249,7 @@ export function ReviewGateField({
   useEffect(() => {
     setScore(String(settings.check_min_score));
     setVerdicts([...settings.check_pass_verdicts]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    // note: lint directive; the disabled rule is intentional at this call site.
   }, [settings.check_min_score, storedVerdicts]);
-
   function toggleVerdict(verdict: string): void {
     setVerdicts((current) =>
       current.includes(verdict)
@@ -271,7 +257,6 @@ export function ReviewGateField({
         : [...current, verdict],
     );
   }
-
   return (
     <fieldset className="flex flex-col gap-3" aria-label={t(locale, "settings.reviewGate")}>
       {settings.check_pass_verdicts_readable ? (
@@ -332,7 +317,6 @@ export function ReviewGateField({
     </fieldset>
   );
 }
-
 /**
  * The three policy sections — trigger, depth, gate — assembled once for both
  * faces: the target tab and the workspace-defaults tab render the same titles
@@ -372,7 +356,6 @@ export function ReviewPolicySections({
     </>
   );
 }
-
 export function TargetSettingsTab({
   locale,
   payload,
@@ -389,7 +372,6 @@ export function TargetSettingsTab({
   const gateUnreadable = !effective.check_pass_verdicts_readable;
   const [busy, setBusy] = useState(false);
   const path = `${apiBase()}/api/targets/${encodeURIComponent(target.target_id)}`;
-
   async function save(fields: Record<string, unknown>): Promise<void> {
     setBusy(true);
     try {
@@ -406,10 +388,8 @@ export function TargetSettingsTab({
       setBusy(false);
     }
   }
-
   const savePolicy = (fields: Record<string, unknown>): Promise<void> =>
     save({ ...fields, follow: 0 });
-
   return (
     <div className="flex flex-col">
       <FlowSection title={t(locale, "targets.settings.boundApp")}>
@@ -446,7 +426,6 @@ export function TargetSettingsTab({
         {inheriting ? (
           <p className="text-sm text-muted-foreground">{t(locale, "targets.settings.following")}</p>
         ) : null}
-
         <ReviewAdmissionFields
           locale={locale}
           settings={effective}

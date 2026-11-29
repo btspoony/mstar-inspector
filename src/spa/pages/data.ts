@@ -1,4 +1,3 @@
-
 import { FREE_SLOT_REFUSAL, WORKSPACE_CREATION_CLOSED_REFUSAL } from "../../dashboard/entitlement";
 import {
   isRpAmount,
@@ -8,12 +7,9 @@ import {
   isStoredRpPerCredit,
 } from "../../contracts/rp-limits";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
-
 export type Role = "admin" | "member";
-
 /** A workspace member's role (migration 0026 CHECK domain). */
 export type WorkspaceRole = "owner" | "admin" | "member";
-
 /** One row of the workspace member list (`GET /:ref/api/members`). */
 export type MemberRow = {
   id: string;
@@ -21,7 +17,6 @@ export type MemberRow = {
   role: WorkspaceRole;
   created_at: string;
 };
-
 /** The workspace's plan, seat limit, meter and waiting invites. */
 export type WorkspaceSummary = {
   plan: { id: string; name: string };
@@ -29,7 +24,6 @@ export type WorkspaceSummary = {
   reviewAttemptsThisMonth: number;
   pendingInvites: number;
 };
-
 /**
  * The member-list payload: the caller's own role, the workspace summary and
  * every workspace member.
@@ -39,7 +33,6 @@ export type MembersPayload = {
   workspace: WorkspaceSummary;
   members: MemberRow[];
 };
-
 /** One live pending invite (`GET /:ref/api/members/invites`). */
 export type InviteRow = {
   id: string;
@@ -48,9 +41,7 @@ export type InviteRow = {
   created_at: string;
   expires_at: string;
 };
-
 export type InsightsSearch = { window: string; repo: string };
-
 /**
  * One per-bucket distribution row of `findings_distribution` (AD-652) —
  * structurally mirrors the store's FindingsDistributionBucket
@@ -64,7 +55,6 @@ export type FindingsDistributionBucket = {
   granularity: "day" | "week";
   by_severity: Record<string, number>;
 };
-
 export type InsightsSummary = {
   window_days: number;
   repo?: string;
@@ -76,18 +66,14 @@ export type InsightsSummary = {
   findings_distribution: FindingsDistributionBucket[];
   repos?: string[];
 };
-
 /** Radix Select forbids empty-string item values — "all" maps to no repo filter. */
 export const INSIGHTS_REPO_ALL = "all";
-
 export function insightsRepoSelectValue(repo: string): string {
   return repo === "" ? INSIGHTS_REPO_ALL : repo;
 }
-
 export function insightsRepoFromSelect(value: string): string {
   return value === INSIGHTS_REPO_ALL ? "" : value;
 }
-
 /**
  * Repo Select items (excluding 全部). Window-set repos plus the current
  * filter when it is a legal deep-link value outside the set — applied, not
@@ -98,20 +84,14 @@ export function insightsRepoOptions(repos: readonly string[], current: string): 
   if (current !== "") set.add(current);
   return [...set].sort();
 }
-
 export type AppsPayload = {
   viewer: { login: string; role: WorkspaceRole };
   apps: Array<{
     github_app_id: number;
     owned?: boolean;
     installed?: boolean;
-    /** F1: the App's month state from its MOUNTED CHAIN; `null` = no chain,
-     * which renders the dash rather than a fabricated number. A row's
-     * `multiplier` is `null` when no double holds the chain's product. */
     month?: { used_rp: number; owned: boolean; multiplier: number | null } | null;
-    /** The workspace's own live installations of this App (D43). */
     installations?: Array<{ installation_id: number; account_login: string | null; seen_at: string }>;
-    /** The App's ordered chain in this workspace — read-only in this release. */
     chain?: AppChainEntry[];
     bot_id?: string;
     github_name: string | null;
@@ -126,24 +106,12 @@ export type AppsPayload = {
     };
   }>;
   shared_bots?: SharedBotRow[];
-  /** F9: shared GitHub Apps for the marketplace chooser (`scope = 'shared'`). */
   shared_apps?: SharedAppCard[];
   pending_installations?: PendingBindRow[];
-  /** F10: absent = unknown (error face), `null` = known unlimited. */
   month_plan_rp?: number | null;
   quota_error?: boolean;
-  /** The operator profile's rate; ABSENT when the profile is unreadable, and
-   * readers then fall back to the ADR-documented 1 Credit = 1,000 RP
-   * ({@link formatCredits}). Never 0, never a fabricated rate. */
   rp_per_credit?: number;
 };
-
-/**
- * One list row's month block, or `null` when the field is absent/nil. `used_rp`
- * is a recorded spend (a whole number, zero allowed) and the multiplier is the
- * chain's product — an explicit `null` when no double holds it, which renders
- * the unavailable marker rather than failing the whole list.
- */
 function isAppsRowMonth(
   value: unknown,
 ): value is { used_rp: number; owned: boolean; multiplier: number | null } {
@@ -151,14 +119,9 @@ function isAppsRowMonth(
     isRecord(value) &&
     isRpAmount(value.used_rp) &&
     typeof value.owned === "boolean" &&
-    // The server serves the PRODUCT of the mounted chain, not one bot's stored
-    // factor, and the products a legal write can produce are not bounded by the
-    // write guard (a price edit or a sub-1 removal lifts one). Any positive
-    // finite product parses; `null` is the server's own "not representable".
     (value.multiplier === null || isServedChainProduct(value.multiplier))
   );
 }
-
 /** One unbound physical installation of an App the workspace may install through. */
 export type PendingBindRow = {
   installation_id: number;
@@ -167,20 +130,8 @@ export type PendingBindRow = {
   app_id: string;
   app_github_app_id: number;
   app_name: string;
-  /**
-   * The server's own answer to "may THIS caller bind it" — the manager gate the
-   * bind route applies first. A member reads `false` and the row states the
-   * installation without offering an action the route would 403.
-   */
   can_bind: boolean;
 };
-
-/**
- * One pending installation as a payload states it. `can_bind` is ABSENT on
- * payloads written before the server stated it; such a row is still shown —
- * dropping it would hide an installation the workspace really has — with the
- * action withheld, because "unknown" must never read as "may bind".
- */
 function isPendingBindRow(value: unknown): value is PendingBindRow {
   return (
     isRecord(value) &&
@@ -194,12 +145,9 @@ function isPendingBindRow(value: unknown): value is PendingBindRow {
     (value.can_bind === undefined || typeof value.can_bind === "boolean")
   );
 }
-
-/** The row's own bindability, and `false` for a payload that never stated it. */
 function pendingBindRow(value: PendingBindRow): PendingBindRow {
   return { ...value, can_bind: value.can_bind === true };
 }
-
 /** One row of the "Bots I can use" read (D6): the bot plus the caller's month. */
 export type UsableBotRow = {
   id: string;
@@ -208,33 +156,20 @@ export type UsableBotRow = {
   workspace_id: string;
   workspace_name: string;
   owned: boolean;
-  /** This caller may change the bot's configuration — ownership AND role. */
   can_manage: boolean;
   scope: BotScope;
   multiplier: number;
   month_used_rp: number;
-  /**
-   * The ceiling the relay enforces for THIS workspace: an override row when
-   * one exists, else the bot's own default. `null` is unlimited. Distinct from
-   * {@link UsableBotsPayload.plan_monthly_rp}, the workspace's plan allowance.
-   */
   effective_ceiling: number | null;
-  /** Archived is a state fact: the row stays listed, muted, never selected. */
   archived: boolean;
 };
-
 export type UsableBotsPayload = {
   workspace_id: string;
-  /** `null` is a KNOWN unlimited plan; a failed read is `quota_error`. */
   plan_monthly_rp: number | null;
-  /** F10: the ceiling could not be resolved — render an error, never
-   * "no ceiling". */
   quota_error?: boolean;
-  /** See {@link AppsPayload.rp_per_credit}: absent ⇒ the 1,000 RP fallback. */
   rp_per_credit?: number;
   bots: UsableBotRow[];
 };
-
 function isUsableBotRow(value: unknown): value is UsableBotRow {
   return (
     isRecord(value) &&
@@ -246,34 +181,24 @@ function isUsableBotRow(value: unknown): value is UsableBotRow {
     typeof value.owned === "boolean" &&
     typeof value.can_manage === "boolean" &&
     isBotScope(value.scope) &&
-    // A STORED factor: a row priced before the writer floor existed still
-    // renders, and the chain product below is what the list bounds.
     isStoredBotMultiplier(value.multiplier) &&
     isRpAmount(value.month_used_rp) &&
     (value.effective_ceiling === null || isStoredRpCeiling(value.effective_ceiling)) &&
     typeof value.archived === "boolean"
   );
 }
-
 export function parseUsableBots(data: unknown): UsableBotsPayload | null {
   if (!isRecord(data)) return null;
   if (typeof data.workspace_id !== "string") return null;
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
-  // `null` is a known unlimited plan; a present number must sit in the RP
-  // ceiling domain, and an absent field is the unknown state the flag marks —
-  // absence WITHOUT the flag would read as unlimited, so it fails the parse.
   if (data.plan_monthly_rp !== undefined && data.plan_monthly_rp !== null && !isStoredRpCeiling(data.plan_monthly_rp)) {
     return null;
   }
   if (data.plan_monthly_rp === undefined && data.quota_error !== true) return null;
-  // Same guard the App-detail parser applies: a present rate must be the whole
-  // positive number the profile writer accepts, never a fraction or zero.
   if (data.rp_per_credit !== undefined && !isStoredRpPerCredit(data.rp_per_credit)) return null;
   if (!Array.isArray(data.bots)) return null;
   const bots: UsableBotRow[] = [];
   for (const row of data.bots) {
-    // The row rule itself starts at `isRecord`, so a non-object row is refused
-    // here like any other malformed one — never rendered half-read.
     if (!isUsableBotRow(row)) return null;
     bots.push(row);
   }
@@ -285,7 +210,6 @@ export function parseUsableBots(data: unknown): UsableBotsPayload | null {
     bots,
   };
 }
-
 /** One `shared` bot the workspace may create a target on. */
 export type SharedBotRow = {
   id: string;
@@ -296,7 +220,6 @@ export type SharedBotRow = {
   capability?: string | null;
   target_count: number;
 };
-
 /** F9: one shared App card — the marketplace chooser's unit. */
 export type SharedAppCard = {
   id: string;
@@ -308,7 +231,6 @@ export type SharedAppCard = {
   capability: string | null;
   target_count: number;
 };
-
 function isSharedAppCard(value: unknown): value is SharedAppCard {
   return (
     isRecord(value) &&
@@ -322,7 +244,6 @@ function isSharedAppCard(value: unknown): value is SharedAppCard {
     typeof value.target_count === "number"
   );
 }
-
 function isSharedBotRow(value: unknown): value is SharedBotRow {
   return (
     isRecord(value) &&
@@ -336,7 +257,6 @@ function isSharedBotRow(value: unknown): value is SharedBotRow {
     (value.capability === undefined || value.capability === null || typeof value.capability === "string")
   );
 }
-
 /**
  * The chooser's shared-bot list, all-or-nothing: one row that does not carry
  * a usable id would offer a bot the create route answers `404` for, so a
@@ -349,7 +269,6 @@ export function parseSharedBots(value: unknown): SharedBotRow[] {
   const rows = value.filter(isSharedBotRow);
   return rows.length === value.length ? rows : [];
 }
-
 /**
  * (spec § Provider configuration contract): whether a catalog entry
  * is usable by the App's SELECTED sandbox runtime image — `builtin` consumes
@@ -358,17 +277,14 @@ export function parseSharedBots(value: unknown): SharedBotRow[] {
  * `app.sandbox_image_id`, never inferred client-side.
  */
 export type ProviderEligibility = "builtin" | "template" | "unavailable";
-
 /** One model's catalog-supplied sizes, in tokens. */
 export type CatalogModelLimit = { contextWindow: number; maxTokens: number };
-
 /** One selectable protocol of a mixed-protocol catalog row (server `protocols`). */
 export type CatalogProtocolOption = {
   api: string;
   base_url: string | null;
   models: string[];
 };
-
 export type CatalogProvider = {
   id: string;
   label: string;
@@ -383,7 +299,6 @@ export type CatalogProvider = {
   display_group: "common" | "catalog";
   protocols?: CatalogProtocolOption[];
 };
-
 /** The row's vocabulary for the protocol a declaration materialized: the
  *  matching option's list, else the row's own (the default protocol's). */
 export function modelsForProtocol(
@@ -397,7 +312,6 @@ export function modelsForProtocol(
       : provider.protocols?.find((candidate) => candidate.api === api);
   return option?.models ?? provider.models;
 }
-
 /**
  * The store-enforced verification vocabulary (mirrors
  * `bot_provider_keys.verified_status`): `ok` = the probe proved the KEY,
@@ -406,7 +320,6 @@ export function modelsForProtocol(
  * verified.
  */
 export type KeyVerifiedStatus = "ok" | "reachable" | "failed" | null;
-
 /**
  * One row of the settings `keys` face (the store's ProviderKeySummary): the
  * provider it belongs to, its pool identity, the masked tail and the per-key
@@ -422,7 +335,6 @@ export type ProviderKeyRow = {
   verifiedAt: string | null;
   verifiedStatus: KeyVerifiedStatus;
 };
-
 /**
  * What the App owner stated about ONE declared model. An absent field is
  * genuinely unstated — never zero and never a guess — so the form renders it
@@ -435,10 +347,8 @@ export type CustomProviderModelMeta = {
   reasoning?: boolean;
   input?: string[];
 };
-
 /** The per-model overlay of one declaration, keyed by a declared model id. */
 export type CustomProviderModelsMeta = Record<string, CustomProviderModelMeta>;
-
 /**
  * The stored key rows of one provider, in payload order (provider-ascending,
  * then pool order). Every row comes back — a second key of a provider is its
@@ -447,7 +357,6 @@ export type CustomProviderModelsMeta = Record<string, CustomProviderModelMeta>;
 export function providerKeyRows(keys: readonly ProviderKeyRow[], provider: string): ProviderKeyRow[] {
   return keys.filter((key) => key.provider === provider);
 }
-
 /**
  * The slot a dialog-confirmed key removal's outcome renders at: the configured
  * row the delete POST targets, matched on the SAME composite identity the
@@ -463,7 +372,6 @@ export function configuredKeySlot(
 ): number {
   return rows.findIndex((row) => row.kind === "key" && row.provider === provider && row.key_id === keyId);
 }
-
 /**
  * The tolerant remove routes (key delete / custom provider remove) answer
  * their no-op case as a 2xx `{ changed: false, message }` — nothing matched,
@@ -479,7 +387,6 @@ export function removeChanged(body: string): boolean | null {
     return null;
   }
 }
-
 /**
  * One row of the App's PERSISTED provider state: a stored builtin
  * key (masked tail only) or a saved custom-provider declaration. The `kind`
@@ -498,7 +405,6 @@ export type ConfiguredProvider =
       verified_status: KeyVerifiedStatus;
     }
   | { kind: "custom"; provider_id: string; base_url: string; api: string; model_ids: string[] };
-
 export type ModelChainEntry = {
   name: string;
   chain: string;
@@ -506,14 +412,12 @@ export type ModelChainEntry = {
   created_at: string;
   updated_at: string;
 };
-
 /**
  * The reserved Default chain name — mirrors DEFAULT_CHAIN_NAME in
  * src/dashboard/app-config-store.ts. The store rejects it as a named-chain
  * name, so it can never collide with a named tab id.
  */
 export const DEFAULT_CHAIN_NAME = "default";
-
 /**
  * One peer tab of the chain tab model: Default and every named
  * chain sit at the same hierarchy.
@@ -523,7 +427,6 @@ export type ChainTab = {
   isDefault: boolean;
   chain: string | null;
 };
-
 /**
  * The chain tab list: the Default tab is ALWAYS synthesized first —
  * an empty, legacy, or malformed `model_chains` payload can never remove it —
@@ -541,7 +444,6 @@ export function modelChainTabs(modelChains: readonly ModelChainEntry[]): ChainTa
   }
   return tabs;
 }
-
 /**
  * The selected tab id coerced to a tab that actually exists — after a delete
  * or a stale payload the selection falls back to the non-removable Default
@@ -552,7 +454,6 @@ export function activeChainTabId(tabs: readonly ChainTab[], selected: string | n
     ? selected
     : DEFAULT_CHAIN_NAME;
 }
-
 /**
  * Seat select value, derived from the same tab model: an absent
  * mapping, the empty string, and the reserved "default" name all mean the
@@ -565,7 +466,6 @@ export function seatSelectValue(tabs: readonly ChainTab[], stored: string | null
   if (stored === null || stored === undefined || stored === "") return DEFAULT_CHAIN_NAME;
   return tabs.some((tab) => !tab.isDefault && tab.id === stored) ? stored : DEFAULT_CHAIN_NAME;
 }
-
 /**
  * One coerced seat value per role id — the SeatsCard state seed and its
  * post-reload re-derivation share this single derivation.
@@ -581,7 +481,6 @@ export function seatRoleValues(
   }
   return next;
 }
-
 /**
  * Per-App review trigger modes (spec review-trigger-policy §2) — the
  * migration 0022 CHECK enum. Mirrors the store's frozen
@@ -591,11 +490,9 @@ export function seatRoleValues(
  */
 export const REVIEW_TRIGGER_MODES = ["open", "every_push", "manual"] as const;
 export type ReviewTriggerMode = (typeof REVIEW_TRIGGER_MODES)[number];
-
 export function isReviewTriggerMode(value: unknown): value is ReviewTriggerMode {
   return (REVIEW_TRIGGER_MODES as readonly string[]).includes(value as string);
 }
-
 /**
  * Per-App review levels (migration 0047) — the `review_targets.review_level`
  * closed vocabulary. Mirrors packages/shared/src/runtime `REVIEW_LEVELS`
@@ -606,19 +503,9 @@ export function isReviewTriggerMode(value: unknown): value is ReviewTriggerMode 
  */
 export const REVIEW_LEVELS = ["quick", "default", "deep"] as const;
 export type ReviewLevel = (typeof REVIEW_LEVELS)[number];
-
 export function isReviewLevel(value: unknown): value is ReviewLevel {
   return (REVIEW_LEVELS as readonly string[]).includes(value as string);
 }
-
-/**
- * The D4 identity set — the fields the GET /api/apps list rows expose
- * (github_app_id, status, review_enabled, created_by) plus created_at and
- * the cached public GitHub profile. This is the NON-MANAGER detail face's
- * whole app shape: everything from the ops stores (installations, the delivery
- * log, sandbox_image_id, review-trigger runtime config) stays behind the
- * manager face (the server keys the split on `can_manage`).
- */
 /**
  * One row of an App's ordered chain in this workspace (F7): the App's only
  * App→bot relation. `position` is the stored order, `month_used_rp` this
@@ -632,25 +519,14 @@ export type AppChainEntry = {
   description: string | null;
   provider_workspace: string;
   owned: boolean;
-  /** False when the bot's owner stopped sharing it: mounted, but skipped. */
   available: boolean;
   multiplier: number;
   month_used_rp: number;
-  /**
-   * The ceiling the relay enforces for this workspace: its
-   * `bot_quota_overrides` row when one exists, else the bot's own default. The
-   * bot's raw default itself is never served — it is the owner's pricing.
-   */
   effective_monthly_rp: number | null;
-  /** The bot is archived: mounted and listed, never selected by the relay. */
   archived: boolean;
-  /** The bot's DEFAULT model chain selector; `null` = none configured or not
-   * visible to this workspace (the row outlived the relation). */
   default_chain: string | null;
-  /** The runtime harness id; `null` under the same rule as `default_chain`. */
   runtime: string | null;
 };
-
 /**
  * The install-state slice every App face carries: the workspace's own live
  * installations of this App and its ordered chain. `pending_installations` is
@@ -663,7 +539,6 @@ export type AppChain = {
   installations?: Array<{ installation_id: number; account_login: string | null; seen_at: string }>;
   pending_installations?: PendingInstallation[];
 };
-
 function isAppChainEntry(value: unknown): value is AppChainEntry {
   return (
     isRecord(value) &&
@@ -683,7 +558,6 @@ function isAppChainEntry(value: unknown): value is AppChainEntry {
     (value.runtime === null || (typeof value.runtime === "string" && value.runtime.length > 0))
   );
 }
-
 export type SettingsIdentityAppMeta = {
   github_app_id: number | null;
   status: string | null;
@@ -698,7 +572,6 @@ export type SettingsIdentityAppMeta = {
   github_avatar_url: string | null;
   github_metadata_synced_at?: string | null;
 };
-
 /**
  * The fields the identity card reads. Every face carries them; a Blocked face
  * omits the bot's metadata stamp, so the field is optional at the type level
@@ -713,21 +586,18 @@ export type AppIdentityCardApp = {
   github_avatar_url: string | null;
   github_metadata_synced_at?: string | null;
 };
-
 /**
  * Cached GitHub App visibility (migration 0045): the anonymous
  * `GET /apps/{slug}` probe's last answer. `unknown` = never probed or the
  * probe could not answer — treated as "cannot prove private".
  */
 export type GithubVisibility = "public" | "private" | "unknown";
-
 /**
  * The review gate's verdict vocabulary, mirroring the engine `PR_VERDICTS`
  * tuple the server validates against (`@mstar-harness/engine` is Node-only,
  * so the browser bundle cannot import it). Keep the two in step.
  */
 export const PR_VERDICTS = ["ship it", "needs fixes", "blocked", "incomplete"] as const;
-
 /**
  * The per-App review gate (migration 0045): the Check concludes `success`
  * only when the published verdict is one of `pass_verdicts` AND the tally
@@ -738,7 +608,6 @@ export type CheckGateSettings = {
   min_score: number;
   pass_verdicts: string[];
 };
-
 /**
  * A bot's scope (migration 0058) — the `review_bots.scope` closed vocabulary,
  * mirrored across the bundle boundary (the REVIEW_TRIGGER_MODES convention:
@@ -748,11 +617,9 @@ export type CheckGateSettings = {
  */
 export const BOT_SCOPES = ["owned", "shared"] as const;
 export type BotScope = (typeof BOT_SCOPES)[number];
-
 export function isBotScope(value: unknown): value is BotScope {
   return (BOT_SCOPES as readonly string[]).includes(value as string);
 }
-
 /**
  * The target's bound installation on the MANAGER face; `null` = unbound.
  * `removed` is the `bot_installations.removed_at` stamp: the binding survives
@@ -763,7 +630,6 @@ export type BoundInstallation = {
   account_login: string | null;
   removed: boolean;
 };
-
 /**
  * One installation the bot already carries that no live target references —
  * the install block's bind source. `account_login` is NULL until the webhook
@@ -774,14 +640,12 @@ export type PendingInstallation = {
   account_login: string | null;
   seen_at: string;
 };
-
 /**
  * A pending installation plus the server's own answer to "may THIS caller bind
  * it" — the manager gate the bind route applies first. A member sees the row
  * (it names what GitHub reported) and never the action.
  */
 export type PendingBindInstallation = PendingInstallation & { can_bind: boolean };
-
 /**
  * Why a target's bot no longer serves it, as the server derives it on every
  * read (no stored status): the bot is `owned` and the target belongs to
@@ -789,15 +653,12 @@ export type PendingBindInstallation = PendingInstallation & { can_bind: boolean 
  */
 export const BLOCKED_REASONS = ["bot_not_shared"] as const;
 export type BlockedReason = (typeof BLOCKED_REASONS)[number];
-
 export function isBlockedReason(value: unknown): value is BlockedReason {
   return (BLOCKED_REASONS as readonly unknown[]).includes(value);
 }
-
 type TargetOwnedSections = {
   check_gate: CheckGateSettings | null;
 };
-
 /**
  * The identity a Blocked face carries: enough to name and link the App, plus
  * the target-owned review switches. Deliberately absent: `sandbox_image_id`,
@@ -811,7 +672,6 @@ export type AppInstallApp = {
   github_avatar_url: string | null;
   scope: BotScope;
 };
-
 export type BlockedAppIdentityBase = {
   github_app_id: number | null;
   id: string;
@@ -826,14 +686,12 @@ export type BlockedAppIdentityBase = {
   github_visibility: GithubVisibility | null;
   github_metadata_synced_at?: string | null;
 };
-
 export type BlockedAppIdentity = BlockedAppIdentityBase & {
   review_enabled: boolean;
   review_trigger_mode: ReviewTriggerMode;
   review_level: ReviewLevel | null;
   default_review_level: ReviewLevel;
 };
-
 /**
  * The target-owned slice every review-policy control reads. Both manager faces
  * carry it, so one component serves the full face and the Blocked face.
@@ -845,7 +703,6 @@ export type TargetReviewSlice = {
   >;
   check_gate: CheckGateSettings | null;
 };
-
 function isPendingInstallationList(value: unknown): value is PendingInstallation[] {
   return (
     Array.isArray(value) &&
@@ -860,14 +717,12 @@ function isPendingInstallationList(value: unknown): value is PendingInstallation
     )
   );
 }
-
 function isPendingBindInstallationList(value: unknown): value is PendingBindInstallation[] {
   return (
     isPendingInstallationList(value) &&
     (value as readonly Record<string, unknown>[]).every((row) => typeof row.can_bind === "boolean")
   );
 }
-
 /**
  * The manager face's App meta: the bot's identity plus the review policy the
  * workspace's target holds. Those four review fields ride with the target —
@@ -882,7 +737,6 @@ export type SettingsAppMeta = BotSettingsAppMeta & {
   default_review_level: ReviewLevel;
   review_enabled: boolean;
 };
-
 type SettingsHealth = {
   installations: Array<{ installation_id: number; account_login: string | null; seen_at: string }>;
   delivery_summary?: {
@@ -890,7 +744,6 @@ type SettingsHealth = {
     rejected24h: number;
   };
 };
-
 /**
  * One row of the delivery-status face. `reason` is the classifier's refusal
  * sentence (migration 0074) and is present only on a `rejected` row written
@@ -904,7 +757,6 @@ export type DeliveryStatusRow = {
   reason: string | null;
   created_at: string;
 };
-
 /**
  * One filtered page of deliveries. `repos` and `types` are the App's WHOLE
  * option sets (not narrowed by the filters), so a filter whose next value sits
@@ -917,16 +769,13 @@ export type DeliveryStatusPage = {
   repos: string[];
   types: string[];
 };
-
 /** The delivery-status filters, one vocabulary for the URL and the read. */
 export type DeliveryFilters = {
   repo: string;
   since: string;
   type: string;
 };
-
 export const DELIVERY_PAGE_SIZE = 20;
-
 /**
  * The bot's identity as the bot settings face serves it: the cached GitHub
  * profile plus the bot's own execution identity. A subset of
@@ -940,13 +789,9 @@ export type BotSettingsAppMeta = {
   description?: string | null;
   shared_at?: string | null;
   multiplier?: number | null;
-  /** The bot's own ceiling (RP); `null` = none of its own. Owner-only on the
-   * settings face, served on the bot face. */
   monthly_rp?: number | null;
   status: string | null;
   scope: BotScope;
-  /** BOT configuration: the bot payload always carries it; the App face
-   * deliberately omits it (F11), so the shared meta stays optional. */
   sandbox_image_id?: string;
   last_webhook_at: string | null;
   github_name: string | null;
@@ -956,7 +801,6 @@ export type BotSettingsAppMeta = {
   github_avatar_url: string | null;
   github_metadata_synced_at: string | null;
 };
-
 /**
  * The BOT-owned sections. They are one set on purpose: the settings face
  * composes them with the target's review policy, and the bot page serves them
@@ -984,13 +828,6 @@ export type BotConfigSections = {
   custom_provider_api_ids: readonly string[];
   sandbox_images: Array<{ id: string; enabled: boolean }>;
 } & SettingsHealth;
-
-/**
- * The bot page's payload: the bot-owned sections plus the ONE permission bit
- * that governs bot-scoped writes. `can_manage` answers "this caller manages
- * the workspace that OWNS the bot" — a consuming workspace gets these sections
- * read-only, and the bot's scope never enters the answer.
- */
 /**
  * The bot detail page's overview block (D23): the provider, the caller's
  * month, the plan ceiling, the ceiling this bot actually enforces on the
@@ -1000,29 +837,19 @@ export type BotConfigSections = {
 export type BotOverview = {
   provider_workspace: string;
   month_used_rp: number;
-  /** The workspace's plan allowance; a separate limit from the bot's own. */
   plan_monthly_rp: number | null;
-  /** The ceiling the relay enforces here: this workspace's override else the
-   * bot's default. `null` = no bot-level ceiling. */
   effective_ceiling: number | null;
   default_chain: string | null;
   mounted_apps: Array<{ id: string; github_app_id: number; name: string }>;
   mounted_bot_ids?: string[];
 };
-
 function parseBotOverview(value: unknown): BotOverview | null {
   if (!isRecord(value)) return null;
   if (typeof value.provider_workspace !== "string") return null;
   if (!isRpAmount(value.month_used_rp)) return null;
-  // The plan ceiling is genuinely optional: `null` is a known unlimited plan,
-  // and the field is absent on a payload whose plan could not be resolved.
   if (value.plan_monthly_rp !== undefined && value.plan_monthly_rp !== null && !isStoredRpCeiling(value.plan_monthly_rp)) {
     return null;
   }
-  // The EFFECTIVE ceiling is REQUIRED: the server computes it on every
-  // successful bot read (`override else bot default`). An absent value would
-  // read as "unlimited" through `?? null`, which is exactly the wrong answer —
-  // only an explicit `null` means this bot has no ceiling for this workspace.
   if (value.effective_ceiling === undefined) return null;
   if (value.effective_ceiling !== null && !isStoredRpCeiling(value.effective_ceiling)) return null;
   if (value.default_chain !== null && typeof value.default_chain !== "string") return null;
@@ -1052,33 +879,23 @@ function parseBotOverview(value: unknown): BotOverview | null {
     ...(value.mounted_bot_ids === undefined ? {} : { mounted_bot_ids: value.mounted_bot_ids }),
   };
 }
-
 /** One owner-set per-workspace ceiling exception. */
 export type BotQuotaOverride = { workspaceId: string; monthlyRp: number };
-
 export type BotSettingsPayload = {
   can_manage: boolean;
-  /** Archived is a state fact for every viewer; only the owner may flip it. */
   archived: boolean;
-  /** The owner's exception layer over the default ceiling; owner-only. */
   quota_overrides?: BotQuotaOverride[];
-  /** F10: the ceiling could not be resolved — never render "no ceiling". */
   quota_error?: boolean;
-  /** Whose bot it is — independent of `scope` (publication) and `can_manage`. */
   owned?: boolean;
   official_workspace?: boolean;
-  /** The operator profile's credit rate; ABSENT when that profile is
-   * unreadable, so readers use the ADR 1,000 RP fallback. */
   rp_per_credit?: number;
   overview?: BotOverview;
 } & BotConfigSections;
-
 /** Provider-management data after the static catalog has loaded. */
 export type ProviderManagementPayload = BotConfigSections & {
   provider_catalog: CatalogProvider[];
   model_limits_snapshot: string;
 };
-
 /**
  * Which of the two App faces a reader came for, resolved by the server from
  * facts that hold for every member — never from the role, because the SPA
@@ -1086,28 +903,14 @@ export type ProviderManagementPayload = BotConfigSections & {
  * every App-detail payload: a payload without it parses to `null`.
  */
 export type ViewerRelation = "installed" | "created" | "both";
-
 function isViewerRelation(value: unknown): value is ViewerRelation {
   return value === "installed" || value === "created" || value === "both";
 }
-
-/**
- * The facts every App-detail face carries, resolved before the role split.
- * `rp_per_credit` is the operator profile's credit rate; it is ABSENT when
- * that profile is unreadable — readers fall back to the ADR-documented
- * 1 Credit = 1,000 RP (see {@link formatCredits}).
- */
 type AppDetailViewerFacts = {
   viewer_relation: ViewerRelation;
   rp_per_credit?: number;
-  /**
-   * The server's own answer to "would the chain write land" — an install row
-   * AND the owner/admin role. Required on every face: a payload without it is
-   * a parse failure, never a default to editable.
-   */
   can_edit_chain: boolean;
 };
-
 /** (spec §2): a non-manager gets the identity-only face (no ops stores). */
 export type SettingsReadOnlyPayload = AppDetailViewerFacts & {
   can_manage: false;
@@ -1118,7 +921,6 @@ export type SettingsReadOnlyPayload = AppDetailViewerFacts & {
   targets_many?: boolean;
   app: SettingsIdentityAppMeta;
 } & AppChain;
-
 /**
  * The App's operator-facing display name (D0): GitHub's current name, then
  * its slug, then the immutable numeric App id — mirrors the server's
@@ -1130,8 +932,6 @@ export function appDisplayName(app: {
   github_slug: string | null;
   github_app_id: number | null;
 }): string {
-  // Mirrors the server's: post-split bot rows carry null placeholders for
-  // every App field, so the bot's own `name` is what a notice prints there.
   return (
     app.name ??
     app.github_name ??
@@ -1139,7 +939,6 @@ export function appDisplayName(app: {
     (app.github_app_id === null ? "the app" : String(app.github_app_id))
   );
 }
-
 type SettingsManageBase = AppDetailViewerFacts & {
   can_manage: true;
   workspace_id: string;
@@ -1151,7 +950,6 @@ type SettingsManageBase = AppDetailViewerFacts & {
   official_workspace?: boolean;
   can_configure_bot?: boolean;
 } & AppChain & BotConfigSections;
-
 /**
  * The manager face of an App whose workspace holds a repository under it: the
  * App's own facts, the bot's sections and the target-owned review policy.
@@ -1161,18 +959,7 @@ export type SettingsManagePayload = SettingsManageBase & {
   app: SettingsAppMeta;
   check_gate: CheckGateSettings | null;
 };
-
-/**
- * The manager face of an App the workspace has added no repository under yet:
- * the App's own facts and the bot's sections, with NO target-owned fact — there
- * is no target row to name, so every one of them is ABSENT rather than
- * defaulted (`target_id?: undefined` is the discriminant {@link hasTargetFacts}
- * reads).
- */
-/** The App face never serves the BOT's sandbox image (F11) — an App has no
- * runtime harness of its own; the field belongs to the bot it mounts. */
 type AppFaceSandbox = { sandbox_image_id?: string };
-
 export type SettingsUntargetedPayload = SettingsManageBase & {
   target_id?: undefined;
   check_gate?: undefined;
@@ -1181,7 +968,6 @@ export type SettingsUntargetedPayload = SettingsManageBase & {
     github_visibility: GithubVisibility | null;
   };
 };
-
 /**
  * The Blocked manager face: this workspace's target on another workspace's
  * bot. It carries the target's own review configuration and the identity the
@@ -1199,7 +985,6 @@ export type SettingsBlockedPayload = AppDetailViewerFacts & {
   targets_many?: false;
   installation: BoundInstallation | null;
 } & TargetOwnedSections & AppChain;
-
 /**
  * The Blocked manager face of a bot this workspace holds SEVERAL repositories
  * under: no single one's policy is the App page's subject, so the
@@ -1216,7 +1001,6 @@ export type SettingsBlockedManyPayload = AppDetailViewerFacts & AppChain & {
   app: BlockedAppIdentityBase;
   installation: BoundInstallation | null;
 };
-
 /**
  * The Blocked manager face of an INSTALLATION-ONLY manager: the workspace holds
  * a bound installation of a bot whose owner stopped sharing, and has no target
@@ -1238,7 +1022,6 @@ export type SettingsBlockedInstallPayload = AppDetailViewerFacts & AppChain & {
   app: BlockedAppIdentityBase;
   installation: BoundInstallation | null;
 };
-
 export type SettingsPayload =
   | SettingsReadOnlyPayload
   | SettingsManagePayload
@@ -1246,7 +1029,6 @@ export type SettingsPayload =
   | SettingsBlockedPayload
   | SettingsBlockedManyPayload
   | SettingsBlockedInstallPayload;
-
 /**
  * The faces that carry the target-owned review policy — the ones whose
  * review controls a page may render. The server sends that slice
@@ -1254,26 +1036,20 @@ export type SettingsPayload =
  * Blocked face says `null` and carries no policy to render.
  */
 export type TargetSettingsPayload = SettingsManagePayload | SettingsBlockedPayload;
-
 export function hasTargetFacts(payload: SettingsPayload): payload is TargetSettingsPayload {
   return payload.can_manage && typeof payload.target_id === "string";
 }
-
 export type ModelOptionSource = "verified" | "probe" | "custom";
-
 export type ModelOptionGroup = {
   provider: string;
   source: ModelOptionSource;
   selectors: string[];
 };
-
 export type ModelsPayload = { groups: ModelOptionGroup[] };
-
 /** The member list is visible to every member; the manager actions are not. */
 export function canInviteMembers(role: WorkspaceRole | null): boolean {
   return role === "owner" || role === "admin";
 }
-
 /**
  * Is reviewing switched on for this App? The two wire representations of
  * `review_enabled` — raw integer on the apps list face (dashboard/index.ts),
@@ -1288,7 +1064,6 @@ export function reviewEnabled(app: { review_enabled?: number | boolean }): boole
   if (value === undefined) return true;
   return typeof value === "boolean" ? value : value !== 0;
 }
-
 /**
  * Paused = active but reviews switched off (one predicate for
  * both faces) — over the same normalization, so the App status pill and
@@ -1297,7 +1072,6 @@ export function reviewEnabled(app: { review_enabled?: number | boolean }): boole
 export function isPaused(app: { status: string | null; review_enabled?: number | boolean }): boolean {
   return app.status === "active" && !reviewEnabled(app);
 }
-
 /**
  * The App status pill's copy + tone, derived once for both faces that show it
  * (the Apps list and the App detail shell). The face itself belongs to
@@ -1318,24 +1092,19 @@ export function appStatusPill(
     tone: app.status === "disabled" || paused ? "warn" : "success",
   };
 }
-
 export function parseInsightsSearch(search: string): InsightsSearch {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   return { window: params.get("window") ?? "30", repo: params.get("repo") ?? "" };
 }
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
-
 function isNumberRecord(value: unknown): value is Record<string, number> {
   return isRecord(value) && Object.values(value).every((count) => typeof count === "number");
 }
-
 function isDistributionList(value: unknown): value is FindingsDistributionBucket[] {
   return (
     Array.isArray(value) &&
@@ -1348,7 +1117,6 @@ function isDistributionList(value: unknown): value is FindingsDistributionBucket
     )
   );
 }
-
 function isDailyTrendList(
   value: unknown,
 ): value is Array<{ day_start: string; reviews: number; findings: number }> {
@@ -1363,7 +1131,6 @@ function isDailyTrendList(
     )
   );
 }
-
 export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isRecord(data) || typeof data.window_days !== "number" || typeof data.reviews_total !== "number") return null;
   if (
@@ -1378,7 +1145,6 @@ export function parseInsights(data: unknown): InsightsSummary | null {
   if (data.repos !== undefined && !isStringArray(data.repos)) return null;
   return data as InsightsSummary;
 }
-
 /**
  * Segmented window options (days) for the insights window ToggleGroup — a
  * legal subset of the API window domain (`^\d+$`, store clamp ≤90), zero API
@@ -1387,7 +1153,6 @@ export function parseInsights(data: unknown): InsightsSummary | null {
  */
 export const INSIGHTS_WINDOWS = ["7", "30", "90"] as const;
 export type InsightsWindow = (typeof INSIGHTS_WINDOWS)[number];
-
 /**
  * URL window → segment: the `window` param when it is one of
  * INSIGHTS_WINDOWS, else the default 30. Arbitrary integer windows stay
@@ -1401,7 +1166,6 @@ export function insightsWindow(search: string): InsightsWindow {
   const raw = parseInsightsSearch(search).window;
   return (INSIGHTS_WINDOWS as readonly string[]).includes(raw) ? (raw as InsightsWindow) : "30";
 }
-
 /**
  * The search string with an off-set window normalized to the default
  * segment (e.g. "?window=60" → "" since 30 is the default, or
@@ -1419,15 +1183,12 @@ export function normalizeWindowSearch(search: string): string {
   const query = params.toString();
   return query === "" ? "" : `?${query}`;
 }
-
 /** One-line verdict distribution for the summary card. */
 export function verdictLine(data: InsightsSummary): string {
   return data.verdict_distribution.map((row) => `${row.verdict} ${row.count}`).join(" · ");
 }
-
 /** One trend-bucket row the trend card renders — a day (day windows) or a Monday (week windows). */
 export type InsightsTrendPoint = { bucket_start: string; reviews: number; findings: number };
-
 /**
  * The trend card's buckets for the payload's window (window-bucketing
  * contract 2026-09-20): day windows (clamped `window_days <= 30`) map
@@ -1456,23 +1217,19 @@ export function insightsTrendPoints(data: InsightsSummary): InsightsTrendPoint[]
     return { bucket_start: bucket.bucket_start, reviews: row?.reviews ?? 0, findings: row?.findings ?? 0 };
   });
 }
-
 /**
  * What a read covers: one target (a repository the workspace reviews) or the
  * whole workspace ("所有仓库"). A workspace scope is every LIVE target of the
  * caller's own workspace, resolved server-side.
  */
 export type ReadScope = { kind: "target"; targetId: string } | { kind: "workspace" };
-
 /** The scope's read stamp — two scopes with the same key are the same read. */
 export function readScopeKey(scope: ReadScope): string {
   return scope.kind === "target" ? `target:${scope.targetId}` : "workspace";
 }
-
 function scopePath(scope: ReadScope): string {
   return scope.kind === "target" ? `/api/targets/${encodeURIComponent(scope.targetId)}` : "/api";
 }
-
 /**
  * Insights summary URL — `base` is the page's workspace prefix (`/dashboard`,
  * or `/dashboard/<slug>` under strict) plus the scope's own summary face:
@@ -1492,7 +1249,6 @@ export function scopedInsightsSummaryUrl(
   if (repo !== "") params.set("repo", repo);
   return `${base}${scopePath(scope)}/insights/summary?${params.toString()}`;
 }
-
 /** The bucket sums one token-usage row (or the payload's `total`) carries. */
 export type TokenUsageTotals = {
   requests: number;
@@ -1503,17 +1259,14 @@ export type TokenUsageTotals = {
   total: number;
   cost_usd: number;
 };
-
 /** One (provider, model) bucket of `GET /api/targets/:targetId/token-usage`. */
 export type TokenUsageBucket = TokenUsageTotals & { provider: string; model: string };
-
 /** The token-usage payload — mirrors the dashboard store's wire shape. */
 export type TargetTokenUsage = {
   window_days: number;
   buckets: TokenUsageBucket[];
   total: TokenUsageTotals;
 };
-
 function isTokenUsageTotals(value: unknown): value is TokenUsageTotals {
   return (
     isRecord(value) &&
@@ -1526,7 +1279,6 @@ function isTokenUsageTotals(value: unknown): value is TokenUsageTotals {
     typeof value.cost_usd === "number"
   );
 }
-
 function isTokenUsageBucket(value: unknown): value is TokenUsageBucket {
   return (
     isRecord(value) &&
@@ -1535,7 +1287,6 @@ function isTokenUsageBucket(value: unknown): value is TokenUsageBucket {
     isTokenUsageTotals(value)
   );
 }
-
 /** `GET /api/targets/:targetId/token-usage`'s 200 body, validated field by field — unknown shapes → null. */
 export function parseTargetTokenUsage(data: unknown): TargetTokenUsage | null {
   if (!isRecord(data) || typeof data.window_days !== "number") return null;
@@ -1543,7 +1294,6 @@ export function parseTargetTokenUsage(data: unknown): TargetTokenUsage | null {
   if (!data.buckets.every(isTokenUsageBucket)) return null;
   return data as TargetTokenUsage;
 }
-
 /**
  * Token-usage URL — the target face only (`GET /api/targets/:targetId/
  * token-usage`); the workspace has no token-usage read (the plan defers a
@@ -1552,9 +1302,7 @@ export function parseTargetTokenUsage(data: unknown): TargetTokenUsage | null {
 export function targetTokenUsageUrl(base: string, targetId: string, window: string): string {
   return `${base}/api/targets/${encodeURIComponent(targetId)}/token-usage?${new URLSearchParams({ window }).toString()}`;
 }
-
 export type PullRequestState = "open" | "closed" | "merged";
-
 /**
  * The PR's reviewing-now projection (compass D11/D16), as the server decides
  * it: `live` = that PR's `review_inflight` row is held right now, carrying the
@@ -1568,7 +1316,6 @@ export type PullRequestReviewing =
   | { state: "live"; head_sha: string; acquired_at: string }
   | { state: "none" }
   | { state: "unknown" };
-
 /**
  * The per-App pull-request ledger's head row — the list's rows and the
  * detail's `pull_request` are ONE shape: the list adds its two aggregates, the
@@ -1586,12 +1333,10 @@ export type PullRequestHead = {
   last_seen_at: string;
   reviewing: PullRequestReviewing;
 };
-
 export type PullRequestRow = PullRequestHead & {
   latest_review: { verdict: string; reviewed_at: string } | null;
   failure_count: number;
 };
-
 export type PullRequestReview = {
   verdict: string;
   model: string;
@@ -1602,7 +1347,6 @@ export type PullRequestReview = {
   duration_ms: number | null;
   severity_counts: Record<string, number>;
 };
-
 /**
  * The detail head's newest review. The head read carries the attribution
  * columns alone — the round ordinal, its run clock and its finding tally
@@ -1616,7 +1360,6 @@ export type PullRequestLatestReview = {
   reviewed_at: string;
   head_sha: string;
 };
-
 /**
  * One review-failure log row — the diagnostic payload this tab exists for.
  * `error_code` and `track_id` are NULL on rows recorded before migration 0106;
@@ -1625,13 +1368,11 @@ export type PullRequestLatestReview = {
 export type PullRequestFailure = {
   stage: string;
   error: string;
-  /** The PR author's sentence (migration 0107); NULL on older rows. */
   message: string | null;
   error_code: string | null;
   track_id: string | null;
   created_at: string;
 };
-
 export type PullRequestFinding = {
   finding_id: string;
   severity: string;
@@ -1641,7 +1382,6 @@ export type PullRequestFinding = {
   body: string;
   review_round: number | null;
 };
-
 /** The PR detail payload's record totals — one number per record family, plus
  * the PR's own must-fix tally (the family dot's source, page-independent). */
 export type PullRequestCounts = {
@@ -1650,7 +1390,6 @@ export type PullRequestCounts = {
   failures: number;
   must_fix: number;
 };
-
 /**
  * The PR detail payload (`GET …/pull-requests/:owner/:repo/:number`): the head
  * row plus its record totals. The families themselves are paged reads.
@@ -1662,10 +1401,8 @@ export type PullRequestDetail = {
   counts: PullRequestCounts;
   latest_review: PullRequestLatestReview | null;
 };
-
 /** The three record families, one paged read each. */
 export type RecordSection = "findings" | "reviews" | "failures";
-
 /**
  * One record section's page: the rows that could be shown, the server's own
  * total, and the read's two bookkeeping facts. `dropped` counts rows this
@@ -1676,21 +1413,18 @@ export type RecordSection = "findings" | "reviews" | "failures";
  * the echo, and the pager then falls back to its own constant.
  */
 export type RecordPage<T> = { items: T[]; total: number; dropped: number; limit?: number };
-
 /** Each section's row type — what `parseRecordPage` yields for that section. */
 export type RecordPageItems = {
   findings: PullRequestFinding;
   reviews: PullRequestReview;
   failures: PullRequestFailure;
 };
-
 /**
  * The detail address: one App can be installed on several repos, so the
  * same number exists in more than one and owner/repo ride with it (the
  * number-only path was retired for exactly that ambiguity).
  */
 export type PullRequestRef = { owner: string; repo: string; number: number };
-
 function parsePullRequestHead(value: unknown): PullRequestHead | null {
   if (!isRecord(value)) return null;
   if (typeof value.number !== "number" || !Number.isFinite(value.number)) return null;
@@ -1708,7 +1442,6 @@ function parsePullRequestHead(value: unknown): PullRequestHead | null {
     reviewing: parsePullRequestReviewing(value.reviewing),
   };
 }
-
 function parsePullRequestReviewing(value: unknown): PullRequestReviewing {
   if (!isRecord(value)) return { state: "unknown" };
   if (value.state === "none") return { state: "none" };
@@ -1721,7 +1454,6 @@ function parsePullRequestReviewing(value: unknown): PullRequestReviewing {
   }
   return { state: "unknown" };
 }
-
 function parsePullRequestRow(value: unknown): PullRequestRow | null {
   const head = parsePullRequestHead(value);
   if (head === null || !isRecord(value)) return null;
@@ -1732,7 +1464,6 @@ function parsePullRequestRow(value: unknown): PullRequestRow | null {
     failure_count: value.failure_count,
   };
 }
-
 function parseRowLatestReview(value: unknown): { verdict: string; reviewed_at: string } | null {
   if (!isRecord(value) || typeof value.reviewed_at !== "string") return null;
   return {
@@ -1740,15 +1471,12 @@ function parseRowLatestReview(value: unknown): { verdict: string; reviewed_at: s
     reviewed_at: value.reviewed_at,
   };
 }
-
 function positiveInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : null;
 }
-
 function nonNegativeInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
-
 function parsePullRequestReview(value: unknown): PullRequestReview | null {
   if (!isRecord(value)) return null;
   if (typeof value.reviewed_at !== "string" || typeof value.head_sha !== "string") return null;
@@ -1763,7 +1491,6 @@ function parsePullRequestReview(value: unknown): PullRequestReview | null {
     severity_counts: parseSeverityCounts(value.severity_counts),
   };
 }
-
 function parseSeverityCounts(raw: unknown): Record<string, number> {
   if (typeof raw !== "string") return {};
   try {
@@ -1773,7 +1500,6 @@ function parseSeverityCounts(raw: unknown): Record<string, number> {
     return {};
   }
 }
-
 function parsePullRequestFailure(value: unknown): PullRequestFailure | null {
   if (!isRecord(value)) return null;
   if (
@@ -1792,7 +1518,6 @@ function parsePullRequestFailure(value: unknown): PullRequestFailure | null {
     created_at: value.created_at,
   };
 }
-
 function parsePullRequestFinding(value: unknown): PullRequestFinding | null {
   if (!isRecord(value)) return null;
   if (typeof value.finding_id !== "string") return null;
@@ -1807,11 +1532,9 @@ function parsePullRequestFinding(value: unknown): PullRequestFinding | null {
     review_round: positiveInteger(value.review_round),
   };
 }
-
 function present<T>(value: T | null): value is T {
   return value !== null;
 }
-
 /**
  * The list payload: `{ pull_requests: [...], repos: [...] }` — rows parsed per
  * entry, never all-or-nothing. `repos` is the App's whole distinct repository
@@ -1828,7 +1551,6 @@ export function parsePullRequestList(
     : [];
   return { rows: data.pull_requests.map(parsePullRequestRow).filter(present), repos };
 }
-
 function parseLatestReview(value: unknown): PullRequestLatestReview | null {
   if (!isRecord(value) || typeof value.reviewed_at !== "string" || typeof value.head_sha !== "string") {
     return null;
@@ -1841,7 +1563,6 @@ function parseLatestReview(value: unknown): PullRequestLatestReview | null {
     head_sha: value.head_sha,
   };
 }
-
 /**
  * The detail payload: the head row plus its record totals. The envelope is
  * strict — a missing row or a missing/non-finite tab count fails the whole
@@ -1858,11 +1579,9 @@ export function parsePullRequestDetail(data: unknown): PullRequestDetail | null 
   if (counts === null) return null;
   return { pull_request, counts, latest_review: parseLatestReview(data.latest_review) };
 }
-
 function finiteCount(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
-
 function parsePullRequestCounts(value: unknown): PullRequestCounts | null {
   if (!isRecord(value)) return null;
   const findings = finiteCount(value.findings);
@@ -1873,13 +1592,11 @@ function parsePullRequestCounts(value: unknown): PullRequestCounts | null {
   if (must_fix === null) return null;
   return { findings, reviews, failures, must_fix };
 }
-
 const RECORD_PARSERS = {
   findings: parsePullRequestFinding,
   reviews: parsePullRequestReview,
   failures: parsePullRequestFailure,
 } satisfies { [K in RecordSection]: (value: unknown) => RecordPageItems[K] | null };
-
 /**
  * One record page: `{ items, total, limit }` in, `{ items, total, dropped,
  * limit }` out. The envelope is strict (a missing `items` array or a
@@ -1904,12 +1621,10 @@ export function parseRecordPage<S extends RecordSection>(
     ...(limit === null || limit <= 0 ? {} : { limit }),
   };
 }
-
 export function scopedPullRequestsUrl(base: string, scope: ReadScope, repo?: string): string {
   const path = `${base}${scopePath(scope)}/pull-requests`;
   return repo ? `${path}?repo=${encodeURIComponent(repo)}` : path;
 }
-
 /**
  * The delivery-status read URL. Filters and paging are REQUEST parameters, so
  * the server narrows and pages BEFORE the response exists — the tab never
@@ -1930,7 +1645,6 @@ export function appDeliveriesUrl(
   const path = `${base}/api/apps/${encodeURIComponent(appId)}/deliveries`;
   return query === "" ? path : `${path}?${query}`;
 }
-
 /**
  * The delivery page payload: `{ deliveries: [...], total, repos, types }`.
  * The envelope is strict on `total` (a page without it cannot page), while the
@@ -1950,7 +1664,6 @@ export function parseDeliveryPage(data: unknown): DeliveryStatusPage | null {
     types: names(data.types),
   };
 }
-
 function parseDeliveryRow(value: unknown): DeliveryStatusRow | null {
   if (!isRecord(value)) return null;
   if (typeof value.outcome !== "string" || typeof value.created_at !== "string") return null;
@@ -1963,7 +1676,6 @@ function parseDeliveryRow(value: unknown): DeliveryStatusRow | null {
     created_at: value.created_at,
   };
 }
-
 /**
  * The detail read URL, built from the ROW's owner/repo/number — never the
  * number alone. owner/repo are passed through `encodeURIComponent` so a
@@ -1983,7 +1695,6 @@ export function scopedPullRequestDetailUrl(
 ): string {
   return `${base}${scopePath(scope)}/pull-requests/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/${ref.number}`;
 }
-
 /**
  * The findings filter's catch-all choice: the rows whose `mergeClass` is
  * outside the merge-class vocabulary. It maps to the record route's
@@ -1991,7 +1702,6 @@ export function scopedPullRequestDetailUrl(
  * the vocabulary there, and a fifth spelling would be a rejected filter.
  */
 export const CATCH_ALL_SEVERITY = "other";
-
 /**
  * One record section's page URL. `offset`/`limit` ride every request — the
  * server's bounds are the contract — and `severity` only when the findings
@@ -2010,7 +1720,6 @@ export function scopedPullRequestRecordsUrl(
   else if (page.severity !== undefined && page.severity !== "") params.set("severity", page.severity);
   return `${scopedPullRequestDetailUrl(base, scope, ref)}/${section}?${params.toString()}`;
 }
-
 /**
  * The PR's own repository on GitHub, built from the ROW's owner/repo. Each
  * segment is passed through `encodeURIComponent`, so a hostile segment stays
@@ -2019,17 +1728,14 @@ export function scopedPullRequestRecordsUrl(
 export function githubRepoUrl(owner: string, repo: string): string {
   return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 }
-
 /** The PR on GitHub: the same repository address plus its `/pull/<number>`. */
 export function githubPullRequestUrl(owner: string, repo: string, number: number): string {
   return `${githubRepoUrl(owner, repo)}/pull/${encodeURIComponent(String(number))}`;
 }
-
 /** One commit of the PR's head on GitHub: the repository address plus `/commit/<sha>`. */
 export function githubCommitUrl(owner: string, repo: string, sha: string): string {
   return `${githubRepoUrl(owner, repo)}/commit/${encodeURIComponent(sha)}`;
 }
-
 /**
  * The PR state pill's copy + tone, derived once for the list and the
  * detail face. The state vocabulary is the API contract's closed set; the
@@ -2043,7 +1749,6 @@ export function pullRequestStatePill(
   if (state === "closed") return { label: t(locale, "pullRequests.state.closed"), tone: "neutral" };
   return { label: t(locale, "pullRequests.state.open"), tone: "accent" };
 }
-
 /**
  * The App detail page's faces: 应用设置 (the App's own configuration, the
  * default), 投递状态 (the bot's webhook deliveries, filtered and paged) and
@@ -2053,30 +1758,25 @@ export function pullRequestStatePill(
  * URL can open here.
  */
 export type AppDetailTab = "settings" | "delivery" | "installations";
-
 /**
  * URL-derived detail state: the App detail's active tab. `window`/`repo`/`pr`
  * are the repository detail's data-tab state, carried by the shared
  * {@link AppDetailSearch} shape until that surface owns them.
  */
 export type AppDetailSearch = { tab: AppDetailTab; window: InsightsWindow; repo: string; pr: string };
-
 /**
  * The `from` wayfinding param: the list the App was opened from picks the
  * face. It rides beside the shared `AppDetailSearch` state because
  * `parseAppDetailSearch` owns only the tab grammar.
  */
 export type AppDetailFrom = "installed" | "created";
-
 /** The two App detail faces: a mount this workspace installed, or the owner's creation. */
 export type AppDetailFace = "installed" | "creator";
-
 /** Only the two valid `from` values win; anything else reads as absent. */
 export function parseAppDetailFrom(search: string): AppDetailFrom | null {
   const from = new URLSearchParams(search).get("from");
   return from === "installed" || from === "created" ? from : null;
 }
-
 /**
  * Face selection. The served relation is the authority: an installed-only App
  * is a mount and a created-only App is its owner's creation, whatever the URL
@@ -2087,7 +1787,6 @@ export function appDetailFace(relation: ViewerRelation, from: AppDetailFrom | nu
   if (relation === "both" && from !== null) return from === "installed" ? "installed" : "creator";
   return relation === "installed" ? "installed" : "creator";
 }
-
 /**
  * The `pr` param string → a detail address, or null when the param is absent
  * or malformed (the tab then renders the list). This function IS the `pr`
@@ -2107,7 +1806,6 @@ export function pullRequestRefOf(pr: string): PullRequestRef | null {
   if (owner === "." || owner === ".." || repo === "." || repo === "..") return null;
   return { owner, repo, number: Number(number) };
 }
-
 /**
  * The search string as the App detail states it — the ONE derivation shared by
  * the mount initializer and the popstate re-sync (the spa-url-state-resync
@@ -2131,7 +1829,6 @@ export function parseAppDetailSearch(search: string): AppDetailSearch {
   const pr = rawPr !== null && pullRequestRefOf(rawPr) !== null ? rawPr : "";
   return { tab, window, repo: insights.repo, pr };
 }
-
 /**
  * The query string for a detail state — the inverse of
  * {@link parseAppDetailSearch}: the tab param on every non-default tab (the
@@ -2148,7 +1845,6 @@ export function appDetailSearchQuery(search: AppDetailSearch): string {
   const query = params.toString();
   return query === "" ? "" : `?${query}`;
 }
-
 /**
  * The repository detail's three tabs, one vocabulary for BOTH detail variants
  * (`…/repos/<uuid>` and `…/repos/all`). Kept apart from
@@ -2156,7 +1852,6 @@ export function appDetailSearchQuery(search: AppDetailSearch): string {
  * `settings` is the bare path, so it has no `tab` param of its own.
  */
 export type TargetDetailTab = "settings" | "insights" | "pull-requests";
-
 /**
  * The search string as the repository detail states it: a `tab` value outside
  * the vocabulary (or its absence) is the 评审配置 default. The inverse is
@@ -2167,16 +1862,13 @@ export function parseTargetDetailTab(search: string): TargetDetailTab {
   const tab = params.get("tab");
   return tab === "insights" || tab === "pull-requests" ? tab : "settings";
 }
-
 /** The query string for a detail tab — the bare path IS 评审配置. */
 export function targetDetailTabQuery(tab: TargetDetailTab): string {
   return tab === "settings" ? "" : `?tab=${tab}`;
 }
-
 function isWorkspaceRole(value: unknown): value is WorkspaceRole {
   return value === "owner" || value === "admin" || value === "member";
 }
-
 function parseWorkspaceSummary(data: unknown): WorkspaceSummary | null {
   if (!isRecord(data) || !isRecord(data.plan)) return null;
   const { plan } = data;
@@ -2195,7 +1887,6 @@ function parseWorkspaceSummary(data: unknown): WorkspaceSummary | null {
     pendingInvites: data.pendingInvites,
   };
 }
-
 /**
  * `GET /:ref/api/members` — the caller's own workspace role plus the member
  * list. A drifted row (unknown role) fails the parse instead of rendering a
@@ -2223,7 +1914,6 @@ export function parseMembers(data: unknown): MembersPayload | null {
   }
   return { viewer: { role: viewerRole }, workspace, members };
 }
-
 /**
  * `GET /:ref/api/members/invites` — the live pending invites. An invite role is
  * `admin` or `member` only (`owner` is never invitable, migration 0028).
@@ -2252,7 +1942,6 @@ export function parseInvites(data: unknown): InviteRow[] | null {
   }
   return invites;
 }
-
 /**
  * One active support grant — the members' undismissable notice row
  * (`GET /:ref/api/support/grants`): who, why, and until when. Nothing here is
@@ -2263,7 +1952,6 @@ export type SupportGrantRow = {
   reason: string;
   expires_at: string;
 };
-
 /** `GET /:ref/api/support/grants` — the workspace's live grants. */
 export function parseSupportGrants(data: unknown): SupportGrantRow[] | null {
   if (!isRecord(data) || !Array.isArray(data.grants)) return null;
@@ -2285,7 +1973,6 @@ export function parseSupportGrants(data: unknown): SupportGrantRow[] | null {
   }
   return grants;
 }
-
 /**
  * The granted operator's read-only view (`GET /:ref/api/support/workspace`) —
  * exactly the AC2 field set: the workspace's four identity fields, members as
@@ -2297,7 +1984,6 @@ export type SupportWorkspaceView = {
   members: Array<{ github_login: string; role: WorkspaceRole }>;
   grants: SupportGrantRow[];
 };
-
 export function parseSupportView(data: unknown): SupportWorkspaceView | null {
   if (!isRecord(data) || !isRecord(data.workspace) || !Array.isArray(data.members)) return null;
   const workspace = data.workspace;
@@ -2327,7 +2013,6 @@ export function parseSupportView(data: unknown): SupportWorkspaceView | null {
     grants,
   };
 }
-
 export function parseApps(data: unknown): AppsPayload | null {
   if (!isRecord(data) || !isRecord(data.viewer) || !Array.isArray(data.apps)) return null;
   const login = data.viewer.login;
@@ -2338,14 +2023,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     return null;
   }
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
-  // The server omits the ceiling ONLY in the unknown branch. An absence
-  // without the flag would read as a known-unlimited plan through `?? null`,
-  // which is exactly the wrong answer — the payload fails the parse instead.
   if (data.month_plan_rp === undefined && data.quota_error !== true) return null;
-  // A row is an object first: `isRecord(app)` inside the chain guard alone would
-  // let a non-object row through and render half a list. Chain rows pass the
-  // same guard as the detail parser: a malformed row fails the whole parse
-  // rather than rendering half a chain.
   for (const app of data.apps) {
     if (!isRecord(app)) return null;
     if (app.chain !== undefined && (!Array.isArray(app.chain) || !app.chain.every(isAppChainEntry))) {
@@ -2354,9 +2032,6 @@ export function parseApps(data: unknown): AppsPayload | null {
     if (app.month !== undefined && app.month !== null && !isAppsRowMonth(app.month)) return null;
     if (app.installations !== undefined && !isPendingInstallationList(app.installations)) return null;
   }
-  // A pending row is an installation the workspace really has. A row whose
-  // `can_bind` is missing is an OLDER payload: it is kept and shown with the
-  // action withheld, never filtered away silently.
   const pending = Array.isArray(data.pending_installations)
     ? data.pending_installations.filter(isPendingBindRow).map(pendingBindRow)
     : [];
@@ -2367,7 +2042,6 @@ export function parseApps(data: unknown): AppsPayload | null {
     pending_installations: pending,
   };
 }
-
 /** One repository target row of `GET /:ref/api/targets` (product spec J1). */
 export type TargetListRow = {
   target_id: string;
@@ -2382,7 +2056,6 @@ export type TargetListRow = {
   reviews_total: number;
   reviews_7d: number;
 };
-
 /** The add-repository dialog's application option (one row of `GET /api/apps`). */
 export type RepositoryAppOption = {
   app_id: number;
@@ -2390,10 +2063,8 @@ export type RepositoryAppOption = {
   name: string;
   slug: string | null;
 };
-
 /** One repository an installation grants — the dialog's multi-select option. */
 export type InstallationRepositoryOption = { repo_id: number; owner: string; name: string };
-
 /**
  * One option of the installation-repositories walk: the repository plus
  * whether a live target of this BOT already holds it. The claim is bot-wide
@@ -2401,7 +2072,6 @@ export type InstallationRepositoryOption = { repo_id: number; owner: string; nam
  * row is never selectable.
  */
 export type InstallationRepository = InstallationRepositoryOption & { claimed: boolean };
-
 function parseTargetListRow(value: unknown): TargetListRow | null {
   if (!isRecord(value)) return null;
   const { target_id, bot_id, app_name } = value;
@@ -2431,7 +2101,6 @@ function parseTargetListRow(value: unknown): TargetListRow | null {
     reviews_7d: value.reviews_7d,
   };
 }
-
 /**
  * The repository list, all-or-nothing: a row the page cannot read would render
  * a repository with no identity or no status, so one bad row is no list (the
@@ -2447,7 +2116,6 @@ export function parseTargets(data: unknown): TargetListRow[] | null {
   }
   return rows;
 }
-
 /**
  * The chosen App's live installations, read off the settings payload the add
  * dialog already asks for (`installations[]` — the `bot_installations` rows).
@@ -2459,7 +2127,6 @@ export function parseAppInstallations(data: unknown): PendingInstallation[] | nu
   if (!isPendingInstallationList(data.installations)) return null;
   return data.installations;
 }
-
 /**
  * The installation-repositories face. `degraded` says some installation failed
  * while the rest answered, so the dialog can offer what it has and say so.
@@ -2480,10 +2147,8 @@ export function parseInstallationRepositories(
   }
   return { repositories, degraded: data.degraded === true };
 }
-
 /** One row `POST /api/targets` reports under `created` — a written target. */
 export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: string; repo_name: string };
-
 /**
  * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
@@ -2523,7 +2188,6 @@ export function parseTargetCreate(
   }
   return { created, duplicates };
 }
-
 /**
  * `POST /api/workspaces` 201 body — the new workspace's ref plus the page the
  * creator lands on (that workspace's repository overview). The landing is
@@ -2543,7 +2207,6 @@ export function parseCreatedWorkspace(data: string): { id: string; homePath: str
   }
   return { id: parsed.id, homePath: parsed.homePath };
 }
-
 function isConfiguredProviderList(value: unknown): value is ConfiguredProvider[] {
   return (
     Array.isArray(value) &&
@@ -2571,11 +2234,9 @@ function isConfiguredProviderList(value: unknown): value is ConfiguredProvider[]
     })
   );
 }
-
 function isKeyVerifiedStatus(value: unknown): value is KeyVerifiedStatus {
   return value === null || value === "ok" || value === "reachable" || value === "failed";
 }
-
 function isProviderKeyRowList(value: unknown): value is ProviderKeyRow[] {
   return (
     Array.isArray(value) &&
@@ -2591,7 +2252,6 @@ function isProviderKeyRowList(value: unknown): value is ProviderKeyRow[] {
     )
   );
 }
-
 function isCatalogModelLimit(value: unknown): value is CatalogModelLimit {
   return (
     isRecord(value) &&
@@ -2603,11 +2263,9 @@ function isCatalogModelLimit(value: unknown): value is CatalogModelLimit {
     value.maxTokens > 0
   );
 }
-
 function isCatalogModelLimits(value: unknown): value is Record<string, CatalogModelLimit> {
   return isRecord(value) && Object.values(value).every(isCatalogModelLimit);
 }
-
 function isCatalogProtocolOptions(value: unknown): value is CatalogProtocolOption[] {
   return (
     Array.isArray(value) &&
@@ -2621,7 +2279,6 @@ function isCatalogProtocolOptions(value: unknown): value is CatalogProtocolOptio
     )
   );
 }
-
 function isCatalogProviderList(value: unknown): value is CatalogProvider[] {
   return (
     Array.isArray(value) &&
@@ -2645,12 +2302,10 @@ function isCatalogProviderList(value: unknown): value is CatalogProvider[] {
     )
   );
 }
-
 export type StaticProviderCatalog = {
   provider_catalog: Omit<CatalogProvider, "eligibility">[];
   model_limits_snapshot: string;
 };
-
 export function parseProviderCatalog(value: unknown): StaticProviderCatalog | null {
   if (!isRecord(value) || !Array.isArray(value.provider_catalog) ||
     typeof value.model_limits_snapshot !== "string" || value.model_limits_snapshot.length === 0) return null;
@@ -2658,14 +2313,12 @@ export function parseProviderCatalog(value: unknown): StaticProviderCatalog | nu
     isRecord(row) ? { ...row, eligibility: row.tier } : row);
   return isCatalogProviderList(rows) ? value as StaticProviderCatalog : null;
 }
-
 function parseCatalogReference(data: Record<string, unknown>): boolean {
   if (typeof data.provider_catalog_version !== "string" || data.provider_catalog_version.length === 0 ||
     !isRecord(data.provider_eligibility) || !Object.values(data.provider_eligibility).every((value) =>
       value === "builtin" || value === "template" || value === "unavailable")) return false;
   return true;
 }
-
 /**
  * Which configuration form a selected Add Provider entry requires:
  * `key` = verifiable builtin (verify-first `/keys/verify`), `template` =
@@ -2673,7 +2326,6 @@ function parseCatalogReference(data: Record<string, unknown>): boolean {
  * console-only provider with no in-app verify path.
  */
 export type ProviderFormKind = "key" | "template" | "console";
-
 /** Resolves the Add Provider selection to its catalog entry (null = nothing picked / unknown id). */
 export function selectedCatalogProvider(
   catalog: readonly CatalogProvider[],
@@ -2682,14 +2334,12 @@ export function selectedCatalogProvider(
   if (typeof selectedId !== "string" || selectedId === "") return null;
   return catalog.find((provider) => provider.id === selectedId) ?? null;
 }
-
 /** The selected entry's configuration requirements — the form the add flow transitions to. */
 export function providerFormKind(provider: CatalogProvider): ProviderFormKind {
   if (provider.tier === "template") return "template";
   if (!provider.verifiable) return "console";
   return "key";
 }
-
 /** One allowance of the usage-probe snapshot (the usage route's fixed wire contract). */
 export type UsageLimit = {
   id: string;
@@ -2702,7 +2352,6 @@ export type UsageLimit = {
   resetsAt?: number;
   shared?: boolean;
 };
-
 export type UsageSnapshot = {
   status: "ok" | "absent" | "unauthorized" | "error";
   fetchedAt: number;
@@ -2710,27 +2359,21 @@ export type UsageSnapshot = {
   reason?: string;
   absentCause?: "no-probe" | "reported-nothing";
 };
-
 const USAGE_STATUSES = ["ok", "absent", "unauthorized", "error"] as const;
 const USAGE_LIMIT_KINDS = ["window", "balance"] as const;
 const USAGE_UNITS = ["percent", "requests", "credits", "usd", "tokens"] as const;
-
 function isUsageStatus(value: unknown): value is UsageSnapshot["status"] {
   return typeof value === "string" && (USAGE_STATUSES as readonly string[]).includes(value);
 }
-
 function isUsageLimitKind(value: unknown): value is UsageLimit["kind"] {
   return typeof value === "string" && (USAGE_LIMIT_KINDS as readonly string[]).includes(value);
 }
-
 function isUsageUnit(value: unknown): value is UsageLimit["unit"] {
   return typeof value === "string" && (USAGE_UNITS as readonly string[]).includes(value);
 }
-
 function isAbsentCause(value: unknown): value is NonNullable<UsageSnapshot["absentCause"]> {
   return value === "no-probe" || value === "reported-nothing";
 }
-
 function parseUsageLimit(raw: unknown): UsageLimit | null {
   if (!isRecord(raw)) return null;
   if (typeof raw.id !== "string") return null;
@@ -2763,7 +2406,6 @@ function parseUsageLimit(raw: unknown): UsageLimit | null {
   }
   return limit;
 }
-
 /** `POST /keys/usage`'s 200 body, validated field by field — unknown shapes → null. */
 export function parseUsageSnapshot(raw: unknown): UsageSnapshot | null {
   if (!isRecord(raw)) return null;
@@ -2787,11 +2429,9 @@ export function parseUsageSnapshot(raw: unknown): UsageSnapshot | null {
   }
   return snapshot;
 }
-
 function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
-
 /**
  * RP rendered as Credits. The 1,000 fallback is the ADR-documented rate
  * (1 Credit = 1,000 RP) for when the operator profile is unreadable and the
@@ -2800,16 +2440,12 @@ function isNullableString(value: unknown): value is string | null {
 export function formatCredits(rp: number, rpPerCredit?: number): string {
   return `${(rp / (rpPerCredit ?? 1000)).toFixed(2)} Credits`;
 }
-
 export function parseSettings(data: unknown): SettingsPayload | null {
   if (!isRecord(data)) return null;
   if (!isViewerRelation(data.viewer_relation)) return null;
   if (data.rp_per_credit !== undefined && !isStoredRpPerCredit(data.rp_per_credit)) return null;
   if (!isRecord(data.app)) return null;
   if (typeof data.can_manage !== "boolean") return null;
-  // The chain-edit capability is REQUIRED on every face: without it the SPA
-  // cannot know whether add/move/remove would even be admitted, so the
-  // payload fails the parse rather than defaulting to editable.
   if (typeof data.can_edit_chain !== "boolean") return null;
   if (typeof data.workspace_id !== "string" || data.workspace_id.length === 0) return null;
   if (data.app.status !== null && typeof data.app.status !== "string") return null;
@@ -2821,8 +2457,6 @@ export function parseSettings(data: unknown): SettingsPayload | null {
   if (data.blocked_reason !== null && !isBlockedReason(data.blocked_reason)) return null;
   if (data.blocked !== (data.blocked_reason !== null)) return null;
   if (data.targets_many !== undefined && typeof data.targets_many !== "boolean") return null;
-  // The chain is served on every face (it is the workspace's install state,
-  // not a credential), so it is validated before the role split.
   if (
     data.chain !== undefined &&
     (!Array.isArray(data.chain) || !data.chain.every(isAppChainEntry))
@@ -2838,10 +2472,6 @@ export function parseSettings(data: unknown): SettingsPayload | null {
     }
   }
   const hasTarget = data.target_id !== undefined;
-  // A blocked manager with an explicit `null` target has NO single target of its
-  // own. `targets_many` then says which fact that is: true = several repositories,
-  // false = NONE (an installation-only manager whose bot stopped being shared).
-  // The two flags travel together; neither implies the other.
   const blockedNullTarget = data.blocked && data.target_id === null;
   const blockedMany = blockedNullTarget && data.targets_many === true;
   const blockedInstall = blockedNullTarget && data.targets_many === false;
@@ -2911,14 +2541,12 @@ export function parseSettings(data: unknown): SettingsPayload | null {
   if (data.check_gate !== null && !isCheckGateSettings(data.check_gate)) return null;
   return data as SettingsPayload;
 }
-
 function isSandboxImageList(value: unknown): value is Array<{ id: string; enabled: boolean }> {
   return (
     Array.isArray(value) &&
     value.every((row) => isRecord(row) && typeof row.id === "string" && typeof row.enabled === "boolean")
   );
 }
-
 /**
  * The bot page's payload: the bot-owned sections plus `can_manage`. Validated
  * field by field like {@link parseSettings} — a payload that cannot round-trip
@@ -2943,11 +2571,6 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   if (app.status !== null && typeof app.status !== "string") return null;
   if (!isBotScope(app.scope)) return null;
   if (typeof app.sandbox_image_id !== "string") return null;
-  // The pricing pair is the bot's own stored values: absent on the consumer
-  // payload, and inside the shared RP/multiplier domain when present. A
-  // fraction or an out-of-domain ceiling would fail the mounted-chain parser on
-  // the NEXT reader, so it fails here too.
-  // A STORED factor, so the read domain has no floor; the writers hold the floor.
   if (app.multiplier !== undefined && app.multiplier !== null && !isStoredBotMultiplier(app.multiplier)) return null;
   if (app.monthly_rp !== undefined && app.monthly_rp !== null && !isStoredRpCeiling(app.monthly_rp)) return null;
   if (data.rp_per_credit !== undefined && !isStoredRpPerCredit(data.rp_per_credit)) return null;
@@ -2980,11 +2603,9 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
     overview: data.overview == null ? undefined : parseBotOverview(data.overview) ?? undefined,
   };
 }
-
 function isPrVerdict(value: unknown): value is (typeof PR_VERDICTS)[number] {
   return (PR_VERDICTS as readonly string[]).includes(value as string);
 }
-
 function isCheckGateSettings(value: unknown): value is CheckGateSettings {
   return (
     isRecord(value) &&
@@ -2996,11 +2617,9 @@ function isCheckGateSettings(value: unknown): value is CheckGateSettings {
     value.pass_verdicts.every(isPrVerdict)
   );
 }
-
 function isNullableGithubVisibility(value: unknown): value is GithubVisibility | null {
   return value === null || value === "public" || value === "private" || value === "unknown";
 }
-
 function isBoundInstallation(value: unknown): value is BoundInstallation {
   return (
     isRecord(value) &&
@@ -3010,7 +2629,6 @@ function isBoundInstallation(value: unknown): value is BoundInstallation {
     typeof value.removed === "boolean"
   );
 }
-
 export function parseModels(data: unknown): ModelsPayload | null {
   if (!isRecord(data) || !Array.isArray(data.groups)) return null;
   const groups: ModelOptionGroup[] = [];
@@ -3022,7 +2640,6 @@ export function parseModels(data: unknown): ModelsPayload | null {
   }
   return { groups };
 }
-
 /** The workspace concurrency face: the stored cap plus its own range. */
 export type ConcurrencySettings = {
   concurrency: number;
@@ -3030,7 +2647,6 @@ export type ConcurrencySettings = {
   max: number;
   degraded: boolean;
 };
-
 /**
  * Whether a concurrency form must not submit: a degraded read's conservative
  * fallback is never a value anyone stored, and an empty draft cannot be a
@@ -3040,7 +2656,6 @@ export function concurrencySubmitBlocked(degraded: boolean, draft: string | null
   if (draft === null) return degraded;
   return draft.trim() === "";
 }
-
 export function parseConcurrencySettings(data: unknown): ConcurrencySettings | null {
   if (!isRecord(data)) return null;
   const { concurrency, min, max, degraded } = data;
@@ -3049,7 +2664,6 @@ export function parseConcurrencySettings(data: unknown): ConcurrencySettings | n
   if (typeof degraded !== "boolean") return null;
   return { concurrency, min, max, degraded };
 }
-
 /**
  * A write's answer: the value the server actually stored, or null on a body
  * that is not JSON or carries no number. The parse is guarded here — a 2xx
@@ -3064,7 +2678,6 @@ export function parseStoredConcurrency(body: string): number | null {
     return null;
   }
 }
-
 /**
  * The workspace's default review-gate floor for new Apps. `degraded` means the
  * stored value could not be read, so `minScore` is the platform fallback and
@@ -3076,7 +2689,6 @@ export type CheckMinScoreSettings = {
   max: number;
   degraded: boolean;
 };
-
 export function parseCheckMinScoreSettings(data: unknown): CheckMinScoreSettings | null {
   if (!isRecord(data)) return null;
   const { min_score, min, max, degraded } = data;
@@ -3084,7 +2696,6 @@ export function parseCheckMinScoreSettings(data: unknown): CheckMinScoreSettings
   if (typeof degraded !== "boolean") return null;
   return { minScore: min_score, min, max, degraded };
 }
-
 /** A write's answer: the stored floor, or null on a body that is not JSON. */
 export function parseStoredCheckMinScore(body: string): number | null {
   try {
@@ -3094,7 +2705,6 @@ export function parseStoredCheckMinScore(body: string): number | null {
     return null;
   }
 }
-
 /**
  * The card's credit block, all integer RP: the month's spend, the ceiling the
  * judging profile sets for this workspace's plan, the source split and the
@@ -3111,7 +2721,6 @@ export type ReviewUsageQuota = {
   profileFrom: string;
   resetOn: string;
 };
-
 /**
  * The settings usage card's payload: the UTC month, the two published-review
  * counts, the shared-bot row's state and the credit block. A drifted field
@@ -3125,7 +2734,6 @@ export type ReviewUsage = {
   sharedBot: "available" | "not-in-plan" | "not-designated";
   quota: ReviewUsageQuota | null;
 };
-
 function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
   if (!isRecord(value)) return null;
   const { usedRp, limitRp, sharedRp, byokRp, rpPerCredit, profileVersion, profileFrom, resetOn } = value;
@@ -3143,7 +2751,6 @@ function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
   if (limitRp !== null && typeof limitRp !== "number") return null;
   return { usedRp, limitRp, sharedRp, byokRp, rpPerCredit, profileVersion, profileFrom, resetOn };
 }
-
 export function parseReviewUsage(data: unknown): ReviewUsage | null {
   if (!isRecord(data)) return null;
   const { month, sharedReviews, ownReviews, sharedBot, quota } = data;
@@ -3154,7 +2761,6 @@ export function parseReviewUsage(data: unknown): ReviewUsage | null {
   if (quota !== undefined && quota !== null && parsedQuota === null) return null;
   return { month, sharedReviews, ownReviews, sharedBot, quota: parsedQuota };
 }
-
 export function splitModelChain(raw: string | null | undefined): string[] {
   if (!raw) return [];
   return raw
@@ -3162,7 +2768,6 @@ export function splitModelChain(raw: string | null | undefined): string[] {
     .map((selector) => selector.trim())
     .filter((selector) => selector.length > 0);
 }
-
 /**
  * I-000645: swap one chain entry with its neighbour. The stored order IS the
  * chain string (no ordinal column), so reordering is a pure array swap the
@@ -3181,7 +2786,6 @@ export function moveChainEntry(chain: readonly string[], index: number, delta: -
   next[target] = moved;
   return next;
 }
-
 /**
  * One chain row's React key. Keyed by INDEX a swap remounts both rows and drops
  * keyboard focus mid-reorder (I-000645: "focus stays on the moved row's
@@ -3195,17 +2799,14 @@ export function chainRowKey(chain: readonly string[], index: number): string {
   for (let i = 0; i < index; i += 1) if (chain[i] === selector) occurrence += 1;
   return `${selector}#${occurrence}`;
 }
-
 /** Same GitHub login grammar the invite route enforces. */
 export const GITHUB_LOGIN_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$/;
-
 export function inviteLoginNoticeKey(login: string): "notice.error.enterLogin" | "notice.error.invalidLogin" | null {
   const trimmed = login.trim();
   if (trimmed.length === 0) return "notice.error.enterLogin";
   if (!GITHUB_LOGIN_PATTERN.test(trimmed)) return "notice.error.invalidLogin";
   return null;
 }
-
 /**
  * Which localized copy a creation POST's 409 refusal reads as. The route
  * answers two named bodies in English only (`FREE_SLOT_REFUSAL` /

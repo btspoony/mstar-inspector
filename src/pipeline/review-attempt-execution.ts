@@ -1772,44 +1772,15 @@ export type RunnerConfig = {
 
 export type AttemptPhase = "prepare" | "review" | "collect" | "publish";
 
-/**
- * One phase's failed outcome as DATA — the return value of a `step.do`
- * callback, never a thrown error (design D6). It is plain and JSON-safe: every
- * field is a primitive, so the platform's checkpoint keeps it verbatim across a
- * resume and a rebuilt error never has to carry facts. No secret value enters
- * it: error text is redacted where it is produced.
- *
- * One member per settlement branch. Members carry the facts settlement used to
- * read off an error object — the stage, the checkout sha, whether the paid
- * state was observed, and the publication a send was attempted for; the rest
- * (`runnerEffectiveMs`, `changedLines`) settlement reads from the `prepare`
- * checkpoint.
- */
 type PhaseFailureBase = {
   phase: AttemptPhase;
   stage: FailureStage;
   headSha: string | null;
   runnerReturned: boolean;
   message: string;
-  /**
-   * The throw site's own evidence, carried as data next to `message` — never
-   * reconstructed from it. Settlement forwards it to the handoff observation
-   * so the reconciler renders the author-facing sentence without reparsing
-   * the composed text.
-   */
   cause?: string;
   rateLimited?: "primary" | "secondary" | null;
-  /**
-   * The runner's last traced stage, when the throw site had its stderr. It is
-   * logged as `last_stage` on every settlement line — never rendered into the
-   * author-facing `message`, which keeps no internal mechanism wording.
-   */
   lastStage?: string;
-  /**
-   * The thrown error's own class as serializable data, captured at the throw
-   * site. Settlement composes it into the operator-facing detail so an
-   * unclassified row names WHAT failed, not only that something did.
-   */
   errorClass?: string;
 };
 
@@ -1965,12 +1936,6 @@ export function selectAttemptSeats(
   return { seats: levelSeats, reason: "level" };
 }
 
-/**
- * The settings read behind {@link selectAttemptSeats}: one statement, plus the
- * degraded warn on the attempt's own fields when a stored row cannot be
- * trusted. Callers gate this on the level having a seat-table entry — the read
- * exists only where its answer is used.
- */
 async function selectAttemptSeatsFrom(
   deps: ProcessDeps,
   fields: ConsumerLogFields,
@@ -2007,11 +1972,6 @@ export type PreparedAttempt = {
   };
   modelChain: string | undefined;
   observedChangedLines: number | null;
-  /**
-   * The seat count resolved at prepare time plus the rule that chose it.
-   * Optional: a checkpointed prepare from before this field existed replays
-   * without it, and `deep` runs leave `seats` undefined (no seat partition).
-   */
   seatSelection?: AttemptSeatSelection;
   reconFacts: string[];
   recheckInput: RecheckInput | undefined;
@@ -2572,9 +2532,6 @@ function attemptFields(
   };
 }
 
-/** Strips a rebuilt error's `"<name>: "` prefix; the ledger text stays readable.
- *  The read is guarded: a hostile message getter yields the unprintable marker,
- *  never an abort of the settlement that depends on this text. */
 function strippedMessage(err: unknown): string {
   let text: string;
   try {
@@ -2642,22 +2599,11 @@ export function errorClassOf(err: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * One clause of a thrown message, bounded for the row's composed text. Newlines
- * collapse so the text stays a single line; a long tail is cut rather than
- * dropped so the opening of the message — the part that names the operation —
- * survives.
- */
 function boundFailureMessage(text: string, maxChars = 400): string {
   const single = text.replace(/[\r\n]+/g, " ").trim();
   return single.length <= maxChars ? single : `${single.slice(0, maxChars - 1)}…`;
 }
 
-/**
- * The class token in the composed detail: whitespace-free and bounded, so a
- * hostile or accidental `name`/`code` can neither break the single-line shape
- * nor consume the whole text. Sixty characters covers every real class name.
- */
 function normalizedErrorClass(errorClass: string): string {
   const token = errorClass.replace(/\s+/g, "");
   return token.length <= 60 ? token : `${token.slice(0, 59)}…`;
@@ -2723,10 +2669,6 @@ export function internalFailureCheckText(input: {
   attemptId: string;
 }): string {
   const phaseClause = `internal error in phase ${input.phase} (stage ${input.stage})`;
-  // The sentence must reflect what actually happened: when the failure-store
-  // insert itself failed, the row is missing but the step's own log already
-  // carries the detail, so the text points there rather than at a row that
-  // does not exist.
   const recordClause = input.recorded
     ? "the detail is recorded with the failure, not published here"
     : "the failure row could not be written — the detail survives only in this step's log";
@@ -2759,11 +2701,6 @@ export type TransientFacts = {
   sendAttemptPublicationId: string | null;
   rateLimited: "primary" | "secondary" | null;
   lastStage?: string;
-  /**
-   * The thrown error's own class, captured at the throw site as plain data.
-   * It survives the rebuild the platform performs across a retry, where the
-   * prototype — and with it the constructor — is lost.
-   */
   errorClass?: string;
 };
 
@@ -2818,9 +2755,6 @@ export function transientFactsOf(err: unknown): TransientFacts | undefined {
  * an ordinary error (clone failed, D1 fault) is transient by default.
  */
 export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): PhaseFailure | null {
-  // The throw site's evidence crosses as data: any error that carries a string
-  // `cause` hands it to the record, and settlement forwards it to the handoff
-  // observation. Nothing is parsed out of the composed message.
   const cause = err === null || typeof err !== "object" ? undefined : safeStringProp(err, "cause");
   const facts = transientFactsOf(err);
   // A plain throw carries the stage the same way it carries `cause`: as an own
@@ -2891,9 +2825,6 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   if (err instanceof MovedHeadError && ctx.phase === "prepare") {
     return { ...base, class: "moved-head", phase: "prepare" };
   }
-  // An UNCLASSIFIED error stays a THROW so the platform retries the step (D6);
-  // the wrapper wraps it in `PhaseTransientError` to keep the facts it observed,
-  // and the Workflow settles it as the ordinary failure once retries run out.
   return null;
 }
 
@@ -3005,10 +2936,6 @@ async function preparePhase(
     usageWorkspaceId,
     usageSource,
   } = ref;
-  // The round clock is frozen on the attempt, so a preparation window that is
-  // spent now is spent for every later entry too. Refuse it HERE — before a
-  // container is provisioned or a Check claimed — instead of letting the
-  // platform's retries re-spend a deadline that cannot come back.
   const roundBudget = deriveReviewBudget({
     roundStartMs: ref.budgetStartMs,
     deadlineMs: ref.deadlineMs,
@@ -3061,18 +2988,7 @@ async function preparePhase(
   const cmds = prepared.cmds;
   const headSha = prepared.headSha;
   observed.headSha = headSha;
-  // The commit this attempt actually reviews, durable BEFORE any paid step: a
-  // failure recovered later is attributed to it, never to the frozen Check
-  // identity (admission can pin that to a commit the PR ledger already knew,
-  // while the checkout lands on a newer one). A fault here fails the prepare —
-  // the attempt's own record must exist before anything is spent on it.
   await recordReviewedHead(deps.env.DB, { attemptId, headSha, nowMs: Date.now() });
-  // A MOVED HEAD never continues on the old identity. The identity frozen below
-  // is the one the LIVE claim owns — the claim the checkout settled on, after
-  // any supersede — so a frozen key that disagrees with it can only mean another
-  // caller froze a DIFFERENT head, and that attempt settles as skipped.
-  // The host caches the credential it just minted, so the phases of THIS
-  // invocation never re-mint; a resumed host starts empty and mints again.
   deps.credentials.set(attemptId, token);
 
   const key: IdempotencyKey = {
@@ -3922,7 +3838,6 @@ export async function reviewAttempt(
       },
       err,
     );
-    // `retries: 0` on this step: every classified outcome is its return value.
     if (failure === null) {
       throw new PhaseTransientError(
         {
@@ -4021,15 +3936,6 @@ async function attemptGateSecrets(deps: ProcessDeps, ref: AttemptRef): Promise<s
   return openGateSecrets(deps.env.DASHBOARD_ENCRYPTION_KEY, ref.attemptId, sealed);
 }
 
-/**
- * SEC-01 publish gate DECISION: the refusal cause for the first text that
- * carries a credential form, or `null` when the body may publish. Pure — the
- * caller settles the refusal through the attempt's own failure path, and the
- * decision is available BEFORE the round's accounting so that accounting can
- * bind its artifacts to a refusal (`I-000686`). `secrets === null` (no envelope)
- * is refused the same way: publishing a body the gate could not scan would be
- * the very gap this gate exists to close.
- */
 function credentialEchoRefusal(secrets: readonly string[] | null, texts: readonly string[]): Error | null {
   if (secrets === null) {
     return new Error("publish gate refused the review — this attempt predates the sealed credential set");
@@ -4039,11 +3945,6 @@ function credentialEchoRefusal(secrets: readonly string[] | null, texts: readonl
     : null;
 }
 
-/**
- * Settle a gate refusal through the ATTEMPT'S FAILURE path (failure row +
- * failed claim + Check conclusion) — the review genuinely did not deliver, and
- * a publication-only settlement would have nothing to close.
- */
 async function settleGateRefusal(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -4111,7 +4012,6 @@ async function collectPhase(
   const catalogExcluded: ReadonlySet<string> = new Set(prepared.catalogExcluded);
   const catalogBudgetExcluded: ReadonlySet<string> = new Set(prepared.catalogBudgetExcluded);
   const budgetExcluded = new Set(prepared.budgetExcluded);
-  // The paid result is the LAUNCH ROW's, never a predecessor's return value.
   const execution = await readPaidExecution(deps, attemptId);
   const gateSecrets = await attemptGateSecrets(deps, ref);
   progress.secretValues = gateSecrets ?? [];
@@ -4122,18 +4022,6 @@ async function collectPhase(
   // The stale-context flag belongs to the ROUND, not to one parse outcome: the
   // degraded refusal path accounts the same round.
   const staleContext = pendingApplyFailed || captureFailed;
-  // §7.8 attribution: ONE line per recheck round carrying the seat's own status
-  // next to this round's accounting. A lost round therefore leaves a D1 failure
-  // row and this line even when the container's stderr is gone. Emitted
-  // whenever rows were selected: a round the §7.3 size budget emptied sent
-  // nothing, and without this line that silence would be invisible.
-  //
-  // THE ROUND'S ACCOUNTING runs for every outcome that could have shipped a
-  // round — the publish path, a parseable refusal and a DEGRADED refusal alike.
-  // `required` binds the shipped-failure row to the refusal that follows: a
-  // refused review is not settled while its required row is missing, so an
-  // insert fault propagates (the collect step retries) instead of leaving a
-  // settled attempt with an incomplete ledger (I-000686).
   const accountRecheckRound = async (
     findings: readonly ReviewFinding[],
     required: boolean,
@@ -4202,13 +4090,6 @@ async function collectPhase(
             ? "recheck round accounted — no input sent: lifecycle context capture failed, so no recheck could run"
             : "recheck round accounted — no input sent: no selected row was both catalog-provable and within the §7.3 size budget",
       );
-    /**
-     * The round's durable accounting, in order: the DUTY first (a replay needs it),
-     * the shipped row, then the attribution line at-least-once — emitted before
-     * its own fact is recorded, so a crash in between duplicates the line at the
-     * sink but can never lose it. The duty is discharged only once both effects
-     * are durable, and the settlement rule reads those facts, never a host's say.
-     */
     const accountDurably = async (): Promise<void> => {
       await recordRecheckDuty(
         deps.env.DB,
@@ -5001,8 +4882,6 @@ async function sealedSecretValues(deps: ProcessDeps, attemptId: string): Promise
  * claim (`sandbox`) from one lost after it (`runner`).
  */
 export function failureCodeOf(failure: PhaseFailure): FailureCode {
-  // A GitHub limit is the most specific fact the record can carry: the step was
-  // refused by that limit, whatever phase it happened in.
   if (failure.rateLimited === "primary" || failure.rateLimited === "secondary") {
     return "review.github.rate_limited";
   }
@@ -5025,8 +4904,6 @@ export function failureCodeOf(failure: PhaseFailure): FailureCode {
     case "config-unresolved":
       return "review.config.unresolved";
     case "unknown":
-      // Several incidents share the unobservable outcome; the throw site named
-      // which one, and the record carries that answer verbatim.
       return failure.code;
     default:
       return "review.internal.unclassified";
@@ -5067,14 +4944,14 @@ export async function settleAttemptFailure(
   /**
    * Release the attempt's slot by terminalizing its launch row: the row stops
    * matching `PAID_STATE_UNKNOWN`, which is the hold that survives the
-   * admission lease. The move is conditional on `launched`, so a replay or a
-   * second settlement changes nothing.
+   * admission lease.
    *
    * The gate is the caller's: a returned runner is the proof the paid step
    * ended — the same evidence the lost-reply lane waits a whole window for.
    * The admission row and the container stay the cleanup's: revoking here would
    * retire the attempt, and a retired row can never be torn down or retried
-   * (`reviewAttemptSandbox` refuses it), which holds the PR's slot forever.
+   * (`reviewAttemptSandbox` refuses it), which holds the PR's slot forever
+   * (docs/specs/architecture/review-budget.md, "Where it lives").
    */
   const releaseLaunch = async (): Promise<void> => {
     await recordReviewFailureStatement(deps.env.DB, attemptId, Date.now()).run();
@@ -5133,8 +5010,6 @@ export async function settleAttemptFailure(
   const check = maybeSettlement(deps, attemptId);
   const launch = await readReviewLaunch(deps.env.DB, attemptId);
   const sandboxMayExist = launch !== null;
-  // The runner's start instant is the row's own `launched_at_ms` (design D3):
-  // the record no longer carries it, and a rebuilt error never could.
   const runnerStartedAt = launch !== null && "launchedAtMs" in launch ? launch.launchedAtMs : undefined;
   const elapsed = runnerStartedAt === undefined ? {} : { elapsed_ms: Date.now() - runnerStartedAt };
   const paidStateObserved = failure.runnerReturned;
@@ -5143,20 +5018,13 @@ export async function settleAttemptFailure(
     launchJudgement.kind === "unrecognised" ||
     (launchJudgement.kind === "paid-unknown" && !paidStateObserved);
   /**
-   * The cause has to outlive this invocation: the reconciler that eventually
-   * settles the attempt can only observe that no reply arrived, and its own
-   * sentence would then stand in for the phase's. It is recorded as
-   * OBSERVATION on this attempt's handoff row — the durable evidence the
-   * recovery lane already reads — so the reconciler stays the ONE failure-row
-   * writer and renders that row from the real cause — `message` keeps the
-   * composed text for `error`, `cause` carries the throw site's evidence for
-   * the author-facing sentence.
-   *
-   * Recording is INDEPENDENT of the retention veto below: a returned runner
-   * means the paid child is provably gone, so nothing has to be held — but the
-   * cause a read lost AFTER that return is still the only evidence of what the
-   * failing read was, and it would otherwise be replaced by the reconciler's
-   * generic sentence.
+   * Recording is INDEPENDENT of the retention veto below: a returned runner means
+   * the paid child is provably gone, so nothing has to be held — but the cause a
+   * read lost AFTER that return is still the only evidence of what the failing
+   * read was, and it would otherwise be replaced by the reconciler's generic
+   * sentence. The row's own composition
+   * (docs/specs/architecture/review-budget.md) is what the late-observation sync
+   * then rewrites in place.
    */
   const recordObservation = async (): Promise<void> => {
     // Where it stopped belongs in the composed text: the reconciler renders this
@@ -5350,11 +5218,10 @@ export async function settleAttemptFailure(
     `review failed: ${detail}`,
   );
 
-  // The prefix stays at the START of `error`: the counters match it there, and
-  // the verdict is record data now (the wrapper saw the response headers). The
-  // detail is already the sanitized, redacted text the row and the Check share:
-  // the exact pass ran on the COMPLETE message before any bounding, so no cut
-  // can have split a credential into two unredactable halves.
+  // The detail is already the sanitized, redacted text the row and the Check
+  // share: the exact pass ran on the COMPLETE message before any bounding, so no
+  // cut can have split a credential into two unredactable halves
+  // (docs/specs/architecture/operator-admin-surface.md).
   const redactedDetail =
     failure.rateLimited === "secondary" ? `${GITHUB_RATE_LIMIT_PREFIX}${detail}` : detail;
   try {

@@ -191,11 +191,6 @@ async function readQueueBacklog(queue: QueueGaugeSource | undefined): Promise<Ru
   }
 }
 
-/**
- * Apps whose reviews are paused. `review_enabled` is the App-level operational
- * pause; the per-repository pause lives on the target and is a different
- * answer, so it is not folded in here.
- */
 const PAUSED_APPS_SQL = `
   SELECT COUNT(*) AS n
     FROM github_apps
@@ -210,22 +205,6 @@ async function readPausedApps(db: DashboardD1): Promise<number | null> {
   }
 }
 
-/** The Apps list the pause link opens. `/dashboard` alone lands on the
- * repository overview, and the unscoped `/dashboard/apps` is one of the two
- * redirect roots (also the repository overview), so the address needs a
- * workspace segment — the same one sign-in would land this operator on.
- *
- * The link exists so the operator can change review state, so it prefers the
- * first membership whose role can manage Apps (`owner` or `admin`) — an
- * ordinary `member` workspace would open the same page read-only. A
- * sole-workspace deployment (`boot.workspaceRef`) keeps its own answer next,
- * and only when no membership qualifies does the link fall back to
- * `memberships[0]` (the list is ordered by workspace name): an
- * arbitrary-but-stable choice, because this operator page has no workspace
- * context of its own and picking none would hide the link from every
- * multi-workspace operator. The App pause link is a convenience, not a scoped
- * answer — the payload's own facts are all platform-wide.
- */
 async function readAppsHref(env: Env, login: string): Promise<string | null> {
   try {
     const boot = await workspaceBoot(env, login);
@@ -243,9 +222,6 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const db = c.env.DB;
   if (!db) return c.notFound();
   const failures = createFailureStore(db);
-  // The maintenance window is read ONCE and handed to the derivation: the
-  // card's answer and its `maintenance` block must name the same read, or the
-  // answer could say paused-maintenance beside a window shown open.
   const maintenance = await getMaintenanceMode(db);
   const [
     system,
@@ -332,7 +308,6 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       max: REVIEW_ATTEMPT_CAP_MAX_MS,
       degraded: attemptCap.degraded,
     },
-    // Effective values plus their bounds; PATCH `seatSettings` owns the writes.
     seatSettings: {
       smallDiffMaxLines: seats.smallDiffMaxLines,
       smallDiffSeats: seats.smallDiffSeats,
@@ -353,10 +328,6 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     githubRateLimited24h,
     queue,
     reviewsRunning: {
-      // The shared derivation verbatim — `paused-maintenance` included — so
-      // the card can never name a cause the queue did not act on.
-      // `unreadableSource` rides along so an `unreadable-state` sentence names
-      // WHICH read failed instead of blaming the gate beside its own `on`.
       answer: reviews.state,
       platform: reviews.platform,
       unreadableSource: reviews.unreadableSource ?? null,
@@ -468,9 +439,6 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawSeatSettings = body.seatSettings;
   } catch {
   }
-  // `routeWorkflow` is gone from this surface: name the removed capability
-  // instead of falling through to the concurrency validator, which would tell a
-  // stale client the wrong field is wrong.
   if (rawRouteWorkflow !== undefined) {
     return c.json(
       {
@@ -681,13 +649,6 @@ async function assignOfficialWorkspace(c: AdminContext): Promise<Response> {
   }
 }
 
-/**
- * The shared console scope-switch handler. `kind` picks the entity and the
- * column: the APP route (`/api/bots/:botId/scope`, kept at its pre-split
- * path) writes `github_apps.scope` audited as `runtime.app_scope.set`; the
- * BOT route (`/api/review-bots/:botId/scope`, distinct) writes
- * `review_bots.scope` audited as `runtime.bot_scope.set`.
- */
 function assignScopeSwitch(kind: "app" | "bot") {
   return async function assignScope(c: AdminContext): Promise<Response> {
     const login = await operatorLogin(c);
@@ -713,9 +674,6 @@ function assignScopeSwitch(kind: "app" | "bot") {
       actor: login,
       now: new Date().toISOString(),
     };
-    // F12: the bot write re-checks ownership at the store boundary, so the
-    // console passes the bot's own workspace as the authorizing authority —
-    // the operator console is not a tenant caller.
     const ownerWorkspace =
       kind === "app" ? null : await readBotOwnerWorkspace(db, botId);
     const outcome =
@@ -1152,13 +1110,6 @@ for (const route of ADMIN_ROUTES) {
   else adminApp.delete(route.path, route.handler);
 }
 
-/**
- * A failed console read must say what broke: this surface is where a
- * deployment gets diagnosed, so a 500 answers with the error's own sentence
- * instead of Hono's bare "Internal Server Error" text. The sentence goes
- * through the canonical scrubber because a provider or GitHub error can carry
- * a token verbatim, and the body is read by a human.
- */
 adminApp.onError((error, c) => {
   const detail = redactSecrets(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
   console.error(JSON.stringify({ event: "admin_route_failed", path: new URL(c.req.url).pathname, detail }));

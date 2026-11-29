@@ -3,11 +3,8 @@ import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type Reco
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
 import { ApiError, fetchJson } from "../api";
-
 const BASE = "/_internal_admin/api";
-
 export type FlagRow = { key: string; enabled: boolean };
-
 /** One `GET /api/workspaces` row. */
 export type WorkspaceRow = {
   id: string;
@@ -21,7 +18,6 @@ export type WorkspaceRow = {
   includedMembers: number | null;
   createdAt: string;
 };
-
 /** One `GET /api/users` row; `isOperator` comes from the env allowlist, not a table. */
 export type UserRow = {
   login: string;
@@ -30,7 +26,6 @@ export type UserRow = {
   activeGrantCount: number;
   isOperator: boolean;
 };
-
 /** One open support window — the `support_grants` row's own column names. */
 export type GrantRow = {
   id: string;
@@ -41,12 +36,10 @@ export type GrantRow = {
   created_at: string;
   expires_at: string;
 };
-
 export type Loaded<T> =
   | { status: "loading" }
   | { status: "error"; detail: string }
   | { status: "ready"; data: T };
-
 /**
  * The operator console is the surface that explains a broken deployment, so a
  * failed read carries the status and the server's own sentence — never a bare
@@ -59,56 +52,46 @@ export function errorDetail(error: unknown): string {
   }
   return error instanceof Error ? error.message : String(error);
 }
-
 type Json = Record<string, unknown>;
-
 function map(value: unknown, what: string): Json {
   if (typeof value !== "object" || value === null) throw new Error(`admin API: ${what} is not an object`);
   return value as Json;
 }
-
 function list(value: unknown, what: string): Json[] {
   if (!Array.isArray(value)) throw new Error(`admin API: ${what} is not a list`);
   return value.map((row) => map(row, `${what} row`));
 }
-
 function text(row: Json, key: string): string {
   const value = row[key];
   if (typeof value !== "string") throw new Error(`admin API: ${key} is not a string`);
   return value;
 }
-
 function maybeText(row: Json, key: string): string | null {
   const value = row[key];
   if (value === null) return null;
   if (typeof value !== "string") throw new Error(`admin API: ${key} is not a string`);
   return value;
 }
-
 function num(row: Json, key: string): number {
   const value = row[key];
   if (typeof value !== "number") throw new Error(`admin API: ${key} is not a number`);
   return value;
 }
-
 function maybeNum(row: Json, key: string): number | null {
   const value = row[key];
   if (value === null) return null;
   if (typeof value !== "number") throw new Error(`admin API: ${key} is not a number`);
   return value;
 }
-
 function bool(row: Json, key: string): boolean {
   const value = row[key];
   if (typeof value !== "boolean") throw new Error(`admin API: ${key} is not a boolean`);
   return value;
 }
-
 export async function readFlags(): Promise<FlagRow[]> {
   const body = map(await fetchJson(`${BASE}/flags`), "flags response");
   return list(body.flags, "flags").map((row) => ({ key: text(row, "key"), enabled: bool(row, "enabled") }));
 }
-
 /** The §7.10 Check budgets as the operator API reports them. */
 export type CheckBudgetConfig = {
   terminalizeMs: number;
@@ -119,7 +102,6 @@ export type CheckBudgetConfig = {
   updateMax: number;
   degraded: boolean;
 };
-
 /** The migration-0048 comment-claim outbox budgets as the operator API reports them. */
 export type CommentClaimConfig = {
   retryMs: number;
@@ -133,7 +115,6 @@ export type CommentClaimConfig = {
   outboxMax: number;
   degraded: boolean;
 };
-
 /** The recheck seat's ask budget as the operator API reports it. */
 export type RecheckAssignmentConfig = {
   maxBytes: number;
@@ -141,7 +122,6 @@ export type RecheckAssignmentConfig = {
   max: number;
   degraded: boolean;
 };
-
 /**
  * The one end-to-end attempt cap. `saved` is true only when a stored row
  * produced `capMs`; an absent row answers the platform default with
@@ -154,7 +134,6 @@ export type AttemptCapConfig = {
   max: number;
   degraded: boolean;
 };
-
 /**
  * The lost-reply observation window as the operator API reports it: how long a
  * launched row may stay outcome-less before the recovery pass settles it.
@@ -165,7 +144,6 @@ export type LostReplySettleConfig = {
   max: number;
   degraded: boolean;
 };
-
 /**
  * The small-diff seat rule as the operator API reports it: a diff at or under
  * `smallDiffMaxLines` changed lines fans out to `smallDiffSeats` seats instead
@@ -180,7 +158,6 @@ export type SeatSettingsConfig = {
   seatsMax: number;
   degraded: boolean;
 };
-
 /**
  * The review route's operating switch as the operator API reports it: the
  * gate's own answer (`mode`) plus what the stored row holds behind it. A
@@ -194,12 +171,7 @@ export type RouteWorkflowConfig = {
   reason: string | null;
   rejected: string | null;
 };
-
-// The card's answer IS the shared derivation's state — the canonical union
-// comes from the contract, so a new state minted server-side is visible here
-// by structure, never by a string literal kept in parallel.
 export type ReviewsRunningAnswer = ReviewsRunAnswer;
-
 /**
  * One operations answer for "are reviews running": the derived answer plus the
  * two facts behind it that the page does not already carry (the routing gate is
@@ -210,13 +182,10 @@ export type ReviewsRunningAnswer = ReviewsRunAnswer;
 export type ReviewsRunningConfig = {
   answer: ReviewsRunningAnswer;
   platform: { enabled: boolean; unreadable: boolean };
-  // Which read failed on `unreadable-state` — gate, platform, maintenance —
-  // so the card names the failing fact instead of blaming the gate.
   unreadableSource: "gate" | "platform" | "maintenance" | null;
   pausedApps: number | null;
   appsHref: string | null;
 };
-
 /**
  * The maintenance window (D20): whether the platform is closed, the Operator's
  * reason and when it closed. `reason` / `since` are `null` whenever the window
@@ -229,7 +198,6 @@ export type MaintenanceConfig = {
   since: string | null;
   unreadable: boolean;
 };
-
 /** Admission drops in the trailing 24h, one count per refusal reason. */
 export type AdmissionDropCounts = {
   "pr-held": number;
@@ -237,7 +205,6 @@ export type AdmissionDropCounts = {
   "workspace-cap": number;
   error: number;
 };
-
 /**
  * The live review-queue gauge. `null` at the config level means the gauge is
  * not readable — never that the queue is empty.
@@ -246,7 +213,6 @@ export type QueueBacklog = {
   backlogCount: number;
   oldestMessageTimestamp: string | null;
 };
-
 /** The runtime parameters (iteration spec §1.1, spec §7.10). */
 export type RuntimeConfig = {
   concurrency: number;
@@ -269,7 +235,6 @@ export type RuntimeConfig = {
   githubRateLimited24h: number;
   officialWorkspaceId: string | null;
 };
-
 function parseReconcile(row: Json): ReconcileConfig | null {
   if (row.reconcile === undefined) return null;
   const group = map(row.reconcile, "runtime reconcile");
@@ -284,7 +249,6 @@ function parseReconcile(row: Json): ReconcileConfig | null {
   }
   return { values, limits, degraded: bool(group, "degraded") };
 }
-
 function parseSweep(row: Json): SweepConfig | null {
   if (row.sweep === undefined) return null;
   const group = map(row.sweep, "runtime sweep");
@@ -303,7 +267,6 @@ function parseSweep(row: Json): SweepConfig | null {
   }
   return { values, limits, degraded: bool(group, "degraded"), invalid: invalid as SweepField[] };
 }
-
 function parseCheckBudgets(row: Json): CheckBudgetConfig | null {
   const raw = row.checkBudgets;
   if (raw === undefined) return null;
@@ -318,7 +281,6 @@ function parseCheckBudgets(row: Json): CheckBudgetConfig | null {
     degraded: bool(budgets, "degraded"),
   };
 }
-
 function parseCommentClaim(row: Json): CommentClaimConfig | null {
   const raw = row.commentClaim;
   if (raw === undefined) return null;
@@ -336,7 +298,6 @@ function parseCommentClaim(row: Json): CommentClaimConfig | null {
     degraded: bool(claim, "degraded"),
   };
 }
-
 function parseRecheckAssignment(row: Json): RecheckAssignmentConfig | null {
   const raw = row.recheckAssignment;
   if (raw === undefined) return null;
@@ -348,7 +309,6 @@ function parseRecheckAssignment(row: Json): RecheckAssignmentConfig | null {
     degraded: bool(budget, "degraded"),
   };
 }
-
 function parseSeatSettings(row: Json): SeatSettingsConfig | null {
   const raw = row.seatSettings;
   if (raw === undefined) return null;
@@ -363,7 +323,6 @@ function parseSeatSettings(row: Json): SeatSettingsConfig | null {
     degraded: bool(seat, "degraded"),
   };
 }
-
 function parseAttemptCap(row: Json): AttemptCapConfig | null {
   const raw = row.attemptCap;
   if (raw === undefined) return null;
@@ -376,7 +335,6 @@ function parseAttemptCap(row: Json): AttemptCapConfig | null {
     degraded: bool(cap, "degraded"),
   };
 }
-
 function parseLostReplySettle(row: Json): LostReplySettleConfig | null {
   const raw = row.lostReplySettle;
   if (raw === undefined) return null;
@@ -388,7 +346,6 @@ function parseLostReplySettle(row: Json): LostReplySettleConfig | null {
     degraded: bool(window, "degraded"),
   };
 }
-
 function routeWorkflowGate(raw: unknown): RouteWorkflowConfig | null {
   if (typeof raw !== "object" || raw === null) return null;
   const gate = raw as Json;
@@ -407,7 +364,6 @@ function routeWorkflowGate(raw: unknown): RouteWorkflowConfig | null {
     rejected: typeof gate.rejected === "string" ? gate.rejected : null,
   };
 }
-
 function parseRouteWorkflow(row: Json): RouteWorkflowConfig | null {
   const raw = row.routeWorkflow;
   if (raw === undefined) return null;
@@ -415,7 +371,6 @@ function parseRouteWorkflow(row: Json): RouteWorkflowConfig | null {
   if (gate === null) throw new Error("admin API: routeWorkflow is not a gate answer");
   return gate;
 }
-
 function parseMaintenance(row: Json): MaintenanceConfig | null {
   const raw = row.maintenance;
   if (raw === undefined) return null;
@@ -427,7 +382,6 @@ function parseMaintenance(row: Json): MaintenanceConfig | null {
     unreadable: window.unreadable === true,
   };
 }
-
 function parseAdmissionDrops(row: Json): AdmissionDropCounts | null {
   const raw = row.admissionDrops24h;
   if (raw === undefined) return null;
@@ -439,7 +393,6 @@ function parseAdmissionDrops(row: Json): AdmissionDropCounts | null {
     error: num(drops, "error"),
   };
 }
-
 function parseQueue(row: Json): QueueBacklog | null {
   const raw = row.queue;
   if (typeof raw !== "object" || raw === null) return null;
@@ -451,7 +404,6 @@ function parseQueue(row: Json): QueueBacklog | null {
       typeof queue.oldestMessageTimestamp === "string" ? queue.oldestMessageTimestamp : null,
   };
 }
-
 function parseReviewsRunning(row: Json): ReviewsRunningConfig | null {
   const raw = row.reviewsRunning;
   if (typeof raw !== "object" || raw === null) return null;
@@ -485,12 +437,10 @@ function parseReviewsRunning(row: Json): ReviewsRunningConfig | null {
     appsHref: typeof block.appsHref === "string" ? block.appsHref : null,
   };
 }
-
 function parseGithubRateLimited(row: Json): number {
   const value = row.githubRateLimited24h;
   return typeof value === "number" ? value : 0;
 }
-
 export async function readRuntime(): Promise<RuntimeConfig> {
   const body = map(await fetchJson(`${BASE}/runtime`), "runtime response");
   return {
@@ -516,9 +466,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
       body.officialWorkspaceId === undefined ? null : maybeText(body, "officialWorkspaceId"),
   };
 }
-
 export type DurationPercentiles = { p50Ms: number; p90Ms: number; maxMs: number };
-
 /** One candidate cap's observed cutoff: what it would exclude, and where. */
 export type DurationReportCutoff = {
   capMs: number;
@@ -526,7 +474,6 @@ export type DurationReportCutoff = {
   share: number | null;
   crossed: { queueWait: number; execution: number; publication: number };
 };
-
 /**
  * The duration analysis report. Every percentile group is `null` when nothing
  * completed in the window: the surface must render "no sample", never a zero.
@@ -549,13 +496,11 @@ export type DurationReport = {
   };
   cutoff: DurationReportCutoff | null;
 };
-
 function percentilesOrNull(raw: unknown, what: string): DurationPercentiles | null {
   if (raw === null || raw === undefined) return null;
   const group = map(raw, what);
   return { p50Ms: num(group, "p50Ms"), p90Ms: num(group, "p90Ms"), maxMs: num(group, "maxMs") };
 }
-
 function parseCutoff(raw: unknown): DurationReportCutoff {
   const cutoff = map(raw, "duration cutoff");
   const crossed = map(cutoff.crossed, "duration cutoff crossed");
@@ -570,7 +515,6 @@ function parseCutoff(raw: unknown): DurationReportCutoff {
     },
   };
 }
-
 /**
  * Read the operator's duration report. `capMs` is the candidate the operator
  * typed; `null` asks for the distribution alone.
@@ -604,7 +548,6 @@ export async function readDurationReport(capMs: number | null): Promise<Duration
     cutoff: body.cutoff === null || body.cutoff === undefined ? null : parseCutoff(body.cutoff),
   };
 }
-
 /**
  * Set or clear the platform's official workspace, answering the id the server
  * stored (`null` for a clear). `null` is the only clear — the server refuses
@@ -618,20 +561,16 @@ export async function setOfficialWorkspace(workspaceId: string | null): Promise<
   }
   return workspaceId;
 }
-
 export async function saveReconcileSettings(values: ReconcileValues): Promise<void> {
   await write("PATCH", "/runtime", { reconcile: values });
 }
-
 export async function saveSweepSettings(values: SweepValues): Promise<void> {
   await write("PATCH", "/runtime", { sweep: values });
 }
-
 function storedConcurrency(answer: unknown): number | null {
   if (typeof answer !== "object" || answer === null || !("concurrency" in answer)) return null;
   return typeof answer.concurrency === "number" ? answer.concurrency : null;
 }
-
 /**
  * Save the system cap, answering the value the server stored. A 2xx whose body
  * is unreadable still landed the write, so the accepted request value stands in
@@ -640,7 +579,6 @@ function storedConcurrency(answer: unknown): number | null {
 export async function setSystemConcurrency(concurrency: number): Promise<number> {
   return storedConcurrency(await write("PATCH", "/runtime", { concurrency })) ?? concurrency;
 }
-
 /**
  * Save both Check budgets, answering the pair the server stored. The range
  * fields ride the loaded config, not the echo (the echo is the stored pair
@@ -668,7 +606,6 @@ export async function setCheckBudgets(
   }
   return { ...stored, ...value, degraded: false };
 }
-
 /**
  * Save the three comment-claim outbox settings, answering the trio the server
  * stored. The range fields ride the loaded config (the echo is the stored
@@ -701,7 +638,6 @@ export async function setCommentClaimSettings(
   }
   return { ...stored, ...value, degraded: false };
 }
-
 /**
  * Save the recheck ask budget, answering the value the server stored. A 2xx
  * whose body is unreadable still landed the write, so the request value stands
@@ -725,7 +661,6 @@ export async function setRecheckAssignmentMaxBytes(
   }
   return { ...stored, maxBytes, degraded: false };
 }
-
 /**
  * Save the end-to-end attempt cap, answering the value the server stored. The
  * echo is the stored number only, so `saved: true` rides the landed write; a
@@ -747,7 +682,6 @@ export async function setAttemptCap(capMs: number, stored: AttemptCapConfig): Pr
   }
   return { ...stored, capMs, saved: true, degraded: false };
 }
-
 /**
  * Save the lost-reply observation window, answering the value the server
  * stored. Same rule as `setAttemptCap`: the echo is the stored number, and a
@@ -771,7 +705,6 @@ export async function setLostReplySettleMs(
   }
   return { ...stored, settleMs, degraded: false };
 }
-
 /**
  * Save the small-diff seat rule, answering the values the server stored. The
  * echo carries both numbers, so `degraded: false` rides a landed write; a 2xx
@@ -806,7 +739,6 @@ export async function setSeatSettings(
   }
   return { ...stored, smallDiffMaxLines, smallDiffSeats, degraded: false };
 }
-
 /**
  * Open or close the maintenance window, answering the state the server stored.
  * The server owns `since`, so an unreadable echo answers the REQUEST's flag —
@@ -834,7 +766,6 @@ export async function setMaintenance(
   }
   return { ...stored, enabled: value.enabled };
 }
-
 export async function readWorkspaces(): Promise<WorkspaceRow[]> {
   const body = map(await fetchJson(`${BASE}/workspaces`), "workspaces response");
   return list(body.workspaces, "workspaces").map((row) => ({
@@ -850,10 +781,8 @@ export async function readWorkspaces(): Promise<WorkspaceRow[]> {
     createdAt: text(row, "createdAt"),
   }));
 }
-
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
 export type BotScope = "owned" | "shared";
-
 /** One `GET /api/bots` row: a live bot, its workspace and how far it reaches. */
 export type BotRow = {
   botId: string;
@@ -867,7 +796,6 @@ export type BotRow = {
   installationCount: number;
   liveTargetCount: number;
 };
-
 export async function readBots(): Promise<BotRow[]> {
   const body = map(await fetchJson(`${BASE}/bots`), "bots response");
   return list(body.bots, "bots").map((row) => {
@@ -889,7 +817,6 @@ export async function readBots(): Promise<BotRow[]> {
     };
   });
 }
-
 /**
  * Move one bot between `owned` and `shared`. Only an unshare carries the
  * confirmation the server demands: a share is not destructive, so it never
@@ -903,7 +830,6 @@ export async function setBotScope(botId: string, scope: BotScope): Promise<void>
     scope === "owned" ? { scope, confirm: true } : { scope },
   );
 }
-
 /** One `GET /api/usage` row: a live workspace's reviews this UTC month. */
 export type UsageRow = {
   workspaceId: string;
@@ -912,7 +838,6 @@ export type UsageRow = {
   sharedReviews: number;
   ownReviews: number;
 };
-
 /**
  * The month the route answered for plus every live workspace's two counts, in
  * the server's decided order. One request, no paging: the screen filters what
@@ -931,7 +856,6 @@ export async function readUsage(): Promise<{ month: string; rows: UsageRow[] }> 
     })),
   };
 }
-
 export async function readUsers(): Promise<UserRow[]> {
   const body = map(await fetchJson(`${BASE}/users`), "users response");
   return list(body.users, "users").map((row) => ({
@@ -942,7 +866,6 @@ export async function readUsers(): Promise<UserRow[]> {
     isOperator: bool(row, "isOperator"),
   }));
 }
-
 export async function readGrants(): Promise<GrantRow[]> {
   const body = map(await fetchJson(`${BASE}/support-grants`), "support grants response");
   return list(body.grants, "grants").map((row) => ({
@@ -955,7 +878,6 @@ export async function readGrants(): Promise<GrantRow[]> {
     expires_at: text(row, "expires_at"),
   }));
 }
-
 /**
  * A refused console write: the status and the server's own message. Pages
  * render a localised generic failure as the primary notice and interpolate
@@ -963,14 +885,12 @@ export async function readGrants(): Promise<GrantRow[]> {
  */
 export class AdminWriteError extends Error {
   readonly status: number;
-
   constructor(status: number, message: string) {
     super(message);
     this.name = "AdminWriteError";
     this.status = status;
   }
 }
-
 function refusal(raw: string): string {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -981,7 +901,6 @@ function refusal(raw: string): string {
   }
   return raw;
 }
-
 async function write(method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<unknown> {
   const res = await fetch(`${BASE}${path}`, {
     method,
@@ -1000,37 +919,29 @@ async function write(method: "POST" | "PATCH" | "DELETE", path: string, body?: u
     return undefined;
   }
 }
-
 export async function setFlag(key: string, enabled: boolean): Promise<void> {
   await write("PATCH", "/flags", { key, enabled });
 }
-
 export async function setPlan(workspaceId: string, planId: string): Promise<void> {
   await write("PATCH", `/workspaces/${encodeURIComponent(workspaceId)}/plan`, { planId });
 }
-
 export async function setWorkspaceSlug(workspaceId: string, slug: string): Promise<void> {
   await write("PATCH", `/workspaces/${encodeURIComponent(workspaceId)}/slug`, { slug });
 }
-
 export type GrantInput = {
   workspaceId: string;
   operatorLogin: string;
   reason: string;
   ttlHours: number;
 };
-
 export async function createGrant(input: GrantInput): Promise<void> {
   await write("POST", "/support-grants", input);
 }
-
 export async function revokeGrant(id: string): Promise<void> {
   await write("DELETE", `/support-grants/${encodeURIComponent(id)}`);
 }
-
 /** A plan of the catalogue, as the quota form labels one ceiling field per plan. */
 export type QuotaPlan = { id: string; name: string };
-
 /** One `GET /api/quota-versions` row — the profile plus its derived interval. */
 export type QuotaVersionRow = {
   id: string;
@@ -1043,7 +954,6 @@ export type QuotaVersionRow = {
   notes: string | null;
   monthlyRp: Record<string, number | null>;
 };
-
 export type QuotaVersionsData = {
   judgingVersion: number | null;
   nextVersion: number;
@@ -1051,7 +961,6 @@ export type QuotaVersionsData = {
   versions: QuotaVersionRow[];
   uncoveredPlanIds: string[];
 };
-
 /** The candidate numbers a preview and a publish share. */
 export type QuotaCandidate = {
   effectiveFrom: string;
@@ -1059,16 +968,13 @@ export type QuotaCandidate = {
   rpPerCredit: number;
   monthlyRp: Record<string, number | null>;
 };
-
 export type QuotaImpact = { count: number; total: number; startsOn: string };
-
 function planIds(value: unknown): string[] {
   if (!Array.isArray(value) || !value.every((id): id is string => typeof id === "string")) {
     throw new Error("admin API: uncoveredPlanIds must be a list of plan ids");
   }
   return value;
 }
-
 function quotaCeilings(value: unknown, what: string): Record<string, number | null> {
   const ceilings: Record<string, number | null> = {};
   for (const [planId, entry] of Object.entries(map(value, what))) {
@@ -1079,7 +985,6 @@ function quotaCeilings(value: unknown, what: string): Record<string, number | nu
   }
   return ceilings;
 }
-
 export async function readQuotaVersions(): Promise<QuotaVersionsData> {
   const body = map(await fetchJson(`${BASE}/quota-versions`), "quota versions response");
   return {
@@ -1107,7 +1012,6 @@ export async function readQuotaVersions(): Promise<QuotaVersionsData> {
     }),
   };
 }
-
 /** The candidate numbers' impact at today's usage. Writes nothing. */
 export async function previewQuotaVersion(candidate: QuotaCandidate): Promise<QuotaImpact> {
   const body = map(
@@ -1116,7 +1020,6 @@ export async function previewQuotaVersion(candidate: QuotaCandidate): Promise<Qu
   );
   return { count: num(body, "count"), total: num(body, "total"), startsOn: text(body, "startsOn") };
 }
-
 /**
  * Publish one version, answering the ordinal the server minted. The preview is
  * part of the body: a publish without one is refused, and so is one whose
@@ -1130,14 +1033,12 @@ export async function createQuotaVersion(
   const answer = await write("POST", "/quota-versions", { ...candidate, notes, impact });
   return num(map(answer, "quota version response"), "version");
 }
-
 /**
  * One registered data upgrade (spec operator-data-upgrade § Upgrade registry
  * and state machine). The console states what the registry declared plus the
  * state row: `pending` is the documented state of an upgrade never started.
  */
 export type DataUpgradeStatus = "pending" | "running" | "verifying" | "completed" | "failed";
-
 export type DataUpgradeState = {
   status: DataUpgradeStatus;
   processed: number;
@@ -1145,10 +1046,8 @@ export type DataUpgradeState = {
   finishedAt: string | null;
   lastError: string | null;
 };
-
 /** The counts an item reports: preflight before, verify after. */
 export type DataUpgradeCounts = Record<string, number>;
-
 /** One `GET /api/data-upgrades` row. */
 export type DataUpgradeRow = {
   id: string;
@@ -1158,7 +1057,6 @@ export type DataUpgradeRow = {
   state: DataUpgradeState;
   preflight: DataUpgradeCounts;
 };
-
 const UPGRADE_STATUSES: readonly DataUpgradeStatus[] = [
   "pending",
   "running",
@@ -1166,7 +1064,6 @@ const UPGRADE_STATUSES: readonly DataUpgradeStatus[] = [
   "completed",
   "failed",
 ];
-
 function upgradeStatus(value: unknown): DataUpgradeStatus {
   const known = UPGRADE_STATUSES.find((status) => status === value);
   if (known === undefined) {
@@ -1174,7 +1071,6 @@ function upgradeStatus(value: unknown): DataUpgradeStatus {
   }
   return known;
 }
-
 function upgradeCounts(value: unknown, what: string): DataUpgradeCounts {
   const counts: DataUpgradeCounts = {};
   for (const [name, entry] of Object.entries(map(value, what))) {
@@ -1183,7 +1079,6 @@ function upgradeCounts(value: unknown, what: string): DataUpgradeCounts {
   }
   return counts;
 }
-
 function upgradeState(value: unknown): DataUpgradeState {
   const row = map(value, "data upgrade state");
   return {
@@ -1194,7 +1089,6 @@ function upgradeState(value: unknown): DataUpgradeState {
     lastError: maybeText(row, "lastError"),
   };
 }
-
 export async function readDataUpgrades(): Promise<DataUpgradeRow[]> {
   const body = map(await fetchJson(`${BASE}/data-upgrades`), "data upgrades response");
   return list(body.upgrades, "upgrades").map((row) => ({
@@ -1206,13 +1100,10 @@ export async function readDataUpgrades(): Promise<DataUpgradeRow[]> {
     preflight: upgradeCounts(row.preflight, "preflight"),
   }));
 }
-
 /** What one batch did: the rows it moved and whether anything is left. */
 export type UpgradeBatch = { processed: number; done: boolean };
-
 export type UpgradeStepAnswer = { state: DataUpgradeState; batch: UpgradeBatch };
 export type UpgradeVerifyAnswer = { state: DataUpgradeState; checks: DataUpgradeCounts };
-
 /** Read-only: recomputes the item's counts and writes no state. */
 export async function preflightDataUpgrade(id: string): Promise<DataUpgradeCounts> {
   const body = map(
@@ -1221,7 +1112,6 @@ export async function preflightDataUpgrade(id: string): Promise<DataUpgradeCount
   );
   return upgradeCounts(body.preflight, "preflight");
 }
-
 /** ONE batch. `done` means the walk is finished — the item stays `running`. */
 export async function stepDataUpgrade(id: string): Promise<UpgradeStepAnswer> {
   const body = map(
@@ -1234,7 +1124,6 @@ export async function stepDataUpgrade(id: string): Promise<UpgradeStepAnswer> {
     batch: { processed: num(batch, "processed"), done: bool(batch, "done") },
   };
 }
-
 /** Ends the item `completed` on all-zero checks, `failed` on any other. */
 export async function verifyDataUpgrade(id: string): Promise<UpgradeVerifyAnswer> {
   const body = map(
@@ -1243,7 +1132,6 @@ export async function verifyDataUpgrade(id: string): Promise<UpgradeVerifyAnswer
   );
   return { state: upgradeState(body.state), checks: upgradeCounts(body.checks, "checks") };
 }
-
 /** Back to `pending` from any state; migrated rows are never undone. */
 export async function resetDataUpgrade(id: string): Promise<DataUpgradeState> {
   const body = map(
@@ -1252,7 +1140,6 @@ export async function resetDataUpgrade(id: string): Promise<DataUpgradeState> {
   );
   return upgradeState(body.state);
 }
-
 /**
  * One read per screen, plus its retry/refresh and an in-place update.
  *
@@ -1262,7 +1149,6 @@ export async function resetDataUpgrade(id: string): Promise<DataUpgradeState> {
 export function useLoaded<T>(read: () => Promise<T>) {
   const [state, setState] = useState<Loaded<T>>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
-
   useEffect(() => {
     let live = true;
     setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
@@ -1278,7 +1164,6 @@ export function useLoaded<T>(read: () => Promise<T>) {
       live = false;
     };
   }, [read, attempt]);
-
   return {
     state,
     reload: () => setAttempt((count) => count + 1),

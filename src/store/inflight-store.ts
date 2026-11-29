@@ -53,19 +53,7 @@ const PAID_STATE_UNKNOWN = `EXISTS (SELECT 1 FROM review_launches l
            WHERE l.attempt_id = r.attempt_id
              AND l.state = 'launched' AND l.result_outcome IS NULL)`;
 
-/**
- * Whether this row still counts against the caps. A live lease does; so does a
- * paid state nobody can read; and so does an EXPIRED lease whose attempt is
- * activated, not revoked, and could still be doing paid work — a `persisted`
- * result may still be publishing, and an unreadable outcome is fail-closed.
- *
- * A FAILED attempt is the exception, and it is the settlement's side of the
- * bargain: its outcome is terminal (the paid step returned), the release that
- * wrote it also shortened the lease (`expireInflightStatement`), and keeping the
- * row counted would leave unrelated reviews queued behind a slot nobody will
- * release. The row itself STAYS, so a same-PR successor still has to prove the
- * container's stop before it takes the PR.
- */
+/** Whether this row still counts against the caps — see `docs/specs/architecture/review-budget.md` § Where it lives. */
 const HOLDS_CAP_SQL = `(r.expires_at > ? OR ${PAID_STATE_UNKNOWN}
           OR (r.expires_at <= ? AND EXISTS (
                 SELECT 1 FROM review_launches l

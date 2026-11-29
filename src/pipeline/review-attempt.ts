@@ -361,11 +361,6 @@ SET state = 'persisted', persisted_at_ms = ?, result_json = ?, gate_secrets_enc 
 WHERE attempt_id = ? AND state = 'launched'
 `;
 
-/**
- * The AAD the gate's credential envelope is bound to: the column it lives in
- * plus this attempt's id, so a ciphertext copied onto another attempt's row
- * fails the GCM tag (the secretbox contract).
- */
 const GATE_SECRETS_AAD = "review_launches.gate_secrets_enc";
 
 const READ_GATE_SECRETS_SQL = `SELECT gate_secrets_enc FROM review_launches WHERE attempt_id = ?`;
@@ -422,12 +417,6 @@ export async function readGateSecretsEnvelope(db: D1Like, attemptId: string): Pr
   return row?.gate_secrets_enc ?? null;
 }
 
-/**
- * The attempt's terminal NO-RESULT outcome, as one conditional statement: only
- * a `launched` row moves to `failed`, so a replay or duplicate settle changes
- * nothing. It carries `result_outcome` in the same statement (the schema
- * refuses the timestamp without it).
- */
 const RECORD_LAUNCH_FAILURE_SQL = `
 UPDATE review_launches
 SET state = 'failed', failed_at_ms = ?, result_outcome = 'failed'
@@ -1147,7 +1136,8 @@ export function parseBoundedRead(stdout: string, provesAbsence = false): ReportB
  * A marker-guarded read of a post-paid document. Every outcome other than
  * `ran` is an explicit unknown whose message NAMES the observation, so an
  * operator can tell "the slot was replaced" from "the slot stopped" — the
- * collection is fail-closed either way (QC1 F-002).
+ * collection is fail-closed either way
+ * (docs/specs/architecture/review-budget.md, "Deployment gate — the review route").
  */
 async function boundedRead(
   sandbox: ReviewSandbox,
@@ -1354,15 +1344,6 @@ async function readAppliedProvider(
   return redacted;
 }
 
-/**
- * The runner's per-(provider, model) token spend. Usage is analysis data and
- * never a gate on review correctness: an absent document means the run had
- * nothing attributable, and an unreadable, overflowing or invalid one is
- * logged once and dropped — never re-fetched, never fabricated. `null`
- * therefore means "nothing to write" for either reason. A valid document
- * must additionally carry THIS attempt's nonce: a stale document a failed
- * clear left behind is provably foreign and dropped the same way.
- */
 async function readTokenUsage(
   sandbox: ReviewSandbox,
   marker: string,
@@ -1771,12 +1752,13 @@ async function markedCommand(
 }
 
 /**
- * A prepare-phase command on the slot `provision` just declared. UNGUARDED by
- * design (D2): provision ran inside the DO's exclusive gate and is the only
- * thing that speaks for the slot's disk, so a plain exec is enough. A slot that
+ * A prepare-phase command on the slot `provision` just declared. UNGUARDED on
+ * purpose: provision ran inside the DO's exclusive gate and is the only thing
+ * that speaks for the slot's disk, so a plain exec is enough. A slot that
  * stopped since then is a TRANSIENT `ContainerNotRunningError` — the next entry
  * re-provisions from scratch, and the D1 row still proves nothing paid can be
- * lost. A read fault is an ordinary error, which the platform retries too.
+ * lost. A read fault is an ordinary error, which the platform retries too
+ * (docs/specs/architecture/review-budget.md).
  */
 async function runPreparedCommand(
   sandbox: ReviewSandbox,
@@ -1790,7 +1772,7 @@ async function runPreparedCommand(
  * A pre-paid command at the review step's own entry. The row is `provisioned`,
  * so a slot that stopped or was replaced means the attempt cannot continue —
  * but nothing was charged. `reply-lost` and `retired` stay explicit unknowns:
- * neither proves that nothing runs (§3.2, review-entry column).
+ * neither proves that nothing runs (docs/specs/architecture/review-budget.md).
  */
 async function runReviewEntryCommand(
   sandbox: ReviewSandbox,
@@ -1830,7 +1812,7 @@ async function runReviewEntryCommand(
  * The PAID exec. The marker proof precedes the exec, so every proof outcome
  * proves the paid exec was never issued: that is a confirmed no-result, not a
  * lost reply. Only `reply-lost` leaves the child possibly alive, and only
- * `deadline-spent` is a cap stop (§3.2, paid-runner column).
+ * `deadline-spent` is a cap stop (docs/specs/architecture/review-budget.md).
  */
 async function runPaidCommand(
   sandbox: ReviewSandbox,
@@ -2126,13 +2108,6 @@ export async function runReviewAttempt(input: {
   seats?: number;
   progress: ReviewAttemptProgress;
   attemptId: string;
-  /**
-   * The attempt's own attribution for its token-usage rows: `payload.targetId`
-   * and `ref.usageWorkspaceId` as the caller resolved them for THIS attempt —
-   * never a re-query that could disagree. With either absent the usage
-   * document is not read: rows that cannot be attributed to the attempt's own
-   * target are never written.
-   */
   targetId?: string;
   usageWorkspaceId?: string;
 }): Promise<ReviewAttemptExecution> {

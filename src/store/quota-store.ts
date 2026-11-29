@@ -152,10 +152,6 @@ export async function readBotMultiplier(
     .bind(botId)
     .first<{ multiplier: number }>();
   if (row === null || row === undefined) return null;
-  // The owner equality on its own: it projects one flag and compares the row's
-  // workspace with the CALLER's, so no ownership column is ever selected — the
-  // maintenance-read allowlist (`tests/store/tenant-read-face.test.ts`) keeps
-  // that true for every read of this table.
   const own = await db
     // shortcut: tenant-bypass — by the bot's own id, plus the caller's own
     // workspace; the projection is one constant flag. upgrade: same collapse —

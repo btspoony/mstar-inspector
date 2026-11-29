@@ -1,18 +1,5 @@
-/**
- * The operator's per-Bot multiplier distribution: every live Review Bot's
- * `multiplier`, grouped by value, with the Bots at each value. A price change or
- * rollback is a per-Bot `multiplier` edit, so this view answers "what is the
- * platform currently priced at, and which Bot settings would a rollback need to
- * touch?"
- *
- * The read itself lives in the App store. `tests/store/tenant-read-face.test.ts`
- * allows `review_bots` to be read only from `dashboard/apps-store.ts` plus a
- * short maintenance allowlist, and a maintenance read may not project a name or
- * an owning workspace — both of which this view needs to be useful. So this
- * module holds the operator gate and the response, nothing else.
- *
- * Read-only by construction: no write, no audit action, no key.
- */
+/** Per-Bot multiplier distribution: see
+ * `docs/specs/architecture/operator-admin-surface.md` § 3.3. */
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import type { BotMultipliersReport } from "../contracts/bot-multipliers";
 import type { DashboardD1 } from "../dashboard/users";

@@ -86,8 +86,6 @@ export function execSensitiveValues(
 }
 
 function decodedStdin(stdin: string): unknown {
-  // The runner-input write carries base64; the credential transport writes the
-  // JSON straight to the pipe. Either way the leaves are key material.
   try {
     return JSON.parse(stdin);
   } catch {

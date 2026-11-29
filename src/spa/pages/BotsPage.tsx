@@ -1,13 +1,3 @@
-/**
- * The Bots list (`/dashboard/<ref>/bots`, prototype screen 5): the front door
- * to the one bot detail page. TWO sections, not a filter — the bots this
- * workspace owns and the ones other workspaces share with it — and the create
- * action sits in the owned section's header, for a manager only.
- *
- * Credits render via `formatCredits` at the list payload's own rate; the route
- * omits `rp_per_credit` when the operator profile is unreadable, and the ADR
- * fallback (1 Credit = 1,000 RP) covers that case.
- */
 import { useCallback, useEffect, useState } from "react";
 import {
   Button,
@@ -36,18 +26,15 @@ import { canCreateAppFor, loadUsableBots } from "./AppsPage";
 import { effectiveMultiplier, usageCeilingCell } from "./credits";
 import type { UsableBotRow, UsableBotsPayload } from "./data";
 import { PageNotice } from "./PageNotice";
-
 export type BotsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: UsableBotsPayload }
   | { kind: "error"; message: string };
-
 export function BotsPage({ boot }: { boot: SpaBoot }) {
   const { locale } = boot;
   const base = apiBase();
   const [state, setState] = useState<BotsReadState>({ kind: "loading" });
   const canCreate = canCreateAppFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
-
   const load = useCallback(async (): Promise<void> => {
     setState({ kind: "loading" });
     try {
@@ -59,11 +46,9 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
       });
     }
   }, [base, locale]);
-
   useEffect(() => {
     void load();
   }, [load]);
-
   return (
     <BotsView
       locale={locale}
@@ -75,7 +60,6 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
     />
   );
 }
-
 export function BotsView({
   locale,
   base,
@@ -110,8 +94,6 @@ export function BotsView({
     </div>
   );
 }
-
-/** The two sections: owned first (where the create action lives), then shared. */
 function BotsSections({
   locale,
   base,
@@ -176,12 +158,6 @@ function BotsSections({
     </>
   );
 }
-
-/**
- * One row face: the name links to the bot's detail page, the description rides
- * the muted second line, and an archived bot keeps its row — muted, with the
- * 已归档 pill instead of the sharing state.
- */
 function botColumns(
   locale: SpaBoot["locale"],
   base: string,
@@ -232,9 +208,6 @@ function botColumns(
       align: "right",
       cell: (bot) => (
         <span className="text-muted-foreground tabular-nums">
-          {/* The BOT's enforced ceiling — an override for this workspace else
-              its default — never the workspace's plan allowance. F10: an
-              unknown ceiling is an error, never "no ceiling". */}
           {usageCeilingCell(locale, { used_rp: bot.month_used_rp }, {
             owned: bot.owned,
             quotaError: payload.quota_error === true,
@@ -246,7 +219,6 @@ function botColumns(
     },
   ];
 }
-
 /** 创建机器人: name required, description optional; a 201 reloads the list. */
 export function CreateBotDialog({
   locale,
@@ -262,7 +234,6 @@ export function CreateBotDialog({
   const [description, setDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
   function handleOpenChange(next: boolean): void {
     if (busy) return;
     setError(null);
@@ -272,7 +243,6 @@ export function CreateBotDialog({
     }
     setOpen(next);
   }
-
   async function onCreate(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busy) return;
@@ -303,7 +273,6 @@ export function CreateBotDialog({
       setBusy(false);
     }
   }
-
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>

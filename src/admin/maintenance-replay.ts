@@ -18,8 +18,8 @@
  *
  * shortcut: queue send and D1 sent-stamp cannot commit atomically; recovery can
  * resend after a crash or concurrent sweep, with existing D1/PR guards
- * preventing a second completed review. upgrade: only if exactly-once enqueue
- * becomes a confirmed requirement.
+ * preventing a second completed review.
+ * upgrade: only if exactly-once enqueue becomes a confirmed requirement.
  */
 import type { Queue } from "@cloudflare/workers-types";
 import { MAINTENANCE_DEFERRED_STAGE } from "../contracts/failure-stages";
@@ -87,9 +87,6 @@ export function maintenanceReplayPayload(
     head_sha: null,
     action: "maintenance_replay",
     triggered_by: "pull_request",
-    // In this release the executing bot equals the App the target binds: the
-    // split created exactly one bot per App under the same id, so both botRef
-    // names carry the same value for every migrated row.
     botRef: { appId: target.appId, botId: target.appId },
     targetId: target.targetId,
   };
@@ -171,12 +168,6 @@ export async function requestMaintenanceReplay(
   const maintenance = await getMaintenanceMode(db);
   if (maintenance.unreadable) return { kind: "refused", error: "maintenance_unreadable", status: 503 };
   if (maintenance.enabled) return { kind: "refused", error: "maintenance_active", status: 409 };
-  // A send while reviews are halted would land in `settleHaltedBatch` and be
-  // acked without running — the stamp would then claim a replay that never
-  // happened. A NEW request refuses BEFORE any stamp so it stays eligible
-  // (the stamp's `requested` write would also mint a second send attempt); a
-  // row already stamped — e.g. a halt-spent deferral — still answers `repeat`
-  // above and its send waits on the sweep's own run-state gate.
   const run = await reviewRunState(db);
   if (run.state !== "running") {
     return { kind: "refused", error: "reviews_not_running", status: 409 };

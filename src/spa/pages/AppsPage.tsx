@@ -1,20 +1,3 @@
-/**
- * The Apps page (D6/D8/D22/D25): ONE list surface split into two
- * URL-addressable tabs.
- *
- * - `installed` — Apps this workspace holds an INSTALL STATE for (D43), plus one
- *   "Waiting to be bound" row per pending physical installation. Membership is
- *   the state, never a target or a physical installation: those are what the
- *   state is an aggregate over.
- * - `created` — the Apps the workspace owns, installed or not.
- *
- * Bots have their OWN directory (`/bots`); the legacy `?tab=bots` spelling
- * answers a redirect there, and this page never fetches or renders a bot list.
- *
- * The tab rides `?tab=`; only the tab equal to the REAL default is omitted, an
- * unknown value is corrected once the payload lands, and tab changes push
- * history entries so Back/Forward walk them.
- */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
@@ -64,7 +47,6 @@ import { GitHubMark } from "./LoginPage";
 import { postInstallationBind } from "./SettingsPage";
 import { legacyBotsTabRedirect } from "../routes";
 import { apiBase } from "../workspace-base";
-
 /**
  * Create eligibility for the workspace the PATH addresses, recomputed per
  * render — the once-injected `boot.canCreateApp` snapshot goes stale on the
@@ -81,7 +63,6 @@ export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boo
   const membership = boot.memberships?.find((m) => m.id === addressedRef || m.slug === addressedRef);
   return membership === undefined ? boot.canCreateApp !== false : membership.role !== "member";
 }
-
 /**
  * One Apps list read under the given base. The base is a parameter, not
  * `apiBase()` inside, so the caller decides which workspace is read — the
@@ -90,21 +71,15 @@ export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boo
 export async function loadApps(base: string): Promise<AppsPayload | null> {
   return parseApps(await fetchJson(`${base}/api/apps`));
 }
-
 /** One "Bots I can use" read — the server already serves the D18 ordering. */
 export async function loadUsableBots(base: string): Promise<UsableBotsPayload> {
   const parsed = parseUsableBots(await fetchJson(`${base}/api/review-bots`));
   if (parsed === null) throw new Error("unreadable bot list");
   return parsed;
 }
-
 export type AppsTab = "installed" | "created";
-
 const APP_TABS: readonly AppsTab[] = ["installed", "created"];
-
-/** The empty eligibility set: the installed-and-pending empty state. */
 const NO_INSTALLED_APPS: ReadonlySet<string> = new Set();
-
 /**
  * The eligibility set both shared-App choosers filter with: the local ids of
  * the Apps this workspace already installed (an install-state row's `bot_id` is
@@ -113,7 +88,6 @@ const NO_INSTALLED_APPS: ReadonlySet<string> = new Set();
 export function installedAppIdsOf(installed: readonly { bot_id?: string }[]): ReadonlySet<string> {
   return new Set(installed.map((app) => app.bot_id).filter((id): id is string => id !== undefined));
 }
-
 /**
  * F1/D8: an App is INSTALLED when this workspace holds an installation
  * relation to it — a live target, or a bound physical installation. Ownership
@@ -122,29 +96,16 @@ export function installedAppIdsOf(installed: readonly { bot_id?: string }[]): Re
 export function installedAppsOf(payload: AppsPayload): AppsPayload["apps"] {
   return payload.apps.filter((app) => app.installed === true);
 }
-
 /** The tab the URL names; the route's default is 已安装的应用. */
 export function appsTabOf(search: string): AppsTab {
   const value = new URLSearchParams(search).get("tab");
   if (value === "installed" || value === "created") return value;
   return "installed";
 }
-
 /** F2: the real default is omitted; every other tab is spelled out. */
 export function appsTabQuery(tab: AppsTab, defaultTab: AppsTab): string {
   return tab === defaultTab ? "" : `?tab=${tab}`;
 }
-
-/**
- * One 本月已用 figure in Credits (ADR: RP never renders). The ceiling state
- * rides the same string: 不限（自有机器人）for an all-own chain, 不限 for a
- * known-unlimited plan, `已用 / 上限` otherwise. An unknown ceiling is the
- * error marker, never "no ceiling" (F10).
- *
- * `rpPerCredit` is the payload's own rate. The 1,000 fallback inside
- * {@link formatCredits} applies ONLY when the profile was unreadable and the
- * server omitted the field — never because this surface forgot to pass it.
- */
 function monthSpendCell(
   locale: SpaBoot["locale"],
   month: { used_rp: number; owned: boolean; multiplier: number | null } | null,
@@ -156,27 +117,20 @@ function monthSpendCell(
   const figure = month.owned
     ? usageCeilingCell(locale, month, { owned: true, quotaError: false, ceilingRp: null, rpPerCredit })
     : usageCeilingCell(locale, month, { owned: false, quotaError, ceilingRp: planRp, rpPerCredit });
-  // `multiplier: null` = the chain's factor is outside the double range, so no
-  // price can be derived from it. The recorded spend stays (it is history); the
-  // marker says why the figure is not a forecast.
   return month.multiplier === null
     ? `${figure} · ${t(locale, "apps.chain.factorUnavailable")}`
     : figure;
 }
-
 /** The list's pending-bind flow, threaded from the stateful page. */
 export type PendingBindFlow = {
   binding: boolean;
   failed: boolean;
   onBind: (row: PendingBindRow) => void;
 };
-
 export type AppsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: AppsPayload }
   | { kind: "error"; message: string };
-
-
 export function AppsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const [apps, setApps] = useState<AppsReadState>({ kind: "loading" });
@@ -187,7 +141,6 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     boot.workspaceRequired === true
       ? t(locale, "apps.createUnavailable.workspace")
       : t(locale, "apps.createUnavailable.role");
-
   const load = useCallback(async (): Promise<void> => {
     setApps({ kind: "loading" });
     try {
@@ -204,14 +157,9 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       });
     }
   }, [base, locale]);
-
   useEffect(() => {
     void load();
   }, [load]);
-
-  // The pending row's bind action — the SAME flow the App detail's install
-  // block runs ({@link postInstallationBind}): POST the bind, follow the
-  // authorize redirect when GitHub must verify the installer, else reload.
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
   const bindPendingInstallation = useCallback(
@@ -231,19 +179,9 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     },
     [base, load],
   );
-
-  // The route's default is 已安装的应用 whatever the payload holds: the empty
-  // state carries the browse-shared-App entry, and creating has its own
-  // header action, so neither needs to be the landing tab.
   const defaultTab: AppsTab = "installed";
-
-  // F2: an unknown / stale `?tab=` resolves to the default once the payload
-  // lands, and the URL is corrected to the canonical (default-omitted)
-  // spelling. A known tab is the reader's choice — kept.
   useEffect(() => {
     if (apps.kind !== "ok") return;
-    // A legacy `?tab=bots` address is the bot directory's, not this page's:
-    // correcting it here would strip the spelling the redirect reads.
     if (legacyBotsTabRedirect(window.location.pathname, window.location.search) !== null) return;
     const raw = new URLSearchParams(window.location.search).get("tab");
     if (raw !== null && APP_TABS.includes(raw as AppsTab)) {
@@ -255,13 +193,8 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       window.history.replaceState(null, "", window.location.pathname);
     }
   }, [apps.kind]);
-
   useEffect(() => {
     const onPop = () => {
-      // A history entry carrying the legacy `?tab=bots` spelling goes to the
-      // bot directory from the HANDLER, not from render: the parsed tab need
-      // not change (it can equal the current one), so a state-driven effect
-      // would never run and the retired list would render under it.
       const legacy = legacyBotsTabRedirect(window.location.pathname, window.location.search);
       if (legacy !== null) {
         window.location.replace(legacy);
@@ -272,24 +205,16 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
-
-  // A legacy `?tab=bots` bookmark is the bot directory now: replace the entry
-  // and never render the list under it. The effect is unconditional — the
-  // hook order never depends on the URL.
   const legacyBots = legacyBotsTabRedirect(window.location.pathname, window.location.search);
   useEffect(() => {
     if (legacyBots !== null) window.location.replace(legacyBots);
   }, [legacyBots]);
-
   if (legacyBots !== null || apps.kind === "loading") {
     return <PageSkeleton locale={locale} kind="table" />;
   }
-
   function onTabChange(next: string): void {
     if (!APP_TABS.includes(next as AppsTab)) return;
     const target = next as AppsTab;
-    // F2: tab changes are HISTORY entries, so Back/Forward walk them; only the
-    // real default stays out of the URL.
     window.history.pushState(
       null,
       "",
@@ -297,7 +222,6 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     );
     setTab(target);
   }
-
   return (
     <AppsView
       locale={locale}
@@ -315,7 +239,6 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     />
   );
 }
-
 /**
  * The loaded face of the Apps page, split out of the stateful page so the
  * rendered markup — the Create action included — is assertable without a DOM
@@ -334,18 +257,14 @@ export function AppsView({
   pendingBind,
 }: {
   locale: SpaBoot["locale"];
-  /** Static-SSR form: a loaded face plus its payload. */
   state?: "ok" | "error";
   payload?: AppsPayload | null;
-  /** Mounted form: the page's own read states, which distinguish loading from
-   * a failed read from an empty result (F3). */
   apps?: AppsReadState;
   canCreate: boolean;
   unavailableReason: string;
   tab?: AppsTab;
   onTabChange?: (tab: string) => void;
   onRetry: () => void;
-  /** The pending rows' bind flow; absent in static renders. */
   pendingBind?: PendingBindFlow;
 }) {
   const appsState: AppsReadState =
@@ -355,23 +274,16 @@ export function AppsView({
   const ownedApps = loaded?.apps.filter((app) => app.owned !== false) ?? [];
   const hasCreated = ownedApps.length > 0;
   const activeTab: AppsTab = tab ?? "installed";
-  // Apps this workspace already installed are never offered for install again.
   const installedAppIds: ReadonlySet<string> = installedAppIdsOf(installed);
   const createAction = (
     <CreateAppChooser
       locale={locale}
       canCreate={canCreate}
       reason={unavailableReason}
-      /* F9: the chooser's ONE source is `shared_apps` — scope-filtered GitHub
-         Apps. `shared_bots` is the bot face (review-usage) and no App chooser
-         may read it. */
       sharedApps={loaded?.shared_apps ?? []}
       installedAppIds={installedAppIds}
     />
   );
-
-  // The ADR bans a 24h rejection figure on every surface — the band carries
-  // the three remaining payload-proved facts.
   const metrics: Metric[] = loaded
     ? [
         { key: t(locale, "apps.metricApps"), value: loaded.apps.length },
@@ -385,7 +297,6 @@ export function AppsView({
         },
       ]
     : [];
-
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -395,8 +306,6 @@ export function AppsView({
         metrics={<MetricBand metrics={metrics} />}
       />
       {appsState.kind === "error" ? (
-        // F3: a read failure is an error carrying the server message plus a
-        // retry — never an empty list.
         <ErrorState locale={locale} message={appsState.message} onRetry={onRetry} />
       ) : null}
       {appsState.kind === "ok" && loaded ? (
@@ -422,8 +331,6 @@ export function AppsView({
             {hasCreated ? (
               <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
             ) : (
-              // The header carries the ONE create control; the guidance only
-              // explains it.
               <EmptyState
                 icon={<GitHubMark />}
                 title={t(locale, "apps.emptyTitle")}
@@ -436,16 +343,6 @@ export function AppsView({
     </div>
   );
 }
-
-/**
- * F1/F9: the installed tab — ONLY Apps this workspace holds an installation
- * relation to. A pending physical installation renders INSIDE its App's row
- * (never a detached list under the table): the account, the 等待绑定 state and
- * the bind action. A pending row whose App has no installed row yet (a shared
- * App installed on GitHub but never bound) gets its own row in the same
- * table, named by the server-joined App name (F16). The empty state carries
- * only the shared-App browse action: the create control lives in the header.
- */
 function InstalledTab({
   locale,
   payload,
@@ -470,12 +367,6 @@ function InstalledTab({
         description={t(locale, "apps.installed.emptyDescription")}
         action={
           canCreate ? (
-            // F9: browsing shared Apps opens the shared-APP chooser, whose
-            // cards are GitHub Apps selected by `scope = 'shared'`. The Bots
-            // tab lists bots, which is a different surface. The create control
-            // itself lives in the page header only — one entry per state. This
-            // branch renders only with nothing installed, so the chooser's ONE
-            // eligibility rule excludes nothing.
             <SharedAppsDialog
               locale={locale}
               sharedApps={payload.shared_apps ?? []}
@@ -498,16 +389,9 @@ function InstalledTab({
     />
   );
 }
-
-/**
- * One table row of the installed tab: an installed App, or ONE App's group of
- * pending installations that has no installed row yet.
- */
 type InstalledRow =
   | { kind: "app"; app: AppsPayload["apps"][number]; pending: PendingBindRow[] }
   | { kind: "pending"; appName: string; appGithubAppId: number; pending: PendingBindRow[] };
-
-/** Group pending rows by App, preserving the server's own row order. */
 function groupPendingByApp(pending: readonly PendingBindRow[]): InstalledRow[] {
   const groups = new Map<number, InstalledRow & { kind: "pending" }>();
   for (const row of pending) {
@@ -525,7 +409,6 @@ function groupPendingByApp(pending: readonly PendingBindRow[]): InstalledRow[] {
   }
   return [...groups.values()];
 }
-
 function InstalledTable({
   locale,
   payload,
@@ -550,8 +433,6 @@ function InstalledTable({
       app,
       pending: pending.filter((row) => row.app_github_app_id === app.github_app_id),
     })),
-    // An orphan pending App is ONE row however many installations it has: the
-    // row is the App, and the installations are what it carries.
     ...groupPendingByApp(pending.filter((row) => !installedIds.has(row.app_github_app_id))),
   ];
   const dash = <span className="text-muted-foreground">{t(locale, "bots.monthNone")}</span>;
@@ -604,7 +485,6 @@ function InstalledTable({
           dash
         ) : (
           <span className="text-muted-foreground tabular-nums">
-            {/* F1: no chain mounted means nothing is metered — a dash, never 0. */}
             {monthSpendCell(locale, row.app.month ?? null, quotaError, planRp, payload.rp_per_credit)}
           </span>
         ),
@@ -633,13 +513,6 @@ function InstalledTable({
     </div>
   );
 }
-
-/**
- * One pending installation attached to its App's row: the account GitHub
- * reported (or the unknown-account stand-in), the 等待绑定 state, and — only
- * where the server says this caller may bind — the action that starts the
- * authorize flow.
- */
 function PendingInstallationLine({
   locale,
   pending,
@@ -667,8 +540,6 @@ function PendingInstallationLine({
           size="sm"
           disabled={pendingBind?.binding === true}
           onClick={(event) => {
-            // The row around this control opens the App detail; a bind click must
-            // start the authorize flow, not navigate away while it is in flight.
             event.stopPropagation();
             pendingBind?.onBind(pending);
           }}
@@ -679,7 +550,6 @@ function PendingInstallationLine({
     </span>
   );
 }
-
 /**
  * The ONE eligibility rule both shared-App entrypoints apply: an App this
  * workspace already installed is never offered for install again — no card, no
@@ -691,7 +561,6 @@ export function choosableSharedApps(
 ): SharedAppCard[] {
   return sharedApps.filter((app) => !installedAppIds.has(app.id));
 }
-
 /**
  * F9: the ONE shared-App card list (D22) — the App's own name, description,
  * owner and capability summary plus a GitHub Install action that opens in a
@@ -707,7 +576,6 @@ export function SharedAppCardList({
 }: {
   locale: SpaBoot["locale"];
   apps: readonly SharedAppCard[];
-  /** The copy a chooser states when its eligibility rule leaves nothing. */
   emptyCopy: string;
 }) {
   if (apps.length === 0) return <p className="text-sm text-muted-foreground">{emptyCopy}</p>;
@@ -747,7 +615,6 @@ export function SharedAppCardList({
     </ul>
   );
 }
-
 /**
  * F9: the installed empty state's browse-shared chooser. Same card list and
  * same eligibility rule as the header's create dialog; this branch renders only
@@ -761,7 +628,6 @@ export function SharedAppsDialog({
 }: {
   locale: SpaBoot["locale"];
   sharedApps: SharedAppCard[];
-  /** Local ids of the Apps this workspace already installed. */
   installedAppIds: ReadonlySet<string>;
   trigger: ReactNode;
 }) {
@@ -787,15 +653,6 @@ export function SharedAppsDialog({
     </Dialog>
   );
 }
-
-
-/**
- * The ONE create action (ADR + prototype): the dialog is titled 创建 GitHub App
- * and its primary action is the manifest `POST {base}/manifest/start`; 使用平台
- * 共享的 App is the secondary path below it. An App this workspace already
- * installed is never offered for install again — no install action, no
- * bind-after-install hint.
- */
 function CreateAppChooser({
   locale,
   canCreate,
@@ -807,7 +664,6 @@ function CreateAppChooser({
   canCreate: boolean;
   reason: string;
   sharedApps: SharedAppCard[];
-  /** Local ids of the Apps this workspace already installed. */
   installedAppIds: ReadonlySet<string>;
 }) {
   return (
@@ -843,7 +699,6 @@ function CreateAppChooser({
     </div>
   );
 }
-
 /**
  * One App row — exported so its links are asserted on rendered markup.
  * `detailSegment` picks the surface a row opens: the App detail (`apps`) on
@@ -858,13 +713,10 @@ export function AppsList({
   locale: SpaBoot["locale"];
   payload: AppsPayload;
   detailSegment?: "apps" | "targets";
-  /** The list the reader came from — recorded on the detail link so the App
-   * detail opens the matching face (ADR: two origins, two faces). */
   origin?: "installed" | "created";
 }) {
   const hrefOf = (appId: number): string =>
     `${apiBase()}/${detailSegment}/${appId}${origin === undefined ? "" : `?from=${origin}`}`;
-
   const columns: DataTableColumn<AppsPayload["apps"][number]>[] = [
     {
       header: t(locale, "apps.tableName"),
@@ -902,7 +754,6 @@ export function AppsList({
       header: t(locale, "apps.tableHealth"),
       cell: (app) => {
         const latest = app.health.latest;
-        // The ADR bans a 24h rejection figure on every list.
         return (
           <span className="text-muted-foreground tabular-nums">
             {latest
@@ -918,7 +769,6 @@ export function AppsList({
       cell: (app) => <span className="text-muted-foreground">{app.created_by}</span>,
     },
   ];
-
   return (
     <DataTable
       columns={columns}
