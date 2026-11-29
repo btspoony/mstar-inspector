@@ -5,9 +5,22 @@ last_updated: 2026-11-14
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: shell accessibility & document metadata
-tags: [a11y, wcag, lang, document-title, landmark, skip-link, focus, strictmode, spa]
-related_components: [src/worker/document-locale.ts, src/spa/document-title.ts, src/spa/Layout.tsx, src/spa/components/AppSidebar.tsx, src/worker/spa-dispatch.ts, src/admin/index.ts]
+tags:
+  - a11y
+  - wcag
+  - lang
+  - document-title
+  - landmark
+  - skip-link
+  - focus
+  - strictmode
+related_components:
+  - src/worker/document-locale.ts
+  - src/spa/document-title.ts
+  - src/spa/Layout.tsx
+  - src/spa/components/AppSidebar.tsx
+  - src/worker/spa-dispatch.ts
+  - src/admin/index.ts
 applies_when:
   - serving a locale-dependent SPA shell from a Worker
   - adding or auditing landmarks, skip links, or focus management in the dashboard shell

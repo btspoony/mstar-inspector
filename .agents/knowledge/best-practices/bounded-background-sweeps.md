@@ -1,9 +1,19 @@
 ---
-title: Bounded background sweeps
-type: best-practice
-status: active
+module: background sweeps
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - d1
+  - cron
+  - sweep
+  - indexes
+  - performance
+applies_when:
+  - a cron job sweeps a growing backlog
+  - a sweep must stay bounded in cost and fair to old rows
 last_updated: 2026-10-26
-tags: [d1, cron, sweep, performance]
 ---
 
 # Bounded background sweeps

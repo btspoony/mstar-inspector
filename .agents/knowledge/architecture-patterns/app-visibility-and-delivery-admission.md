@@ -8,7 +8,13 @@ applies_when:
   - deciding whether a GitHub App is public or private
   - adding delivery admission rules to a webhook handler
   - choosing fail-open or fail-closed for a store read on the delivery path
-tags: [github-apps, webhook, allowlist, visibility, fail-closed, admission]
+tags:
+  - github-apps
+  - webhook
+  - allowlist
+  - visibility
+  - fail-closed
+  - admission
 ---
 
 # App visibility and delivery admission

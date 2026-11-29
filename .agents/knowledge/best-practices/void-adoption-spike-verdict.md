@@ -5,9 +5,16 @@ last_updated: 2026-09-02
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: void foundation spike
-tags: [void, vite, migration-assessment, cloudflare-workers, spike]
-related_components: [wrangler.jsonc, queues, sandbox-image]
+tags:
+  - void
+  - vite
+  - migration-assessment
+  - cloudflare-workers
+  - spike
+related_components:
+  - wrangler.jsonc
+  - queues
+  - sandbox-image
 applies_when:
   - evaluating Void (voidzero) adoption for an existing bare-wrangler Worker
   - deciding build-chain adoption without platform migration

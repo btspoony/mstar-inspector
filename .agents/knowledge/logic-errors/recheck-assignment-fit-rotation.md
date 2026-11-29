@@ -3,9 +3,8 @@ module: review-pipeline
 date: 2026-11-14
 last_updated: 2026-11-14
 problem_type: logic_error
-category: best-practices
+category: logic-errors
 severity: high
-plan_id: recheck-adaptive-fit
 symptoms:
   - "review_failures records stage=recheck with 'skipped: budget (config): ... need at least 66k-75k bytes, the budget is 65536' on every round of a long-lived PR"
   - "Addresses findings from earlier rounds never resolve their GitHub conversations; D1 review_threads stays resolution_state='pending' with verified_json NULL"

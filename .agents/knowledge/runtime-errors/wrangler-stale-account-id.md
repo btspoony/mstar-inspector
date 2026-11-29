@@ -5,11 +5,16 @@ last_updated: 2026-09-01
 problem_type: runtime_error
 category: runtime-errors
 severity: medium
+symptoms:
+  - '`wrangler d1 execute --remote` and any other account-scoped wrangler call fail with APIError 7403 "The given account is not valid or is not authorized to access this service"'
+  - the error appears only on machines or shells where `CLOUDFLARE_ACCOUNT_ID` is exported, while the same token succeeds from other machines
+  - the `accountTag` named in the error belongs to an account that does not own the Worker/D1, a value left stale by an account migration or re-org
+root_cause: Wrangler prefers an explicit `CLOUDFLARE_ACCOUNT_ID` over token-derived account resolution, so a stale exported value makes every account-scoped API call fail with 7403 even though the token itself is valid.
+resolution_type: environment_setup
 applies_when:
   - "wrangler (d1 execute / deploy / secret) fails with Cloudflare API error 7403 'The given account is not valid or is not authorized'"
   - "Cloudflare operations work for one teammate/machine but fail from another checkout"
   - "Auditing which Cloudflare account a Worker/D1 actually lives in before deploy"
-topic: legacy webhook retirement
 tags:
   - cloudflare
   - wrangler

@@ -1,3 +1,20 @@
+---
+module: review attempt lifecycle
+date: 2026-11-21
+problem_type: best_practice
+category: best-practices
+severity: high
+tags:
+  - attempt-lifecycle
+  - d1
+  - state-machine
+  - idempotency
+  - evidence
+applies_when:
+  - designing the lifecycle of a paid, unobservable process
+  - a decision currently rests on a counter, a timeout, an error class or a local flag
+---
+
 # Inference is not evidence: designing attempt lifecycles around durable facts
 
 **Problem class:** a pipeline that must decide *what happened to a paid, unobservable process* — collect its result, destroy its container, release its capacity, settle its Check — keeps reaching for something cheap and available: a counter, a timestamp, a timeout, an error class, a local variable. Each of those is a guess dressed as an observation, and every one of them produced a defect that survived multiple review rounds.

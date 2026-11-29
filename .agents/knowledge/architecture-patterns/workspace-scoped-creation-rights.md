@@ -2,7 +2,7 @@
 module: dashboard tenant routing and App creation
 date: 2026-10-22
 problem_type: architecture_pattern
-category: best-practices
+category: architecture-patterns
 severity: high
 applies_when:
   - an authorization or routing rule is expressed in terms of "the deployment's workspace"

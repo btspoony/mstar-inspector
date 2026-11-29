@@ -5,9 +5,23 @@ last_updated: 2026-11-15
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: app detail ops & providers
-tags: [provider-catalog, ai-sdk, models-dev, omp-providers, workers-ai, custom-providers, byok, zero-runtime-network, provider-verify, validation-only, multi-key-pools]
-related_components: [src/pipeline/provider-catalog.ts, scripts/generate-provider-catalog.ts, scripts/provider-catalog/generated/omp-provider-verify.json, src/dashboard/provider-verify.ts, src/dashboard/app-config-store.ts, src/dashboard/index.ts, src/contracts/provider-catalog.generated.ts]
+tags:
+  - provider-catalog
+  - ai-sdk
+  - models-dev
+  - workers-ai
+  - custom-providers
+  - byok
+  - provider-verify
+  - multi-key-pools
+related_components:
+  - src/pipeline/provider-catalog.ts
+  - scripts/generate-provider-catalog.ts
+  - scripts/provider-catalog/generated/omp-provider-verify.json
+  - src/dashboard/provider-verify.ts
+  - src/dashboard/app-config-store.ts
+  - src/dashboard/index.ts
+  - src/contracts/provider-catalog.generated.ts
 ---
 
 # Sourcing the provider catalog from models.dev (ai-sdk ecosystem) with a template tier

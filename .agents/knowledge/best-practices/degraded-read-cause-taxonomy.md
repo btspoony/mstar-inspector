@@ -1,3 +1,20 @@
+---
+module: dashboard runtime-config reads
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - dashboard
+  - degraded-read
+  - error-handling
+  - migrations
+  - i18n
+applies_when:
+  - a read can fail for several distinct reasons
+  - the page must offer a repair specific to the cause
+---
+
 # Degraded-read cause taxonomy
 
 **Area:** dashboard reads · `src/dashboard/runtime-config-store.ts` · commit page

@@ -1,3 +1,19 @@
+---
+module: review Check status reads
+date: 2026-11-26
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - ci
+  - github-checks
+  - status-rollup
+  - debugging
+applies_when:
+  - deciding whether a pull request check currently passes
+  - attributing a recorded review failure to a cause
+---
+
 # Read CI status from the pull request's rollup, never from a commit's check-runs
 
 ## The mistake this prevents

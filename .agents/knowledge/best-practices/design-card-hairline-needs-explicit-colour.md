@@ -1,3 +1,20 @@
+---
+module: design system card surfaces
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - design-system
+  - tailwind
+  - cards
+  - borders
+  - tokens
+applies_when:
+  - adding or editing a card-like surface component
+  - reviewing a surface whose only border class sets a width
+---
+
 # Card borders need an explicit colour
 
 **Category**: best-practices · **Tags**: design-system, tailwind, preflight, cards

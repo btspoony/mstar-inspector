@@ -1,3 +1,19 @@
+---
+module: review orchestrator
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - review
+  - time-budget
+  - seat-fan-out
+  - deadlines
+applies_when:
+  - a review fans read-only seats out under a wall-clock budget
+  - a limit stop must not fail the review
+---
+
 # Review-seat time budgets: one shared clock, evidence-based cap classification
 
 **Scope:** any review orchestrator that fans out read-only seats (plus, for a deep tier, one parent session that dispatches its own seats) and wants them to converge inside a wall-clock budget — without ever failing the review because a limit fired.

@@ -1,9 +1,19 @@
 ---
-title: Assertion migration equivalence
-type: best-practice
-status: active
+module: test suite
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - testing
+  - refactor
+  - review
+  - assertions
+  - test-coverage
+applies_when:
+  - replacing a source-string pin with a rendered assertion
+  - reviewing a test-suite migration
 last_updated: 2026-10-26
-tags: [testing, refactor, review]
 ---
 
 # Assertion migration equivalence

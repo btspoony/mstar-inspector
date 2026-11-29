@@ -1,3 +1,19 @@
+---
+module: check reconcile
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: high
+tags:
+  - d1
+  - check-reconcile
+  - claiming
+  - batch-fairness
+applies_when:
+  - changing the order of the lifecycle gate and the wait path
+  - moving a row's next due time
+---
+
 # Review-wait ownership and batch fairness
 
 **Area:** review pipeline · Check recovery · `src/worker/check-reconcile.ts`

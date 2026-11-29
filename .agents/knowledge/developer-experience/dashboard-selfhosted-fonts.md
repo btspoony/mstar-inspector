@@ -2,9 +2,8 @@
 module: spa / self-hosted brand typeface pipeline
 date: 2026-09-10
 problem_type: developer_experience
-category: best-practices
+category: developer-experience
 severity: low
-topic: design language v2
 tags:
   - fonts
   - geist
@@ -12,9 +11,7 @@ tags:
   - unicode-range
   - font-display
   - budget-pin
-title: "Dashboard self-hosted brand typeface: vite module graph + zh exclusion + budget/provenance pins"
 last_updated: 2026-09-10
-source: design language v2
 ---
 
 # Dashboard 自托管品牌字体管线（设计语言 v2 落地契约）

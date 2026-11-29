@@ -1,9 +1,19 @@
 ---
-title: SPA test DOM install: warm is not install
-type: best-practice
-status: active
+module: SPA test harness
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - testing
+  - spa
+  - react
+  - happy-dom
+  - preload
+applies_when:
+  - a test suite needs a DOM before mounting React
+  - test correctness depends on file evaluation order
 last_updated: 2026-10-26
-tags: [testing, spa, happy-dom, react]
 ---
 
 # SPA test DOM install: warm is not install

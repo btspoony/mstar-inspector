@@ -4,9 +4,19 @@ date: 2026-08-30
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: dashboard per-role models
-tags: [omp, settings, model-roles, agent-overrides, sdk, dead-surfaces, per-role]
-related_components: [runtime-omp, runner, consumer, deep-seats]
+tags:
+  - omp
+  - settings
+  - model-roles
+  - agent-overrides
+  - sdk
+  - dead-surfaces
+  - per-role
+related_components:
+  - runtime-omp
+  - runner
+  - consumer
+  - deep-seats
 ---
 
 # omp runner per-role models: live surfaces vs dead surfaces (pinned SDK 18.0.4)

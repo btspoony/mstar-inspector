@@ -1,3 +1,19 @@
+---
+module: test suite
+date: 2026-11-10
+problem_type: best_practice
+category: best-practices
+severity: medium
+tags:
+  - testing
+  - ci
+  - version-pins
+  - dependabot
+applies_when:
+  - writing an assertion about a dependency or document version
+  - a routine dependency bump reddens CI
+---
+
 # Test assertions must not pin dependency versions or file versions
 
 **Category**: best-practices · **Tags**: testing, ci, dependabot, version-pins
