@@ -32,6 +32,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { fetchJson, ApiError, postJson } from "../api";
 import type { SpaBoot } from "../boot";
+import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
@@ -56,6 +57,7 @@ import {
   type PendingInstallation,
   type ReadScope,
   type RepositoryAppOption,
+  type ResolvedDefaultAppPayload,
   type TargetDetailTab,
   type TargetListRow,
 } from "./data";
@@ -103,7 +105,9 @@ export async function loadTargets(base: string): Promise<TargetListRow[] | null>
   return parseTargets(await fetchJson(`${base}/api/targets`));
 }
 /** The App list the dialog's select is built from — the same `GET /api/apps` face. */
-export async function loadRepositoryApps(base: string): Promise<RepositoryAppOption[] | null> {
+export async function loadRepositoryApps(
+  base: string,
+): Promise<{ apps: RepositoryAppOption[]; defaultApp: ResolvedDefaultAppPayload | null } | null> {
   const payload = await fetchJson(`${base}/api/apps`);
   if (typeof payload !== "object" || payload === null) return null;
   const apps = (payload as { apps?: unknown }).apps;
@@ -126,7 +130,31 @@ export async function loadRepositoryApps(base: string): Promise<RepositoryAppOpt
       slug: typeof row.github_slug === "string" && row.github_slug !== "" ? row.github_slug : null,
     });
   }
-  return options;
+  return { apps: options, defaultApp: readDefaultApp((payload as { default_app?: unknown }).default_app) };
+}
+
+/**
+ * The `default_app` block as this dialog needs it — the narrow read the plan
+ * assigns to this loader instead of `parseApps`. An absent or unreadable block
+ * reads as "no resolved default": the dialog then renders as before and the
+ * server refusal is what holds the Free rule.
+ */
+function readDefaultApp(value: unknown): ResolvedDefaultAppPayload | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (!("bot_id" in value) || !("github_app_id" in value) || !("platform_app" in value)) return null;
+  const { bot_id: botId, github_app_id: githubAppId, platform_app: platform } = value;
+  if (botId !== null && typeof botId !== "string") return null;
+  if (githubAppId !== null && typeof githubAppId !== "number") return null;
+  let block: ResolvedDefaultAppPayload["platform_app"] = null;
+  if (platform !== null) {
+    if (typeof platform !== "object" || !("installed" in platform) || typeof platform.installed !== "boolean") {
+      return null;
+    }
+    const slug = "slug" in platform ? platform.slug : null;
+    if (slug !== null && typeof slug !== "string") return null;
+    block = { slug, installed: platform.installed };
+  }
+  return { bot_id: botId, github_app_id: githubAppId, platform_app: block };
 }
 /** The fixed first row's count pill. */
 export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): string {
@@ -363,6 +391,9 @@ export function AddRepositoryDialogBody({
   locale,
   apps,
   appId,
+  platformApp,
+  locked,
+  defaultAppId,
   installations,
   repositories,
   existingRepoIds,
@@ -379,6 +410,12 @@ export function AddRepositoryDialogBody({
   locale: SpaBoot["locale"];
   apps: readonly RepositoryAppOption[];
   appId: string;
+  /** `default_app.platform_app`: null when no platform App is resolvable. */
+  platformApp: { slug: string | null; installed: boolean } | null;
+  /** Free: the platform App decides the App of every repository added here. */
+  locked: boolean;
+  /** `default_app.github_app_id`, the App a locked dialog is fixed to. */
+  defaultAppId: number | null;
   installations: InstallationsState;
   repositories: RepositoryOptionsState;
   existingRepoIds: ReadonlySet<number>;
@@ -395,8 +432,14 @@ export function AddRepositoryDialogBody({
   const base = apiBase();
   const appsHref = `${base}/apps`;
   const selectedApp = apps.find((app) => String(app.app_id) === appId) ?? null;
+  const fixedApp = apps.find((app) => app.app_id === defaultAppId) ?? null;
   const installed = installations.state === "ok" && installations.installations.length > 0;
+  // S3 (no platform App) or S2 (not installed here): nothing the dialog could
+  // submit would pass the server rule, so it explains the block instead.
+  const platformBlocked = locked && (platformApp === null || !platformApp.installed);
+  const platformInstallHref = appInstallHref(platformApp?.slug ?? null);
   const confirmDisabled =
+    platformBlocked ||
     apps.length === 0 ||
     !installed ||
     repositories.state !== "ok" ||
@@ -411,7 +454,28 @@ export function AddRepositoryDialogBody({
   const installHref = appInstallHref(selectedApp?.slug ?? null);
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
-      {apps.length === 0 ? (
+      {platformBlocked ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            {t(
+              locale,
+              platformApp === null
+                ? "targets.addDialog.platformUnavailable"
+                : "targets.addDialog.platformInstallRequired",
+            )}
+          </p>
+          {platformInstallHref === null ? null : (
+            <a
+              className="text-sm text-primary underline-offset-4 hover:underline"
+              href={platformInstallHref}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t(locale, "settings.installLink")}
+            </a>
+          )}
+        </>
+      ) : apps.length === 0 ? (
         <>
           <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.noApps")}</p>
           <a
@@ -426,19 +490,28 @@ export function AddRepositoryDialogBody({
         <>
           <section className="flex flex-col gap-1.5" data-slot="add-step-app">
             <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepApp")}</span>
-            <Select value={appId} onValueChange={(next) => onSelectApp?.(next)}>
-              <SelectTrigger aria-label={t(locale, "targets.addDialog.appLabel")}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {apps.map((app) => (
-                  <SelectItem key={app.app_id} value={String(app.app_id)}>
-                    {app.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.sharedScopeComing")}</p>
+            {locked ? (
+              <>
+                <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.platformFixed")}</p>
+                {fixedApp === null ? null : <p className="text-sm font-medium">{fixedApp.name}</p>}
+              </>
+            ) : (
+              <>
+                <Select value={appId} onValueChange={(next) => onSelectApp?.(next)}>
+                  <SelectTrigger aria-label={t(locale, "targets.addDialog.appLabel")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {apps.map((app) => (
+                      <SelectItem key={app.app_id} value={String(app.app_id)}>
+                        {app.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.sharedScopeComing")}</p>
+              </>
+            )}
           </section>
           <section className="@container flex flex-col gap-1.5" data-slot="add-step-installations">
             <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepInstall")}</span>
@@ -613,6 +686,8 @@ export function AddRepositoryDialog({
   open,
   onClose,
   apps,
+  defaultApp,
+  locked,
   existingRepoIds,
   onAdded,
 }: {
@@ -620,12 +695,20 @@ export function AddRepositoryDialog({
   open: boolean;
   onClose: () => void;
   apps: readonly RepositoryAppOption[];
+  defaultApp: ResolvedDefaultAppPayload | null;
+  /** Free: the platform App is the only App this dialog may add through. */
+  locked: boolean;
   existingRepoIds: ReadonlySet<number>;
   onAdded: () => void;
 }) {
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
-  const selectedApp = apps.find((app) => app.app_id === pickedAppId) ?? apps[0] ?? null;
+  // Locked is Free's resolved default, which the resolver already pins to the
+  // platform App — the choice comes from the payload, never from the user.
+  const selectedApp =
+    apps.find((app) => app.app_id === (locked ? (defaultApp?.github_app_id ?? null) : pickedAppId)) ??
+    apps[0] ??
+    null;
   const appId = selectedApp === null ? "" : String(selectedApp.app_id);
   const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
@@ -754,6 +837,9 @@ export function AddRepositoryDialog({
           locale={locale}
           apps={apps}
           appId={appId}
+          platformApp={defaultApp?.platform_app ?? null}
+          locked={locked}
+          defaultAppId={defaultApp?.github_app_id ?? null}
           installations={installations}
           repositories={repositories}
           existingRepoIds={existingRepoIds}
@@ -790,11 +876,22 @@ function canManageHere(boot: SpaBoot): boolean {
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
 }
+/**
+ * Free-ness for the add dialog: the addressed membership row's plan id through
+ * the predicate the server uses. No row means no plan knowledge — the dialog
+ * keeps its selector and the server refusal is what holds the rule.
+ */
+function isFreeWorkspaceHere(boot: SpaBoot): boolean {
+  const ref = boot.workspaceRef;
+  const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
+  return membership !== undefined && isFreeTierPlan(membership.planId);
+}
 export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const base = apiBase();
   const [targets, setTargets] = useState<TargetListRow[] | null>(null);
   const [apps, setApps] = useState<RepositoryAppOption[]>([]);
+  const [defaultApp, setDefaultApp] = useState<ResolvedDefaultAppPayload | null>(null);
   const [appsFailed, setAppsFailed] = useState(false);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -818,10 +915,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     setTargets(loaded);
     setState("ok");
     try {
-      const apps = await loadRepositoryApps(base);
+      const loadedApps = await loadRepositoryApps(base);
       if (stamp !== requestRef.current) return;
-      setApps(apps ?? []);
-      setAppsFailed(apps === null);
+      setApps(loadedApps?.apps ?? []);
+      setDefaultApp(loadedApps?.defaultApp ?? null);
+      setAppsFailed(loadedApps === null);
     } catch {
       if (stamp !== requestRef.current) return;
       setApps([]);
@@ -871,6 +969,10 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           open={dialogOpen}
           onClose={() => setDialogOpen(false)}
           apps={apps}
+          defaultApp={defaultApp}
+          // An absent block means this read knows no platform fact; the POST is
+          // still refused, so the dialog is left exactly as it was.
+          locked={defaultApp !== null && isFreeWorkspaceHere(boot)}
           existingRepoIds={existingRepoIds}
           onAdded={() => void load({ background: true })}
         />

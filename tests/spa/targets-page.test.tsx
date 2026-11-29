@@ -71,6 +71,9 @@ const repositories = (...rows: InstallationRepository[]): RepositoryOptionsState
 function renderBody(props: {
   apps: RepositoryAppOption[];
   appId?: string;
+  platformApp?: { slug: string | null; installed: boolean } | null;
+  locked?: boolean;
+  defaultAppId?: number | null;
   installs?: InstallationsState;
   repos?: RepositoryOptionsState;
   existing?: number[];
@@ -83,6 +86,9 @@ function renderBody(props: {
         locale: "en",
         apps: props.apps,
         appId: props.appId ?? (props.apps[0] ? String(props.apps[0].app_id) : ""),
+        platformApp: props.platformApp ?? null,
+        locked: props.locked ?? false,
+        defaultAppId: props.defaultAppId ?? null,
         installations: props.installs ?? installations(),
         repositories: props.repos ?? repositories(),
         existingRepoIds: new Set(props.existing ?? []),
@@ -533,6 +539,51 @@ describe("add-repository dialog (static SSR)", () => {
     });
     expect(markup).toContain(t("en", "targets.addDialog.degraded"));
   });
+
+  test("Free with the platform App installed: it is fixed and there is no selector", () => {
+    const markup = renderBody({
+      apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App" })],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { slug: "acme-inspector", installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformFixed"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.appLabel"));
+    expect(markup).not.toContain('role="combobox"');
+    // The fixed App is the preselected one, and the flow keeps its steps.
+    expect(markup).toContain("Acme Inspector");
+    expect(markup).not.toContain("Second App");
+    expect(markup).toContain(t("en", "targets.addDialog.stepInstall"));
+  });
+
+  test("Free without the platform App: blocked, with the install CTA", () => {
+    const markup = renderBody({
+      apps: [app()],
+      locked: true,
+      platformApp: { slug: "acme-inspector", installed: false },
+      installs: installations([]),
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).toContain('href="https://github.com/apps/acme-inspector/installations/new"');
+    expect(markup).not.toContain(t("en", "targets.addDialog.stepApp"));
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("Free with no platform App: blocked, and no CTA to offer", () => {
+    const markup = renderBody({ apps: [app()], locked: true, platformApp: null });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain("github.com/apps");
+    expect(markup).not.toContain(t("en", "targets.addDialog.stepApp"));
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("an unlocked dialog keeps its App selector whatever the platform block says", () => {
+    const markup = renderBody({ apps: [app()], platformApp: null });
+    expect(markup).toContain('role="combobox"');
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+  });
 });
 
 
@@ -676,6 +727,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App" })],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -767,6 +820,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -807,6 +862,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -875,6 +932,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -908,6 +967,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>([541]),
         onAdded: () => {},
         onClose: () => {},
@@ -938,6 +999,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -972,6 +1035,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>([501]),
         onAdded: () => {},
         onClose: () => {},
@@ -1307,6 +1372,49 @@ describe("the list failure face", () => {
           (button) => button.textContent === t("en", "targets.add"),
         ),
       ).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+describe("the Free add-repository face (mounted)", () => {
+  test("the payload's platform App is preselected and read, with no selector", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [
+            { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+            { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+          ],
+          default_app: {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: { slug: "acme-inspector", installed: true },
+          },
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      return wireJson({});
+    });
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+
+      const dialog = view.dialog();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      // The fixed App is the one whose installations were read — not the first row.
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9401"))).toBe(true);
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9402"))).toBe(false);
     } finally {
       await view.unmount();
     }

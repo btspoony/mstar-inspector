@@ -3003,6 +3003,39 @@ export async function resolveDefaultApp(
 }
 
 /**
+ * The add-repository verdict. The three refusals are plain codes, not i18n
+ * keys: they are crafted-request backstops, the dialog explains both blocked
+ * states from the payload before any submit.
+ */
+export type AddRepositoryAppVerdict =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "platform_app_unavailable" | "platform_app_not_installed" | "platform_app_required";
+    };
+
+/**
+ * Whether this workspace may add a repository through the named App. A Free
+ * workspace reviews through the platform App: it must exist, be installed
+ * here, and be the one the request names. Pro/Unlimited pass and keep the
+ * route's own visibility check. Nothing is re-derived — one
+ * {@link resolveDefaultApp} call answers all three facts.
+ */
+export async function resolveAddRepositoryApp(
+  db: AppsStoreD1,
+  workspaceId: string,
+  mode: DeploymentMode,
+  requestedAppId: string,
+): Promise<AddRepositoryAppVerdict> {
+  const resolved = await resolveDefaultApp(db, workspaceId, mode);
+  if (!isFreeTierPlan(resolved.plan.id)) return { ok: true };
+  if (resolved.platform === null) return { ok: false, reason: "platform_app_unavailable" };
+  if (!resolved.platform.visible) return { ok: false, reason: "platform_app_not_installed" };
+  if (requestedAppId !== resolved.platform.app.id) return { ok: false, reason: "platform_app_required" };
+  return { ok: true };
+}
+
+/**
  * Choose the default App. EVERY refusal before the write is read from ONE facts
  * row — liveness, plan gate, visibility, share and ownership — in that
  * precedence, so no reason is assembled from two snapshots: a later visible-set

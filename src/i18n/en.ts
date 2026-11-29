@@ -371,6 +371,10 @@ export const en = {
       claimedElsewhere: "Taken by another workspace",
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
+      platformFixed: "Repositories in this workspace are reviewed through the platform App.",
+      platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
+      platformUnavailable:
+        "The platform App is not available yet. Please try again later or contact the operator.",
       confirm: "Add",
     },
     filterEmptyAvailable: "No repository is available yet.",

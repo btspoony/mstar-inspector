@@ -901,3 +901,139 @@ describe("default App read block and PATCH write (route mapping)", () => {
     expect(((await res.json()) as { key: string }).key).toBe("apps.defaultApp.invalid");
   });
 });
+
+describe("Free add-repository gate (route mapping)", () => {
+  const TARGETS_FACE = "/dashboard/default/api/targets";
+  const PLATFORM_APP = "app-platform";
+  const OTHER_APP = "app-other";
+
+  type PlatformState = "installed" | "not_installed" | "unavailable";
+
+  /**
+   * `default` owns `app-other`; the platform App is a shared App the official
+   * workspace stores. Only the "installed" world maps that App to `default`,
+   * which is the one fact visibility is read from.
+   */
+  async function gateWorld(input: {
+    platform: PlatformState;
+    plan?: "free" | "pro";
+  }): Promise<{ db: TestD1; env: Env }> {
+    const db = createMigratedTestD1();
+    await createUser(db, { login: "octocat", role: "admin" });
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'default', id, 'owner', '2026-01-01T00:00:00.000Z' FROM users`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_by, created_at)
+         VALUES ('ws-official', 'ws-official', 'Official', 'octocat', datetime('now'))`,
+      )
+      .run();
+    for (const [rowId, githubAppId, scope] of [
+      [PLATFORM_APP, 8103, "shared"],
+      [OTHER_APP, 8104, "owned"],
+    ] as const) {
+      db.raw
+        .prepare(
+          `INSERT INTO github_apps
+             (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
+              created_by, status, scope, shared_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'enc', 'enc', 'octocat', 'active', ?, ?, datetime('now'), datetime('now'))`,
+        )
+        .run(rowId, rowId, githubAppId, rowId, scope, scope === "shared" ? "2026-01-01T00:00:00.000Z" : null);
+      // The split pair maps unowned App rows to 'default'; the platform App is
+      // installed here only when this workspace is the official one, so its
+      // mapping is written first and the split pair leaves it alone.
+      if (rowId === PLATFORM_APP && input.platform !== "installed") {
+        db.raw
+          .prepare("INSERT OR IGNORE INTO app_workspaces (app_id, workspace_id) VALUES (?, 'ws-official')")
+          .run(rowId);
+      }
+      syncSplitPair(db);
+    }
+    if (input.platform !== "unavailable") {
+      const official = input.platform === "installed" ? "default" : "ws-official";
+      db.raw
+        .prepare(
+          `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+           VALUES ('platform.official_workspace_id', ?, '2026-01-01T00:00:00.000Z', 'fixture')
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(official);
+      db.raw.prepare("UPDATE workspaces SET default_app_id = ? WHERE id = ?").run(PLATFORM_APP, official);
+    }
+    if (input.plan === "pro") {
+      db.raw
+        .prepare(
+          `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+           VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))
+           ON CONFLICT(workspace_id) DO UPDATE SET plan_id = 'pro', status = 'active'`,
+        )
+        .run();
+    }
+    return { db, env: { ...makeEnv(db), DEPLOYMENT_MODE: "saas" } };
+  }
+
+  async function postTargets(login: string, env: Env, botId: string): Promise<Response> {
+    return worker.fetch(
+      new Request(`https://worker.local${TARGETS_FACE}`, {
+        method: "POST",
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          bot_id: botId,
+          repositories: [{ repo_id: 501, owner: "acme", name: "api" }],
+        }),
+      }),
+      env,
+    );
+  }
+
+  test("Free naming another App is refused platform_app_required", async () => {
+    const { db, env } = await gateWorld({ platform: "installed" });
+
+    const res = await postTargets("octocat", env, OTHER_APP);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_required" });
+    expect(rawCount(db, "review_targets")).toBe(0);
+  });
+
+  test("Free without the platform App installed is refused platform_app_not_installed", async () => {
+    const { env } = await gateWorld({ platform: "not_installed" });
+
+    const res = await postTargets("octocat", env, OTHER_APP);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_not_installed" });
+  });
+
+  test("Free with no platform App at all is refused platform_app_unavailable", async () => {
+    const { env } = await gateWorld({ platform: "unavailable" });
+
+    const res = await postTargets("octocat", env, OTHER_APP);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_unavailable" });
+  });
+
+  test("Free naming the platform App passes the gate", async () => {
+    const { env } = await gateWorld({ platform: "installed" });
+
+    // Past the gate the route walks installations, which fails on the fixture's
+    // encrypted key — the 502 is the pre-gate-free behaviour, not a refusal.
+    const res = await postTargets("octocat", env, PLATFORM_APP);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "installation_repositories_unavailable" });
+  });
+
+  test("Pro is unaffected by the platform-App conditions", async () => {
+    const { env } = await gateWorld({ platform: "not_installed", plan: "pro" });
+
+    const res = await postTargets("octocat", env, OTHER_APP);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: "installation_repositories_unavailable" });
+  });
+});
