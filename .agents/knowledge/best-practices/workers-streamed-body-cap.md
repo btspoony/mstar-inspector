@@ -16,7 +16,7 @@ tags:
 
 ## Context
 
-The webhook face needs a hard request-body cap (413) before signature verification. The pre-buffer implementation trusted the client-supplied `content-length` header and called `c.req.text()` when the header was absent — chunked or lying-header requests buffered the full body before any cap applied. Registered as residual 61-R1 (2026-09-10) and closed on 2026-09-17.
+The webhook face needs a hard request-body cap (413) before signature verification. The pre-buffer implementation trusted the client-supplied `content-length` header and called `c.req.text()` when the header was absent — chunked or lying-header requests buffered the full body before any cap applied. Observed on 2026-09-10; the webhook 413 streamed-byte cap (`53e529e`) closed it on 2026-09-17.
 
 ## Guidance
 

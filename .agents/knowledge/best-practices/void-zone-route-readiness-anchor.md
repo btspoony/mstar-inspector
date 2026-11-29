@@ -13,9 +13,7 @@ tags:
   - longest-match
   - workers-dev
   - preview-urls
-title: "A Void-deployed Worker's readiness probe needs a hostname it is already published on"
 last_updated: 2026-11-13
-source: inspector.mstar.page hostname cutover; mstar-product-site deploy anchoring
 ---
 
 # Void readiness needs a hostname the Worker is already published on

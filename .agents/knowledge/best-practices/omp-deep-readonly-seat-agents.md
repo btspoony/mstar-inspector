@@ -12,7 +12,7 @@ applies_when:
 tags:
   - omp
   - deep-review
-  - restrictToolNames
+  - restrict-tool-names
   - seat-agents
 ---
 

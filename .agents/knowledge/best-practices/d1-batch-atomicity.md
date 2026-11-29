@@ -1,19 +1,13 @@
 ---
-title: D1 原子写入：db.batch 是事务原语（含幂等 duplicate 分支）
 category: best-practices
 problem_type: best_practice
 module: review-store
 severity: high
 date: 2026-08-26
-status: active
-created_at: 2026-08-26
 last_updated: 2026-11-03
-source: review store
-iteration: v0.2
-verified: true
 ---
 
-# D1 原子写入：db.batch 是事务原语
+# D1 原子写入：db.batch 是事务原语（含幂等 duplicate 分支）
 
 ## Context
 

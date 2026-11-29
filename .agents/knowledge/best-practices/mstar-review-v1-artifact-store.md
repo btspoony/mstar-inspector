@@ -12,7 +12,7 @@ last_updated: 2026-10-26
 tags:
   - mstar-review-v1
   - artifact-store
-  - synthesizeReview
+  - synthesize-review
   - incomplete
   - redaction
 ---

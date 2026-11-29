@@ -1,18 +1,13 @@
 ---
-title: Cloudflare Sandbox 审查隔离（证伪结论与使用模式）
 category: best-practices
 problem_type: best_practice
 module: review-orchestrator
 severity: medium
 date: 2026-08-26
-status: active
-created_at: 2026-08-26
 last_updated: 2026-10-26
-source: sandbox review pipeline
-verified: true
 ---
 
-# Cloudflare Sandbox 审查隔离
+# Cloudflare Sandbox 审查隔离（证伪结论与使用模式）
 
 ## Context
 
