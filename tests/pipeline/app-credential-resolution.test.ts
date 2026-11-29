@@ -356,7 +356,9 @@ describe("consumer bot/target resolution (lock L4)", () => {
     reset();
     const db = createMigratedD1();
     const appX = await seedApp(db, { slug: "app-x", githubAppId: 111222, pem: PEM_X });
-    await createReviewBotsStore(db).softDeleteApp(appX.id);
+    // A workspace keeps at least one visible App; the keeper makes appX deletable.
+    await seedApp(db, { slug: "app-keep", githubAppId: 111223, pem: PEM_X });
+    expect(await createReviewBotsStore(db).softDeleteApp(appX.id)).toEqual({ outcome: "deleted" });
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await expect(consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })))).rejects.toThrow(
@@ -523,7 +525,8 @@ describe("appCommenters fingerprint cache (hardening item 1, architect lock L1)"
     await consumer(makeBatch(makePayload({ pr_number: 42, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
     expect(factoryCreds).toHaveLength(1);
 
-    await createReviewBotsStore(db).softDeleteApp(appX.id);
+    await seedApp(db, { slug: "app-keep", githubAppId: 111223, pem: PEM_X });
+    expect(await createReviewBotsStore(db).softDeleteApp(appX.id)).toEqual({ outcome: "deleted" });
     await expect(
       consumer(makeBatch(makePayload({ pr_number: 43, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
     ).rejects.toThrow(/per-App credential resolution failed: app .* is soft-deleted/);

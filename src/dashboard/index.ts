@@ -2384,7 +2384,11 @@ async function appStatusAction(
   if (!canManageApp(gate.scope)) return c.html(forbiddenPage(gate.session.login, requestLocale(c)), 403);
   if (!canWriteBotScope(app, gate.scope)) return botReadOnlyResponse(c);
   if (action === "delete") {
-    await apps.softDeleteApp(app.id);
+    const outcome = await apps.softDeleteApp(app.id);
+    if (outcome.outcome === "last_app") return keyed400(c, "settings.deleteRefusedLastApp", undefined, 409);
+    if (outcome.outcome === "official_default_app") {
+      return keyed400(c, "settings.deleteRefusedOfficialDefault", undefined, 409);
+    }
   } else {
     await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
   }
@@ -2917,8 +2921,9 @@ function keyed400(
   c: DashboardContext,
   key: DictionaryKey,
   params?: Record<string, string | number>,
+  status: 400 | 409 = 400,
 ): Response {
-  return c.json({ key, message: t("en", key, params), ...(params ? { params } : {}) }, 400);
+  return c.json({ key, message: t("en", key, params), ...(params ? { params } : {}) }, status);
 }
 
 function settingsKeyLimitResponse(
@@ -3414,10 +3419,18 @@ type ScopeSwitchKind = "app" | "bot";
 
 const SCOPE_SWITCH_COPY: Record<
   ScopeSwitchKind,
-  { notFound: string; outsideOfficial: string }
+  { notFound: string; outsideOfficial: string; officialDefault: string }
 > = {
-  app: { notFound: "app not found", outsideOfficial: "app is outside the official workspace" },
-  bot: { notFound: "bot not found", outsideOfficial: "bot is outside the official workspace" },
+  app: {
+    notFound: "app not found",
+    outsideOfficial: "app is outside the official workspace",
+    officialDefault: "app is the official workspace's default App — choose another default first",
+  },
+  bot: {
+    notFound: "bot not found",
+    outsideOfficial: "bot is outside the official workspace",
+    officialDefault: "bot is the official workspace's default App — choose another default first",
+  },
 };
 
 function scopeSwitchRoute(kind: ScopeSwitchKind) {
@@ -3471,6 +3484,9 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
     if (outcome.outcome === "archived") return botArchivedResponse(c);
     if (outcome.outcome === "outside_official_workspace") {
       return c.json({ error: copy.outsideOfficial }, 409);
+    }
+    if (outcome.outcome === "official_default_app") {
+      return c.json({ error: copy.officialDefault }, 409);
     }
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "confirm required" }, 409);

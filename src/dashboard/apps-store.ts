@@ -1203,28 +1203,56 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.meta.changes > 0;
     },
 
-    async softDeleteApp(id: string): Promise<boolean> {
-      const [botResult] = await db.batch([
+    async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
+      // One batch, four statements: the App row's own guarded update decides the
+      // outcome; bot, targets and the dangling `default_app_id` follow only if
+      // that row is now deleted. The cascade is gated on the ROW, never on
+      // `changes()` — an App without a bot row would otherwise skip its targets.
+      const [appResult] = await db.batch([
         db
           .prepare(
             `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ? AND deleted_at IS NULL`,
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND NOT ${officialDefaultAppConditionSql("?1")}
+               AND NOT ${lastVisibleAppConditionSql("?1")}`,
           )
           .bind(id),
         db
           .prepare(
             `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ? AND deleted_at IS NULL`,
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NOT NULL)`,
           )
           .bind(id),
         db
           .prepare(
             `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE app_id = ? AND deleted_at IS NULL`,
+             WHERE app_id = ?1 AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NOT NULL)`,
+          )
+          .bind(id),
+        db
+          .prepare(
+            `UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1
+               AND EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NOT NULL)`,
           )
           .bind(id),
       ]);
-      return (botResult?.meta.changes ?? 0) > 0;
+      if ((appResult?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
+
+      // Zero changes: one read names the reason, in refusal precedence order.
+      const facts = await db
+        .prepare(
+          `SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
+                  ${officialDefaultAppConditionSql("?1")} AS official_default,
+                  ${lastVisibleAppConditionSql("?1")} AS last_app`,
+        )
+        .bind(id)
+        .first<{ live: number; official_default: number; last_app: number }>();
+      if (facts === null || facts.live !== 1) return { outcome: "not_found" };
+      if (facts.official_default === 1) return { outcome: "official_default_app" };
+      if (facts.last_app === 1) return { outcome: "last_app" };
+      return { outcome: "not_found" };
     },
 
     async touchLastWebhook(id: string): Promise<void> {
@@ -2236,6 +2264,51 @@ export function isAllDigitsId(id: string): boolean {
 export type BotScope = "owned" | "shared";
 
 /**
+ * The App named by the OFFICIAL workspace's stored default — the platform
+ * App's source. Spelled once and reused by every guard that must keep that
+ * reference alive (delete, unshare, unshare audit) and by the zero-change
+ * classification. `w` is local to the subquery, so it nests anywhere.
+ */
+const officialDefaultAppConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM workspaces w
+             JOIN review_runtime_settings s
+               ON s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = w.id
+            WHERE w.default_app_id = ${appRef} AND w.deleted_at IS NULL)`;
+
+/**
+ * The delete refusal: a live workspace that holds the App (owns or installs
+ * it) and holds nothing else would be left with zero visible Apps. Stated over
+ * the App being deleted so the guard rides INSIDE the same statement as the
+ * mutation — a pre-read could not close the race it would guard.
+ */
+const lastVisibleAppConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM workspaces w
+            WHERE w.deleted_at IS NULL
+              AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                            WHERE aw.app_id = ${appRef} AND aw.workspace_id = w.id)
+                OR EXISTS (SELECT 1 FROM app_installations ai
+                            WHERE ai.github_app_id = ${appRef} AND ai.workspace_id = w.id))
+              AND NOT EXISTS (
+                    SELECT 1 FROM github_apps g
+                     WHERE g.id <> ${appRef} AND g.deleted_at IS NULL
+                       AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                                     WHERE aw.app_id = g.id AND aw.workspace_id = w.id)
+                         OR EXISTS (SELECT 1 FROM app_installations ai
+                                     WHERE ai.github_app_id = g.id AND ai.workspace_id = w.id))))`;
+
+/**
+ * The App delete's outcome. Refusals are VALUES, not thrown strings: the route
+ * maps each one to its keyed 409 body. `last_app` and `official_default_app`
+ * are the two states the guarded batch refuses to leave behind — a live
+ * workspace with zero visible Apps, and the platform App's source.
+ */
+export type AppDeleteOutcome =
+  | { outcome: "deleted" }
+  | { outcome: "last_app" }
+  | { outcome: "official_default_app" }
+  | { outcome: "not_found" };
+
+/**
  * The scope transition's outcome. Refusals are VALUES, not thrown strings: the
  * route maps each one to its frozen status/body pair and never parses a message.
  */
@@ -2243,6 +2316,7 @@ export type BotScopeOutcome =
   | { outcome: "ok"; scope: BotScope; sharedAt: string | null }
   | { outcome: "bot_not_found" }
   | { outcome: "outside_official_workspace" }
+  | { outcome: "official_default_app" }
   | { outcome: "confirm_required" }
   | { outcome: "forbidden" }
   | { outcome: "archived" };
@@ -2282,7 +2356,8 @@ export type BotScopeRow = {
 };
 
 const APP_SCOPE_READ_SQL = `
-  SELECT scope, shared_at FROM github_apps WHERE id = ? AND deleted_at IS NULL`;
+  SELECT scope, shared_at, ${officialDefaultAppConditionSql("github_apps.id")} AS official_default
+    FROM github_apps WHERE id = ? AND deleted_at IS NULL`;
 
 const REVIEW_BOT_SCOPE_READ_SQL = `
   SELECT scope, shared_at, workspace_id, archived_at FROM review_bots WHERE id = ? AND deleted_at IS NULL`;
@@ -2372,11 +2447,13 @@ const APP_SCOPE_UNSHARE_AUDIT_SQL = `
            'after', json_object('scope', 'owned', 'shared_at', NULL)),
          ?4
    WHERE EXISTS (SELECT 1 FROM github_apps b
-                  WHERE b.id = ?3 AND b.deleted_at IS NULL AND b.scope <> 'owned')`;
+                  WHERE b.id = ?3 AND b.deleted_at IS NULL AND b.scope <> 'owned'
+                    AND NOT ${officialDefaultAppConditionSql("b.id")})`;
 
 const APP_SCOPE_UNSHARE_SQL = `
   UPDATE github_apps SET scope = 'owned', shared_at = NULL
-   WHERE id = ?1 AND deleted_at IS NULL AND scope <> 'owned'`;
+   WHERE id = ?1 AND deleted_at IS NULL AND scope <> 'owned'
+     AND NOT ${officialDefaultAppConditionSql("?1")}`;
 
 const REVIEW_BOT_SCOPE_SHARE_AUDIT_SQL = `
   INSERT INTO platform_audit_events
@@ -2457,9 +2534,15 @@ async function scopeTransition(
   const persisted = await db
     .prepare(sql.read)
     .bind(id)
-    .first<{ scope: BotScope; shared_at: string | null; archived_at?: string | null }>();
+    .first<{
+      scope: BotScope;
+      shared_at: string | null;
+      archived_at?: string | null;
+      official_default?: number;
+    }>();
   if (persisted === null) return { outcome: "bot_not_found" };
   if (persisted.scope === scope) return { outcome: "ok", scope, sharedAt: persisted.shared_at };
+  if (persisted.official_default === 1) return { outcome: "official_default_app" };
   return { outcome: "outside_official_workspace" };
 }
 

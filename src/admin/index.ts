@@ -693,6 +693,9 @@ function assignScopeSwitch(kind: "app" | "bot") {
     if (outcome.outcome === "outside_official_workspace") {
       return c.json({ error: `${noun} is outside the official workspace` }, 409);
     }
+    if (outcome.outcome === "official_default_app") {
+      return c.json({ error: `${noun} is the official workspace's default App` }, 409);
+    }
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "unsharing requires confirm: true" }, 400);
     }

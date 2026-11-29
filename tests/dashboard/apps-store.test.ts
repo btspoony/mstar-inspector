@@ -5,6 +5,7 @@ import {
   listBotScopes,
   resolveDefaultApp,
   resolvePlatformApp,
+  setAppScope,
   setDefaultApp,
   setReviewBotScope,
   visibleApps,
@@ -143,11 +144,24 @@ describe("app delete", () => {
     if (created.outcome !== "created") throw new Error("seed: target was refused as a duplicate");
     const target = created.target;
 
-    expect(await store.softDeleteApp("app-delete")).toBe(true);
+    // A workspace always keeps one App: a second owned App makes this one deletable.
+    await store.createApp({
+      id: "app-delete-keep",
+      githubAppId: 5021,
+      githubSlug: null,
+      name: "app-delete-keep",
+      privateKeyEnc: "enc",
+      webhookSecretEnc: "enc",
+      createdBy: "acme",
+      workspaceId: WS,
+      maxApps: null,
+    });
+
+    expect(await store.softDeleteApp("app-delete")).toEqual({ outcome: "deleted" });
     expect((await store.getAppById("app-delete"))?.deleted_at).not.toBeNull();
     expect(await targets.getInWorkspace(WS, target.id)).toBeNull();
 
-    expect(await store.softDeleteApp("app-delete")).toBe(false);
+    expect(await store.softDeleteApp("app-delete")).toEqual({ outcome: "not_found" });
     const stamped = db.raw
       .query("SELECT deleted_at FROM review_targets WHERE id = ?")
       .get(target.id) as { deleted_at: string | null } | null;
@@ -1513,5 +1527,120 @@ describe("the platform App is read once per resolution (contract § 7.2)", () =>
       name: "app-platform",
     });
     expect(reads()).toBe(1);
+  });
+});
+
+describe("delete guard: a workspace keeps one App, the official default stays", () => {
+  test("the last visible App of its owning workspace is refused last_app, with zero writes", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-only", { workspaceId: WS });
+    seedTargetIn(db, "app-only", WS);
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-only")).toEqual({ outcome: "last_app" });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-only'").get()).toEqual({
+      deleted_at: null,
+    });
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-only'").get(),
+    ).toEqual({ deleted_at: null });
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM review_targets WHERE deleted_at IS NULL").get() as { n: number }).n,
+    ).toBe(1);
+  });
+
+  test("an App a workspace only INSTALLS is refused too, even though another App owns it", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-other");
+    seedWorkspace(db, "ws-installer");
+    seedScopedBot(db, "app-installed", { workspaceId: "ws-other" });
+    seedScopedBot(db, "app-owner-second", { workspaceId: "ws-other" });
+    installState(db, "app-installed", "ws-installer");
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-installed")).toEqual({ outcome: "last_app" });
+    expect(
+      db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-installed'").get(),
+    ).toEqual({ deleted_at: null });
+  });
+
+  test("the official workspace's stored default is refused official_default_app", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-official");
+    seedScopedBot(db, "app-official", { workspaceId: "ws-official", scope: "shared", sharedAt: NOW });
+    seedScopedBot(db, "app-other", { workspaceId: "ws-official" });
+    seedOfficialWorkspace(db, "ws-official");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-official' WHERE id = 'ws-official'").run();
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-official")).toEqual({
+      outcome: "official_default_app",
+    });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-official'").get()).toEqual({
+      deleted_at: null,
+    });
+    expect(await resolvePlatformApp(db)).not.toBeNull();
+  });
+
+  test("a normal delete clears the stored default and cascades bot + targets in the same batch", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-doomed", { workspaceId: WS });
+    seedScopedBot(db, "app-kept", { workspaceId: WS });
+    seedTargetIn(db, "app-doomed", WS);
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-doomed' WHERE id = ?").run(WS);
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-doomed")).toEqual({ outcome: "deleted" });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-doomed'").get(),
+    ).not.toEqual({ deleted_at: null });
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM review_targets WHERE deleted_at IS NULL").get() as { n: number }).n,
+    ).toBe(0);
+  });
+
+  test("unsharing the official default is refused official_default_app and audits nothing", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-official");
+    seedScopedBot(db, "app-official", { workspaceId: "ws-official", scope: "shared", sharedAt: NOW });
+    seedScopedBot(db, "app-plain", { workspaceId: "ws-official", scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, "ws-official");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-official' WHERE id = 'ws-official'").run();
+
+    expect(
+      await setAppScope(db, {
+        appId: "app-official",
+        scope: "owned",
+        confirm: true,
+        actor: "operator",
+        now: LATER,
+      }),
+    ).toEqual({ outcome: "official_default_app" });
+    expect(
+      db.raw.query("SELECT scope FROM github_apps WHERE id = 'app-official'").get(),
+    ).toEqual({ scope: "shared" });
+    expect(scopeAudits(db)).toEqual([]);
+
+    // Any other App still unshares, with its audit row.
+    expect(
+      await setAppScope(db, {
+        appId: "app-plain",
+        scope: "owned",
+        confirm: true,
+        actor: "operator",
+        now: LATER,
+      }),
+    ).toEqual({ outcome: "ok", scope: "owned", sharedAt: null });
+    expect(db.raw.query("SELECT scope FROM github_apps WHERE id = 'app-plain'").get()).toEqual({
+      scope: "owned",
+    });
+    expect(scopeAudits(db).map((audit) => audit.target_id)).toEqual(["app-plain"]);
+  });
+
+  test("an unknown or already-deleted App answers not_found", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-gone", { workspaceId: WS, deleted: true });
+    const store = createReviewBotsStore(db);
+
+    expect(await store.softDeleteApp("no-such-app")).toEqual({ outcome: "not_found" });
+    expect(await store.softDeleteApp("app-gone")).toEqual({ outcome: "not_found" });
   });
 });

@@ -982,6 +982,10 @@ export const en = {
     confirmDeleteBody: "This is a soft-delete. The App disappears from the list; reviews fail closed.",
     confirmDeleteButton: "Delete App",
     deleteSuccess: "App deleted. It has been removed from the Apps list.",
+    deleteRefusedLastApp:
+      "This App was not deleted. It is the workspace's last App, and a workspace always keeps one. Add or install another App first.",
+    deleteRefusedOfficialDefault:
+      "This App is the platform App every Free workspace reviews through. Choose another default App before deleting it or turning sharing off.",
     providers: {
       title: "Providers",
       status: {
