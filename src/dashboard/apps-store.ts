@@ -460,11 +460,13 @@ function bindUpdate(
 
 /**
  * The claim's INSERT for an installation the `installation` webhook has not
- * written yet. Stamped with the caller's single clock read and deliberately
- * unbound, so the compensating DELETE below can name exactly this row.
+ * written yet. The caller mints the row id, so the compensating DELETE can name
+ * exactly this row by PRIMARY KEY — never by a timestamp a webhook row could
+ * share. Stamped with the caller's single clock read and deliberately unbound.
  */
 function installRecordIfMissing(
   db: AppsStoreD1,
+  id: string,
   appId: string,
   installationId: number,
   accountLogin: string | null,
@@ -476,28 +478,22 @@ function installRecordIfMissing(
        VALUES (?1, ?2, ?3, ?4, ?5, NULL)
        ON CONFLICT (app_id, installation_id) DO NOTHING`,
     )
-    .bind(crypto.randomUUID(), appId, installationId, accountLogin, stamp);
+    .bind(id, appId, installationId, accountLogin, stamp);
 }
 
 /**
  * Undo the row `installRecordIfMissing` inserted when the bind did not land.
- * Every predicate names THIS call's insert (`seen_at = stamp`, unbound, live),
- * so a row the webhook wrote, a row claimed elsewhere, and a row that was
- * removed in the meantime are never touched.
+ * The PRIMARY KEY names this call's insert alone, so a webhook row written in
+ * the same millisecond, a row claimed elsewhere, and a row removed in the
+ * meantime can never match; a conflicted (no-op) insert leaves nothing to match.
  */
-function installRecordCompensate(
-  db: AppsStoreD1,
-  appId: string,
-  installationId: number,
-  stamp: string,
-): AppsStoreStatement {
+function installRecordCompensate(db: AppsStoreD1, id: string): AppsStoreStatement {
   return db
     .prepare(
       `DELETE FROM github_app_installations
-        WHERE app_id = ?1 AND installation_id = ?2 AND seen_at = ?3
-          AND bound_workspace_id IS NULL AND removed_at IS NULL`,
+        WHERE id = ?1 AND bound_workspace_id IS NULL AND removed_at IS NULL`,
     )
-    .bind(appId, installationId, stamp);
+    .bind(id);
 }
 
 function installStateInsert(
@@ -1376,29 +1372,36 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     /**
      * Bind ONE installation to `workspaceId`. `recordIfMissing` makes the claim
-     * atomic: the missing row is inserted in the SAME batch, immediately before
-     * the bind, and a compensating DELETE removes exactly that row when the bind
-     * did not land. Without it, nothing is inserted and no row is deleted.
+     * atomic: a row with the caller's `id` is inserted in the SAME batch,
+     * immediately before the bind, and a compensating DELETE removes that id when
+     * the bind did not land. Without it, nothing is inserted and no row is deleted.
      */
     async bindInstallation(
       appId: string,
       installationId: number,
       workspaceId: string,
       actorUserId: string,
-      recordIfMissing?: { accountLogin: string | null; stamp: string },
+      recordIfMissing?: { id: string; accountLogin: string | null; stamp: string },
     ): Promise<BindInstallationOutcome> {
       const record = recordIfMissing;
       const bind = bindUpdate(db, appId, installationId, workspaceId, actorUserId);
       const results = await db.batch([
         ...(record === undefined
           ? []
-          : [installRecordIfMissing(db, appId, installationId, record.accountLogin, record.stamp)]),
+          : [
+              installRecordIfMissing(
+                db,
+                record.id,
+                appId,
+                installationId,
+                record.accountLogin,
+                record.stamp,
+              ),
+            ]),
         bind,
         installStateInsert(db, appId, workspaceId, BIND_WROTE_GUARD),
         installChainCopy(db, appId, workspaceId),
-        ...(record === undefined
-          ? []
-          : [installRecordCompensate(db, appId, installationId, record.stamp)]),
+        ...(record === undefined ? [] : [installRecordCompensate(db, record.id)]),
       ]);
       // The bind's own statement result: the record (when supplied) precedes it.
       const bindResult = results[record === undefined ? 0 : 1]!;
@@ -1875,14 +1878,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return readClock(db);
     },
 
+    /**
+     * Stamp one installation removed. An UPSERT: a removal webhook that arrives
+     * before any `installation.created` row exists must still leave a MARKER, or
+     * a later claim's probe would find "no row" and bind an installation GitHub
+     * no longer has. The tombstone carries `account_login` NULL and the removal
+     * stamp in both `seen_at` and `removed_at`; `bindUpdate` requires
+     * `removed_at IS NULL`, so a later claim conflicts on the insert (DO NOTHING)
+     * and the bind fails closed as `unknown`.
+     */
     async markInstallationRemoved(appId: string, installationId: number): Promise<void> {
       await db.batch([
         db
           .prepare(
-            `UPDATE github_app_installations SET removed_at = strftime('%Y-%m-%d %H:%M:%f','now')
-           WHERE app_id = ? AND installation_id = ?`,
+            `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+             VALUES (?1, ?2, ?3, NULL, strftime('%Y-%m-%d %H:%M:%f','now'), strftime('%Y-%m-%d %H:%M:%f','now'))
+             ON CONFLICT (app_id, installation_id) DO UPDATE SET
+               removed_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
           )
-          .bind(appId, installationId),
+          .bind(crypto.randomUUID(), appId, installationId),
         ...installStateSweep(db, appId),
       ]);
     },

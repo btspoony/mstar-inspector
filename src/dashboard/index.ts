@@ -5427,6 +5427,7 @@ async function completeInstallationBind(
   // own answer, so no second call is needed.
   const stamp = await apps.currentTimestamp();
   const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId, {
+    id: crypto.randomUUID(),
     accountLogin: account.login,
     stamp,
   });

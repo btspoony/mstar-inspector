@@ -9,6 +9,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
+import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import {
   OAUTH_STATE_COOKIE,
@@ -293,6 +294,19 @@ describe("GET /setup/{appId}", () => {
     expect(res.status).toBe(409);
     expect(await res.text()).toContain("already bound to another workspace");
     expect(written(db)).toBe(before);
+  });
+
+  test("a removal webhook for an unknown installation leaves a tombstone the setup route refuses", async () => {
+    // The `installation.removed` webhook arrives first, before any created row.
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    await createReviewBotsStore(db).markInstallationRemoved(APP, INSTALLATION);
+    const tombstone = written(db);
+    stubInstallationAccount("reports");
+
+    // The setup GET confirms with GitHub, finds the retired row, and refuses.
+    const res = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(res.status).toBe(404);
+    expect(written(db)).toBe(tombstone);
   });
 
   test("an installation GitHub no longer reports answers 404, no write", async () => {

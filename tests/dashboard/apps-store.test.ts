@@ -1135,6 +1135,21 @@ describe("installation claim", () => {
              FROM github_app_installations WHERE app_id = 'app-claim' ORDER BY installation_id`,
         )
         .all();
+    const tables = (db: TestD1): string =>
+      JSON.stringify({
+        installations: db.raw
+          .query(
+            `SELECT id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at
+               FROM github_app_installations WHERE app_id = 'app-claim' ORDER BY id`,
+          )
+          .all(),
+        states: db.raw
+          .query("SELECT github_app_id, workspace_id FROM app_installations ORDER BY workspace_id")
+          .all(),
+        chain: db.raw
+          .query("SELECT github_app_id, workspace_id, position, bot_id FROM app_install_bots ORDER BY workspace_id")
+          .all(),
+      });
 
     // The insert lands and the bind lands: one row, bound, account from GitHub.
     const claimed = claimWorld({ scope: "shared" });
@@ -1142,6 +1157,7 @@ describe("installation claim", () => {
     const stamp = await createReviewBotsStore(claimed).currentTimestamp();
     expect(
       await createReviewBotsStore(claimed).bindInstallation("app-claim", 701, FOREIGN, claimer, {
+        id: "claim-row-701",
         accountLogin: "acme-org",
         stamp,
       }),
@@ -1159,6 +1175,7 @@ describe("installation claim", () => {
     const freshStamp = await createReviewBotsStore(fresh).currentTimestamp();
     expect(
       await createReviewBotsStore(fresh).bindInstallation("app-claim", 702, FOREIGN, freshClaimer, {
+        id: "claim-row-702",
         accountLogin: "acme-org",
         stamp: freshStamp,
       }),
@@ -1171,50 +1188,102 @@ describe("installation claim", () => {
     });
 
     // The install is recorded, the bind is REFUSED (a foreign workspace on an
-    // owned App): the compensating DELETE leaves nothing behind.
+    // owned App): the compensating DELETE removes the inserted id, so all three
+    // tables are byte-identical and the claim answers the missing-install
+    // vocabulary (`unknown`).
     const refused = claimWorld();
-    const before = rows(refused);
     const stranger = binder(refused, FOREIGN);
+    // The binder wrote a membership row, not an installation one; snapshot after it.
+    const beforeInstall = tables(refused);
     const refusedStamp = await createReviewBotsStore(refused).currentTimestamp();
     expect(
       await createReviewBotsStore(refused).bindInstallation("app-claim", 703, FOREIGN, stranger, {
+        id: "claim-row-703",
         accountLogin: "acme-org",
         stamp: refusedStamp,
       }),
-      // The row is gone, so the post-batch read sees no installation and the
-      // claim answers `unknown` — the same refusal vocabulary a missing install
-      // already has. What matters is that nothing survived.
     ).toBe("unknown");
-    expect(rows(refused)).toEqual(before);
+    expect(tables(refused)).toBe(beforeInstall);
+    expect(
+      refused.raw.query("SELECT COUNT(*) AS n FROM github_app_installations WHERE id = 'claim-row-703'").get(),
+    ).toEqual({ n: 0 });
     expect(statesFor(refused, FOREIGN)).toBeNull();
   });
 
-  test("recordIfMissing never revives a row the webhook removed in the same window", async () => {
+  test("the compensating delete never targets a webhook row, even on an equal seen_at", async () => {
     const db = claimWorld({ scope: "shared" });
     const claimer = binder(db, FOREIGN);
-    // The webhook lands first and already knows the installation is gone.
+    const store = createReviewBotsStore(db);
+    const stamp = await store.currentTimestamp();
+    // The webhook writes the row first, in the SAME millisecond the claim picked,
+    // and it is already retired: only the primary key can tell them apart.
     db.raw.run(
       `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
-       VALUES ('removed-now', 'app-claim', 704, 'acme-org', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+       VALUES ('webhook-row', 'app-claim', 704, 'acme-org', '${stamp}', '2026-01-02T00:00:00.000Z')`,
     );
     const before = db.raw
-      .query("SELECT seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 704")
+      .query(
+        "SELECT id, seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 704",
+      )
       .all();
-    const stamp = await createReviewBotsStore(db).currentTimestamp();
 
     expect(
-      await createReviewBotsStore(db).bindInstallation("app-claim", 704, FOREIGN, claimer, {
+      await store.bindInstallation("app-claim", 704, FOREIGN, claimer, {
+        id: "claim-row-704",
         accountLogin: "acme-org",
         stamp,
       }),
     ).toBe("unknown");
-    // DO NOTHING on the insert, no bind, and the DELETE never matches a removed
-    // row: every column stays exactly as the webhook wrote it.
+    // DO NOTHING on the insert, no bind, and the DELETE matches only `claim-row-704`
+    // — which was never written — so the webhook's row survives byte for byte.
     expect(
       db.raw
-        .query("SELECT seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 704")
+        .query(
+          "SELECT id, seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 704",
+        )
         .all(),
     ).toEqual(before);
+  });
+
+  test("a removal webhook with no row leaves a tombstone, so a later claim cannot bind it", async () => {
+    const db = claimWorld({ scope: "shared" });
+    const store = createReviewBotsStore(db);
+    const claimer = binder(db, FOREIGN);
+
+    // `installation.removed` arrives before any `installation.created` row exists.
+    await store.markInstallationRemoved("app-claim", 705);
+    const tombstone = db.raw
+      .query(
+        "SELECT account_login, seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE app_id = 'app-claim' AND installation_id = 705",
+      )
+      .get() as { account_login: string | null; seen_at: string; removed_at: string | null; bound_workspace_id: string | null };
+    expect(tombstone.account_login).toBeNull();
+    expect(tombstone.bound_workspace_id).toBeNull();
+    expect(tombstone.removed_at).toBe(tombstone.seen_at as string | null);
+
+    // A later claim records the probed installation with DO NOTHING (the conflict
+    // no-ops), and `bindUpdate` requires `removed_at IS NULL`: it fails closed.
+    const stamp = await store.currentTimestamp();
+    expect(
+      await store.bindInstallation("app-claim", 705, FOREIGN, claimer, {
+        id: "claim-row-705",
+        accountLogin: "acme-org",
+        stamp,
+      }),
+    ).toBe("unknown");
+    // The tombstone is untouched and the compensating DELETE found nothing.
+    expect(
+      db.raw
+        .query(
+          "SELECT account_login, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 705",
+        )
+        .all(),
+    ).toEqual([
+      { account_login: null, removed_at: tombstone.removed_at, bound_workspace_id: null },
+    ]);
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations WHERE id = 'claim-row-705'").get(),
+    ).toEqual({ n: 0 });
   });
 
   test("getClaimableAppById admits the App for its owner, and for anyone once it is shared", async () => {
