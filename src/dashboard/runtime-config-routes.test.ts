@@ -6,7 +6,7 @@ import type { Env } from "../worker/env";
 import { createMigratedTestD1, type TestD1 } from "../../tests/store/helpers";
 import { withSpaAssets } from "../../tests/helpers/spa";
 import { t } from "../i18n";
-import { SWEEP_LIMITS, getReviewRouteWorkflowGate } from "./runtime-config-store";
+import { SWEEP_LIMITS, getProAppLimit, getReviewRouteWorkflowGate } from "./runtime-config-store";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 
 const SESSION_SECRET = ["test", "runtime", "routes", "session", "32-bytes!"].join("-");
@@ -270,6 +270,19 @@ function storedProLimit(db: TestD1): string | null {
     .prepare("SELECT value FROM review_runtime_settings WHERE key = 'platform.pro_app_limit'")
     .get() as { value: string } | null;
   return row?.value ?? null;
+}
+
+/**
+ * The store's read answer for one row shape. `review_runtime_settings.value` is
+ * NOT NULL, so a NULL value reaches the read only through a row shape the
+ * schema cannot produce today.
+ */
+function rowShape(row: { value?: unknown } | null): Parameters<typeof getProAppLimit>[0] {
+  const statement: { bind: () => unknown; first: () => Promise<{ value?: unknown } | null> } = {
+    bind: () => statement,
+    first: async () => row,
+  };
+  return { prepare: () => statement } as unknown as Parameters<typeof getProAppLimit>[0];
 }
 
 async function putConcurrency(
@@ -706,16 +719,38 @@ describe("PATCH /_internal_admin/api/runtime proAppLimit", () => {
     expect(auditRows(db)).toEqual([]);
   });
 
-  test("an out-of-range stored row reads the default 5 with degraded true", async () => {
-    const { db } = fixture();
-    seed(
-      db,
-      `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
-       VALUES ('platform.pro_app_limit', '101', ?, 'fixture')`,
-      new Date().toISOString(),
-    );
-    const body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
-    expect(body.proAppLimit).toEqual({ value: 5, min: 1, max: 100, degraded: true });
+  test("a stored row that is not an integer reads the default 5 with degraded true", async () => {
+    for (const stored of ["101", "", "abc"]) {
+      const { db } = fixture();
+      seed(
+        db,
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.pro_app_limit', ?, ?, 'fixture')`,
+        stored,
+        new Date().toISOString(),
+      );
+      const body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+      expect(body.proAppLimit, JSON.stringify(stored)).toEqual({
+        value: 5,
+        min: 1,
+        max: 100,
+        degraded: true,
+      });
+    }
+  });
+
+  test("a NULL value in a present row is degraded, an absent row is not", async () => {
+    expect(await getProAppLimit(rowShape({ value: null }))).toEqual({
+      value: 5,
+      degraded: true,
+      reason: "untrusted",
+    });
+    expect(await getProAppLimit(rowShape({ value: undefined }))).toEqual({
+      value: 5,
+      degraded: true,
+      reason: "malformed",
+    });
+    expect(await getProAppLimit(rowShape(null))).toEqual({ value: 5, degraded: false });
   });
 });
 

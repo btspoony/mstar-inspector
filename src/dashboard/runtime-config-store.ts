@@ -1470,10 +1470,11 @@ export async function getProAppLimit(db: DashboardD1): Promise<ProAppLimitRead> 
       return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "malformed" };
     }
     const parsed = parseInRange(row.value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX);
-    if (Number.isNaN(parsed)) {
+    if (parsed === undefined || Number.isNaN(parsed)) {
+      // A present row that is not a stored integer — NULL, empty text, out of range — is not the absent default.
       return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "untrusted" };
     }
-    return { value: parsed ?? PRO_APP_LIMIT_DEFAULT, degraded: false };
+    return { value: parsed, degraded: false };
   } catch {
     return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "read-failed" };
   }
