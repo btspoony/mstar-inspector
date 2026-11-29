@@ -8,6 +8,7 @@ import { AppsPage, appCreateBlockFor, canCreateAppFor, canManageWorkspaceFor, lo
 import { BotsPage } from "../../src/spa/pages/BotsPage";
 import { parseApps } from "../../src/spa/pages/data";
 import { workspaceRefOf } from "../../src/spa/routes";
+import { effectiveMembership } from "../../src/spa/workspace-memberships";
 import { apiBase } from "../../src/spa/workspace-base";
 import { installDom } from "./dom";
 
@@ -145,6 +146,18 @@ async function readCreateGate(
     cleanup();
   }
 }
+
+describe("effective membership resolution", () => {
+  test("an explicit ref that matches nothing never borrows the boot workspace", () => {
+    expect(effectiveMembership(boot, "ghost")).toBeUndefined();
+    expect(effectiveMembership(freeManagerBoot, "ghost")).toBeUndefined();
+  });
+
+  test("a genuinely ref-less mount uses the boot's addressed workspace", () => {
+    expect(effectiveMembership(boot, null)?.id).toBe("ws_a");
+    expect(effectiveMembership({ ...boot, workspaceRef: undefined }, null)).toBeUndefined();
+  });
+});
 
 describe("role-only management eligibility", () => {
   test("a Free manager may still create Review Bots and browse shared Apps", () => {

@@ -350,6 +350,8 @@ export const en = {
       sharedScopeComing:
         "A repository scope shared across several Apps is planned; today each App names its own repositories.",
       noApps: "This workspace has no application yet.",
+      workspaceUnknown:
+        "This page cannot determine the workspace's plan. Open the workspace from the switcher, then add the repository again.",
       goToApps: "Go to the applications page",
       loadingInstallations: "Checking installations…",
       loadInstallationsFailed: "Could not read this App's installations.",

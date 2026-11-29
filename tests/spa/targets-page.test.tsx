@@ -1556,10 +1556,50 @@ describe("the Free add-repository face (mounted)", () => {
       await view.click(addButton as unknown as DomElement | undefined);
 
       const dialog = view.dialog();
-      // No addressed workspace → no plan fact: no Free lock. The server still
-      // refuses a Free submit through the platform gate.
-      expect(dialog?.querySelector('[role="combobox"]')).not.toBeNull();
+      // No addressed workspace → no plan fact: neither a selector nor a lock.
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.workspaceUnknown"));
       expect(dialog?.textContent ?? "").not.toContain(t("en", "targets.addDialog.platformFixed"));
+      expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an explicit ref that matches no membership borrows no boot plan", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+    };
+    const view = await mountTargets(
+      createElement(TargetsPage, { boot }),
+      (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return wireJson({
+            viewer: { login: "mallory", role: "owner" },
+            apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+            default_app: {
+              bot_id: "bot-1",
+              github_app_id: 9401,
+              platform_app: { slug: "acme-inspector", installed: true },
+            },
+            shared_bots: [],
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        return wireJson({});
+      },
+      "http://localhost/dashboard/ghost/repos",
+    );
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      const dialog = view.dialog();
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.workspaceUnknown"));
+      expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
     } finally {
       await view.unmount();
     }

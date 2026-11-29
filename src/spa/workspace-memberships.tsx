@@ -34,9 +34,10 @@ export function useRenameMembership(): (ref: string | null, name: string) => voi
 }
 
 /**
- * The membership a page acts for: the PATH's ref when it resolves, else the
- * boot's addressed workspace. Undefined when neither resolves — the page may
- * not borrow another workspace's plan for its own request, so every
+ * The membership a page acts for: the PATH's ref when it resolves, else — only
+ * on a genuinely ref-less mount — the boot's addressed workspace. An explicit
+ * ref that matches no membership resolves to nothing: the page must not borrow
+ * another workspace's plan for a request addressed to a different one, so every
  * plan-derived control fails closed (no lock, no selector). The server stays
  * authoritative for the addressed request's plan.
  */
@@ -47,7 +48,7 @@ export function effectiveMembership(
   const rows = boot.memberships ?? [];
   const byRef = (ref: string | null | undefined) =>
     ref == null ? undefined : rows.find((m) => m.id === ref || m.slug === ref);
-  return byRef(addressedRef) ?? byRef(boot.workspaceRef);
+  return addressedRef !== null ? byRef(addressedRef) : byRef(boot.workspaceRef);
 }
 
 function noopRename(): void {}

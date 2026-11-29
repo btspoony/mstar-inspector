@@ -946,6 +946,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       // Pro cap comes from its ONE trusted parser (a bound integer, never a
       // CAST of the stored string). The caller's start-time verdict cannot hold
       // across the GitHub round trip; without `mode`, `maxApps` is the guard.
+      // Read→insert window: a cap change landing here applies to the next request; the count check stays atomic.
       const proCap =
         input.mode === undefined || selfHosted === 1 ? null : (await getProAppLimit(db)).value;
       const capGuard =

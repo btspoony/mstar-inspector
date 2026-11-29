@@ -522,6 +522,25 @@ describe("default-App selector (mounted)", () => {
     }
   });
 
+  test("an explicit unmatched ref renders no plan-derived control", async () => {
+    const view = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+      },
+      selectorPayload(),
+      undefined,
+      "http://localhost/dashboard/ghost/apps",
+    );
+    try {
+      expect(view.trigger()).toBe("");
+      expect(view.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+      expect(view.text()).not.toContain(t("en", "apps.defaultApp.label"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("the addressed Free workspace decides, not the paid first row", async () => {
     const view = await mountApps(
       {

@@ -389,6 +389,7 @@ export function AddRepositoryDialogBody({
   appId,
   platformApp,
   locked,
+  appChoiceUnavailable = false,
   defaultAppId,
   installations,
   repositories,
@@ -410,6 +411,8 @@ export function AddRepositoryDialogBody({
   platformApp: { slug: string | null; installed: boolean } | null;
   /** Free: the platform App decides the App of every repository added here. */
   locked: boolean;
+  /** No membership resolves: no plan fact, so neither a selector nor a lock. */
+  appChoiceUnavailable?: boolean;
   /** `default_app.github_app_id`, the App a locked dialog is fixed to. */
   defaultAppId: number | null;
   installations: InstallationsState;
@@ -444,6 +447,7 @@ export function AddRepositoryDialogBody({
   const pinnedMissing = locked && platformApp !== null && platformApp.installed && fixedApp === null;
   const platformBlocked = locked && (platformUnavailable || !platformApp.installed || pinnedMissing);
   const confirmDisabled =
+    appChoiceUnavailable ||
     platformBlocked ||
     apps.length === 0 ||
     !installed ||
@@ -459,7 +463,9 @@ export function AddRepositoryDialogBody({
   const installHref = appInstallHref(selectedApp?.slug ?? null);
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
-      {platformBlocked ? (
+      {appChoiceUnavailable ? (
+        <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.workspaceUnknown")}</p>
+      ) : platformBlocked ? (
         <>
           <p className="text-sm text-muted-foreground">
             {t(
@@ -693,6 +699,7 @@ export function AddRepositoryDialog({
   apps,
   defaultApp,
   locked,
+  appChoiceUnavailable = false,
   existingRepoIds,
   onAdded,
 }: {
@@ -703,6 +710,8 @@ export function AddRepositoryDialog({
   defaultApp: ResolvedDefaultAppPayload | null;
   /** Free: the platform App is the only App this dialog may add through. */
   locked: boolean;
+  /** No membership resolves: the body offers neither a selector nor a lock. */
+  appChoiceUnavailable?: boolean;
   existingRepoIds: ReadonlySet<number>;
   onAdded: () => void;
 }) {
@@ -714,12 +723,15 @@ export function AddRepositoryDialog({
   // carry it, select NOTHING (the body blocks) rather than another row the
   // server would refuse. A stale unlocked default falls through to the first
   // row (S9).
-  const selectedApp = locked
-    ? (apps.find((app) => app.app_id === defaultApp?.github_app_id) ?? null)
-    : (apps.find((app) => app.app_id === pickedAppId) ??
-        apps.find((app) => app.app_id === defaultApp?.github_app_id) ??
-        apps[0] ??
-        null);
+  const selectedApp =
+    appChoiceUnavailable
+      ? null
+      : locked
+        ? (apps.find((app) => app.app_id === defaultApp?.github_app_id) ?? null)
+        : (apps.find((app) => app.app_id === pickedAppId) ??
+            apps.find((app) => app.app_id === defaultApp?.github_app_id) ??
+            apps[0] ??
+            null);
   const appId = selectedApp === null ? "" : String(selectedApp.app_id);
   const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
@@ -898,6 +910,7 @@ export function AddRepositoryDialog({
           appId={appId}
           platformApp={defaultApp?.platform_app ?? null}
           locked={locked}
+          appChoiceUnavailable={appChoiceUnavailable}
           defaultAppId={defaultApp?.github_app_id ?? null}
           installations={installations}
           repositories={repositories}
@@ -934,17 +947,6 @@ function canManageHere(boot: SpaBoot): boolean {
   const ref = boot.workspaceRef;
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
-}
-/**
- * Free-ness for the add dialog, read from the workspace this page acts for —
- * the path ref, else the boot's addressed workspace, else the first membership
- * (the ref-less `/dashboard` mount included). No membership row at all means no
- * plan knowledge: the dialog keeps its selector and the server refusal holds.
- */
-function isFreeWorkspaceHere(boot: SpaBoot, base: string): boolean {
-  const ref = base === "/dashboard" ? null : base.slice("/dashboard/".length);
-  const membership = effectiveMembership(boot, ref);
-  return membership !== undefined && isFreeTierPlan(membership.planId);
 }
 export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
@@ -997,6 +999,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     return <PageSkeleton locale={locale} kind="table" />;
   }
   const canManage = state === "ok" && canManageHere(boot);
+  // The plan fact must answer for THIS request's workspace. An unresolved
+  // membership means no plan knowledge: the dialog offers neither a selector
+  // nor a Free lock, and the server remains authoritative.
+  const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
+  const membership = effectiveMembership(boot, addressedRef);
   return (
     <>
       <TargetsView
@@ -1032,7 +1039,8 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           defaultApp={defaultApp}
           // An absent block means this read knows no platform fact; the POST is
           // still refused, so the dialog is left exactly as it was.
-          locked={defaultApp !== null && isFreeWorkspaceHere(boot, base)}
+          locked={membership !== undefined && defaultApp !== null && isFreeTierPlan(membership.planId)}
+          appChoiceUnavailable={membership === undefined}
           existingRepoIds={existingRepoIds}
           onAdded={() => void load({ background: true })}
         />
