@@ -99,8 +99,18 @@ const IMPACT = { count: 2, total: 12, startsOn: "2026-12-01" };
 const publishButton = (surface: Surface): DomElement | null =>
   surface.container.querySelector('button[type="submit"]');
 
+// The preview action is the only button reading "Check impact"; the version
+// rows' expand toggles are `<button type="button">` too, so a bare type
+// selector would be ambiguous.
 const previewButton = (surface: Surface): DomElement | null =>
-  surface.container.querySelector('button[type="button"]');
+  Array.from(surface.container.querySelectorAll('button[type="button"]')).find(
+    (button) => button.textContent === t("en", "admin.quotaVersions.previewAction"),
+  ) ?? null;
+
+const expandToggle = (surface: Surface, version: number): DomElement | null =>
+  Array.from(surface.container.querySelectorAll("button[aria-expanded]")).find((button) =>
+    button.textContent?.includes(`v${version}`),
+  ) ?? null;
 
 describe("console quota versions page", () => {
   test("lists each version with its interval and the current marker", async () => {
@@ -229,4 +239,97 @@ describe("console quota versions page", () => {
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(true);
     await surface.close();
   });
+  test("expanding a version row states its published numbers, unlimited spelled for null", async () => {
+    const surface = await mount(() => json(DATA));
+
+    const toggle = expandToggle(surface, 1);
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("type")).toBe("button");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(surface.container.querySelector('[role="region"]')).toBeNull();
+
+    await surface.click(toggle);
+
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    const controls = toggle?.getAttribute("aria-controls");
+    expect(controls).toBeTruthy();
+    const region = surface.container.querySelector(`#${controls}`);
+    expect(region).not.toBeNull();
+    expect(region?.getAttribute("role")).toBe("region");
+
+    const body = region?.textContent ?? "";
+    expect(body).toContain(t("en", "admin.quotaVersions.detailsTitle"));
+    expect(body).toContain("1");
+    expect(body).toContain("2");
+    expect(body).toContain("6");
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
+    );
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 }),
+    );
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", {
+        plan: "Unlimited",
+        ceiling: t("en", "admin.quotaVersions.detailsUnlimited"),
+      }),
+    );
+    expect(body).not.toContain("null");
+
+    await surface.click(toggle);
+
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(surface.container.querySelector('[role="region"]')).toBeNull();
+    await surface.close();
+  });
+
+  test("opening another version's toggle moves the single details row", async () => {
+    const two = {
+      ...DATA,
+      versions: [
+        DATA.versions[0],
+        {
+          id: "quota-v0",
+          version: 0,
+          effectiveFrom: "2026-09-01T00:00:00.000Z",
+          effectiveTo: "2026-10-24T00:00:00.000Z",
+          state: "past",
+          base: { quick: 3, default: 4, deep: 8 },
+          rpPerCredit: 10,
+          notes: null,
+          monthlyRp: { free: 1000, pro: 10000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(two));
+
+    const firstToggle = expandToggle(surface, 1);
+    const secondToggle = expandToggle(surface, 0);
+    expect(firstToggle).not.toBeNull();
+    expect(secondToggle).not.toBeNull();
+    expect(firstToggle).not.toBe(secondToggle);
+
+    await surface.click(firstToggle);
+    expect(surface.container.querySelectorAll('[role="region"]').length).toBe(1);
+    const firstRegionId = surface.container
+      .querySelector('[role="region"]')
+      ?.getAttribute("id");
+    expect(firstToggle?.getAttribute("aria-controls")).toBe(firstRegionId);
+    expect(surface.container.querySelector('[role="region"]')?.textContent).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
+    );
+
+    await surface.click(secondToggle);
+    expect(surface.container.querySelectorAll('[role="region"]').length).toBe(1);
+    expect(firstToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(secondToggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(secondToggle?.getAttribute("aria-controls")).toBe(
+      surface.container.querySelector('[role="region"]')?.getAttribute("id"),
+    );
+    expect(surface.container.querySelector('[role="region"]')?.textContent).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 1000 }),
+    );
+    await surface.close();
+  });
+
 });

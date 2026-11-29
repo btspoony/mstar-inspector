@@ -1647,6 +1647,13 @@ export const en = {
       fieldRpPerCredit: "RP per credit",
       fieldMonthlyRp: "Monthly RP · {plan}",
       monthlyRpHint: "Leave blank for no monthly limit.",
+      detailsToggle: "Show the numbers version {version} publishes",
+      detailsTitle: "What this version publishes",
+      detailsWeights: "Level weights — quick {quick} · standard {standard} · deep {deep}",
+      detailsRpPerCredit: "RP per credit: {value}",
+      detailsCeiling: "{plan}: {ceiling} RP monthly",
+      detailsUnlimited: "unlimited",
+      detailsClose: "Close",
       publish: "Create version",
       previewCount:
         "{count} of {total} workspaces would be over their monthly limit at today's usage under these numbers.",
