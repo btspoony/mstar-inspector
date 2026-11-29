@@ -13,6 +13,7 @@ tags:
 applies_when:
   - replacing a source-string pin with a rendered assertion
   - reviewing a test-suite migration
+last_updated: 2026-10-26
 ---
 
 # Assertion migration equivalence

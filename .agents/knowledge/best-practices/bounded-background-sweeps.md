@@ -13,6 +13,7 @@ tags:
 applies_when:
   - a cron job sweeps a growing backlog
   - a sweep must stay bounded in cost and fair to old rows
+last_updated: 2026-10-26
 ---
 
 # Bounded background sweeps

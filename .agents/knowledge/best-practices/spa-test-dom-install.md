@@ -13,6 +13,7 @@ tags:
 applies_when:
   - a test suite needs a DOM before mounting React
   - test correctness depends on file evaluation order
+last_updated: 2026-10-26
 ---
 
 # SPA test DOM install: warm is not install

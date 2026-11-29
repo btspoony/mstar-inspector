@@ -4,6 +4,7 @@ date: 2026-11-10
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
+last_updated: 2026-10-23
 ---
 
 # Runtime-surface package boundaries
