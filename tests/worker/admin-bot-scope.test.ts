@@ -383,6 +383,8 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     seedWorkspace(db, "acme");
+    seedBot(db, "app-acme", { githubAppId: 7201, workspaceId: "acme" });
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-acme' WHERE id = 'acme'").run();
 
     const set = await adminRequest(db, "/api/official-workspace", {
       method: "PATCH",
@@ -391,6 +393,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     expect(set.status).toBe(200);
     expect(await set.json()).toEqual({ workspaceId: "acme" });
     expect(officialRow(db)).toBe("acme");
+    expect(storedScope(db, "app-acme").scope).toBe("shared");
 
     const clear = await adminRequest(db, "/api/official-workspace", {
       method: "PATCH",
@@ -400,22 +403,18 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     expect(await clear.json()).toEqual({ workspaceId: null });
     expect(officialRow(db)).toBeNull();
 
-    expect(audits(db)).toEqual([
-      {
-        action: "runtime.official_workspace.set",
-        actor_login: OPERATOR,
-        target_type: "runtime",
-        target_id: OFFICIAL_KEY,
-        detail: { before: null, after: "acme" },
-      },
-      {
-        action: "runtime.official_workspace.set",
-        actor_login: OPERATOR,
-        target_type: "runtime",
-        target_id: OFFICIAL_KEY,
-        detail: { before: "acme", after: null },
-      },
+    expect(audits(db).map((row) => row.action)).toEqual([
+      "runtime.official_workspace.set",
+      "runtime.app_scope.set",
+      "runtime.official_workspace.set",
     ]);
+    expect(audits(db).at(-1)).toEqual({
+      action: "runtime.official_workspace.set",
+      actor_login: OPERATOR,
+      target_type: "runtime",
+      target_id: OFFICIAL_KEY,
+      detail: { before: "acme", after: null },
+    });
 
     const again = await adminRequest(db, "/api/official-workspace", {
       method: "PATCH",
@@ -423,7 +422,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     });
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual({ workspaceId: null });
-    expect(audits(db)).toHaveLength(2);
+    expect(audits(db)).toHaveLength(3);
   });
 
   test("a non-operator gets the empty 404 and writes nothing", async () => {

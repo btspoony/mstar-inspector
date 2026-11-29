@@ -94,14 +94,63 @@ describe("official workspace read (contract § 7.2.1)", () => {
 });
 
 describe("official workspace write (contract § 7.2.2)", () => {
-  test("an accepted id is stored with one audit row carrying before/after", async () => {
+  /**
+   * One App owned by `workspaceId`: the App row plus its ownership mapping.
+   * `installedOnly` skips the mapping and records an installation instead — the
+   * shape an App has when the workspace merely installs someone else's.
+   */
+  function seedApp(
+    db: TestD1,
+    id: string,
+    workspaceId: string,
+    githubAppId: number,
+    installedOnly = false,
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+            status, deleted_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'enc', 'enc', 'acme', 'active', NULL, ?, ?)`,
+      )
+      .run(id, githubAppId, id, NOW, NOW);
+    if (installedOnly) {
+      db.raw
+        .prepare(
+          `INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(id, workspaceId, NOW);
+      return;
+    }
+    db.raw
+      .prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES (?, ?)")
+      .run(id, workspaceId);
+  }
+
+  function setStoredDefault(db: TestD1, workspaceId: string, appId: string): void {
+    db.raw.prepare("UPDATE workspaces SET default_app_id = ? WHERE id = ?").run(appId, workspaceId);
+  }
+
+  function scopeOf(db: TestD1, appId: string): { scope: string; shared_at: string | null } {
+    return db.raw
+      .prepare("SELECT scope, shared_at FROM github_apps WHERE id = ?")
+      .get(appId) as { scope: string; shared_at: string | null };
+  }
+
+  test("an accepted id is stored, publishes its default App, and audits both", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
     seedWorkspace(db, "other");
+    seedApp(db, "app-acme", "acme", 6101);
+    seedApp(db, "app-other", "other", 6102);
+    setStoredDefault(db, "acme", "app-acme");
+    setStoredDefault(db, "other", "app-other");
 
     expect(await setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW })).toBe("acme");
     expect(storedValue(db)).toBe("acme");
     expect(await readOfficialWorkspaceId(db)).toBe("acme");
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: NOW });
 
     expect(await setOfficialWorkspace(db, { workspaceId: "other", actor: "operator", now: LATER })).toBe("other");
     expect(storedValue(db)).toBe("other");
@@ -114,10 +163,28 @@ describe("official workspace write (contract § 7.2.2)", () => {
         detail: { before: null, after: "acme" },
       },
       {
+        action: "runtime.app_scope.set",
+        target_type: "app",
+        target_id: "app-acme",
+        detail: {
+          before: { scope: "owned", shared_at: null },
+          after: { scope: "shared", shared_at: NOW },
+        },
+      },
+      {
         action: "runtime.official_workspace.set",
         target_type: "runtime",
         target_id: OFFICIAL_WORKSPACE_KEY,
         detail: { before: "acme", after: "other" },
+      },
+      {
+        action: "runtime.app_scope.set",
+        target_type: "app",
+        target_id: "app-other",
+        detail: {
+          before: { scope: "owned", shared_at: null },
+          after: { scope: "shared", shared_at: LATER },
+        },
       },
     ]);
   });
@@ -125,18 +192,27 @@ describe("official workspace write (contract § 7.2.2)", () => {
   test("a padded id is stored trimmed", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedApp(db, "app-acme", "acme", 6111);
+    setStoredDefault(db, "acme", "app-acme");
 
     expect(await setOfficialWorkspace(db, { workspaceId: " acme ", actor: "operator", now: NOW })).toBe("acme");
     expect(storedValue(db)).toBe("acme");
     expect(await readOfficialWorkspaceId(db)).toBe("acme");
-    expect(audits(db)).toEqual([
-      {
-        action: "runtime.official_workspace.set",
-        target_type: "runtime",
-        target_id: OFFICIAL_WORKSPACE_KEY,
-        detail: { before: null, after: "acme" },
-      },
-    ]);
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: NOW });
+  });
+
+  test("an already-shared App is not re-audited", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedApp(db, "app-acme", "acme", 6121);
+    db.raw
+      .prepare("UPDATE github_apps SET scope = 'shared', shared_at = '2026-01-05T00:00:00.000Z' WHERE id = ?")
+      .run("app-acme");
+    setStoredDefault(db, "acme", "app-acme");
+
+    expect(await setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW })).toBe("acme");
+    expect(audits(db).map((row) => row.action)).toEqual(["runtime.official_workspace.set"]);
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: "2026-01-05T00:00:00.000Z" });
   });
 
   test("an unknown, retired or malformed id is refused with no row and no audit row", async () => {
@@ -154,13 +230,64 @@ describe("official workspace write (contract § 7.2.2)", () => {
     expect(audits(db)).toEqual([]);
   });
 
+  test("a target with no stored default App is refused with zero writes", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+
+    await expect(
+      setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_requires_default_app" });
+    expect(storedValue(db)).toBeNull();
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("a Free target is refused — it can hold no stored default App", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "free");
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('free', 'free', 'active', ?, ?)`,
+      )
+      .run(NOW, NOW);
+    seedApp(db, "app-free", "free", 6121);
+
+    // `setDefaultApp` refuses a Free workspace's write, so a Free target reaches
+    // this guard in its only reachable state: no stored default App.
+    await expect(
+      setOfficialWorkspace(db, { workspaceId: "free", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_requires_default_app" });
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-free")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("a target whose default App it only installs is refused with zero writes", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedApp(db, "app-installed", "acme", 6131, true);
+    setStoredDefault(db, "acme", "app-installed");
+
+    await expect(
+      setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_default_app_not_owned" });
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-installed")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
   test("clearing deletes the row, audits it once and is idempotent", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");
+    seedApp(db, "app-acme", "acme", 6141);
+    setStoredDefault(db, "acme", "app-acme");
     await setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW });
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: NOW });
 
     expect(await setOfficialWorkspace(db, { workspaceId: null, actor: "operator", now: LATER })).toBeNull();
     expect(storedValue(db)).toBeNull();
+    // Clearing never unshares: the App keeps the share the SET gave it.
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: NOW });
     expect(audits(db).at(-1)).toEqual({
       action: "runtime.official_workspace.set",
       target_type: "runtime",

@@ -32,6 +32,7 @@ import {
   SEATS_SMALL_DIFF_SEATS_MIN,
   REVIEW_ATTEMPT_CAP_MIN_MS,
   RuntimeConfigError,
+  OfficialWorkspaceRefusalError,
   SWEEP_LIMITS,
   SYSTEM_CONCURRENCY_MAX,
   UnknownWorkspaceError,
@@ -645,6 +646,13 @@ async function assignOfficialWorkspace(c: AdminContext): Promise<Response> {
     });
   } catch (error) {
     if (error instanceof UnknownWorkspaceError) return c.json({ error: "workspace not found" }, 400);
+    if (error instanceof OfficialWorkspaceRefusalError) {
+      const copy =
+        error.reason === "official_workspace_requires_default_app"
+          ? "the workspace has no default App — choose one before designating it"
+          : "the workspace installs its default App but does not own it, so it cannot be shared";
+      return c.json({ error: copy, code: error.reason }, 409);
+    }
     throw error;
   }
 }

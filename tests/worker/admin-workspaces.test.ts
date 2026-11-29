@@ -586,3 +586,117 @@ describe("the workspace routes answer only an allowlisted operator on saas", () 
     expect(auditRows(db)).toEqual([]);
   });
 });
+
+describe("PATCH /_internal_admin/api/official-workspace", () => {
+  function insertApp(db: TestD1, id: string, githubAppId: number, owner: string | null): void {
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+            status, deleted_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'enc', 'enc', 'acme', 'active', NULL, ?, ?)`,
+      )
+      .run(id, githubAppId, id, STAMP, STAMP);
+    if (owner !== null) {
+      db.raw.prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES (?, ?)").run(id, owner);
+    }
+  }
+
+  function storedDefault(db: TestD1, workspaceId: string): string | null {
+    return (
+      db.raw.prepare("SELECT default_app_id FROM workspaces WHERE id = ?").get(workspaceId) as {
+        default_app_id: string | null;
+      }
+    ).default_app_id;
+  }
+
+  function officialId(db: TestD1): string | null {
+    return (
+      db.raw
+        .prepare("SELECT value FROM review_runtime_settings WHERE key = 'platform.official_workspace_id'")
+        .get() as { value: string } | null
+    )?.value ?? null;
+  }
+
+  const path = "/api/official-workspace" as const;
+  const setBody = JSON.stringify({ workspaceId: "ws-alpha" });
+
+  test("a stored default App is published and designated with both audit rows", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertApp(db, "app-alpha", 7301, "ws-alpha");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-alpha' WHERE id = 'ws-alpha'").run();
+
+    const res = await api(db, { method: "PATCH", path, body: setBody });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ workspaceId: "ws-alpha" });
+    expect(officialId(db)).toBe("ws-alpha");
+
+    const app = db.raw.prepare("SELECT scope FROM github_apps WHERE id = 'app-alpha'").get() as {
+      scope: string;
+    };
+    expect(app.scope).toBe("shared");
+    expect(auditRows(db).map((row) => `${row.action} ${row.target_id}`)).toEqual([
+      "runtime.official_workspace.set platform.official_workspace_id",
+      "runtime.app_scope.set app-alpha",
+    ]);
+  });
+
+  test("a target with no stored default App answers a 409 carrying the code and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    const res = await api(db, { method: "PATCH", path, body: setBody });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "the workspace has no default App — choose one before designating it",
+      code: "official_workspace_requires_default_app",
+    });
+    expect(officialId(db)).toBeNull();
+    expect(auditRows(db)).toEqual([]);
+  });
+
+  test("a target that only installs its default App answers the not-owned 409 and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertApp(db, "app-alien", 7302, null);
+    db.raw
+      .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)")
+      .run("app-alien", "ws-alpha", STAMP);
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-alien' WHERE id = 'ws-alpha'").run();
+
+    const res = await api(db, { method: "PATCH", path, body: setBody });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "the workspace installs its default App but does not own it, so it cannot be shared",
+      code: "official_workspace_default_app_not_owned",
+    });
+    expect(storedDefault(db, "ws-alpha")).toBe("app-alien");
+    expect(officialId(db)).toBeNull();
+    expect(auditRows(db)).toEqual([]);
+  });
+
+  test("clearing a broken designation succeeds and leaves the App shared", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+    insertApp(db, "app-alpha", 7303, "ws-alpha");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-alpha' WHERE id = 'ws-alpha'").run();
+    expect((await api(db, { method: "PATCH", path, body: setBody })).status).toBe(200);
+
+    // The operator then breaks the pair; clearing must still be the escape hatch.
+    db.raw.prepare("UPDATE workspaces SET default_app_id = NULL WHERE id = 'ws-alpha'").run();
+    const res = await api(db, { method: "PATCH", path, body: JSON.stringify({ workspaceId: null }) });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ workspaceId: null });
+    expect(officialId(db)).toBeNull();
+
+    const app = db.raw.prepare("SELECT scope FROM github_apps WHERE id = 'app-alpha'").get() as {
+      scope: string;
+    };
+    expect(app.scope).toBe("shared");
+  });
+});

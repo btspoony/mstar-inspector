@@ -188,11 +188,22 @@ function resolveRow(
     : { concurrency: parsed, degraded: false };
 }
 
-/** Why a write was refused: a value outside the level's accepted range, or a
- * workspace target that does not exist. A workspace write is never refused for
- * the system quota's sake — that comparison would disclose the platform number.
+/** Why an official-workspace SET was refused: the target holds no live stored
+ * default App, or holds one it only installs. */
+export type OfficialWorkspaceRefusal =
+  | "official_workspace_requires_default_app"
+  | "official_workspace_default_app_not_owned";
+
+/** Why a write was refused: a value outside the level's accepted range, a
+ * workspace target that does not exist, or an official-workspace target whose
+ * stored default App cannot become the platform App. A workspace write is never
+ * refused for the system quota's sake — that comparison would disclose the
+ * platform number.
  */
-export type RuntimeConfigRefusal = "invalid_value" | "unknown_workspace";
+export type RuntimeConfigRefusal =
+  | "invalid_value"
+  | "unknown_workspace"
+  | OfficialWorkspaceRefusal;
 
 /** A refused write. The route maps `reason` to its keyed 400/404. */
 export class RuntimeConfigError extends Error {
@@ -472,6 +483,19 @@ export class UnknownWorkspaceError extends RuntimeConfigError {
   constructor(workspaceId: string) {
     super("unknown_workspace", `no workspace ${workspaceId}`);
     this.name = "UnknownWorkspaceError";
+  }
+}
+
+/**
+ * A refused official-workspace SET: the target cannot supply the platform App.
+ * `reason` is the code the admin route answers with a keyed 409.
+ */
+export class OfficialWorkspaceRefusalError extends RuntimeConfigError {
+  constructor(reason: OfficialWorkspaceRefusal, workspaceId: string) {
+    super(reason, reason === "official_workspace_requires_default_app"
+      ? `workspace ${workspaceId} has no default App`
+      : `workspace ${workspaceId} does not own its default App`);
+    this.name = "OfficialWorkspaceRefusalError";
   }
 }
 
@@ -1447,6 +1471,49 @@ export async function readOfficialWorkspaceId(db: DashboardD1): Promise<string |
   return row?.id ?? null;
 }
 
+/**
+ * The one condition a SET needs: the workspace is live, stores a live default
+ * App, and OWNS it. An installed-only App can never be shared, so it can never
+ * become the platform App. Stated once and carried by every statement of the
+ * batch, so a refused set writes no audit row and the share cannot land on a
+ * workspace the settings upsert then rejects.
+ *
+ * The plan gate is absent on purpose: Free cannot store a default App
+ * (`setDefaultApp` refuses one), so a Free workspace fails here as "no stored
+ * default" rather than through a second, redundant check.
+ */
+const officialDefaultAppSql = (workspaceRef: string) => `EXISTS (
+           SELECT 1 FROM workspaces w
+             JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+             JOIN app_workspaces aw ON aw.app_id = a.id AND aw.workspace_id = w.id
+            WHERE w.id = ${workspaceRef} AND w.deleted_at IS NULL)`;
+
+/**
+ * Publishing the stored default in the same batch: App sharing is gated to the
+ * official workspace's own Apps, so requiring an already-shared App would be
+ * unsatisfiable on a fresh deployment. This row is the same audit action the
+ * App share switch writes — one vocabulary for one transition.
+ *
+ * `?2` is the workspace id; `?3`/`?4` are the share stamp and the audit stamp.
+ */
+const OFFICIAL_WORKSPACE_SHARE_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  SELECT ?1, ?5, 'runtime.app_scope.set', 'app', a.id,
+         json_object('before', json_object('scope', a.scope, 'shared_at', a.shared_at),
+                     'after', json_object('scope', 'shared', 'shared_at', ?3)),
+         ?4
+    FROM github_apps a
+   WHERE a.id = (SELECT default_app_id FROM workspaces WHERE id = ?2 AND deleted_at IS NULL)
+     AND a.deleted_at IS NULL AND a.scope <> 'shared'
+     AND ${officialDefaultAppSql("?2")}`;
+
+const OFFICIAL_WORKSPACE_SHARE_SQL = `
+  UPDATE github_apps SET scope = 'shared', shared_at = ?2
+   WHERE id = (SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL)
+     AND deleted_at IS NULL AND scope <> 'shared'
+     AND ${officialDefaultAppSql("?1")}`;
+
 const OFFICIAL_WORKSPACE_SET_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
@@ -1456,16 +1523,23 @@ const OFFICIAL_WORKSPACE_SET_AUDIT_SQL = `
                                  WHERE key = '${OFFICIAL_WORKSPACE_KEY}'),
                      'after', ?3),
          ?4
-   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?3 AND deleted_at IS NULL)`;
+   WHERE ${officialDefaultAppSql("?3")}`;
 
 const OFFICIAL_WORKSPACE_SET_SQL = `
   INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
   SELECT ?1, ?2, ?3, ?4
-   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?2 AND deleted_at IS NULL)
+   WHERE ${officialDefaultAppSql("?2")}
   ON CONFLICT (key) DO UPDATE SET
     value = excluded.value,
     updated_at = excluded.updated_at,
     updated_by = excluded.updated_by`;
+
+/** Classifies a zero-change set without writing anything. */
+const OFFICIAL_WORKSPACE_FACTS_SQL = `
+  SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
+         EXISTS (SELECT 1 FROM workspaces w
+                   JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS has_app`;
 
 const OFFICIAL_WORKSPACE_CLEAR_AUDIT_SQL = `
   INSERT INTO platform_audit_events
@@ -1482,9 +1556,15 @@ const OFFICIAL_WORKSPACE_CLEAR_AUDIT_SQL = `
 const OFFICIAL_WORKSPACE_CLEAR_SQL = `DELETE FROM review_runtime_settings WHERE key = ?1`;
 
 /**
- * Set or clear the official workspace. An id must name a live workspace —
- * anything else is `unknown_workspace` with zero rows and zero audit rows — and
- * `null` clears the row. Returns the resulting id.
+ * Set or clear the official workspace. `null` clears the designation — always,
+ * including when the stored default App is already broken: clearing is the
+ * operator's escape hatch and never unshares anything.
+ *
+ * An id must name a live workspace whose stored default App is live and OWNED
+ * by it; that App is flipped to `shared` with its own audit row in the same
+ * batch, so one action reaches the state the platform App resolver needs.
+ * Anything else is `unknown_workspace` or an `OfficialWorkspaceRefusalError`,
+ * with zero rows and zero audit rows written.
  */
 export async function setOfficialWorkspace(
   db: DashboardD1,
@@ -1502,12 +1582,24 @@ export async function setOfficialWorkspace(
 
   const id = workspaceId.trim();
   if (!OFFICIAL_WORKSPACE_ID_PATTERN.test(id)) throw new UnknownWorkspaceError(workspaceId);
-  const [, upsert] = await db.batch([
+  const [,,, upsert] = await db.batch([
     db.prepare(OFFICIAL_WORKSPACE_SET_AUDIT_SQL).bind(crypto.randomUUID(), actor, id, now),
+    db.prepare(OFFICIAL_WORKSPACE_SHARE_AUDIT_SQL).bind(crypto.randomUUID(), id, now, now, actor),
+    db.prepare(OFFICIAL_WORKSPACE_SHARE_SQL).bind(id, now),
     db.prepare(OFFICIAL_WORKSPACE_SET_SQL).bind(OFFICIAL_WORKSPACE_KEY, id, now, actor),
   ]);
-  if ((upsert?.meta.changes ?? 0) === 0) throw new UnknownWorkspaceError(workspaceId);
-  return id;
+  if ((upsert?.meta.changes ?? 0) > 0) return id;
+  const facts = await db
+    .prepare(OFFICIAL_WORKSPACE_FACTS_SQL)
+    .bind(id)
+    .first<{ live: number; has_app: number }>();
+  if (facts === null || facts.live !== 1) throw new UnknownWorkspaceError(workspaceId);
+  throw new OfficialWorkspaceRefusalError(
+    facts.has_app === 1
+      ? "official_workspace_default_app_not_owned"
+      : "official_workspace_requires_default_app",
+    id,
+  );
 }
 
 /** The maintenance toggle: `'1'` while the platform is closed, `'0'` otherwise. */
