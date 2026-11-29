@@ -30,7 +30,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
 
       # Bun's install cache is content-addressed, so a restored entry cannot
       # change what a frozen install resolves — it only skips the download.
@@ -99,7 +99,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
 
       # `wrangler` hashes the Dockerfile alone, so an image input change that
       # leaves its `# image-inputs:` fingerprint stale would deploy the Worker

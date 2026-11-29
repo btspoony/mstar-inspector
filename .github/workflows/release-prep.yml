@@ -48,7 +48,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
 
       # Bun's install cache is content-addressed, so a restored entry cannot
       # change what a frozen install resolves — it only skips the download, and
