@@ -195,7 +195,7 @@ Admission starts from the claimable workspaces of the signed-in user: live works
 
 The chooser is a zero-script page: it lists the candidate workspaces as links that re-enter the same path with `installation_id` and `workspace=<id>`, states the claim's exclusivity and irreversibility, and writes nothing and starts no OAuth step-up. `?workspace=` is admitted only for a candidate; anything else answers 403.
 
-The claim itself is first-binder-wins and the installation-account check is unchanged: the OAuth callback still proves, with the signed-in manager's own GitHub user token, that they administer the installation's account — the user themselves, or an organization where they are an `active` admin — before the guarded `UPDATE … SET bound_workspace_id` runs. A second live claim answers 409, and no route unbinds or transfers one.
+The claim itself is first-binder-wins and the installation-account check is unchanged: the OAuth callback still proves, with the signed-in manager's own GitHub user token, that they administer the installation's account — the user themselves, or an organization where they are an `active` admin — before the guarded `UPDATE … SET bound_workspace_id` runs. A live claim held by a workspace outside the caller's claimable candidates answers 409; when the claimer is one of those candidates the route redirects to that workspace's App detail instead. No route unbinds or transfers a live claim.
 
 The login leg accepts exactly one return path — same origin, under `/setup/`, at most 512 characters, no `//`, backslash or dot segment — and otherwise lands on the default signed-in page. A successful claim still lands on the App detail with `?from=installed`, not the raw setup URL.
 
