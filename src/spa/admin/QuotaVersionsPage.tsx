@@ -1,5 +1,6 @@
 import { useState, type SubmitEvent } from "react";
-import { Button, CardContent, CardHeader, Input } from "@design-system";
+import { ChevronRight } from "lucide-react";
+import { Button, CardContent, CardHeader, cn, Input } from "@design-system";
 import { quotaStartsOn } from "../../store/quota-store";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -88,11 +89,35 @@ function candidateOf(drafts: Drafts, data: QuotaVersionsData): QuotaCandidate | 
 
 export function QuotaVersionsPage({ locale }: { locale: Locale }) {
   const { state, reload } = useLoaded(readQuotaVersions);
+  const [openVersionId, setOpenVersionId] = useState<string | null>(null);
 
   const columns: DataTableColumn<QuotaVersionRow>[] = [
     {
       header: t(locale, "admin.quotaVersions.versionColumn"),
-      cell: (row) => <span className="text-sm font-medium tabular-nums">v{row.version}</span>,
+      cell: (row) => {
+        const open = row.id === openVersionId;
+        return (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="font-medium tabular-nums text-foreground"
+            aria-expanded={open}
+            aria-controls={open ? `details-${row.id}` : undefined}
+            // The name states the action the press performs now: opening while
+            // closed, hiding while open, after the foldLabel / hideDetails shape.
+            aria-label={t(
+              locale,
+              open ? "admin.quotaVersions.detailsHideToggle" : "admin.quotaVersions.detailsShowToggle",
+              { version: row.version },
+            )}
+            onClick={() => setOpenVersionId(open ? null : row.id)}
+          >
+            <ChevronRight aria-hidden="true" className={cn("transition-transform", open && "rotate-90")} />
+            v{row.version}
+          </Button>
+        );
+      },
       meta: (row) => row.notes,
     },
     {
@@ -142,7 +167,13 @@ export function QuotaVersionsPage({ locale }: { locale: Locale }) {
                 })}
               />
             )}
-            <DataTable columns={columns} rows={data.versions} rowKey={(row) => row.id} />
+            <DataTable
+              columns={columns}
+              rows={data.versions}
+              rowKey={(row) => row.id}
+              details={(row) => <QuotaVersionDetails locale={locale} row={row} plans={data.plans} />}
+              expandedKey={openVersionId}
+            />
             <CreateQuotaVersionForm
               key={data.judgingVersion ?? 0}
               locale={locale}
@@ -153,6 +184,54 @@ export function QuotaVersionsPage({ locale }: { locale: Locale }) {
         )}
       </Screen>
     </section>
+  );
+}
+
+function QuotaVersionDetails({
+  locale,
+  row,
+  plans,
+}: {
+  locale: Locale;
+  row: QuotaVersionRow;
+  plans: QuotaVersionsData["plans"];
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <p className="text-sm font-medium">{t(locale, "admin.quotaVersions.detailsTitle")}</p>
+      <p className="text-sm tabular-nums">
+        {t(locale, "admin.quotaVersions.detailsWeights", {
+          quick: row.base.quick,
+          standard: row.base.default,
+          deep: row.base.deep,
+        })}
+      </p>
+      <p className="text-sm tabular-nums">
+        {t(locale, "admin.quotaVersions.detailsRpPerCredit", { value: row.rpPerCredit })}
+      </p>
+      <ul className="flex flex-col gap-0.5">
+        {plans.map((plan) => {
+          // An absent own key — Object.hasOwn, matching the server's coverage
+          // test — means this version does not cover the plan at all; an
+          // explicit null means covered without a ceiling. A covered plan
+          // renders through the unit-bearing ceiling template — either as its
+          // number or as the unlimited spelling — while an uncovered plan gets
+          // its own unitless sentence.
+          const covered = Object.hasOwn(row.monthlyRp, plan.id);
+          const line = covered
+            ? t(locale, "admin.quotaVersions.detailsCeiling", {
+                plan: plan.name,
+                ceiling: row.monthlyRp[plan.id] ?? t(locale, "admin.quotaVersions.detailsUnlimited"),
+              })
+            : t(locale, "admin.quotaVersions.detailsNotCovered", { plan: plan.name });
+          return (
+            <li key={plan.id} className="text-sm tabular-nums">
+              {line}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 

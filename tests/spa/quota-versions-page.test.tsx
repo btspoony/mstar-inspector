@@ -99,8 +99,18 @@ const IMPACT = { count: 2, total: 12, startsOn: "2026-12-01" };
 const publishButton = (surface: Surface): DomElement | null =>
   surface.container.querySelector('button[type="submit"]');
 
+// The preview action is the only button reading "Check impact"; the version
+// rows' expand toggles are `<button type="button">` too, so a bare type
+// selector would be ambiguous.
 const previewButton = (surface: Surface): DomElement | null =>
-  surface.container.querySelector('button[type="button"]');
+  Array.from(surface.container.querySelectorAll('button[type="button"]')).find(
+    (button) => button.textContent === t("en", "admin.quotaVersions.previewAction"),
+  ) ?? null;
+
+const expandToggle = (surface: Surface, version: number): DomElement | null =>
+  Array.from(surface.container.querySelectorAll("button[aria-expanded]")).find((button) =>
+    button.textContent?.includes(`v${version}`),
+  ) ?? null;
 
 describe("console quota versions page", () => {
   test("lists each version with its interval and the current marker", async () => {
@@ -229,4 +239,211 @@ describe("console quota versions page", () => {
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(true);
     await surface.close();
   });
+  test("expanding a version row states its published numbers, unlimited spelled for null", async () => {
+    const surface = await mount(() => json(DATA));
+
+    const toggle = expandToggle(surface, 1);
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("type")).toBe("button");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    // Label in Name: the accessible name starts with the visible `v{n}` token,
+    // and names the action the press performs now — opening while closed.
+    expect(toggle?.getAttribute("aria-label")).toBe(
+      t("en", "admin.quotaVersions.detailsShowToggle", { version: 1 }),
+    );
+    expect(toggle?.getAttribute("aria-label")).toContain("v1");
+    expect(surface.container.querySelector('[id^="details-"]')).toBeNull();
+    expect(toggle?.getAttribute("aria-controls")).toBeNull();
+
+    await surface.click(toggle);
+
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    // Open, the same press now hides the numbers; the name says so and keeps
+    // the visible `v{n}` token.
+    expect(toggle?.getAttribute("aria-label")).toBe(
+      t("en", "admin.quotaVersions.detailsHideToggle", { version: 1 }),
+    );
+    expect(toggle?.getAttribute("aria-label")).toContain("v1");
+    const controls = toggle?.getAttribute("aria-controls");
+    expect(controls).toBeTruthy();
+    const detailsCell = surface.container.querySelector(`#${controls}`);
+    expect(detailsCell).not.toBeNull();
+    // Native td semantics kept: no role override on the details cell.
+    expect(detailsCell?.getAttribute("role")).toBeNull();
+    expect(detailsCell?.tagName).toBe("TD");
+
+    const body = detailsCell?.textContent ?? "";
+    expect(body).toContain(t("en", "admin.quotaVersions.detailsTitle"));
+    expect(body).toContain("1");
+    expect(body).toContain("2");
+    expect(body).toContain("6");
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
+    );
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 }),
+    );
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", {
+        plan: "Unlimited",
+        ceiling: t("en", "admin.quotaVersions.detailsUnlimited"),
+      }),
+    );
+    expect(body).not.toContain("null");
+    // The panel holds no interactive control; the toggle is the way back.
+    expect(detailsCell?.querySelector("button")).toBeNull();
+
+    await surface.click(toggle);
+
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle?.getAttribute("aria-controls")).toBeNull();
+    expect(surface.container.querySelector('[id^="details-"]')).toBeNull();
+    await surface.close();
+  });
+
+  test("a plan absent from the version reads as not covered, distinct from an unlimited null", async () => {
+    const gapped = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(gapped));
+
+    await surface.click(expandToggle(surface, 1));
+
+    const detailsCell = surface.container.querySelector('[id^="details-"]');
+    const body = detailsCell?.textContent ?? "";
+    const absentLine = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+    const unlimitedCeiling = t("en", "admin.quotaVersions.detailsCeiling", {
+      plan: "Unlimited",
+      ceiling: t("en", "admin.quotaVersions.detailsUnlimited"),
+    });
+    expect(absentLine).not.toBe(unlimitedCeiling);
+    // The coverage statement is its own sentence: no RP unit attaches to it.
+    expect(absentLine).not.toContain("RP");
+    expect(body).toContain(absentLine);
+    expect(body).toContain(unlimitedCeiling);
+    expect(body).not.toContain(
+      t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" }) + " RP monthly",
+    );
+    await surface.close();
+  });
+
+  test("a prototype-member plan id reads as not covered, and an empty version covers nothing", async () => {
+    // The server's coverage decision is Object.hasOwn; a catalogue plan whose
+    // id lives only on Object.prototype must not pass for a published key.
+    const inherited = {
+      ...DATA,
+      plans: [{ id: "constructor", name: "Constructor" }, ...DATA.plans],
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(inherited));
+
+    await surface.click(expandToggle(surface, 1));
+
+    const body = surface.container.querySelector('[id^="details-"]')?.textContent ?? "";
+    // No covered ceiling line exists for Constructor: its only mention in the
+    // body is the not-covered sentence itself. A regression reading coverage
+    // through `in` publishes the prototype member, rendering Constructor as a
+    // ceiling line — stringified member, empty cell or number alike — and the
+    // name survives outside that sentence.
+    const notCovered = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Constructor" });
+    expect(body.replace(notCovered, "")).not.toContain("Constructor");
+    expect(body).toContain(notCovered);
+    await surface.close();
+
+    const empty = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: {},
+        },
+      ],
+    };
+    const bare = await mount(() => json(empty));
+
+    await bare.click(expandToggle(bare, 1));
+
+    const bareBody = bare.container.querySelector('[id^="details-"]')?.textContent ?? "";
+    for (const plan of DATA.plans) {
+      expect(bareBody).toContain(t("en", "admin.quotaVersions.detailsNotCovered", { plan: plan.name }));
+    }
+    // With no published ceilings at all, the unit must not appear anywhere.
+    expect(bareBody).not.toContain("RP monthly");
+    await bare.close();
+  });
+
+  test("the coverage statement carries no unit in either locale", () => {
+    expect(t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 })).toContain("RP");
+    expect(t("zh_CN", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 })).toContain("RP");
+    const enAbsent = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+    const zhAbsent = t("zh_CN", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+    expect(enAbsent).not.toContain("RP");
+    expect(zhAbsent).not.toContain("RP");
+    expect(zhAbsent).toContain("Pro");
+    expect(enAbsent).toContain("Pro");
+  });
+
+  test("opening another version's toggle moves the single details row", async () => {
+    const two = {
+      ...DATA,
+      versions: [
+        DATA.versions[0],
+        {
+          id: "quota-v0",
+          version: 0,
+          effectiveFrom: "2026-09-01T00:00:00.000Z",
+          effectiveTo: "2026-10-24T00:00:00.000Z",
+          state: "past",
+          base: { quick: 3, default: 4, deep: 8 },
+          rpPerCredit: 10,
+          notes: null,
+          monthlyRp: { free: 1000, pro: 10000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(two));
+
+    const firstToggle = expandToggle(surface, 1);
+    const secondToggle = expandToggle(surface, 0);
+    expect(firstToggle).not.toBeNull();
+    expect(secondToggle).not.toBeNull();
+    expect(firstToggle).not.toBe(secondToggle);
+
+    const detailsRows = (surface: Surface) =>
+      surface.container.querySelectorAll('[id^="details-"]');
+
+    await surface.click(firstToggle);
+    expect(detailsRows(surface).length).toBe(1);
+    const firstDetailsId = detailsRows(surface)[0]?.getAttribute("id");
+    expect(firstToggle?.getAttribute("aria-controls")).toBe(firstDetailsId);
+    expect(secondToggle?.getAttribute("aria-controls")).toBeNull();
+    expect(detailsRows(surface)[0]?.textContent).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
+    );
+
+    await surface.click(secondToggle);
+    expect(detailsRows(surface).length).toBe(1);
+    expect(firstToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(firstToggle?.getAttribute("aria-controls")).toBeNull();
+    expect(secondToggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(secondToggle?.getAttribute("aria-controls")).toBe(
+      detailsRows(surface)[0]?.getAttribute("id"),
+    );
+    expect(detailsRows(surface)[0]?.textContent).toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 1000 }),
+    );
+    await surface.close();
+  });
+
 });
