@@ -94,20 +94,20 @@ RUN apt-get update \
 # and the digest in one change, never one without the other.
 COPY --from=docker.io/cloudflare/sandbox:1.0.0@sha256:5bc187515bad0d9d486a4f1476f7d8ad39fe97c57965f044e4b0a0dcc93eac06 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 
-# Bun 1.4.0 pinned (base ships no Bun; omp requires >=1.3.14).
+# Bun 1.4.5 pinned (base ships no Bun; omp requires >=1.3.14).
 # Sourced from the official Docker Hub image, NOT from a GitHub release asset:
 # on 2026-11-08 `github.com/oven-sh/bun/releases/download/...` answered 504 for
 # every one of eight retries from inside this build network while github.com,
 # codeload and git stayed healthy, so a retry cannot recover it — the fetch had
 # to leave that CDN. Docker Hub is already a hard dependency of this file (the
 # base image and the sandbox shim are copied from it), and the digest pins the
-# same Bun 1.4.0 the tag names — it is declared as `bunImageDigest` /
+# same Bun 1.4.5 the tag names — it is declared as `bunImageDigest` /
 # `bunVersion` in src/contracts/sandbox-images.ts.
-COPY --from=docker.io/oven/bun:1.4.0-debian@sha256:5bb0f9be3a1a36a03e27c9a9dd894a3b1ad26657155c7df4dda771e17bf872ef /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=docker.io/oven/bun:1.4.5-debian@sha256:3dddea58e1f8f2240eca906b023fedb944f9a8352515a35309fd0c879fe00aaa /usr/local/bin/bun /usr/local/bin/bun
 # The tag and the digest are two independent literals and nothing else compares
 # them, so the build asserts the binary is the declared version instead of only
 # printing it — a tag bump without a digest re-resolution fails here.
-RUN chmod +x /usr/local/bin/bun && test "$(/usr/local/bin/bun --version)" = "1.4.0"
+RUN chmod +x /usr/local/bin/bun && test "$(/usr/local/bin/bun --version)" = "1.4.5"
 
 # gh CLI from GitHub's own apt pool — deliberately NOT version-pinned. A
 # filename-pinned URL is not durable: on 2026-11-08 four probes of that pool
@@ -163,12 +163,13 @@ RUN sh /opt/verify-seat-supervision.sh
 # --global` re-resolved those caret ranges on every build (I-000009), while
 # `bun install --frozen-lockfile` replays the recorded, integrity-hashed set
 # and FAILS on any lock-external change instead of installing something new.
-# There is no `bun install --global` in bun 1.4.0, so the replay targets the
-# global install dir directly and the bins are linked onto PATH by hand.
+# The runtime this layer historically shipped (bun 1.4.0) had no
+# `bun install --global`, so the replay targets the global install dir
+# directly and the bins are linked onto PATH by hand.
 #
 # The CLI dist ships `#!/usr/bin/env node` (observed) and this image
 # ships no node, so the build rewrites the installed shim to
-# `#!/usr/bin/env bun` — the Bun 1.4.0 installed above executes it directly,
+# `#!/usr/bin/env bun` — the Bun 1.4.5 installed above executes it directly,
 # no node is added. The global bin dir is put on PATH so sandbox exec
 # resolves the `mstar` shim.
 #
