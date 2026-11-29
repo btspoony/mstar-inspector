@@ -1105,7 +1105,7 @@ export const zhCN: Dictionary = {
     claimIrreversible: "认领无法在此撤销——本页不提供解绑，也不提供转移。",
     claimAction: "认领到本工作区",
     claimConflict: "若其他工作区先认领，此次认领会被拒绝。",
-    claimBoundTo: "已由 {workspace} 认领",
+    claimBoundTo: "已由 {workspace} 占用",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "把此地址填入该 App 的 GitHub 设置里的 setup URL，新安装就会自动回到本页完成认领。本 Worker 无法为早于此字段创建的 App 补写该值——那些 App 继续在「已安装」标签页使用认领操作。",

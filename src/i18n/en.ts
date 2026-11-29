@@ -1189,7 +1189,7 @@ export const en = {
     claimIrreversible: "A claim cannot be undone here — this page offers no unbind and no transfer.",
     claimAction: "Claim for this workspace",
     claimConflict: "If another workspace claims it first, this action is refused.",
-    claimBoundTo: "Claimed by {workspace}",
+    claimBoundTo: "Taken by {workspace}",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "Set this as the App's setup URL in its GitHub settings so a fresh install returns here and claims itself. This Worker cannot update an App created before this field existed — those keep the claim action on the installations tab.",
