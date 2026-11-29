@@ -3,7 +3,9 @@ import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FINDING_SEVERITIES, MUST_FIX_SEVERITY } from "../contracts/finding-severity";
 import { CHAIN_MULTIPLIER_MAX, isBotMultiplier, isRpCeiling, RP_CEILING_MAX } from "../contracts/rp-limits";
 import { getSandboxImage } from "../contracts/sandbox-images";
+import { isFreeTierPlan, resolveWorkspacePlan, type PlanLimits } from "./entitlement";
 import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
+import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
 /** A row of `github_apps` (D1 column names, snake_case; migrations 0004/0036). */
@@ -2682,6 +2684,189 @@ export async function readBotOwnerWorkspace(
 export async function listBotScopes(db: AppsStoreD1): Promise<BotScopeRow[]> {
   const res = await db.prepare(BOT_SCOPE_LIST_SQL).all<BotScopeRow>();
   return res.results;
+}
+
+/**
+ * The platform App as the surfaces render it: enough to link its install page
+ * and to name it, not the credentials. `slug` is the GitHub slug the install
+ * URL needs; NULL when the App's profile was never synced.
+ */
+export type PlatformApp = { id: string; githubAppId: number; slug: string | null; name: string };
+
+/**
+ * What a workspace starts with, and the plan that decided it. `app` is the
+ * platform App on Free, the stored-or-oldest-visible App on Pro/Unlimited, and
+ * NULL only when the workspace has no App to start with at all.
+ */
+export type ResolvedDefaultApp = {
+  plan: PlanLimits;
+  app: GithubAppRow | null;
+  platform: { app: PlatformApp; visible: boolean } | null;
+};
+
+/**
+ * The default-App write's outcome. Same value-not-message rule as
+ * {@link BotScopeOutcome}: the route maps each value to its frozen status.
+ */
+export type DefaultAppOutcome =
+  | { outcome: "ok"; app: GithubAppRow }
+  | { outcome: "plan_default_app_fixed" }
+  | { outcome: "app_not_visible" }
+  | { outcome: "official_app_not_shared" }
+  | { outcome: "workspace_not_found" };
+
+/**
+ * The Apps a workspace can use — the ones it owns plus the ones its install
+ * state names — live only, in ASCENDING order, because the first row is the
+ * fallback every resolution ends at. The ownership join is restricted to the
+ * caller, so `workspace_id` is NULL for an App the workspace only installs.
+ * Deliberately not `listApps`' DESC page order.
+ */
+const VISIBLE_APPS_SQL = `SELECT g.*, w.workspace_id FROM github_apps g LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1 WHERE g.deleted_at IS NULL AND (w.workspace_id = ?1 OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1)) ORDER BY g.created_at, g.id`;
+
+/**
+ * The visible set as a condition over `github_apps` alias `g` — the same set
+ * `VISIBLE_APPS_SQL` returns, stated here so the writer can carry it INSIDE the
+ * batch it mutates (a pre-read cannot close the race it guards).
+ */
+const visibleAppConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM github_apps g
+            WHERE g.id = ${appRef} AND g.deleted_at IS NULL
+              AND (EXISTS (SELECT 1 FROM app_workspaces w
+                            WHERE w.app_id = g.id AND w.workspace_id = ?1)
+                OR EXISTS (SELECT 1 FROM app_installations ai
+                            WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1)))`;
+
+/** The workspace named by `platform.official_workspace_id` and still live. */
+const officialWorkspaceConditionSql = (workspaceRef: string) => `EXISTS (
+           SELECT 1 FROM review_runtime_settings s
+             JOIN workspaces o ON o.id = s.value AND o.deleted_at IS NULL
+            WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND o.id = ${workspaceRef})`;
+
+const STORED_DEFAULT_APP_SQL = `
+  SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`;
+
+/**
+ * The platform App: the official workspace's STORED default App while it is
+ * live and `shared`. The oldest-visible fallback never stands in for it — an
+ * unshared or deleted one is "no platform App", which is a state the surfaces
+ * report. One statement, so no step can be half-true.
+ */
+const PLATFORM_APP_SQL = `
+  SELECT a.*
+    FROM review_runtime_settings s
+    JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL AND a.scope = 'shared'
+   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
+   LIMIT 1`;
+
+const DEFAULT_APP_WRITE_PRE_READ_SQL = `
+  SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
+         EXISTS (SELECT 1 FROM github_apps a
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared
+    FROM workspaces w
+   WHERE w.id = ?1 AND w.deleted_at IS NULL`;
+
+const SET_DEFAULT_APP_SQL = `
+  UPDATE workspaces SET default_app_id = ?2
+   WHERE id = ?1 AND deleted_at IS NULL
+     AND ${visibleAppConditionSql("?2")}
+     AND (NOT ${officialWorkspaceConditionSql("?1")}
+          OR EXISTS (SELECT 1 FROM github_apps a
+                      WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared'))`;
+
+function platformAppOf(row: GithubAppRow): PlatformApp {
+  return { id: row.id, githubAppId: row.github_app_id, slug: row.github_slug, name: row.name };
+}
+
+/** The Apps a workspace owns or installs, live, oldest first — the visible set. */
+export async function visibleApps(db: AppsStoreD1, workspaceId: string): Promise<GithubAppRow[]> {
+  const res = await db.prepare(VISIBLE_APPS_SQL).bind(workspaceId).all<GithubAppRow>();
+  return res.results;
+}
+
+/** The raw stored id — NULL for an absent column and for an absent workspace alike. */
+export async function readStoredDefaultApp(
+  db: AppsStoreD1,
+  workspaceId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(STORED_DEFAULT_APP_SQL)
+    .bind(workspaceId)
+    .first<{ default_app_id: string | null }>();
+  return row?.default_app_id ?? null;
+}
+
+/** The platform App, or NULL when the official workspace or its shared default is missing. */
+export async function resolvePlatformApp(db: AppsStoreD1): Promise<PlatformApp | null> {
+  const row = await db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
+  return row === null ? null : platformAppOf(row);
+}
+
+/**
+ * The App a workspace starts with. The plan decides first: Free always reviews
+ * through the platform App and IGNORES any stored id (a stored one survives a
+ * downgrade without effect); Pro/Unlimited honour the stored id only while it
+ * is still visible and fall back to the oldest visible App otherwise. Neither
+ * path fabricates one — zero visible Apps stays NULL.
+ */
+export async function resolveDefaultApp(
+  db: AppsStoreD1,
+  workspaceId: string,
+  mode: DeploymentMode,
+): Promise<ResolvedDefaultApp> {
+  const [plan, visible, stored, platformRow] = await Promise.all([
+    resolveWorkspacePlan(db, workspaceId, mode),
+    visibleApps(db, workspaceId),
+    readStoredDefaultApp(db, workspaceId),
+    db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>(),
+  ]);
+  const platform =
+    platformRow === null
+      ? null
+      : { app: platformAppOf(platformRow), visible: visible.some((app) => app.id === platformRow.id) };
+  const app = isFreeTierPlan(plan.id)
+    ? platformRow
+    : (visible.find((candidate) => candidate.id === stored) ?? visible[0] ?? null);
+  return { plan, app, platform };
+}
+
+/**
+ * Choose the default App. Refusals are read first because each names its own
+ * reason, and the write itself repeats the same conditions INSIDE its UPDATE:
+ * a workspace may lose the App (or the operator may unshare it) between the
+ * read and the write, and only the guarded statement can notice. Zero changes
+ * then re-reads once to classify, mirroring `scopeTransition`.
+ */
+export async function setDefaultApp(
+  db: AppsStoreD1,
+  input: { workspaceId: string; appId: string; mode: DeploymentMode },
+): Promise<DefaultAppOutcome> {
+  const { workspaceId, appId, mode } = input;
+  const readFacts = () =>
+    db
+      .prepare(DEFAULT_APP_WRITE_PRE_READ_SQL)
+      .bind(workspaceId, appId)
+      .first<{ official: number; app_shared: number }>();
+
+  const facts = await readFacts();
+  if (facts === null) return { outcome: "workspace_not_found" };
+  const plan = await resolveWorkspacePlan(db, workspaceId, mode);
+  if (isFreeTierPlan(plan.id)) return { outcome: "plan_default_app_fixed" };
+
+  const app = (await visibleApps(db, workspaceId)).find((candidate) => candidate.id === appId);
+  if (app === undefined) return { outcome: "app_not_visible" };
+  if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
+
+  const [write] = await db.batch([db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId)]);
+  if ((write?.meta.changes ?? 0) > 0) return { outcome: "ok", app };
+
+  const persisted = await readFacts();
+  if (persisted === null) return { outcome: "workspace_not_found" };
+  if (persisted.official === 1 && persisted.app_shared !== 1) {
+    return { outcome: "official_app_not_shared" };
+  }
+  return { outcome: "app_not_visible" };
 }
 
 type PullRequestBaseRow = {
