@@ -1324,6 +1324,17 @@ export const en = {
       concurrencyCurrent: "Effective on the next review: {value}.",
       concurrencyUnreadable:
         "The stored system concurrency could not be read, so every workspace is running one review at a time. Entering a value in range saves a new one, and retrying the read re-checks the stored row.",
+      proAppLimitTitle: "Pro App cap",
+      proAppLimitDescription:
+        "How many Apps a workspace on the Pro plan may own. A change is stored here and applies without a deploy.",
+      proAppLimitLabel: "Apps on Pro",
+      proAppLimitRange: "Accepted range: {min}–{max} Apps. A value outside it is refused.",
+      proAppLimitSave: "Save",
+      proAppLimitSaved: "Saved.",
+      proAppLimitFailed: "Could not change the Pro App cap.",
+      proAppLimitCurrent: "Effective for new Apps: {value}.",
+      proAppLimitUnreadable:
+        "The stored Pro App cap could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       checkTitle: "Check budgets",
       checkDescription:
         "How long the review waits on its GitHub Check: the terminalize hook and the single terminal update. The review is never blocked past these bounds.",

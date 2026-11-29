@@ -23,6 +23,8 @@ import {
   CONCURRENCY_MIN,
   LOST_REPLY_SETTLE_MAX_MS,
   LOST_REPLY_SETTLE_MIN_MS,
+  PRO_APP_LIMIT_MAX,
+  PRO_APP_LIMIT_MIN,
   RECHECK_ASSIGNMENT_MAX,
   RECHECK_ASSIGNMENT_MIN,
   REVIEW_ATTEMPT_CAP_MAX_MS,
@@ -40,6 +42,7 @@ import {
   getCommentClaimSettings,
   getLostReplySettleMs,
   getMaintenanceMode,
+  getProAppLimit,
   getRecheckAssignmentMaxBytes,
   getReviewAttemptCapSetting,
   getSweepSettings,
@@ -56,6 +59,7 @@ import {
   setLostReplySettleMs,
   setMaintenanceMode,
   setOfficialWorkspace,
+  setProAppLimit,
   setRecheckAssignmentMaxBytes,
   setReviewAttemptCap,
   setReviewSeatSettings,
@@ -242,6 +246,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     queue,
     pausedApps,
     appsHref,
+    proLimit,
   ] = await Promise.all([
     getSystemConcurrency(db),
     getCheckBudgets(db),
@@ -260,6 +265,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     readQueueBacklog(c.env.REVIEW_QUEUE),
     readPausedApps(db),
     readAppsHref(c.env, login),
+    getProAppLimit(db),
   ]);
   return c.json({
     concurrency: system.concurrency,
@@ -267,6 +273,12 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     max: SYSTEM_CONCURRENCY_MAX,
     degraded: system.degraded,
     officialWorkspaceId,
+    proAppLimit: {
+      value: proLimit.value,
+      min: PRO_APP_LIMIT_MIN,
+      max: PRO_APP_LIMIT_MAX,
+      degraded: proLimit.degraded,
+    },
     checkBudgets: {
       terminalizeMs: budgets.terminalizeMs,
       updateMs: budgets.updateMs,
@@ -411,6 +423,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawMaintenance: unknown;
   let rawRouteWorkflow: unknown;
   let rawSeatSettings: unknown;
+  let rawProAppLimit: unknown;
   try {
     const body = (await c.req.json()) as {
       concurrency?: unknown;
@@ -425,6 +438,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       maintenance?: unknown;
       routeWorkflow?: unknown;
       seatSettings?: unknown;
+      proAppLimit?: unknown;
     };
     concurrency = body.concurrency;
     rawBudgets = body.checkBudgets;
@@ -438,6 +452,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawMaintenance = body.maintenance;
     rawRouteWorkflow = body.routeWorkflow;
     rawSeatSettings = body.seatSettings;
+    rawProAppLimit = body.proAppLimit;
   } catch {
   }
   if (rawRouteWorkflow !== undefined) {
@@ -462,12 +477,13 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawLostReply,
       rawMaintenance,
       rawSeatSettings,
+      rawProAppLimit,
     ].filter((value) => value !== undefined).length > 1
   ) {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | checkBudgets | commentClaim | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings",
+          "body must carry exactly one of concurrency | checkBudgets | commentClaim | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | maintenance | seatSettings | proAppLimit",
       },
       400,
     );
@@ -606,6 +622,20 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     }
     try {
       return c.json({ checkBudgets: await setCheckBudgets(db, pair, login) });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawProAppLimit !== undefined) {
+    if (typeof rawProAppLimit !== "number") {
+      return c.json(
+        { error: `body must be { proAppLimit: <integer in ${PRO_APP_LIMIT_MIN}..${PRO_APP_LIMIT_MAX}> }` },
+        400,
+      );
+    }
+    try {
+      return c.json({ proAppLimit: await setProAppLimit(db, rawProAppLimit, login) });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;

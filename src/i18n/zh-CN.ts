@@ -1232,6 +1232,16 @@ export const zhCN: Dictionary = {
       concurrencyCurrent: "下一次审查生效值：{value}。",
       concurrencyUnreadable:
         "无法读取已存储的系统并发数，因此每个工作区都在逐个运行审查。输入范围内的值可保存为新的并发数，重新读取会重新检查该行。",
+      proAppLimitTitle: "Pro 套餐 App 上限",
+      proAppLimitDescription: "Pro 套餐的工作区最多可以拥有多少个 App。修改保存在此处，无需部署即可生效。",
+      proAppLimitLabel: "Pro 套餐 App 数",
+      proAppLimitRange: "允许范围：{min}–{max} 个 App。超出范围的值会被拒绝。",
+      proAppLimitSave: "保存",
+      proAppLimitSaved: "已保存。",
+      proAppLimitFailed: "修改 Pro 套餐 App 上限失败。",
+      proAppLimitCurrent: "对新 App 生效的上限：{value}。",
+      proAppLimitUnreadable:
+        "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       checkTitle: "检查预算",
       checkDescription:
         "审查等待其 GitHub Check 的时长：terminalize hook 与唯一一次终态 update。审查不会被这两个上限阻塞。",

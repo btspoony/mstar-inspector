@@ -231,6 +231,8 @@ const DEFAULT_LOST_REPLY_SETTLE = {
   degraded: false,
 };
 
+const DEFAULT_PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
+
 const DEFAULT_ADMISSION_DROPS = {
   "pr-held": 0,
   "system-cap": 0,
@@ -259,6 +261,13 @@ function storedLevel(db: TestD1): string | null {
 function storedRouteWorkflow(db: TestD1): string | null {
   const row = db.raw
     .prepare("SELECT value FROM review_runtime_settings WHERE key = 'review.route.workflow'")
+    .get() as { value: string } | null;
+  return row?.value ?? null;
+}
+
+function storedProLimit(db: TestD1): string | null {
+  const row = db.raw
+    .prepare("SELECT value FROM review_runtime_settings WHERE key = 'platform.pro_app_limit'")
     .get() as { value: string } | null;
   return row?.value ?? null;
 }
@@ -404,6 +413,7 @@ describe("PUT /dashboard/<ref>/api/settings/concurrency", () => {
       max: 256,
       degraded: true,
       officialWorkspaceId: null,
+      proAppLimit: DEFAULT_PRO_APP_LIMIT,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       sweep: DEFAULT_SWEEP,
@@ -506,6 +516,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       max: 256,
       degraded: false,
       officialWorkspaceId: null,
+      proAppLimit: DEFAULT_PRO_APP_LIMIT,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       sweep: DEFAULT_SWEEP,
@@ -529,6 +540,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       max: 256,
       degraded: false,
       officialWorkspaceId: null,
+      proAppLimit: DEFAULT_PRO_APP_LIMIT,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
       sweep: DEFAULT_SWEEP,
@@ -651,6 +663,59 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
     }
     expect(storedSystem(db)).toBeNull();
     expect(auditRows(db)).toEqual([]);
+  });
+});
+
+describe("PATCH /_internal_admin/api/runtime proAppLimit", () => {
+  test("an absent row reads 5; a saved 8 reads back 8 with one audit row", async () => {
+    const { db } = fixture();
+    const before = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(before.proAppLimit).toEqual({ value: 5, min: 1, max: 100, degraded: false });
+
+    const res = await runtimeApi(db, { method: "PATCH", body: JSON.stringify({ proAppLimit: 8 }) });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ proAppLimit: 8 });
+    expect(storedProLimit(db)).toBe("8");
+
+    const after = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(after.proAppLimit).toEqual({ value: 8, min: 1, max: 100, degraded: false });
+    expect(auditRows(db)).toEqual([
+      {
+        action: "runtime.pro_app_limit.set",
+        actor_login: OPERATOR,
+        target_type: "runtime",
+        target_id: "platform.pro_app_limit",
+      },
+    ]);
+    expect(auditDetails(db)).toEqual([{ before: null, after: 8 }]);
+  });
+
+  test("0, 101, 7.5 and a string are the same keyed 400 and write nothing", async () => {
+    const { db } = fixture();
+    for (const body of [
+      JSON.stringify({ proAppLimit: 0 }),
+      JSON.stringify({ proAppLimit: 101 }),
+      JSON.stringify({ proAppLimit: 7.5 }),
+      JSON.stringify({ proAppLimit: "8" }),
+    ]) {
+      const res = await runtimeApi(db, { method: "PATCH", body });
+      expect(res.status, body).toBe(400);
+      expect(await res.json()).toHaveProperty("error");
+    }
+    expect(storedProLimit(db)).toBeNull();
+    expect(auditRows(db)).toEqual([]);
+  });
+
+  test("an out-of-range stored row reads the default 5 with degraded true", async () => {
+    const { db } = fixture();
+    seed(
+      db,
+      `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+       VALUES ('platform.pro_app_limit', '101', ?, 'fixture')`,
+      new Date().toISOString(),
+    );
+    const body = (await (await runtimeApi(db, { method: "GET" })).json()) as Record<string, unknown>;
+    expect(body.proAppLimit).toEqual({ value: 5, min: 1, max: 100, degraded: true });
   });
 });
 
