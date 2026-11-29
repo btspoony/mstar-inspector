@@ -1375,3 +1375,56 @@ describe("zero-change classification precedence (contract § 7.2)", () => {
     expect(storedDefaultApp(db, WS)).toBeNull();
   });
 });
+
+
+/**
+ * A D1 double that counts platform-App statements and runs `onSecondRead`
+ * before the second one is prepared — so a resolver that reads the platform App
+ * twice observes a different platform state on each read.
+ */
+function platformReadCountingD1(
+  db: TestD1,
+  onSecondRead: () => void,
+): { handle: TestD1; reads: () => number } {
+  let reads = 0;
+  const handle: TestD1 = {
+    raw: db.raw,
+    prepare(query: string) {
+      if (query.includes("JOIN workspaces w ON w.id = s.value")) {
+        reads += 1;
+        if (reads > 1) onSecondRead();
+      }
+      return db.prepare(query);
+    },
+    batch: (statements) => db.batch(statements),
+  } as TestD1;
+  return { handle, reads: () => reads };
+}
+
+describe("the platform App is read once per resolution (contract § 7.2)", () => {
+  test("an unshare after the first platform read cannot split platform from the resolved App", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+
+    const { handle, reads } = platformReadCountingD1(db, () => {
+      db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-platform'").run();
+    });
+
+    const resolved = await resolveDefaultApp(handle, WS, "saas");
+    expect(reads()).toBe(1);
+    // Free resolves the platform App, so both faces name the same App row.
+    expect(resolved.platform?.app.id).toBe("app-platform");
+    expect(resolved.app?.id).toBe("app-platform");
+  });
+
+  test("resolvePlatformApp reads exactly one platform statement", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    const { handle, reads } = platformReadCountingD1(db, () => {
+      throw new Error("resolvePlatformApp read the platform App twice");
+    });
+
+    expect((await resolvePlatformApp(handle))?.id).toBe("app-platform");
+    expect(reads()).toBe(1);
+  });
+});

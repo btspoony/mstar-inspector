@@ -2746,9 +2746,6 @@ const officialWorkspaceConditionSql = (workspaceRef: string) => `EXISTS (
 const STORED_DEFAULT_APP_SQL = `
   SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`;
 
-/** One App row by primary key — a row read, never a platform resolution. */
-const APP_ROW_BY_ID_SQL = `SELECT * FROM github_apps WHERE id = ?1 AND deleted_at IS NULL`;
-
 /**
  * The platform App: the official workspace's STORED default App while it is
  * live and `shared`. The oldest-visible fallback never stands in for it — an
@@ -2818,11 +2815,20 @@ export async function readStoredDefaultApp(
 }
 
 /**
+ * The platform App row — the official workspace's STORED default App while it
+ * is live and `shared`. THE platform resolution: one statement, so the answer
+ * cannot be half-true, and every reader goes through this function.
+ */
+async function platformAppRow(db: AppsStoreD1): Promise<GithubAppRow | null> {
+  return db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
+}
+
+/**
  * The platform App, or NULL when the official workspace or its shared default
- * is missing. THE platform-App reader: every other caller comes through here.
+ * is missing. The public face of {@link platformAppRow}.
  */
 export async function resolvePlatformApp(db: AppsStoreD1): Promise<PlatformApp | null> {
-  const row = await db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
+  const row = await platformAppRow(db);
   return row === null ? null : platformAppOf(row);
 }
 
@@ -2832,26 +2838,28 @@ export async function resolvePlatformApp(db: AppsStoreD1): Promise<PlatformApp |
  * downgrade without effect); Pro/Unlimited honour the stored id only while it
  * is still visible and fall back to the oldest visible App otherwise. Neither
  * path fabricates one — zero visible Apps stays NULL.
+ *
+ * The platform row is read ONCE and feeds both faces: reducing it separately
+ * would let an unshare between the two reads report a platform App next to no
+ * resolved App.
  */
 export async function resolveDefaultApp(
   db: AppsStoreD1,
   workspaceId: string,
   mode: DeploymentMode,
 ): Promise<ResolvedDefaultApp> {
-  const [plan, visible, stored, platformApp] = await Promise.all([
+  const [plan, visible, stored, platformRow] = await Promise.all([
     resolveWorkspacePlan(db, workspaceId, mode),
     visibleApps(db, workspaceId),
     readStoredDefaultApp(db, workspaceId),
-    resolvePlatformApp(db),
+    platformAppRow(db),
   ]);
   const platform =
-    platformApp === null
+    platformRow === null
       ? null
-      : { app: platformApp, visible: visible.some((app) => app.id === platformApp.id) };
+      : { app: platformAppOf(platformRow), visible: visible.some((app) => app.id === platformRow.id) };
   const app = isFreeTierPlan(plan.id)
-    ? platformApp === null
-      ? null
-      : await db.prepare(APP_ROW_BY_ID_SQL).bind(platformApp.id).first<GithubAppRow>()
+    ? platformRow
     : (visible.find((candidate) => candidate.id === stored) ?? visible[0] ?? null);
   return { plan, app, platform };
 }
