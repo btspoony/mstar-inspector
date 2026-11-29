@@ -563,15 +563,11 @@ describe("GET /setup/{appId}", () => {
     );
     // No timestamp is invented: the stored row's `seen_at` never becomes "now".
     expect(storedHtml).not.toContain("just now");
-    // The page embeds a random base64url token, so a bare-word scan would flake;
-    // assert the concrete retired copy instead.
-    expect(storedHtml).not.toContain(
-      t("en", "targets.addDialog.installationRow", {
-        account: "acme-org",
-        id: String(INSTALLATION),
-        time: t("en", "common.time.justNow"),
-      }),
-    );
+    // Assert the retired row's time-INDEPENDENT prefix. The seeded row has an old
+    // `seen_at`, so the real retired copy would read "seen 11 months ago", not
+    // "just now"; the spaces around the prefix also keep this off the random
+    // base64url intent token (which cannot contain a space), so it cannot flake.
+    expect(storedHtml).not.toContain(` · installation ${INSTALLATION} · seen `);
   });
 
   test("the confirmation page is never cached", async () => {
