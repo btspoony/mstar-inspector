@@ -1162,9 +1162,9 @@ export const zhCN: Dictionary = {
         "此部署没有有效的 DASHBOARD_ENCRYPTION_KEY 来存储 App 凭据 — 请让运维配置后再提交。",
       alreadyConnected: "此 GitHub App 已在此部署上连接 — 未做任何更改。",
       appCapReached:
-        "未创建该 App — 此工作区的应用数量已达上限（{limit} 个）。请删除一个应用，或联系运营方提高上限，然后重新开始。",
+        "此工作区的应用数量已达上限（{limit} 个），请删除一个应用或联系运营方调整上限。",
       appPlanRefuses:
-        "未创建该 App — 创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
+        "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       dbRejected: "无法存储该 App — 控制台数据库拒绝了写入。你可以重新提交。",
       dbUnbound: "控制台存储未配置 — 无法存储该 App。",
       workspaceFloorUnreadable:

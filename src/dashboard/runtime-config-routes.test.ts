@@ -297,6 +297,9 @@ function throwingProLimitRead(db: TestD1): TestD1 {
       const stmt = db.prepare(query);
       if (!query.includes("FROM review_runtime_settings WHERE key = ?1")) return stmt;
       let bound: readonly unknown[] = [];
+      // Only the cap reader's own `bind(key).first()` fails; every other query
+      // (the combined budget read shares the same SQL prefix) keeps its binds
+      // and answers normally.
       const wrapped: typeof stmt = {
         ...stmt,
         bind(...values: unknown[]) {
@@ -306,7 +309,13 @@ function throwingProLimitRead(db: TestD1): TestD1 {
         first<T = Record<string, unknown>>() {
           return bound[0] === "platform.pro_app_limit"
             ? Promise.reject(new Error("D1_ERROR: settings read failed"))
-            : stmt.first<T>();
+            : stmt.bind(...bound).first<T>();
+        },
+        all<T = Record<string, unknown>>() {
+          return stmt.bind(...bound).all<T>();
+        },
+        run<T = Record<string, unknown>>() {
+          return stmt.bind(...bound).run<T>();
         },
       };
       return wrapped;
@@ -790,8 +799,12 @@ describe("PATCH /_internal_admin/api/runtime proAppLimit", () => {
 
     const body = (await (await runtimeApi(broken, { method: "GET" })).json()) as {
       proAppLimit: Record<string, unknown>;
+      checkBudgets: Record<string, unknown>;
     };
     expect(body.proAppLimit).toEqual({ value: 5, min: 1, max: 100, degraded: true });
+    // The fixture breaks ONE read: the combined budget query shares the SQL
+    // prefix, so its own binds must still reach the statement.
+    expect(body.checkBudgets).toEqual(DEFAULT_CHECK_BUDGETS);
   });
 });
 

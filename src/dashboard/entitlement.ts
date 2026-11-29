@@ -2,7 +2,6 @@ import type { DeploymentMode } from "../worker/env";
 import type { D1Like } from "../store/types";
 import { quotaSpent, resolveWorkspaceMonthlyQuota } from "../store/quota-store";
 import { getProAppLimit } from "./runtime-config-store";
-import type { DashboardD1 } from "./users";
 import type { WorkspaceStoreD1 } from "./workspace-store";
 
 /**

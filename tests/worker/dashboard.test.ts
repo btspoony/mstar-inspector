@@ -54,7 +54,6 @@ import { createSecretbox } from "../../src/dashboard/secretbox";
 import { applyMigration as applyMigrationShared, migrationNumber, migrationsAfter, syncReviewBotColumn } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { normalizePrivateKey } from "../../src/dashboard/private-key";
-import { setProAppLimit } from "../../src/dashboard/runtime-config-store";
 import { normalizePrivateKey as pipelineNormalizePrivateKey } from "../../src/pipeline/comment";
 import { LOCALE_COOKIE, t } from "../../src/i18n";
 import { SPA_BOOT_MARKER, htmlGet, withSpaAssets } from "../helpers/spa";
@@ -2066,6 +2065,9 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(body).toContain(planRefusalCopy);
     // The plan rule has no number to count down to — not even the resolved 0.
     expect(body).not.toContain(appCapCopy(0));
+    // The App may already exist on GitHub at the commit stage; the copy never
+    // claims otherwise.
+    expect(body).not.toContain("was not created");
     expectHoldExpired(refused);
 
     // A workspace DOWNGRADED to free keeps its Apps; the refusal is still the
@@ -2092,25 +2094,44 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
     expect(refused.headers.getSetCookie()).toEqual([]);
   });
 
-  test("saas: a capped workspace cannot start the flow, and a raised cap reaches the next start and commit", async () => {
-    const env = commitEnv({ DEPLOYMENT_MODE: "saas" });
+  test("saas: the operator's cap change reaches the next commit and start in the same instance", async () => {
+    const env = commitEnv({ DEPLOYMENT_MODE: "saas", PLATFORM_OPERATORS: "octocat" });
     seedPro(env);
     storeProAppLimit(env, 1);
     await seedApps(env, 1);
 
-    const atCap = await startManifest(env);
+    // The commit enforces the stored cap first; nothing is written.
+    const atCap = await doCommit({ env, holdValue: await freshHold() });
     const atCapBody = await atCap.text();
     expect(atCap.status).toBe(409);
     expect(atCapBody).toContain(appCapCopy(1));
-    // S10: the configured limit as the WORKSPACE's cap, changeable by the operator — no ownership count, no purchase.
+    // S10: the workspace's cap and the ways out. The App may already exist on
+    // GitHub by now, so the copy never claims it was not created.
     expect(atCapBody).toContain("App limit (1)");
     expect(atCapBody).toContain("ask the operator to raise the limit");
+    expect(atCapBody).not.toContain("was not created");
     expect(atCapBody).not.toContain("upgrade");
-    expect(atCap.headers.getSetCookie()).toEqual([]);
+    expect(appRowCount(env)).toBe(1);
 
-    // The operator raises the cap through the audited settings write; the same
+    // The start is refused at the same cap, before any GitHub round trip.
+    const startAtCap = await startManifest(env);
+    expect(startAtCap.status).toBe(409);
+    expect(await startAtCap.text()).toContain(appCapCopy(1));
+    expect(startAtCap.headers.getSetCookie()).toEqual([]);
+
+    // The operator raises the cap through the REAL settings route; the same
     // instance must observe it on the NEXT attempt — no restart, no cache.
-    expect(await setProAppLimit(dbOf(env), 2, "operator")).toBe(2);
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const raised = await worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        method: "PATCH",
+        headers: { Cookie: `${SESSION_COOKIE}=${session}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ proAppLimit: 2 }),
+      }),
+      env,
+    );
+    expect(raised.status).toBe(200);
+    expect(await raised.json()).toEqual({ proAppLimit: 2 });
 
     const started = await startManifest(env);
     expect(started.status).toBe(200);
@@ -2121,7 +2142,9 @@ describe("/dashboard manifest commit (manifest → D1, zero CF API)", () => {
 
     const committed = await doCommit({ env, holdValue: await freshHold() });
     expect(committed.status).toBe(302);
+    // Exactly one more App, in the same workspace.
     expect(appRowCount(env)).toBe(2);
+    expect(relatedRowCount(env, "app_workspaces")).toBe(2);
   });
 
   test("saas: the free refusal lands before encryption and before the workspace floor read", async () => {
