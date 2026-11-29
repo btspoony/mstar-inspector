@@ -717,11 +717,15 @@ export function AddRepositoryDialog({
   // Rows this dialog saw committed. They stay locked even when the list
   // refresh after a partial refusal fails, so nothing committed is selectable.
   const [landed, setLanded] = useState<ReadonlySet<number>>(new Set());
+  // Duplicates from the answer are settled too — including ones the refreshed
+  // list cannot show (another workspace/bot) — so they are never selectable.
+  const [settledDuplicates, setSettledDuplicates] = useState<ReadonlySet<number>>(new Set());
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const resetDialog = useCallback((): void => {
     setSelected(new Set());
     setLanded(new Set());
+    setSettledDuplicates(new Set());
     setNotice(null);
   }, []);
   const requestRef = useRef(0);
@@ -807,15 +811,22 @@ export function AddRepositoryDialog({
       // The plan/platform refusal is the rule the dialog already states; the
       // plain server code is never rendered as prose.
       const refusalKey =
-        parsed.error === "platform_app_required"
-          ? "targets.addDialog.platformFixed"
+        parsed.error === "platform_app_unavailable"
+          ? "targets.addDialog.platformUnavailable"
           : parsed.error === "platform_app_not_installed"
             ? "targets.addDialog.platformInstallRequired"
-            : null;
+            : parsed.error === "platform_app_required"
+              ? "targets.addDialog.platformFixed"
+              : null;
       if (status >= 400) {
         // Rows committed before the refusal stay written. Lock them locally as
         // well as through the refreshed list, so a failed refresh never leaves
         // a committed repository selectable again; duplicates are settled too.
+        if (parsed.duplicates.length > 0) {
+          setSettledDuplicates(
+            (current) => new Set([...current, ...parsed.duplicates.map((row) => row.repo_id)]),
+          );
+        }
         if (parsed.created.length > 0) {
           const landedIds = parsed.created.map((row) => row.repo_id);
           setLanded((current) => new Set([...current, ...landedIds]));
@@ -875,7 +886,7 @@ export function AddRepositoryDialog({
           defaultAppId={defaultApp?.github_app_id ?? null}
           installations={installations}
           repositories={repositories}
-          existingRepoIds={landed.size === 0 ? existingRepoIds : new Set([...existingRepoIds, ...landed])}
+          existingRepoIds={new Set([...existingRepoIds, ...landed, ...settledDuplicates])}
           selectedRepoIds={selected}
           notice={notice}
           busy={busy}

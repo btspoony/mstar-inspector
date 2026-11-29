@@ -329,10 +329,14 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const [bindFailed, setBindFailed] = useState(false);
   const bindPendingInstallation = useCallback(
     async (row: PendingBindRow): Promise<void> => {
+      const addressed = base;
       setBinding(row.installation_id);
       setBindFailed(false);
       try {
         const outcome = await postInstallationBind(base, row.app_github_app_id, row.installation_id);
+        // A bind that completes after a workspace switch belongs to the
+        // workspace left behind: it must not refresh (or blank) this page.
+        if (apiBase() !== addressed) return;
         if (outcome === "failed") {
           setBindFailed(true);
           return;

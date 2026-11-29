@@ -286,6 +286,11 @@ describe("create (one repository, one workspace)", () => {
     expect(await store.create({ ...base, botId: "app-platform-7", mode: "saas" })).toEqual({
       outcome: "platform_app_not_installed",
     });
+    // Same precedence as the pre-check: an unusable platform App names that,
+    // before the "wrong App" answer.
+    expect(await store.create({ ...base, repoId: 9702, botId: "app-own", mode: "saas" })).toEqual({
+      outcome: "platform_app_not_installed",
+    });
     expect(targetCount(db)).toBe(0);
 
     db.raw

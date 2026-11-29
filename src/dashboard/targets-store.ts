@@ -259,16 +259,16 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                     JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                     JOIN github_apps pa ON pa.id = ow.default_app_id
                    WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                     AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS is_platform,
+                     AND pa.deleted_at IS NULL AND pa.scope = 'shared'
+                     AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                                   WHERE aw.app_id = pa.id AND aw.workspace_id = ?1)
+                       OR EXISTS (SELECT 1 FROM app_installations ai
+                                   WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?1)))) AS platform_visible,
          (EXISTS (SELECT 1 FROM review_runtime_settings rs
                     JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                     JOIN github_apps pa ON pa.id = ow.default_app_id
                    WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                     AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared'
-                     AND (EXISTS (SELECT 1 FROM app_workspaces aw
-                                   WHERE aw.app_id = pa.id AND aw.workspace_id = ?1)
-                       OR EXISTS (SELECT 1 FROM app_installations ai
-                                   WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?1)))) AS platform_installed,
+                     AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS is_platform,
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate`;
 
 /**
@@ -580,8 +580,8 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         | {
             plan_open: number;
             platform_exists: number;
+            platform_visible: number;
             is_platform: number;
-            platform_installed: number;
             duplicate: number;
           }
         | undefined;
@@ -590,9 +590,11 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       }
       if (facts.duplicate === 1) return { outcome: "duplicate" };
       if (facts.plan_open !== 1) {
+        // One precedence with the route's pre-check: no platform App, then a
+        // platform App this workspace cannot use, then the wrong App.
         if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
+        if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
         if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
-        if (facts.platform_installed !== 1) return { outcome: "platform_app_not_installed" };
       }
       throw new Error("targets-store: create changed no row although every guard held");
     },

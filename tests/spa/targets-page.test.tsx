@@ -1693,12 +1693,7 @@ describe("partial target creation (F-002/F-005)", () => {
       }
       if (wire.url.endsWith("/api/targets")) {
         return wireJson({
-          targets: afterPost
-            ? [
-                row({ target_id: "t-501", repo_id: 501, repo_name: "api" }),
-                row({ target_id: "t-502", repo_id: 502, repo_name: "web" }),
-              ]
-            : [],
+          targets: afterPost ? [row({ target_id: "t-501", repo_id: 501, repo_name: "api" })] : [],
         });
       }
       if (wire.url.endsWith("/api/apps")) return appsWire();
@@ -1711,8 +1706,11 @@ describe("partial target creation (F-002/F-005)", () => {
       expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
       expect(boxFor(dialog, "acme/api")?.checked).toBe(true);
       expect(boxFor(dialog, "acme/api")?.disabled).toBe(true);
+      // The duplicate is not in this workspace's list (another workspace/bot
+      // holds it) yet the answer locks it with the already-added badge.
       expect(boxFor(dialog, "acme/web")?.checked).toBe(true);
       expect(boxFor(dialog, "acme/web")?.disabled).toBe(true);
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.alreadyAdded"));
       // The refused remainder stays selected and actionable.
       expect(boxFor(dialog, "acme/site")?.checked).toBe(true);
       expect(boxFor(dialog, "acme/site")?.disabled).toBe(false);
@@ -1728,7 +1726,7 @@ describe("partial target creation (F-002/F-005)", () => {
         afterPost = true;
         return wireJson(
           {
-            error: "platform_app_required",
+            error: "platform_app_unavailable",
             created: [{ target_id: "t-new", repo_id: 501, repo_owner: "acme", repo_name: "api" }],
             duplicates: [],
             refused: [{ repo_id: 502, owner: "acme", name: "web" }],
@@ -1750,6 +1748,7 @@ describe("partial target creation (F-002/F-005)", () => {
       expect(boxFor(dialog, "acme/api")?.checked).toBe(true);
       expect(boxFor(dialog, "acme/api")?.disabled).toBe(true);
       expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.alreadyAdded"));
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformUnavailable"));
       expect(boxFor(dialog, "acme/web")?.checked).toBe(true);
       expect(boxFor(dialog, "acme/web")?.disabled).toBe(false);
     } finally {
