@@ -155,6 +155,7 @@ function surfaceFindings(surface: string, markup: string): string[] {
 
 const APPS_PAYLOAD: AppsPayload = {
   viewer: { login: "mallory", role: "admin" },
+  default_app: null,
   apps: [
     {
       github_app_id: 42,

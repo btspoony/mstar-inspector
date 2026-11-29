@@ -51,6 +51,7 @@ describe("item 9 — one bot directory", () => {
             viewer: { login: "mallory", role: "admin" },
             apps: [app({ installed: true })],
             shared_bots: [],
+            default_app: null,
           },
           canCreate: true,
           unavailableReason: "",

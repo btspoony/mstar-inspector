@@ -220,7 +220,7 @@ describe("members/apps/settings parsers", () => {
   });
 
   test("parseApps requires viewer + apps", () => {
-    const ok = parseApps({ month_plan_rp: null, viewer: { login: "mallory", role: "member" }, apps: [] });
+    const ok = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] });
     expect(ok?.viewer.login).toBe("mallory");
     expect(parseApps({ apps: [] })).toBeNull();
   });
@@ -235,13 +235,13 @@ describe("members/apps/settings parsers", () => {
   });
 
   test("parseApps normalizes the shared-bot block: absent or malformed reads as none", () => {
-    expect(parseApps({ month_plan_rp: null, viewer: { login: "mallory", role: "member" }, apps: [] })?.shared_bots).toEqual([]);
-    const malformed = parseApps({ month_plan_rp: null, viewer: { login: "mallory", role: "member" },
+    expect(parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] })?.shared_bots).toEqual([]);
+    const malformed = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
       apps: [],
       shared_bots: [{ id: 7 }],
     });
     expect(malformed?.shared_bots).toEqual([]);
-    const ok = parseApps({ month_plan_rp: null, viewer: { login: "mallory", role: "member" },
+    const ok = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
       apps: [],
       shared_bots: [{ id: "bot-1", github_slug: null, name: "Platform", target_count: 1 }],
     });
@@ -249,7 +249,7 @@ describe("members/apps/settings parsers", () => {
   });
 
   test("parseApps rows carry the D6 GitHub identity fields (github_name / github_slug / github_avatar_url)", () => {
-    const ok = parseApps({ month_plan_rp: null, viewer: { login: "mallory", role: "member" },
+    const ok = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
       apps: [
         {
           github_app_id: 1,
@@ -1297,10 +1297,12 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
 });
 
 describe("default App payload block", () => {
-  const base = { month_plan_rp: null, viewer: { login: "mallory", role: "member" }, apps: [] };
+  const base = { month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] };
   const block = { bot_id: "bot-1", github_app_id: 4242, platform_app: { slug: "platform-app", installed: true } };
 
-  test("parseApps carries the default_app block: absent reads as none, malformed fails the payload", () => {
+  test("default_app is required: an explicit null reads as none, an absence fails the payload", () => {
+    const { default_app: _omitted, ...withoutBlock } = base;
+    expect(parseApps(withoutBlock)).toBeNull();
     expect(parseApps(base)?.default_app).toBeNull();
     expect(parseApps({ ...base, default_app: block })?.default_app).toEqual(block);
     const bare = { bot_id: null, github_app_id: null, platform_app: null };

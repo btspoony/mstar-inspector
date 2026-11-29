@@ -107,7 +107,7 @@ export type AppsPayload = {
   }>;
   shared_bots?: SharedBotRow[];
   shared_apps?: SharedAppCard[];
-  default_app?: ResolvedDefaultAppPayload | null;
+  default_app: ResolvedDefaultAppPayload | null;
   pending_installations?: PendingBindRow[];
   month_plan_rp?: number | null;
   quota_error?: boolean;
@@ -2024,7 +2024,15 @@ export function parseApps(data: unknown): AppsPayload | null {
     return null;
   }
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
-  if (data.default_app !== undefined && !isResolvedDefaultApp(data.default_app)) return null;
+  // An explicit `null` is the accepted "no resolved default" value; an absent
+  // key is a payload this face cannot read.
+  const defaultApp =
+    data.default_app === null
+      ? null
+      : isResolvedDefaultApp(data.default_app)
+        ? data.default_app
+        : undefined;
+  if (defaultApp === undefined) return null;
   if (data.month_plan_rp === undefined && data.quota_error !== true) return null;
   for (const app of data.apps) {
     if (!isRecord(app)) return null;
@@ -2039,7 +2047,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     : [];
   return {
     ...(data as AppsPayload),
-    default_app: isResolvedDefaultApp(data.default_app) ? data.default_app : null,
+    default_app: defaultApp,
     shared_bots: parseSharedBots(data.shared_bots),
     shared_apps: Array.isArray(data.shared_apps) ? data.shared_apps.filter(isSharedAppCard) : [],
     pending_installations: pending,
