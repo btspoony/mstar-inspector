@@ -241,6 +241,9 @@ describe("tenant isolation matrix (scenario × layer)", () => {
 
   test("row 3 · a workspace member reads the App list but every management write is 403 and lands nothing", async () => {
     const { db } = matrixFixture();
+    // A workspace always keeps one App: without a second owned App the owner's
+    // delete is refused as `last_app`, which is not what this row checks.
+    seedApp(db, "app-acme-keep", "acme-keep-app", "ws-acme", 5005);
     const env = envFor(db);
     seed(
       db,
