@@ -85,15 +85,19 @@ mounts.
   the bot the App created. A bind by a workspace that already holds the state
   writes no chain row, a target creation never writes one, and a chain rewrite
   keeps the requested order rather than renumbering.
-- **The revival path identifies its own rows.** Only the authoritative upsert
-  clears `removed_at`, so only it can revive a swept install state. A restore
-  reads the installation rows inside the batch rather than from an earlier read,
-  inserts one state per `(app, workspace)` with `SELECT DISTINCT` because several
-  installations of one App may bind to one workspace, and stamps the states it
-  created with a single clock reading taken once per call; its chain copy matches
-  that stamp, because `changes()` cannot say which rows a statement added. The
-  first-bind chain copy is the exception and reads `changes()` directly: one
-  workspace per call makes it unambiguous there.
+- **The revival path identifies its own rows.** Only `reconcileInstallations`
+  revives a swept install state: a delayed `installation.created` webhook never
+  clears `removed_at` (GitHub mints a new installation id on reinstall, so such
+  an event is out-of-order delivery), while a fresh GitHub installation listing
+  is current evidence and restores the id it still reports when the removal
+  stamp predates the listing's observation time (`removed_at < observedAt`).
+  A restore reads the installation rows inside the batch rather than from an
+  earlier read, inserts one state per `(app, workspace)` with `SELECT DISTINCT`
+  because several installations of one App may bind to one workspace, and stamps
+  the states it created with a single clock reading taken once per call; its
+  chain copy matches that stamp, because `changes()` cannot say which rows a
+  statement added. The first-bind chain copy is the exception and reads
+  `changes()` directly: one workspace per call makes it unambiguous there.
 - A chain row is mountable while its bot is `shared` or owned by the chain's
   workspace, checked inside the writing batch. A bot its owner later stops
   sharing stays in the chain as a skipped row, and only a newly added bot must
