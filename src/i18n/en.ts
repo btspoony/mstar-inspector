@@ -552,7 +552,7 @@ export const en = {
     cardOwner: "by {workspace}",
     cardInstall: "Install",
     installReturnHint:
-      "After installing on GitHub, finish claiming here. A newly created App returns you automatically; an existing App needs you to come back and claim it.",
+      "After installing on GitHub, finish claiming here. When a setup URL is configured, GitHub returns you automatically; if you land anywhere else, come back to this page and claim it.",
     chain: {
       empty: "This App mounts no bot yet.",
       pendingBind: "The bot chain appears once the installation is bound to this workspace.",

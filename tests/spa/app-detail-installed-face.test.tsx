@@ -329,10 +329,12 @@ describe("installed face — manager", () => {
     expect(unbound).toContain(t("en", "settings.claimConflict"));
     expect(t("en", "settings.claimExclusive").toLowerCase()).toContain("one workspace");
     expect(t("en", "settings.claimIrreversible").toLowerCase()).toContain("cannot be undone");
-    // The install hint says GitHub comes back here to finish the claim.
+    // The install hint turns on whether GitHub returned the reader, not on the
+    // App's age: a configured setup URL returns an old App as well.
     expect(unbound).toContain(t("en", "apps.installReturnHint"));
-    expect(unbound).toContain("A newly created App returns you automatically");
-    expect(unbound).toContain("needs you to come back and claim it");
+    expect(unbound).toContain("When a setup URL is configured, GitHub returns you automatically");
+    expect(unbound).toContain("if you land anywhere else, come back to this page and claim it");
+    expect(unbound).not.toContain("existing App");
   });
 
   test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {

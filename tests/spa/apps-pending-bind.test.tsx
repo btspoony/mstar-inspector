@@ -168,10 +168,12 @@ describe("claim copy on the pending row", () => {
     const html = render(payload({ pending_installations: [pendingRow()] }));
     expect(html).toContain(t("en", "settings.installPending"));
     expect(html).toContain(t("en", "apps.installReturnHint"));
-    // The hint states both paths: a new App returns here, an older one the
-    // reader must come back for — no setup URL exists to redirect them.
-    expect(html).toContain("A newly created App returns you automatically");
-    expect(html).toContain("an existing App needs you to come back and claim it");
+    // The hint turns on the one fact that decides the path — whether GitHub
+    // brought the reader back — never on the App's age: a configured setup URL
+    // returns a new and an old App alike.
+    expect(html).toContain("When a setup URL is configured, GitHub returns you automatically");
+    expect(html).toContain("if you land anywhere else, come back to this page and claim it");
+    expect(html).not.toContain("existing App");
     // AC-6: the row states the claim is exclusive, next to the action itself.
     expect(html).toContain(t("en", "settings.claimExclusive"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
