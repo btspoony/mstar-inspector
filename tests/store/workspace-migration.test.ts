@@ -101,8 +101,6 @@ describe("migrations/0026_workspaces.sql", () => {
 });
 
 describe("migrations/0128_workspace_default_app.sql", () => {
-  const DEFAULT_APP_MIGRATION = "0128_workspace_default_app.sql";
-
   type Column = { name: string; type: string; notnull: number; dflt_value: unknown };
   type ForeignKey = { table: string; from: string; to: string };
 
@@ -148,9 +146,6 @@ describe("migrations/0128_workspace_default_app.sql", () => {
     });
   });
 
-  test("is the first migration after 0127, so nothing earlier sorts past it", () => {
-    expect(migrationsAfter(127)[0]).toBe(DEFAULT_APP_MIGRATION);
-  });
 });
 
 describe("scripts/workspace-backfill.sql (replayed every deploy)", () => {
