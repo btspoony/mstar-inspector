@@ -9,7 +9,7 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 326 of 334 catalog providers, 9770 model entries. The omitted
+ * Coverage: 326 of 334 catalog providers, 9773 model entries. The omitted
  * 8 providers carry no models.dev model row at all (their
  * vocabulary comes from the vendored omp provider snapshot, or the row is
  * local-only metadata), so the table states no number for them instead of
@@ -39047,15 +39047,15 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 262144,
       "maxTokens": 16384
     },
-    "ibm-granite/granite-4.2-8b": {
-      "contextWindow": 131072,
-      "maxTokens": 117964
-    },
     "inclusionAI/Ling-3.0-flash": {
       "contextWindow": 131072,
       "maxTokens": 32768
     },
     "inclusionAI/Ling-3.0-flash-VL": {
+      "contextWindow": 131072,
+      "maxTokens": 32768
+    },
+    "inclusionAI/LingSante-3.1-air-VL": {
       "contextWindow": 131072,
       "maxTokens": 32768
     },
@@ -39132,6 +39132,14 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 16384
     },
     "tencent/Hy4": {
+      "contextWindow": 1048576,
+      "maxTokens": 65536
+    },
+    "tencent/Hy4-flash": {
+      "contextWindow": 1048576,
+      "maxTokens": 65536
+    },
+    "thinkingmachines/Inkling-2-Mini": {
       "contextWindow": 1048576,
       "maxTokens": 65536
     },
@@ -39626,6 +39634,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "glm-5.3-flash": {
       "contextWindow": 1000000,
       "maxTokens": 131072
+    },
+    "hungerg-free": {
+      "contextWindow": 1000000,
+      "maxTokens": 65536
     },
     "hy3": {
       "contextWindow": 256000,

@@ -8,8 +8,8 @@
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.2.1,
- * extracted 2026-11-26). Runtime is fully static: zero network,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.3.0,
+ * extracted 2026-11-29). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
  * zero imports of any kind.
@@ -45,15 +45,15 @@
  *   - rule (d) omp-owned mixed-protocol keys (4): the union's single
  *     row for that provider owns the key (its protocols carry the union vocabulary), so the
  *     single models.dev row is not emitted: commandcode, deepinfra, opencode-go, zenmux
- * omp provider union (omp 19.2.1, vendored 2026-11-26 — every omp
- * API-key provider id names its rule; 110 providers → 11 template rows):
- *   - (a) already in the catalog (builtin or template) (51): anthropic, zai, zai-coding-plan, openrouter, github-copilot, cursor, xai, alibaba-coding-plan, alibaba-token-plan, aiand, umans, sakana, sambanova, xiaomi, xiaomi-token-plan-sgp, xiaomi-token-plan-ams, xiaomi-token-plan-cn, cline-pass, deepseek, stepfun, meta, inception, cerebras, chutes, baseten, nvidia, huggingface, perplexity, modal, venice, siliconflow, siliconflow-cn, synthetic, wafer-serverless, cloudflare-ai-gateway, cloudflare-workers-ai, kilo, liquid, ollama-cloud, coralbricks, modular, mistral, scaleway, aimlapi, amazon-bedrock, azure, google, google-vertex, groq, minimax, openai
+ * omp provider union (omp 19.3.0, vendored 2026-11-29 — every omp
+ * API-key provider id names its rule; 112 providers → 11 template rows):
+ *   - (a) already in the catalog (builtin or template) (52): anthropic, zai, zai-coding-plan, openrouter, github-copilot, cursor, google, xai, alibaba-coding-plan, alibaba-token-plan, aiand, refuseless, umans, sakana, sambanova, xiaomi, xiaomi-token-plan-sgp, xiaomi-token-plan-ams, xiaomi-token-plan-cn, cline-pass, deepseek, stepfun, meta, inception, cerebras, chutes, baseten, nvidia, huggingface, perplexity, modal, venice, siliconflow, siliconflow-cn, synthetic, wafer-serverless, cloudflare-ai-gateway, cloudflare-workers-ai, kilo, liquid, ollama-cloud, coralbricks, modular, mistral, scaleway, aimlapi, amazon-bedrock, azure, google-vertex, groq, minimax, openai
  *   - (b) naming alias of an existing catalog row (14): abliteration → abliteration-ai, zhipu-coding-plan → zhipuai-coding-plan, minimax-code → minimax-coding-plan, minimax-code-cn → minimax-cn-coding-plan, charm-hyper → hyper, moonshot → moonshotai, fireworks → fireworks-ai, together → togetherai, novita → novita-ai, nanogpt → nano-gpt, vercel-ai-gateway → vercel, opencode-zen → opencode, lm-studio → lmstudio, gmi-cloud → gmicloud
- *   - (c) non-model — no API-key env, search or local-inference surface (16):
- *     litellm, bifrost, tavily, kagi, exa, parallel, nace, ollama, llama.cpp, vllm, singularityapi-dev, singularityapi-tech, apple, bedrock-mantle, local, web
+ *   - (c) non-model — no API-key env, search or local-inference surface (17):
+ *     arkanecloud, litellm, bifrost, tavily, kagi, exa, parallel, nace, ollama, llama.cpp, vllm, singularityapi-dev, singularityapi-tech, apple, bedrock-mantle, local, web
  *   - (d) not materializable — id grammar, protocol outside the custom-provider set, or a
  *     non-{account_id} URL placeholder (18):
- *     openai-codex (oauth/device-code login), anthropic-long-lived (oauth/device-code login), kimi-code (oauth/device-code login), devin (oauth/device-code login), devin-cli (oauth/device-code login), devin-windsurf (oauth/device-code login), antigravity-cli (oauth/device-code login), google-antigravity (oauth/device-code login), openai-codex-device (oauth/device-code login), xai-oauth (oauth/device-code login), kiro (oauth/device-code login), gitlab-duo (oauth/device-code login), gitlab-duo-agent (oauth/device-code login), factory-droid (oauth/device-code login), muse-code (oauth/device-code login), snowflake (oauth/device-code login), stencil (oauth/device-code login), otari (oauth/device-code login)
+ *     openai-codex (oauth/device-code login), anthropic-long-lived (oauth/device-code login), kimi-code-global (oauth/device-code login), kimi-code (oauth/device-code login), devin (oauth/device-code login), devin-cli (oauth/device-code login), devin-windsurf (oauth/device-code login), antigravity-cli (oauth/device-code login), openai-codex-device (oauth/device-code login), xai-oauth (oauth/device-code login), kiro (oauth/device-code login), gitlab-duo (oauth/device-code login), gitlab-duo-agent (oauth/device-code login), factory-droid (oauth/device-code login), muse-code (oauth/device-code login), snowflake (oauth/device-code login), stencil (oauth/device-code login), otari (oauth/device-code login)
  *   - union rows are `template` tier with a null envName; prefill is the omp seed
  *     vocabulary verbatim (empty when omp ships none)
  *   - a mixed-protocol omp provider ships ONE row under its provider id, whose
@@ -13403,9 +13403,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://api.deepinfra.com/v1/openai",
     "api": "openai-completions",
     "models": [
-      "ByteDance/Seed-1.8",
       "ByteDance/Seed-2.0-code",
-      "ByteDance/Seed-2.0-mini",
       "ByteDance/Seed-2.0-pro",
       "MiniMaxAI/MiniMax-M3",
       "Qwen/Qwen2.5-72B-Instruct",
@@ -13466,9 +13464,9 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "google/gemma-4-31B-it",
       "google/gemma-4-31B-it-Ultra",
       "google/gemma-4-31B-it-turbo",
-      "ibm-granite/granite-4.2-8b",
       "inclusionAI/Ling-3.0-flash",
       "inclusionAI/Ling-3.0-flash-VL",
+      "inclusionAI/LingSante-3.1-air-VL",
       "meta-llama/Llama-3.3-70B-Instruct-Turbo",
       "meta-llama/Llama-4-Scout-17B-16E-Instruct",
       "meta-llama/Llama-Guard-4-12B",
@@ -13490,6 +13488,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "openai/gpt-oss-120b-Ultra",
       "openai/gpt-oss-20b",
       "tencent/Hy4",
+      "tencent/Hy4-flash",
+      "thinkingmachines/Inkling-2-Mini",
       "thinkingmachines/Inkling-2-Small",
       "thinkingmachines/Inkling-Small",
       "zai-org/GLM-4.6",
@@ -14230,6 +14230,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.2",
       "glm-5.3",
       "glm-5.3-flash",
+      "hungerg-free",
       "hy3",
       "hy4",
       "hy4-flash-free",
@@ -14279,6 +14280,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "glm-5.2",
           "glm-5.3",
           "glm-5.3-flash",
+          "hungerg-free",
           "hy3",
           "hy4",
           "hy4-flash-free",
