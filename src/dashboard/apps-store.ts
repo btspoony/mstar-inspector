@@ -449,7 +449,7 @@ function bindUpdate(
           AND (bound_workspace_id IS NULL OR bound_workspace_id = ?3
                OR NOT EXISTS (SELECT 1 FROM workspaces w
                                WHERE w.id = github_app_installations.bound_workspace_id AND w.deleted_at IS NULL))
-          AND EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${APP_BINDABLE_SQL})
+          AND EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${APP_CLAIMABLE_SQL})
           AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?3 AND ws.deleted_at IS NULL)
           AND EXISTS (SELECT 1 FROM workspace_members wm
                        WHERE wm.workspace_id = ?3 AND wm.user_id = ?4
@@ -628,6 +628,17 @@ const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
           AND EXISTS (SELECT 1 FROM app_workspaces aw
                         JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
                        WHERE aw.app_id = g.id)`;
+
+/**
+ * Claim admission (AC-4): an App this workspace owns, or a shared App it may
+ * reach. `?3` is the claiming workspace. The shared branch keeps every
+ * requirement of `APP_BINDABLE_SQL` (including a live association), and
+ * `g.deleted_at IS NULL` applies to both branches.
+ */
+const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
+          OR EXISTS (SELECT 1 FROM app_workspaces aw
+                       JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
+                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))`;
 
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
@@ -1342,6 +1353,81 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return binding.bound_workspace_id !== null && binding.bound_workspace_id !== workspaceId
         ? "bound_elsewhere"
         : "app_unavailable";
+    },
+
+    async getClaimableAppById(
+      appId: string,
+      githubAppId: number,
+      workspaceId: string,
+    ): Promise<GithubAppTenantRow | null> {
+      return db
+        .prepare(
+          `SELECT g.*, w.workspace_id FROM github_apps g
+             INNER JOIN app_workspaces w ON w.app_id = g.id
+             INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL
+            WHERE g.id = ?1 AND g.github_app_id = ?2 AND ${APP_CLAIMABLE_SQL}
+            LIMIT 1`,
+        )
+        .bind(appId, githubAppId, workspaceId)
+        .first<GithubAppTenantRow>();
+    },
+
+    /**
+     * The App's installations as `workspaceId` may see them, each with the live
+     * workspace that claimed it. The App's owner sees every row — that is how
+     * it learns an installation is taken by another workspace; anyone else sees
+     * the rows it claimed. A removed row keeps its claim, and `removed_at` says
+     * the installation is gone.
+     */
+    async listInstallationsWithClaim(
+      appId: string,
+      workspaceId: string,
+    ): Promise<
+      Array<
+        AppInstallationRow & {
+          bound_workspace_id: string | null;
+          bound_workspace_name: string | null;
+          removed_at: string | null;
+        }
+      >
+    > {
+      const res = await db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at, i.removed_at,
+                  w.id AS bound_workspace_id, w.name AS bound_workspace_name
+             FROM github_app_installations i
+             LEFT JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
+            WHERE i.app_id = ?1
+              AND (w.id = ?2
+                   OR EXISTS (SELECT 1 FROM app_workspaces ow
+                                JOIN workspaces ows ON ows.id = ow.workspace_id AND ows.deleted_at IS NULL
+                               WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2))
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        )
+        .bind(appId, workspaceId)
+        .all<
+          AppInstallationRow & {
+            bound_workspace_id: string | null;
+            bound_workspace_name: string | null;
+            removed_at: string | null;
+          }
+        >();
+      return res.results;
+    },
+
+    async getBoundInstallationForWorkspace(
+      appId: string,
+      workspaceId: string,
+    ): Promise<{ installation_id: number; account_login: string | null; removed_at: string | null } | null> {
+      return db
+        .prepare(
+          `SELECT installation_id, account_login, removed_at FROM github_app_installations
+            WHERE app_id = ? AND bound_workspace_id = ?
+            ORDER BY removed_at IS NULL DESC, seen_at DESC, installation_id
+            LIMIT 1`,
+        )
+        .bind(appId, workspaceId)
+        .first<{ installation_id: number; account_login: string | null; removed_at: string | null }>();
     },
 
     async listPendingInstallations(
