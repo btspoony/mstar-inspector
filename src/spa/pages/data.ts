@@ -107,6 +107,7 @@ export type AppsPayload = {
   }>;
   shared_bots?: SharedBotRow[];
   shared_apps?: SharedAppCard[];
+  default_app?: ResolvedDefaultAppPayload | null;
   pending_installations?: PendingBindRow[];
   month_plan_rp?: number | null;
   quota_error?: boolean;
@@ -2023,6 +2024,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     return null;
   }
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
+  if (data.default_app !== undefined && !isResolvedDefaultApp(data.default_app)) return null;
   if (data.month_plan_rp === undefined && data.quota_error !== true) return null;
   for (const app of data.apps) {
     if (!isRecord(app)) return null;
@@ -2037,6 +2039,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     : [];
   return {
     ...(data as AppsPayload),
+    default_app: isResolvedDefaultApp(data.default_app) ? data.default_app : null,
     shared_bots: parseSharedBots(data.shared_bots),
     shared_apps: Array.isArray(data.shared_apps) ? data.shared_apps.filter(isSharedAppCard) : [],
     pending_installations: pending,
@@ -2063,6 +2066,30 @@ export type RepositoryAppOption = {
   name: string;
   slug: string | null;
 };
+/**
+ * The resolved default App and the platform App beside it — the one
+ * `default_app` block both Apps routes answer. `platform_app` is NULL exactly
+ * when no platform App is resolvable for this deployment; `installed` means
+ * the workspace can use it.
+ */
+export type ResolvedDefaultAppPayload = {
+  bot_id: string | null;
+  github_app_id: number | null;
+  platform_app: { slug: string | null; installed: boolean } | null;
+};
+/** The `default_app` block, all-or-nothing like every other payload field. */
+function isResolvedDefaultApp(value: unknown): value is ResolvedDefaultAppPayload {
+  if (!isRecord(value)) return false;
+  if (value.bot_id !== null && typeof value.bot_id !== "string") return false;
+  if (value.github_app_id !== null && typeof value.github_app_id !== "number") return false;
+  const platform = value.platform_app;
+  if (platform === null) return true;
+  return (
+    isRecord(platform) &&
+    (platform.slug === null || typeof platform.slug === "string") &&
+    typeof platform.installed === "boolean"
+  );
+}
 /** One repository an installation grants — the dialog's multi-select option. */
 export type InstallationRepositoryOption = { repo_id: number; owner: string; name: string };
 /**

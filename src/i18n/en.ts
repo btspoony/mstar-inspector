@@ -603,6 +603,13 @@ export const en = {
     },
     emptyTitle: "No Apps yet",
     emptyDescription: "Create GitHub App connects your first one.",
+    defaultApp: {
+      planFixed: "On the Free plan the default App is always the platform App.",
+      notVisible: "That App is not available in this workspace.",
+      officialNotShared:
+        "The platform App must be an App the official workspace owns and shares.",
+      invalid: "Choose an App to use by default.",
+    },
     appId: "App id {id}",
     by: "by {login}",
     status: {

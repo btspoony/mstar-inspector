@@ -568,6 +568,12 @@ export const zhCN: Dictionary = {
     },
     emptyTitle: "还没有 App",
     emptyDescription: "使用「创建 GitHub App」连接第一个。",
+    defaultApp: {
+      planFixed: "Free 方案的默认应用固定为平台应用。",
+      notVisible: "该应用在此工作区不可用。",
+      officialNotShared: "平台应用必须是官方工作区拥有并共享的应用。",
+      invalid: "请选择要默认使用的应用。",
+    },
     appId: "App id {id}",
     by: "创建者 {login}",
     status: {

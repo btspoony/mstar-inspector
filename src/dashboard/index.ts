@@ -58,11 +58,14 @@ import {
   type GithubAppTenantRow,
   type LedgerScope,
   type PullRequestReviewing,
+  type ResolvedDefaultApp,
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
+  resolveDefaultApp,
   setAppScope,
   setBotArchived,
+  setDefaultApp,
   setReviewBotScope,
   updateBotPricing,
   updateBotProfile,
@@ -2277,6 +2280,12 @@ const appListRoute = async (c: DashboardContext) => {
       ),
     );
   }
+  // shortcut: the visible set is read twice per Apps list; upgrade: hand the resolved list in once the App count outgrows one statement.
+  const defaultApp = await resolveDefaultApp(
+    gate.db,
+    gate.scope.workspaceId,
+    deploymentModeOf(c.env.DEPLOYMENT_MODE),
+  );
   return c.json({
     viewer: { login: gate.user.github_login, role: gate.scope.role },
     ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
@@ -2335,10 +2344,77 @@ const appListRoute = async (c: DashboardContext) => {
         },
       };
     }),
+    default_app: defaultAppPayload(defaultApp),
     shared_apps: await apps.listSharedApps(gate.scope.workspaceId),
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
       canManageApp(gate.scope),
+    ),
+  });
+};
+
+/**
+ * The `default_app` block both Apps routes answer, built from ONE resolver
+ * result: `app` is the resolved default (Free's fixed platform App included)
+ * and `platform_app` is NULL exactly when no platform App is resolvable.
+ * `installed` is the resolver's visibility fact, never re-derived here.
+ */
+function defaultAppPayload(resolved: ResolvedDefaultApp) {
+  return {
+    bot_id: resolved.app?.id ?? null,
+    github_app_id: resolved.app?.github_app_id ?? null,
+    platform_app:
+      resolved.platform === null
+        ? null
+        : { slug: resolved.platform.app.slug, installed: resolved.platform.visible },
+  };
+}
+
+/**
+ * The only default-App mutation. The store decides every refusal from one
+ * facts row inside the write's transaction; the route maps the outcome to its
+ * frozen status and answers the re-resolved block so the caller needs no
+ * second read.
+ */
+const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
+  const gate = await requireMember(c);
+  if (!gate.ok) return gate.response;
+  if (!canManageApp(gate.scope)) return c.json({ error: "forbidden" }, 403);
+  let botId: unknown;
+  try {
+    botId = ((await c.req.json()) as { bot_id?: unknown } | null)?.bot_id;
+  } catch {
+    botId = undefined;
+  }
+  if (typeof botId !== "string" || botId.length === 0) {
+    return keyed400(c, "apps.defaultApp.invalid");
+  }
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const outcome = await setDefaultApp(gate.db, {
+    workspaceId: gate.scope.workspaceId,
+    appId: botId,
+    mode,
+  });
+  if (outcome.outcome === "plan_default_app_fixed") {
+    return keyed400(c, "apps.defaultApp.planFixed", undefined, 409);
+  }
+  if (outcome.outcome === "app_not_visible") {
+    return keyed400(c, "apps.defaultApp.notVisible", undefined, 404);
+  }
+  // An App the official workspace only installs can never be its default: the
+  // same refusal as an unshared one, so no copy is invented for the second face.
+  if (outcome.outcome === "official_app_not_shared" || outcome.outcome === "official_app_not_owned") {
+    return keyed400(c, "apps.defaultApp.officialNotShared", undefined, 409);
+  }
+  if (outcome.outcome === "workspace_not_found") {
+    return c.json({ error: "workspace not found" }, 404);
+  }
+  if (outcome.outcome === "app_row_missing_after_write") {
+    return c.json({ error: "default App write landed without its row" }, 500);
+  }
+  return c.json({
+    default_app: defaultAppPayload(
+      await resolveDefaultApp(gate.db, gate.scope.workspaceId, mode),
     ),
   });
 };
@@ -3008,7 +3084,7 @@ function keyed400(
   c: DashboardContext,
   key: DictionaryKey,
   params?: Record<string, string | number>,
-  status: 400 | 409 = 400,
+  status: 400 | 404 | 409 = 400,
 ): Response {
   return c.json({ key, message: t("en", key, params), ...(params ? { params } : {}) }, status);
 }
@@ -5987,6 +6063,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/provider-catalog", handler: providerCatalogRoute, access: "read" },
   { method: "get", path: "/apps/:appId/onboarding", handler: appOnboardingRoute, access: "write" },
   { method: "get", path: "/api/apps", handler: appListRoute, access: "write" },
+  { method: "patch", path: "/api/default-app", handler: defaultAppWriteRoute, access: "write" },
   { method: "post", path: "/apps/:appId/disable", handler: (c) => appStatusAction(c, "disable"), access: "write" },
   { method: "post", path: "/apps/:appId/enable", handler: (c) => appStatusAction(c, "enable"), access: "write" },
   { method: "post", path: "/apps/:appId/delete", handler: (c) => appStatusAction(c, "delete"), access: "write" },

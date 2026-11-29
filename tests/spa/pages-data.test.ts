@@ -36,6 +36,7 @@ import {
   type ModelChainEntry,
   type ProviderKeyRow,
 } from "../../src/spa/pages/data";
+import { saveDefaultApp } from "../../src/spa/api";
 import { DEFAULT_CHAIN_NAME as STORE_DEFAULT_CHAIN_NAME } from "../../src/dashboard/app-config-store";
 import { PR_VERDICTS as ENGINE_PR_VERDICTS } from "@mstar-harness/engine";
 
@@ -1292,5 +1293,43 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
         ?.effective_ceiling,
     ).toBe(1_000_000_001);
     expect(parseUsableBots({ ...PRODUCER_PAYLOAD, plan_monthly_rp: 1_000_000_001 })).not.toBeNull();
+  });
+});
+
+describe("default App payload block", () => {
+  const base = { month_plan_rp: null, viewer: { login: "mallory", role: "member" }, apps: [] };
+  const block = { bot_id: "bot-1", github_app_id: 4242, platform_app: { slug: "platform-app", installed: true } };
+
+  test("parseApps carries the default_app block: absent reads as none, malformed fails the payload", () => {
+    expect(parseApps(base)?.default_app).toBeNull();
+    expect(parseApps({ ...base, default_app: block })?.default_app).toEqual(block);
+    const bare = { bot_id: null, github_app_id: null, platform_app: null };
+    expect(parseApps({ ...base, default_app: bare })?.default_app).toEqual(bare);
+    expect(parseApps({ ...base, default_app: { ...block, bot_id: 7 } })).toBeNull();
+    expect(parseApps({ ...base, default_app: { ...block, github_app_id: "4242" } })).toBeNull();
+    expect(parseApps({ ...base, default_app: { ...block, platform_app: { slug: "platform-app" } } })).toBeNull();
+    expect(parseApps({ ...base, default_app: { bot_id: null, github_app_id: null } })).toBeNull();
+    expect(parseApps({ ...base, default_app: "platform-app" })).toBeNull();
+  });
+
+  test("saveDefaultApp PATCHes the default-App route with the App row id", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify({ default_app: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+    try {
+      const answer = await saveDefaultApp("/dashboard/default", "bot-1");
+      expect(answer.status).toBe(200);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(calls[0]?.url).toBe("/dashboard/default/api/default-app");
+    expect(calls[0]?.init.method).toBe("PATCH");
+    expect(calls[0]?.init.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
   });
 });

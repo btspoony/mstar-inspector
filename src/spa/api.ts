@@ -86,6 +86,18 @@ export async function patchJson(url: string, body: unknown): Promise<{ status: n
 }
 
 /**
+ * Choose the workspace default App; the answer carries the re-resolved block,
+ * so the caller renders the server's value (fallback included) with no second
+ * read. `base` is the dashboard base path (`/dashboard/<ref>`).
+ */
+export function saveDefaultApp(
+  base: string,
+  botId: string,
+): Promise<{ status: number; body: string }> {
+  return patchJson(`${base}/api/default-app`, { bot_id: botId });
+}
+
+/**
  * POST a JSON body; the 4xx body comes back for the caller to parse (the
  * add-repository refusal names the repositories that already existed). A 3xx
  * is the session-expiry redirect and is followed exactly as the other verbs do.
