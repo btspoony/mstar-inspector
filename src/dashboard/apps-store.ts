@@ -3,8 +3,17 @@ import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FINDING_SEVERITIES, MUST_FIX_SEVERITY } from "../contracts/finding-severity";
 import { CHAIN_MULTIPLIER_MAX, isBotMultiplier, isRpCeiling, RP_CEILING_MAX } from "../contracts/rp-limits";
 import { getSandboxImage } from "../contracts/sandbox-images";
-import { isFreeTierPlan, resolveWorkspacePlan, type PlanLimits } from "./entitlement";
-import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
+import {
+  FREE_PLAN_ID,
+  PRO_PLAN_ID,
+  isFreeTierPlan,
+  resolveWorkspacePlan,
+  type PlanLimits,
+} from "./entitlement";
+import {
+  OFFICIAL_WORKSPACE_KEY,
+  getProAppLimit,
+} from "./runtime-config-store";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
@@ -85,7 +94,17 @@ export type CreateAppInput = {
   webhookSecretEnc: string;
   createdBy: string;
   workspaceId: string;
+  /**
+   * The cap the caller resolved before this call; null means no cap. Ignored
+   * when `mode` is set: the guarded insert then resolves the live plan and cap
+   * itself, inside its transaction.
+   */
   maxApps: number | null;
+  /**
+   * The deployment mode for a write-time plan + App-cap resolution. Set by the
+   * manifest commit, whose start-time verdict may be stale by commit time.
+   */
+  mode?: DeploymentMode;
 };
 
 /**
@@ -101,6 +120,18 @@ export class AppCountExceededError extends Error {
     super(`apps-store: createApp refused — the workspace already owns ${limit} live Apps`);
     this.name = "AppCountExceededError";
     this.limit = limit;
+  }
+}
+
+/**
+ * Thrown by {@link createApp} when its write-time plan resolution found the
+ * workspace on the Free tier. Free owns no App at all, so this is the plan rule
+ * with no cap number — never an App-count refusal with a `0`.
+ */
+export class AppPlanRefusedError extends Error {
+  constructor() {
+    super("apps-store: createApp refused — the Free plan owns no App");
+    this.name = "AppPlanRefusedError";
   }
 }
 
@@ -528,6 +559,43 @@ async function readClock(db: AppsStoreD1): Promise<string> {
   return row.now;
 }
 
+/**
+ * The workspace's effective plan id, stated as SQL so the App insert can read
+ * it in its own transaction. THE resolution lives in `resolveWorkspacePlans`;
+ * this is that rule's one SQL spelling (`self-hosted` is applied beside it).
+ */
+const effectivePlanIdSql = (workspaceRef: string): string => `COALESCE(
+             (SELECT s.plan_id FROM workspace_subscriptions s
+               WHERE s.workspace_id = ${workspaceRef} AND s.status = 'active'),
+             '${FREE_PLAN_ID}')`;
+
+/**
+ * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` is the
+ * caller's trusted integer (`getProAppLimit` — never a CAST of the stored
+ * string), every other plan keeps its catalogue column. The twin of
+ * `withAppCap` in `entitlement.ts`; the two spellings are one rule and must
+ * change together.
+ */
+const effectiveAppCapSql = (
+  workspaceRef: string,
+  selfHostedRef: string,
+  proCapRef: string,
+): string => `CASE
+             WHEN ${selfHostedRef} = 1 THEN NULL
+             WHEN ${effectivePlanIdSql(workspaceRef)} = '${FREE_PLAN_ID}' THEN 0
+             WHEN ${effectivePlanIdSql(workspaceRef)} = '${PRO_PLAN_ID}' THEN ${proCapRef}
+             ELSE (SELECT p.apps_per_workspace FROM plans p
+                    WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+           END`;
+
+/**
+ * Classifies a zero-change App insert from the batch's OWN final statement, so
+ * the reason is the plan/cap snapshot the insert tested — never a later read.
+ */
+const APP_WRITE_FACTS_SQL = `
+  SELECT ${effectiveAppCapSql("?1", "?2", "?3")} AS app_cap,
+         ${effectivePlanIdSql("?1")} AS plan_id`;
+
 function installStateFromInstallations(
   db: AppsStoreD1,
   appId: string,
@@ -873,14 +941,36 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       if (!liveWorkspace) {
         throw new Error("apps-store: createApp target workspace is not live");
       }
+      const selfHosted = input.mode === "self-hosted" ? 1 : 0;
+      // With `mode`, the guard reads the LIVE plan inside the batch, while the
+      // Pro cap comes from its ONE trusted parser (a bound integer, never a
+      // CAST of the stored string). The caller's start-time verdict cannot hold
+      // across the GitHub round trip; without `mode`, `maxApps` is the guard.
+      // Read→insert window: a cap change landing here applies to the next request; the count check stays atomic.
+      const proCap =
+        input.mode === undefined || selfHosted === 1 ? null : (await getProAppLimit(db)).value;
       const capGuard =
-        input.maxApps === null
-          ? ""
-          : `
+        input.mode !== undefined
+          ? `
+              AND (${effectiveAppCapSql("?8", "?9", "?10")} IS NULL
+                   OR (SELECT COUNT(*)
+                         FROM app_workspaces w
+                         JOIN github_apps b ON b.id = w.app_id
+                        WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL)
+                      < ${effectiveAppCapSql("?8", "?9", "?10")})`
+          : input.maxApps === null
+            ? ""
+            : `
               AND (SELECT COUNT(*)
                      FROM app_workspaces w
                      JOIN github_apps b ON b.id = w.app_id
                     WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL) < ?9`;
+      const capBind =
+        input.mode !== undefined
+          ? [selfHosted, proCap]
+          : input.maxApps === null
+            ? []
+            : [input.maxApps];
       const results = await db.batch([
         db
           .prepare(
@@ -899,7 +989,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             input.webhookSecretEnc,
             input.createdBy,
             input.workspaceId,
-            ...(input.maxApps === null ? [] : [input.maxApps]),
+            ...capBind,
           ),
         db
           .prepare(
@@ -934,6 +1024,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                                    AND ib.workspace_id = a.workspace_id)`,
           )
           .bind(id, input.workspaceId),
+        ...(input.mode === undefined
+          ? []
+          : [db.prepare(APP_WRITE_FACTS_SQL).bind(input.workspaceId, selfHosted, proCap)]),
       ]);
       if (results[0]!.meta.changes === 0) {
         const stillLive = await db
@@ -942,6 +1035,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .first<{ id: string }>();
         if (!stillLive) {
           throw new Error("apps-store: createApp target workspace is not live");
+        }
+        // The batch's own trailing facts row: the insert's refusal reason.
+        const facts = results[5]?.results[0] as
+          | { app_cap: number | null; plan_id: string }
+          | undefined;
+        if (facts !== undefined) {
+          if (isFreeTierPlan(facts.plan_id)) throw new AppPlanRefusedError();
+          if (facts.app_cap !== null) throw new AppCountExceededError(facts.app_cap);
         }
         if (input.maxApps === null) {
           throw new Error("apps-store: createApp row vanished on read-back");
@@ -2872,15 +2973,16 @@ const STORED_DEFAULT_APP_SQL = `
 
 /**
  * The platform App: the official workspace's STORED default App while it is
- * live and `shared`. The oldest-visible fallback never stands in for it — an
- * unshared or deleted one is "no platform App", which is a state the surfaces
- * report. One statement, so no step can be half-true.
+ * live, `shared` and `active`. The oldest-visible fallback never stands in for
+ * it — an unshared, disabled or deleted one is "no platform App", which is a
+ * state the surfaces report. One statement, so no step can be half-true.
  */
 const PLATFORM_APP_SQL = `
   SELECT a.*
     FROM review_runtime_settings s
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
-    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL AND a.scope = 'shared'
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                       AND a.scope = 'shared' AND a.status = 'active'
    WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
    LIMIT 1`;
 
@@ -2938,14 +3040,15 @@ const DEFAULT_APP_PAYLOAD_SQL = `
 /**
  * The platform App face of the same answer, read INSIDE the write's batch so a
  * committed write never depends on a post-commit resolution: the official
- * workspace's live shared stored default, plus whether this workspace can use
- * it. `?1` is the writing workspace.
+ * workspace's live, shared and active stored default, plus whether this
+ * workspace can use it. `?1` is the writing workspace.
  */
 const DEFAULT_APP_PLATFORM_SQL = `
   SELECT a.github_slug AS slug, ${visibleAppConditionSql("a.id")} AS installed
     FROM review_runtime_settings s
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
-    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL AND a.scope = 'shared'
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                       AND a.scope = 'shared' AND a.status = 'active'
    WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
    LIMIT 1`;
 
@@ -2973,8 +3076,8 @@ export async function readStoredDefaultApp(
 
 /**
  * The platform App row — the official workspace's STORED default App while it
- * is live and `shared`. THE platform resolution: one statement, so the answer
- * cannot be half-true, and every reader goes through this function.
+ * is live, `shared` and active. THE platform resolution: one statement, so the
+ * answer cannot be half-true, and every reader goes through this function.
  */
 async function platformAppRow(db: AppsStoreD1): Promise<GithubAppRow | null> {
   return db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
@@ -3047,7 +3150,8 @@ const PLATFORM_APP_INSTALL_SQL = `
                       WHERE ai.github_app_id = a.id AND ai.workspace_id = ?1)) AS installed
     FROM review_runtime_settings s
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
-    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL AND a.scope = 'shared'
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                       AND a.scope = 'shared' AND a.status = 'active'
    WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
    LIMIT 1`;
 

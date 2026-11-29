@@ -318,6 +318,7 @@ export const zhCN: Dictionary = {
       appLabel: "应用",
       sharedScopeComing: "跨应用共享仓库范围已在计划中；目前每个应用各自命名自己的仓库。",
       noApps: "本工作区还没有应用",
+      workspaceUnknown: "此页面无法确定工作区的方案。请从工作区切换器进入该工作区后重试。",
       goToApps: "跳转到应用页面",
       loadingInstallations: "正在检查安装…",
       loadInstallationsFailed: "无法读取该应用的安装信息。",

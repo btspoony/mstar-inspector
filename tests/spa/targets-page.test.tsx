@@ -1207,6 +1207,58 @@ describe("add-repository dialog (mounted)", () => {
     }
   });
 
+  test("reopening returns to the workspace default after another App was picked", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+    };
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [
+            { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+            { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+          ],
+          default_app: { bot_id: "bot-1", github_app_id: 9401, platform_app: null },
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/apps/9401") || wire.url.endsWith("/api/apps/9402")) {
+        return settingsWith(INSTALLED);
+      }
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      return wireJson({});
+    });
+    const open = async (): Promise<void> => {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+    };
+    const selected = (): string =>
+      view.win.document.querySelector('[role="dialog"] [role="combobox"]')?.textContent ?? "";
+    try {
+      await open();
+      expect(selected()).toContain("Acme Inspector");
+      await view.pickApp("Second App");
+      expect(selected()).toContain("Second App");
+
+      const cancel = [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.cancel"),
+      );
+      await view.click(cancel as unknown as DomElement | undefined);
+      await open();
+      expect(selected()).toContain("Acme Inspector");
+      expect(selected()).not.toContain("Second App");
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("re-check refetches the installation payload and unlocks the repository step", async () => {
     let installed = false;
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
@@ -1466,7 +1518,7 @@ describe("the Free add-repository face (mounted)", () => {
     }
   });
 
-  test("a ref-less /dashboard mount still locks the Free workspace to the platform App", async () => {
+  test("a ref-less mount with no addressed workspace keeps the server's plan authority", async () => {
     const boot: SpaBoot = {
       locale: "en",
       login: "mallory",
@@ -1503,6 +1555,138 @@ describe("the Free add-repository face (mounted)", () => {
       );
       await view.click(addButton as unknown as DomElement | undefined);
 
+      const dialog = view.dialog();
+      // No addressed workspace → no plan fact: neither a selector nor a lock.
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.workspaceUnknown"));
+      expect(dialog?.textContent ?? "").not.toContain(t("en", "targets.addDialog.platformFixed"));
+      expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an explicit ref that matches no membership borrows no boot plan", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+    };
+    const view = await mountTargets(
+      createElement(TargetsPage, { boot }),
+      (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return wireJson({
+            viewer: { login: "mallory", role: "owner" },
+            apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+            default_app: {
+              bot_id: "bot-1",
+              github_app_id: 9401,
+              platform_app: { slug: "acme-inspector", installed: true },
+            },
+            shared_bots: [],
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        return wireJson({});
+      },
+      "http://localhost/dashboard/ghost/repos",
+    );
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      const dialog = view.dialog();
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.workspaceUnknown"));
+      expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("the addressed paid workspace unlocks, not the Free first row", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const view = await mountTargets(
+      createElement(TargetsPage, { boot }),
+      (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return wireJson({
+            viewer: { login: "mallory", role: "owner" },
+            apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+            default_app: {
+              bot_id: "bot-1",
+              github_app_id: 9401,
+              platform_app: { slug: "acme-inspector", installed: true },
+            },
+            shared_bots: [],
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+        if (wire.url.endsWith("/installation-repositories")) {
+          return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+        }
+        return wireJson({});
+      },
+      "http://localhost/dashboard/repos",
+    );
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      const dialog = view.dialog();
+      expect(dialog?.querySelector('[role="combobox"]')).not.toBeNull();
+      expect(dialog?.textContent ?? "").not.toContain(t("en", "targets.addDialog.platformFixed"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("the addressed Free workspace locks, not the paid first row", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+      ],
+    };
+    const view = await mountTargets(
+      createElement(TargetsPage, { boot }),
+      (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return wireJson({
+            viewer: { login: "mallory", role: "owner" },
+            apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+            default_app: {
+              bot_id: "bot-1",
+              github_app_id: 9401,
+              platform_app: { slug: "acme-inspector", installed: true },
+            },
+            shared_bots: [],
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+        if (wire.url.endsWith("/installation-repositories")) {
+          return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+        }
+        return wireJson({});
+      },
+      "http://localhost/dashboard/repos",
+    );
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
       const dialog = view.dialog();
       expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
       expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
@@ -1559,6 +1743,34 @@ describe("the Free add-repository face (mounted)", () => {
 
       await switchTo("/dashboard/acme/repos");
       expect(view.dialog()?.querySelector('[role="combobox"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an unreadable default_app block fails the Apps read closed", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+          // Present but unreadable: the Free lock must not collapse to "no plan fact".
+          default_app: "not-a-block",
+          shared_bots: [],
+        });
+      }
+      return wireJson({});
+    });
+    try {
+      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      // No selector and no submit: the read carried no usable plan/App fact.
+      expect(view.dialog()?.querySelector('[role="combobox"]')).toBeNull();
+      expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
     } finally {
       await view.unmount();
     }
