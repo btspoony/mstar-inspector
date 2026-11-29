@@ -352,6 +352,19 @@ describe("default-App selector", () => {
     expect(markup).not.toContain('role="combobox"');
   });
 
+  test("a single visible App states the rule instead of a dead selector", () => {
+    const markup = renderApps(
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", github_slug: "only" })],
+        default_app: null,
+      }),
+    );
+    expect(markup).toContain('data-slot="default-app-single"');
+    expect(markup).toContain("Only App");
+    expect(markup).not.toContain('role="combobox"');
+    expect(markup).not.toContain(t("en", "apps.defaultApp.saveFailed"));
+  });
+
   test("a member renders neither the control nor the Free statement", () => {
     for (const planFixed of [false, true]) {
       const markup = renderApps(selectorPayload({ viewer: { login: "mallory", role: "member" } }), {
@@ -570,6 +583,20 @@ describe("default-App selector (mounted)", () => {
   });
 });
 
+/**
+ * The default-App face's visible text: the selector's trigger when the
+ * workspace offers a choice, or the single-App static rule's statement.
+ */
+function defaultAppText(container: {
+  querySelector(selector: string): { textContent: string | null } | null;
+}): string {
+  return (
+    container.querySelector('[data-slot="default-app"] [role="combobox"]')?.textContent ??
+    container.querySelector('[data-slot="default-app-single"]')?.textContent ??
+    ""
+  );
+}
+
 describe("default-App write across a workspace switch (F6)", () => {
   test("a late answer for the previous workspace is dropped", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
@@ -604,7 +631,7 @@ describe("default-App write across a workspace switch (F6)", () => {
     const settle = async (): Promise<void> => {
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
     };
-    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    const trigger = (): string => defaultAppText(container);
     try {
       await act(async () => root.render(createElement(AppsPage, { boot })));
       await settle();
@@ -666,7 +693,7 @@ describe("default-App write after an A→B→A switch (F6)", () => {
     const settle = async (): Promise<void> => {
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
     };
-    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    const trigger = (): string => defaultAppText(container);
     const answer = (botId: string, githubAppId: number): Response =>
       new Response(JSON.stringify({ default_app: { bot_id: botId, github_app_id: githubAppId, platform_app: null } }), {
         status: 200,
@@ -738,7 +765,7 @@ describe("Apps list read after a workspace switch (F-006)", () => {
     const settle = async (): Promise<void> => {
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
     };
-    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    const trigger = (): string => defaultAppText(container);
     try {
       await act(async () => root.render(createElement(AppsPage, { boot })));
       await settle();
@@ -811,7 +838,7 @@ describe("installation bind across a workspace switch (QC3-F-007)", () => {
     const settle = async (): Promise<void> => {
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
     };
-    const trigger = (): string => container.querySelector('[role="combobox"]')?.textContent ?? "";
+    const trigger = (): string => defaultAppText(container);
     try {
       await act(async () => root.render(createElement(AppsPage, { boot })));
       await settle();

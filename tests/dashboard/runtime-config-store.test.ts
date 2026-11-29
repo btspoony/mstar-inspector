@@ -324,9 +324,9 @@ describe("official workspace write (contract § 7.2.2)", () => {
   });
 
   /**
-   * The database with one hook: `after` runs once, right after the facts read
-   * returns, before any batch statement is prepared. That is the window a
-   * concurrent operator acts in.
+   * The database with one hook: `after` runs once, right after the FIRST read
+   * returns — the facts row `setOfficialWorkspace` opens with. Keyed on
+   * statement order, never on SQL text, so a renamed alias cannot disarm it.
    */
   function factsReadRacedWith(db: TestD1, after: () => void): TestD1 {
     let fired = false;
@@ -334,7 +334,6 @@ describe("official workspace write (contract § 7.2.2)", () => {
       raw: db.raw,
       prepare(query: string) {
         const statement = db.prepare(query);
-        if (!query.includes("AS plan_open")) return statement;
         return {
           ...statement,
           bind(...values: unknown[]) {

@@ -106,15 +106,26 @@ export function TargetDetailShell({
 export async function loadTargets(base: string): Promise<TargetListRow[] | null> {
   return parseTargets(await fetchJson(`${base}/api/targets`));
 }
+/**
+ * The `GET /api/apps` face the dialog reads. A present-but-unreadable
+ * `default_app` block fails the whole read (null): no plan/App fact may be
+ * assumed, so the dialog opens with nothing to choose and no submit.
+ */
+export type RepositoryAppsRead = {
+  apps: RepositoryAppOption[];
+  defaultApp: ResolvedDefaultAppPayload | null;
+};
 /** The App list the dialog's select is built from — the same `GET /api/apps` face. */
-export async function loadRepositoryApps(
-  base: string,
-): Promise<{ apps: RepositoryAppOption[]; defaultApp: ResolvedDefaultAppPayload | null } | null> {
+export async function loadRepositoryApps(base: string): Promise<RepositoryAppsRead | null> {
   const payload = await fetchJson(`${base}/api/apps`);
   if (typeof payload !== "object" || payload === null) return null;
   if (!("apps" in payload)) return null;
   const apps = payload.apps;
   if (!Array.isArray(apps)) return null;
+  // A present-but-malformed block is not "nothing resolved": it fails the read
+  // closed, the same rule `parseApps` applies to the Apps page.
+  const parsedDefault = "default_app" in payload ? parseDefaultApp(payload.default_app) : null;
+  if (parsedDefault === undefined) return null;
   const options: RepositoryAppOption[] = [];
   for (const raw of apps) {
     if (typeof raw !== "object" || raw === null) continue;
@@ -138,8 +149,7 @@ export async function loadRepositoryApps(
   }
   return {
     apps: options,
-    defaultApp:
-      ("default_app" in payload ? parseDefaultApp(payload.default_app) : undefined) ?? null,
+    defaultApp: parsedDefault,
   };
 }
 /** The fixed first row's count pill. */
@@ -724,6 +734,8 @@ export function AddRepositoryDialog({
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const resetDialog = useCallback((): void => {
+    // Reopening starts from the resolved default again, not the last pick.
+    setPickedAppId(null);
     setSelected(new Set());
     setLockedRepos(new Map());
     setNotice(null);

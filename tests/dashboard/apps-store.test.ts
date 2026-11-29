@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1 } from "../store/helpers";
 import {
+  AppPlanRefusedError,
   createReviewBotsStore,
   listBotScopes,
   resolveAddRepositoryApp,
@@ -1363,13 +1364,80 @@ describe("the platform App (contract § 7.2)", () => {
 
     expect(await resolvePlatformApp(db)).toBeNull();
   });
+
+  test("a disabled App is no platform App, even while live and shared", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-platform'").run();
+
+    expect(await resolvePlatformApp(db)).toBeNull();
+    // The Free add-repository gate reads the same resolution.
+    expect(await resolveAddRepositoryApp(db, WS, "saas", "app-platform")).toEqual({
+      ok: false,
+      reason: "platform_app_unavailable",
+    });
+  });
+});
+
+describe("app creation re-resolves the plan and cap at write time", () => {
+  const input = () =>
+    ({
+      id: "app-write-time",
+      githubSlug: null,
+      githubAppId: 5300,
+      name: "app-write-time",
+      privateKeyEnc: "enc",
+      webhookSecretEnc: "enc",
+      createdBy: "acme",
+      workspaceId: WS,
+      maxApps: 5,
+    }) as const;
+
+  test("a Free workspace is refused from the live plan, not the caller's snapshot", async () => {
+    const db = createMigratedTestD1();
+
+    await expect(
+      createReviewBotsStore(db).createApp({ ...input(), mode: "saas" }),
+    ).rejects.toBeInstanceOf(AppPlanRefusedError);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 0 });
+  });
+
+  test("a Pro cap lowered after the start verdict refuses at the live number", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-owned", { workspaceId: WS });
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.pro_app_limit', '1', ?, 'fixture')`,
+      )
+      .run(NOW);
+
+    // The caller's start-time snapshot says five; the live cap is one.
+    await expect(
+      createReviewBotsStore(db).createApp({ ...input(), mode: "saas" }),
+    ).rejects.toMatchObject({ name: "AppCountExceededError", limit: 1 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 1 });
+  });
+
+  test("a paid workspace under its live cap lands", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+
+    expect((await createReviewBotsStore(db).createApp({ ...input(), mode: "saas" })).id).toBe(
+      "app-write-time",
+    );
+  });
 });
 
 
 /**
- * A D1 double that runs `afterFacts` once, immediately after the default-App
- * facts row comes back — the window between the snapshot the refusals are read
- * from and the visible-set read that follows it.
+ * A D1 double that runs `afterFacts` once, immediately after the FIRST read of
+ * the call returns — the facts row `setDefaultApp` opens with. Keyed on
+ * statement order, never on SQL text: a renamed alias must not silently disarm
+ * the race this test exists to create.
  */
 function factsCapturingD1(db: TestD1, afterFacts: () => void): TestD1 {
   let captured = false;
@@ -1389,10 +1457,7 @@ function factsCapturingD1(db: TestD1, afterFacts: () => void): TestD1 {
     });
   return {
     raw: db.raw,
-    prepare(query: string) {
-      const statement = db.prepare(query);
-      return query.includes("AS plan_open") ? intercept(statement) : statement;
-    },
+    prepare: (query: string) => intercept(db.prepare(query)),
     batch: (statements) => db.batch(statements),
   } as TestD1;
 }
@@ -1889,15 +1954,45 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
 });
 
 describe("the add-repository gate reads only what it needs (F5)", () => {
-  /** A D1 double that fails if the full visible App set is read. */
-  function noVisibleSetRead(db: TestD1): TestD1 {
+  /**
+   * A D1 double that fails when the verdict prepares more statements than
+   * `allowed`. The guarantee is the read SET — the plan facts, then at most the
+   * one platform row — so it is keyed on statement position, not SQL text: a
+   * renamed join must not disarm it, and an added visible-App-set read trips it.
+   */
+  function readsAtMost(db: TestD1, allowed: number): TestD1 {
+    let prepared = 0;
+    // A row shaped like `github_apps` is the visible App set (or a full App
+    // read): the verdict's allowed reads return plan and platform-link rows.
+    const rejectAppRows = (rows: unknown[]): void => {
+      for (const row of rows) {
+        if (typeof row === "object" && row !== null && "github_app_id" in row) {
+          throw new Error("the verdict read App rows, not just the platform link");
+        }
+      }
+    };
+    const guard = (statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => guard(statement.bind(...values)),
+      first: async <T>() => {
+        const row = await statement.first<T>();
+        if (row !== null) rejectAppRows([row]);
+        return row;
+      },
+      all: async <T>() => {
+        const result = await statement.all<T>();
+        rejectAppRows(result.results);
+        return result;
+      },
+      run: <T>() => statement.run<T>(),
+    });
     return {
       raw: db.raw,
       prepare(query: string) {
-        if (query.includes("LEFT JOIN app_workspaces w ON w.app_id = g.id")) {
-          throw new Error("the visible App set was read");
+        prepared += 1;
+        if (prepared > allowed) {
+          throw new Error(`the verdict prepared read ${prepared}; at most ${allowed} are allowed`);
         }
-        return db.prepare(query);
+        return guard(db.prepare(query));
       },
       batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
     } as unknown as TestD1;
@@ -1906,23 +2001,26 @@ describe("the add-repository gate reads only what it needs (F5)", () => {
   test("a paid workspace's verdict never touches the visible App set", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-visible", { workspaceId: WS });
 
-    expect(await resolveAddRepositoryApp(noVisibleSetRead(db), WS, "saas", "app-anything")).toEqual({ ok: true });
+    // Two reads: the subscription, then the operator's Pro cap.
+    expect(await resolveAddRepositoryApp(readsAtMost(db, 2), WS, "saas", "app-anything")).toEqual({ ok: true });
   });
 
   test("a free workspace's verdict asks only the platform row", async () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db);
-    const guarded = noVisibleSetRead(db);
+    // Three reads: the absent subscription, the seeded Free plan, the platform row.
+    const gate = () => readsAtMost(db, 3);
 
-    expect(await resolveAddRepositoryApp(guarded, WS, "saas", "app-platform")).toEqual({
+    expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-platform")).toEqual({
       ok: false,
       reason: "platform_app_not_installed",
     });
 
     installState(db, "app-platform", WS);
-    expect(await resolveAddRepositoryApp(guarded, WS, "saas", "app-platform")).toEqual({ ok: true });
-    expect(await resolveAddRepositoryApp(guarded, WS, "saas", "app-other")).toEqual({
+    expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-platform")).toEqual({ ok: true });
+    expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-other")).toEqual({
       ok: false,
       reason: "platform_app_required",
     });

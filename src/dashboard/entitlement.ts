@@ -49,7 +49,7 @@ export const FREE_PLAN_ID = "free";
 export const UNLIMITED_PLAN_ID = "unlimited";
 
 /** The tier whose App cap is an operator setting rather than a catalogue column. */
-const PRO_PLAN_ID = "pro";
+export const PRO_PLAN_ID = "pro";
 
 /**
  * Whether a resolved plan id is the free tier. THE one spelling of that rule:

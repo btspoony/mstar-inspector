@@ -51,6 +51,7 @@ import {
 import { GITHUB_CODE_SHAPE } from "./github-code-shape";
 import {
   AppCountExceededError,
+  AppPlanRefusedError,
   createReviewBotsStore,
   type DeliveryFilters,
   type DeliverySummary,
@@ -1448,10 +1449,17 @@ async function commitManifestApp(args: {
       webhookSecretEnc,
       createdBy: login,
       workspaceId,
+      // `mode` is the authority: the insert re-resolves the plan and cap in its
+      // own transaction. This snapshot is only the fallback if it is lost.
       maxApps: gate.plan.appsPerWorkspace,
+      mode,
     });
     return { kind: "success", row, workspaceId };
   } catch (err) {
+    if (err instanceof AppPlanRefusedError) {
+      logManifestFailure("commit", "plan_refuses_app");
+      return { kind: "plan_refuses_app" };
+    }
     if (err instanceof AppCountExceededError) {
       logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: err.limit });
       return { kind: "app_cap_reached", limit: err.limit };

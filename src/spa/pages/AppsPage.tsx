@@ -95,6 +95,15 @@ export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boo
   return appCreateBlockFor(boot, addressedRef) === null;
 }
 /**
+ * Role-only management eligibility: the plan never blocks it. Creating a
+ * Review Bot and browsing/installing a shared App stay open to a Free owner or
+ * admin; only creating a GitHub App carries the plan gate.
+ */
+export function canManageWorkspaceFor(boot: SpaBoot, addressedRef: string | null): boolean {
+  const block = appCreateBlockFor(boot, addressedRef);
+  return block === null || block === "plan";
+}
+/**
  * One Apps list read under the given base. The base is a parameter, not
  * `apiBase()` inside, so the caller decides which workspace is read — the
  * page derives it per render and a test can drive both pathnames.
@@ -220,6 +229,16 @@ export function DefaultAppSelector({
   if (first === undefined) return null;
   const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
   const label = t(locale, "apps.defaultApp.label");
+  // No choice to make: a select with one option preselects it, so choosing it
+  // never fires the write. State the rule instead of offering a dead control.
+  if (options.length === 1) {
+    return (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app-single">
+        <span className="text-sm font-medium">{label}</span>
+        <span className="text-sm">{appDisplayName(current)}</span>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app">
       <span className="text-sm font-medium">{label}</span>
@@ -255,6 +274,9 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const membership = effectiveMembership(boot, addressedRef);
   const defaultAppPlanFixed = membership !== undefined && isFreeTierPlan(membership.planId);
   const canCreate = createBlock === null;
+  // Shared-App browsing/installing is role-gated only: a Free manager still
+  // enters the shared catalog, just without the manifest action.
+  const canBrowseShared = canManageWorkspaceFor(boot, addressedRef);
   const unavailableReason =
     createBlock === "plan"
       ? t(locale, "apps.createUnavailable.plan")
@@ -425,6 +447,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       locale={locale}
       apps={apps}
       canCreate={canCreate}
+      canBrowseShared={canBrowseShared}
       unavailableReason={unavailableReason}
       tab={tab}
       onTabChange={onTabChange}
@@ -449,6 +472,7 @@ export function AppsView({
   payload,
   apps,
   canCreate,
+  canBrowseShared = canCreate,
   unavailableReason,
   tab,
   onTabChange,
@@ -461,6 +485,8 @@ export function AppsView({
   payload?: AppsPayload | null;
   apps?: AppsReadState;
   canCreate: boolean;
+  /** Role-only: may browse/install shared Apps (defaults to the create gate). */
+  canBrowseShared?: boolean;
   unavailableReason: string;
   tab?: AppsTab;
   onTabChange?: (tab: string) => void;
@@ -481,6 +507,7 @@ export function AppsView({
     <CreateAppChooser
       locale={locale}
       canCreate={canCreate}
+      canBrowseShared={canBrowseShared}
       reason={unavailableReason}
       sharedApps={loaded?.shared_apps ?? []}
       installedAppIds={installedAppIds}
@@ -534,7 +561,7 @@ export function AppsView({
                 payload={loaded}
                 installed={installed}
                 quotaError={loaded.quota_error === true}
-                canCreate={canCreate}
+                canBrowseShared={canBrowseShared}
                 pendingBind={pendingBind}
               />
             </TabsContent>
@@ -560,14 +587,14 @@ function InstalledTab({
   payload,
   installed,
   quotaError,
-  canCreate,
+  canBrowseShared,
   pendingBind,
 }: {
   locale: SpaBoot["locale"];
   payload: AppsPayload;
   installed: AppsPayload["apps"];
   quotaError: boolean;
-  canCreate: boolean;
+  canBrowseShared: boolean;
   pendingBind?: PendingBindFlow;
 }) {
   const pending = payload.pending_installations ?? [];
@@ -578,7 +605,7 @@ function InstalledTab({
         title={t(locale, "apps.installed.emptyTitle")}
         description={t(locale, "apps.installed.emptyDescription")}
         action={
-          canCreate ? (
+          canBrowseShared ? (
             <SharedAppsDialog
               locale={locale}
               sharedApps={payload.shared_apps ?? []}
@@ -868,32 +895,50 @@ export function SharedAppsDialog({
 function CreateAppChooser({
   locale,
   canCreate,
+  canBrowseShared,
   reason,
   sharedApps,
   installedAppIds,
 }: {
   locale: SpaBoot["locale"];
   canCreate: boolean;
+  canBrowseShared: boolean;
   reason: string;
   sharedApps: SharedAppCard[];
   installedAppIds: ReadonlySet<string>;
 }) {
+  // The plan gates only the manifest action; the same dialog is the Free
+  // manager's way into the shared catalog, so it stays open for browsing.
   return (
     <div className="flex flex-wrap items-center gap-2" data-slot="create-app-chooser">
       <Dialog>
         <DialogTrigger asChild>
-          <Button disabled={!canCreate}>{t(locale, "apps.create")}</Button>
+          <Button disabled={!canCreate && !canBrowseShared}>
+            {canCreate || !canBrowseShared
+              ? t(locale, "apps.create")
+              : t(locale, "apps.installed.browseShared")}
+          </Button>
         </DialogTrigger>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{t(locale, "apps.createDialog.githubTitle")}</DialogTitle>
-            <DialogDescription>{t(locale, "apps.createDialog.description")}</DialogDescription>
+            <DialogTitle>
+              {t(locale, canCreate ? "apps.createDialog.githubTitle" : "apps.sharedApps.title")}
+            </DialogTitle>
+            <DialogDescription>
+              {t(locale, canCreate ? "apps.createDialog.description" : "apps.sharedApps.copy")}
+            </DialogDescription>
           </DialogHeader>
-          <form method="post" action={`${apiBase()}/manifest/start`}>
-            <Button type="submit">{t(locale, "apps.createDialog.selfHostedSubmit")}</Button>
-          </form>
+          {canCreate ? (
+            <form method="post" action={`${apiBase()}/manifest/start`}>
+              <Button type="submit">{t(locale, "apps.createDialog.selfHostedSubmit")}</Button>
+            </form>
+          ) : (
+            <p className="text-sm text-muted-foreground">{reason}</p>
+          )}
           <div className="flex flex-col gap-3 border-t border-border pt-3">
-            <h3 className="text-sm font-semibold">{t(locale, "apps.createDialog.shared")}</h3>
+            {canCreate ? (
+              <h3 className="text-sm font-semibold">{t(locale, "apps.createDialog.shared")}</h3>
+            ) : null}
             <SharedAppCardList
               locale={locale}
               apps={choosableSharedApps(sharedApps, installedAppIds)}
