@@ -459,6 +459,8 @@ export async function postInstallationBind(
   base: string,
   appGithubAppId: number,
   installationId: number,
+  /** Last check before a GitHub OAuth redirect; false leaves the page where it is. */
+  beforeAuthorize: () => boolean = () => true,
 ): Promise<"authorize" | "bound" | "failed"> {
   let status: number;
   let body: string;
@@ -478,7 +480,9 @@ export async function postInstallationBind(
   }
   const authorizeUrl = (parsed as { authorize_url?: unknown } | null)?.authorize_url;
   if (typeof authorizeUrl === "string") {
-    window.location.assign(authorizeUrl);
+    // A bind completing after a workspace switch must not navigate the user
+    // away from the workspace they are now in.
+    if (beforeAuthorize()) window.location.assign(authorizeUrl);
     return "authorize";
   }
   return "bound";

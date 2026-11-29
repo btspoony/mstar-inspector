@@ -714,18 +714,18 @@ export function AddRepositoryDialog({
   const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
-  // Rows this dialog saw committed. They stay locked even when the list
-  // refresh after a partial refusal fails, so nothing committed is selectable.
-  const [landed, setLanded] = useState<ReadonlySet<number>>(new Set());
-  // Duplicates from the answer are settled too — including ones the refreshed
-  // list cannot show (another workspace/bot) — so they are never selectable.
-  const [settledDuplicates, setSettledDuplicates] = useState<ReadonlySet<number>>(new Set());
+  // Rows this dialog settled, keyed by the App they were submitted under: a
+  // server duplicate is App-scoped, so App A's lock must not disable the same
+  // repo id under App B. Committed rows stay locked even when the list refresh
+  // after a partial refusal fails.
+  const [lockedRepos, setLockedRepos] = useState<ReadonlyMap<number, ReadonlySet<number>>>(
+    new Map(),
+  );
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const resetDialog = useCallback((): void => {
     setSelected(new Set());
-    setLanded(new Set());
-    setSettledDuplicates(new Set());
+    setLockedRepos(new Map());
     setNotice(null);
   }, []);
   const requestRef = useRef(0);
@@ -819,26 +819,27 @@ export function AddRepositoryDialog({
               ? "targets.addDialog.platformFixed"
               : null;
       if (status >= 400) {
-        // Rows committed before the refusal stay written. Lock them locally as
-        // well as through the refreshed list, so a failed refresh never leaves
-        // a committed repository selectable again; duplicates are settled too.
-        if (parsed.duplicates.length > 0) {
-          setSettledDuplicates(
-            (current) => new Set([...current, ...parsed.duplicates.map((row) => row.repo_id)]),
-          );
+        // Rows committed before the refusal stay written. Lock them locally
+        // under the App they were submitted as, so a failed refresh never
+        // leaves a committed repository selectable again; duplicates are
+        // settled the same way (App-scoped, exactly like the server's test).
+        const settledIds = [
+          ...parsed.created.map((row) => row.repo_id),
+          ...parsed.duplicates.map((row) => row.repo_id),
+        ];
+        if (settledIds.length > 0) {
+          setLockedRepos((current) => {
+            const next = new Map(current);
+            next.set(app.app_id, new Set([...(current.get(app.app_id) ?? []), ...settledIds]));
+            return next;
+          });
+          const settled = new Set(settledIds);
+          setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
         }
         if (parsed.created.length > 0) {
-          const landedIds = parsed.created.map((row) => row.repo_id);
-          setLanded((current) => new Set([...current, ...landedIds]));
-          const settled = new Set([...landedIds, ...parsed.duplicates.map((row) => row.repo_id)]);
-          setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
           onAdded();
           setNotice({ kind: "warn", message: t(locale, refusalKey ?? "common.saveFailed") });
           return;
-        }
-        if (parsed.duplicates.length > 0) {
-          const settled = new Set(parsed.duplicates.map((row) => row.repo_id));
-          setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
         }
         setNotice({ kind: "error", message: t(locale, refusalKey ?? "common.saveFailed") });
         return;
@@ -863,6 +864,8 @@ export function AddRepositoryDialog({
       setBusy(false);
     }
   };
+  const lockedForSelectedApp =
+    selectedApp === null ? undefined : lockedRepos.get(selectedApp.app_id);
   return (
     <Dialog
       open={open}
@@ -886,7 +889,7 @@ export function AddRepositoryDialog({
           defaultAppId={defaultApp?.github_app_id ?? null}
           installations={installations}
           repositories={repositories}
-          existingRepoIds={new Set([...existingRepoIds, ...landed, ...settledDuplicates])}
+          existingRepoIds={new Set([...existingRepoIds, ...(lockedForSelectedApp ?? [])])}
           selectedRepoIds={selected}
           notice={notice}
           busy={busy}

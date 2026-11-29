@@ -1719,6 +1719,59 @@ describe("partial target creation (F-002/F-005)", () => {
     }
   });
 
+  test("a duplicate locked under one App stays selectable under another", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        return wireJson(
+          {
+            error: "platform_app_required",
+            created: [],
+            duplicates: [{ repo_id: 502, owner: "acme", name: "web" }],
+            refused: [],
+          },
+          409,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [
+            { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+            { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+          ],
+          default_app: null,
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/apps/9401") || wire.url.endsWith("/api/apps/9402")) {
+        return settingsWith(INSTALLED);
+      }
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([
+          { repo_id: 501, owner: "acme", name: "api" },
+          { repo_id: 502, owner: "acme", name: "web" },
+        ]);
+      }
+      return wireJson({});
+    });
+    try {
+      await selectAll(view.win, view.click);
+      const submitted = view.dialog();
+      expect(boxFor(submitted, "acme/web")?.checked).toBe(true);
+      expect(boxFor(submitted, "acme/web")?.disabled).toBe(true);
+
+      await view.pickApp("Second App");
+      await filter(view.win, "acme");
+      const switched = view.dialog();
+      // The duplicate was App A's; under App B the repo is addable again.
+      expect(boxFor(switched, "acme/web")?.checked).toBe(false);
+      expect(boxFor(switched, "acme/web")?.disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("a failed refresh still locks committed rows and says they were added", async () => {
     let afterPost = false;
     const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {

@@ -333,7 +333,12 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       setBinding(row.installation_id);
       setBindFailed(false);
       try {
-        const outcome = await postInstallationBind(base, row.app_github_app_id, row.installation_id);
+        const outcome = await postInstallationBind(
+          base,
+          row.app_github_app_id,
+          row.installation_id,
+          () => apiBase() === addressed,
+        );
         // A bind that completes after a workspace switch belongs to the
         // workspace left behind: it must not refresh (or blank) this page.
         if (apiBase() !== addressed) return;
