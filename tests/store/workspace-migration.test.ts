@@ -100,6 +100,59 @@ describe("migrations/0026_workspaces.sql", () => {
   });
 });
 
+describe("migrations/0128_workspace_default_app.sql", () => {
+  const DEFAULT_APP_MIGRATION = "0128_workspace_default_app.sql";
+
+  type Column = { name: string; type: string; notnull: number; dflt_value: unknown };
+  type ForeignKey = { table: string; from: string; to: string };
+
+  test("adds a nullable, unindexed, undefaulted default_app_id referencing github_apps", () => {
+    const db = createMigratedTestD1();
+
+    const columns = db.raw.query("PRAGMA table_info(workspaces)").all() as Column[];
+    const added = columns.find((column) => column.name === "default_app_id");
+    expect(added).toBeDefined();
+    expect(added!.type).toBe("TEXT");
+    expect(added!.notnull).toBe(0);
+    // No default and no backfill: NULL is the legal "no choice made" state.
+    expect(added!.dflt_value).toBeNull();
+
+    expect(db.raw.query("PRAGMA foreign_key_list(workspaces)").all() as ForeignKey[]).toContainEqual(
+      expect.objectContaining({ table: "github_apps", from: "default_app_id", to: "id" }),
+    );
+
+    const indexes = db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'workspaces'")
+      .all() as Array<{ name: string }>;
+    for (const index of indexes) {
+      const indexed = db.raw.query(`PRAGMA index_info(${index.name})`).all() as Array<{ name: string }>;
+      expect([index.name, indexed.some((c) => c.name === "default_app_id")]).toEqual([index.name, false]);
+    }
+
+    // The seeded workspace predates the column and stays without a choice.
+    expect(db.raw.query("SELECT default_app_id FROM workspaces WHERE id = 'default'").get()).toEqual({
+      default_app_id: null,
+    });
+  });
+
+  test("a workspace inserted without the column succeeds and reads NULL", () => {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES ('ws-2', 'ws-2', 'Second', NULL, '2026-11-30T00:00:00.000Z')",
+      )
+      .run();
+
+    expect(db.raw.query("SELECT default_app_id FROM workspaces WHERE id = 'ws-2'").get()).toEqual({
+      default_app_id: null,
+    });
+  });
+
+  test("is the first migration after 0127, so nothing earlier sorts past it", () => {
+    expect(migrationsAfter(127)[0]).toBe(DEFAULT_APP_MIGRATION);
+  });
+});
+
 describe("scripts/workspace-backfill.sql (replayed every deploy)", () => {
   test("maps every App, including soft-deleted rows, with no orphans", () => {
     const db = createMigratedTestD1();
