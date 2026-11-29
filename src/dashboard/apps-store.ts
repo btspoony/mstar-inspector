@@ -1204,65 +1204,53 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
-      // Phase A decides in ONE guarded statement; Phase B (bot, targets and the
-      // dangling workspace default) is idempotent ORPHAN cleanup, so a retry
-      // after a crash between the phases finishes the job instead of leaving
-      // rows behind. Neither cascade is gated on the bot row: an App without a
-      // bot still must take its targets with it.
-      const cleanUp = () =>
-        db.batch([
-          db
-            .prepare(
-              `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
-               WHERE id = ?1 AND deleted_at IS NULL`,
-            )
-            .bind(id),
-          db
-            .prepare(
-              `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-               WHERE app_id = ?1 AND deleted_at IS NULL`,
-            )
-            .bind(id),
-          db.prepare(`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1`).bind(id),
-        ]);
+      // ONE atomic batch: D1 runs a batch in one transaction, so there is no
+      // interrupted-delete window and this code cannot leave orphans. The first
+      // statement carries the whole decision; the three followers run only when
+      // the App is not live afterwards. A live App refused by a guard keeps
+      // `deleted_at IS NULL`, so they write nothing; an App an earlier request
+      // already deleted makes them idempotent orphan cleanup, and the call still
+      // answers not_found because it deleted nothing itself.
+      const notLive = `NOT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL)`;
+      const [appResult] = await db.batch([
+        db
+          .prepare(
+            `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND NOT ${officialDefaultAppConditionSql("?1")}
+               AND NOT ${lastVisibleAppConditionSql("?1")}`,
+          )
+          .bind(id),
+        db
+          .prepare(
+            `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL AND ${notLive}`,
+          )
+          .bind(id),
+        db
+          .prepare(
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE app_id = ?1 AND deleted_at IS NULL AND ${notLive}`,
+          )
+          .bind(id),
+        db
+          .prepare(`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1 AND ${notLive}`)
+          .bind(id),
+      ]);
+      if ((appResult?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
 
-      const appUpdate = await db
-        .prepare(
-          `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
-           WHERE id = ?1 AND deleted_at IS NULL
-             AND NOT ${officialDefaultAppConditionSql("?1")}
-             AND NOT ${lastVisibleAppConditionSql("?1")}`,
-        )
-        .bind(id)
-        .run();
-      if (appUpdate.meta.changes > 0) {
-        await cleanUp();
-        return { outcome: "deleted" };
-      }
-
-      // Zero changes: one read of the App row says which state refused it.
-      const row = await db
-        .prepare(`SELECT deleted_at FROM github_apps WHERE id = ?1`)
-        .bind(id)
-        .first<{ deleted_at: string | null }>();
-      if (row === null) return { outcome: "not_found" };
-      if (row.deleted_at !== null) {
-        // An EARLIER delete committed the App row; this call only finishes its
-        // cleanup. Repeated delete is an idempotent repair, never a new delete.
-        await cleanUp();
-        return { outcome: "not_found" };
-      }
-
-      // Still live: name the refusal and write nothing.
+      // Zero changes: one read names the reason, in refusal precedence order.
       const facts = await db
         .prepare(
-          `SELECT ${officialDefaultAppConditionSql("?1")} AS official_default,
+          `SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
+                  ${officialDefaultAppConditionSql("?1")} AS official_default,
                   ${lastVisibleAppConditionSql("?1")} AS last_app`,
         )
         .bind(id)
-        .first<{ official_default: number; last_app: number }>();
-      if (facts !== null && facts.official_default === 1) return { outcome: "official_default_app" };
-      if (facts !== null && facts.last_app === 1) return { outcome: "last_app" };
+        .first<{ live: number; official_default: number; last_app: number }>();
+      if (facts === null || facts.live !== 1) return { outcome: "not_found" };
+      if (facts.official_default === 1) return { outcome: "official_default_app" };
+      if (facts.last_app === 1) return { outcome: "last_app" };
       return { outcome: "not_found" };
     },
 
