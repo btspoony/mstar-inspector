@@ -246,7 +246,11 @@ describe("console quota versions page", () => {
     expect(toggle).not.toBeNull();
     expect(toggle?.getAttribute("type")).toBe("button");
     expect(toggle?.getAttribute("aria-expanded")).toBe("false");
-    // Label in Name: the accessible name starts with the visible `v{n}` token.
+    // Label in Name: the accessible name starts with the visible `v{n}` token,
+    // and names the action the press performs now — opening while closed.
+    expect(toggle?.getAttribute("aria-label")).toBe(
+      t("en", "admin.quotaVersions.detailsShowToggle", { version: 1 }),
+    );
     expect(toggle?.getAttribute("aria-label")).toContain("v1");
     expect(surface.container.querySelector('[id^="details-"]')).toBeNull();
     expect(toggle?.getAttribute("aria-controls")).toBeNull();
@@ -254,6 +258,12 @@ describe("console quota versions page", () => {
     await surface.click(toggle);
 
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    // Open, the same press now hides the numbers; the name says so and keeps
+    // the visible `v{n}` token.
+    expect(toggle?.getAttribute("aria-label")).toBe(
+      t("en", "admin.quotaVersions.detailsHideToggle", { version: 1 }),
+    );
+    expect(toggle?.getAttribute("aria-label")).toContain("v1");
     const controls = toggle?.getAttribute("aria-controls");
     expect(controls).toBeTruthy();
     const detailsCell = surface.container.querySelector(`#${controls}`);
@@ -341,9 +351,14 @@ describe("console quota versions page", () => {
     await surface.click(expandToggle(surface, 1));
 
     const body = surface.container.querySelector('[id^="details-"]')?.textContent ?? "";
-    expect(body).toContain(t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Constructor" }));
-    // The prototype object itself must never surface as a published ceiling.
-    expect(body).not.toContain("native code");
+    // No covered ceiling line exists for Constructor: its only mention in the
+    // body is the not-covered sentence itself. A regression reading coverage
+    // through `in` publishes the prototype member, rendering Constructor as a
+    // ceiling line — stringified member, empty cell or number alike — and the
+    // name survives outside that sentence.
+    const notCovered = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Constructor" });
+    expect(body.replace(notCovered, "")).not.toContain("Constructor");
+    expect(body).toContain(notCovered);
     await surface.close();
 
     const empty = {

@@ -104,7 +104,13 @@ export function QuotaVersionsPage({ locale }: { locale: Locale }) {
             className="font-medium tabular-nums text-foreground"
             aria-expanded={open}
             aria-controls={open ? `details-${row.id}` : undefined}
-            aria-label={t(locale, "admin.quotaVersions.detailsToggle", { version: row.version })}
+            // The name states the action the press performs now: opening while
+            // closed, hiding while open, after the foldLabel / hideDetails shape.
+            aria-label={t(
+              locale,
+              open ? "admin.quotaVersions.detailsHideToggle" : "admin.quotaVersions.detailsShowToggle",
+              { version: row.version },
+            )}
             onClick={() => setOpenVersionId(open ? null : row.id)}
           >
             <ChevronRight aria-hidden="true" className={cn("transition-transform", open && "rotate-90")} />
