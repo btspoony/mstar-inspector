@@ -1859,7 +1859,9 @@ and the settings model faces write and read.
    row id (`crypto.randomUUID()`, no DB lookup) and POSTs the App manifest to
    `https://github.com/settings/apps/new` — the manifest's webhook URL is the
    App's OWN route `{origin}/webhook/{workspace_id}/{app_id}`
-   (`src/dashboard/manifest.ts` `buildManifest`). Confirm the requested
+   (`src/dashboard/manifest.ts` `buildManifest`); the same manifest sets the
+   App's **setup URL** to `{origin}/setup/{workspace_id}/{app_id}`, so a fresh
+   install returns to mstar and claims itself (§ 2c). Confirm the requested
    permissions on GitHub — `contents: write`, `metadata: read`,
    `pull_requests: write`, `issues: write`, `checks: write` (rationale, the
    Worker-only `contents: write` boundary and the advisory Check semantics:
@@ -1918,6 +1920,25 @@ gh api /apps/<app-name> --jq '.permissions'
 
 A mismatch with the § GitHub App permissions table is the cause; a match means
 the install approval in step 2 is still pending.
+
+### 2c. Existing App: set the setup URL so a fresh install claims itself
+
+An App created before the manifest carried `setup_url` — registered through an
+older dashboard or by hand — never redirects an installer back to mstar, so the
+installation waits for the claim action on the App's 已安装 face. The Worker
+cannot write the field: GitHub's REST API exposes `GET /app` and no `PATCH
+/app`, so the operator sets it in the App's GitHub settings.
+
+1. Open the App (`/dashboard/{workspace_id}/apps/{github_app_id}?from=installed`)
+   as a workspace manager and copy **GitHub setup URL**. It reads
+   `{origin}/setup/{workspace_id}/{app_id}`; both segments are internal ids
+   (the workspace id and the App's row id), never GitHub slugs.
+2. In the GitHub App settings (`https://github.com/settings/apps/<app-name>`),
+   under **Post installation**, set **Setup URL** to that value and save. Leave
+   **Redirect on update** off — only a fresh install redirects.
+3. Verify: a new installation returns to the App detail with the installation
+   claimed. Installations that already exist keep the claim action on the
+   已安装 face; nothing is backfilled.
 
 ### 3. Repoint the webhook + R2 checklist
 
