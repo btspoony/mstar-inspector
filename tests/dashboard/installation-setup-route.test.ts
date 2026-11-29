@@ -184,6 +184,28 @@ const written = (db: TestD1): string =>
       .all(),
   });
 
+/** GitHub's own answer for one installation, reached with the App JWT. */
+function stubInstallationAccount(answer: "reports" | "missing"): { calls: string[] } {
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    calls.push(url);
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
+    if (url === "https://api.github.com/user") return json({ login: "alice", name: null, avatar_url: null, id: 1 });
+    if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "tok" }, 201);
+    if (/\/app\/installations\/\d+$/.test(url)) {
+      return answer === "reports"
+        ? json({ id: INSTALLATION, account: { login: "acme-org", type: "Organization" } })
+        : json({ message: "Not Found" }, 404);
+    }
+    if (/\/user\/memberships\/orgs\//.test(url)) return json({ state: "active", role: "admin" });
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as unknown as typeof fetch;
+  return { calls };
+}
+
 const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -227,12 +249,16 @@ describe("GET /setup/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
-  test("a login with no managed candidate answers 403 and writes nothing", async () => {
+  test("a login with no managed candidate answers 403 before any probe or write", async () => {
     // The App is OWNER's and unshared, so FOREIGN's manager can reach nothing.
-    const db = await world();
+    // The row is also absent, so a probe WOULD confirm it and write — the refusal
+    // must happen first, which is what the byte-identical tables prove.
+    const db = await world({ missingRow: true });
     const before = written(db);
+    const github = stubInstallationAccount("reports");
     const res = await call(db, setupPath(), "bob");
     expect(res.status).toBe(403);
+    expect(github.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
     expect(written(db)).toBe(before);
   });
 
@@ -331,14 +357,17 @@ describe("GET /setup/{appId}", () => {
     expect(decoded.returnTo).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
   });
 
-  test("?workspace= naming a workspace I do not manage answers 403 and writes nothing", async () => {
-    const db = await world({ scope: "shared", second: true });
+  test("?workspace= naming a workspace I do not manage answers 403 before any probe or write", async () => {
+    const db = await world({ scope: "shared", second: true, missingRow: true });
     const before = written(db);
+    const github = stubInstallationAccount("reports");
     for (const workspace of [FOREIGN, "ws-does-not-exist"]) {
       const res = await call(db, setupPath(INSTALLATION, workspace), "alice");
       expect(res.status, workspace).toBe(403);
       expect(res.headers.get("Location"), workspace).toBeNull();
     }
+    // Neither refusal reached GitHub, and neither wrote the inferred row.
+    expect(github.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
     expect(written(db)).toBe(before);
   });
 
@@ -417,28 +446,6 @@ describe("the setup step-up completes the claim", () => {
 });
 
 describe("the install race: the browser may arrive before the webhook", () => {
-  /** GitHub's own answer for one installation, reached with the App JWT. */
-  function stubInstallationAccount(answer: "reports" | "missing"): { calls: string[] } {
-    const calls: string[] = [];
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      calls.push(url);
-      const json = (body: unknown, status = 200) =>
-        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-      if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
-      if (url === "https://api.github.com/user") return json({ login: "alice", name: null, avatar_url: null, id: 1 });
-      if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "tok" }, 201);
-      if (/\/app\/installations\/\d+$/.test(url)) {
-        return answer === "reports"
-          ? json({ id: INSTALLATION, account: { login: "acme-org", type: "Organization" } })
-          : json({ message: "Not Found" }, 404);
-      }
-      if (/\/user\/memberships\/orgs\//.test(url)) return json({ state: "active", role: "admin" });
-      throw new Error(`unexpected fetch: ${url}`);
-    }) as unknown as typeof fetch;
-    return { calls };
-  }
-
   test("the route confirms a not-yet-recorded installation with the App JWT and then binds it", async () => {
     const db = await world({ scope: "shared", second: true, missingRow: true });
     expect(

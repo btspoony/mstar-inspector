@@ -5250,19 +5250,9 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
 
-  // The browser can beat GitHub's `installation` webhook here. A missing row is
-  // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
-  // the installation, and only a CONFIRMED one is recorded (as inferred).
-  if ((await apps.getInstallationBinding(app.id, installationId)) === null) {
-    const confirmed = await recordInstallationFromGithub(
-      apps,
-      app,
-      installationId,
-      c.env.DASHBOARD_ENCRYPTION_KEY,
-    );
-    if (!confirmed) return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
-  }
-
+  // Refusals come first and write nothing: the App-JWT probe below can record an
+  // inferred row, so a caller with no claimable workspace — or with a `workspace`
+  // it does not manage — must be turned away before it runs.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
   const requested = c.req.query("workspace");
@@ -5270,7 +5260,21 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
     return c.html(forbiddenPage(session.login, locale), 403);
   }
 
-  const binding = await apps.getInstallationBinding(app.id, installationId);
+  // The browser can beat GitHub's `installation` webhook here. A missing row is
+  // therefore not a refusal yet: the App JWT asks GitHub whether this App owns
+  // the installation, and only a CONFIRMED one is recorded (as inferred).
+  let binding = await apps.getInstallationBinding(app.id, installationId);
+  if (binding === null) {
+    const confirmed = await recordInstallationFromGithub(
+      apps,
+      app,
+      installationId,
+      c.env.DASHBOARD_ENCRYPTION_KEY,
+    );
+    if (!confirmed) return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+    binding = await apps.getInstallationBinding(app.id, installationId);
+  }
+
   if (binding !== null && binding.removed_at === null && binding.bound_workspace_id !== null) {
     const claimedBy = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
     if (claimedBy !== undefined) {
