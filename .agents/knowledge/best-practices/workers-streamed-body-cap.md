@@ -4,7 +4,6 @@ date: 2026-09-17
 problem_type: best_practice
 category: best-practices
 severity: medium
-plan_id: 73-webhook-deploy-hardening
 tags:
   - workerd
   - body-cap

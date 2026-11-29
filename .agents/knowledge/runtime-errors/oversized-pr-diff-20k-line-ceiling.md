@@ -5,7 +5,6 @@ last_updated: 2026-11-08
 problem_type: runtime_error
 category: runtime-errors
 severity: high
-plan_id: 100-diff-too-large-fallback
 symptoms:
   - "Every review attempt on the PR fails in the sandbox stage with `diff failed: exit 1, stdout 0B`, retries included"
   - "Four attempts (one delivery plus three retries) at the same head produce zero reviews and zero findings"

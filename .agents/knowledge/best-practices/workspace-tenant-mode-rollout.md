@@ -41,7 +41,7 @@ unattributed App, and the migration could not lose an existing row.
    its foreign-key children.
 2. **One write face**: `apps-store.createApp` inserts the App and its mapping in one `db.batch`. The
    creation right is judged in the workspace the request addresses (see
-   `workspace-scoped-creation-rights.md`).
+   `../architecture-patterns/workspace-scoped-creation-rights.md`).
 3. **One read face**: the SQL always `INNER JOIN`s `app_workspaces` and returns `workspace_id`. An orphan App is
    simply absent. There is exactly one SQL text per read — no mode, no second branch.
 4. **Enforce the read-face boundary by face, not by file.** Tenant-facing modules must not contain
