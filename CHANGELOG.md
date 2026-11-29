@@ -8,6 +8,42 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-29
+
+### Added
+
+- **Check-run Re-run now reviews.** The Checks page's Re-run button
+  (`check_run.rerequested`) performs a real review of the run's own head instead of being
+  silently ignored: the delivery resolves its PR identity from the `review_checks` row the run
+  id names (a fork PR's payload carries no `pull_requests`), attaches a fresh check run (GitHub
+  cannot re-queue a concluded one), and enters the same pause / review-flag / entitlement
+  gates as every other trigger. Apps with `checks: write` are already subscribed — no setting
+  change needed.
+- **A rerun reviews the PR's current head.** Re-running a superseded commit
+  is pointless, so the enqueued head is the ledger watermark head and the
+  checkout follows the PR ref like any automatic trigger; if the PR moves
+  again, the review lands on the current head. A current head that already
+  has a review settles its new check as skipped with the existing conclusion.
+- **Deliveries dedup by run id.** KV claims gain an `:rerun:{check_run_id}` dimension, so a
+  rerun never collides with the ordinary trigger's claim on the same head; GitHub's
+  redelivery of the same event is additionally deduped by delivery id, so it
+  enqueues once; ordinary triggers
+  keep their byte-identical key and `reviews.id` stays the strict five-part key.
+
+### Changed
+
+- **harness 5.0.0 and omp 19.3.0**: the root and `packages/runner` manifests move `@mstar-harness/engine` from 4.9.0 to 5.0.0 (root keeps the caret, runner stays exact) and `@oh-my-pi/pi-coding-agent` from 19.2.1 to 19.3.0, with both lockfiles re-resolved so the entire `@oh-my-pi/*` family stays on a single 19.3.0 copy. The sandbox image CLI pin, `HARNESS_VERSION`, and the image clone ref move to 5.0.0 / `69aa8ab2783789442e5b5dc1d2b83e044c4a7cfa` (peeled tag v5.0.0). Harness 5.0.0's advertised breaking change (collaboration state leaves the execution store) is not used by this repo's engine review types, validators, or runner; 19.3.0's advertised breaks (bash/eval `cwd`, slash-command toggles, snapcompact layout, `providers.fetch`, logout `disconnect`, auto-import of other agents' config, Moonshot/Kimi env names, and `display.toolActivity`) are not used by the session options or review runner, so no runtime contract change is included. The vendored provider-catalog snapshots are re-extracted from the installed `@oh-my-pi/pi-catalog` 19.3.0 using the existing models.dev input; vocabulary updates from that package are included (notably `kimi-code-global`). The `# image-inputs:` fingerprint is refreshed in the same commit because `packages/runner/package.json` and its lockfile are image inputs.
+- **omp SDK 19.2.1 across root and runner**: the root and `packages/runner` manifests both move `@oh-my-pi/pi-coding-agent` from `19.2.0` to `19.2.1`, and both lockfiles re-resolve so the entire `@oh-my-pi/*` family stays on a single 19.2.1 copy. The harness engine, CLI and image ref stay on 4.9.0. 19.2.1's advertised breaking change (several internal utility exports were removed from the coding-agent package) is not used by this repo's session options or review runner, so no runtime contract change is included. The vendored provider-catalog snapshots are re-extracted from the installed `@oh-my-pi/pi-catalog` 19.2.1; the provider and model vocabulary is unchanged, only the recorded source version and extraction date move. The `# image-inputs:` fingerprint is refreshed in the same commit because `packages/runner/package.json` and its lockfile are image inputs.
+- **Quota versions rows expand to their published numbers.** Each version row on the
+  operator's quota-versions screen is now a toggle: activating it renders one details row
+  beneath it stating the level weights (quick / standard / deep), the RP per credit and one
+  monthly ceiling per catalogue plan, with a null ceiling spelled as unlimited rather than
+  printing `null`, and a plan the version does not cover spelled as not covered by this
+  version — the two no longer collapse into one reading. Re-activating closes the row and
+  activating another version's toggle moves it. The table previously showed only the ordinal,
+  interval and state — the numbers a version publishes were only visible pre-filled in the
+  create form.
+
 ## [1.1.1] - 2026-11-24
 
 ### Changed
