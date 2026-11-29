@@ -4881,11 +4881,13 @@ async function installationsVisibleTo(
   const rows = await apps.listInstallationsWithClaim(app.id, workspaceId);
   return rows
     .filter((row) => row.removed_at === null)
-    .map(({ installation_id, account_login, seen_at, bound_workspace_name }) => ({
+    .map(({ installation_id, account_login, seen_at, bound_workspace_id, bound_workspace_name }) => ({
       installation_id,
       account_login,
       seen_at,
-      bound_workspace_name,
+      // The name is the "taken by ANOTHER workspace" fact: this workspace's own
+      // claim is already the install block's state, never a conflict here.
+      bound_workspace_name: bound_workspace_id === workspaceId ? null : bound_workspace_name,
     }));
 }
 
