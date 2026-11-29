@@ -633,6 +633,62 @@ describe("the install race: the browser may arrive before the webhook", () => {
     ).toBeNull();
   });
 
+  test("a bind refusal after the record compensates the inserted row, leaving all three tables identical", async () => {
+    // No row at all, so the callback MUST insert before binding. The account is
+    // proved, then the bind is refused because the App stops being claimable in
+    // that window: the inserted row must not survive the refusal.
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    const emptyBefore = written(db);
+    let unshareOnProbe = false;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
+      if (url === "https://api.github.com/user") return json({ login: "alice", name: null, avatar_url: null, id: 1 });
+      if (/\/app\/installations\/\d+$/.test(url)) {
+        // The owner unshares the App in this window: the bind's own guard refuses.
+        if (unshareOnProbe) db.raw.run("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = ?", [APP]);
+        return json({ id: INSTALLATION, account: { login: "acme-org", type: "Organization" } });
+      }
+      if (/\/user\/memberships\/orgs\//.test(url)) return json({ state: "active", role: "admin" });
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(started.status).toBe(302);
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+
+    unshareOnProbe = true;
+    const callback = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+        {
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+          },
+        },
+      ),
+      makeEnv(db),
+    );
+    expect(callback.status).toBe(404);
+    // The insert is compensated in the same batch: no installation row, no
+    // install state, no chain row survives the refused claim.
+    expect(written(db)).toBe(emptyBefore);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get()).toEqual({ n: 0 });
+  });
+
+  test("an installation already claimed elsewhere is never touched, even with a missing row elsewhere", async () => {
+    // OWNER's App is shared; a DIFFERENT workspace already claimed this install.
+    // alice manages OWNER and SECOND, so her claim must hit the 409 and leave the
+    // existing row's binding and seen_at exactly as they were.
+    const db = await world({ scope: "shared", second: true, boundTo: FOREIGN });
+    const before = written(db);
+    const res = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(res.status).toBe(409);
+    expect(written(db)).toBe(before);
+  });
+
   test("the route refuses and writes nothing when GitHub does not know the installation", async () => {
     const db = await world({ scope: "shared", second: true, missingRow: true });
     const before = written(db);

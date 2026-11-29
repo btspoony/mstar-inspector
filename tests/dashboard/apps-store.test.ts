@@ -1127,6 +1127,96 @@ describe("installation claim", () => {
     expect(chainFor(db, "ws-later")).toEqual([{ position: 1, bot_id: "app-claim" }]);
   });
 
+  test("recordIfMissing makes the claim atomic: a landed bind keeps the insert, a refused bind compensates it", async () => {
+    const rows = (db: TestD1): unknown =>
+      db.raw
+        .query(
+          `SELECT app_id, installation_id, account_login, bound_workspace_id
+             FROM github_app_installations WHERE app_id = 'app-claim' ORDER BY installation_id`,
+        )
+        .all();
+
+    // The insert lands and the bind lands: one row, bound, account from GitHub.
+    const claimed = claimWorld({ scope: "shared" });
+    const claimer = binder(claimed, FOREIGN);
+    const stamp = await createReviewBotsStore(claimed).currentTimestamp();
+    expect(
+      await createReviewBotsStore(claimed).bindInstallation("app-claim", 701, FOREIGN, claimer, {
+        accountLogin: "acme-org",
+        stamp,
+      }),
+    ).toBe("bound");
+    expect(rows(claimed)).toContainEqual({
+      app_id: "app-claim",
+      installation_id: 701,
+      account_login: null,
+      bound_workspace_id: FOREIGN,
+    });
+
+    // A MISSING installation: the batch inserts it AND binds it in one unit.
+    const fresh = claimWorld({ scope: "shared" });
+    const freshClaimer = binder(fresh, FOREIGN);
+    const freshStamp = await createReviewBotsStore(fresh).currentTimestamp();
+    expect(
+      await createReviewBotsStore(fresh).bindInstallation("app-claim", 702, FOREIGN, freshClaimer, {
+        accountLogin: "acme-org",
+        stamp: freshStamp,
+      }),
+    ).toBe("bound");
+    expect(rows(fresh)).toContainEqual({
+      app_id: "app-claim",
+      installation_id: 702,
+      account_login: "acme-org",
+      bound_workspace_id: FOREIGN,
+    });
+
+    // The install is recorded, the bind is REFUSED (a foreign workspace on an
+    // owned App): the compensating DELETE leaves nothing behind.
+    const refused = claimWorld();
+    const before = rows(refused);
+    const stranger = binder(refused, FOREIGN);
+    const refusedStamp = await createReviewBotsStore(refused).currentTimestamp();
+    expect(
+      await createReviewBotsStore(refused).bindInstallation("app-claim", 703, FOREIGN, stranger, {
+        accountLogin: "acme-org",
+        stamp: refusedStamp,
+      }),
+      // The row is gone, so the post-batch read sees no installation and the
+      // claim answers `unknown` — the same refusal vocabulary a missing install
+      // already has. What matters is that nothing survived.
+    ).toBe("unknown");
+    expect(rows(refused)).toEqual(before);
+    expect(statesFor(refused, FOREIGN)).toBeNull();
+  });
+
+  test("recordIfMissing never revives a row the webhook removed in the same window", async () => {
+    const db = claimWorld({ scope: "shared" });
+    const claimer = binder(db, FOREIGN);
+    // The webhook lands first and already knows the installation is gone.
+    db.raw.run(
+      `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+       VALUES ('removed-now', 'app-claim', 704, 'acme-org', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+    );
+    const before = db.raw
+      .query("SELECT seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 704")
+      .all();
+    const stamp = await createReviewBotsStore(db).currentTimestamp();
+
+    expect(
+      await createReviewBotsStore(db).bindInstallation("app-claim", 704, FOREIGN, claimer, {
+        accountLogin: "acme-org",
+        stamp,
+      }),
+    ).toBe("unknown");
+    // DO NOTHING on the insert, no bind, and the DELETE never matches a removed
+    // row: every column stays exactly as the webhook wrote it.
+    expect(
+      db.raw
+        .query("SELECT seen_at, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 704")
+        .all(),
+    ).toEqual(before);
+  });
+
   test("getClaimableAppById admits the App for its owner, and for anyone once it is shared", async () => {
     const db = claimWorld();
     const store = createReviewBotsStore(db);

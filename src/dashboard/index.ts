@@ -5420,16 +5420,16 @@ async function completeInstallationBind(
   if (actorUserId === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   // The installation row may still be missing: the browser can reach the setup
   // URL before GitHub's `installation` webhook lands, and the setup route only
-  // PROBES. The claim is the moment to record it — the account above is GitHub's
-  // own answer, so no second call is needed. INSERT-only: if the webhook wrote
-  // the row during this round trip (including a `removed_at` it set), nothing
-  // here changes it, so a retired installation keeps failing closed.
-  await apps.insertInstallationIfMissing({
-    appId: app.id,
-    installationId: state.installationId,
+  // PROBES. One batch records it (INSERT-only, stamped with a single clock read)
+  // and binds it, then compensates the insert when the bind did not land — so a
+  // refusal can never leave the row behind, and a row the webhook wrote or
+  // another workspace claimed is never touched. The account above is GitHub's
+  // own answer, so no second call is needed.
+  const stamp = await apps.currentTimestamp();
+  const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId, {
     accountLogin: account.login,
+    stamp,
   });
-  const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId);
   if (outcome === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
   if (outcome === "not_manager") return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   if (outcome === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unbindable");
