@@ -1,18 +1,3 @@
-/**
- * The bot detail page (`/dashboard/<ref>/bots/:botId`, D7/D23/D24): ONE route,
- * two faces. The owner — the bot's own workspace with manage rights — gets
- * 概览/配置 tabs: the overview is read-only, the config tab writes profile,
- * pricing, providers, chains, seats, runtime and the archive action. Every
- * other reader (a consumer workspace, or a member without manage) gets the
- * read-only face — usage, capability summary and mounts — with the owner's
- * provider/seat/chain/pricing machinery ABSENT, never disabled. An archived
- * bot shows its banner to both faces; only the owner restores it, and the
- * config tab locks behind that banner.
- *
- * Credits render via `formatCredits` at the payload's rate; the route omits
- * `rp_per_credit` when the operator profile is unreadable, and formatCredits'
- * ADR fallback (1 Credit = 1,000 RP) covers that case.
- */
 import { useEffect, useRef, useState } from "react";
 import {
   Button,
@@ -51,38 +36,20 @@ import {
 import { effectiveMultiplier } from "./credits";
 import { BotPricingSection, BotSettingsView } from "./BotSettingsPage";
 import { NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
-
 function botApiPath(botId: string): string {
   return `${apiBase()}/api/review-bots/${encodeURIComponent(botId)}`;
 }
-
 export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string }) {
   const { locale } = boot;
   const [payload, setPayload] = useState<BotSettingsPayload | null>(null);
   const [groups, setGroups] = useState<ModelOptionGroup[]>([]);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
-  // F14: a models failure is its OWN state. The page still renders; the owner
-  // config tab shows the error and a retry.
   const [modelsError, setModelsError] = useState(false);
   const [modelsLoading, setModelsLoading] = useState(false);
-  // A confirmed archive/restore whose follow-up read failed: the write stands,
-  // so the face locks to the state it established instead of offering the
-  // stale configuration the payload still describes.
   const [staleArchiveState, setStaleArchiveState] = useState<boolean | null>(null);
-
   const sequenceRef = useRef(0);
   const base = apiBase();
-
-  /**
-   * The options read — the ONLY place the bot's models are fetched. It is the owner
-   * editor's own source: a failed read keeps the error face with its retry, a
-   * body that does not parse is a failure too (never an empty catalog), and a
-   * successful one swaps the groups in place. It never touches the bot payload,
-   * so it cannot reset the page state or the editor.
-   */
   const loadModels = async (): Promise<void> => {
-    // The page load that asked owns the answer: a workspace switch bumps the
-    // sequence, so a slower read from the previous page cannot land in it.
     const sequence = sequenceRef.current;
     setModelsLoading(true);
     const settle = (failed: boolean, next: ModelOptionGroup[]): void => {
@@ -92,11 +59,9 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       setModelsLoading(false);
     };
     try {
-      // The owner-gated per-bot route — `/api/models` is not registered.
       const models = parseModels(
         await fetchJson(`${base}/api/review-bots/${encodeURIComponent(botId)}/models`),
       );
-      // A body that does not parse is a failure too — never an empty catalog.
       if (models === null) {
         settle(true, []);
         return;
@@ -106,13 +71,9 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       settle(true, []);
     }
   };
-
   const load = async (): Promise<boolean> => {
     const sequence = ++sequenceRef.current;
     setModelsError(false);
-    // The bot payload is the page: it settles and renders on its own, so a
-    // consumer never waits for options it does not render, and a slow or hung
-    // models read cannot hold the overview back.
     const botRead = await fetchJson(`${base}/api/review-bots/${encodeURIComponent(botId)}/bot`).then(
       (value) => ({ ok: true as const, value }),
       () => ({ ok: false as const }),
@@ -130,26 +91,10 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     setPayload(parsed);
     setStaleArchiveState(null);
     setState("ok");
-    // Options are the OWNER EDITOR's own read: only the editable owner face
-    // renders them, so no other viewer issues the request at all.
     if (parsed.owned === true && parsed.can_manage) void loadModels();
     return true;
   };
-
-  /**
-   * The options retry is the same read: it must never re-enter the page load —
-   * that would discard unsaved identity/pricing drafts, re-render the chain
-   * rows and reset the editor.
-   */
   const retryModels = loadModels;
-
-  /**
-   * The editor's own re-read. It fetches ONLY the bot payload (the section the
-   * editor mutates) and NEVER bumps `sequenceRef`, never flips `state` to
-   * "loading", and never re-reads the models — so a write that succeeded cannot
-   * be reported as a failed reload because it raced a second full load.
-   * A failed re-read is `false`; the caller turns that into a stale-data notice.
-   */
   const reloadSection = async (): Promise<boolean> => {
     try {
       const parsed = parseBotSettings(
@@ -162,27 +107,14 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       return false;
     }
   };
-
-  /**
-   * A confirmed archive/restore followed by its re-read. The write stands even
-   * when the read fails, so the face locks to the state the write established
-   * and the page says the stored state could not be re-read — never leaves the
-   * old actionable configuration on screen.
-   */
   const archiveSettled = async (next: boolean): Promise<void> => {
     setStaleArchiveState(next);
     if (await reloadSection()) setStaleArchiveState(null);
   };
-
-  // F15: keyed on BOTH the workspace base and the bot id — switching workspace
-  // while keeping the bot id must reload, not retain the prior workspace's
-  // provider, spend or permissions.
   useEffect(() => {
     setState("loading");
     void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, botId]);
-
   if (state === "loading") {
     return <PageSkeleton locale={locale} kind="forms" />;
   }
@@ -190,53 +122,29 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     return <ErrorState locale={locale} onRetry={() => void load()} />;
   }
   const { app, overview } = payload;
-  // F5: ownership is the bot's workspace, NOT its publication scope — an
-  // owner who publishes a bot still reads own-bot unlimited usage.
   const owned = payload.owned === true;
-  // The owner face requires BOTH facts: whose bot it is, and this caller's
-  // manage rights on that workspace. A plain member of the owning workspace
-  // reads the consumer face.
   const isOwner = owned && payload.can_manage;
-  // A confirmed write wins over the stale payload it could not re-read.
   const archived = staleArchiveState ?? payload.archived === true;
-  // The lock tracks the re-read, not the direction of the write: a failed
-  // re-read after EITHER archive or restore leaves archived-era values on
-  // screen, so the config stays locked until a reload succeeds.
   const configLocked = archived || staleArchiveState !== null;
   const shared = app.scope === "shared";
-  // Served by the route only when the operator profile is readable; absent ⇒
-  // formatCredits' ADR fallback.
   const rawRate = payload.rp_per_credit;
   const rpPerCredit =
     typeof rawRate === "number" && Number.isFinite(rawRate) && rawRate > 0 ? rawRate : undefined;
-  // F4: the capability summary reads the NON-OWNER overview read, so a shared
-  // bot's configured default chain is visible to its consumers; `model_chain`
-  // stays owner-only configuration.
   const defaultChain = splitModelChain(overview?.default_chain ?? payload.model_chain);
-  // Defence in depth: the route already narrows `model_chains` to [] for a
-  // non-manager, but chain mechanics are owner-only on EVERY face, so a
-  // regressed payload must still print nothing here.
   const namedChains = isOwner
     ? payload.model_chains
         .filter((entry) => entry.name !== "default")
         .map((entry) => ({ name: entry.name, chain: splitModelChain(entry.chain) }))
     : [];
-
-  // The band states the month's spend only; the ceiling state and the
-  // remaining budget live in 使用情况 below, where they have room to read.
   const monthValue = overview
     ? formatCredits(overview.month_used_rp, rpPerCredit)
     : t(locale, "bots.monthNone");
-  // The multiplier is a consumer price: an unshared bot — and the owner of any
-  // bot — is effectively ×1 everywhere it is presented as effective. The
-  // stored value stays in the owner's pricing editor.
   const multiplierEffective = effectiveMultiplier(owned, app.scope, app.multiplier ?? 1);
   const metrics: Metric[] = [
     { key: t(locale, "bots.fieldMultiplier"), value: `×${multiplierEffective}` },
     { key: t(locale, "credits.usedThisMonth"), value: monthValue },
     { key: t(locale, "bots.fieldMounted"), value: String(overview?.mounted_apps.length ?? 0) },
   ];
-
   const header = (
     <PageHeader
       title={app.name ?? appDisplayNameOf(app)}
@@ -259,7 +167,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       metrics={<MetricBand metrics={metrics} />}
     />
   );
-
   const readOnlySections = (
     <>
       <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
@@ -267,10 +174,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       <BotMountsSection locale={locale} overview={overview} />
     </>
   );
-
-  // The consumer face: the SAME header and metric band, then a read-only
-  // notice and the three read-only sections. No tab bar, and none of the
-  // owner's machinery — absence, not disabled controls.
   if (!isOwner) {
     return (
       <div className="flex flex-col gap-6">
@@ -281,7 +184,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       </div>
     );
   }
-
   return (
     <div className="flex flex-col gap-6">
       {header}
@@ -298,8 +200,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
           <TabsTrigger value="overview">{t(locale, "botDetail.tab.overview")}</TabsTrigger>
           <TabsTrigger value="config">{t(locale, "botDetail.tab.config")}</TabsTrigger>
         </TabsList>
-        {/* forceMount keeps both panels in the DOM (hidden when inactive) so a
-            background reload never unmounts an editor mid-write. */}
         <TabsContent value="overview" forceMount className="flex flex-col gap-6 pt-4">
           {readOnlySections}
           <FlowSection title={t(locale, "bots.fieldSharing")}>
@@ -312,13 +212,9 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
         </TabsContent>
         <TabsContent value="config" forceMount className="flex flex-col gap-6 pt-4">
           {configLocked ? <PageNotice kind="warn" message={t(locale, "botDetail.archive.lockedNotice")} /> : null}
-          {/* The lock disables the WHOLE config face: a disabled fieldset turns
-              every control read-only while the sections stay visible. */}
           <fieldset disabled={configLocked} className="m-0 flex min-w-0 flex-col gap-6 border-0 p-0">
             <BotProfileEditor locale={locale} payload={payload} onReload={reloadSection} />
             <BotPricingSection locale={locale} payload={payload} onReload={reloadSection} />
-            {/* F14: a models failure surfaces WITH its retry; the stored chain
-                rows below keep rendering from the bot payload. */}
             {modelsError ? (
               <ErrorState
                 locale={locale}
@@ -348,8 +244,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     </div>
   );
 }
-
-/** 使用情况: this workspace's month through this bot, against its ceiling. */
 function BotUsageSection({
   locale,
   payload,
@@ -358,7 +252,6 @@ function BotUsageSection({
 }: {
   locale: SpaBoot["locale"];
   payload: BotSettingsPayload;
-  /** Whose bot it is — the fact that decides "own bot → unlimited". */
   owned: boolean;
   rpPerCredit?: number;
 }) {
@@ -367,10 +260,6 @@ function BotUsageSection({
   const cap = overview?.effective_ceiling ?? null;
   const quotaError = payload.quota_error === true;
   const none = t(locale, "bots.monthNone");
-  // The owner's own bot has no enforced ceiling on this face; a consumer reads
-  // the ceiling the relay enforces on THIS workspace (its override else the
-  // bot default). An unresolvable ceiling is an error state (F10), never "no
-  // ceiling".
   const capValue = owned
     ? none
     : quotaError
@@ -395,8 +284,6 @@ function BotUsageSection({
     </FlowSection>
   );
 }
-
-/** 能力摘要: what this bot can do, as text — chain, runtime, multiplier. */
 function BotCapabilitySection({
   locale,
   payload,
@@ -430,8 +317,6 @@ function BotCapabilitySection({
     </FlowSection>
   );
 }
-
-/** 挂载于: the Apps whose bot chains mount this bot. */
 function BotMountsSection({ locale, overview }: { locale: SpaBoot["locale"]; overview: BotOverview | undefined }) {
   return (
     <FlowSection title={t(locale, "bots.fieldMounted")}>
@@ -449,8 +334,6 @@ function BotMountsSection({ locale, overview }: { locale: SpaBoot["locale"]; ove
     </FlowSection>
   );
 }
-
-/** 基本信息: the bot's name (required) and description, written via PATCH profile. */
 function BotProfileEditor({
   locale,
   payload,
@@ -465,13 +348,10 @@ function BotProfileEditor({
   const [description, setDescription] = useState(app.description ?? "");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
-  // A landed write re-reads the payload; the stored values replace the draft.
   useEffect(() => {
     setName(app.name ?? "");
     setDescription(app.description ?? "");
   }, [app.name, app.description]);
-
   async function save(): Promise<void> {
     const trimmed = name.trim();
     if (trimmed.length === 0 || busy) return;
@@ -480,8 +360,6 @@ function BotProfileEditor({
     try {
       const { status } = await patchJson(`${botApiPath(app.id)}/profile`, {
         name: trimmed,
-        // An empty description CLEARS the column; the route keeps an omitted
-        // field, so the editor always sends both.
         description: description.trim() === "" ? null : description,
       });
       if (status < 200 || status >= 300) {
@@ -500,7 +378,6 @@ function BotProfileEditor({
       setBusy(false);
     }
   }
-
   return (
     <FlowSection title={t(locale, "botDetail.identity.title")}>
       <div className="flex flex-col gap-3">
@@ -532,8 +409,6 @@ function BotProfileEditor({
     </FlowSection>
   );
 }
-
-/** 危险区: archive this bot behind a confirmation that states the consequences. */
 function BotArchiveSection({
   locale,
   botId,
@@ -548,7 +423,6 @@ function BotArchiveSection({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
   async function archive(): Promise<void> {
     if (busy) return;
     setBusy(true);
@@ -567,7 +441,6 @@ function BotArchiveSection({
       setBusy(false);
     }
   }
-
   return (
     <>
       <FlowSection title={t(locale, "botDetail.archive.dangerTitle")} subtitle={t(locale, "botDetail.archive.dangerHint")}>
@@ -605,8 +478,6 @@ function BotArchiveSection({
     </>
   );
 }
-
-/** The owner's archived banner: the state fact plus the one write still allowed. */
 function ArchivedOwnerBanner({
   locale,
   botId,
@@ -620,7 +491,6 @@ function ArchivedOwnerBanner({
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
   async function restore(): Promise<void> {
     if (busy) return;
     setBusy(true);
@@ -638,7 +508,6 @@ function ArchivedOwnerBanner({
       setBusy(false);
     }
   }
-
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -654,8 +523,6 @@ function ArchivedOwnerBanner({
     </div>
   );
 }
-
-/** The bot name is a bot column; the App display rule is the fallback only. */
 function appDisplayNameOf(app: BotSettingsPayload["app"]): string {
   return app.github_name ?? app.github_slug ?? String(app.github_app_id ?? "");
 }

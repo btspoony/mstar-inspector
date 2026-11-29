@@ -249,7 +249,13 @@ ordinal, its charge and its bot can never disagree.
   level weights and `rp_per_credit`, with `1 credit = 1000 RP`, so the display
   ratio is configuration, not code. The product is `> 0` for every legal
   profile and bot, and the `max(1, …)` floor makes the charge at least 1 RP —
-  which is what makes "at the ceiling, every review is refused" exact.
+  which is what makes "at the ceiling, every review is refused" exact. The
+  metering batch spells the same rule in SQL as
+  `CAST(x AS INTEGER) + CASE WHEN x > CAST(x AS INTEGER) THEN 1 ELSE 0 END`
+  rather than `ceil()`, so the charge does not depend on a driver offering that
+  function; the spelling is exact for positive products. The base-weight column
+  is chosen from a fixed allow-list (`base_quick` / `base_standard` /
+  `base_deep`), never from caller input.
 - **One price, two spellings.** `rpFor` (pure) answers the enqueue verdict and
   every face; the metering batch spells the same rule in SQL because the
   binding, the price and the row must commit together. Nothing carries a price
@@ -257,6 +263,21 @@ ordinal, its charge and its bot can never disagree.
   strength is the target's `review_level` (`parseTargetReviewLevel`, falling
   back to the operator default only when the row states none — the same read
   the pipeline makes).
+- **The RP domain is enforced at the charge, for every path.** Own-bot and
+  `self-hosted` included: the relay is not the only writer whose stored factors
+  reach the metering batch, so the batch admits a price only when the month's
+  base weight is a WHOLE positive number and the computed product is inside the
+  domain `src/contracts/rp-limits.ts` owns, and otherwise appends nothing and
+  reports `price-out-of-domain`. The base weight is deliberately NOT re-bounded
+  by `QUOTA_BASE_MAX` there: that bound is what a new version may be published
+  with, and a version bound before it existed must still record the spend of
+  every review it governs — refusing it would lose a legal charge silently.
+  What stays refused is a weight that cannot price a review at all: the column
+  is declared INTEGER but the engine's affinity stores a REAL, so a stored
+  `1.5` would otherwise bind the month and price a charge no ceiling could
+  bound. A REPLAY is the exception: a token that already paid is benign even if
+  its bot's row has since left the domain, and reporting a refusal would raise a
+  failure row for a run that was charged correctly.
 - **Two ceilings, plan first.** The consuming workspace's plan month
   (`quota_profile_plans.monthly_rp` of its bound profile) counts ONLY
   `source = 'shared'` rows. On top of it sits the bot's own ceiling:
@@ -374,7 +395,9 @@ before its first read.
   workspace that only opens a quota face holds no binding row.
 - Every reader of a workspace's month goes through `resolveWorkspaceQuotaProfile`;
   it answers the bound profile, or the profile in force now when the workspace
-  holds no binding, and never writes.
+  holds no binding, and never writes. Every such reader takes the instant it is
+  deciding for, never a fixed month boundary: that one input yields both the
+  month key and, with no binding for that month, the profile in force.
 - The price is the executing bot's: `max(1, ceil(base(level) × multiplier))`,
   with the bot's own `multiplier` and the bound profile's level weights and
   `rp_per_credit`. No profile column and no key source scales a charge.

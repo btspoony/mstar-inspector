@@ -33,7 +33,6 @@ import {
   type PullRequestRow,
   type ReadScope,
 } from "./data";
-
 /**
  * One list read, stamped with the SCOPE it answers for. The tab instance
  * survives a scope switch (the repository page re-renders it under the same
@@ -46,7 +45,6 @@ export type ListRead = {
   repos: string[] | null;
   kind: "loading" | "ok" | "error";
 };
-
 /**
  * The read for the ACTIVE scope — the loading face when the stamp names
  * another one. Deriving at render (not resetting in an effect) is what removes
@@ -56,7 +54,6 @@ export type ListRead = {
 export function currentListRead(read: ListRead, scope: string): ListRead {
   return read.scope === scope ? read : { scope, rows: null, repos: null, kind: "loading" };
 }
-
 /**
  * The Pull requests tab of a repository detail page — the ledger of every PR
  * the SCOPE received (one target, or the whole workspace). Two faces in one
@@ -101,10 +98,8 @@ export function AppPullRequestsTab({
   });
   const repoFilterValue = repoFilter.scope === scopeKey ? repoFilter.value : "";
   const repoOptions = insightsRepoOptions(current.repos ?? [], repoFilterValue);
-
   const ref = search.pr === "" ? null : pullRequestRefOf(search.pr);
   const detailOpen = ref !== null;
-
   useEffect(() => {
     if (detailOpen) return;
     let cancelled = false;
@@ -129,17 +124,13 @@ export function AppPullRequestsTab({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeKey, detailOpen, reloadNonce, repoFilterValue]);
-
   function openPr(row: PullRequestRow): void {
     onSearch({ ...search, pr: `${row.owner}/${row.repo}/${row.number}` });
   }
-
   function closePr(): void {
     onSearch({ ...search, pr: "" });
   }
-
   if (ref !== null) {
     return (
       <PullRequestDetail
@@ -152,7 +143,6 @@ export function AppPullRequestsTab({
       />
     );
   }
-
   return (
     <div className="flex flex-col gap-6" aria-busy={current.kind === "loading"}>
       {current.kind === "loading" && current.rows === null ? (
@@ -202,7 +192,6 @@ export function AppPullRequestsTab({
     </div>
   );
 }
-
 /**
  * The list face — pure `t()` + data rendering, no window/router access, so
  * tests can static-render it. The table is the shared `DataTable`; a row
@@ -280,7 +269,6 @@ export function PullRequestsListView({
         ),
     },
   ];
-
   return (
     <DataTable
       columns={columns}

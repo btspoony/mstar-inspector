@@ -7,28 +7,6 @@ import type {
   UpgradeCursor,
 } from "../data-upgrades";
 
-/**
- * The install-state count reads the sweep's own predicate verbatim —
- * `orphanInstallStateSql` is exported so this report and `installStateSweep`
- * cannot disagree about what "orphan" means. The other three counts are one
- * statement each, all read-only: this item repairs nothing, it reports.
- *
- * All four counts are advisory. None gates:
- * - `apps_without_bot` — the only repair is creating a Bot row, and no batch in
- *   the registry does that, so a gate would fail an item no run can complete.
- * - `chain_rows_with_deleted_bot` — the writers allow it and the relay reads
- *   past it (`CHAIN_SQL` joins `deleted_at IS NULL`): a fact, not a repair.
- * - `install_states_orphaned` — 0118 materialised states for workspaces that
- *   merely held a live target, a source the sweep does not recognise, so a
- *   migrated database legitimately reports non-zero until the next sweep.
- * - `unattributed_usage_rows` — `usage-bot-attribution`'s queue; a read-only
- *   report does not gate on another item's work. The duplication is held honest
- *   by one pinned identity: at any read instant it equals that item's
- *   `attributable_rows + permanently_unattributable_rows`, because every one of
- *   its buckets carries this same `bot_id IS NULL AND rp > 0` prefix and they
- *   exhaust it.
- */
-
 const INSTALL_STATES_ORPHANED_COUNT = `
   SELECT COUNT(*) AS n FROM app_installations s
    WHERE ${orphanInstallStateSql("s")}`;
@@ -45,6 +23,7 @@ async function counts(db: DashboardD1): Promise<UpgradeCounts> {
   const appsWithoutBot = await db
     // shortcut: tenant-bypass — a maintenance count over every workspace's Apps;
     // the projection is COUNT(*), no tenant-visible column.
+    // upgrade: tenant-filter it once this report becomes workspace-scoped.
     .prepare(
       `SELECT COUNT(*) AS n FROM github_apps g
         WHERE g.deleted_at IS NULL
@@ -55,6 +34,7 @@ async function counts(db: DashboardD1): Promise<UpgradeCounts> {
   const chainRowsWithDeletedBot = await db
     // shortcut: tenant-bypass — a maintenance count over chain rows pointing at
     // a soft-deleted or missing Bot; the projection is COUNT(*), no tenant-visible column.
+    // upgrade: tenant-filter it once this report becomes workspace-scoped.
     .prepare(
       `SELECT COUNT(*) AS n FROM app_install_bots ib
         WHERE NOT EXISTS (SELECT 1 FROM review_bots b

@@ -24,20 +24,15 @@ export class ContainerNotRunningError extends Error {
   }
 }
 
-/** Characters of an exec cause the failure message and log field keep. */
 const EXEC_CAUSE_MAX_CHARS = 300;
 
-/** Error names are a fixed vocabulary; anything longer is attacker-controlled. */
 const CAUSE_NAME_MAX_CHARS = 40;
 
-/** Shorter values are ordinary words, not credentials; redacting them would gut every message. */
 const CAUSE_MIN_SENSITIVE_CHARS = 4;
 
-/** Depth and node bounds for walking a stdin JSON payload. */
 const STDIN_WALK_DEPTH = 8;
 const STDIN_WALK_NODES = 2_000;
 
-/** An error name is a fixed vocabulary; only these characters are ever emitted. */
 const CAUSE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_.]*$/;
 
 /**
@@ -56,8 +51,9 @@ export type ExecSensitiveSet = {
  * the shell command (whose interpolated values are the point), every command
  * token WITH and without its surrounding quotes (a platform error echoes the
  * argument, not the quoting), every env value, the stdin payload, and every
- * string leaf of that payload — the credential transport is base64 JSON, and a
- * provider key echoed by a platform error has no recognizable shape of its own.
+ * string leaf of that payload — the runner-input write carries base64 JSON and
+ * the credential transport writes the JSON straight to the pipe, and a provider
+ * key echoed by a platform error has no recognizable shape of its own.
  *
  * A stdin payload that is not a document makes the whole collection UNPROVABLE:
  * splitting it into tokens is not a parser and cannot establish its sensitive
@@ -81,10 +77,6 @@ export function execSensitiveValues(
     values.push(stdin);
     const decoded = decodedStdin(stdin);
     if (decoded === undefined) {
-      // Not a document, so no leaf can be named and the payload is UNPROVABLE:
-      // whatever the boundary could split out of it is not its set of sensitive
-      // values, so the whole collection is marked incomplete and the cause
-      // degrades. The raw text still rides along as one value.
       complete = false;
     } else {
       complete = collectStrings(decoded, values);
@@ -94,16 +86,12 @@ export function execSensitiveValues(
 }
 
 function decodedStdin(stdin: string): unknown {
-  // The runner-input write carries base64; the credential transport writes the
-  // JSON straight to the pipe. Either way the leaves are key material.
   try {
     return JSON.parse(stdin);
   } catch {
     try {
       return JSON.parse(atob(stdin));
     } catch {
-      // Not a document: no leaf can be named, so the caller marks the whole
-      // collection unprovable.
       return undefined;
     }
   }
@@ -144,7 +132,6 @@ function cleanCauseMessage(raw: string, sensitive: ExecSensitiveSet): string | n
   for (const value of sensitive.values) out = out.split(value).join(REDACTED);
   out = redactSecretShapes(out).replace(/\s+/g, " ").trim();
   if (out === "") return null;
-  // A value that survived removal means this message cannot be made safe.
   if (sensitive.values.some((value) => out.includes(value))) return null;
   return out;
 }

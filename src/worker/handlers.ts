@@ -164,7 +164,6 @@ export function deliveryRefusalStage(refusal: DeliveryRefusal): FailureStage {
     case "quota-bot":
       return QUOTA_STAGE;
     case "no-review-bot":
-      // Not a quota fact: nothing is mounted, so no allowance is involved.
       return SHARED_BOT_ENTITLEMENT_STAGE;
     default:
       return SHARED_BOT_ENTITLEMENT_STAGE;
@@ -213,11 +212,6 @@ export function deliveryRefusalCode(refusal: DeliveryRefusal): FailureCode {
   }
 }
 
-/**
- * Which ceiling a quota refusal names, in the two columns that persist it. The
- * public sentence still says nothing about an allowance, but the failure row and
- * the log now do — an operator reading "why was this PR refused" gets the bot.
- */
 function quotaScopeOf(refusal: DeliveryRefusal): { quotaScope: "plan" | "bot" | null; quotaBotId: string | null } {
   if (refusal.kind === "quota-bot") return { quotaScope: "bot", quotaBotId: refusal.botId };
   if (refusal.kind === "quota-plan" || refusal.kind === "quota-exhausted") {
@@ -260,9 +254,6 @@ async function refuseDelivery(
     deps.log.warn(fields, `delivery refusal not recorded — delivery still skipped: ${detail}`);
   }
 
-  // The kind, the scope and the bot: enough to trace one refusal without the
-  // public sentence, which names no allowance by design. They ride the message
-  // rather than the seven-field event, whose shape is frozen.
   const { quotaScope, quotaBotId } = quotaScopeOf(refusal);
   const scopePart = quotaScope === null ? "" : ` scope=${quotaScope}`;
   const botPart = quotaBotId === null ? "" : ` bot=${quotaBotId}`;

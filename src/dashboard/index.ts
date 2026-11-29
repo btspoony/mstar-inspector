@@ -615,8 +615,6 @@ function errorTypeName(err: unknown): string {
 }
 
 function isAppsUniqueViolation(err: unknown, column: "github_app_id"): boolean {
-  // 0115 moved the credential row (and its UNIQUE) to github_apps; the
-  // bot-era prefix stays matched so a pre-migration world still classifies.
   return (
     err instanceof Error &&
     (err.message.includes(`github_apps.${column}`) || err.message.includes(`review_bots.${column}`))
@@ -2056,9 +2054,6 @@ function appDisplayName(
     github_app_id: number | null;
   },
 ): string {
-  // Post-split bot routes carry null placeholders for every App field (F2), so
-  // the BOT's own name is what a notice prints there; an App-shaped row still
-  // resolves through its GitHub metadata, then the bare id.
   return (
     app.github_name ??
     app.github_slug ??
@@ -2101,15 +2096,6 @@ function blockedReasonFor(
  * (single-tenant scale today); upgrade: to a workspace-filtered store query
  * when a workspace can hold enough Apps for the scan to matter.
  */
-/**
- * D43, final disposition: the App list's MEMBERSHIP IS the install state. A row
- * appears because `app_installations` has a row for `(App, this workspace)` —
- * written by `createApp`, the first bind, the revival path and the backfill —
- * and because this workspace owns the App. Targets and physical installations
- * decide nothing here: they cannot resurrect an App the workspace has no state
- * for, and cannot hide one it does (a bound App whose owner stopped sharing
- * keeps its state and stays listed).
- */
 async function appsListWithHealth(
   apps: ReturnType<typeof createReviewBotsStore>,
   scope: WorkspaceScope,
@@ -2128,25 +2114,6 @@ async function appsListWithHealth(
   return rows.map((app) => ({ ...app, health: summaries[app.id]! }));
 }
 
-/**
- * The served chain factor: the product of the mounted multipliers.
- *
- * The factors are taken in a canonical order (ascending magnitude), each split
- * into a mantissa in `[1, 2)` and a power-of-two exponent, so the result depends
- * only on the multiset of mounted factors and never on the order the operator
- * mounted them in. The scale is applied ONCE, halved across two multiplies, so
- * no intermediate value leaves the double range while the product does not:
- * a legal chain can put 103 `1000×` factors before its sub-1 ones, where a plain
- * left fold reaches `Infinity` midway while the product is `10`, and 106 `1000×`
- * factors followed by five `0.01` factors make `1e308`, which one unhalved
- * `2 ** exponent` scale would overflow.
- *
- * `null` = no double holds the product (it is `0` or `Infinity`, i.e. outside
- * the double range). That is a SERVED value, not a refusal: a legal price edit
- * or a removal can create it from an admitted chain, so the row states the
- * factor as unavailable and the rest of the list stays readable. `rpFor` /
- * `chargeUsage` refuse to price such a chain where the money is taken.
- */
 function servedChainProduct(factors: readonly number[]): number | null {
   for (const factor of factors) {
     if (!Number.isFinite(factor) || factor <= 0) return null;
@@ -2185,8 +2152,6 @@ const appListRoute = async (c: DashboardContext) => {
     ]),
   );
   const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
-  // D43: the installed set IS the install state, and it is what the LIST is
-  // built from, not a post-filter.
   const installedIds = new Set(await apps.listInstalledBotIds(gate.scope.workspaceId));
   const rows = await appsListWithHealth(apps, gate.scope, installedIds);
   const month = quotaMonth(new Date());
@@ -2201,11 +2166,7 @@ const appListRoute = async (c: DashboardContext) => {
       .all<{ bot_id: string; total: number }>()
   ).results;
   const spend = new Map(spendRows.map((row) => [row.bot_id, Number(row.total)]));
-  // F1: an App's month state comes from the bots its CHAIN mounts — never from
-  // a same-id bot. No chain means `null`, which the SPA renders as the dash.
   const chains = await apps.listInstallChainBots(gate.scope.workspaceId);
-  // Every live installation this workspace bound, per App — one statement for
-  // the whole page, never a read per row.
   const boundInstallations = await apps.listBoundInstallationsByWorkspace(gate.scope.workspaceId);
   const [quota, rpPerCredit] = await Promise.all([
     readPlanMonthlyRp(
@@ -2214,25 +2175,11 @@ const appListRoute = async (c: DashboardContext) => {
       new Date(),
       deploymentModeOf(c.env.DEPLOYMENT_MODE),
     ),
-    // The rate the list's Credits cells divide by. An unreadable profile
-    // (a deployment whose `quota_profiles` is empty) omits it — never 0, never
-    // a fabricated rate — and the SPA falls back to the documented 1,000 RP,
-    // exactly as the App detail does. Logged, not swallowed: a list load is
-    // where operators first see the profile break.
     rpPerCreditRead(gate.db, gate.scope.workspaceId).catch((err) => {
       logSettingsFailure("api_quota_profile_list", gate.scope.workspaceId, err);
       return null;
     }),
   ]);
-  // The served factor counts only what the relay would RUN: a row whose bot
-  // stopped being available is skipped before any price applies, and an
-  // ARCHIVED row is skipped too, so folding either one's stored factor in would
-  // both misprice the chain and disclose the owner's current price. Recorded
-  // spend stays `used_rp` — that is history, not a price.
-  //
-  // A chain whose product no double holds serves `null` rather than an
-  // `Infinity`/`0`: every reader rejects those as a non-product, and refusing
-  // would fail the whole list for a state a legal write can create.
   const chainProducts = new Map<string, number | null>();
   for (const app of rows) {
     const chain = chains.get(app.id) ?? [];
@@ -2249,8 +2196,6 @@ const appListRoute = async (c: DashboardContext) => {
   return c.json({
     viewer: { login: gate.user.github_login, role: gate.scope.role },
     ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
-    // F10: an UNKNOWN ceiling is an explicit error state, not an omitted field
-    // that a UI could read as "no ceiling".
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     ...(quota.kind === "unknown" ? {} : { month_plan_rp: quota.kind === "unlimited" ? null : quota.rp }),
     apps: rows.map((app) => {
@@ -2260,10 +2205,7 @@ const appListRoute = async (c: DashboardContext) => {
         github_app_id: app.github_app_id,
         owned: app.workspace_id === gate.scope.workspaceId,
         installed: installedIds.has(app.id),
-        // The workspace's own installations of this App, live only.
         installations: boundInstallations.get(app.id) ?? [],
-        // The ordered chain: position is the array order, and each bot carries
-        // its own name, provider workspace, multiplier and this month's spend.
         chain: chain.map((bot) => ({
           position: bot.position,
           bot_id: bot.botId,
@@ -2279,17 +2221,12 @@ const appListRoute = async (c: DashboardContext) => {
           default_chain: bot.defaultChain,
           runtime: bot.runtime,
         })),
-        // `null` = no chain mounted, so nothing is metered. A number is the
-        // sum of this workspace's spend through the mounted bots.
         month:
           chain.length === 0
             ? null
             : {
                 used_rp: chain.reduce((total, bot) => total + (spend.get(bot.botId) ?? 0), 0),
                 owned: chain.every((bot) => bot.owned),
-                // The chain's factor, accumulated without an intermediate
-                // overflow (see `servedChainProduct`); `null` when no double
-                // holds the product of what the relay would run.
                 multiplier: chainProducts.get(app.id) ?? null,
               },
         bot_id: app.id,
@@ -2314,26 +2251,14 @@ const appListRoute = async (c: DashboardContext) => {
         },
       };
     }),
-    // F9: the chooser lists shared GitHub AppS, selected by `scope`.
     shared_apps: await apps.listSharedApps(gate.scope.workspaceId),
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
-    // The installed tab's pending-bind rows: every unbound physical
-    // installation of a SHARED App this workspace may install through. Pending
-    // is the ABSENCE of a bind, which is a different fact from install-state
-    // membership (D43); `can_bind` is the manager fact the bind route checks,
-    // stated by the server so the row never offers an action it cannot perform.
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
       canManageApp(gate.scope),
     ),
   });
 };
 
-/**
- * One ordered read of every bot this workspace may use (D6/D18): its own
- * first — own-before-shared, name case-insensitively inside each group, the
- * bot id as tie-break — plus the caller's month spend per bot, batched in
- * ONE aggregate statement so the read never fans out per row.
- */
 async function usableBotsRead(
   db: DashboardDb,
   workspaceId: string,
@@ -2342,7 +2267,6 @@ async function usableBotsRead(
 ): Promise<{
   workspace_id: string;
   plan_monthly_rp?: number | null;
-  /** The Credits rate, omitted when the operator profile is unreadable. */
   rp_per_credit?: number;
   bots: Array<Record<string, unknown>>;
 }> {
@@ -2362,7 +2286,6 @@ async function usableBotsRead(
   const spend = new Map(spendRows.map((row) => [row.bot_id, Number(row.total)]));
   const [quota, rpPerCredit] = await Promise.all([
     readPlanMonthlyRp(db, workspaceId, new Date(), mode),
-    // Same contract as the Apps list: an unreadable profile omits the rate.
     rpPerCreditRead(db, workspaceId).catch((err) => {
       logSettingsFailure("api_quota_profile_bots", workspaceId, err);
       return null;
@@ -2384,34 +2307,23 @@ async function usableBotsRead(
       scope: bot.scope,
       multiplier: bot.multiplier,
       month_used_rp: spend.get(bot.id) ?? 0,
-      // The ceiling that binds THIS viewer, not the plan's: an override for
-      // this workspace else the bot's default. The plan allowance is the
-      // separate, workspace-wide limit the payload states once.
       effective_ceiling: bot.effective_ceiling,
       archived: bot.archived_at !== null,
     })),
   };
 }
 
-/**
- * The consuming workspace's plan ceiling (D31): NULL when the plan is
- * unlimited, the deployment is self-hosted, or no profile row covers the
- * plan — every such case reads as "no ceiling", never as an error.
- */
 async function readPlanMonthlyRp(
   db: DashboardDb,
   workspaceId: string,
   now: Date,
   mode: DeploymentMode,
 ): Promise<{ kind: "ceiling"; rp: number } | { kind: "unlimited" } | { kind: "unknown" }> {
-  // F10: the resolver is deployment-aware (self-hosted has no plan), and a
-  // failed read reports "unknown" — never a fabricated unlimited allowance.
   if (mode !== "saas") return { kind: "unlimited" };
   try {
     const plan = await resolveWorkspacePlan(db, workspaceId, "saas");
     if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
     const monthlyRp = (await resolveWorkspaceMonthlyQuota(db, workspaceId, plan.id, now)).monthlyRp;
-    // A NULL quota row is the profile's own "no ceiling" spelling.
     return monthlyRp === null ? { kind: "unlimited" } : { kind: "ceiling", rp: monthlyRp };
   } catch {
     return { kind: "unknown" };
@@ -2432,12 +2344,6 @@ const usableBotsRoute = async (c: DashboardContext) => {
   );
 };
 
-/**
- * Create ONE standalone bot in the calling workspace (no GitHub App behind it,
- * which is the point: a workspace can own a bot without an App). Owner/admin
- * only — the same manager gate the bot write faces apply. The id is a UUID, so
- * it can never collide with a numeric GitHub App id at the route boundary.
- */
 const botCreateRoute = async (c: DashboardContext): Promise<Response> => {
   const gate = await requireMember(c);
   if (!gate.ok) return gate.response;
@@ -2514,7 +2420,6 @@ export type BotRouteRow = {
   github_avatar_url: null;
   github_metadata_synced_at: null;
   review_enabled: null;
-  /** Archived: configuration writes are refused until it is restored. */
   archived: boolean;
 };
 
@@ -2547,7 +2452,6 @@ type AppSettingsGate =
       ok: true;
       session: SessionPayload;
       db: DashboardDb;
-      /** The bot row with payload placeholders — never App-sourced fields. */
       app: BotRouteRow;
       target: ReviewTargetRow | null;
       targets_many: boolean;
@@ -2559,11 +2463,6 @@ type AppSettingsGate =
 async function requireAppVisible(c: DashboardContext): Promise<AppSettingsGate> {
   const member = await requireMember(c);
   if (!member.ok) return member;
-  // Bot-configuration routes address the BOT by `review_bots.id` (`:botId`):
-  // an all-digits segment never reaches the query (the store refuses it —
-  // F1), so the two id spaces cannot be confused. Authorization is the bot's
-  // own workspace/scope; the row the payload composes is bot-shaped — no App
-  // field comes through a same-id join (F2).
   const bot = await createReviewBotsStore(member.db).getScopedBotById(
     c.req.param("botId") ?? "",
     member.scope.workspaceId,
@@ -2583,14 +2482,6 @@ async function requireAppVisible(c: DashboardContext): Promise<AppSettingsGate> 
   };
 }
 
-/**
- * The App detail's settings face — the same contract as the pre-split
- * `/api/apps/:appId/settings`: resolution by numeric GitHub App id, REAL App
- * fields (the bot route's null placeholders stay on the bot routes), the
- * App's own installations and pending binds, and the bot-scoped sections
- * keyed by the SAME id (the ids are equal this release — D34 keeps them
- * independent, so nothing here joins App onto bot).
- */
 const appDetailSettingsRoute = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -2602,24 +2493,13 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
   const target = live.length === 1 ? live[0]! : null;
   const targetsMany = live.length > 1;
   const blockedReason = blockedReasonFor(appRow, member.scope.workspaceId);
-  // Who is asking, from TWO independent facts: does this workspace OWN the App
-  // (creator data: App-wide activity, credentials, creation operations), and is
-  // the caller a manager (the installer operations it may perform). An installer
-  // manager is not a creator and must not be served the creator's projection.
   const owned = appRow.workspace_id === member.scope.workspaceId;
   const manages = canManageApp(member.scope);
   try {
     c.header("Cache-Control", "private, no-store");
     const defaults = await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId);
-    // Both facts hold for EVERY viewer, so they precede the role split: the SPA
-    // chooses the face before it learns whether this member manages.
     const [relation, rpPerCredit] = await Promise.all([
-      // The scoped read already admitted this viewer, so the live target it
-      // found is this workspace's use relation — no second query for it.
       viewerRelationRead(member.db, appRow, member.scope.workspaceId, live.length > 0),
-      // Operator quota data may be absent (a deployment whose `quota_profiles`
-      // is empty); the App detail must still open. The payload then carries no
-      // rate and the SPA charges the documented 1 Credit = 1,000 RP.
       rpPerCreditRead(member.db, member.scope.workspaceId).catch((err) => {
         logSettingsFailure("api_quota_profile", appRow.id, err);
         return null;
@@ -2627,11 +2507,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
     ]);
     const viewerRelation = relation.relation;
     const chainCapability = chainCapabilityOf(member.scope, relation.installed);
-    // A manager who does NOT own the App is an installer: it may bind, reorder
-    // and manage its own install state, but the creator's projection — the
-    // App-wide activity stamp, the metadata sync state, the delivery summary and
-    // the creation operations — belongs to the owning workspace and is withheld
-    // below. Hiding the creator tabs is a rendering choice; this is the read.
     const creator = owned;
     if (!manages) {
       return c.json({
@@ -2644,8 +2519,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
         installations: await installationsVisibleTo(store, appRow, member.scope.workspaceId),
-        // F3: the chain is a READ of the workspace's install state, visible to
-        // every member — it is what the App mounts, not a credential.
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
         app: {
           github_app_id: appRow.github_app_id,
@@ -2667,9 +2540,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         },
       });
     }
-    // No target holds an installation id (the pre-split route already served
-    // `installation: null` here), so the bound row stays unresolved until
-    // install-state-chain owns the binding read.
     const binding = null;
     if (blockedReason !== null) {
       const effective = target === null ? null : effectiveTargetSettings(target, defaults);
@@ -2715,9 +2585,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
           github_visibility: appRow.github_visibility ?? null,
         },
         installation: binding,
-        // F3: a blocked manager still sees the chain it holds — rows whose bot
-        // is no longer shared render as skipped, not as an absent chain. The
-        // installations are what tells "nothing bound yet" from that.
         installations: await installationsVisibleTo(store, appRow, member.scope.workspaceId),
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
       });
@@ -2726,10 +2593,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
     const checkGate = effective === null ? null : checkGateOf(effective);
     const defaultReviewLevel = target === null ? null : (await readDefaultReviewLevel(member.db)).value;
     const officialWorkspaceId = await readOfficialWorkspaceId(member.db);
-    // The target-owned review slice is the CREATOR's App-level policy. An
-    // installer manager reads its own repository policy on the target page; its
-    // App payload states the mount, the roster and the blocked state only, so
-    // `target_id` is absent rather than naming a policy this face cannot show.
     const targetOwned =
       !creator || target === null
         ? { app: {}, top: {} }
@@ -2751,16 +2614,8 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
     if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
       return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
     }
-    // F11: the App face is App-scoped. Nothing here reads a BOT through an
-    // equal id — the split keeps them independent, so a same-id bot's keys,
-    // chains, providers or sandbox would be a different entity's data.
-    // The bot-owned sections therefore stay empty on the App payload; the
-    // bot's configuration lives only on `/bots/:botId`.
     const catalog = await providerCatalog();
     const appInstallations = await installationsVisibleTo(store, appRow, member.scope.workspaceId);
-    // The delivery summary is the App's own activity, read for the creator's
-    // tab. An installer reads its own chain and roster; it is not served the
-    // consuming workspace's view of another workspace's App log.
     const appDelivery = creator ? await store.deliverySummary(appRow.id, member.scope.workspaceId) : null;
     const sections = {
       installations: [] as Array<unknown>,
@@ -2804,12 +2659,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         github_app_id: appRow.github_app_id,
         status: appRow.status,
         created_by: appRow.created_by,
-        // F11: no same-id bot read — sandbox_image_id is the BOT's column. The
-        // App payload omits it; the bot page is where it is configured.
-        //
-        // The webhook stamp and the metadata sync stamp are the App's OWN
-        // activity, updated by App id for every installing workspace at once.
-        // They belong to the creator's face; an installer is not served them.
         ...(creator
           ? {
               last_webhook_at: appRow.last_webhook_at ?? null,
@@ -2828,19 +2677,10 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         ...targetOwned.app,
       },
       installation: binding,
-      // F4/D47: the pending-bind hint is a SHARED-App fact. The bind route and
-      // its OAuth callback both refuse an owned App, so a hint for one would
-      // offer an action that always 404s. A non-manager still sees the rows —
-      // they name what GitHub reported — but `can_bind: false` withholds the
-      // action the route would refuse.
       pending_installations:
         appRow.scope === "shared"
           ? await store.listPendingInstallations(appRow.id, canManageApp(member.scope))
           : [],
-      // F7: the bots this App's chain actually mounts in THIS workspace — the
-      // only App-to-bot relation that exists — in position order, each with its
-      // own facts and this month's spend. One statement, no fan-out; the spend
-      // aggregate is the same single query the Apps page reads.
       chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
       blocked: false,
       blocked_reason: null,
@@ -2888,11 +2728,6 @@ function settingsFailureNotice(err: unknown): string {
     : "The dashboard database rejected the change — nothing was stored. You can resubmit.";
 }
 
-/**
- * A store refusal as a response. The routes already answer 409 for a bot that
- * was archived when the request arrived; `BotArchivedError` is the same answer
- * for one archived between that check and the store's guarded write.
- */
 function settingsStoreFailure(c: DashboardContext, landing: string | null, err: unknown): Response {
   if (err instanceof BotArchivedError) return botArchivedResponse(c);
   return settingsPostResponse(c, landing, settingsFailureNotice(err), 500);
@@ -2906,7 +2741,6 @@ function repositoryLandingPath(gate: { target: ReviewTargetRow | null }): string
   return gate.target === null ? null : `${REPOS_LIST_REDIRECT}/${gate.target.id}`;
 }
 
-/** F12: the authority a bot-configuration write carries into the store. */
 function botWriteAuthority(gate: { app: { id: string }; scope: WorkspaceScope }): BotWriteAuthority {
   return { botId: gate.app.id, workspaceId: gate.scope.workspaceId, role: gate.scope.role };
 }
@@ -3226,11 +3060,6 @@ async function refreshGithubMetadata(
   }
 }
 
-/**
- * The App-wide read sections. A workspace that does not own the App (a shared
- * bot's consumer) gets none of the App's installations, keys, chains or custom
- * providers, and a delivery summary limited to its own target repositories.
- */
 async function botScopedSections(
   db: DashboardDb,
   app: BotRouteRow,
@@ -3239,13 +3068,7 @@ async function botScopedSections(
 ) {
   const apps = createReviewBotsStore(db);
   const store = createAppConfigStore(db, encryptionKey);
-  // Ownership alone is not enough: a plain member of the bot's own workspace
-  // reads the consumer face, so they must not receive its keys, seats, named
-  // chains or custom providers either.
   const owner = canWriteBotScope(app, scope) && canManageApp(scope);
-  // The mount list is EMPTY on the bot face: physical
-  // github_app_installations are App-side state a bot payload never sources
-  // through a same-id join (D44).
   const emptyInstallations: Awaited<ReturnType<typeof apps.listInstallations>> = [];
   const [installations, deliverySummary, maskedKeys, modelChain, modelChainSeats, modelChains, customProviders, customKeys] =
     owner
@@ -3322,20 +3145,12 @@ const appSettingsRoute = async (c: DashboardContext) => {
   const gate = await requireAppVisible(c);
   if (!gate.ok) return gate.response;
   const apps = createReviewBotsStore(gate.db);
-  // No App metadata refresh here: the refresh writes github_apps columns
-  // through credentials a bot route never resolves (F2). The refresh lives
-  // on the App route /api/apps/:appId/refresh-metadata.
   const app = gate.app;
   const blockedReason = blockedReasonFor(app, gate.scope.workspaceId);
   const target = gate.target;
   try {
     c.header("Cache-Control", "private, no-store");
-    // Inside the try, like every other settings read: the route's catch is the
-    // only guard that logs `api_render` and answers the controlled 500.
     const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
-    // Holds for EVERY viewer, so it precedes the role split. A bot route admits
-    // by ownership or by a target on the bot, so those are the two reach facts
-    // this payload has — the same decision the App route applies to its own.
     const viewerRelation = viewerRelationOf(
       app.workspace_id === gate.scope.workspaceId,
       target !== null || gate.targets_many,
@@ -3343,8 +3158,6 @@ const appSettingsRoute = async (c: DashboardContext) => {
     if (!canManageApp(gate.scope)) {
       return c.json({
         can_manage: false,
-        // A bot route serves no App chain: the chain write resolves an App
-        // installation row, which this face never has.
         can_edit_chain: false,
         workspace_id: gate.scope.workspaceId,
         viewer_relation: viewerRelation,
@@ -3371,8 +3184,6 @@ const appSettingsRoute = async (c: DashboardContext) => {
         },
       });
     }
-    // App-sourced keys are null placeholders on a bot route (F2): visibility
-    // and the mount list resolve with install-state-chain.
     const githubVisibility = null;
     const installationPayload = null;
     if (blockedReason !== null) {
@@ -3501,8 +3312,6 @@ const appBotRoute = async (c: DashboardContext) => {
     member.scope.workspaceId,
   );
   if (!bot) return c.json({ error: "unknown app" }, 404);
-  // `scope` and `sandbox_image_id` in the payload mean the BOT's own columns;
-  // every App-sourced key is a null placeholder (F2).
   const app = botRouteRow(bot);
   if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
     return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
@@ -3523,9 +3332,6 @@ const appBotRoute = async (c: DashboardContext) => {
       )
       .bind(member.scope.workspaceId, bot.id, month.startIso, month.endIso)
       .first<{ total: number }>(),
-    // F6: the chain rows, joined to the App's numeric id + display name — the
-    // values the App detail route resolves. Empty until install-state-chain's
-    // writers land, which is an honest "not mounted" answer.
     member.db
       .prepare(
         `SELECT DISTINCT m.github_app_id FROM app_install_bots m
@@ -3540,23 +3346,15 @@ const appBotRoute = async (c: DashboardContext) => {
       new Date(),
       deploymentModeOf(c.env.DEPLOYMENT_MODE),
     ),
-    // F4: the capability summary reads the DEFAULT chain without owner
-    // authority — no keys, no named chains, nothing secret.
     apps.readDefaultChainSummary(bot.id),
-    // The owner's price exceptions; omitted for every other viewer.
     member.scope.workspaceId === bot.workspace_id && canManageApp(member.scope)
       ? apps.listBotQuotaOverrides(bot.id)
       : Promise.resolve([]),
-    // The same rate the App routes serve: absent when the operator profile is
-    // unreadable, so the SPA's ADR fallback decides.
     rpPerCreditRead(member.db, member.scope.workspaceId).catch((err) => {
       logSettingsFailure("api_quota_profile_bot", bot.id, err);
       return null;
     }),
     readOfficialWorkspaceId(member.db),
-    // THIS workspace's ceiling exception over the bot default — the same
-    // resolution the chain row applies, scoped so no other workspace's
-    // negotiated ceiling reaches this payload.
     member.db
       .prepare(`SELECT monthly_rp FROM bot_quota_overrides WHERE bot_id = ? AND workspace_id = ?`)
       .bind(bot.id, member.scope.workspaceId)
@@ -3565,24 +3363,15 @@ const appBotRoute = async (c: DashboardContext) => {
   const mountIdentities = await apps.listAppIdentities(
     mountRows.results.map((row) => row.github_app_id),
   );
-  // F5: ownership (whose bot it is) is separate from publication scope (who
-  // may use it) and from this viewer's manage permission.
   const owned = bot.workspace_id === member.scope.workspaceId;
   const canManage = owned && canManageApp(member.scope);
   return c.json({
     can_manage: canManage,
     owned,
-    // Archived is a state fact for every viewer; only the owner may flip it.
     archived: bot.archived_at !== null,
-    // The owner's exception layer, read only for the owner: a consumer never sees
-    // another workspace's negotiated ceiling.
     ...(canManage ? { quota_overrides: overrides } : {}),
-    // The share switch only exists on the official workspace, and only its
-    // managers can reach it — a consumer needs no such fact.
     ...(canManage ? { official_workspace: officialWorkspaceId === bot.workspace_id } : {}),
     ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
-    // F10: the top-level flag every consumer branches on. An unknown ceiling is
-    // an ERROR state — never "no ceiling".
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     app: {
       github_app_id: app.github_app_id,
@@ -3594,9 +3383,6 @@ const appBotRoute = async (c: DashboardContext) => {
       shared_at: bot.shared_at,
       sandbox_image_id: app.sandbox_image_id,
       multiplier: bot.multiplier,
-      // The bot's own ceiling is the OWNER's pricing. A consumer and a plain
-      // member read the ceiling the relay enforces on them — `overview.
-      // effective_ceiling` — and never the owner's raw default behind it.
       ...(canManage ? { monthly_rp: bot.monthly_rp } : {}),
       last_webhook_at: app.last_webhook_at ?? null,
       github_name: app.github_name ?? null,
@@ -3611,8 +3397,6 @@ const appBotRoute = async (c: DashboardContext) => {
       month_used_rp: Number(spendRow?.total ?? 0),
       plan_quota: quota.kind,
       plan_monthly_rp: quota.kind === "ceiling" ? quota.rp : null,
-      // The ceiling the relay actually enforces on THIS workspace: its
-      // override when one exists, else the bot's own default.
       effective_ceiling: overrideRow === null ? bot.monthly_rp : overrideRow.monthly_rp,
       default_chain: defaultChain,
       mounted_apps: mountIdentities.map((row) => ({
@@ -3636,14 +3420,6 @@ const SCOPE_SWITCH_COPY: Record<
   bot: { notFound: "bot not found", outsideOfficial: "bot is outside the official workspace" },
 };
 
-/**
- * One share-switch route. `kind` decides WHICH resolution, column and audit
- * action the write uses: the App switch resolves `:appId` as the numeric
- * GitHub App id and writes `github_apps.scope`; the bot switch resolves
- * `:botId` as the `review_bots.id` string and writes `review_bots.scope`.
- * The two id spaces cannot resolve on the wrong route, so a bot id and an
- * App id can never be confused.
- */
 function scopeSwitchRoute(kind: ScopeSwitchKind) {
   return async (c: DashboardContext): Promise<Response> => {
     const gate = await requireMember(c);
@@ -3688,8 +3464,6 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
         : await setReviewBotScope(gate.db, {
             botId: entity.id,
             ...args,
-            // F12: the store itself re-checks ownership and the owner/admin
-            // authority, so a caller that bypasses this route cannot write.
             authority: { workspaceId: gate.scope.workspaceId, role: gate.scope.role },
           });
     if (outcome.outcome === "bot_not_found") return c.json({ error: copy.notFound }, 404);
@@ -3705,13 +3479,6 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
   };
 }
 
-/**
- * The per-workspace ceiling writer (F8). Owner-only, one workspace at a time,
- * `monthlyRp: null` clears the override back to the bot's default.
- *
- * This is the writer `bot_quota_overrides` was missing: `selectReviewBot` reads
- * the table, and until now nothing in the product could populate it.
- */
 const botQuotaOverrideRoute = async (c: DashboardContext): Promise<Response> => {
   const gate = await requireMember(c);
   if (!gate.ok) return gate.response;
@@ -3780,15 +3547,6 @@ const BOT_FACE_WRITE_COPY: Record<
   },
 };
 
-/**
- * One bot face-write route (profile | pricing | archive). Member gate here, the
- * manager gate and the store's own ownership+role re-check inside, so a caller
- * that bypasses this route cannot write another workspace's bot.
- *
- * An omitted field is NOT passed to the store, so the UPDATE leaves that column
- * alone: a partial write cannot overwrite a value another manager set between
- * this route's read and the write.
- */
 function botFaceWriteRoute(kind: BotFaceWriteKind) {
   return async (c: DashboardContext): Promise<Response> => {
     const gate = await requireMember(c);
@@ -3824,10 +3582,6 @@ function botFaceWriteRoute(kind: BotFaceWriteKind) {
         now,
       });
     } else if (kind === "pricing") {
-      // Each field is independently optional: omitted = untouched, and only
-      // the columns the store defines as nullable accept an explicit null.
-      // The page omits `multiplier` while unshared, so a ceiling-only save
-      // must pass the shape gate and leave the stored multiplier alone.
       const rawMultiplier = body.multiplier;
       if (rawMultiplier !== undefined && !isBotMultiplier(rawMultiplier)) return invalid();
       const rawMonthly = body.monthly_rp;
@@ -3939,8 +3693,6 @@ const appDeliveriesRoute = async (c: DashboardContext) => {
 };
 
 const appRefreshMetadataRoute = async (c: DashboardContext): Promise<Response> => {
-  // App-side operation (the metadata lives on github_apps): resolves the App
-  // by its numeric GitHub App id — not the bot gate, which reads :botId.
   const member = await requireMember(c);
   if (!member.ok) return member.response;
   const apps = createReviewBotsStore(member.db);
@@ -4300,12 +4052,6 @@ function botReadOnlyResponse(c: DashboardContext): Response {
   return c.json({ key: "settings.error.botReadOnly", message: t("en", "settings.error.botReadOnly") }, 403);
 }
 
-/**
- * The editor's own gate: the model options, provider declarations, preview and
- * key-usage probes read the bot OWNER's configuration — provider ids, live
- * keys, endpoint URLs. A manager of a workspace that merely CONSUMES the bot
- * never reads them; the narrow `/bot` summary is the consumer's face.
- */
 function requireBotEditor(
   c: DashboardContext,
   gate: { app: BotRouteRow; scope: WorkspaceScope },
@@ -4313,7 +4059,6 @@ function requireBotEditor(
   return canWriteBotScope(gate.app, gate.scope) ? null : botReadOnlyResponse(c);
 }
 
-/** Archive is a lock, not a deletion: every configuration write refuses until it is restored. */
 function botArchivedResponse(c: DashboardContext): Response {
   return c.json({ key: "settings.error.botArchived", message: t("en", "settings.error.botArchived") }, 409);
 }
@@ -4326,7 +4071,6 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
   if (BOT_SCOPED_SETTINGS_OPS.has(op) && !canWriteBotScope(gate.app, gate.scope)) {
     return botReadOnlyResponse(c);
   }
-  // Archive is a lock: no legacy configuration op writes an archived bot.
   if (BOT_SCOPED_SETTINGS_OPS.has(op) && gate.app.archived) return botArchivedResponse(c);
   const store = createAppConfigStore(gate.db, c.env.DASHBOARD_ENCRYPTION_KEY);
   if (op === "add-key") {
@@ -4897,8 +4641,6 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.runtimeHarnessUnknown);
     }
     try {
-      // `setSandboxImage` carries `archived_at IS NULL`, so a bot archived since
-      // the route's own check changed zero rows — report that, never success.
       if (!(await createReviewBotsStore(gate.db).setSandboxImage(gate.app.id, image.id))) {
         return botArchivedResponse(c);
       }
@@ -5094,11 +4836,6 @@ async function requireTargetManagerJson(
   };
 }
 
-/**
- * The installation rows a workspace may walk for one App. A shared App (or any
- * App the caller's workspace does not own) is installed on other customers'
- * accounts too, so only the rows bound to the caller's workspace count.
- */
 function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
@@ -5111,19 +4848,6 @@ function installationsVisibleTo(
 
 export type ViewerRelation = "both" | "created" | "installed";
 
-/**
- * Which of the two App faces a reader came for, resolved from facts that hold
- * for every member — never from the role, because the SPA picks the face before
- * it knows whether the viewer manages. `both` = this workspace owns the App and
- * also reaches it another way, `created` = it owns the App and reaches it no
- * other way, `installed` = it does not own it but reaches it through install
- * state or a live target.
- *
- * The relation selects the FACE; whether an `app_installations` row exists is a
- * separate fact — the list payload reports it as `installed`, and the detail
- * uses it for {@link AppDetailChainCapability.can_edit_chain}, because that is
- * the row the chain write demands.
- */
 async function viewerRelationRead(
   db: DashboardDb,
   app: Pick<GithubAppRow, "id" | "workspace_id">,
@@ -5138,35 +4862,17 @@ async function viewerRelationRead(
   return { relation: viewerRelationOf(app.workspace_id === workspaceId, installed || hasLiveTarget), installed };
 }
 
-/**
- * The chain-edit capability the installed face renders from. It is the server's
- * own answer to "would `PATCH /api/apps/:appId/chain` write?" — an actual
- * `app_installations` row for this workspace (the store's `not_installer` check)
- * AND an owner/admin role (the route's `can_manage`). `viewer_relation` is NOT
- * enough: a target-only viewer reads `installed` with no install row at all.
- */
 type AppDetailChainCapability = { can_edit_chain: boolean };
 
 function chainCapabilityOf(scope: WorkspaceScope, installed: boolean): AppDetailChainCapability {
   return { can_edit_chain: installed && canManageApp(scope) };
 }
 
-/**
- * The decision itself, so both settings routes answer it from the reach facts
- * each one can actually read — the App route its install state and targets, the
- * bot route its targets — instead of one joining the other's id space (F2).
- */
 function viewerRelationOf(owned: boolean, reachedOtherwise: boolean): ViewerRelation {
   if (!owned) return "installed";
   return reachedOtherwise ? "both" : "created";
 }
 
-/**
- * The profile in force's credit denominator — the same reader the workspace
- * credit block uses, so the two faces cannot disagree on what a credit costs.
- * Throws on an empty `quota_profiles` table, exactly as that reader does; the
- * detail route catches that at its own call site.
- */
 async function rpPerCreditRead(db: DashboardDb, workspaceId: string): Promise<number> {
   const now = new Date();
   const profile = await resolveWorkspaceQuotaProfile(db, workspaceId, quotaMonth(now).month, now.toISOString());
@@ -5189,26 +4895,12 @@ export type AppChainEntry = {
   available: boolean;
   multiplier: number;
   month_used_rp: number;
-  /**
-   * The ceiling the relay enforces for the VIEWER's workspace: its
-   * `bot_quota_overrides` row when one exists, else the bot's own default.
-   */
   effective_monthly_rp: number | null;
-  /** The bot is archived: mounted and listed, never selected by the relay. */
   archived: boolean;
-  /** The bot's DEFAULT model chain selector; `null` = none configured or not visible here. */
   default_chain: string | null;
-  /** The bot's runtime harness id; `null` under the same rule. */
   runtime: string | null;
 };
 
-/**
- * This workspace's ordered chain on one App, each bot with its own facts and
- * this month's spend. Two statements for the whole chain — the rows and the
- * spend aggregate — never a query per bot. Positions are the stored ones, so a
- * gap (a bot the owner stopped sharing, until the editor removes it) stays
- * visible rather than closing up.
- */
 async function appChainRead(
   db: DashboardDb,
   appId: string,
@@ -5256,12 +4948,6 @@ type BindStatePayload = {
   login: string;
   workspaceId: string;
   botId: string;
-  /**
-   * The numeric GitHub App id the App row carried when the state was signed.
-   * The callback compares it against the row it resolves, so a state minted for
-   * one App can never bind an installation of another whose local id was
-   * reused.
-   */
   githubAppId: number;
   installationId: number;
   returnTo: string;
@@ -5302,22 +4988,6 @@ async function readBindState(
   return payload as BindStatePayload;
 }
 
-/**
- * Start binding one pending installation of a shared App to the caller's
- * workspace. Nothing is written here: the caller is sent through a GitHub
- * OAuth step-up (`read:org`), and the callback binds only after the user's own
- * token proves they administer the installation's account.
- */
-/**
- * Replace one install's chain. The editor and the code that reads the order ship
- * together: `selectReviewBot` walks `position`, and this route is the only thing
- * that writes it. Positions come out contiguous from 1 because the store clears
- * and re-inserts in ONE batch — a reorder never leaves a hole a reader could
- * mistake for an available slot.
- *
- * Gated on `can_manage` AND on the store's own installer check: the chain belongs
- * to the workspace whose `app_installations` row it is.
- */
 const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -5331,10 +5001,6 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
     return c.json({ error: "botIds names a bot twice" }, 400);
   }
   const apps = createReviewBotsStore(member.db);
-  // The URL segment is the NUMERIC GitHub App id, exactly as the detail GET and
-  // the SPA address it. `app_installations.github_app_id` holds the internal
-  // `github_apps.id`, so the segment must be resolved here — passing it straight
-  // through made every legitimate reorder answer 404.
   const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
   if (!app) return c.json({ error: "unknown app" }, 404);
   const outcome = await apps.replaceInstallChain({
@@ -5352,23 +5018,9 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
       400,
     );
   }
-  // Re-read the chain, not the whole page: the editor renders what the relay
-  // will actually walk.
   return c.json({ chain: await appChainRead(member.db, app.id, member.scope.workspaceId) });
 };
 
-/**
- * THE bind admission, shared by the OAuth start and its callback. Both must
- * answer it from the SAME facts, because the callback runs after a third-party
- * round trip: anything the start route admitted may have changed, and anything
- * it checked must be checked again rather than assumed.
- *
- * The caller has already resolved a LIVE SHARED App by identity — the
- * relation-free resolver, since the installation being bound is what creates
- * the caller's relation. Here: the installation must still be live, unbound or
- * bound to THIS workspace (the first-binder guard), and in this workspace's
- * pending list (which is itself "shared App, unbound, this workspace").
- */
 async function bindAdmission(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppTenantRow, "id">,
@@ -5381,9 +5033,6 @@ async function bindAdmission(
   if (binding === null || binding.removed_at !== null) return { kind: "unknown_installation" };
   if (binding.bound_workspace_id === workspaceId) return { kind: "bound" };
   if (binding.bound_workspace_id !== null) return { kind: "bound_elsewhere" };
-  // The pending list applies `APP_BINDABLE_SQL` itself, so "in this workspace's
-  // pending list" is exactly "the App is live, shared and bindable right now" —
-  // the same predicate `bindInstallation`'s own UPDATE re-checks at the write.
   const pending = await apps.listPendingInstallations(app.id, true);
   return pending.some((row) => row.installation_id === installationId)
     ? { kind: "pending" }
@@ -5401,10 +5050,6 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
     return c.json({ error: "installationId required" }, 400);
   }
   const githubAppId = parseGithubAppId(c.req.param("appId") ?? "");
-  // The ROLE first: a member must never learn whether an App it cannot bind
-  // exists. The lookup below is also scoped to what a bind may act on, so the
-  // four "no" answers — missing, retired, foreign-unshared, not bindable — are
-  // one opaque 404 rather than four distinguishable ones.
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
   const app = githubAppId === null ? null : await apps.getBindableAppByGithubId(githubAppId);
   if (app === null) return c.json({ error: "unknown app" }, 404);
@@ -5412,9 +5057,6 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   if (admission.kind === "bound") {
     return c.json({ botId: app.id, installationId, bound: true });
   }
-  // One answer for "not bindable by you" — bound elsewhere, removed, or never
-  // pending. Distinguishing them would let a member probe which installations of
-  // a shared App exist.
   if (admission.kind !== "pending") return c.json({ error: "unknown app" }, 404);
   const secrets = dashboardSecrets(c.env);
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
@@ -5427,10 +5069,6 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
     botId: app.id,
     githubAppId: app.github_app_id,
     installationId,
-    // A successful bind lands on the App's INSTALLED face — the mount whose new
-    // chain the bind just created. The legacy `?tab=bots` spelling resolves to
-    // the creator settings tab, which shows neither the chain nor the install
-    // state the caller just finished binding.
     returnTo: `/dashboard/${encodeURIComponent(workspaceRef)}/apps/${app.github_app_id}?from=installed`,
     exp: Math.floor(Date.now() / 1000) + BIND_STATE_MAX_AGE_SEC,
   };
@@ -5445,13 +5083,6 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   });
 };
 
-/**
- * The OAuth callback half of the bind: the state must be this session's own
- * bind cookie, the GitHub user must be the signed-in user and still a manager
- * of the workspace, and their token must show they administer the account the
- * installation is installed on (the user themself, or an org they are an
- * active admin of). Only then is the installation bound to the workspace.
- */
 async function completeInstallationBind(
   c: DashboardContext,
   secrets: NonNullable<ReturnType<typeof dashboardSecrets>>,
@@ -5482,19 +5113,12 @@ async function completeInstallationBind(
   }
   const db = dashboardD1(c.env);
   if (!db) return c.text("dashboard storage is not configured", 500);
-  // The role read ALSO carries the actor's `users.id`, which the bind's own
-  // statement re-checks: the round trip below can demote or remove them, and
-  // the same manager must still be one when the row is written.
   const manager = async () => {
     const access = await getWorkspaceAccessById(db, state.workspaceId, session.login);
     return access !== null && access.user !== null && canManageRole(access.role) ? access.user.id : null;
   };
   if ((await manager()) === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   const apps = createReviewBotsStore(db);
-  // The signed state names the App and the installation the start route
-  // admitted. The relation-free resolver is the ONLY correct one here: a first
-  // bind is what creates the caller's relation, so a scoped lookup answered
-  // `unknown_app` for exactly the case the start route had just admitted.
   const app = await apps.getLiveSharedAppById(state.botId);
   if (app === null || app.github_app_id !== state.githubAppId) {
     return fail("common.oauth.bindUnavailable", 404, "unknown_app");
@@ -5528,13 +5152,7 @@ async function completeInstallationBind(
   if (actorUserId === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId);
   if (outcome === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
-  // The role was proven twice above, but the batch proves it a third time inside
-  // the statement that writes: a demotion in the last few instructions refuses
-  // here rather than binding an installation a member may no longer claim.
   if (outcome === "not_manager") return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
-  // `app_unavailable` is the App losing its live/shared state during the OAuth
-  // round trip: the write's own predicate refused it. The caller learns the same
-  // `unknown app` the start route answers, never that an App existed.
   if (outcome === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unbindable");
   if (outcome === "unknown") return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
   return c.redirect(state.returnTo, 302);
@@ -5771,8 +5389,6 @@ const targetListRoute = async (c: DashboardContext): Promise<Response> => {
   const gate = await requireMember(c);
   if (!gate.ok) return gate.response;
   const targets = await createTargetsStore(gate.db).listLiveWithApp(gate.scope.workspaceId);
-  // The defaults ride the list statement (one statement per target row join),
-  // so this face stays inside its three-read budget.
   const defaults = workspaceDefaultsOfListRow(targets[0]);
   const rows: TargetListRow[] = targets.map((target) => ({
     target_id: target.id,
@@ -5922,10 +5538,6 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (repoIds.length > 0) {
     return c.json({ error: "repository_not_installed", repo_ids: [...new Set(repoIds)] }, 400);
   }
-  // The plan is asked once for the whole request: N targets on one App share
-  // one verdict. `chainNeedsSharedBot` is the relay's own condition — a chain
-  // that mounts an own bot is admitted on ownership there and never reads the
-  // plan — so this refuses exactly the creations the next delivery would.
   const botScope = (await apps.chainNeedsSharedBot(app.id, member.scope.workspaceId)) ? "shared" : "own";
   const verdict = await checkEntitlement({
     db: member.db,
@@ -6184,12 +5796,7 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
   if (current !== null && !current.checkPassVerdictsReadable) {
     return c.json({ error: "review_gate_unreadable" }, 400);
   }
-  // The admission pair is answered by the DEFAULTS while the target inherits,
-  // so a save that leaves it inheriting must not write the row's copies.
   const inheriting = (follow ?? target.follow_workspace_defaults) === 1;
-  // Only a transition from inheriting to own-columns snapshots unnamed values;
-  // an already-detached target writes an admission column only when the patch
-  // names it, so a concurrent admission save is never reverted by a policy save.
   const detaching = target.follow_workspace_defaults === 1 && follow === 0;
   const config: TargetReviewConfig = {
     triggerMode: follow === 1 ? undefined : patch.triggerMode,
@@ -6205,10 +5812,6 @@ const targetSettingsWriteRoute = async (c: DashboardContext): Promise<Response> 
     if (config.level === undefined) config.level = current.level;
     config.checkMinScore ??= current.checkMinScore;
     config.checkPassVerdicts ??= current.checkPassVerdicts;
-    // Dropping inheritance must keep the target on the admission values it is
-    // running with right now; the row's copies may be stale overrides. The
-    // pause rides the same UPDATE as `follow`, so no read can see follow = 0
-    // beside the row's old pause.
     config.reviewDrafts ??= current.reviewDrafts;
     config.reviewEnabled ??= current.reviewEnabled;
   }
@@ -6388,11 +5991,6 @@ dashboardApp.put(
   workspaceOnly(workspaceCheckMinScoreWriteRoute),
 );
 
-/**
- * The bot-configuration paths the split deleted (task 4): they answer 404 —
- * deleted, never aliased — while every other unmatched POST keeps the
- * placeholder answer the SPA's form fallbacks rely on.
- */
 const DELETED_BOT_CONFIG_PATH =
   /^\/[^/]+\/(?:api\/apps\/[^/]+\/(?:settings|models|keys\/(?:verify|usage)|provider-models\/preview|bot(?:\/scope)?)|apps\/[^/]+\/settings(?:\/key\/delete)?)\/?$/;
 

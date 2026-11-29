@@ -60,14 +60,6 @@ export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<Quo
   ]);
   const profiles = decodeQuotaProfiles((profileResult?.results ?? []) as QuotaProfileListRow[]);
   const plans = (planResult?.results ?? []) as QuotaPlan[];
-  // An empty table is a fresh deployment, not a read failure: the operator
-  // needs the form to publish the first version, so nothing here throws.
-  //
-  // The marker names the version a workspace with NO binding gets, which under
-  // D13 is the profile in force at this instant — not the one covering the
-  // month's 1st. A bound workspace may sit on an older version; that is the
-  // point of the binding, and the list says so with `current` naming only the
-  // unbound answer.
   const judging = profiles.length === 0 ? null : pickQuotaProfile(profiles, now.toISOString());
   const versions = profiles.map((profile: QuotaProfileVersion, index) => ({
     id: profile.id,
@@ -262,7 +254,6 @@ function utcDate(date: string): string | null {
   return at.toISOString().slice(0, 10) === date ? iso : null;
 }
 
-/** A positive whole number no larger than `max` — the shared domain's own test. */
 function positiveIntWithin(value: unknown, max: number): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
 }
@@ -346,9 +337,6 @@ export function parseQuotaNumbers(
       error: `base.quick, base.default and base.deep must each be a positive whole number of RP no larger than ${QUOTA_BASE_MAX}`,
     };
   }
-  // The rate divides every amount on every face, so the writer applies the
-  // bounded WRITE domain: a version carrying an unrenderable rate would be a
-  // page that cannot open.
   const rpPerCredit = isRpPerCredit(fields.rpPerCredit) ? fields.rpPerCredit : null;
   if (rpPerCredit === null) {
     return {

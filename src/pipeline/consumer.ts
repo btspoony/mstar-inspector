@@ -82,7 +82,7 @@
  *
  * Module boundary (compass contracts A): this is the ONLY legal edge from
  * worker → pipeline (worker/index.ts queue wiring). It imports contracts/
- * (payload + idempotency key), review/schema (pure zod) + packages/shared/src/runtime
+ * (payload + idempotency key), review/schema (pure zod) + packages/shared/src/runtime.ts
  * (pure port types/constants — dual-face, zero omp SDK),
  * store/artifact-store (07 D1 ArtifactStore) + store/failure-store (the
  * review_failures leaf), and the pipeline modules —
@@ -584,8 +584,6 @@ async function resolveCustomProviders(
 async function resolveSandboxImage(payload: ReviewJobPayload, deps: ProcessDeps): Promise<SandboxImageDefinition> {
   const botId = payload.botRef.botId;
   try {
-    // The sandbox image is BOT configuration: it lives on the `review_bots`
-    // row, never on the App — the App's copy dropped with the entity split.
     const imageId = await createReviewBotsStore(deps.env.DB).getSandboxImageId(botId);
     if (imageId === null) {
       throw new Error("bot not found");
@@ -690,8 +688,6 @@ async function newerCommitHasJob(
   try {
     const claim = await deps.env.IDEMPOTENCY_KV.get(idemKey(idempotencyKey));
     if (isReviewClaim(claim)) return true;
-    // A non-review claim value still falls through to D1: the KV value records
-    // how a write went, not whether the head's review is really in flight.
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `supersede KV read failed — probing D1 instead: ${detail}`);
@@ -723,24 +719,12 @@ async function newerCommitHasJob(
         headSha,
       )
       .all<{ check_run_id: number | null; triggered_by: string; attempt_key: string }>();
-    // One head can hold SEVERAL nonterminal rows — e.g. a refused
-    // `pull_request` attach (no claim) beside a real `check_run` rerun — so
-    // every row gets a say, not just the first one LIMIT picked.
     const rerunIds = new Set<number>();
     for (const row of openRows.results) {
-      // The claim lives under the REREQUESTED (concluded) run id — the row's
-      // own `check_run_id` is the new run GitHub created for this attempt,
-      // which can never be the claim's run id (and may still be NULL
-      // mid-attach). A non-`check_run` row names no claim: its plain key is
-      // exactly what the fast path already missed, so it proves nothing.
       if (row.triggered_by !== "check_run") continue;
       const rerunCheckRunId = rerunCheckRunIdOfAttemptKey(row.attempt_key);
       if (rerunCheckRunId !== null) rerunIds.add(rerunCheckRunId);
     }
-    // A rerun writes its enqueue claim under `{idemKey}:rerun:{rerequested
-    // id}`; the row alone cannot distinguish "queued" from "refused at the
-    // door". One failed read only forfeits that row's say — a sibling row
-    // may still carry proof.
     for (const rerunCheckRunId of rerunIds) {
       try {
         const rerunClaim = await deps.env.IDEMPOTENCY_KV.get(
@@ -1056,7 +1040,6 @@ function haltRowIdentity(payload: ReviewJobPayload): string {
  */
 export const HALT_SETTLE_CONCURRENCY = 8;
 
-/** Settle ONE halted delivery: paused claim, failure row, Check, comment claim, ack. */
 async function settleHaltedDelivery(
   deps: ProcessDeps,
   message: Message<ReviewJobPayload>,
@@ -1154,11 +1137,6 @@ export async function settleHaltedBatch(
     },
     halt.line,
   );
-  // Bounded pool: a worker takes the next unsettled message until the batch is
-  // drained. Every worker is awaited even after one rejects, so no settlement
-  // outlives the invocation; every worker's rejection is logged with its
-  // message's identity before the first reason is rethrown — a second,
-  // recurring cause would otherwise leave no trace.
   let next = 0;
   const drain = async (): Promise<void> => {
     while (next < batch.messages.length) {
@@ -1267,15 +1245,6 @@ export async function deferMaintenanceBatch(
         throw err;
       });
     if (settled !== null) {
-      // The halt settlement's full contract on the last-attempt row: hand the
-      // commit's claim back as `paused` (a resume re-enqueues it), hand the
-      // row straight to the replay outbox (the stamp IS the outbox mark — the
-      // operator route then answers it `repeat`, leaving the sweep's send gate
-      // the only sender lane), settle its Check paused like the halted path
-      // did before acking, and close the mention's comment claim so the
-      // outbox cannot resend it into a stopped platform. The row's stamp
-      // update and the claim close stay UNCAUGHT: a failed write must leave
-      // the delivery unacked for redelivery.
       if (body.head_sha) {
         try {
           await putAbandonClaim(
@@ -1330,20 +1299,20 @@ export function createReviewConsumer(
   const deps = createProcessDeps(env, log, overrides, background);
   const starter = overrides.startAttempt ?? startAttempt;
   return async (batch) => {
-    // The maintenance window (D20) defers the whole invocation: a mid-upgrade
-    // pipeline write could land on a ledger row the backfill just repointed.
-    // ONE read per invocation; nothing else in the batch runs.
+    // The maintenance window defers the whole invocation: a mid-upgrade pipeline
+    // write could land on a ledger row the backfill just repointed. ONE read per
+    // invocation; nothing else in the batch runs
+    // (docs/specs/feature/operator-data-upgrade.md).
     const maintenance = await getMaintenanceMode(env.DB);
     if (maintenanceClosed(maintenance)) {
       await deferMaintenanceBatch(batch, deps);
       return;
     }
     for (const message of batch.messages) {
-      // The Queue send stamp is the attempt's queue-wait origin (the duration
-      // report's `enqueued_ms`), never its cap anchor — the cap starts at this
-      // delivery's claim (I-000683). It is a `Date` on the platform and may be
-      // absent in a hand-built test batch; the boundary normalization keeps an
-      // absent stamp absent.
+      // `enqueued_ms` only, never the cap anchor — see
+      // docs/specs/architecture/review-budget.md. The stamp is a `Date` on the
+      // platform and may be absent in a hand-built test batch; normalization
+      // keeps an absent stamp absent.
       const sentAtMs = queueStampOf(message.timestamp);
       const outcome = await processMessage(message.body, deps, message.attempts, starter, sentAtMs);
       if (outcome.kind === "guard-held") {
@@ -1410,9 +1379,8 @@ export async function ensureRunnerConfig(
   payload: ReviewJobPayload,
   deps: ProcessDeps,
 ): Promise<RunnerConfig> {
-  // Keyed appId:botId — the configuration belongs to the bot, the cache entry
-  // to the pair, so one App executing through several bots (the chain) never
-  // reads another bot's chain. In this release the two ids are equal.
+  // Keyed appId:botId, so one App executing through several bots never reads
+  // another bot's chain (docs/specs/feature/bot-scope-and-claiming.md).
   const cacheKey = `${payload.botRef.appId}:${payload.botRef.botId}`;
   const cached = deps.runnerConfigs.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -1425,18 +1393,6 @@ export async function ensureRunnerConfig(
   return config;
 }
 
-/**
- * @param attempts the delivery number of this message (1 = first delivery);
- *   only the value past the queue's retry budget matters — it stamps the
- *   idempotency key `failed` so a DLQ-bound commit stops counting as reviewed-
- *   or-pending proof.
- * @param queueSentAtMs the original Queue send stamp, already normalized at the
- *   boundary: `null` means the platform supplied none. It is recorded as the
- *   attempt's queue-wait origin (`enqueued_ms`) and never anchors the cap — an
- *   absent stamp stays absent rather than be invented for the report. A
- *   redelivery of an already-frozen attempt ignores it in favour of the
- *   recorded deadline.
- */
 async function processMessage(
   payload: ReviewJobPayload,
   deps: ProcessDeps,
@@ -1444,10 +1400,8 @@ async function processMessage(
   startAttempt?: AttemptStarter,
   queueSentAtMs: number | null = null,
 ): Promise<ProcessOutcome> {
-  // This invocation's entry instant — the delivery's claim. Every best-effort
-  // step that can spend a sandbox window is measured against it, and it is the
-  // origin of an attempt's cap (I-000683): a message delayed behind the guard's
-  // backoff is claimed long after it was enqueued.
+  // This invocation's entry instant is the delivery's claim and the attempt's
+  // cap origin: see docs/specs/architecture/review-budget.md.
   const roundStartedAt = Date.now();
   // The delivery key and the recorded attempt id are learned inside the try, so
   // a DB fault or a legacy payload still flows through the structured failure
@@ -1632,17 +1586,8 @@ async function processMessage(
       pr_number: payload.pr_number,
       workspace_id: workspaceId,
     };
-    // THE ATTEMPT'S ONE HARD STOP is frozen HERE, before the admission row is
-    // taken: that row's TTL must hold the whole attempt, so the instant cannot
-    // be discovered afterwards. The cap runs from THIS delivery's claim, never
-    // from the Queue send stamp: a message held behind the guard's cumulative
-    // delayed retries is delivered long after it was enqueued, and an origin on
-    // that stamp left every such delivery a spent deadline (I-000683). A row
-    // written before the deadline column existed is anchored ONCE from its OWN
-    // admission stamp — the only instant that attempt had — never from this
-    // delivery's clock, so a redelivery or a recovery re-enqueue cannot move it.
-    // The first writer wins the write itself (store), and a degraded cap read
-    // throws so admission retries instead of inventing a cap.
+    // The attempt's one hard stop, frozen before the admission row exists:
+    // see docs/specs/architecture/review-budget.md § One absolute deadline.
     let deadlineMs: number;
     if (previousHandoff?.deadlineMs !== null && previousHandoff?.deadlineMs !== undefined) {
       deadlineMs = previousHandoff.deadlineMs;
@@ -1809,11 +1754,8 @@ async function processMessage(
         "review route: no attempt starter is configured — the queue handler must pass the Workflow route",
       );
     }
-    // The price source is the BOT's scope (ADR row: review_bots.scope), never
-    // the App's — installation sharing and capability sharing are different
-    // predicates. The executing bot is payload.botRef.botId, equal to the App
-    // id this release. Reads go through the store: tenant-facing modules hold
-    // no direct review_bots SQL (the read-face allowlist).
+    // The price source is the BOT's scope: see
+    // docs/specs/architecture/entitlement-and-deployment-modes.md § RP metering.
     const botScope = await createReviewBotsStore(deps.env.DB).getBotScope(payload.botRef.botId);
     const usageSource: AttemptRef["usageSource"] = botScope === "shared" ? "shared" : "byok";
     deps.runnerConfigs.set(`${payload.botRef.appId}:${payload.botRef.botId}`, { appCfg, modelOverrides, customProviders });
@@ -1822,9 +1764,7 @@ async function processMessage(
       attemptId,
       payload,
       nowMs: Date.now(),
-      // The SAME instant `deadlineMs` counted its cap from: the row stores the
-      // origin, and every later delivery reads it back instead of this one's
-      // clock — one origin per attempt, not one per delivery.
+      // One origin per attempt: see docs/specs/architecture/review-budget.md.
       createdMs: roundStartedAt,
       deadlineMs,
       enqueuedMs: queueSentAtMs,
@@ -1864,8 +1804,7 @@ async function processMessage(
       level,
       roundStartedAt,
       // Both read from the ROW, never re-derived from this delivery's clock:
-      // the origin and the instant it anchored are one pair, frozen by the
-      // first writer.
+      // see docs/specs/architecture/review-budget.md.
       budgetStartMs: handoff.createdMs,
       deadlineMs: handoff.deadlineMs ?? deadlineMs,
       githubAppId,
@@ -1911,9 +1850,6 @@ async function processMessage(
   } catch (err) {
     if (handedOff) throw err;
     const detail = err instanceof Error ? err.message : String(err);
-    // The one cause this path can name from evidence: a GitHub rate limit, read
-    // by the classifier the row's own prefix already uses. The error TEXT stays
-    // as it was (operator counters read its prefix); the code rides beside it.
     const code: FailureCode =
       classifyGithubRateLimit(err) === null ? "review.internal.unclassified" : "review.github.rate_limited";
     deps.log.error(

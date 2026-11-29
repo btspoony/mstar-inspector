@@ -165,7 +165,6 @@ export type SweepMaintenanceReplayFields =
  * they cannot ride ConsumerLogFields itself).
  */
 export type SweepLog = {
-  /** The durable-replay lane's accounting line (optional: only passes that replay emit one). */
   info?: (fields: Record<string, unknown>, msg: string) => void;
   warn: (
     fields:
@@ -443,11 +442,6 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
         "comment trigger outbox sweep failed — continuing",
       );
     }
-    // The replay outbox is the ONE lane a deferred row can leave by, and it
-    // only runs while reviews can actually run: a send while the platform is
-    // paused or the route gate closed would be acked by `settleHaltedBatch`
-    // and stamped `sent` without ever reviewing. Unreadability keeps the lane
-    // closed too — the queue's own halt branch does the same.
     const reviewsRunning = replayOpen && (await reviewRunState(db)).state === "running";
     if (outboxRemaining > 0 && replayOpen && reviewsRunning) {
       try {

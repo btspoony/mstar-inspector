@@ -64,7 +64,6 @@ import {
   WorkspaceDefaultsTab,
   type WorkspaceDefaultsPayload,
 } from "./WorkspaceDefaultsTab";
-
 /**
  * The page wayfinding link back to the list, derived from the page's own API
  * base so the rendered href is the real target under any workspace ref. ONE
@@ -84,7 +83,6 @@ export function TargetDetailBackLink({ locale }: { locale: SpaBoot["locale"] }) 
     </a>
   );
 }
-
 /** The faces with no payload of their own: the skeleton and the not-found card. */
 export function TargetDetailShell({
   locale,
@@ -100,12 +98,10 @@ export function TargetDetailShell({
     </div>
   );
 }
-
 /** One repository target read under the given base (the caller owns the workspace). */
 export async function loadTargets(base: string): Promise<TargetListRow[] | null> {
   return parseTargets(await fetchJson(`${base}/api/targets`));
 }
-
 /** The App list the dialog's select is built from — the same `GET /api/apps` face. */
 export async function loadRepositoryApps(base: string): Promise<RepositoryAppOption[] | null> {
   const payload = await fetchJson(`${base}/api/apps`);
@@ -132,7 +128,6 @@ export async function loadRepositoryApps(base: string): Promise<RepositoryAppOpt
   }
   return options;
 }
-
 /** The fixed first row's count pill. */
 export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): string {
   return count === 1
@@ -141,7 +136,6 @@ export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): 
       ? t(locale, "targets.repositoryCount")
       : t(locale, "targets.repositoryCountMany", { count });
 }
-
 /** A target's status pill: awaiting its first delivery, paused, or reviewable. */
 export function targetStatusPill(
   locale: SpaBoot["locale"],
@@ -151,19 +145,15 @@ export function targetStatusPill(
   if (target.review_enabled === 0) return { tone: "neutral", label: t(locale, "targets.status.paused") };
   return { tone: "success", label: t(locale, "targets.status.reviewable") };
 }
-
 type RepositoryIdentity = { repo_owner: string | null; repo_name: string | null };
-
 /** `owner/name`, or "" when the row names no repository at all. */
 export function targetRepositoryName(target: RepositoryIdentity): string {
   if (target.repo_owner === null || target.repo_name === null) return "";
   return `${target.repo_owner}/${target.repo_name}`;
 }
-
 type RepositoryTableRow =
   | { kind: "all" }
   | { kind: "target"; target: TargetListRow };
-
 /**
  * The loaded face of the list — exported so SSR pins the fixed first row, the
  * per-repository rows, the count pill and the empty state without a DOM runner.
@@ -193,13 +183,9 @@ export function TargetsView({
   const allHref = `${base}/repos/all`;
   const [uninstalledOnly, setUninstalledOnly] = useState(false);
   const uninstalledCount = all.filter((target) => target.repo_id === null).length;
-  // The toggle disappears when nothing awaits install; clear the stored
-  // selection too, so a later reload that brings a pending row back does not
-  // silently jump the table to the 待安装 face.
   useEffect(() => {
     if (uninstalledCount === 0 && uninstalledOnly) setUninstalledOnly(false);
   }, [uninstalledCount, uninstalledOnly]);
-  // Same-render fallback while the stored selection is stale.
   const showUninstalled = uninstalledOnly && uninstalledCount > 0;
   const rows = showUninstalled
     ? all.filter((target) => target.repo_id === null)
@@ -221,7 +207,6 @@ export function TargetsView({
           { key: t(locale, "targets.metricReviews7d"), value: reviews7d },
         ]
       : [];
-
   const columns: DataTableColumn<RepositoryTableRow>[] = [
     {
       header: t(locale, "targets.columnRepository"),
@@ -284,12 +269,10 @@ export function TargetsView({
       ),
     },
   ];
-
   const tableRows: RepositoryTableRow[] = [
     { kind: "all" },
     ...rows.map((target): RepositoryTableRow => ({ kind: "target", target })),
   ];
-
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -355,26 +338,22 @@ export function TargetsView({
     </div>
   );
 }
-
 /**
  * How many matching rows the dialog mounts. An App installed on "All
  * repositories" grants hundreds; the dialog has no virtualizer, so it caps the
  * rows it renders and states the match count above them.
  */
 export const REPOSITORY_LIST_CAP = 40;
-
 /** The dialog's repository read: idle (no App), loading, failed, or loaded. */
 export type RepositoryOptionsState =
   | { state: "loading" }
   | { state: "error" }
   | { state: "ok"; repositories: InstallationRepository[]; degraded: boolean };
-
 /** The chosen App's live installations (`GET /api/apps/:appId/settings`). */
 export type InstallationsState =
   | { state: "loading" }
   | { state: "error" }
   | { state: "ok"; installations: PendingInstallation[] };
-
 /**
  * The add-repository dialog's BODY — every state as props, so SSR can pin the
  * zero-app, one-app, multi-app, empty-installation and duplicate faces without a
@@ -430,7 +409,6 @@ export function AddRepositoryDialogBody({
     needle === "" ? [] : all.filter((repository) => `${repository.owner}/${repository.name}`.toLowerCase().includes(needle));
   const visible = matches.slice(0, REPOSITORY_LIST_CAP);
   const installHref = appInstallHref(selectedApp?.slug ?? null);
-
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
       {apps.length === 0 ? (
@@ -462,7 +440,6 @@ export function AddRepositoryDialogBody({
             </Select>
             <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.sharedScopeComing")}</p>
           </section>
-
           <section className="@container flex flex-col gap-1.5" data-slot="add-step-installations">
             <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepInstall")}</span>
             <div className="flex flex-col gap-4 @md:flex-row @md:items-start @md:justify-between">
@@ -517,7 +494,6 @@ export function AddRepositoryDialogBody({
               </div>
             </div>
           </section>
-
           <section className="flex flex-col gap-2" data-slot="add-step-repositories">
             <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepRepos")}</span>
             {!installed ? (
@@ -624,7 +600,6 @@ export function AddRepositoryDialogBody({
     </div>
   );
 }
-
 /**
  * The stateful add-repository dialog: it owns the App choice, the repository
  * read (per App, refetched on switch), the selection and the POST.
@@ -663,7 +638,6 @@ export function AddRepositoryDialog({
   }, []);
   const requestRef = useRef(0);
   const installationsRef = useRef(0);
-
   const loadRepositories = useCallback(
     async (targetAppId: string): Promise<void> => {
       const request = ++requestRef.current;
@@ -688,7 +662,6 @@ export function AddRepositoryDialog({
     },
     [base],
   );
-
   const loadInstallations = useCallback(
     async (targetAppId: string): Promise<void> => {
       const request = ++installationsRef.current;
@@ -709,7 +682,6 @@ export function AddRepositoryDialog({
     },
     [base],
   );
-
   useEffect(() => {
     if (!open) return;
     void loadRepositories(appId);
@@ -719,9 +691,7 @@ export function AddRepositoryDialog({
       installationsRef.current += 1;
     };
   }, [open, appId, loadRepositories, loadInstallations]);
-
   if (!open) return null;
-
   const submit = async (): Promise<void> => {
     const app = selectedApp;
     if (app === null || selected.size === 0) return;
@@ -766,7 +736,6 @@ export function AddRepositoryDialog({
       setBusy(false);
     }
   };
-
   return (
     <Dialog
       open={open}
@@ -816,13 +785,11 @@ export function AddRepositoryDialog({
     </Dialog>
   );
 }
-
 function canManageHere(boot: SpaBoot): boolean {
   const ref = boot.workspaceRef;
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
 }
-
 export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const base = apiBase();
@@ -831,9 +798,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const [appsFailed, setAppsFailed] = useState(false);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [dialogOpen, setDialogOpen] = useState(false);
-
   const requestRef = useRef(0);
-
   const load = useCallback(async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
     if (!background) setState("loading");
@@ -863,16 +828,13 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
       setAppsFailed(true);
     }
   }, [base]);
-
   useEffect(() => {
     void load();
   }, [load]);
-
   const existingRepoIds = useMemo(
     () => new Set((targets ?? []).map((target) => target.repo_id).filter((id): id is number => id !== null)),
     [targets],
   );
-
   if (state === "loading") {
     return <PageSkeleton locale={locale} kind="table" />;
   }
@@ -916,23 +878,18 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     </>
   );
 }
-
 /** One repository target's policy read: what it runs with plus the workspace defaults. */
 export async function loadTargetDetail(base: string, targetId: string): Promise<TargetPolicyPayload | null> {
   return parseTargetPolicyPayload(await fetchJson(`${base}/api/targets/${encodeURIComponent(targetId)}`));
 }
-
 /** The 所有仓库 entry's read: the workspace defaults themselves plus the live count. */
 export async function loadWorkspaceDefaults(base: string): Promise<WorkspaceDefaultsPayload | null> {
   return parseWorkspaceDefaults(await fetchJson(`${base}/api/targets/all`));
 }
-
 type TargetDetailData =
   | { kind: "target"; payload: TargetPolicyPayload }
   | { kind: "all"; payload: WorkspaceDefaultsPayload };
-
 const ALL_TARGETS = "all";
-
 /**
  * The repository detail page, one component for BOTH variants:
  * - `/dashboard/<ref>/repos/<uuid>` — one target's policy (its own plus the
@@ -966,7 +923,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     pr: "",
   });
   const requestRef = useRef(0);
-
   const load = useCallback(
     async ({ background = false }: { background?: boolean } = {}): Promise<boolean> => {
       const stamp = ++requestRef.current;
@@ -999,18 +955,15 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     },
     [base, targetId, all, locale],
   );
-
   useEffect(() => {
     void load();
     setTab(parseTargetDetailTab(window.location.search));
   }, [load]);
-
   useEffect(() => {
     const onPop = () => setTab(parseTargetDetailTab(window.location.search));
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
-
   function commitTab(next: string): void {
     const resolved = parseTargetDetailTab(`?tab=${next}`);
     window.history.replaceState(
@@ -1020,7 +973,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     );
     setTab(resolved);
   }
-
   if (state === "missing") {
     return (
       <TargetDetailShell locale={locale}>
@@ -1028,7 +980,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       </TargetDetailShell>
     );
   }
-
   if (state === "error") {
     return (
       <TargetDetailShell locale={locale}>
@@ -1036,7 +987,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       </TargetDetailShell>
     );
   }
-
   if (state === "loading" || data === null) {
     return (
       <TargetDetailShell locale={locale}>
@@ -1044,7 +994,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       </TargetDetailShell>
     );
   }
-
   let title: string;
   let description: string | undefined;
   if (data.kind === "all") {
@@ -1058,7 +1007,6 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   }
   const scope: ReadScope =
     data.kind === "all" ? { kind: "workspace" } : { kind: "target", targetId: data.payload.target.target_id };
-
   return (
     <div className="flex flex-col gap-6">
       <PageHeader

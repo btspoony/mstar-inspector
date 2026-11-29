@@ -10,21 +10,23 @@ import type { D1Like } from "./types";
  */
 export type UsageSource = "byok" | "shared";
 
-/** The inputs of one metering call. `occurredAt` is an ISO-8601 instant. */
+/**
+ * The inputs of one metering call. `occurredAt` is an ISO-8601 instant and
+ * `month` the UTC `YYYY-MM` label `quotaMonth` produces — the binding's key.
+ * `multiplier` is the executing bot's own price factor and `botId` that bot's
+ * id from `botRef.botId`: required on every write, because the column stays
+ * nullable for pre-split history but no production row may be written
+ * unattributed — an unwired caller is a compile error, never a NULL.
+ */
 export type ChargeUsageInput = {
   reviewId: string;
   executionToken: string;
   workspaceId: string;
   occurredAt: string;
-  /** The UTC `YYYY-MM` label `quotaMonth` produces — the binding's key. */
   month: string;
   level: ReviewLevel;
-  /** The executing bot's price factor (D11). */
   multiplier: number;
   source: UsageSource;
-  // The executing bot (`botRef.botId`). REQUIRED on every write: the column
-  // stays nullable for pre-split history, but no production row may be written
-  // unattributed — an unwired caller is a compile error, never a NULL.
   botId: string;
 };
 
@@ -116,8 +118,6 @@ export async function sumMonthlyRp(
   endIso: string,
   botId?: string,
 ): Promise<number> {
-  // A bot's own month is the same sum with one more predicate on the index
-  // `usage_events` already carries for the window.
   if (botId !== undefined) {
     const row = await db
       .prepare(
@@ -132,24 +132,14 @@ export async function sumMonthlyRp(
   return rows[0]?.total ?? 0;
 }
 
-/** The price column a review level reads. A FIXED allow-list, never input. */
+/** See `docs/specs/architecture/entitlement-and-deployment-modes.md` § RP metering and the monthly ceiling. */
 const LEVEL_BASE_COLUMN: Record<ReviewLevel, string> = {
   quick: "base_quick",
   default: "base_standard",
   deep: "base_deep",
 };
 
-/**
- * The price expression, spelled ONCE: `max(1, ceil(base × multiplier))`, over
- * any base expression (`p.base_deep`, or `chosen.base` for the bind's derived
- * table) with the multiplier's placeholder named by the caller so each statement
- * numbers its own parameters without a surplus bind (D1 rejects those). The
- * ceiling is written portably as `CAST(x AS INTEGER) + CASE WHEN x > CAST(x AS
- * INTEGER) THEN 1 ELSE 0 END` — `ceil()` exists in this engine, but the
- * spelled-out form is what this repo can rely on if a driver or target lacks it,
- * and it is exact for positive products. `rpFor` states the same rule for
- * callers that price outside a batch.
- */
+/** See `docs/specs/architecture/entitlement-and-deployment-modes.md` § RP metering and the monthly ceiling. */
 function priceOf(baseExpr: string, multiplierParam: string): string {
   const product = `${baseExpr} * ${multiplierParam}`;
   return `max(1, CAST(${product} AS INTEGER) + CASE WHEN ${product} > CAST(${product} AS INTEGER) THEN 1 ELSE 0 END)`;
@@ -162,46 +152,19 @@ export type ChargeRefusal = "price-out-of-domain";
  * One metering call: bind the month's version, price the review and append the
  * usage row — ALL in one batch, so the three can never disagree.
  *
- * The statements are ONE write, and that is the whole design:
+ * Statement 1 binds `(workspace, month)` to the profile in force at
+ * `occurredAt` (`INSERT OR IGNORE`, so a concurrent first metering keeps one row
+ * and a replayed token binds NOTHING — including a replay in a new month);
+ * statement 2 appends the row priced by JOINing the binding the table actually
+ * holds, never a resolve the caller did beforehand; statement 3 reports the
+ * factors statement 2 would have priced with, so a refusal can be NAMED. Being
+ * one batch is what keeps a failed bot lookup or insert error from leaving a
+ * binding without its matching row.
  *
- *  - **Statement 1** binds `(workspace, month)` to the profile in force at
- *    `occurredAt`, `INSERT OR IGNORE` so a concurrent first metering keeps one
- *    row, and only `WHERE NOT EXISTS` a usage row for this token. A replayed
- *    token therefore binds NOTHING — including a replay in a new month, which is
- *    what closes I1.
- *  - **Statement 2** appends the usage row, priced by JOINing the binding
- *    statement 1 (or a concurrent statement 1) actually left in the table — so
- *    the price follows the BINDING, never a resolve the caller did beforehand —
- *    and again only when this token has not been charged.
- *  - **Statement 3** reports the factors statement 2 would have priced with, so
- *    a refusal can be NAMED. It reads the same table state in the same batch and
- *    writes nothing.
- *
- * Because they are one batch: a failed bot lookup or an insert error rolls the
- * binding back with the row (no premature binding), and a concurrent first
- * metering cannot leave a binding without its matching usage row.
- *
- * THE RP DOMAIN IS ENFORCED HERE, at the charge — for EVERY path, own-bot and
- * self-hosted included. The relay refuses an unpriceable bot before a delivery
- * is admitted, but it is not the only way a row reaches this write, and a stored
- * multiplier or profile that some other writer admits must never produce an
- * out-of-range charge. Statements 1 and 2 therefore admit a price only when the
- * base weight is a WHOLE positive number and the computed product is inside
- * `src/contracts/rp-limits`'s price domain, and refuse otherwise (appending
- * nothing, reporting `price-out-of-domain`).
- *
- * The base weight is NOT re-checked against `QUOTA_BASE_MAX`: that bound is what
- * a NEW version may be published with, and a version bound before it existed
- * still has to record the spend of every review it governs. Re-applying it here
- * would refuse a legally stored weight and lose the charge silently, which is
- * the one outcome this write may never produce. What stays refused is a weight
- * that cannot price a review at all: the column is declared INTEGER, but the
- * engine's affinity stores a REAL in it, so a stored `1.5` would otherwise bind
- * the month and price a charge from a weight no writer admitted. A charge no
- * ceiling can bound would be unpayable AND unrefundable.
- *
- * `seq` is minted inside the same statement, so the attempt ordinal is a
- * property of the write, not of a prior read.
+ * The RP domain is enforced here for every path — see
+ * `docs/specs/architecture/entitlement-and-deployment-modes.md` § RP metering and
+ * the monthly ceiling. `seq` is minted inside the same statement, so the attempt
+ * ordinal is a property of the write, not of a prior read.
  */
 export async function chargeUsage(
   db: D1Like,
@@ -211,14 +174,8 @@ export async function chargeUsage(
   if (baseColumn === undefined) {
     throw new Error(`chargeUsage: unknown review level '${input.level}'`);
   }
-  // The one factor the caller supplies, so it is checked without a read: an
-  // out-of-domain multiplier is refused before this write can even bind a month.
-  // A STORED factor, not a writer's input — a bot priced before the writer floor
-  // existed still charges at the 1-RP floor `rpFor` applies, and refusing it
-  // would fail every review through a row no operator had to repair.
-  // A REPLAY is the exception — a token that already paid is benign even if its
-  // bot's row has since left the domain, and reporting it as a refusal would
-  // raise a failure row for a run that was charged correctly.
+  // See `docs/specs/architecture/entitlement-and-deployment-modes.md` § RP
+  // metering and the monthly ceiling for the domain and the replay exception.
   if (!isStoredBotMultiplier(input.multiplier)) {
     if (await hasUsageEventForExecutionToken(db, input.executionToken)) return { charged: false };
     return { charged: false, refused: "price-out-of-domain" };
@@ -226,18 +183,6 @@ export async function chargeUsage(
   const results = await db.batch([
     db
       .prepare(
-        // The SAME rule as `resolveQuotaProfile`: the latest profile at or
-        // before the instant, else the EARLIEST (a month that precedes every
-        // profile is still resolvable). Expressed as one statement so the bind
-        // and the price below it read one table state.
-        //
-        // The resolved profile is then put THROUGH THE PRICE DOMAIN before it
-        // may be pinned: a month bound to a profile that cannot price this
-        // review would be a binding with no matching row — the invariant the
-        // batch exists to keep. The write bound `QUOTA_BASE_MAX` is NOT applied:
-        // it is what a new version may be published with, and a version bound
-        // before it existed must still meter. A profile outside the PRICE domain
-        // therefore binds nothing, exactly as if no profile covered the instant.
         `INSERT OR IGNORE INTO workspace_quota_binding (workspace_id, month, profile_id)
          SELECT ?1, ?2, chosen.id
            FROM (SELECT p.id AS id, p.${baseColumn} AS base
@@ -284,12 +229,6 @@ export async function chargeUsage(
         input.source,
         input.botId,
       ),
-    // The factors the statements above would have used, so a refusal can be
-    // NAMED. It follows the same rule as statement 1 — the month's binding when
-    // one exists, else the profile the resolver would pick — but WITHOUT the
-    // domain filter, because an out-of-domain profile is exactly what it must
-    // report. Gated on the token so a replay reports no factors rather than a
-    // price that belongs to the run that already paid.
     db
       .prepare(
         `SELECT p.${baseColumn} AS base, ${priceOf(`p.${baseColumn}`, "?3")} AS rp
@@ -306,18 +245,8 @@ export async function chargeUsage(
       )
       .bind(input.workspaceId, input.month, input.multiplier, input.executionToken, input.occurredAt),
   ]);
-  // The usage insert is the second statement: its change count says whether this
-  // call charged anything. A token already charged, or a workspace with no
-  // profile, appends nothing and the caller must not log a phantom charge.
   if ((results[1]?.meta.changes ?? 0) > 0) return { charged: true };
   const [observed] = (results[2]?.results ?? []) as Array<{ base: number; rp: number }>;
-  // A profile DID resolve and its price is outside the domain: the charge was
-  // refused, not merely absent. Anything else is the caller's to interpret.
-  // `isStoredQuotaBase` is the STORED whole-positive-integer test: a stored REAL
-  // base (the INTEGER column's affinity admits one) fails it, and no row may be
-  // recorded from a weight no writer admitted. The weight is NOT re-bounded by
-  // `QUOTA_BASE_MAX` here — a legacy version must still charge — so the price is
-  // the only upper bound.
   if (observed !== undefined && (!isRpPrice(observed.rp) || !isStoredQuotaBase(observed.base))) {
     return { charged: false, refused: "price-out-of-domain" };
   }

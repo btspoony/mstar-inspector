@@ -23,13 +23,8 @@ const LEGACY_THINKING_ALIAS = "thinking";
 // shortcut: exact level names plus the legacy "thinking" alias — the SDK also
 // accepts an unambiguous abbreviation (":med", ":xhi"); this validator does
 // not, because a pooled abbreviation set widens as the level list grows and
-// would fail open against the runner's exact lookup. Upgrade when the runner
+// would fail open against the runner's exact lookup. upgrade: when the runner
 // resolves abbreviated suffixes too.
-/**
- * Why: a selector tail is a thinking level when it is one of the exact level
- * names (THINKING_LEVELS, parity-locked against the runner) or the legacy
- * `thinking` alias.
- */
 function stripsThinkingTail(tail: string): boolean {
   return tail === LEGACY_THINKING_ALIAS || THINKING_LEVELS[tail] === true;
 }

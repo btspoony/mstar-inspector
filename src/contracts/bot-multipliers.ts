@@ -5,11 +5,11 @@
  * platform is priced at and which Bot settings a price change or rollback
  * would need to touch. It carries no write path and owns no configuration key.
  *
- * One live Bot is a `review_bots` row with `deleted_at IS NULL`. Bots sharing
- * a multiplier are one group; `count` is always the length of `bots`.
+ * One live Bot is a `review_bots` row with `deleted_at IS NULL`, named by its
+ * settings row's own identity. Bots sharing a multiplier are one group;
+ * `count` is always the length of `bots`, the groups are ordered by ascending
+ * multiplier, and the list is empty when no live Bot exists.
  */
-
-/** One Bot the operator may need to edit: the settings row's own identity. */
 export type BotMultiplierBot = {
   botId: string;
   name: string;
@@ -24,6 +24,5 @@ export type BotMultiplierGroup = {
 };
 
 export type BotMultipliersReport = {
-  /** Ascending by multiplier; empty when no live Bot exists. */
   groups: BotMultiplierGroup[];
 };

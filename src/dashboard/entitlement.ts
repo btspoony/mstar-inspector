@@ -197,9 +197,6 @@ export type EntitlementCtx =
   | (Base & {
       kind: "review-quota";
       db: WorkspaceStoreD1 & D1Like;
-      // The instant the ceiling is judged at: it yields BOTH the month key and,
-      // with no binding for that month, the profile in force. A caller passes
-      // the moment it is deciding for, never a fixed month boundary (D13).
       now: Date;
       usedRp: number;
       costRp: number;

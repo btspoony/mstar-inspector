@@ -62,6 +62,17 @@ export class PhaseFailed extends Error {
  * Compose the attempt's five phases as durable steps. Exported (not only a
  * method) so the whole route can be driven with a step double: the phases are
  * the same calls either way.
+ *
+ * A terminal outcome is a step RETURN VALUE, and the failure signal is raised
+ * outside the callback so a replayed step re-raises the same one. The current
+ * phase is assigned BEFORE each step boundary, because a platform failure of
+ * the step itself — the callback never ran — still has to be attributed to the
+ * phase the instance was in.
+ *
+ * Runner config is resolved by the step that spends it, and only while the row
+ * is still `payable`: a checkpointed prepare may be replayed on a host that
+ * never ran it, but an already-paid attempt must not come to depend on a
+ * configuration that may since have been removed.
  */
 export async function runReviewAttemptWorkflow(
   deps: ProcessDeps,
@@ -78,10 +89,6 @@ export async function runReviewAttemptWorkflow(
       return;
     }
     const step1 = await step.do("prepare", async () => {
-      // A per-App config fault is a KNOWN, terminal refusal: retrying it only
-      // burns the step's budget. It is classified here, inside the step, so the
-      // outcome crosses the boundary as the same record every other terminal
-      // failure uses.
       try {
         await ensureRunnerConfig(ref.payload, deps);
       } catch (err) {
@@ -104,16 +111,11 @@ export async function runReviewAttemptWorkflow(
       return prepareAttempt(deps, ref);
     });
     if (step1.kind === "settled") return;
-    // A terminal outcome is a RETURN VALUE; the signal is raised here, outside
-    // the callback, so replaying the cached step re-raises the same one.
     if (step1.kind === "failed") throw new PhaseFailed(step1.failure);
     prepared = step1.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
     const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
-    // The phase is set BEFORE the boundary, as collect and publish already do:
-    // a platform failure of the step itself — the callback never ran — must
-    // still attribute the throw to the phase the instance was in.
     inPhase = "review";
     const reviewed = await step.do(
       "review",
@@ -121,17 +123,7 @@ export async function runReviewAttemptWorkflow(
         retries: { limit: 0, delay: 0 },
         timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
       },
-      // The prepare step may be checkpointed on a host that never ran it, so
-      // the step that pays resolves (or reuses) the config itself — but ONLY
-      // when it still has to pay. A replayed step can find the paid result
-      // already durable, and collect then finishes from the attempt's sealed
-      // credential set: resolving today's config for it would make an
-      // already-paid result depend on configuration that may have been removed,
-      // and a resolution fault would settle the attempt as a failure.
       async () => {
-        // Config is resolved only for a step that can still PAY. A persisted
-        // result needs none (collect owns it), and a non-payable row must not
-        // make an already-decided attempt depend on today's configuration.
         if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
           await ensureRunnerConfig(ref.payload, deps);
         }
@@ -149,14 +141,6 @@ export async function runReviewAttemptWorkflow(
     );
     if ("failure" in published) throw new PhaseFailed(published.failure);
   } catch (err) {
-    // A classified error thrown OUTSIDE a phase wrapper (this file's own host
-    // and fence probes) is turned into the same record; only an unclassified
-    // one stays a throw, settled as ordinary and retried by a fresh delivery.
-    // An unclassified throw carries the stage its own step observed (a clone
-    // failure is `sandbox`, a runner failure `runner`); only a throw raised HERE
-    // — this file's host and fence probes — has no step to ask.
-    // A Workflows retry rebuilds the thrown error without its prototype, so the
-    // facts are read off the own property, never through `instanceof`.
     const transient = transientFactsOf(err);
     const failure =
       err instanceof PhaseFailed
@@ -175,10 +159,6 @@ export async function runReviewAttemptWorkflow(
             err instanceof PhaseTransientError ? err.cause : err,
           );
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
-    // The settlement concluded "unknown": no proof of what runs on the slot
-    // exists, and the D1 row cannot express that (it proves only that nothing
-    // was paid). The veto therefore rides the cleanup input, computed HERE from
-    // the record so a replay of the settle step cannot lose it.
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
     await step.do(
@@ -192,8 +172,6 @@ export async function runReviewAttemptWorkflow(
         const outcome = await settleAttemptFailure(
           deps,
           ref,
-          // A thrown, unclassified error has no record: it settles as the
-          // ordinary failure its message describes (D6 "after retries run out").
           failure ??
             ordinaryFailure(
               err instanceof PhaseTransientError ? err.cause : err,
@@ -203,11 +181,6 @@ export async function runReviewAttemptWorkflow(
             ),
           prepared,
         );
-        // An UNCLASSIFIED throw is transient: it rethrows here so the step's
-        // own retry (and, exhausted, the platform) retries the delivery. The
-        // second attempt sees the settled mark and returns. `unknown` is not a
-        // retry: the attempt holds capacity and its container on evidence
-        // nobody observed, and a replay would settle it a second time.
         if (failure === null && outcome.kind !== "unknown") {
           throw (err instanceof PhaseTransientError ? err.cause : err);
         }
@@ -232,6 +205,11 @@ export async function runReviewAttemptWorkflow(
  * A thrown error with no failure record: the rebuilt object is used for its
  * MESSAGE only — extracted without `instanceof`, with a leading `"<name>: "`
  * stripped — and settled as the ordinary branch those errors take.
+ *
+ * `runnerReturned` is the one fact the throw site may outrank the attempt row
+ * with: a rebuilt throw from the engine (a step that timed out) observed
+ * nothing, while the settlement's `paid-unknown` guard reads that field to
+ * decide whether an unconfirmed row may be concluded.
  */
 export function ordinaryFailure(
   err: unknown,
@@ -239,41 +217,21 @@ export function ordinaryFailure(
   prepared: PreparedAttempt | null,
   transient?: PhaseTransientError["facts"],
 ): PhaseFailure {
-  // Every read of the thrown value is guarded: a hostile getter or a
-  // null-prototype throw must degrade the record's text, never abort the
-  // settlement the record feeds.
   let raw: string;
   try {
     raw = err instanceof Error ? String(err.message) : safeStringify(err);
   } catch {
     raw = "(unprintable throw value)";
   }
-  // The class the throw site captured rides the transient facts as plain data;
-  // only a throw with no wrapper — this file's own host probes — is asked for
-  // its constructor directly, and a rebuild without a prototype still answers
-  // through its surviving `name`.
   const errorClass = transient?.errorClass ?? errorClassOf(err);
   const message = raw.replace(/^[A-Za-z][\w.]*Error: /, "");
   return {
     class: "failure",
     phase,
-    // The stage the failing step reported, so a clone failure is not flattened
-    // into the same `pipeline` a Workflow-level fault records.
     stage: transient?.stage ?? "pipeline",
     headSha: transient?.headSha ?? prepared?.headSha ?? null,
-    // Only the step that observed the runner outranks the row. A rebuilt throw
-    // from the engine (a step that timed out) observed nothing, so the record
-    // must not claim the runner returned: the settlement's `paid-unknown` guard
-    // reads this field to decide whether an unconfirmed row may be concluded.
     runnerReturned: transient?.runnerReturned ?? false,
     message,
-    // The throw site's own cause when one was chained, otherwise the class and
-    // the bounded message the settlement would otherwise have to re-derive —
-    // the observation the reconciler renders carries the facts as data, never
-    // a sentence parsed back out of the composed text.
-    // The cause is NOT bounded here: it is sanitized at settlement, and a cut
-    // that ran first would destroy the exact match the redaction needs. The
-    // observation path bounds it after the exact pass.
     cause: errorCauseText(err) ?? (errorClass === undefined ? message : `${errorClass}: ${message}`),
     ...(transient?.lastStage === undefined ? {} : { lastStage: transient.lastStage }),
     ...(errorClass === undefined ? {} : { errorClass }),
@@ -282,7 +240,6 @@ export function ordinaryFailure(
   };
 }
 
-/** A chained string cause, narrowed first, read once, guarded against hostile getters. */
 function errorCauseText(err: unknown): string | undefined {
   if (err === null || typeof err !== "object") return undefined;
   try {

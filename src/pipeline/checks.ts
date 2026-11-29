@@ -966,15 +966,6 @@ export type CheckExecutor = {
   botName: string | null;
 };
 
-/**
- * The closing sentence of a completed review's summary. Composed INSIDE the
- * template, before `setCheckDesired` freezes the text: a later send is compared
- * against the frozen string verbatim, so nothing can be appended afterwards.
- *
- * `boundedText` supplies the fallback the gate sentence already uses for a
- * missing verdict: a name that cannot be read reads as its id, and a row with
- * no id either reads "unknown".
- */
 function executorLine(executor: CheckExecutor | undefined): string {
   if (executor === undefined) return "";
   const bot = boundedText(executor.botName ?? "", executor.botId ?? "unknown");
@@ -1175,18 +1166,7 @@ export function decideConclusion(input: {
   inherited?: { headSha: string; reviewedHeadSha: string };
   headSha?: string;
   budgetExhaustion?: BudgetExhaustedOutcome;
-  /**
-   * The settlement's already-redacted, bounded stage+class text for an
-   * execution fault. It never rewrites the approved sentence — it appends the
-   * operator-facing clause so the Check answers where and what.
-   */
   failureDetail?: string;
-  /**
-   * Who executed the proven publication, when the caller can reach it. Only
-   * the two gate templates print it; every other branch leaves it out, so an
-   * absent executor is not a gap but the honest answer of a path that produced
-   * no completed review.
-   */
   executor?: CheckExecutor;
 }): CheckConclusion {
   const { proof, outcome, gate, review, inherited } = input;
@@ -1204,12 +1184,6 @@ export function decideConclusion(input: {
     if (gate === null || review === null || review.scorePct === null) {
       return terminalFailure("unknown-failure");
     }
-    // A partial round is DELIVERED work, not a free pass: the verdict the
-    // round's own findings produced decides the gate exactly as it does for a
-    // full review — branch protection must never be satisfied over a verdict
-    // the review itself blocked. What the coverage adds is honesty: BOTH
-    // faces (this summary and the published body) name which seats never
-    // ran, whatever the conclusion.
     const seatLine = partialSeatCoverageLine(review.seatCoverage);
     const met = review.scorePct >= gate.minScore && gate.passVerdicts.includes(review.verdict);
     return met
@@ -1231,10 +1205,6 @@ export function decideConclusion(input: {
     if (review === null || gate === null || review.scorePct === null) {
       return terminalFailure("unknown-failure");
     }
-    // The SAME decision as the publication branch, on the SAME inputs: an
-    // inherited gate position is never re-judged by a different rule, and the
-    // coverage sentence rides along whenever the read carried it — a
-    // re-requested Check can never flip or lose what the first pass concluded.
     const seatLine = partialSeatCoverageLine(review.seatCoverage);
     const met = review.scorePct >= gate.minScore && gate.passVerdicts.includes(review.verdict);
     return met
@@ -1269,9 +1239,6 @@ export function decideConclusion(input: {
   const base = terminalFailure("unknown-failure");
   const detail = input.failureDetail;
   if (detail === undefined || detail.trim() === "") return base;
-  // The shape-redaction and newline flattening happen on the FULL text; the
-  // excerpt's own cut keeps the attempt reference (boundedText's blind slice
-  // would drop it).
   const flattened = redactSecrets(detail).replace(/[\r\n]+/g, " ");
   return { ...base, summary: `${base.summary} Recorded: ${boundedCheckDetail(flattened)}` };
 }
@@ -1281,7 +1248,6 @@ function boundedText(text: string, fallback: string): string {
   return redactSecrets(value).replace(/[\r\n]+/g, " ").slice(0, 240);
 }
 
-/** The gate summary and the partial-coverage sentence, one space apart; no sentence, no change. */
 function withSeatCoverage(summary: string, seatLine: string): string {
   return seatLine === "" ? summary : `${summary} ${seatLine}`;
 }
@@ -1364,7 +1330,6 @@ export type CheckLifecycleHandle = {
   githubAppId: number;
   headSha: string;
   lease: Lease;
-  /** The Bot executing this attempt, as persisted by `begin`; absent or null when no payload named one. */
   executorBotId?: string | null;
 };
 
@@ -1380,7 +1345,6 @@ export type CheckLifecycle = {
     executionDeadlineMs: number;
     expect?: { key: string; generation: number };
     latch?: CheckBeginLatch;
-    /** The Review Bot this attempt executes under; persisted once so the recovery lane can name it. */
     botId?: string;
   }): Promise<CheckLifecycleHandle | null>;
   terminalize(input: {
@@ -1389,11 +1353,6 @@ export type CheckLifecycle = {
     outcome: CheckTerminalOutcome;
     inheritedHeadSha?: string;
     budgetExhaustion?: BudgetExhaustedOutcome;
-    /**
-     * The failure settlement's already-redacted stage+class text. It joins the
-     * approved unknown-failure sentence as an operator-facing clause, so a red
-     * Check names where and what instead of the fixed wording alone.
-     */
     failureDetail?: string;
     updateBudgetMs?: number;
   }): Promise<void>;
@@ -1432,11 +1391,6 @@ export type CheckLifecycle = {
     outcome?: CheckTerminalOutcome;
     budgetExhaustion?: BudgetExhaustedOutcome;
     inheritedHeadSha?: string;
-    /**
-     * The failure settlement's already-redacted detail, when the abandoned
-     * terminalize knew it. Freezing the fallback without it would pin the bare
-     * sentence even though the settlement could already say where and what.
-     */
     failureDetail?: string;
     firstRecoveryDelayMs?: number;
   }): Promise<boolean>;
@@ -1606,15 +1560,6 @@ function retryableOverlap(attempt: CheckAttempt): boolean {
 export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
   const fenceFor = (lease: Lease): { lease: Lease; nowMs: number } => ({ lease, nowMs: deps.nowMs() });
 
-  /**
-   * The inherited head's review, read with the SAME inputs the publication
-   * branch decides on: when a proof exists for that head its publication is
-   * the source (coverage and all), exactly as in `settleSkipped`; the
-   * scope/SHA projection is the fallback a proofless row relies on. Without
-   * this a re-requested Check would decide from a leaner record than the
-   * first pass did — a partial round's coverage exists only on the
-   * publication payload.
-   */
   const readInheritedHeadReview = async (
     scope: Scope,
     headSha: string,
@@ -1661,13 +1606,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
     );
   };
 
-  /**
-   * Stamp the executing Bot on the row this invocation holds. `begin` is the
-   * ONLY writer (migration 0126): the store's guard makes it a first-write-wins
-   * record, so an adoption of a row another invocation already stamped keeps
-   * THAT Bot's name in the summary. A lost write costs one name, never the
-   * Check — the caller still gets the id it holds.
-   */
   const recordExecutor = async (
     attemptId: string,
     lease: Lease,
@@ -1727,9 +1665,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
           adopted = await adopt();
         }
         if (adopted === null) return null;
-        // Stamped as soon as the lease is held, before any remote call: an
-        // abandoned invocation's row must still name the Bot that was about to
-        // run, because the recovery lane is the one that will conclude it.
         const executorBotId = await recordExecutor(claim.attempt.identity.attemptId, adopted, input.botId);
         if (input.latch?.isAbandoned() === true) {
           await recordTerminalizeOutcome(deps.db, claim.attempt.identity.attemptId, "no-handle", null).catch(() => {});
@@ -1984,9 +1919,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         input.inheritedHeadSha === undefined
           ? undefined
           : { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha };
-      // Resolved only for a proven publication: that is the one branch whose
-      // summary names who executed the review. The names join the text INSIDE
-      // the template, before `setCheckDesired` freezes it.
       const executor =
         proof === null ? undefined : await readCheckExecutor(deps.db, handle.scope, handle.executorBotId ?? null);
       const conclusion = decideConclusion({

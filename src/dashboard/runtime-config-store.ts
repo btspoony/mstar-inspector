@@ -832,14 +832,6 @@ export type ReviewRunState = {
   state: ReviewsRunAnswer;
   gate: ReviewRouteWorkflowGate;
   platform: ReviewPlatformRead;
-  /**
-   * Which READ failed when `state` is `unreadable-state` — the gate row, the
-   * platform switch, or the maintenance window. Never two at once (the first
-   * fault wins), and absent on every answer the read actually proves. The
-   * worker names it in the redelivery error and the card names it in the
-   * unreadable copy; without it both surfaces would blame the gate while
-   * printing the gate healthy.
-   */
   unreadableSource?: "gate" | "platform" | "maintenance";
 };
 
@@ -885,9 +877,6 @@ export async function reviewRunState(db: DashboardD1, knownMaintenance?: Mainten
   if (gate.mode !== "on") return { state: "blocked-deployment-gate", gate, platform };
   if (!platform.enabled) return { state: "paused-platform", gate, platform };
   const maintenance = knownMaintenance ?? (await getMaintenanceMode(db));
-  // An UNREADABLE window is a third unknowable fact, not a closed one: minting
-  // `paused-maintenance` would claim a proven cause, minting `running` would
-  // let a settings outage unlock traffic. Only a KNOWN closed window pauses.
   if (maintenance.unreadable) {
     return { state: "unreadable-state", gate, platform, unreadableSource: "maintenance" };
   }

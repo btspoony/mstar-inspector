@@ -459,9 +459,6 @@ export function parseReviewOutput(
     } catch {
       continue;
     }
-    // The seat-coverage block is read off THIS candidate — the one object the
-    // envelope is validated from — so the two can never disagree about which
-    // document the round produced.
     let candidateCoverage: ReviewCoverage | null = null;
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
       if ((parsed as Record<string, unknown>).severity !== undefined) {
@@ -472,12 +469,6 @@ export function parseReviewOutput(
             `harness merge classes are ${JSON.stringify(MERGE_CLASSES)}; use verdict + findings[].mergeClass`,
         };
       }
-      // The seat-coverage block is TRANSPORT metadata next to the envelope
-      // (coverage-wire.ts), never an envelope field: the closed engine gate
-      // must not see it. It is captured by the shared guard BEFORE stripping
-      // (a malformed block is no coverage at all, never a parse failure) and
-      // stripped before every check below, so the envelope alone decides the
-      // parse.
       if (Object.hasOwn(parsed, "coverage")) {
         const { coverage, ...envelopeOnly } = parsed as Record<string, unknown>;
         candidateCoverage = isReviewCoverage(coverage) ? coverage : null;

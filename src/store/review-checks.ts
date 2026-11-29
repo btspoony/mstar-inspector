@@ -225,14 +225,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const NONTERMINAL_WHERE = "terminal_ms IS NULL";
 
-/**
- * The launch whose PAID result is durable (`persisted`) for the Check's own
- * key + generation: the paid step is over, so the Check no longer has to wait
- * out its execution deadline once no live lease holds it (I-000684 — a host that
- * died after persisting the result leaves that Check queued with nothing
- * selecting it). The state is the attempt's own frozen identity, never a head
- * match, and it grants no authority over a live holder.
- */
 const LAUNCH_PERSISTED_SQL = `EXISTS (
     SELECT 1 FROM review_launches l
      WHERE l.attempt_key = review_checks.attempt_key
@@ -244,25 +236,9 @@ const LAUNCH_PERSISTED_SQL = `EXISTS (
  * The §7.11.2 due predicate, SHARED by the selector and the recovery claim so
  * the two can never drift (`claimCheckRecovery` repeats the selector's full
  * eligibility by contract). Bound values, in order: `maxAttempts`, `nowMs`,
- * `nowMs`, `nowMs - CHECK_STALE_HOLDER_MS`, `nowMs`, `nowMs`, `nowMs`.
- *
- * The second disjunct is the OWED shape: a resumed publication that could not
- * adopt its Check recorded the obligation on the attempt row (`check_owed_ms`),
- * and that attempt is due as soon as no live lease holds it — the publication
- * proof it concludes from is already durable, so it must not wait out the
- * execution deadline.
- *
- * The PERSISTED launch (`LAUNCH_PERSISTED_SQL`) joins the FIRST shape for the
- * same reason: once the attempt's paid result is durable, its Check does not
- * have to wait out `execution_deadline_ms` — it is due as soon as NO LIVE LEASE
- * holds it (the ordinary lease clause, unchanged). A live execution holder keeps
- * full authority whatever its silence: it may still be collecting, and taking
- * its lease would fence the conclusion it already knows (a staging conflict's
- * `pre-publication-failure`, say) out of the row. The lease is the fence; the
- * launch state only decides whether the row waits for the deadline after the
- * holder is gone. `recovery_state`, the due time, the attempt cap and
- * `terminal_ms IS NULL` still gate it, so a concluded Check is never selected
- * and nothing is re-run or re-published.
+ * `nowMs`, `nowMs - CHECK_STALE_HOLDER_MS`, `nowMs`, `nowMs`, `nowMs`, `nowMs`.
+ * See `docs/specs/feature/review-lifecycle.md` § 7.11.2 for what each disjunct
+ * means.
  */
 const CHECK_DUE_PREDICATE = `recovery_state IN ('pending','remote-unconfirmed')
           AND attempts < ?
@@ -320,9 +296,6 @@ export function attemptKey(input: {
     input.triggeredBy,
     input.action,
   ]);
-  // A `check_run.rerequested` rerun keys on the run it was asked to rerun:
-  // two reruns of one head get fresh checks, an ordinary key stays byte-
-  // identical so nothing else sees a new shape.
   return input.rerunCheckRunId === undefined ? base : `${base}#rerun:${input.rerunCheckRunId}`;
 }
 
@@ -443,6 +416,9 @@ async function runFenced(
  * (spec §7.9: an adapter "never mutates a caller-supplied run without its
  * persisted ownership record"). Named so consumers import the contract instead
  * of reconstructing it from the reader's signature.
+ *
+ * `executorBotId` is the Bot that executed this attempt, recorded once by
+ * `begin`; it is null before that write and on a pre-0126 row.
  */
 export type CheckOwnership = {
   identity: CheckIdentity;
@@ -454,7 +430,6 @@ export type CheckOwnership = {
   desiredSummary: string | null;
   terminalFailureStatus: CheckFailureStatus | null;
   publicationId: string | null;
-  /** The Bot that executed this attempt, recorded once by `begin`; null before it, and on pre-0126 rows. */
   executorBotId: string | null;
   correctionDesired: Exclude<CheckDesired, "in_progress"> | null;
   correctionGeneration: number | null;
@@ -495,45 +470,17 @@ export async function getCheckOwnership(
 
 
 /**
- * Fenced attempt claim. In ONE serialized batch, insert the next generation
- * only when no nonterminal row exists for `attempt_key` AND no generation of
- * that key already ENDED with a proven publication, carrying holder +
- * `lease_epoch = 1` + `lease_until_ms = execution_deadline_ms`, then read the
- * result back.
- *
- * Outcomes (spec §7.9):
- *   - `claimed`  — this holder owns the live lease on a fresh generation.
- *   - `busy`     — a NONTERMINAL attempt exists, whatever its generation. An
- *                  expired one still belongs to recovery, never to a concurrent
- *                  paid-review claim, so expiry never turns busy into claimed.
- *   - `terminal` — a generation for this key already ended WITH a proven
- *                  publication (observed success/neutral): the dedup answer,
- *                  and no second Check is created for the same head.
- *
- * A generation that ended WITHOUT a proven publication (observed failure or
- * unknown) is legitimately retryable: the next claim inserts generation N+1
- * with a fresh UUID and external id (spec §7.9's queue-retry rule). Terminal
- * history is never rewritten, and a losing concurrent insert REREADS the
- * active row rather than assuming its own MAX+1.
- *
- * Honesty bound (RL-12): the partial unique index serialises LOCAL claims. It
- * says nothing about GitHub create idempotency — `external_id` is correlation,
- * not a server-side idempotency key.
- */
-/**
  * The proof predicate ONE linked publication row must satisfy before its
- * confirmation proves anything about the `review_checks` row it is linked to
- * (spec §7.9a): the row must BE the Check's link, carry a proof whose every
- * PublicationProof field is present with the right JSON type, whose embedded
- * identity agrees with its own journal row AND with the Check row the link
- * hangs on, and whose contract values hold (round >= 1, commentId > 0,
- * positive confirming stamp, 64-hex body digest). `claimAttempt`'s dedup
- * probe and the correctable-mark transition/ordering share this ONE fragment,
- * so the dedup answer and the recovery ordering cannot drift apart
- * (I-000673). References are unqualified `pub.*` for the publication and
- * `review_checks.*` for the Check row: inside the dedup probe they resolve to
- * the probe's own joined rows; inside the mark's `EXISTS`/`CASE` they
- * correlate to the row being tested.
+ * confirmation proves anything about the `review_checks` row it is linked to.
+ * `claimAttempt`'s dedup probe and the correctable-mark transition/ordering
+ * share this ONE fragment, so the dedup answer and the recovery ordering cannot
+ * drift apart (I-000673). References are unqualified `pub.*` for the publication
+ * and `review_checks.*` for the Check row: inside the dedup probe they resolve
+ * to the probe's own joined rows; inside the mark's `EXISTS`/`CASE` they
+ * correlate to the row being tested — a writer must keep that shape, because a
+ * qualified table name breaks one of the two.
+ *
+ * See `docs/specs/feature/review-lifecycle.md` § 7.9a.
  */
 const LINKED_PROOF_SQL = `
        pub.id = review_checks.publication_id
@@ -1169,7 +1116,6 @@ export async function setCheckExecutorBot(
   if (await runFenced(db, id, lease, `executor_bot_id = ?`, [botId], nowMs, "executor_bot_id IS NULL")) {
     return botId;
   }
-  // The row already names a Bot (a stale invocation's write, or an adoption).
   const row = await db
     .prepare(`SELECT executor_bot_id FROM review_checks WHERE id = ?`)
     .bind(id)
@@ -1712,14 +1658,7 @@ export async function recordCheckObservation(
   );
 }
 
-/**
- * A terminal unconfirmed mark is correctable NOW only when its linked
- * publication carries a proof the reader would accept (`LINKED_PROOF_SQL`),
- * no newer open generation supersedes the row and the App pair is usable.
- * The reopen transition's guard and the batch's ordering class read this ONE
- * predicate, so a link the reader would reject is never ordered as if it
- * could be corrected (I-000673).
- */
+/** See `docs/specs/feature/review-lifecycle.md` § 7.9a, "Late correction". */
 const CORRECTABLE_NOW_SQL = `EXISTS (
             SELECT 1 FROM review_publications pub
              WHERE ${LINKED_PROOF_SQL}
@@ -2273,6 +2212,10 @@ export { readPublicationProof } from "./finding-lifecycle";
  * `scorePct: null` (unreadable gate input, never a fallback to another
  * attempt's score). Missing row → `null`. Read-only: it never mutates or
  * fabricates an outcome.
+ *
+ * The seat coverage rides the PUBLICATION payload beside the envelope, not
+ * inside it (§7.8), and a stored value is believed only once it passes the
+ * shared coverage guard — anything else is no coverage, never a summary source.
  */
 export async function readPublishedReview(
   db: D1Like,
@@ -2345,9 +2288,6 @@ async function readPublicationReview(
   const artifact = recordOf(recordOf(parseJson(row.payload_json))?.artifact);
   const envelope = recordOf(artifact?.payload);
   if (envelope === null || typeof envelope.verdict !== "string") return null;
-  // The seat coverage rides the PUBLICATION payload (not the envelope): a
-  // stored value must pass the shared guard to be believed — anything else is
-  // no coverage, never a summary source.
   const coverage = recordOf(parseJson(row.payload_json))?.seatCoverage;
   return {
     verdict: envelope.verdict,

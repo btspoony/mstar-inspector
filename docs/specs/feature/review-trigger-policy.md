@@ -76,12 +76,17 @@ rerequested is a trigger, never a bypass.
   `rerun_check_run_id` it was asked to rerun, `pr_number` from the row, and
   `owner`/`repo` from the delivery's current name (the row may predate a
   rename) — the delivery's own `pull_requests` is advisory only (empty on
-  fork PRs).
+  fork PRs). `installation_id` comes from the delivery as well; only
+  `pr_number` is row-authoritative, and a watermark row that lags the real
+  head is caught later by the checkout fence rather than by comparing
+  timestamps.
 - **GitHub requires a new run.** A concluded run cannot be re-queued, so
   acceptance attaches a fresh `review_checks` attempt under
   `(triggered_by=check_run, action=rerequested)` — the same
   `attachCheckAtAcceptance` path every job takes; the new `attempt_key`
-  distinguishes it from the run being rerun.
+  distinguishes it from the run being rerun. The key appends `#rerun:<run id>`
+  to the ordinary tuple only for these deliveries, so two reruns of one head get
+  fresh Checks while an ordinary key stays byte-identical.
 - **An already-reviewed head is never paid twice.** The rerun's KV claims
   key under `{idemKey}:rerun:{check_run_id}`, so the plain key's `done`
   never swallows it; the head is part of the idemKey, so the same run id

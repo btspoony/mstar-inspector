@@ -59,7 +59,6 @@ export type BotScopedRow = {
   sandbox_image_id: string;
   multiplier: number;
   monthly_rp: number | null;
-  /** NULL = live. Set = archived: kept, listed, never selected by the relay. */
   archived_at: string | null;
   deleted_at: string | null;
   created_at: string;
@@ -147,7 +146,6 @@ export type BindInstallationOutcome =
   | "bound_elsewhere"
   | "unknown"
   | "app_unavailable"
-  /** The actor stopped being an owner/admin before the batch ran. */
   | "not_manager";
 
 /**
@@ -195,21 +193,8 @@ export type DeliveryOutcome =
   | "skipped"
   | "refused";
 
-/**
- * The verdict tier the dashboard's ordered delivery reads rank on; the
- * expression is migrations/0113_delivery_health_index_refused.sql's index
- * expression byte-for-byte: change both, never one (a drifted index is a
- * silent temp-B-tree, not an error).
- */
 const DELIVERY_VERDICT_TIER_SQL = `CASE WHEN outcome IN ('ok', 'paused', 'rejected', 'refused') THEN 0 ELSE 1 END`;
 
-/**
- * Restricts `webhook_deliveries` rows to repositories the bound workspace has a
- * live target for on the same bot. A workspace that does not own a shared bot
- * reads only its own repositories' deliveries; rows without a repository
- * (installation, ping) belong to the owner alone. One `?`: the workspace id.
- */
-/** D1 caps a statement at 100 bound parameters; one id per bot plus the optional workspace id. */
 const DELIVERY_SUMMARY_CHUNK = 90;
 
 const DELIVERY_WORKSPACE_REPO_SQL = `EXISTS (SELECT 1 FROM review_targets t
@@ -271,17 +256,6 @@ const PULL_REQUEST_LEDGER_ORDER = "last_seen_at DESC, pr_number DESC";
 
 const PULL_REQUEST_REPO_PREDICATE = " AND owner = ? AND repo = ?";
 
-/**
- * The current-head failure predicate, appended to every failure count the
- * dashboard reports and to the failures page unless it asks for history: a
- * `review_failures` row is attributed to the PR's CURRENT head only when its
- * own `head_sha` equals the head recorded on the same-target ledger row.
- * Empty-head rule: a row with `head_sha = ''` names no head, so it is never
- * attributed to a head — the `<> ''` half excludes it even when the PR's own
- * head_sha is NULL or empty. A NULL ledger head compares false and also
- * matches nothing. Correlation runs through `target_id` (the ledger key), so
- * a same-named PR on a different target's head cannot leak in.
- */
 const PULL_REQUEST_HEAD_FAILURE_SQL = `AND f.head_sha <> '' AND f.head_sha = (
     SELECT p.head_sha FROM pull_requests p
     WHERE p.target_id = f.target_id AND p.owner = f.owner AND p.repo = f.repo AND p.pr_number = f.pr_number)`;
@@ -461,25 +435,6 @@ function countOf(result: AppsStoreBatchResult): number {
   return row?.n ?? 0;
 }
 
-/**
- * The bind write. Its WHERE clause IS the bindability predicate — the route's
- * admission (`bindAdmission`) and this write apply the same facts:
- *
- *  - the installation is live (`removed_at IS NULL`);
- *  - it is unbound, bound to this workspace, or bound to a workspace that was
- *    deleted (a dead binding counts as unbound — first binder wins);
- *  - the App is still BINDABLE (`APP_BINDABLE_SQL` — live, shared, at least one
- *    live association): the very predicate the route admitted through, so an
- *    App unshared or deleted after the route checked it refuses HERE;
- *  - the binding workspace is itself live;
- *  - the ACTOR is currently an owner/admin of that workspace. The OAuth round
- *    trip and the GitHub account proof sit between the route's role read and
- *    this write, so a manager removed or demoted in that window must bind
- *    nothing: workspace liveness is not actor authorization.
- *
- * Being one UPDATE means the check and the write cannot be split by another
- * writer: SQLite evaluates the predicate against the row it writes.
- */
 function bindUpdate(
   db: AppsStoreD1,
   appId: string,
@@ -503,15 +458,6 @@ function bindUpdate(
     .bind(appId, installationId, workspaceId, actorUserId);
 }
 
-/**
- * The install state for `(appId, workspaceId)`, written only when the App and
- * the workspace are live and no state exists yet. `guard` is the writer's own
- * precondition on the batch: the bind passes `changes() > 0` (only a bind that
- * actually wrote may install), and the revival path passes the live-installation
- * existence check. `createApp` passes none — a cap refusal leaves no App row,
- * so this statement finds nothing to select. `NOT EXISTS` makes a repeat a
- * fixed point rather than a second row.
- */
 function installStateInsert(
   db: AppsStoreD1,
   appId: string,
@@ -532,15 +478,8 @@ function installStateInsert(
     .bind(appId, workspaceId);
 }
 
-/** The bind precondition: the batch's own UPDATE wrote the binding. */
 const BIND_WROTE_GUARD = " AND changes() > 0";
 
-/**
- * Is this user, RIGHT NOW, an owner/admin of this live workspace? The bind's
- * refusal path asks the same question the write's WHERE clause already asked,
- * so a bind refused for that reason is reported as the authorization failure it
- * is instead of as a missing App.
- */
 async function isWorkspaceManager(
   db: AppsStoreD1,
   workspaceId: string,
@@ -557,13 +496,6 @@ async function isWorkspaceManager(
   return row !== null;
 }
 
-/**
- * The chain for the state the PREVIOUS statement created, on the BIND path —
- * one workspace per call, so `changes() > 0` is unambiguous there (the revival
- * path restores several workspaces at once and uses the batch stamp instead).
- * Keeps the owner's positions and only the bots this workspace may mount (D35),
- * and never rewrites a chain that exists.
- */
 function installChainCopy(
   db: AppsStoreD1,
   appId: string,
@@ -588,38 +520,12 @@ function installChainCopy(
     .bind(appId, workspaceId);
 }
 
-/**
- * One D1 clock reading, used as a batch stamp. Two statements in one batch may
- * each get their own `strftime('now')`, so the value has to be read once and
- * passed to both: it is what lets the chain copy identify the states the batch
- * itself created.
- */
 async function readClock(db: AppsStoreD1): Promise<string> {
   const row = await db.prepare(`SELECT strftime('%Y-%m-%d %H:%M:%f','now') AS now`).first<{ now: string }>();
   if (!row) throw new Error("D1 returned no clock row");
   return row.now;
 }
 
-/**
- * The invariant the revival path restores: a live, bound installation of an App
- * implies its workspace's install state. Read from the installation rows THEM-
- * SELVES inside the batch — never from a pre-batch read, so a removal that lands
- * between the two cannot clear `removed_at` and leave no state behind.
- *
- * Three details carry the correctness:
- *   • `SELECT DISTINCT` — several installations of one App may bind to ONE
- *     workspace (the bind path allows it), so the source set is deduplicated to
- *     one state per `(app, workspace)`; without it the composite primary key
- *     aborts the batch.
- *   • `?3` is the batch's own clock reading, so the state row carries a stamp
- *     unique to this call. The chain copy below reads that stamp to identify
- *     exactly the states THIS batch created.
- *   • `NOT EXISTS` keeps a repeat a fixed point and never rewrites a state that
- *     already exists.
- *
- * `installationId` narrows to one physical installation (the upsert path);
- * `null` means every live installation of the App (the reconcile path).
- */
 function installStateFromInstallations(
   db: AppsStoreD1,
   appId: string,
@@ -641,26 +547,12 @@ function installStateFromInstallations(
     .bind(appId, stamp, ...(installationId === null ? [] : [installationId]));
 }
 
-/**
- * The initial chain of the states the PREVIOUS statement created — identified by
- * the batch stamp it wrote into `created_at`, never by `changes() > 0`: a
- * statement-wide count cannot say WHICH rows were added, so a second workspace
- * restored in the same batch would borrow it and land a copy in a workspace
- * whose state already existed.
- *
- * A state that already existed therefore never reaches this statement, and its
- * chain is left exactly as it was — including the legal EMPTY chain (D35) and a
- * chain that was already configured. The `NOT EXISTS` is the second belt: even a
- * stamp collision cannot rewrite a chain that exists.
- */
 function installChainForCreatedStates(
   db: AppsStoreD1,
   appId: string,
   installationId: number | null,
   stamp: string,
 ): AppsStoreStatement {
-  // The workspace scope rides on the state row here, so the copy is bounded by
-  // the installation this call restored rather than by any live row of the App.
   const scope =
     installationId === null
       ? ""
@@ -701,18 +593,7 @@ export function orphanInstallStateSql(s: string): string {
 }
 
 
-/**
- * The install state and its chain, removed when the workspace no longer holds
- * ANY installation of the App and does not own it (D35, ADR § install state):
- * removing one of several installations keeps both, and a reinstall takes a
- * fresh copy of the App owner's chain. A bot row and an installation row are
- * never deleted here — the state is an aggregate over relations that outlive
- * it. Chain rows go first: their composite foreign key names the state.
- */
 function installStateSweep(db: AppsStoreD1, appId: string): AppsStoreStatement[] {
-  // One predicate, two targets: the row's own key columns name the state it
-  // belongs to, and both `app_installations` rows and their chain rows carry
-  // that pair.
   const orphaned = (row: string): string => `EXISTS (
       SELECT 1 FROM app_installations s
        WHERE s.github_app_id = ?1
@@ -743,29 +624,11 @@ export const APP_READ_SQL = {
 
 const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL WHERE g.github_app_id = ?1 AND g.deleted_at IS NULL AND (w.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = g.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?2)) ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id LIMIT 1`;
 
-/**
- * The App-level half of bindability, spelled ONCE for every surface that
- * offers or performs a bind: a live SHARED App with at least one live
- * associated workspace. It is `getLiveSharedAppById`'s own predicate — the
- * resolver the bind route admits through — and `bindUpdate` and both pending
- * lists reuse it, so a row can never offer an action the route refuses and the
- * write can never accept one the route would not have admitted. Alias the App
- * as `g`.
- */
 const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
           AND EXISTS (SELECT 1 FROM app_workspaces aw
                         JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
                        WHERE aw.app_id = g.id)`;
 
-/**
- * The bot-scoped read faces: the BOT's own columns, authorized from its own
- * row. The owner is `review_bots.workspace_id` (D5/D34 — no App owns a bot);
- * a consumer workspace sees the bot through its own `scope = 'shared'` or a
- * live target it already holds on it. No App row is consulted: a bot without
- * a same-id App resolves the same, and a same-id App in another workspace
- * cannot shift the authorization. An all-digits id is rejected before any
- * query — it names the numeric App id space, never a bot (F1).
- */
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
 
@@ -806,11 +669,6 @@ export type ReviewBotRow = {
   updated_at: string;
 };
 
-/**
- * One `shared` bot as a workspace's creation chooser lists it (contract § 7.1).
- * `target_count` is the ADDRESSED workspace's live targets on that bot, so the
- * same bot reads a different number in each workspace that may use it.
- */
 /** F9: one shared App as the marketplace chooser renders it. */
 export type SharedAppCardRow = {
   id: string;
@@ -827,11 +685,9 @@ export type SharedBotRow = {
   id: string;
   github_slug: string | null;
   name: string;
-  /** The owning App's cached GitHub description — omitted when empty (D22). */
   github_description?: string | null;
   owner_workspace_id?: string | null;
   owner_workspace_name?: string | null;
-  /** The owner's chain on this App, position order (D38) — empty pre-chain. */
   capability?: string | null;
   target_count: number;
 };
@@ -850,19 +706,10 @@ export type UsableBotListRow = {
   shared_at: string | null;
   multiplier: number;
   monthly_rp: number | null;
-  /**
-   * The ceiling the relay enforces for the CALLING workspace: its
-   * `bot_quota_overrides` row when one exists, else the bot's own default.
-   */
   effective_ceiling: number | null;
   archived_at: string | null;
 };
 
-/**
- * "Bots I can use" (D6/D18): the caller's own bots first, then shared ones —
- * name case-insensitively inside each group, the bot id as tie-break. Scoped
- * to the workspace in SQL, so no caller can widen it by dropping a filter.
- */
 const USABLE_BOT_LIST_SQL = `
   SELECT r.id, r.name, r.description, r.workspace_id, r.scope, r.shared_at, r.multiplier, r.monthly_rp,
          r.archived_at, ws.name AS workspace_name,
@@ -874,12 +721,6 @@ const USABLE_BOT_LIST_SQL = `
    WHERE r.deleted_at IS NULL AND (r.workspace_id = ?1 OR r.scope = 'shared')
    ORDER BY (r.workspace_id = ?1) DESC, LOWER(r.name) ASC, r.id ASC`;
 
-/**
- * The SHARED BOTS a workspace may create a target on — the review-usage face's
- * "is a shared bot designated" read. Bot rows, bot scopes: this is NOT the
- * marketplace chooser (that one lists shared **Apps**, see
- * {@link SHARED_APP_LIST_SQL}).
- */
 const SHARED_BOT_LIST_SQL = `
   SELECT r.id, b.github_slug, r.name,
          (SELECT COUNT(*) FROM review_targets t
@@ -889,16 +730,6 @@ const SHARED_BOT_LIST_SQL = `
    WHERE r.scope = 'shared' AND r.deleted_at IS NULL
    ORDER BY r.name, r.id`;
 
-/**
- * F9: the marketplace chooser is a list of shared **GitHub Apps** — selected by
- * `github_apps.scope = 'shared'`, NEVER by a bot id that happens to equal an
- * App id. A shared App with no bot therefore still appears; a private App with
- * a same-id shared bot does not.
- *
- * Each card carries the App's own face (name, description, owner) plus one
- * capability line per bot the App's chain mounts at its owner — the same read
- * that initialises a chain at bind.
- */
 const SHARED_APP_LIST_SQL = `
   SELECT b.id, b.github_slug,
          COALESCE(b.github_name, b.github_slug, CAST(b.github_app_id AS TEXT)) AS name,
@@ -923,7 +754,6 @@ const SHARED_APP_LIST_SQL = `
 /** Create the github_apps / github_app_installations store over one D1 handle. */
 export function createReviewBotsStore(db: AppsStoreD1) {
   async function sweepTerminalPullRequests({ days, cap }: PullRequestRetention): Promise<number> {
-    // The state predicate must stay identical to idx_pull_requests_terminal_seen's WHERE (0099).
     const res = await db
       .prepare(
         `DELETE FROM pull_requests WHERE id IN (
@@ -938,7 +768,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     return res.meta.changes;
   }
 
-  /** True when the workspace has a live, named target on the bot; gates `DELIVERY_WORKSPACE_REPO_SQL` reads. */
   async function hasNamedTarget(appId: string, workspaceId: string): Promise<boolean> {
     const row = await db
       .prepare(
@@ -952,7 +781,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     return row !== null;
   }
 
-  /** `workspaceId` non-null scopes every summary to that workspace's target repositories. */
   async function deliverySummaries(
     appIds: string[],
     workspaceId: string | null = null,
@@ -1077,15 +905,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              SELECT id, ?2 FROM github_apps WHERE id = ?1 AND changes() > 0`,
           )
           .bind(id, input.workspaceId),
-        // Every App owns exactly one bot — the same id — the way the entity
-        // split created the migrated rows. Owned scope pays its own keys, so
-        // multiplier 1; a workspace flips the scope row later through the
-        // share/unshare path, which owns the multiplier re-price.
         db
           .prepare(
-            // The bot row follows the App row only when this call created it:
-            // a retry of the same hold (App row already present) must not
-            // duplicate the bot and trip its PRIMARY KEY.
             `INSERT INTO review_bots
                (id, workspace_id, name, multiplier, created_at, updated_at)
              SELECT id, ?2, name, 1, datetime('now'), datetime('now')
@@ -1093,19 +914,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM review_bots b WHERE b.id = ?1)`,
           )
           .bind(id, input.workspaceId),
-        // The owner's install state: an App this workspace created is an App it
-        // installs, with zero physical installations (D35, ADR § install
-        // state). A cap refusal leaves the ownership row absent, and this insert
-        // selects through it, so nothing is written for a refused creation.
         installStateInsert(
           db,
           id,
           input.workspaceId,
           " AND EXISTS (SELECT 1 FROM app_workspaces w WHERE w.app_id = g.id AND w.workspace_id = ?2)",
         ),
-        // …and its first chain row, naming the bot this batch created — the
-        // same id. The App's chain is never empty at creation, so a delivery
-        // resolves a bot from the first moment (D35).
         db
           .prepare(
             `INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
@@ -1139,12 +953,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row;
     },
 
-    /**
-     * One standalone bot row (no GitHub App behind it): an owned bot at
-     * multiplier 1 on the `omp` runtime, the same id/timestamp conventions
-     * `createApp` writes. The guarded INSERT re-checks the live workspace, so a
-     * workspace deleted between the route's gate and this write creates nothing.
-     */
     async createBot(input: {
       id: string;
       workspaceId: string;
@@ -1187,16 +995,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<GithubAppTenantRow>();
     },
 
-    /**
-     * The App a bind may act on, by GitHub's numeric id: live, SHARED and
-     * still associated with a live workspace ({@link APP_BINDABLE_SQL}).
-     *
-     * ONE predicate, deliberately — a caller resolving a bind cannot learn
-     * whether an App it may not bind exists. Missing, retired, owned by someone
-     * else, sharing revoked and left with no live association all answer
-     * `null`, and the route turns that into its single opaque 404. The caller's
-     * manager role is checked BEFORE this read, so a member never reaches it.
-     */
     async getBindableAppByGithubId(githubAppId: number): Promise<GithubAppTenantRow | null> {
       return db
         .prepare(
@@ -1210,14 +1008,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<GithubAppTenantRow>();
     },
 
-    /**
-     * A live shared App by its internal id, IGNORING the caller's relation —
-     * the resolver a bind uses. `getScopedAppByGithubId` answers "may this
-     * workspace see it", which a first bind cannot: the installation being
-     * bound is what CREATES the relation. The bind routes therefore resolve by
-     * identity and then prove the three facts that authorize it (live, shared,
-     * installation pending for this workspace).
-     */
     async getLiveSharedAppById(appId: string): Promise<GithubAppTenantRow | null> {
       return db
         .prepare(
@@ -1241,15 +1031,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<GithubAppTenantRow>();
     },
 
-    /**
-     * True when this install's chain can only execute through a bot the
-     * platform SHARES: it mounts at least one live shared bot of another
-     * workspace and mounts no bot of its own. That is the one case the relay
-     * consults the plan for — `selectReviewBot` admits an own bot by ownership
-     * before any plan read — so a route asking one step early asks this.
-     * An empty chain and a chain holding an own bot both answer false: the
-     * former is `no-review-bot` at delivery, the latter never needs the plan.
-     */
     async chainNeedsSharedBot(appId: string, workspaceId: string): Promise<boolean> {
       const row = await db
         .prepare(
@@ -1278,13 +1059,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return db.prepare(VISIBLE_BOT_SQL).bind(botId, workspaceId).first<BotScopedRow>();
     },
 
-    /**
-     * The operator's price view: every live Review Bot's `multiplier`, grouped
-     * by value, with the Bots at each value. Platform-wide by design — the
-     * operator is asking what the platform is currently priced at, and a
-     * rollback means editing each of these rows — so this read is NOT scoped by
-     * workspace and cannot live in `src/admin/` under the tenant read-face rule.
-     */
     async readMultiplierDistribution(): Promise<
       Array<{ multiplier: number; bots: Array<{ botId: string; name: string; workspaceId: string }> }>
     > {
@@ -1309,10 +1083,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /**
-     * F9: the marketplace chooser — shared **GitHub Apps** selected by
-     * `github_apps.scope`, never by an equal bot id.
-     */
     async listSharedApps(workspaceId: string): Promise<SharedAppCardRow[]> {
       const res = await db
         .prepare(SHARED_APP_LIST_SQL)
@@ -1321,11 +1091,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /**
-     * Every bot the workspace may use, in the D18 order the page renders. The
-     * store owns the `review_bots` read (tenant read-face allowlist), so the
-     * dashboard handler never names the table.
-     */
     async listUsableBots(workspaceId: string): Promise<UsableBotListRow[]> {
       const res = await db
         .prepare(USABLE_BOT_LIST_SQL)
@@ -1359,16 +1124,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row?.scope ?? null;
     },
 
-    /**
-     * The two display names a completed review's Check carries: the executing
-     * Review Bot's, and the display name of the GitHub App that published —
-     * resolved exactly as the dashboard's `appDisplayName` does (GitHub's own
-     * name, then its slug, then the App row's name, then the bare numeric id).
-     *
-     * `null` when the App row is gone; a deleted or unknown Bot leaves
-     * `botName` null. The caller turns either into the id it already holds, so
-     * an unreadable name is a fallback, never an error.
-     */
     async readExecutorNames(
       appId: string,
       botId: string | null,
@@ -1454,9 +1209,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              WHERE id = ? AND deleted_at IS NULL`,
           )
           .bind(id),
-        // The bot dies with its App: review configuration is meaningless for a
-        // deleted App, and the migration backfills the pair's deleted_at
-        // together, so the write keeps the invariant the schema started with.
         db
           .prepare(
             `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
@@ -1520,12 +1272,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         await upsert.run();
         return;
       }
-      // Only the AUTHORITATIVE upsert clears `removed_at`, so only it can revive
-      // a swept install state. WHICH row it revived is read from the row's own
-      // post-UPDATE columns inside this batch: a removal that landed since any
-      // earlier read is then already visible here, so the state is restored for
-      // exactly the rows the batch made live. An unbound row names no workspace
-      // and gives none a state (0104).
       const stamp = await readClock(db);
       await db.batch([
         upsert,
@@ -1545,11 +1291,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /**
-     * The live installations bound to one workspace — the only rows a shared
-     * bot's repository walk, target creation and bind may read for that
-     * workspace, since the bot's other rows belong to other customers.
-     */
     async listInstallationsBoundTo(appId: string, workspaceId: string): Promise<AppInstallationRow[]> {
       const res = await db
         .prepare(
@@ -1562,7 +1303,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /** The installation's live binding; a deleted workspace's binding reads as NULL. */
     async getInstallationBinding(
       appId: string,
       installationId: number,
@@ -1577,22 +1317,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ bound_workspace_id: string | null; removed_at: string | null }>();
     },
 
-    /**
-     * Bind a live installation to a workspace. First binder wins: a row already
-     * bound to another live workspace is never rebound here; a binding whose
-     * workspace was deleted counts as unbound.
-     *
-     * This write RE-STATES the route's admission in its own WHERE clause
-     * (`bindUpdate`), because the OAuth round trip happens between the two: an
-     * App unshared or deleted, this workspace deleted, or the ACTOR removed or
-     * demoted from owner/admin, in that window, refuses here instead of binding
-     * an installation the route no longer admits. The batch's guard is that same
-     * UPDATE, so the install state and the chain follow only a bind that
-     * actually wrote.
-     *
-     * `actorUserId` is the verified session user's `users.id` — the role read the
-     * route already made, re-proven inside the statement that writes.
-     */
     async bindInstallation(
       appId: string,
       installationId: number,
@@ -1601,24 +1325,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     ): Promise<BindInstallationOutcome> {
       const [res] = await db.batch([
         bindUpdate(db, appId, installationId, workspaceId, actorUserId),
-        // The workspace's install state, written in the same batch as the
-        // ownership proof: this bind is its first installation of the App. A
-        // refused bind (an UPDATE that matched nothing) writes none, and a later
-        // bind by a workspace that already holds the state writes none either.
         installStateInsert(db, appId, workspaceId, BIND_WROTE_GUARD),
-        // …and its chain: the App owner's chain on this App, keeping only rows
-        // whose bot this workspace may mount, positions preserved (D35).
         installChainCopy(db, appId, workspaceId),
       ]);
       if (res!.meta.changes > 0) return "bound";
-      // Refused. The actor's CURRENT role is the one fact the caller can act on:
-      // it means "you are no longer a manager", not "the App vanished".
       if (!(await isWorkspaceManager(db, workspaceId, actorUserId))) return "not_manager";
-      // Refused, and the actor still manages. Which other fact failed decides
-      // what the caller is told, and the question is asked with the SAME "a dead
-      // binding counts as unbound" rule the UPDATE and `bindAdmission` use: a
-      // LEFT JOIN onto live workspaces nulls a binding whose workspace was
-      // deleted, so it is never reported as a conflict the user could act on.
       const binding = await db
         .prepare(
           `SELECT i.removed_at, w.id AS bound_workspace_id FROM github_app_installations i
@@ -1628,26 +1339,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(appId, installationId)
         .first<{ removed_at: string | null; bound_workspace_id: string | null }>();
       if (binding === null || binding.removed_at !== null) return "unknown";
-      // A LIVE binding to another workspace is the one race the caller can
-      // understand (409). Everything else that refused — App unshared, deleted,
-      // left with no live association, or this workspace deleted — is the App
-      // no longer being bindable at all (404).
       return binding.bound_workspace_id !== null && binding.bound_workspace_id !== workspaceId
         ? "bound_elsewhere"
         : "app_unavailable";
     },
 
-    /**
-     * One App's unbound live installations this workspace may bind.
-     *
-     * The rows exist only for a BINDABLE App (`APP_BINDABLE_SQL`, the route's own
-     * predicate), so this list and the bind it offers cannot disagree.
-     *
-     * `canBind` is the manager fact the bind route checks first; it is stamped
-     * on every row so the App detail's install block renders the action only
-     * where the server says it may bind. A caller that has ALREADY proven the
-     * manager role (the bind admission itself) passes `true`.
-     */
     async listPendingInstallations(
       appId: string,
       canBind: boolean,
@@ -1667,14 +1363,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 
-    /**
-     * D43 (cutover DONE here): the installed set IS `app_installations` — one
-     * row per workspace's install of one App, written by `createApp`, the first
-     * bind, the revival path and the backfill. Targets and physical
-     * installations no longer decide membership: a target belongs to an
-     * installation, never the other way round. Joined to the live App, so a
-     * retired App contributes nothing.
-     */
     async listInstalledBotIds(workspaceId: string): Promise<string[]> {
       const res = await db
         .prepare(
@@ -1690,16 +1378,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results.map((row) => row.bot_id);
     },
 
-    /**
-     * Set, or clear, one bot's ceiling for ONE workspace. The bot's owner is the
-     * only writer — a per-workspace override is the owner's commercial decision,
-     * not the consumer's — and `monthly_rp > 0` is the DDL's own contract (D32:
-     * there is no "0 = disable").
-     *
-     * `null` deletes the row, which returns that workspace to the bot's DEFAULT
-     * ceiling. Both paths are one statement, so an override never lingers half
-     * written.
-     */
     async setBotQuotaOverride(input: {
       botId: string;
       workspaceId: string;
@@ -1711,22 +1389,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .prepare("SELECT workspace_id, archived_at FROM review_bots WHERE id = ?1 AND deleted_at IS NULL")
         .bind(input.botId)
         .first<{ workspace_id: string; archived_at: string | null }>();
-      // The caller passes the OWNER it resolved; the store re-checks it against
-      // the row, so a caller that bypasses the route cannot write.
       if (owner === null || owner.workspace_id !== input.ownerWorkspaceId) return "not_owner";
       if (owner.archived_at !== null) return "archived";
       if (input.monthlyRp !== null && !isRpCeiling(input.monthlyRp)) {
         return "invalid";
       }
-      // The archive predicate rides the MUTATION, not the read above: an archive
-      // that lands between the two changes zero rows instead of leaving an
-      // override on a locked bot. The liveness probe rides the SAME batch as
-      // that write, because a read AFTER it cannot answer the question: an
-      // archive followed by a restore in between would report `ok` for a write
-      // that never happened.
       const live = "EXISTS (SELECT 1 FROM review_bots r WHERE r.id = ?1 AND r.deleted_at IS NULL AND r.archived_at IS NULL)";
-      // The probe carries `present` as well as `live`: a target DELETED before
-      // the batch must not be reported as an archived one.
       const probe = db
         .prepare(
           `SELECT ${live} AS live,
@@ -1747,17 +1415,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
               )
               .bind(input.botId, input.workspaceId, input.monthlyRp, input.now);
       const [probed, written] = await db.batch([probe, write]);
-      // A deleted target is the same answer the owner read gives: not the
-      // caller's bot. Only an ARCHIVED one is the archive refusal.
       const state = targetStateOf(probed);
       if (state === "gone") return "not_owner";
       if (state === "archived") return "archived";
-      // Live and unchanged: a clear of an absent override is a no-op, and the
-      // INSERT path always writes when the bot is live.
       return (written?.meta.changes ?? 0) > 0 || input.monthlyRp === null ? "ok" : "archived";
     },
 
-    /** Every override one bot carries, for the owner's editor. */
     async listBotQuotaOverrides(botId: string): Promise<Array<{ workspaceId: string; monthlyRp: number }>> {
       const res = await db
         .prepare("SELECT workspace_id AS workspaceId, monthly_rp AS monthlyRp FROM bot_quota_overrides WHERE bot_id = ?1 ORDER BY workspace_id")
@@ -1766,44 +1429,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /**
-     * Rewrite one install's chain to exactly `botIds`, in the order given,
-     * positions contiguous from 1, in ONE batch — the whole reorder commits or
-     * none of it does, so a reader can never see a hole or a duplicate position.
-     *
-     * The store refuses a workspace that is not the install's own: the chain
-     * belongs to the workspace whose `app_installations` row it is, and a shared
-     * App's chain is its owner's to write (D34, D35).
-     *
-     * A NEW bot must be live (not archived) and shared or owned by that
-     * workspace. A RETAINED id — one the install already mounts — is inserted
-     * regardless of its current scope or archive state: the UI shows such a row
-     * as skipped and the operator chose to keep it.
-     *
-     * Both halves are decided INSIDE the batch. The guard statement runs while
-     * the OLD chain is still there, so "retained" means "the chain holds this id
-     * right now" — not what the request read a moment earlier. A bot another
-     * request removed and archived in that window is neither retained nor
-     * mountable, the guard row's CHECK fires, and the whole batch rolls back.
-     *
-     * The chain's PRICE rides the same batch: the Apps list serves the product
-     * of the mounted multipliers, and a NEW mount may not push that product past
-     * `CHAIN_MULTIPLIER_MAX` (the most a storable ceiling can cover), because
-     * then no workspace could afford the review the chain prices. The product is
-     * computed from the ids being written against the multipliers stored at
-     * write time — never from a pre-batch read.
-     *
-     * This is a WRITE bound and nothing more. The reader accepts any positive
-     * finite product (`isServedChainProduct`), because a legal price edit on one
-     * mounted bot or a removal of a sub-1 factor lifts an admitted product past
-     * the bound, and neither write is this batch's to refuse. The charge stays
-     * guarded where the money is taken: `rpFor`/`chargeUsage` fail closed.
-     *
-     * The guard folds in exactly the factors the SERVED value does: a row the
-     * viewer may not price, and an archived row, both count as `1`. Anything
-     * else would let the foreign owner's private price, or a retirement the
-     * relay already skips, decide whether this workspace's mount is admitted.
-     */
     async replaceInstallChain(
       input: { appId: string; workspaceId: string; botIds: readonly string[] },
     ): Promise<"ok" | "not_installer" | "bot_unavailable" | "chain_too_large"> {
@@ -1813,13 +1438,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ present: number }>();
       if (own === null) return "not_installer";
 
-      // ONE batch: ADMISSION GUARD, clear, re-insert. The guard is the repo's
-      // existing recipe (0057, 0115, 0124): a real table with `CHECK (n = 0)`,
-      // inserted from a SELECT that counts the ids the rewrite cannot admit. A
-      // refused id makes that count non-zero, the CHECK fires, and the WHOLE
-      // batch — the DELETE included — rolls back. The original chain stays
-      // byte-identical: no reader ever sees a partial chain, and no compensating
-      // write can overwrite a concurrent edit.
       const requested = JSON.stringify(input.botIds);
       try {
         await db.batch([
@@ -1841,35 +1459,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                SELECT ?1, ?2, n FROM unadmitted WHERE n <> 0`,
             )
             .bind(input.appId, input.workspaceId, requested),
-          // The PRICE guard, same recipe, same table. Both halves ride the
-          // "mounts a NEW id" clause because ONLY a new mount can change the
-          // product in a way the reader refuses: multiplying in small (each
-          // individually legal) factors can underflow it to `0`, and new ids can
-          // push it past the write bound. A removal divides by a positive factor
-          // and a reorder keeps the same factors, so neither can produce a
-          // non-positive product and neither is ever vetoed — that is the
-          // operator's only way to repair an oversize chain, and the reader
-          // accepts the overshoot it leaves. It omits `n`, so its refusal is the
-          // column's NOT NULL rather than the table's CHECK — that is what tells
-          // the two refusals apart below.
-          //
-          // The product is taken in `json_each` key order (left to right, the
-          // same order the served `month.multiplier` reduces in), so an
-          // exactly-at-bound chain is admitted by the writer on the very bits
-          // the reader accepts. A rewrite that mounts no id the chain does not
-          // already hold can only shrink or reorder what is served, so it is
-          // admitted even when the old chain was already outside the domain:
-          // that is the operator's only way to repair it.
-          //
-          // A row the VIEWER may not price — a bot of another workspace that is
-          // no longer shared — counts as `1`, exactly as the read projection
-          // serves it. Folding its stored multiplier in would let the foreign
-          // owner's private price change whether THIS workspace's mount is
-          // admitted, which leaks the number the row masks. An ARCHIVED row
-          // counts as `1` for the same reason reversed: the served factor
-          // leaves it out, so a price the reader never applies must not veto a
-          // mount either. Both predicates are the read projection's, so the two
-          // cannot drift.
           db
             .prepare(
               `WITH RECURSIVE step(i, p) AS (
@@ -1907,16 +1496,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         ]);
       } catch (err) {
         if (!(err instanceof Error)) throw err;
-        // The batch rolled back; the ids that failed to insert are the ones this
-        // caller must retry without. Naming a specific one here would require
-        // reading state the failed batch never wrote, so the caller re-reads the
-        // chain and re-derives the list — the guard's rollback is the authority.
-        //
-        // A price refusal is its own outcome: the ids were all admissible, and
-        // the caller's fix is to mount fewer bots, not to re-derive the list.
-        // Its statement omits `n`, so the refusal is that column's NOT NULL —
-        // matched without the `table.column` spelling, which differs between
-        // the local driver and D1.
         if (/NOT NULL/.test(err.message) && /app_install_chain_guard/.test(err.message)) return "chain_too_large";
         if (!/app_install_chain_guard/.test(err.message)) throw err;
         return "bot_unavailable";
@@ -1924,11 +1503,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return "ok";
     },
 
-    /**
-     * F1: each of this workspace's Apps and the bots its CHAIN mounts there, in
-     * position order — one statement, no per-row read. Empty means "no chain":
-     * the month cell must read a dash, not a number.
-     */
     async listInstallChainBots(
       workspaceId: string,
     ): Promise<
@@ -1943,43 +1517,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           owned: boolean;
           available: boolean;
           multiplier: number;
-          /**
-           * The ceiling the relay enforces for THIS workspace: its
-           * `bot_quota_overrides` row when one exists, else the bot's own
-           * default. The default alone never leaves the store — it is the
-           * owner's pricing, not the viewer's ceiling.
-           */
           effectiveMonthlyRp: number | null;
           archived: boolean;
-          /**
-           * The bot's DEFAULT chain selector string; `null` = none configured
-           * OR the row is not available to this workspace (see the read).
-           */
           defaultChain: string | null;
-          /** The bot's runtime harness id; `null` under the same rule. */
           runtime: string | null;
         }>
       >
     > {
-      // The default chain and the effective ceiling ride this SAME statement as
-      // correlated subselects — `readDefaultChainSummary` and `readBotCeiling`
-      // are the same reads, but calling them per row would turn one statement
-      // into N+1 for a whole Apps page. The override's column is NOT NULL, so
-      // COALESCE expresses "override else default" exactly.
-      //
-      // The bot's DEFAULT selector, its runtime harness AND its price are the
-      // owner's configuration: a retained row whose bot stopped being available
-      // here (unshared, or owned by someone else) still shows its mount and its
-      // history, but not the configuration written after this workspace's
-      // relation ended. The availability predicate is the same one the mapper
-      // applies, so the two cannot drift.
-      //
-      // The PRICE is withheld to the effective `1` / `null` rather than nulled
-      // outright: `multiplier` is a number on the wire, and a factor of 1 is
-      // exactly what an unshared bot costs here (nothing runs it), so the served
-      // value states the truth without disclosing a price the owner can still
-      // change. `effective_monthly_rp` becomes `null` for the same reason — the
-      // relay skips the row, so no ceiling applies to it.
       const available = `(r.scope = 'shared' OR r.workspace_id = ?1)`;
       const res = await db
         .prepare(
@@ -2044,14 +1588,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           description: row.description,
           providerWorkspace: row.provider_workspace,
           owned: row.bot_workspace_id === workspaceId,
-          // A chain row whose bot the owner stopped sharing stays mounted but
-          // is skipped, so the panel can say so instead of offering a bot that
-          // will never run (D29).
           available: row.scope === "shared" || row.bot_workspace_id === workspaceId,
           multiplier: row.multiplier,
           effectiveMonthlyRp: row.effective_monthly_rp,
-          // A read-only fact: an archived bot stays mounted and listed, the
-          // relay just never selects it (T1's chain filter owns that rule).
           archived: row.archived_at !== null,
           defaultChain: row.default_chain,
           runtime: row.sandbox_image_id,
@@ -2061,12 +1600,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return byApp;
     },
 
-    /**
-     * Every live installation this workspace has bound, per App — the detail
-     * band's "installations" list and one batch for the whole Apps page. A
-     * removed row is not listed: its binding survives, the installation does
-     * not.
-     */
     async listBoundInstallationsByWorkspace(
       workspaceId: string,
     ): Promise<Map<string, AppInstallationRow[]>> {
@@ -2094,11 +1627,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return byApp;
     },
 
-    /**
-     * F6: the display name and numeric GitHub App id for each mounted App, so
-     * the bot page can link the App detail route's accepted identifier. Keyed
-     * by the local text id the chain stores.
-     */
     async listAppIdentities(
       appIds: readonly string[],
     ): Promise<Array<{ id: string; github_app_id: number; name: string }>> {
@@ -2116,21 +1644,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /**
-     * F16/F10: the installed tab's pending rows — one per unbound live
-     * installation of a SHARED App, each carrying the App's display name, its
-     * numeric GitHub id, and whether THIS caller may bind it.
-     *
-     * Only a BINDABLE shared App qualifies (`APP_BINDABLE_SQL` — live, shared,
-     * one live association), the same predicate the bind route admits through;
-     * an owned App's unbound installation is a webhook artifact, not an action.
-     * `canBind` is the manager fact the route checks first, so a member's row
-     * states the installation without offering the action.
-     *
-     * The statement has no placeholders: a workspace predicate here would
-     * contradict "shared App" (the App belongs to its owner, not to the reader),
-     * so there is nothing to bind — D1 rejects surplus parameters outright.
-     */
     async listWorkspacePendingInstallationsNamed(
       canBind: boolean,
     ): Promise<
@@ -2155,12 +1668,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 
-    /**
-     * F4/F9: the DEFAULT chain's selector string, read WITHOUT owner authority
-     * — the capability summary (D21) every viewer sees. It exposes no keys,
-     * no custom-provider material and no named chains, so publishing it to a
-     * consuming workspace leaks nothing but what the bot already does.
-     */
     async readDefaultChainSummary(botId: string): Promise<string | null> {
       const row = await db
         .prepare(`SELECT chain FROM bot_model_chains WHERE bot_id = ? AND name = 'default'`)
@@ -2204,16 +1711,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       observedAt: string,
     ): Promise<void> {
       const snapshot = JSON.stringify({ ids: liveInstallationIds, observedAt });
-      // The second UPDATE's POST-state, re-read INSIDE the batch: every
-      // installation GitHub reports live for this App now has `removed_at` NULL,
-      // whichever of them this pass revived. No candidate list is computed before
-      // the transaction, so a row stamped with an older timestamp between the read
-      // and the batch is still covered, and a concurrent removal cannot clear
-      // `removed_at` without its state coming back.
-      // A stamp of this call's own, shared by the state insert and the chain copy:
-      // it is how the copy recognises the states this batch created. Read ONCE —
-      // two statements would each get a different `now`, and `changes()` cannot
-      // say which rows were added.
       const stamp = await readClock(db);
       await db.batch([
         db
@@ -2275,10 +1772,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .run();
     },
 
-    /**
-     * `workspaceId` non-null scopes the summary to that workspace's target
-     * repositories (`DELIVERY_WORKSPACE_REPO_SQL`); null reads the whole App.
-     */
     async deliverySummary(appId: string, workspaceId: string | null = null): Promise<DeliverySummary> {
       if (workspaceId === null) return (await deliverySummaries([appId]))[appId]!;
       if (!(await hasNamedTarget(appId, workspaceId))) return { latest: null, rejected24h: 0 };
@@ -2307,11 +1800,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     sweepTerminalPullRequests,
 
-    /**
-     * `workspaceId` non-null scopes rows, `total`, `repos` and `types` to that
-     * workspace's target repositories (`DELIVERY_WORKSPACE_REPO_SQL`); null
-     * reads the whole App.
-     */
     async listDeliveries(
       appId: string,
       filters: DeliveryFilters,
@@ -2694,10 +2182,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       prNumber: number,
       page: PullRequestPageRequest,
     ): Promise<PullRequestRecordPage<PullRequestFailureDetailRow> | null> {
-      // `page.history === true` is the failures tab's all-history scope: no
-      // head predicate at all, so rows the count already excludes — old heads
-      // and empty-head rows alike — stay reachable. Any other value is the
-      // default current-head scope.
       const headPredicate = page.history === true ? "" : ` ${PULL_REQUEST_HEAD_FAILURE_SQL}`;
       const scopeBinds = ledgerScopeBinds(scope);
       const results = await db.batch([
@@ -2758,9 +2242,7 @@ export type BotScopeOutcome =
   | { outcome: "bot_not_found" }
   | { outcome: "outside_official_workspace" }
   | { outcome: "confirm_required" }
-  /** F12: the caller does not own the bot, or lacks the owner/admin role. */
   | { outcome: "forbidden" }
-  /** The bot is archived: restore is the only transition it accepts. */
   | { outcome: "archived" };
 
 /**
@@ -2772,7 +2254,6 @@ export type BotWriteOutcome =
   | "bot_not_found"
   | "forbidden"
   | "invalid"
-  /** The bot is archived: archive/restore are its only transitions. */
   | "archived";
 
 /**
@@ -2804,24 +2285,15 @@ const APP_SCOPE_READ_SQL = `
 const REVIEW_BOT_SCOPE_READ_SQL = `
   SELECT scope, shared_at, workspace_id, archived_at FROM review_bots WHERE id = ? AND deleted_at IS NULL`;
 
-/**
- * The target's state as a BATCH STATEMENT, not a read after it: a guarded write
- * that changed nothing cannot say why, and re-reading afterwards is unsound —
- * an archive followed by a restore would report `ok` for a write that never
- * happened. `present` separates a DELETED target (the caller's own missing-row
- * answer) from an ARCHIVED one, which is a refusal.
- */
 const LIVENESS_PROBE_SQL = `
   SELECT EXISTS (SELECT 1 FROM review_bots b
                   WHERE b.id = ? AND b.deleted_at IS NULL AND b.archived_at IS NULL) AS live,
          EXISTS (SELECT 1 FROM review_bots b WHERE b.id = ? AND b.deleted_at IS NULL) AS present`;
 
-/** The App's probe on the same rule (`github_apps` has no archive state). */
 const APP_LIVENESS_PROBE_SQL = `
   SELECT EXISTS (SELECT 1 FROM github_apps b WHERE b.id = ? AND b.deleted_at IS NULL) AS live,
          EXISTS (SELECT 1 FROM github_apps b WHERE b.id = ? AND b.deleted_at IS NULL) AS present`;
 
-/** One probe row: `live` = writable now, `present` = the row exists at all. */
 type LivenessRow = { live: number; present: number };
 
 /**
@@ -2864,12 +2336,6 @@ const officialWorkspaceGuardSql = (botIdRef: string) => `EXISTS (
              JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL
             WHERE w.app_id = ${botIdRef})`;
 
-/**
- * The BOT switch's official-workspace guard: the bot's owner is
- * `review_bots.workspace_id` (D5/D34 — no App owns a bot), so the guard binds
- * THAT column directly. app_workspaces answers where an APP is installed —
- * a different question the bot's shareability never reads.
- */
 const botOfficialWorkspaceGuardSql = `EXISTS (
            SELECT 1 FROM review_runtime_settings s
              JOIN workspaces ws ON ws.id = s.value AND ws.deleted_at IS NULL
@@ -2944,20 +2410,11 @@ const REVIEW_BOT_SCOPE_UNSHARE_SQL = `
   UPDATE review_bots SET scope = 'owned', shared_at = NULL
    WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL AND scope <> 'owned'`;
 
-/**
- * The shared transition engine behind both share switches. A same-value
- * transition is a no-op that appends nothing; `shared → owned` needs an
- * explicit `confirm: true`; `owned → shared` needs the entity's workspace to
- * BE the official workspace — the guard lives INSIDE the batch statements so
- * a concurrent re-designation cannot be raced through. Unsharing ignores that
- * last condition on purpose (a stale share stays revocable).
- */
 async function scopeTransition(
   db: AppsStoreD1,
   input: { id: string; scope: BotScope; confirm?: boolean; actor: string; now: string },
   sql: {
     read: string;
-    /** The in-batch liveness proof: `live` = 1 only while the target accepts a write. */
     probe: string;
     shareAudit: string;
     share: string;
@@ -2975,9 +2432,6 @@ async function scopeTransition(
   if (current.scope === scope) return { outcome: "ok", scope, sharedAt: current.shared_at };
   if (scope === "owned" && input.confirm !== true) return { outcome: "confirm_required" };
 
-  // The liveness probe rides the batch, so `archived` is the state the write
-  // saw: an archive followed by a restore before a later read would otherwise
-  // report a refusal as anything but what it was.
   const [probed, , write] =
     scope === "shared"
       ? await db.batch([
@@ -2991,9 +2445,6 @@ async function scopeTransition(
           db.prepare(sql.unshare).bind(id),
         ]);
 
-  // The batch's own probe decides: a target DELETED before it is an absent
-  // target, not an archived one, and the post-batch read cannot tell them
-  // apart (a restore between the two makes a refused write look live).
   const state = targetStateOf(probed);
   if (state === "gone") return { outcome: "bot_not_found" };
   if (state === "archived") return { outcome: "archived" };
@@ -3006,9 +2457,6 @@ async function scopeTransition(
     .bind(id)
     .first<{ scope: BotScope; shared_at: string | null; archived_at?: string | null }>();
   if (persisted === null) return { outcome: "bot_not_found" };
-  // The probe already proved the row live when the batch ran, so the remaining
-  // causes are a same-value transition that raced this one, or a guard the
-  // statement itself refuses (a non-official workspace's share).
   if (persisted.scope === scope) return { outcome: "ok", scope, sharedAt: persisted.shared_at };
   return { outcome: "outside_official_workspace" };
 }
@@ -3050,9 +2498,6 @@ export async function setReviewBotScope(
     confirm?: boolean;
     actor: string;
     now: string;
-    /** F12: the AUTHORIZING workspace + role. A mutation that bypasses the
-     * route still cannot write another workspace's bot, or write without the
-     * owner/admin authority the plan requires. */
     authority: { workspaceId: string; role: WorkspaceRole };
   },
 ): Promise<BotScopeOutcome> {
@@ -3065,8 +2510,6 @@ export async function setReviewBotScope(
   if (input.authority.role !== "owner" && input.authority.role !== "admin") {
     return { outcome: "forbidden" };
   }
-  // The archive flag is read AND enforced inside `scopeTransition`: its read
-  // carries `archived_at`, and both share statements carry `archived_at IS NULL`.
   return scopeTransition(
     db,
     { ...input, id: input.botId },
@@ -3081,11 +2524,6 @@ export async function setReviewBotScope(
   );
 }
 
-/**
- * The authorization every bot face-write shares: the row must be live, belong
- * to the AUTHORIZING workspace, and the role must be owner or admin. Read here,
- * inside the store, so a caller that bypasses the route cannot write either.
- */
 async function botWriteAuthority(
   db: AppsStoreD1,
   botId: string,
@@ -3099,18 +2537,10 @@ async function botWriteAuthority(
   if (owner === null) return "bot_not_found";
   if (owner.workspace_id !== authority.workspaceId) return "forbidden";
   if (authority.role !== "owner" && authority.role !== "admin") return "forbidden";
-  // An archived bot takes no configuration writes; flipping the flag itself is
-  // the one transition it accepts.
   if (mode === "active" && owner.archived_at !== null) return "archived";
   return "ok";
 }
 
-/**
- * One bot face-write statement: only the columns the caller carries, plus
- * `updated_at`. `sets` is built from fixed literals in this file, never from
- * request input, so a column name cannot be injected; omitting a column in a
- * partial body leaves whatever another manager wrote to it in between.
- */
 async function writeBotFace(
   db: AppsStoreD1,
   botId: string,
@@ -3118,9 +2548,6 @@ async function writeBotFace(
   sets: string[],
   values: unknown[],
 ): Promise<boolean> {
-  // `archived_at IS NULL` rides the UPDATE itself: an archive that lands
-  // between the authority read and this statement leaves zero rows changed, so
-  // the caller reports `archived` instead of silently writing a locked bot.
   const res = await db
     .prepare(
       `UPDATE review_bots SET ${sets.join(", ")}, updated_at = ?
@@ -3229,11 +2656,6 @@ export async function setBotArchived(
 }
 
 /**
- * Every live bot with its scope and the columns only the console needs
- * (workspace name, the official-workspace flag, live installation and target
- * counts) — name-ordered, one statement.
- */
-/**
  * F12: what a bot write is authorized against — the owning workspace and the
  * archive flag — read in ONE statement. `review_bots` has one reader module,
  * so this lookup lives here.
@@ -3305,7 +2727,6 @@ export type PullRequestReviewDetailRow = {
 export type PullRequestFailureDetailRow = {
   stage: string;
   error: string;
-  /** The PR author's sentence (migration 0107); NULL on older rows. */
   message: string | null;
   error_code: string | null;
   track_id: string | null;

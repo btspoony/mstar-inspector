@@ -259,12 +259,6 @@ export class SandboxV1 extends DurableObject {
     return container;
   }
 
-  /**
-   * THE one method that may start a container. Everything the start owes — the
-   * start, the inactivity setting and the marker write — must answer inside the
-   * caller's ONE absolute deadline, or the whole provisioning is `unavailable`
-   * and nothing is assumed about the slot.
-   */
   async provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome> {
     const markerOpts = { env: { MSTAR_ATTEMPT_MARKER: marker } };
     this.assertBounds(MARKER_WRITE_COMMAND, markerOpts);
@@ -296,8 +290,6 @@ export class SandboxV1 extends DurableObject {
           const written = await this.writeMarker(container, marker, markerOpts, deadlineEpochMs);
           if (!written) return { kind: "unavailable" };
         }
-        // The write is proved by reading it back, so `provisioned` never means
-        // "I sent a write": it means the slot carries this attempt's bytes.
         const confirmed = await this.readMarker(container, deadlineEpochMs);
         if (confirmed.kind !== "bytes" || confirmed.text !== marker) {
           return { kind: "unavailable" };
@@ -342,10 +334,6 @@ export class SandboxV1 extends DurableObject {
     });
     const result = await this.execCommand(container, command, opts, prepared);
     if ("kind" in result && result.kind === "reply-lost") {
-      // The command was opened; only its reply is missing. A caller that mutates
-      // the slot must treat this exactly like a lost reply on any other path,
-      // and the bound's own cause (a thrown fault OR a host timer) rides the
-      // message — this path has no outcome field to carry it.
       throw new Error(
         `the exec was issued and its reply was lost — the command may have run${result.cause === undefined ? "" : ` — ${result.cause}`}`,
       );
@@ -382,9 +370,6 @@ export class SandboxV1 extends DurableObject {
         const ran = await this.execCommand(container, command, { ...opts, deadlineEpochMs });
         return "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
       } catch (err) {
-        // The exec was opened; only its reply is missing. The cause is the one
-        // thing this boundary would otherwise discard before any caller logs it,
-        // sanitized against everything THIS exec carried.
         return {
           kind: "reply-lost",
           cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)),
@@ -393,11 +378,6 @@ export class SandboxV1 extends DurableObject {
     });
   }
 
-  /**
-   * `destroyed` and `stopped` both fence the slot; `stopped` is the platform
-   * having ended the incarnation already, which the caller's retention proof
-   * makes equivalent to destroying it. `unknown` destroys nothing.
-   */
   async destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome> {
     if (!isRetentionProof(retention)) return "unknown";
     return this.exclusive(async () => {
@@ -427,12 +407,6 @@ export class SandboxV1 extends DurableObject {
     this.revoked = true;
   }
 
-  /**
-   * The marker's verdict on one sampled running slot. `absent` (the file is not
-   * there) and `unreadable` (the read gave no verdict inside the deadline) are
-   * different observations and stay apart: only the first can be repaired by
-   * writing the marker.
-   */
   private async readMarker(
     container: Container,
     deadlineEpochMs: number,
@@ -450,7 +424,6 @@ export class SandboxV1 extends DurableObject {
     }
   }
 
-  /** Write the marker; `false` when it did not land or did not answer in time. */
   private async writeMarker(
     container: Container,
     marker: string,
@@ -531,12 +504,6 @@ export class SandboxV1 extends DurableObject {
       deadlineMs === undefined
         ? await container.exec(argv, execOptions)
         : await boundedAwait(container.exec(argv, execOptions), deadlineMs);
-    // The open may already have been dispatched by the platform, so a host
-    // timer here proves neither "did not run" nor "no result": lost reply. The
-    // sentence is this file's own constant — it names WHICH bound expired, and
-    // it survives an exec whose carried values cannot all be enumerated (an
-    // over-bound stdin), which is why it is not routed through the message
-    // sanitizer. The two timer paths stay distinguishable in the row.
     if (opened === AWAIT_EXPIRED) {
       return {
         kind: "reply-lost",
@@ -555,8 +522,6 @@ export class SandboxV1 extends DurableObject {
     }
     const output =
       deadlineMs === undefined ? await drained : await boundedAwait(drained, deadlineMs + KILL_GRACE_MS);
-    // The command demonstrably ran (it was opened); the reply missed the timer.
-    // Its output may already be durable on the slot, so this is a lost reply.
     if (output === AWAIT_EXPIRED) {
       return {
         kind: "reply-lost",

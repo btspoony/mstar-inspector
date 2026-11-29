@@ -67,14 +67,12 @@ import {
 import { useSaveSignal } from "../components/save-signal";
 import { LoadingNotice, LoadFailedNotice, NoticeRegion, PageNotice, SaveInFlight, type OpNotice } from "./PageNotice";
 import { ProvidersSection } from "./settings-providers";
-
 export type PendingAction =
   | { kind: "pause" | "resume" | "disable" | "enable" | "delete" }
   | { kind: "share" | "unshare" }
   | { kind: "remove-chain"; name: string }
   | { kind: "remove-key"; provider: string; keyId: string; last4: string }
   | { kind: "remove-custom"; providerId: string };
-
 function verifyReasonMessage(locale: SpaBoot["locale"], reason: string): string {
   if (reason === "invalid_key") return t(locale, "settings.verify.invalid_key");
   if (reason === "quota_exhausted") return t(locale, "settings.verify.quota_exhausted");
@@ -83,11 +81,9 @@ function verifyReasonMessage(locale: SpaBoot["locale"], reason: string): string 
   if (reason === "unsupported_provider") return t(locale, "settings.verify.unsupported_provider");
   return t(locale, "settings.verify.unexpected");
 }
-
 function isParamValue(value: unknown): value is string | number {
   return typeof value === "string" || typeof value === "number";
 }
-
 function paramsInterpolable(value: unknown): boolean {
   return (
     value === undefined ||
@@ -97,7 +93,6 @@ function paramsInterpolable(value: unknown): boolean {
       Object.values(value).every(isParamValue))
   );
 }
-
 function refusalBody(body: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(body);
@@ -108,7 +103,6 @@ function refusalBody(body: string): Record<string, unknown> | null {
     return null;
   }
 }
-
 /**
  * The add-key refusal's face: STATUS first, body second. The status picks the
  * cause family, and inside that family a keyed JSON body wins, then a
@@ -154,7 +148,6 @@ export function verifyRefusalMessage(locale: SpaBoot["locale"], status: number, 
       );
   }
 }
-
 export function settingsErrorMessage(locale: SpaBoot["locale"], body: string): string {
   try {
     const parsed = JSON.parse(body) as {
@@ -178,7 +171,6 @@ export function settingsErrorMessage(locale: SpaBoot["locale"], body: string): s
   }
   return body.trim() || t(locale, "common.loadFailed");
 }
-
 /**
  * Resolve a settings/pinned POST response to its op outcome: a mapped 4xx
  * resolves through the keyed resolver; a 2xx whose body reports
@@ -200,7 +192,6 @@ export function settingsOpOutcome(
   }
   return { kind: "success", message: successMessage ?? t(locale, "settings.changesSaved") };
 }
-
 /**
  * The identity-only App settings face: the GitHub identity card and nothing
  * else. Every manager face and every review-policy control lives on the pages
@@ -228,7 +219,6 @@ export function SettingsView({
     </div>
   );
 }
-
 /** The dialog copy for a confirmed action — shared with the bot page's remove actions. */
 export function pendingConfirmCopy(
   locale: SpaBoot["locale"],
@@ -313,7 +303,6 @@ export function pendingConfirmCopy(
   } as const;
   return map[pending.kind];
 }
-
 /**
  * (AD-623): the manager-face link target — the GitHub App settings
  * page derived from the cached public html_url. The slug is the segment right
@@ -341,7 +330,6 @@ export function githubAppSettingsUrl(githubHtmlUrl: string): string | null {
     return null;
   }
 }
-
 /**
  * The GitHub identity card — avatar, hyperlinked name,
  * description, and the numeric App id, fed by the cached GitHub profile the
@@ -369,12 +357,10 @@ export function AppInfoSection({
   workspaceId: string;
   canManage: boolean;
   onReload?: () => Promise<unknown>;
-  /** The creator face's credential state, folded into this section as one sub-row. */
   credentialsSlot?: ReactNode;
 }) {
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-
   async function refreshMetadata(): Promise<void> {
     setRefreshing(true);
     try {
@@ -408,9 +394,6 @@ export function AppInfoSection({
           className="h-12 w-12 shrink-0 rounded-full border border-(--border-default) object-cover"
         />
         <div className="flex min-w-0 flex-col gap-1">
-          {/* The name already rides the page header — the identity is stated
-              once. The block's GitHub entry is an ACTION link, labelled by
-              where it goes (manage for a manager, view otherwise). */}
           {app.github_html_url ? (
             <a
               href={settingsHref ?? app.github_html_url}
@@ -462,7 +445,6 @@ export function AppInfoSection({
     </FlowSection>
   );
 }
-
 /**
  * THE pending-installation bind flow, shared by the Apps list and the App
  * detail's install block: POST the bind, follow GitHub's authorize redirect
@@ -501,7 +483,6 @@ export async function postInstallationBind(
   }
   return "bound";
 }
-
 /**
  * The Installed tab's first block: the GitHub installation entry point.
  *
@@ -529,11 +510,6 @@ export function AppInstallSection({
   installation: SettingsManagePayload["installation"];
   pendingInstallations: SettingsManagePayload["pending_installations"];
   blocked: boolean;
-  /**
-   * False on a face that already stated the App's identity (the installed
-   * face): the name/avatar row disappears, the install entry and the bind
-   * state do not.
-   */
   showIdentity?: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
@@ -542,7 +518,6 @@ export function AppInstallSection({
   const href = appInstallHref(slug);
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
-
   async function bindInstallation(installationId: number): Promise<void> {
     setBinding(installationId);
     setBindFailed(false);
@@ -558,14 +533,6 @@ export function AppInstallSection({
       setBinding(null);
     }
   }
-
-  // The state-specific content, independent of whether the identity row renders:
-  // a face that already stated the App's name still needs its bind state.
-  //
-  // The install entry is NOT part of the identity row: a face that states the
-  // App's name once still owes the manager GitHub's install page, including
-  // when nothing is bound yet. `AppInstallIdentity` therefore gets no href
-  // here and this section renders the one link, so exactly one copy exists.
   const body = (
     <>
       {blocked || href === null ? null : (
@@ -635,7 +602,6 @@ export function AppInstallSection({
       ) : null}
     </>
   );
-
   return (
     <FlowSection title={t(locale, "settings.install")} subtitle={href === null ? undefined : t(locale, "settings.installCopy")}>
       {showIdentity ? (
@@ -644,8 +610,6 @@ export function AppInstallSection({
           name={name}
           avatarSrc={app.github_avatar_url}
           appId={app.github_app_id}
-          // The section's body renders the one install link; the identity row
-          // carries identity only, so either face yields exactly one entry.
           href={null}
         >
           {body}
@@ -656,7 +620,6 @@ export function AppInstallSection({
     </FlowSection>
   );
 }
-
 /**
  * The bot's installation roster — every installation the settings read
  * carries, one row each, under the same heading and count the header band
@@ -698,7 +661,6 @@ export function AppInstallationsSection({
       cell: () => <StatusBadge tone="success">{t(locale, "settings.installationsLive")}</StatusBadge>,
     },
   ];
-
   return (
     <FlowSection
       title={t(locale, "settings.installations")}
@@ -717,7 +679,6 @@ export function AppInstallationsSection({
     </FlowSection>
   );
 }
-
 /**
  * The runtime-harness selection (the harness mounted into the sandbox image),
  * rendered inside the bot page's sandbox section. The payload carries registry
@@ -737,11 +698,9 @@ export function RuntimeHarnessEditor({
   const [busy, setBusy] = useState(false);
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
-
   useEffect(() => {
     setSelected(payload.app.sandbox_image_id);
   }, [payload.app.sandbox_image_id]);
-
   async function save(): Promise<void> {
     setBusy(true);
     signal.start();
@@ -759,7 +718,6 @@ export function RuntimeHarnessEditor({
       setBusy(false);
     }
   }
-
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -791,7 +749,6 @@ export function RuntimeHarnessEditor({
     </div>
   );
 }
-
 /**
  * Review depth (migration 0047): the select's four faces. Three are the wire
  * levels; the fourth is the inherit face — it stores NULL and follows the
@@ -801,15 +758,12 @@ export function RuntimeHarnessEditor({
  * (Quick / Standard / Deep) sit side by side.
  */
 export const REVIEW_DEPTH_INHERIT = "inherit";
-
 export type ReviewDepthChoice = ReviewLevel | typeof REVIEW_DEPTH_INHERIT;
-
 const REVIEW_LEVEL_COPY: Record<ReviewLevel, { name: DictionaryKey; hint: DictionaryKey }> = {
   quick: { name: "settings.reviewDepthQuick", hint: "settings.reviewDepthQuickHint" },
   default: { name: "settings.reviewDepthStandard", hint: "settings.reviewDepthStandardHint" },
   deep: { name: "settings.reviewDepthDeep", hint: "settings.reviewDepthDeepHint" },
 };
-
 /** The depth select's faces, in order: the three levels, then the inherit face. */
 export function reviewDepthOptions(
   locale: SpaBoot["locale"],
@@ -828,7 +782,6 @@ export function reviewDepthOptions(
     },
   ];
 }
-
 function OpsRow({ title, copy, children }: { title: string; copy: string; children: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pt-3 pb-3 first:pt-0 last:pb-0">
@@ -840,7 +793,6 @@ function OpsRow({ title, copy, children }: { title: string; copy: string; childr
     </div>
   );
 }
-
 /**
  * The destructive ops zone (the plan's "danger zone"): pause/resume,
  * disable/enable and the soft delete — each one confirm-gated through the
@@ -910,9 +862,7 @@ export function OpsSection({
     </FlowSection>
   );
 }
-
 const NAME_MAX_LENGTH = 80;
-
 /**
  * The rename's ONE save pipeline: PUT the name and, on success, patch the live
  * membership list the top-bar switcher reads (`option.name`), so the label
@@ -935,7 +885,6 @@ export async function submitWorkspaceName(
   if (outcome.kind === "success") rename(workspaceRefOf(window.location.pathname), name);
   return outcome;
 }
-
 /**
  * Renames the workspace — owner-only, enforced by the server (the page gates
  * on the role before rendering it). Its value is the workspace's STORED name,
@@ -950,7 +899,6 @@ export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["loc
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const renameMembership = useRenameMembership();
-
   async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busy) return;
@@ -980,7 +928,6 @@ export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["loc
       setBusy(false);
     }
   }
-
   return (
     <FlowSection
       title={t(locale, "workspace.nameHeading")}
@@ -1013,7 +960,6 @@ export function WorkspaceNameCard({ locale, storedName }: { locale: SpaBoot["loc
     </FlowSection>
   );
 }
-
 type NumberSettingCopy = {
   heading: DictionaryKey;
   description: DictionaryKey;
@@ -1024,9 +970,7 @@ type NumberSettingCopy = {
   range: DictionaryKey;
   unreadable: DictionaryKey;
 };
-
 type NumberSettingValue = { value: number; min: number; max: number; degraded: boolean };
-
 function NumberSettingCard({
   locale,
   getPath,
@@ -1054,7 +998,6 @@ function NumberSettingCard({
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-
   useEffect(() => {
     let live = true;
     fetchJson(`${apiBase()}${getPath}`).then(
@@ -1074,9 +1017,7 @@ function NumberSettingCard({
     return () => {
       live = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt]);
-
   async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busy || loaded === null) return;
@@ -1107,7 +1048,6 @@ function NumberSettingCard({
       setBusy(false);
     }
   }
-
   return (
     <FlowSection title={t(locale, copy.heading)} subtitle={t(locale, copy.description)}>
       {failed ? (
@@ -1165,7 +1105,6 @@ function NumberSettingCard({
     </FlowSection>
   );
 }
-
 /**
  * The workspace review-concurrency cap — the tenant half of the runtime
  * configuration (iteration spec §1.1). Owner/admin only; the server re-checks
@@ -1201,7 +1140,6 @@ export function WorkspaceConcurrencyCard({ locale }: { locale: SpaBoot["locale"]
     />
   );
 }
-
 /**
  * The default review-gate floor for Apps connected later. Owner/admin only,
  * same server gate as the concurrency card. Existing Apps are untouched: this
@@ -1235,7 +1173,6 @@ export function WorkspaceCheckMinScoreCard({ locale }: { locale: SpaBoot["locale
     />
   );
 }
-
 /**
  * POST one pinned ops path and resolve the outcome — the ONE save pipeline for
  * every pinned-ops caller (the trigger-mode save included). Keyed JSON renders
@@ -1263,11 +1200,8 @@ export async function postPinnedOutcome(
   if (refetch) await reload();
   return outcome;
 }
-
 const DRAFT_CHAIN_TAB_ID = ":draft";
-
 const DRAFT_CHAIN_TAB: ChainTab = { id: DRAFT_CHAIN_TAB_ID, isDefault: false, chain: null };
-
 /**
  * (AD-551): the draft tab's label mirrors the lifted draft name live
  * — a non-blank input shows as-is (trim only gates the fallback), an
@@ -1278,7 +1212,6 @@ const DRAFT_CHAIN_TAB: ChainTab = { id: DRAFT_CHAIN_TAB_ID, isDefault: false, ch
 export function draftChainTabLabel(draftName: string, locale: SpaBoot["locale"]): string {
   return draftName.trim() ? draftName : t(locale, "settings.draftChain");
 }
-
 /**
  * The bot's model chains: the Default chain plus every named one, each edited
  * in place. Bot-scoped — rendered on the bot page, never on the target.
@@ -1309,12 +1242,10 @@ export function ChainsSection({
   const draft = draftOpen ? DRAFT_CHAIN_TAB : null;
   const tabs = draft ? [...storedTabs, draft] : storedTabs;
   const namedTabs = storedTabs.filter((tab) => !tab.isDefault);
-
   function openDraft(): void {
     setDraftOpen(true);
     setSelectedTab(DRAFT_CHAIN_TAB_ID);
   }
-
   return (
     <FlowSection
       title={t(locale, "settings.modelChains")}
@@ -1389,7 +1320,6 @@ export function ChainsSection({
     </FlowSection>
   );
 }
-
 export function SeatsSection({
   locale,
   payload,
@@ -1407,16 +1337,13 @@ export function SeatsSection({
   const [seats, setSeats] = useState<Record<string, string>>(() =>
     seatRoleValues(payload.model_role_ids, payload.model_roles, tabs),
   );
-
   useEffect(() => {
     setSeats(seatRoleValues(payload.model_role_ids, payload.model_roles, tabs));
   }, [tabIdSetKey]);
-
   const [notice, setNotice] = useState<OpNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
-
   async function submit(): Promise<void> {
     setBusy(true);
     signal.start();
@@ -1438,7 +1365,6 @@ export function SeatsSection({
       setBusy(false);
     }
   }
-
   return (
     <FlowSection title={t(locale, "settings.seats")} subtitle={t(locale, "settings.seatsCopy")}>
       <form
@@ -1492,7 +1418,6 @@ export function SeatsSection({
     </FlowSection>
   );
 }
-
 /**
  * The draft chain tab's panel (the shared editor pattern): the
  * full editor inside its own tabpanel — the name field first, then the model
@@ -1575,7 +1500,6 @@ export function DraftChainPanel({
     </div>
   );
 }
-
 function ChainEditor({
   locale,
   groups,
@@ -1598,11 +1522,9 @@ function ChainEditor({
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const probeProviders = groups.filter((group) => group.source === "probe");
-
   useEffect(() => {
     setChain(splitModelChain(stored));
   }, [stored]);
-
   async function save(): Promise<void> {
     setBusy(true);
     signal.start();
@@ -1620,7 +1542,6 @@ function ChainEditor({
       setBusy(false);
     }
   }
-
   const saveButton = (
     <>
       <Button
@@ -1639,7 +1560,6 @@ function ChainEditor({
       ) : null}
     </>
   );
-
   return (
     <div className="flex flex-col gap-3">
       {groups.length === 0 ? <p className="text-sm text-muted-foreground">{t(locale, "settings.noVerifiedModels")}</p> : null}

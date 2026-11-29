@@ -6,23 +6,9 @@ import type {
   UpgradeCursor,
 } from "../data-upgrades";
 
-/**
- * Rows this batch may attribute: an unattributed usage row whose review names
- * a bot, where that bot belongs to the SAME workspace that paid. The workspace
- * guard is the whole point — attributing a row to another tenant's bot would
- * report one workspace's spend on another's bot, and the per-bot month cell
- * would show it.
- *
- * `rp > 0` is the report's scope, not a filter on the write: a pre-metering row
- * (rp = 0) spends nothing, so leaving it unattributed changes no number anyone
- * reads, and counting it would drown the real signal. The WRITE still leaves
- * those rows alone, which keeps this item's blast radius to rows that carry a
- * charge.
- *
- * shortcut: the cursor is the row's `occurred_at || rowid`, an expression, so
- * each batch scans for the first N matching rows rather than seeking.
- * upgrade: when a stored, indexed attribution column exists to range over.
- */
+// shortcut: the cursor is the row's `occurred_at || rowid`, an expression, so
+// each batch scans for the first N matching rows rather than seeking.
+// upgrade: when a stored, indexed attribution column exists to range over.
 const UNATTRIBUTED = `
   SELECT u.rowid AS row_id, r.bot_id AS bot_id
     FROM usage_events u
@@ -35,52 +21,34 @@ const ATTRIBUTED_COUNT = `
   SELECT COUNT(*) AS n FROM usage_events u
    WHERE u.bot_id IS NOT NULL AND u.rp > 0`;
 
-/**
- * The work queue: charged rows this item can still attribute. This one must
- * reach zero.
- */
 const ATTRIBUTABLE_COUNT = `
   SELECT COUNT(*) AS n FROM usage_events u
     JOIN reviews r ON r.id = u.review_id
     JOIN review_bots b ON b.id = r.bot_id AND b.deleted_at IS NULL
    WHERE u.bot_id IS NULL AND u.rp > 0 AND b.workspace_id = u.workspace_id`;
 
-/** Unattributed rows whose review names a bot of ANOTHER workspace: never touched. */
 const CROSS_WORKSPACE_COUNT = `
   SELECT COUNT(*) AS n FROM usage_events u
     JOIN reviews r ON r.id = u.review_id
     JOIN review_bots b ON b.id = r.bot_id
    WHERE u.bot_id IS NULL AND u.rp > 0 AND b.workspace_id <> u.workspace_id`;
 
-/** Unattributed rows whose review names no bot at all: nothing to infer. */
 const NO_EVIDENCE_COUNT = `
   SELECT COUNT(*) AS n FROM usage_events u
     JOIN reviews r ON r.id = u.review_id
    WHERE u.bot_id IS NULL AND u.rp > 0 AND r.bot_id IS NULL`;
 
-/** Unattributed rows whose review's bot was soft-deleted: the bot is gone. */
 const BOT_GONE_COUNT = `
   SELECT COUNT(*) AS n FROM usage_events u
     JOIN reviews r ON r.id = u.review_id
     JOIN review_bots b ON b.id = r.bot_id AND b.deleted_at IS NOT NULL
    WHERE u.bot_id IS NULL AND u.rp > 0`;
 
-/**
- * Unattributed rows whose review is NOT IN `reviews` at all — a ledger row
- * orphaned from its review. Easy to forget, and forgetting it is how a charged
- * row escapes every count: it joins no review, so every other predicate above
- * skips it.
- */
 const UNMATCHED_REVIEW_COUNT = `
   SELECT COUNT(*) AS n FROM usage_events u
    WHERE u.bot_id IS NULL AND u.rp > 0
      AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.id = u.review_id)`;
 
-/**
- * Every charged row that can NEVER be attributed, counted by reason in ONE
- * statement. `verify` reports the total beside the work queue so an operator
- * sees the ceiling risk instead of reading a zero.
- */
 const PERMANENTLY_UNATTRIBUTABLE_SQL = `
   SELECT
     -- DISJOINT buckets, tested in this order: no review, then no bot evidence,
@@ -108,13 +76,6 @@ type UnattributableCounts = {
   unmatched_review: number;
 };
 
-/**
- * The named reasons, one row each. The four DISJOINT buckets sum to the number
- * of charged rows that no run of this item can ever attribute.
- *
- * `unmatched_review` exists because a row whose review is missing joins no
- * other bucket: forgetting it is exactly how a charged row escapes every count.
- */
 async function unattributable(db: DashboardD1): Promise<UnattributableCounts> {
   const row = await db.prepare(PERMANENTLY_UNATTRIBUTABLE_SQL).first<UnattributableCounts>();
   return {
@@ -126,7 +87,6 @@ async function unattributable(db: DashboardD1): Promise<UnattributableCounts> {
   };
 }
 
-/** The four buckets are disjoint, so the total is their sum. */
 function unattributableTotal(counts: UnattributableCounts): number {
   return (
     counts.cross_workspace +
@@ -144,19 +104,15 @@ type Candidate = { rowId: number; botId: string };
 async function countRows(db: DashboardD1, sql: string): Promise<number> {
   // shortcut: tenant-bypass — every count in this file is a workspace-scoped
   // aggregate or the guard itself; none projects a tenant-visible column.
+  // upgrade: tenant-filter the read once a caller needs a workspace parameter.
   return (await db.prepare(sql).first<{ n: number }>())?.n ?? 0;
 }
 
-/**
- * The page of unattributed rows a batch walks, ordered by row id. It pages over
- * EVERY unattributed charged row, not just the attributable ones: the UPDATE's
- * own guard refuses a cross-workspace row, and the cursor must still advance
- * past it or the item would re-read it forever.
- */
 async function nextPage(db: DashboardD1, cursor: UpgradeCursor | null): Promise<Candidate[]> {
   const after = typeof cursor?.after === "number" ? cursor.after : 0;
   const res = await db
     // shortcut: tenant-bypass — the workspace equality IS the guard.
+    // upgrade: tenant-filter it once the page read takes a workspace parameter.
     .prepare(`${UNATTRIBUTED} AND u.rowid > ?1 ORDER BY u.rowid LIMIT ${BATCH_ROWS}`)
     .bind(after)
     .all<{ row_id: number; bot_id: string }>();
@@ -196,12 +152,11 @@ export const orphanLedgerAttributionBot: DataUpgradeItem = {
       return { cursor: null, processed: 0, done: true, log: { attributed: 0, remaining: 0 } };
     }
 
-    // ONE batch: every write in this page commits together, so a failure leaves
-    // the cursor where it was and the whole page is retried — never half a page.
     const results = await db.batch(
       page.map((row) =>
         db
           // shortcut: tenant-bypass — the UPDATE carries the same-workspace guard.
+          // upgrade: tenant-filter it once the UPDATE takes a workspace parameter.
           .prepare(
             `UPDATE usage_events
                 SET bot_id = ?1
@@ -216,9 +171,6 @@ export const orphanLedgerAttributionBot: DataUpgradeItem = {
     const attributed = results.reduce((sum, result) => sum + (result?.meta.changes ?? 0), 0);
     const remaining = await countRows(db, ATTRIBUTABLE_COUNT);
     return {
-      // The cursor advances even when a row did not change: those rows are
-      // permanently unattributable (the guard refused them), and re-reading them
-      // forever would never finish.
       cursor: { after: page[page.length - 1]!.rowId },
       processed: page.length,
       done: remaining === 0,
@@ -226,12 +178,6 @@ export const orphanLedgerAttributionBot: DataUpgradeItem = {
     };
   },
 
-  // Every PERMANENT bucket is advisory: inspect-and-accept. Only
-  // `attributable_rows` gates, because no run of this item can ever repair a row
-  // whose review is missing, names no bot, or names a bot of another workspace —
-  // failing on those would make the upgrade fail forever. The operator still sees
-  // them, which is the point: charged history nobody can attribute is a ceiling
-  // risk, not a defect this item can fix.
   advisoryChecks: [
     "permanently_unattributable_rows",
     "cross_workspace",
@@ -241,11 +187,6 @@ export const orphanLedgerAttributionBot: DataUpgradeItem = {
     "unmatched_review",
   ],
 
-  /**
-   * BOTH numbers, always. A zero work queue with a non-zero permanent total means
-   * charged history is unattributable — the operator must see that before setting
-   * any per-bot ceiling, because a cap enforced against it would cap the wrong bot.
-   */
   async verify(db: DashboardD1): Promise<UpgradeCounts> {
     const blockers = await unattributable(db);
     return {

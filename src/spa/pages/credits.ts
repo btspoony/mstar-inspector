@@ -1,19 +1,9 @@
-/**
- * The ONE Credits/ceiling presentation, shared by every bot and App surface
- * (`/bots`, the bot detail metric, the chain row, the Apps table): a month
- * figure is the used amount in Credits; where a ceiling exists it rides the
- * same cell as `已用 / 上限`; where none exists the cell says so — 不限（自有
- * 机器人）for an own bot, 无上限 otherwise. An unresolved ceiling is the error
- * marker (`bots.monthUnknown`), never "no ceiling" (F10).
- */
 import { t, type Locale } from "../../i18n";
 import { formatCredits } from "./data";
-
 /** formatCredits without the unit — for dictionary strings that carry their own. */
 export function creditAmount(rp: number, rpPerCredit?: number): string {
   return formatCredits(rp, rpPerCredit).slice(0, -" Credits".length);
 }
-
 /**
  * The effective multiplier as the surface presents it: a bot is priced only
  * for the workspaces that CONSUME it through sharing — the owner never pays
@@ -24,7 +14,6 @@ export function creditAmount(rp: number, rpPerCredit?: number): string {
 export function effectiveMultiplier(owned: boolean, scope: "owned" | "shared", stored: number): number {
   return owned || scope !== "shared" ? 1 : stored;
 }
-
 /**
  * One month cell in Credits: `已用 / 上限` when a ceiling is known, the
  * unlimited spelling otherwise. `null` month means nothing is metered
@@ -34,11 +23,8 @@ export function usageCeilingCell(
   locale: Locale,
   month: { used_rp: number } | null,
   options: {
-    /** An own bot is never metered against a ceiling. */
     owned: boolean;
-    /** F10: the ceiling could not be resolved — error, never "no ceiling". */
     quotaError: boolean;
-    /** The ceiling in RP; `null` is a KNOWN unlimited state. */
     ceilingRp: number | null;
     rpPerCredit?: number;
   },

@@ -105,7 +105,6 @@ export function AppInsightsTab({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeKey, search.window, search.repo, reloadNonce]);
 
   function onWindowChange(next: string): void {

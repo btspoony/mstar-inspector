@@ -20,6 +20,12 @@
  * Each is a reference (a row id), never a credential: the queue carries ids
  * only; the decrypted PEM exists solely in consumer memory (lock L4,
  * contracts D red line unchanged).
+ *
+ * `rerun_check_run_id` names the completed run a `check_run.rerequested`
+ * delivery asked to run again, and is an idempotency dimension only: the KV
+ * claim keyed through `rerunIdemKey` lets a rerun of an already-reviewed head
+ * reach the pipeline's settle-skip instead of dying on the plain key's `done`,
+ * so GitHub's redelivery of the same rerequested event enqueues once.
  */
 export type ReviewJobPayload = {
   installation_id: number;
@@ -31,13 +37,6 @@ export type ReviewJobPayload = {
   comment_id?: number;
   action: string;
   triggered_by: "pull_request" | "issue_comment" | "check_run";
-  /**
-   * The completed check run a `check_run.rerequested` delivery asked to run
-   * again — an idempotency dimension only: the KV claims key through
-   * `rerunIdemKey`, so a rerun of an already-reviewed head reaches the
-   * pipeline's settle-skip instead of dying on the plain key's `done`,
-   * and GitHub's redelivery of the same rerequested event enqueues once.
-   */
   rerun_check_run_id?: number;
   botRef: { appId: string; botId: string };
   targetId: string;

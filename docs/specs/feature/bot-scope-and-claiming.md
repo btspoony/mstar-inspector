@@ -31,7 +31,12 @@ audit action:
   (`src/dashboard/index.ts`). Both land on `setAppScope` / `setReviewBotScope`
   (`src/dashboard/apps-store.ts`); the bot writer re-checks ownership and the
   owner/admin role inside the store, so a caller that bypasses the route
-  cannot write.
+  cannot write. The authority names the bot the mutation actually writes, so an
+  authority over one of the caller's bots cannot authorize a write to another.
+  The operator console is not a tenant caller, so it passes the
+  bot's own workspace as the authorizing authority. The App path audits as
+  `runtime.app_scope.set` (`target_type` `app`) and the bot path as
+  `runtime.bot_scope.set` (`target_type` `bot`).
 - **One guard, bound to each entity's owner.** `shared` is accepted only while
   that entity's owning workspace is the **official workspace** at write time:
   the App guard resolves the owner through `app_workspaces`, the bot guard
@@ -80,6 +85,15 @@ mounts.
   the bot the App created. A bind by a workspace that already holds the state
   writes no chain row, a target creation never writes one, and a chain rewrite
   keeps the requested order rather than renumbering.
+- **The revival path identifies its own rows.** Only the authoritative upsert
+  clears `removed_at`, so only it can revive a swept install state. A restore
+  reads the installation rows inside the batch rather than from an earlier read,
+  inserts one state per `(app, workspace)` with `SELECT DISTINCT` because several
+  installations of one App may bind to one workspace, and stamps the states it
+  created with a single clock reading taken once per call; its chain copy matches
+  that stamp, because `changes()` cannot say which rows a statement added. The
+  first-bind chain copy is the exception and reads `changes()` directly: one
+  workspace per call makes it unambiguous there.
 - A chain row is mountable while its bot is `shared` or owned by the chain's
   workspace, checked inside the writing batch. A bot its owner later stops
   sharing stays in the chain as a skipped row, and only a newly added bot must
@@ -164,9 +178,11 @@ A workspace may read a target when it holds that live target: the repository cla
 
 `GET`-side payload field `pending_installations` lists live `github_app_installations` of that App that are bound to no live workspace (`removed_at` excluded; a deleted workspace's binding counts as unbound), and is empty unless the App is `shared` or mapped to the addressed workspace.
 
-`POST /api/apps/:appId/bind-installation` (manager, `access: write`) writes nothing itself. Guard order: unknown or foreign app → 404; non-manager → 403; App not `shared` → 404 `bot is not shared`; malformed id → 400; already bound here → `200 { bound: true }`; id absent from the pending read (including one bound to another workspace) → 404 `unknown installation`. Otherwise it sets a signed, short-lived bind-state cookie and answers `200 { bound: false, authorize_url }`, a GitHub OAuth step-up with `read:user read:org`.
+One App-level predicate decides bindability — live, `shared`, at least one live associated workspace — and the bind write plus both pending lists reuse it, so a row never offers an action the route refuses. The workspace-wide pending list binds no workspace parameter at all: the App belongs to its owner, not to the reader, and D1 rejects surplus parameters outright.
 
-The OAuth callback recognises that state and binds only when every check holds, else it renders an error page and binds nothing: the state matches this browser's cookie and is unexpired; the GitHub user is the signed-in user and still manages the workspace (re-checked immediately before the write); no maintenance window is closed (503); the installation is live and not bound elsewhere (409); and the installation's account (`GET /app/installations/{id}`, App JWT) is either that same user or an organization where `GET /user/memberships/orgs/{org}` with the user's token is `active` + `admin` (else 403). The write is `UPDATE … SET bound_workspace_id` guarded by `bound_workspace_id IS NULL OR = caller OR` the bound workspace is deleted. The user token is used for these reads only and is never stored.
+`POST /api/apps/:appId/bind-installation` (manager, `access: write`) writes nothing itself. Guard order: unknown or foreign app → 404; non-manager → 403; App not `shared` → 404 `bot is not shared`; malformed id → 400; already bound here → `200 { bound: true }`; id absent from the pending read (including one bound to another workspace) → 404 `unknown installation`. Otherwise it sets a signed, short-lived bind-state cookie and answers `200 { bound: false, authorize_url }`, a GitHub OAuth step-up with `read:user read:org`. The state carries the numeric GitHub App id it was minted for, and the callback compares it against the row it resolves, so a state minted for one App cannot bind an installation of another. Both halves resolve the App through the relation-free shared-App reader: a first bind is what creates the caller's relation, so a scoped lookup would answer `unknown app` for exactly the case the start route admitted.
+
+The OAuth callback recognises that state and binds only when every check holds, else it renders an error page and binds nothing: the state matches this browser's cookie and is unexpired; the GitHub user is the signed-in user and still manages the workspace (re-checked immediately before the write); no maintenance window is closed (503); the installation is live and not bound elsewhere (409); and the installation's account (`GET /app/installations/{id}`, App JWT) is either that same user or an organization where `GET /user/memberships/orgs/{org}` with the user's token is `active` + `admin` (else 403). The write is `UPDATE … SET bound_workspace_id` guarded by `bound_workspace_id IS NULL OR = caller OR` the bound workspace is deleted. The start route and the callback answer one shared admission (`bindAdmission`): the installation must still be live, unbound or bound to this workspace, and in this workspace's pending list — so every fact the start route proved is re-proved after the round trip. The user token is used for these reads only and is never stored.
 
 ### Derived Blocked state
 
@@ -174,7 +190,7 @@ Both detail payload faces carry `blocked` and, when true, `blocked_reason = "bot
 
 ### Shared bots are read-only for their consumers
 
-Every bot-scoped write route — settings operations, key deletion, provider-key verification (`keys/verify`, both the builtin and the custom/declared path), disable/enable and delete — is gated by one predicate, `canWriteBotScope` (`src/dashboard/index.ts`, `app.workspace_id === scope.workspaceId`): the caller's workspace must be the bot's owning workspace, read off the same joined row. Scope is **not** part of the decision, so a `shared` bot's owning workspace keeps every configuration write — including the share switch, `PATCH /dashboard/:workspaceRef/api/review-bots/:botId/scope` — while a consuming workspace is refused: a retained target grants review configuration, never the bot. A refusal makes no outbound call and no storage change, but the check's position differs by family: the settings operations parse the body first to read their `op` (`appSettingsSaveRoute`, `src/dashboard/index.ts`) and then gate on the predicate, while key deletion and provider-key verification refuse before parsing anything. `refresh-metadata` and `keys/usage` are not configuration writes but must still authorize the bot.
+Every bot-scoped write route — settings operations, key deletion, provider-key verification (`keys/verify`, both the builtin and the custom/declared path), disable/enable and delete — is gated by one predicate, `canWriteBotScope` (`src/dashboard/index.ts`, `app.workspace_id === scope.workspaceId`): the caller's workspace must be the bot's owning workspace, read off the same joined row. Scope is **not** part of the decision, so a `shared` bot's owning workspace keeps every configuration write — including the share switch, `PATCH /dashboard/:workspaceRef/api/review-bots/:botId/scope` — while a consuming workspace is refused: a retained target grants review configuration, never the bot. A refusal makes no outbound call and no storage change, but the check's position differs by family: the settings operations parse the body first to read their `op` (`appSettingsSaveRoute`, `src/dashboard/index.ts`) and then gate on the predicate, while key deletion and provider-key verification refuse before parsing anything, and the custom-provider writes refuse before the declaration read so a caller cannot probe whether a provider exists on a bot it does not own. `refresh-metadata` and `keys/usage` are not configuration writes but must still authorize the bot.
 
 Two surfaces carry the two halves of a bot's configuration, and only one of them is refused here:
 

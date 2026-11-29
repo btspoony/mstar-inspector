@@ -198,8 +198,6 @@ export function buildReviewBody(
   }
   let core = renderReviewMarkdown(rendered);
   const closure = reportParts === undefined ? "" : reportParts.revalidated;
-  // The seat-coverage statement sits directly under the review core: a partial
-  // round says what it did NOT cover before anything else in the tail.
   const seatLine = partialSeatCoverageLine(seatCoverage);
   const footer = omittedFindings > 0 ? `*(+${omittedFindings} more findings omitted)*` : "";
   const closureReserve = closure === "" ? 0 : closure.length + 2;

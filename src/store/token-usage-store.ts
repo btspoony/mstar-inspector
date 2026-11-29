@@ -33,22 +33,12 @@ export type ReviewTokenUsageWrite = {
   buckets: readonly TokenUsageRow[];
 };
 
-/**
- * why: Replay wipes the attempt's rows before the upserts — an attempt-keyed
- * upsert alone leaves a stale row for every (provider, model) the replay no
- * longer reports. The DELETE rides the same batch, so the wipe and the new
- * rows land or roll back together; another attempt's rows are untouched.
- */
+/** See `docs/specs/feature/review-lifecycle.md` § 7.8, the token-usage document. */
 const DELETE_ATTEMPT_TOKEN_USAGE_SQL = `
 DELETE FROM review_token_usage WHERE attempt_id = ?
 `;
 
-/**
- * Idempotent on (attempt_id, provider, model): a replayed write of the same
- * attempt replaces its own rows and cannot double-count. `occurred_at` moves
- * to the replay's instant — the latest observed fact wins, matching the
- * "latest values" rule the completion step retries under.
- */
+/** See `docs/specs/feature/review-lifecycle.md` § 7.8, the token-usage document. */
 const UPSERT_TOKEN_USAGE_SQL = `
 INSERT INTO review_token_usage (
   attempt_id, provider, model, target_id, workspace_id,
@@ -69,9 +59,8 @@ ON CONFLICT (attempt_id, provider, model) DO UPDATE SET
 `;
 
 /**
- * The statements persisting one attempt's buckets — the attempt-scoped wipe
- * first, then one upsert per (provider, model). The caller puts them in ONE
- * D1 batch with the launch completion, so a fault rolls back both sides and a
+ * The statements persisting one attempt's buckets, for the caller to put in the
+ * SAME D1 batch as the launch completion — so a fault rolls back both sides and a
  * successful execution is never recorded as finished without its usage rows.
  */
 export function tokenUsageStatements(db: D1Like, write: ReviewTokenUsageWrite): D1StatementLike[] {
