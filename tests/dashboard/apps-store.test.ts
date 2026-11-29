@@ -1085,6 +1085,48 @@ describe("installation claim", () => {
     expect((await store.getBoundInstallationForWorkspace("app-claim", FOREIGN))?.removed_at).not.toBeNull();
   });
 
+  test("a live claim outranks a more recently seen removed claim, and a retired claimer is unbound", async () => {
+    const db = claimWorld();
+    const store = createReviewBotsStore(db);
+    seedInstallation(db, "app-claim", 702);
+    // Both rows were claimed here; the newer one has since been uninstalled.
+    claimRow(db, "app-claim", 701, OWNER);
+    claimRow(db, "app-claim", 702, OWNER);
+    db.raw.run(
+      "UPDATE github_app_installations SET seen_at = '2026-03-01T00:00:00.000Z', removed_at = datetime('now') WHERE app_id = 'app-claim' AND installation_id = 702",
+    );
+    db.raw.run(
+      "UPDATE github_app_installations SET seen_at = '2026-02-01T00:00:00.000Z' WHERE app_id = 'app-claim' AND installation_id = 701",
+    );
+
+    // The newest row is the REMOVED one; the live claim is what this answers.
+    expect(await store.getBoundInstallationForWorkspace("app-claim", OWNER)).toEqual({
+      installation_id: 701,
+      account_login: null,
+      removed_at: null,
+    });
+
+    // Retiring the claiming workspace drops its claim here too — the same
+    // "not live means unbound" rule `getInstallationBinding` and the bind write
+    // already apply.
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OWNER]);
+    expect(await store.getBoundInstallationForWorkspace("app-claim", OWNER)).toBeNull();
+  });
+
+  test("a retired claimer's installation can be claimed again, writing the new binding and install state", async () => {
+    const db = claimWorld({ scope: "shared" });
+    const store = createReviewBotsStore(db);
+    seedWorkspace(db, "ws-later");
+    expect(await store.bindInstallation("app-claim", 701, FOREIGN, binder(db, FOREIGN))).toBe("bound");
+
+    // The first claimant goes away: the installation is claimable again.
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [FOREIGN]);
+    expect(await store.bindInstallation("app-claim", 701, "ws-later", binder(db, "ws-later"))).toBe("bound");
+    expect(boundTo(db, 701)).toEqual({ bound_workspace_id: "ws-later" });
+    expect(statesFor(db, "ws-later")).toEqual({ present: 1 });
+    expect(chainFor(db, "ws-later")).toEqual([{ position: 1, bot_id: "app-claim" }]);
+  });
+
   test("getClaimableAppById admits the App for its owner, and for anyone once it is shared", async () => {
     const db = claimWorld();
     const store = createReviewBotsStore(db);

@@ -1421,9 +1421,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     ): Promise<{ installation_id: number; account_login: string | null; removed_at: string | null } | null> {
       return db
         .prepare(
-          `SELECT installation_id, account_login, removed_at FROM github_app_installations
-            WHERE app_id = ? AND bound_workspace_id = ?
-            ORDER BY removed_at IS NULL DESC, seen_at DESC, installation_id
+          `SELECT i.installation_id, i.account_login, i.removed_at
+             FROM github_app_installations i
+             JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
+            WHERE i.app_id = ?1 AND i.bound_workspace_id = ?2
+            ORDER BY i.removed_at IS NULL DESC, i.seen_at DESC, i.installation_id
             LIMIT 1`,
         )
         .bind(appId, workspaceId)
