@@ -1651,24 +1651,31 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
     ).toBe(0);
   });
 
-  test("an App an earlier request already deleted writes nothing when deleted again", async () => {
+  test("repeating a delete an earlier request already committed finishes its orphan cleanup", async () => {
     const db = createMigratedTestD1();
     seedScopedBot(db, "app-earlier", { workspaceId: WS });
     seedScopedBot(db, "app-keeper", { workspaceId: WS });
     seedTargetIn(db, "app-earlier", WS);
-    // An earlier request stamped the App only; its bot, target and the workspace
-    // default are still live references.
+    // An earlier request stamped the App and then crashed before its cascade:
+    // its bot, target and the workspace default are orphans of a committed delete.
     db.raw.prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-earlier'").run();
     db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-earlier' WHERE id = ?").run(WS);
 
+    // A repeated delete is an IDEMPOTENT repair of that delete, not a new one:
+    // it reports not_found (the App row was already gone) and completes the
+    // cascade the interrupted request never ran.
     expect(await createReviewBotsStore(db).softDeleteApp("app-earlier")).toEqual({ outcome: "not_found" });
-    expect(db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-earlier'").get()).toEqual({
-      deleted_at: null,
-    });
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-earlier'").get(),
+    ).not.toEqual({ deleted_at: null });
     expect(
       db.raw.query("SELECT deleted_at FROM review_targets WHERE app_id = 'app-earlier'").get(),
-    ).toEqual({ deleted_at: null });
-    expect(storedDefaultApp(db, WS)).toBe("app-earlier");
+    ).not.toEqual({ deleted_at: null });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    // The keeper and its own rows are untouched.
+    expect(db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-keeper'").get()).toEqual({
+      deleted_at: null,
+    });
   });
 
   test("an unknown or already-deleted App answers not_found", async () => {
