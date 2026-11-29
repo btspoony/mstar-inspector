@@ -1084,6 +1084,12 @@ function storedDefaultApp(db: TestD1, workspaceId: string): string | null {
   ).default_app_id;
 }
 
+/** SQLite's cumulative row-change counter — the "did anything write?" probe. */
+function totalChanges(db: TestD1): number {
+  const row = db.raw.query("SELECT total_changes() AS n").get() as { n: number } | null;
+  return row?.n ?? 0;
+}
+
 function seedPlatformApp(db: TestD1, options: { shared?: boolean } = {}): void {
   seedWorkspace(db, "ws-other");
   seedScopedBot(db, "app-platform", {
@@ -1208,7 +1214,7 @@ describe("the default-App write (contract § 7.2)", () => {
     expect(storedDefaultApp(db, WS)).toBeNull();
   });
 
-  test("refuses an owned App while the workspace is the official one, until it is shared", async () => {
+  test("refuses an App while the workspace is the official one, until it is shared", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");
     seedScopedBot(db, "app-own", { workspaceId: WS });
@@ -1225,6 +1231,21 @@ describe("the default-App write (contract § 7.2)", () => {
       outcome: "ok",
     });
     expect((await resolvePlatformApp(db))?.id).toBe("app-own");
+  });
+
+  test("refuses an App the official workspace only installs, even while it is shared", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedWorkspace(db, "ws-owner");
+    seedScopedBot(db, "app-foreign", { workspaceId: "ws-owner", scope: "shared", sharedAt: NOW });
+    installState(db, "app-foreign", WS);
+    seedOfficialWorkspace(db, WS);
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-foreign", mode: "saas" })).toEqual({
+      outcome: "official_app_not_owned",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(await resolvePlatformApp(db)).toBeNull();
   });
 
   test("answers workspace_not_found for a missing or retired workspace", async () => {
@@ -1287,19 +1308,23 @@ describe("the platform App (contract § 7.2)", () => {
 
 /**
  * A D1 double that runs `race` once, immediately before the first `batch()` —
- * the window between a resolver's pre-read and its guarded write.
+ * the window between a resolver's pre-read and its guarded write — and `heal`
+ * once right after that batch settles: a blocker that clears the moment the
+ * write is refused.
  */
-function racingD1(db: TestD1, race: () => void): TestD1 {
+function racingD1(db: TestD1, race: () => void, heal?: () => void): TestD1 {
   let raced = false;
   return {
     raw: db.raw,
     prepare: (query: string) => db.prepare(query),
-    batch: (statements) => {
+    batch: async (statements) => {
       if (!raced) {
         raced = true;
         race();
       }
-      return db.batch(statements);
+      const results = await db.batch(statements);
+      if (heal !== undefined) heal();
+      return results;
     },
   } as TestD1;
 }
@@ -1367,6 +1392,52 @@ describe("the default-App write is guarded at mutation time (contract § 7.2)", 
       outcome: "official_app_not_shared",
     });
     expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("an owner row that vanishes between the pre-read and the UPDATE is official_app_not_owned", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-owned", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    // The install relation keeps the App visible, so only ownership is gone.
+    installState(db, "app-owned", WS);
+    seedOfficialWorkspace(db, WS);
+
+    const raced = racingD1(db, () => {
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-owned'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-owned", mode: "saas" })).toEqual({
+      outcome: "official_app_not_owned",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("a refusal keeps its reason when the blocker clears right after the batch", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    // Free when the UPDATE runs, Pro again the moment the batch returns: the
+    // reason was read inside that batch, so the restored plan cannot rewrite it.
+    const raced = racingD1(
+      db,
+      () =>
+        db.raw
+          .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?")
+          .run(WS),
+      () =>
+        db.raw
+          .prepare("UPDATE workspace_subscriptions SET plan_id = 'pro' WHERE workspace_id = ?")
+          .run(WS),
+    );
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(
+      db.raw.query("SELECT plan_id FROM workspace_subscriptions WHERE workspace_id = ?").get(WS),
+    ).toEqual({ plan_id: "pro" });
   });
 });
 
@@ -1562,6 +1633,44 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
     ).toEqual({ deleted_at: null });
   });
 
+  test("an installed-only holder with a second INSTALLED App does not veto the delete", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-owner");
+    seedWorkspace(db, "ws-installer");
+    seedScopedBot(db, "app-a", { workspaceId: "ws-owner" });
+    seedScopedBot(db, "app-b", { workspaceId: "ws-owner" });
+    // The installer owns neither App; its second visible App is an install.
+    installState(db, "app-a", "ws-installer");
+    installState(db, "app-b", "ws-installer");
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-a")).toEqual({ outcome: "deleted" });
+    expect(
+      db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-a'").get(),
+    ).not.toEqual({ deleted_at: null });
+  });
+
+  test("a last-App refusal keeps its reason when the second App returns after the batch", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-kept", { workspaceId: WS });
+    seedScopedBot(db, "app-returning", { workspaceId: WS });
+
+    // The second App is gone when the batch runs (so `app-kept` is the last
+    // visible one) and back as soon as it returns.
+    const raced = racingD1(
+      db,
+      () =>
+        db.raw
+          .prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-returning'")
+          .run(),
+      () => db.raw.prepare("UPDATE github_apps SET deleted_at = NULL WHERE id = 'app-returning'").run(),
+    );
+
+    expect(await createReviewBotsStore(raced).softDeleteApp("app-kept")).toEqual({ outcome: "last_app" });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-kept'").get()).toEqual({
+      deleted_at: null,
+    });
+  });
+
   test("the official workspace's stored default is refused official_default_app", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "ws-official");
@@ -1651,27 +1760,27 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
     ).toBe(0);
   });
 
-  test("repeating a delete an earlier request already committed finishes its orphan cleanup", async () => {
+  test("repeating a delete an earlier request already committed writes nothing", async () => {
     const db = createMigratedTestD1();
     seedScopedBot(db, "app-earlier", { workspaceId: WS });
     seedScopedBot(db, "app-keeper", { workspaceId: WS });
     seedTargetIn(db, "app-earlier", WS);
-    // An earlier request stamped the App and then crashed before its cascade:
-    // its bot, target and the workspace default are orphans of a committed delete.
+    // The App was stamped and its bot, target and workspace default were left
+    // behind by something that is not this batch (the batch is atomic).
     db.raw.prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-earlier'").run();
     db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-earlier' WHERE id = ?").run(WS);
 
-    // A repeated delete is an IDEMPOTENT repair of that delete, not a new one:
-    // it reports not_found (the App row was already gone) and completes the
-    // cascade the interrupted request never ran.
+    const before = totalChanges(db);
     expect(await createReviewBotsStore(db).softDeleteApp("app-earlier")).toEqual({ outcome: "not_found" });
+    // Not one row moves: a repeat delete is no cleanup pass.
+    expect(totalChanges(db)).toBe(before);
     expect(
       db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-earlier'").get(),
-    ).not.toEqual({ deleted_at: null });
+    ).toEqual({ deleted_at: null });
     expect(
       db.raw.query("SELECT deleted_at FROM review_targets WHERE app_id = 'app-earlier'").get(),
-    ).not.toEqual({ deleted_at: null });
-    expect(storedDefaultApp(db, WS)).toBeNull();
+    ).toEqual({ deleted_at: null });
+    expect(storedDefaultApp(db, WS)).toBe("app-earlier");
     // The keeper and its own rows are untouched.
     expect(db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-keeper'").get()).toEqual({
       deleted_at: null,

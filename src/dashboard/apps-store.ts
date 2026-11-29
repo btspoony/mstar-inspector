@@ -1204,15 +1204,31 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
-      // ONE atomic batch: D1 runs a batch in one transaction, so there is no
-      // interrupted-delete window and this code cannot leave orphans. The first
-      // statement carries the whole decision; the three followers run only when
-      // the App is not live afterwards. A live App refused by a guard keeps
-      // `deleted_at IS NULL`, so they write nothing; an App an earlier request
-      // already deleted makes them idempotent orphan cleanup, and the call still
-      // answers not_found because it deleted nothing itself.
-      const notLive = `NOT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL)`;
-      const [appResult] = await db.batch([
+      // ONE atomic batch: D1 runs it in one transaction, so there is no
+      // interrupted-delete window and this code cannot leave orphans. The
+      // cascade statements run FIRST, each carrying the whole delete decision
+      // as a condition, so they write only when this call really deletes the
+      // App — a refusal (last App, official default) and a repeat delete of an
+      // App an earlier request already stamped both leave every bot, target
+      // and stored default untouched. The App's own stamp then states the same
+      // decision again; nothing can change between them in one transaction.
+      const deletable = appDeletableConditionSql("?1");
+      const results = await db.batch([
+        db
+          .prepare(
+            `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL AND ${deletable}`,
+          )
+          .bind(id),
+        db
+          .prepare(
+            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE app_id = ?1 AND deleted_at IS NULL AND ${deletable}`,
+          )
+          .bind(id),
+        db
+          .prepare(`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1 AND ${deletable}`)
+          .bind(id),
         db
           .prepare(
             `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
@@ -1221,37 +1237,21 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                AND NOT ${lastVisibleAppConditionSql("?1")}`,
           )
           .bind(id),
-        db
-          .prepare(
-            `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ?1 AND deleted_at IS NULL AND ${notLive}`,
-          )
-          .bind(id),
-        db
-          .prepare(
-            `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE app_id = ?1 AND deleted_at IS NULL AND ${notLive}`,
-          )
-          .bind(id),
-        db
-          .prepare(`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1 AND ${notLive}`)
-          .bind(id),
+        db.prepare(DELETE_APP_FACTS_SQL).bind(id),
       ]);
-      if ((appResult?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
+      if ((results[3]?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
 
-      // Zero changes: one read names the reason, in refusal precedence order.
-      const facts = await db
-        .prepare(
-          `SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
-                  ${officialDefaultAppConditionSql("?1")} AS official_default,
-                  ${lastVisibleAppConditionSql("?1")} AS last_app`,
-        )
-        .bind(id)
-        .first<{ live: number; official_default: number; last_app: number }>();
-      if (facts === null || facts.live !== 1) return { outcome: "not_found" };
+      // Zero changes: the trailing statement names the reason in refusal
+      // precedence order. Its facts came from inside the refusing batch, so a
+      // later write cannot turn a live App into `not_found`.
+      const facts = results[4]?.results[0] as
+        | { live: number; official_default: number; last_app: number }
+        | undefined;
+      if (facts === undefined || facts.live !== 1) return { outcome: "not_found" };
       if (facts.official_default === 1) return { outcome: "official_default_app" };
-      if (facts.last_app === 1) return { outcome: "last_app" };
-      return { outcome: "not_found" };
+      // Live, unguarded by the official default, and still not stamped: the
+      // last-App veto is the only guard the stamp could have hit.
+      return { outcome: "last_app" };
     },
 
     async touchLastWebhook(id: string): Promise<void> {
@@ -2279,21 +2279,55 @@ const officialDefaultAppConditionSql = (appRef: string) => `EXISTS (
  * it) and holds nothing else would be left with zero visible Apps. Stated over
  * the App being deleted so the guard rides INSIDE the same statement as the
  * mutation — a pre-read could not close the race it would guard.
+ *
+ * The holders come from the App's own keys — its `app_workspaces` owner row and
+ * its `app_installations` rows — and each holder is then asked (by narrow-key
+ * lookups on its own relations) whether it has a second, live visible App. The
+ * driving set is the App's holders, never every workspace crossed with every
+ * App.
  */
 const lastVisibleAppConditionSql = (appRef: string) => `EXISTS (
-           SELECT 1 FROM workspaces w
+           SELECT 1
+             FROM (SELECT aw.workspace_id AS id
+                     FROM app_workspaces aw
+                    WHERE aw.app_id = ${appRef}
+                    UNION
+                   SELECT ai.workspace_id
+                     FROM app_installations ai
+                    WHERE ai.github_app_id = ${appRef}) holder
+             JOIN workspaces w ON w.id = holder.id
             WHERE w.deleted_at IS NULL
-              AND (EXISTS (SELECT 1 FROM app_workspaces aw
-                            WHERE aw.app_id = ${appRef} AND aw.workspace_id = w.id)
-                OR EXISTS (SELECT 1 FROM app_installations ai
-                            WHERE ai.github_app_id = ${appRef} AND ai.workspace_id = w.id))
-              AND NOT EXISTS (
-                    SELECT 1 FROM github_apps g
-                     WHERE g.id <> ${appRef} AND g.deleted_at IS NULL
-                       AND (EXISTS (SELECT 1 FROM app_workspaces aw
-                                     WHERE aw.app_id = g.id AND aw.workspace_id = w.id)
-                         OR EXISTS (SELECT 1 FROM app_installations ai
-                                     WHERE ai.github_app_id = g.id AND ai.workspace_id = w.id))))`;
+              AND NOT EXISTS (SELECT 1
+                                FROM app_workspaces aw
+                                JOIN github_apps g ON g.id = aw.app_id AND g.deleted_at IS NULL
+                               WHERE aw.workspace_id = w.id AND aw.app_id <> ${appRef})
+              AND NOT EXISTS (SELECT 1
+                                FROM app_installations ai
+                                JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
+                               WHERE ai.workspace_id = w.id AND ai.github_app_id <> ${appRef}))`;
+
+/**
+ * "This delete may proceed": the App is live and neither refusal holds. The
+ * cascade statements carry it, because they run BEFORE the App row is stamped
+ * — that ordering is what makes a refused or repeated delete write nothing
+ * (an App an earlier request already deleted is not live, so the cascade skips
+ * it and the delete below changes no row).
+ */
+const appDeletableConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM github_apps g
+            WHERE g.id = ${appRef} AND g.deleted_at IS NULL
+              AND NOT ${officialDefaultAppConditionSql(appRef)}
+              AND NOT ${lastVisibleAppConditionSql(appRef)})`;
+
+/**
+ * The zero-change classification, read as the batch's LAST statement: one row
+ * of the facts the refusals are made of, taken inside the transaction that
+ * refused, so no later write can rewrite the reason.
+ */
+const DELETE_APP_FACTS_SQL = `
+  SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
+         ${officialDefaultAppConditionSql("?1")} AS official_default,
+         ${lastVisibleAppConditionSql("?1")} AS last_app`;
 
 /**
  * The App delete's outcome. Refusals are VALUES, not thrown strings: the route
@@ -2795,6 +2829,7 @@ export type DefaultAppOutcome =
   | { outcome: "plan_default_app_fixed" }
   | { outcome: "app_not_visible" }
   | { outcome: "official_app_not_shared" }
+  | { outcome: "official_app_not_owned" }
   | { outcome: "workspace_not_found" };
 
 /**
@@ -2853,13 +2888,17 @@ const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
 
 /**
  * Everything the write decides on, in one statement: workspace liveness (no
- * row = gone), the plan gate, visible-set membership, and the official/shared
- * pair. The same statement classifies a zero-change result afterwards.
+ * row = gone), the plan gate, visible-set membership, and the official
+ * workspace's two requirements — the App is `shared` AND owned by that
+ * workspace (an installed-only App can never become the platform App). The
+ * same statement classifies a zero-change result inside the batch.
  */
 const DEFAULT_APP_WRITE_FACTS_SQL = `
   SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
          EXISTS (SELECT 1 FROM github_apps a
                   WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared,
+         EXISTS (SELECT 1 FROM app_workspaces ao
+                  WHERE ao.app_id = ?2 AND ao.workspace_id = w.id) AS app_owned,
          ${visibleAppConditionSql("?2")} AS visible,
          ${paidPlanConditionSql} AS plan_open
     FROM workspaces w
@@ -2871,8 +2910,10 @@ const SET_DEFAULT_APP_SQL = `
      AND ${paidPlanConditionSql}
      AND ${visibleAppConditionSql("?2")}
      AND (NOT ${officialWorkspaceConditionSql("?1")}
-          OR EXISTS (SELECT 1 FROM github_apps a
-                      WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared'))`;
+          OR (EXISTS (SELECT 1 FROM github_apps a
+                       WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared')
+              AND EXISTS (SELECT 1 FROM app_workspaces ao
+                           WHERE ao.app_id = ?2 AND ao.workspace_id = ?1)))`;
 
 function platformAppOf(row: GithubAppRow): PlatformApp {
   return { id: row.id, githubAppId: row.github_app_id, slug: row.github_slug, name: row.name };
@@ -2949,11 +2990,13 @@ export async function resolveDefaultApp(
 /**
  * Choose the default App. Refusals are read first because each names its own
  * reason, and the write carries the SAME conditions inside its UPDATE: the
- * workspace may lose the App, lose its paid plan or have the App unshared
- * between the read and the write, and only the guarded statement can notice.
- * Zero changes then re-reads the same facts once and classifies them in the
- * documented precedence — plan, visibility, share, liveness — mirroring
- * `scopeTransition`'s persisted re-read.
+ * workspace may lose the App, lose its paid plan, have the App unshared or
+ * un-owned, between the read and the write, and only the guarded statement can
+ * notice. The batch's trailing statement then re-reads those facts INSIDE the
+ * same transaction and classifies a zero-change result in the documented
+ * precedence — plan, visibility, share, ownership — so a write that lands
+ * after the batch cannot rewrite the reason, and `workspace_not_found` stays
+ * reserved for a workspace that was genuinely absent when it refused.
  */
 export async function setDefaultApp(
   db: AppsStoreD1,
@@ -2961,14 +3004,11 @@ export async function setDefaultApp(
 ): Promise<DefaultAppOutcome> {
   const { workspaceId, appId, mode } = input;
   const selfHosted = mode === "self-hosted" ? 1 : 0;
-  type WriteFacts = { official: number; app_shared: number; visible: number; plan_open: number };
-  const readFacts = () =>
-    db
-      .prepare(DEFAULT_APP_WRITE_FACTS_SQL)
-      .bind(workspaceId, appId, selfHosted)
-      .first<WriteFacts>();
+  type WriteFacts = { official: number; app_shared: number; app_owned: number; visible: number; plan_open: number };
+  const factsStatement = () =>
+    db.prepare(DEFAULT_APP_WRITE_FACTS_SQL).bind(workspaceId, appId, selfHosted);
 
-  const facts = await readFacts();
+  const facts = await factsStatement().first<WriteFacts>();
   if (facts === null) return { outcome: "workspace_not_found" };
   const plan = await resolveWorkspacePlan(db, workspaceId, mode);
   if (isFreeTierPlan(plan.id)) return { outcome: "plan_default_app_fixed" };
@@ -2976,19 +3016,28 @@ export async function setDefaultApp(
   const app = (await visibleApps(db, workspaceId)).find((candidate) => candidate.id === appId);
   if (app === undefined) return { outcome: "app_not_visible" };
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
+  if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
 
-  const [write] = await db
-    .batch([db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted)]);
+  const [write, trailing] = await db.batch([
+    db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
+    factsStatement(),
+  ]);
   if ((write?.meta.changes ?? 0) > 0) return { outcome: "ok", app };
 
-  const persisted = await readFacts();
-  if (persisted === null) return { outcome: "workspace_not_found" };
-  if (persisted.plan_open !== 1) return { outcome: "plan_default_app_fixed" };
-  if (persisted.visible !== 1) return { outcome: "app_not_visible" };
-  if (persisted.official === 1 && persisted.app_shared !== 1) {
+  const refusal = trailing?.results[0] as WriteFacts | undefined;
+  if (refusal === undefined) return { outcome: "workspace_not_found" };
+  if (refusal.plan_open !== 1) return { outcome: "plan_default_app_fixed" };
+  if (refusal.visible !== 1) return { outcome: "app_not_visible" };
+  if (refusal.official === 1 && refusal.app_shared !== 1) {
     return { outcome: "official_app_not_shared" };
   }
-  return { outcome: "workspace_not_found" };
+  if (refusal.official === 1 && refusal.app_owned !== 1) {
+    return { outcome: "official_app_not_owned" };
+  }
+  // Every guard the UPDATE states held in the same transaction, so the write
+  // must have landed. Reaching here means the statement and this classifier
+  // disagree — a bug, never a refusal a caller could act on.
+  throw new Error("apps-store: the default-App write changed no row although every guard held");
 }
 
 type PullRequestBaseRow = {
