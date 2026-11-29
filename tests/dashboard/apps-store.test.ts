@@ -1268,6 +1268,24 @@ describe("the default-App write (contract § 7.2)", () => {
     expect(storedDefaultApp(db, WS)).toBeNull();
   });
 
+  test("a downgrade that also costs visibility answers plan_default_app_fixed", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    // Paid and visible at the facts read; Free with the App no longer visible by
+    // the time anything else could read. The plan refusal outranks visibility.
+    const raced = factsCapturingD1(db, () => {
+      db.raw.prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?").run(WS);
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-own'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
   test("answers workspace_not_found for a missing or retired workspace", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");

@@ -4,12 +4,13 @@
 -- ones its install state names (`app_installations`), and the App delete's
 -- last-App veto asks that question in the other direction: given an App, which
 -- workspaces hold it, and does each of them hold a second visible App? Both
--- probes filter on `workspace_id`, which is the SECOND column of each table's
--- primary key (`app_id` / `(github_app_id, workspace_id)`), so they scanned the
--- whole relation table once per holder. Each index leads with `workspace_id`
--- and carries the App id beside it, so the probe is answered from the index
--- alone — the same shape the owner/installer lookup already gets from the
--- primary key.
+-- probes filter on `workspace_id`, which no primary key leads with:
+-- `app_workspaces` is keyed by `app_id` alone (one owner row per App), and
+-- `app_installations` by `(github_app_id, workspace_id)`, whose leading column
+-- is the App id. Neither can start from a workspace, so each probe scanned the
+-- whole relation table once per holder. These indexes lead with `workspace_id`
+-- and carry the App id beside it, so the probe is answered from the index alone
+-- — the same shape the owner/installer lookup already gets from the primary key.
 --
 -- Additive: no column, no row, no default, and no read changes behaviour. A
 -- table scan and an index probe return the same rows, so a database that has
