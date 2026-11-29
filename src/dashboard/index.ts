@@ -5421,14 +5421,13 @@ async function completeInstallationBind(
   // The installation row may still be missing: the browser can reach the setup
   // URL before GitHub's `installation` webhook lands, and the setup route only
   // PROBES. The claim is the moment to record it — the account above is GitHub's
-  // own answer, so no second call is needed. `authoritative: false` keeps the
-  // webhook the owner of `seen_at`/`removed_at`; the upsert sets no binding and
-  // never clears `removed_at`, so a removed installation still fails closed.
-  await apps.upsertInstallation({
+  // own answer, so no second call is needed. INSERT-only: if the webhook wrote
+  // the row during this round trip (including a `removed_at` it set), nothing
+  // here changes it, so a retired installation keeps failing closed.
+  await apps.insertInstallationIfMissing({
     appId: app.id,
     installationId: state.installationId,
     accountLogin: account.login,
-    authoritative: false,
   });
   const outcome = await apps.bindInstallation(app.id, state.installationId, state.workspaceId, actorUserId);
   if (outcome === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");

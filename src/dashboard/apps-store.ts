@@ -659,6 +659,17 @@ const UPSERT_INSTALLATION_SQL = {
     ON CONFLICT (app_id, installation_id) DO UPDATE SET
       account_login = COALESCE(account_login, excluded.account_login),
       seen_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
+  /**
+   * INSERT-only: records an installation that has no row yet (the browser can
+   * reach the setup URL before `installation.created` lands) and NEVER touches
+   * an existing row. A webhook that marked the row removed in the meantime
+   * therefore keeps its `seen_at`, `account_login`, `removed_at` and binding, and
+   * the bind that follows still refuses. `DO NOTHING` needs no statement result,
+   * so a conflict is not a failed write.
+   */
+  insertOnly: `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
+    VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))
+    ON CONFLICT (app_id, installation_id) DO NOTHING`,
 } as const;
 
 /**
@@ -1293,6 +1304,21 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         installStateFromInstallations(db, input.appId, input.installationId, stamp),
         installChainForCreatedStates(db, input.appId, input.installationId, stamp),
       ]);
+    },
+
+    /**
+     * Record an installation ONLY when it has no row yet. The claim path's probe
+     * can see a confirmed installation the `installation` webhook has not written;
+     * this inserts it. An existing row is never touched, so a webhook that
+     * retired the installation during the OAuth round trip keeps every column
+     * and the bind that follows still refuses. Answers whether it inserted.
+     */
+    async insertInstallationIfMissing(input: UpsertInstallationInput): Promise<boolean> {
+      const res = await db
+        .prepare(UPSERT_INSTALLATION_SQL.insertOnly)
+        .bind(crypto.randomUUID(), input.appId, input.installationId, input.accountLogin ?? null)
+        .run();
+      return res.meta.changes > 0;
     },
 
     async listInstallations(appId: string): Promise<AppInstallationRow[]> {

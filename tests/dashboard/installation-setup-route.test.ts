@@ -176,7 +176,7 @@ const written = (db: TestD1): string =>
   JSON.stringify({
     installations: db.raw
       .query(
-        `SELECT app_id, installation_id, bound_workspace_id, removed_at
+        `SELECT app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at
            FROM github_app_installations ORDER BY app_id, installation_id`,
       )
       .all(),
@@ -570,6 +570,67 @@ describe("the install race: the browser may arrive before the webhook", () => {
     const returned = new URL(callback.headers.get("Location") ?? "", "https://worker.local");
     expect(returned.searchParams.get("workspace")).toBe(SECOND);
     expect(returned.searchParams.get("installation_id")).toBe(String(INSTALLATION));
+  });
+
+  test("an installation removed during the callback's round trip is left untouched and the bind fails closed", async () => {
+    // No row at all: the setup GET can only probe, and the callback is the only
+    // chance to record it. The webhook lands DURING the callback's GitHub call —
+    // the narrow window between its pre-check and its write.
+    const db = await world({ scope: "shared", second: true, missingRow: true });
+    let insertOnProbe = false;
+    let afterWebhook = "";
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
+      if (url === "https://api.github.com/user") return json({ login: "alice", name: null, avatar_url: null, id: 1 });
+      if (/\/app\/installations\/\d+$/.test(url)) {
+        if (insertOnProbe) {
+          // The `installation` webhook lands here, already retired: the row now
+          // exists, is removed, and has never been bound.
+          db.raw
+            .prepare(
+              `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+               VALUES (?, ?, ?, 'acme-org', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+            )
+            .run(crypto.randomUUID(), APP, INSTALLATION);
+          afterWebhook = written(db);
+        }
+        return json({ id: INSTALLATION, account: { login: "acme-org", type: "Organization" } });
+      }
+      if (/\/user\/memberships\/orgs\//.test(url)) return json({ state: "active", role: "admin" });
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+
+    // The setup GET probes and writes nothing.
+    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
+    expect(started.status).toBe(302);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get()).toEqual({ n: 0 });
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+
+    insertOnProbe = true;
+    const callback = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+        {
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+          },
+        },
+      ),
+      makeEnv(db),
+    );
+    expect(callback.status).toBe(404);
+    // The refused claim wrote NOTHING: the webhook's removed row keeps its exact
+    // seen_at, account_login, removed_at and null binding.
+    expect(afterWebhook).not.toBe("");
+    expect(written(db)).toBe(afterWebhook);
+    expect(
+      (db.raw
+        .query("SELECT bound_workspace_id FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
+        .get(APP, INSTALLATION) as { bound_workspace_id: string | null }).bound_workspace_id,
+    ).toBeNull();
   });
 
   test("the route refuses and writes nothing when GitHub does not know the installation", async () => {
