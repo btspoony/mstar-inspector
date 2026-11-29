@@ -94,6 +94,22 @@ export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boo
   return appCreateBlockFor(boot, addressedRef) === null;
 }
 /**
+ * The membership the page acts for: the PATH's ref when it resolves, else the
+ * boot's addressed workspace, else the first row — so the supported ref-less
+ * `/dashboard` mount still renders its workspace's default-App face rather than
+ * falling silent. Undefined only when this boot lists no memberships at all;
+ * that is the one case the writable control fails closed on.
+ */
+function effectiveMembership(
+  boot: SpaBoot,
+  addressedRef: string | null,
+): NonNullable<SpaBoot["memberships"]>[number] | undefined {
+  const rows = boot.memberships ?? [];
+  const byRef = (ref: string | null | undefined) =>
+    ref == null ? undefined : rows.find((m) => m.id === ref || m.slug === ref);
+  return byRef(addressedRef) ?? byRef(boot.workspaceRef) ?? rows[0];
+}
+/**
  * One Apps list read under the given base. The base is a parameter, not
  * `apiBase()` inside, so the caller decides which workspace is read — the
  * page derives it per render and a test can drive both pathnames.
@@ -220,11 +236,7 @@ export function DefaultAppSelector({
   const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
   const label = t(locale, "apps.defaultApp.label");
   return (
-    <div
-      className="flex flex-wrap items-center gap-x-3 gap-y-1"
-      data-slot="default-app"
-      data-default-app={current.bot_id}
-    >
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app">
       <span className="text-sm font-medium">{label}</span>
       <Select value={current.bot_id} onValueChange={write.onChoose} disabled={write.saving}>
         <SelectTrigger className="min-w-56" aria-label={label}>
@@ -253,13 +265,9 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const base = apiBase();
   const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
   const createBlock = appCreateBlockFor(boot, addressedRef);
-  // The plan fact comes from the membership row the PATH addresses, through
-  // the same predicate the server uses (no new boot field). No row means no
-  // plan knowledge: the control renders and the server refusal holds.
-  const membership =
-    addressedRef === null
-      ? undefined
-      : boot.memberships?.find((m) => m.id === addressedRef || m.slug === addressedRef);
+  // The plan fact comes from the membership this page acts for, through the
+  // same predicate the server uses (no new boot field).
+  const membership = effectiveMembership(boot, addressedRef);
   const defaultAppPlanFixed = membership !== undefined && isFreeTierPlan(membership.planId);
   const canCreate = createBlock === null;
   const unavailableReason =
@@ -374,10 +382,10 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     );
     setTab(target);
   }
-  // Fail closed: no membership row for the addressed workspace means no plan
-  // knowledge, so the page renders no writable control at all — a ref-less
-  // legacy mount must never offer a default-App selector a Free workspace's
-  // server would refuse.
+  // Fail closed only when no membership resolves at all (a boot with no
+  // membership rows): the page cannot name a plan, so it offers no writable
+  // control and the server refusal stays the backstop. A resolved Free row
+  // states the fixed rule; a resolved paid row gets the selector.
   const defaultAppControl: DefaultAppWrite | undefined =
     membership === undefined
       ? undefined
