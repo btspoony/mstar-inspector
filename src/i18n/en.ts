@@ -371,6 +371,10 @@ export const en = {
       claimedElsewhere: "Taken by another workspace",
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
+      platformFixed: "Repositories in this workspace are reviewed through the platform App.",
+      platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
+      platformUnavailable:
+        "The platform App is not available yet. Please try again later or contact the operator.",
       confirm: "Add",
     },
     filterEmptyAvailable: "No repository is available yet.",
@@ -603,6 +607,16 @@ export const en = {
     },
     emptyTitle: "No Apps yet",
     emptyDescription: "Create GitHub App connects your first one.",
+    defaultApp: {
+      planFixed: "On the Free plan the default App is always the platform App.",
+      notVisible: "That App is not available in this workspace.",
+      officialNotShared:
+        "The platform App must be an App the official workspace owns and shares.",
+      invalid: "Choose an App to use by default.",
+      label: "Default App for new repositories.",
+      saved: "Saved.",
+      saveFailed: "Could not save the default App. Try again.",
+    },
     appId: "App id {id}",
     by: "by {login}",
     status: {

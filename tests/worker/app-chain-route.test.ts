@@ -78,6 +78,7 @@ async function world(): Promise<{ db: ReturnType<typeof createTestD1>; internalI
     repoOwner: "acme",
     repoName: "widgets",
     createdBy: "octocat",
+    mode: "self-hosted",
   });
   return { db, internalId };
 }

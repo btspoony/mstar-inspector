@@ -3,6 +3,7 @@ import { createMigratedTestD1 } from "../store/helpers";
 import {
   createReviewBotsStore,
   listBotScopes,
+  resolveAddRepositoryApp,
   resolveDefaultApp,
   resolvePlatformApp,
   setAppScope,
@@ -141,6 +142,7 @@ describe("app delete", () => {
       repoOwner: "acme",
       repoName: "repo",
       createdBy: "acme",
+      mode: "self-hosted",
     });
     if (created.outcome !== "created") throw new Error("seed: target was refused as a duplicate");
     const target = created.target;
@@ -1883,5 +1885,46 @@ describe("delete guard: a workspace keeps one App, the official default stays", 
 
     expect(await store.softDeleteApp("no-such-app")).toEqual({ outcome: "not_found" });
     expect(await store.softDeleteApp("app-gone")).toEqual({ outcome: "not_found" });
+  });
+});
+
+describe("the add-repository gate reads only what it needs (F5)", () => {
+  /** A D1 double that fails if the full visible App set is read. */
+  function noVisibleSetRead(db: TestD1): TestD1 {
+    return {
+      raw: db.raw,
+      prepare(query: string) {
+        if (query.includes("LEFT JOIN app_workspaces w ON w.app_id = g.id")) {
+          throw new Error("the visible App set was read");
+        }
+        return db.prepare(query);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+  }
+
+  test("a paid workspace's verdict never touches the visible App set", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+
+    expect(await resolveAddRepositoryApp(noVisibleSetRead(db), WS, "saas", "app-anything")).toEqual({ ok: true });
+  });
+
+  test("a free workspace's verdict asks only the platform row", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    const guarded = noVisibleSetRead(db);
+
+    expect(await resolveAddRepositoryApp(guarded, WS, "saas", "app-platform")).toEqual({
+      ok: false,
+      reason: "platform_app_not_installed",
+    });
+
+    installState(db, "app-platform", WS);
+    expect(await resolveAddRepositoryApp(guarded, WS, "saas", "app-platform")).toEqual({ ok: true });
+    expect(await resolveAddRepositoryApp(guarded, WS, "saas", "app-other")).toEqual({
+      ok: false,
+      reason: "platform_app_required",
+    });
   });
 });

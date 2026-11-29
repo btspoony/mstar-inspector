@@ -6,7 +6,8 @@ import {
   DEFAULT_CHECK_MIN_SCORE,
   isCheckMinScoreValue,
 } from "../contracts/review-gate";
-import { UnknownWorkspaceError } from "./runtime-config-store";
+import { UnknownWorkspaceError, OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
+import type { DeploymentMode } from "../worker/env";
 
 /**
  * The per-target auto-trigger vocabulary (exact enum spelling is wire-visible:
@@ -156,8 +157,10 @@ type TargetsStoreD1 = {
   prepare(query: string): TargetsStoreStatement;
 };
 
+type TargetsStoreBatchResult = { results?: unknown[]; meta: { changes: number } };
+
 type TargetsStoreBatchD1 = TargetsStoreD1 & {
-  batch(statements: TargetsStoreStatement[]): Promise<Array<{ meta: { changes: number } }>>;
+  batch(statements: TargetsStoreStatement[]): Promise<TargetsStoreBatchResult[]>;
 };
 
 /** Input for `create` — the caller owns the workspace, bot and repository facts. */
@@ -168,15 +171,22 @@ export type CreateTargetInput = {
   repoOwner: string;
   repoName: string;
   createdBy: string;
+  /** Deployment mode, so the write's plan gate reads the same tier rule as the route. */
+  mode: DeploymentMode;
 };
 
 /**
  * `create`'s outcome. A refusal is a VALUE, like every other store refusal
- * here, so the add-repository route maps it onto its `duplicates` list.
+ * here, so the add-repository route maps it onto its `duplicates` list. The
+ * plan/platform refusal is separate from `duplicate` so a downgrade during the
+ * installation walk cannot be reported as an already-existing row.
  */
 export type CreateTargetOutcome =
   | { outcome: "created"; target: ReviewTargetRow }
-  | { outcome: "duplicate" };
+  | { outcome: "duplicate" }
+  | { outcome: "platform_app_unavailable" }
+  | { outcome: "platform_app_required" }
+  | { outcome: "platform_app_not_installed" };
 
 /**
  * `setReviewConfig`'s input: the columns to write. An absent key is left
@@ -200,12 +210,66 @@ const DUPLICATE_REPO = `t.app_id = ?3 AND t.deleted_at IS NULL
         OR (t.repo_id IS NULL AND t.repo_owner = ?5 COLLATE NOCASE
             AND t.repo_name = ?6 COLLATE NOCASE))`;
 
+/**
+ * The plan/platform rule stated INSIDE the insert: a workspace may add a
+ * repository either on a paid plan (`?8 = 1` is self-hosted, unlimited by
+ * definition) or through the platform App while that App is still visible to
+ * this workspace (`?2`). The route's pre-check cannot hold this across the
+ * GitHub installation walk, so a downgrade or a lost installation mid-walk must
+ * find the gate already false here. `?3` is the requested App.
+ */
+const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
+     OR EXISTS (SELECT 1 FROM workspace_subscriptions s
+                 WHERE s.workspace_id = ?2 AND s.status = 'active' AND s.plan_id <> 'free')
+     OR EXISTS (SELECT 1 FROM review_runtime_settings rs
+                  JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
+                  JOIN github_apps pa ON pa.id = ow.default_app_id
+                 WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
+                   AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared'
+                   AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                                 WHERE aw.app_id = pa.id AND aw.workspace_id = ?2)
+                     OR EXISTS (SELECT 1 FROM app_installations ai
+                                 WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?2))))`;
+
 const CREATE_TARGET_SQL = `
   INSERT INTO review_targets
     (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
      follow_workspace_defaults, created_by, created_at, updated_at)
   SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
-   WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})`;
+   WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
+     AND ${TARGET_PLAN_OR_PLATFORM_GATE}`;
+
+/**
+ * Classifies a zero-change insert in the same batch: an already-existing row is
+ * a duplicate; otherwise the failed gate says which rule failed — the request
+ * is not the platform App, or it is but the platform App is no longer visible
+ * here. Reaching neither means the statement and this classifier disagree — a
+ * bug, never a user-facing outcome.
+ */
+const CREATE_TARGET_CLASSIFY_SQL = `
+  SELECT (?2 = 1
+          OR EXISTS (SELECT 1 FROM workspace_subscriptions s
+                      WHERE s.workspace_id = ?1 AND s.status = 'active' AND s.plan_id <> 'free')) AS plan_open,
+         (EXISTS (SELECT 1 FROM review_runtime_settings rs
+                    JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
+                    JOIN github_apps pa ON pa.id = ow.default_app_id
+                   WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
+                     AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS platform_exists,
+         (EXISTS (SELECT 1 FROM review_runtime_settings rs
+                    JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
+                    JOIN github_apps pa ON pa.id = ow.default_app_id
+                   WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
+                     AND pa.deleted_at IS NULL AND pa.scope = 'shared'
+                     AND (EXISTS (SELECT 1 FROM app_workspaces aw
+                                   WHERE aw.app_id = pa.id AND aw.workspace_id = ?1)
+                       OR EXISTS (SELECT 1 FROM app_installations ai
+                                   WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?1)))) AS platform_visible,
+         (EXISTS (SELECT 1 FROM review_runtime_settings rs
+                    JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
+                    JOIN github_apps pa ON pa.id = ow.default_app_id
+                   WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
+                     AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS is_platform,
+         (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate`;
 
 /**
  * The workspace's review defaults, read once per decision (`effectiveTargetSettings`
@@ -470,7 +534,7 @@ export async function readEffectiveTargetSettings(
 }
 
 /** Create the `review_targets` store over one D1 handle. */
-export function createTargetsStore(db: TargetsStoreD1) {
+export function createTargetsStore(db: TargetsStoreBatchD1) {
   return {
     async create(input: CreateTargetInput): Promise<CreateTargetOutcome> {
       const repoOwner = input.repoOwner.trim();
@@ -484,17 +548,55 @@ export function createTargetsStore(db: TargetsStoreD1) {
         throw new Error("targets-store: create needs a repository owner and name — zero rows written");
       }
       const id = crypto.randomUUID();
-      const res = await db
-        .prepare(CREATE_TARGET_SQL)
-        .bind(id, input.workspaceId, input.botId, input.repoId, repoOwner, repoName, input.createdBy)
-        .run();
-      if (res.meta.changes === 0) return { outcome: "duplicate" };
-      const row = await db
-        .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
-        .bind(id)
-        .first<ReviewTargetRow>();
-      if (!row) throw new Error("targets-store: create target row vanished on read-back");
-      return { outcome: "created", target: row };
+      // The gate and its classifier run in ONE batch with the insert, so a plan
+      // change during the caller's GitHub walk cannot slip between a check and
+      // the write.
+      const [write, classify] = await db.batch([
+        db
+          .prepare(CREATE_TARGET_SQL)
+          .bind(
+            id,
+            input.workspaceId,
+            input.botId,
+            input.repoId,
+            repoOwner,
+            repoName,
+            input.createdBy,
+            input.mode === "self-hosted" ? 1 : 0,
+          ),
+        db
+          .prepare(CREATE_TARGET_CLASSIFY_SQL)
+          .bind(input.workspaceId, input.mode === "self-hosted" ? 1 : 0, input.botId, input.repoId, repoOwner, repoName),
+      ]);
+      if ((write?.meta.changes ?? 0) > 0) {
+        const row = await db
+          .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
+          .bind(id)
+          .first<ReviewTargetRow>();
+        if (!row) throw new Error("targets-store: create target row vanished on read-back");
+        return { outcome: "created", target: row };
+      }
+      const facts = classify?.results?.[0] as
+        | {
+            plan_open: number;
+            platform_exists: number;
+            platform_visible: number;
+            is_platform: number;
+            duplicate: number;
+          }
+        | undefined;
+      if (facts === undefined) {
+        throw new Error("targets-store: create changed no row and left no classification");
+      }
+      if (facts.duplicate === 1) return { outcome: "duplicate" };
+      if (facts.plan_open !== 1) {
+        // One precedence with the route's pre-check: no platform App, then a
+        // platform App this workspace cannot use, then the wrong App.
+        if (facts.platform_exists !== 1) return { outcome: "platform_app_unavailable" };
+        if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
+        if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
+      }
+      throw new Error("targets-store: create changed no row although every guard held");
     },
 
     async getInWorkspace(workspaceId: string, targetId: string): Promise<ReviewTargetRow | null> {

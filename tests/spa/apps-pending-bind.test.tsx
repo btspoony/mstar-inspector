@@ -33,6 +33,7 @@ const payload = (extra: Partial<AppsPayload> = {}): AppsPayload => ({
   shared_bots: [],
   pending_installations: [],
   month_plan_rp: null,
+  default_app: null,
   ...extra,
 });
 

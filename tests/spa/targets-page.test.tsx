@@ -71,6 +71,9 @@ const repositories = (...rows: InstallationRepository[]): RepositoryOptionsState
 function renderBody(props: {
   apps: RepositoryAppOption[];
   appId?: string;
+  platformApp?: { slug: string | null; installed: boolean } | null;
+  locked?: boolean;
+  defaultAppId?: number | null;
   installs?: InstallationsState;
   repos?: RepositoryOptionsState;
   existing?: number[];
@@ -83,6 +86,9 @@ function renderBody(props: {
         locale: "en",
         apps: props.apps,
         appId: props.appId ?? (props.apps[0] ? String(props.apps[0].app_id) : ""),
+        platformApp: props.platformApp ?? null,
+        locked: props.locked ?? false,
+        defaultAppId: props.defaultAppId ?? null,
         installations: props.installs ?? installations(),
         repositories: props.repos ?? repositories(),
         existingRepoIds: new Set(props.existing ?? []),
@@ -533,6 +539,90 @@ describe("add-repository dialog (static SSR)", () => {
     });
     expect(markup).toContain(t("en", "targets.addDialog.degraded"));
   });
+
+  test("Free with the platform App installed: it is fixed and there is no selector", () => {
+    const markup = renderBody({
+      apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App" })],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { slug: "acme-inspector", installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformFixed"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.appLabel"));
+    expect(markup).not.toContain('role="combobox"');
+    // The fixed App is the preselected one, and the flow keeps its steps.
+    expect(markup).toContain("Acme Inspector");
+    expect(markup).not.toContain("Second App");
+    expect(markup).toContain(t("en", "targets.addDialog.stepInstall"));
+  });
+
+  test("Free without the platform App: blocked, with the install CTA", () => {
+    const markup = renderBody({
+      apps: [app()],
+      locked: true,
+      platformApp: { slug: "acme-inspector", installed: false },
+      installs: installations([]),
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).toContain('href="https://github.com/apps/acme-inspector/installations/new"');
+    expect(markup).not.toContain(t("en", "targets.addDialog.stepApp"));
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("Free with no platform App: blocked, and no CTA to offer", () => {
+    const markup = renderBody({ apps: [app()], locked: true, platformApp: null });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain("github.com/apps");
+    expect(markup).not.toContain(t("en", "targets.addDialog.stepApp"));
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("Free with a platform App that has no install destination is unavailable, never a CTA-less S2", () => {
+    const markup = renderBody({
+      apps: [app()],
+      locked: true,
+      platformApp: { slug: null, installed: false },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain("github.com/apps");
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("an installed platform App with no slug proceeds — the missing destination only blocks installing", () => {
+    const markup = renderBody({
+      apps: [app()],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { slug: null, installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformFixed"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).toContain(t("en", "targets.addDialog.stepApp"));
+    expect(markup).not.toContain('role="combobox"');
+  });
+
+  test("the locked dialog never falls back to another row when the pinned App is missing", () => {
+    const markup = renderBody({
+      apps: [app({ app_id: 9402, bot_id: "bot-2", name: "Second App" })],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { slug: "acme-inspector", installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain("Second App");
+    expect(markup).not.toContain('role="combobox"');
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("an unlocked dialog keeps its App selector whatever the platform block says", () => {
+    const markup = renderBody({ apps: [app()], platformApp: null });
+    expect(markup).toContain('role="combobox"');
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+  });
 });
 
 
@@ -558,8 +648,9 @@ const BOOT: SpaBoot = {
 async function mountTargets(
   element: ReturnType<typeof createElement>,
   respond: (wire: Wire) => Response | Promise<Response>,
+  url = "http://localhost/dashboard/acme/repos",
 ) {
-  const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos");
+  const { win, cleanup } = installDom(url);
   const realFetch = globalThis.fetch;
   const sent: Wire[] = [];
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
@@ -676,6 +767,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App" })],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -767,6 +860,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -807,6 +902,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -875,6 +972,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -908,6 +1007,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>([541]),
         onAdded: () => {},
         onClose: () => {},
@@ -938,6 +1039,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>(),
         onAdded: () => {},
         onClose: () => {},
@@ -972,6 +1075,8 @@ describe("add-repository dialog (mounted)", () => {
         locale: "en",
         open: true,
         apps: [app()],
+        defaultApp: null,
+        locked: false,
         existingRepoIds: new Set<number>([501]),
         onAdded: () => {},
         onClose: () => {},
@@ -1307,6 +1412,398 @@ describe("the list failure face", () => {
           (button) => button.textContent === t("en", "targets.add"),
         ),
       ).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+describe("the Free add-repository face (mounted)", () => {
+  test("the platform App's repositories are offered and the other App's are not", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [
+            { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+            { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+          ],
+          default_app: {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: { slug: "acme-inspector", installed: true },
+          },
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/api/apps/9402")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/api/apps/9401/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      if (wire.url.endsWith("/api/apps/9402/installation-repositories")) {
+        return listing([{ repo_id: 502, owner: "acme", name: "web" }]);
+      }
+      return wireJson({});
+    });
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+
+      const dialog = view.dialog();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+
+      // The fixed App is the platform App, not the first row: its repositories
+      // are the ones offered, and the other App's never appear.
+      await filter(view.win, "acme");
+      expect(listed(view.win)).toEqual(["acme/api"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a ref-less /dashboard mount still locks the Free workspace to the platform App", async () => {
+    const boot: SpaBoot = {
+      locale: "en",
+      login: "mallory",
+      name: null,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+    };
+    const view = await mountTargets(
+      createElement(TargetsPage, { boot }),
+      (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return wireJson({
+            viewer: { login: "mallory", role: "owner" },
+            apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+            default_app: {
+              bot_id: "bot-1",
+              github_app_id: 9401,
+              platform_app: { slug: "acme-inspector", installed: true },
+            },
+            shared_bots: [],
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+        if (wire.url.endsWith("/installation-repositories")) {
+          return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+        }
+        return wireJson({});
+      },
+      "http://localhost/dashboard/repos",
+    );
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+
+      const dialog = view.dialog();
+      expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a switcher navigation re-reads the plan: Free locks, Pro unlocks, Free locks again", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const appsPayload = () =>
+      wireJson({
+        viewer: { login: "mallory", role: "owner" },
+        apps: [
+          { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+          { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+        ],
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 9401,
+          platform_app: { slug: "acme-inspector", installed: true },
+        },
+        shared_bots: [],
+      });
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsPayload();
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      return wireJson({});
+    });
+    const switchTo = async (path: string): Promise<void> => {
+      view.win.history.pushState(null, "", path);
+      await view.rerender(createElement(TargetsPage, { boot }));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    };
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      expect(view.dialog()?.querySelector('[role="combobox"]')).toBeNull();
+
+      await switchTo("/dashboard/beta/repos");
+      expect(view.dialog()?.querySelector('[role="combobox"]')).not.toBeNull();
+
+      await switchTo("/dashboard/acme/repos");
+      expect(view.dialog()?.querySelector('[role="combobox"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+describe("add-repository dialog preselect (S7)", () => {
+  test("opens on the resolved default and keeps every visible App switchable", async () => {
+    const view = await mountTargets(
+      createElement(AddRepositoryDialog, {
+        locale: "en",
+        open: true,
+        apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App", slug: "second-app" })],
+        defaultApp: { bot_id: "bot-2", github_app_id: 9402, platform_app: null },
+        locked: false,
+        existingRepoIds: new Set<number>(),
+        onAdded: () => {},
+        onClose: () => {},
+      }),
+      (wire) =>
+        wire.url.endsWith("/api/apps/9401") || wire.url.endsWith("/api/apps/9402")
+          ? settingsWith(INSTALLED)
+          : wire.url.endsWith("/installation-repositories")
+            ? listing([{ repo_id: 501, owner: "acme", name: "api" }])
+            : wireJson({}),
+    );
+    try {
+      expect(view.win.document.querySelector('[role="dialog"] [role="combobox"]')?.textContent ?? "").toContain(
+        "Second App",
+      );
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9402"))).toBe(true);
+
+      await view.pickApp("Acme Inspector");
+      expect(view.win.document.querySelector('[role="dialog"] [role="combobox"]')?.textContent ?? "").toContain(
+        "Acme Inspector",
+      );
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9401"))).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("falls back to the first row when the payload names an App no longer visible", async () => {
+    const view = await mountTargets(
+      createElement(AddRepositoryDialog, {
+        locale: "en",
+        open: true,
+        apps: [app(), app({ app_id: 9402, bot_id: "bot-2", name: "Second App", slug: "second-app" })],
+        defaultApp: { bot_id: "bot-gone", github_app_id: 9999, platform_app: null },
+        locked: false,
+        existingRepoIds: new Set<number>(),
+        onAdded: () => {},
+        onClose: () => {},
+      }),
+      (wire) =>
+        wire.url.endsWith("/api/apps/9401")
+          ? settingsWith(INSTALLED)
+          : wire.url.endsWith("/installation-repositories")
+            ? listing([{ repo_id: 501, owner: "acme", name: "api" }])
+            : wireJson({}),
+    );
+    try {
+      const trigger = view.win.document.querySelector('[role="dialog"] [role="combobox"]');
+      expect(trigger?.textContent ?? "").toContain("Acme Inspector");
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9401"))).toBe(true);
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9999"))).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+describe("partial target creation (F-002/F-005)", () => {
+  const proBoot: SpaBoot = {
+    ...BOOT,
+    memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+  };
+
+  const appsWire = () =>
+    wireJson({
+      viewer: { login: "mallory", role: "owner" },
+      apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+      default_app: null,
+      shared_bots: [],
+    });
+
+  const installWire = (wire: Wire) =>
+    wire.url.endsWith("/api/apps/9401")
+      ? settingsWith(INSTALLED)
+      : wire.url.endsWith("/installation-repositories")
+        ? listing([
+            { repo_id: 501, owner: "acme", name: "api" },
+            { repo_id: 502, owner: "acme", name: "web" },
+            { repo_id: 503, owner: "acme", name: "site" },
+          ])
+        : wireJson({});
+
+  const selectAll = async (
+    win: DomWindow,
+    click: (node: DomElement | null | undefined) => Promise<void>,
+  ): Promise<void> => {
+    const addButton = [...win.document.querySelectorAll("button")].find(
+      (button) => button.textContent === t("en", "targets.add"),
+    );
+    await click(addButton as unknown as DomElement | undefined);
+    await filter(win, "acme");
+    for (const box of [...win.document.querySelectorAll('[role="dialog"] input[type="checkbox"]')]) {
+      await click(box as unknown as DomElement);
+    }
+    await click(confirmButton(win));
+  };
+
+  const boxFor = (dialog: DomElement | null, label: string): HTMLInputElement | undefined =>
+    [...(dialog?.querySelectorAll('input[type="checkbox"]') ?? [])].find((node) =>
+      (node.parentElement?.textContent ?? "").includes(label),
+    ) as unknown as HTMLInputElement | undefined;
+
+  test("created, duplicate and refused rows are all preserved and rendered", async () => {
+    let afterPost = false;
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        afterPost = true;
+        return wireJson(
+          {
+            error: "platform_app_required",
+            created: [{ target_id: "t-new", repo_id: 501, repo_owner: "acme", repo_name: "api" }],
+            duplicates: [{ repo_id: 502, owner: "acme", name: "web" }],
+            refused: [{ repo_id: 503, owner: "acme", name: "site" }],
+          },
+          409,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return wireJson({
+          targets: afterPost ? [row({ target_id: "t-501", repo_id: 501, repo_name: "api" })] : [],
+        });
+      }
+      if (wire.url.endsWith("/api/apps")) return appsWire();
+      return installWire(wire);
+    });
+    try {
+      await selectAll(view.win, view.click);
+      const dialog = view.dialog();
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
+      expect(boxFor(dialog, "acme/api")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/api")?.disabled).toBe(true);
+      // The duplicate is not in this workspace's list (another workspace/bot
+      // holds it) yet the answer locks it with the already-added badge.
+      expect(boxFor(dialog, "acme/web")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/web")?.disabled).toBe(true);
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.alreadyAdded"));
+      // The refused remainder stays selected and actionable.
+      expect(boxFor(dialog, "acme/site")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/site")?.disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a duplicate locked under one App stays selectable under another", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        return wireJson(
+          {
+            error: "platform_app_required",
+            created: [],
+            duplicates: [{ repo_id: 502, owner: "acme", name: "web" }],
+            refused: [{ repo_id: 501, owner: "acme", name: "api" }],
+          },
+          409,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [
+            { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+            { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+          ],
+          default_app: null,
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/apps/9401") || wire.url.endsWith("/api/apps/9402")) {
+        return settingsWith(INSTALLED);
+      }
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([
+          { repo_id: 501, owner: "acme", name: "api" },
+          { repo_id: 502, owner: "acme", name: "web" },
+        ]);
+      }
+      return wireJson({});
+    });
+    try {
+      await selectAll(view.win, view.click);
+      const submitted = view.dialog();
+      expect(boxFor(submitted, "acme/web")?.checked).toBe(true);
+      expect(boxFor(submitted, "acme/web")?.disabled).toBe(true);
+
+      await view.pickApp("Second App");
+      await filter(view.win, "acme");
+      const switched = view.dialog();
+      // The duplicate was App A's; under App B the repo is addable again.
+      expect(boxFor(switched, "acme/web")?.checked).toBe(false);
+      expect(boxFor(switched, "acme/web")?.disabled).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a failed refresh still locks committed rows and says they were added", async () => {
+    let afterPost = false;
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") {
+        afterPost = true;
+        return wireJson(
+          {
+            error: "platform_app_unavailable",
+            created: [{ target_id: "t-new", repo_id: 501, repo_owner: "acme", repo_name: "api" }],
+            duplicates: [],
+            refused: [{ repo_id: 502, owner: "acme", name: "web" }],
+          },
+          409,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return afterPost ? wireJson({ error: "boom" }, 500) : wireJson({ targets: [] });
+      }
+      if (wire.url.endsWith("/api/apps")) return appsWire();
+      return installWire(wire);
+    });
+    try {
+      await selectAll(view.win, view.click);
+      const dialog = view.dialog();
+      expect(dialog).not.toBeNull();
+      // The refresh failed, so only the local lock can keep the row safe.
+      expect(boxFor(dialog, "acme/api")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/api")?.disabled).toBe(true);
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.alreadyAdded"));
+      expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformUnavailable"));
+      expect(boxFor(dialog, "acme/web")?.checked).toBe(true);
+      expect(boxFor(dialog, "acme/web")?.disabled).toBe(false);
     } finally {
       await view.unmount();
     }

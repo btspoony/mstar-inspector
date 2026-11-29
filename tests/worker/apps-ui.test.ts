@@ -61,6 +61,7 @@ async function seedApp(
     repoOwner: "acme",
     repoName: opts.slug,
     createdBy: opts.createdBy,
+    mode: "self-hosted",
   });
   if (created.outcome !== "created") throw new Error(`seed: target for ${id} was refused`);
   return row;
