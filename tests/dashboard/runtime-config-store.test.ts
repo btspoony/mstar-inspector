@@ -323,15 +323,14 @@ describe("official workspace write (contract § 7.2.2)", () => {
     expect(scopeOf(db, "app-acme")).toEqual({ scope: "shared", shared_at: NOW });
   });
 
-  test("a default App gained after the refusal read cannot relabel the refusal", async () => {
-    const db = createMigratedTestD1();
-    seedWorkspace(db, "acme");
-    seedPlan(db, "acme");
-
-    // The App and its ownership mapping land right after the pre-read returns —
-    // the moment a post-batch classification would have seen them.
-    let gained = false;
-    const racingDb: TestD1 = {
+  /**
+   * The database with one hook: `after` runs once, right after the facts read
+   * returns, before any batch statement is prepared. That is the window a
+   * concurrent operator acts in.
+   */
+  function factsReadRacedWith(db: TestD1, after: () => void): TestD1 {
+    let fired = false;
+    return {
       raw: db.raw,
       prepare(query: string) {
         const statement = db.prepare(query);
@@ -344,10 +343,9 @@ describe("official workspace write (contract § 7.2.2)", () => {
               ...bound,
               async first<T = Record<string, unknown>>(): Promise<T | null> {
                 const row = await bound.first<T>();
-                if (!gained) {
-                  gained = true;
-                  seedApp(db, "app-late", "acme", 6125);
-                  setStoredDefault(db, "acme", "app-late");
+                if (!fired) {
+                  fired = true;
+                  after();
                 }
                 return row;
               },
@@ -357,13 +355,49 @@ describe("official workspace write (contract § 7.2.2)", () => {
       },
       batch: async (statements) => db.batch(statements),
     };
+  }
+
+  test("a default App gained after the refusal read cannot relabel the refusal", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
+
+    // The App and its ownership mapping land right after the pre-read returns —
+    // the moment a post-batch classification would have seen them.
+    const racingDb = factsReadRacedWith(db, () => {
+      seedApp(db, "app-late", "acme", 6125);
+      setStoredDefault(db, "acme", "app-late");
+    });
 
     await expect(
       setOfficialWorkspace(racingDb, { workspaceId: "acme", actor: "operator", now: NOW }),
     ).rejects.toMatchObject({ reason: "official_workspace_requires_default_app" });
-    expect(gained).toBe(true);
     expect(storedValue(db)).toBeNull();
     expect(scopeOf(db, "app-late")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
+  test("a downgrade to Free between the refusal read and the batch is caught by the batch guard", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
+    seedApp(db, "app-acme", "acme", 6126);
+    setStoredDefault(db, "acme", "app-acme");
+
+    // The pre-read sees a paid workspace owning its default; the downgrade lands
+    // before the batch runs. Only the plan condition INSIDE the batch statements
+    // can catch this — a pre-read-only guard would write the share and the row.
+    const racingDb = factsReadRacedWith(db, () => {
+      db.raw
+        .prepare("UPDATE workspace_subscriptions SET plan_id = 'free', updated_at = ? WHERE workspace_id = 'acme'")
+        .run(LATER);
+    });
+
+    await expect(
+      setOfficialWorkspace(racingDb, { workspaceId: "acme", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_changed" });
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "owned", shared_at: null });
     expect(audits(db)).toEqual([]);
   });
 
