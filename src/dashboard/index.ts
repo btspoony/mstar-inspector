@@ -2541,7 +2541,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         ...(target === null ? {} : { target_id: target.id }),
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
-        installations: await installationsVisibleTo(store, appRow, member.scope.workspaceId),
+        installations: await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId),
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
         app: {
           github_app_id: appRow.github_app_id,
@@ -2617,7 +2617,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         },
         installation: binding,
         claim_setup_url: claimSetupUrl,
-        installations: await installationsVisibleTo(store, appRow, member.scope.workspaceId),
+        installations: await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId),
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
       });
     }
@@ -2647,7 +2647,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
     }
     const catalog = await providerCatalog();
-    const appInstallations = await installationsVisibleTo(store, appRow, member.scope.workspaceId);
+    const appInstallations = await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId);
     const appDelivery = creator ? await store.deliverySummary(appRow.id, member.scope.workspaceId) : null;
     const sections = {
       installations: [] as Array<unknown>,
@@ -4870,13 +4870,31 @@ async function requireTargetManagerJson(
 }
 
 /**
- * The App's installations as `workspaceId` may see them, each naming the live
- * workspace that claimed it. The App's owner sees every row — that is how it
- * learns an installation is taken by another workspace; anyone else sees the
- * rows it claimed. Uninstalled rows are out: the roster is install state, and
- * the install block carries a bound row GitHub no longer has.
+ * The installations `workspaceId` may ACT ON — the authorization scope every
+ * reader that walks GitHub needs. A shared App is reachable platform-wide, so
+ * its owner may see the rows claimed elsewhere; an App that is not shared
+ * reveals only this workspace's own claim. Keep this the narrow read: the
+ * repository walker mints installation tokens from whatever it returns.
  */
-async function installationsVisibleTo(
+function installationsVisibleTo(
+  apps: ReturnType<typeof createReviewBotsStore>,
+  app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
+  workspaceId: string,
+) {
+  return app.scope === "shared" || app.workspace_id !== workspaceId
+    ? apps.listInstallationsBoundTo(app.id, workspaceId)
+    : apps.listInstallations(app.id);
+}
+
+/**
+ * The App-detail roster: the same visible set, each row naming the live
+ * workspace that claimed it. This is a DISPLAY read and never feeds a GitHub
+ * call — the App's owner sees every row so it learns an installation is taken
+ * by another workspace; anyone else sees the rows it claimed. Uninstalled rows
+ * are out: the roster is install state, and the install block carries a bound
+ * row GitHub no longer has.
+ */
+async function installationsRosterVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id">,
   workspaceId: string,
