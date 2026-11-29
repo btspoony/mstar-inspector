@@ -203,7 +203,7 @@ describe("parseApps — list chain rows", () => {
     // The server omits the ceiling ONLY in the declared unknown branch. An
     // absence otherwise would read as a KNOWN unlimited plan through `?? null`,
     // so the payload fails the parse instead of lying about the plan.
-    const absent = parseApps({ viewer: listPayload.viewer, apps: [] });
+    const absent = parseApps({ viewer: listPayload.viewer, apps: [], default_app: null });
     expect(absent).toBeNull();
     // The declared unknown state parses and carries its flag.
     expect(parseApps({ viewer: listPayload.viewer, apps: [], quota_error: true, default_app: null })?.quota_error).toBe(true);
