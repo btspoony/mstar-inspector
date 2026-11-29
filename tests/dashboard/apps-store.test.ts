@@ -1378,53 +1378,100 @@ describe("zero-change classification precedence (contract § 7.2)", () => {
 
 
 /**
- * A D1 double that counts platform-App statements and runs `onSecondRead`
- * before the second one is prepared — so a resolver that reads the platform App
- * twice observes a different platform state on each read.
+ * A D1 double that intercepts the platform-row statement and runs `afterCapture`
+ * the moment its FIRST row has come back — i.e. after the platform App was read
+ * and before anything else can be read. `reads()` counts those statements, so a
+ * resolver that resolves the platform App twice is visible either way.
  */
-function platformReadCountingD1(
+function platformRowCapturingD1(
   db: TestD1,
-  onSecondRead: () => void,
+  afterCapture: () => void,
 ): { handle: TestD1; reads: () => number } {
+  type Prepared = ReturnType<TestD1["prepare"]>;
   let reads = 0;
+  const intercept = (statement: Prepared): Prepared =>
+    ({
+      bind: (...values: unknown[]) => intercept(statement.bind(...values) as Prepared),
+      first: async <T>() => {
+        const row = await statement.first<T>();
+        if (reads === 0) {
+          reads += 1;
+          afterCapture();
+        }
+        return row;
+      },
+      all: <T>() => statement.all<T>(),
+      run: <T>() => statement.run<T>(),
+    }) as Prepared;
   const handle: TestD1 = {
     raw: db.raw,
     prepare(query: string) {
-      if (query.includes("JOIN workspaces w ON w.id = s.value")) {
-        reads += 1;
-        if (reads > 1) onSecondRead();
-      }
-      return db.prepare(query);
+      const statement = db.prepare(query);
+      return query.includes("JOIN workspaces w ON w.id = s.value") ? intercept(statement) : statement;
     },
     batch: (statements) => db.batch(statements),
   } as TestD1;
   return { handle, reads: () => reads };
 }
 
+/**
+ * Move the platform App out from under a resolver that already read it: the
+ * official workspace's default now names another App, and the captured App is
+ * unshared and soft-deleted. A second platform/row read after this cannot
+ * return the captured row.
+ */
+function retireCapturedPlatformApp(db: TestD1, capturedId: string, replacementId: string): void {
+  db.raw
+    .prepare("UPDATE workspaces SET default_app_id = ? WHERE id = 'ws-other'")
+    .run(replacementId);
+  db.raw
+    .prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL, deleted_at = ? WHERE id = ?")
+    .run(NOW, capturedId);
+}
+
 describe("the platform App is read once per resolution (contract § 7.2)", () => {
-  test("an unshare after the first platform read cannot split platform from the resolved App", async () => {
+  test("a default switch plus unshare after the first platform read cannot split the two faces", async () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db);
+    seedScopedBot(db, "app-platform-b", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
 
-    const { handle, reads } = platformReadCountingD1(db, () => {
-      db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-platform'").run();
-    });
+    const { handle, reads } = platformRowCapturingD1(db, () =>
+      retireCapturedPlatformApp(db, "app-platform", "app-platform-b"),
+    );
 
     const resolved = await resolveDefaultApp(handle, WS, "saas");
+
+    // The mutation really landed, and after the capture.
+    expect(
+      (db.raw.query("SELECT default_app_id AS id FROM workspaces WHERE id = 'ws-other'").get() as {
+        id: string;
+      }).id,
+    ).toBe("app-platform-b");
+    expect(
+      db.raw.query("SELECT scope, shared_at, deleted_at FROM github_apps WHERE id = 'app-platform'").get(),
+    ).toEqual({ scope: "owned", shared_at: null, deleted_at: NOW });
+
+    // One platform statement, and both faces name the row it captured.
     expect(reads()).toBe(1);
-    // Free resolves the platform App, so both faces name the same App row.
     expect(resolved.platform?.app.id).toBe("app-platform");
     expect(resolved.app?.id).toBe("app-platform");
   });
 
-  test("resolvePlatformApp reads exactly one platform statement", async () => {
+  test("resolvePlatformApp maps the captured row and reads the platform statement once", async () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db);
-    const { handle, reads } = platformReadCountingD1(db, () => {
-      throw new Error("resolvePlatformApp read the platform App twice");
-    });
+    seedScopedBot(db, "app-platform-b", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
 
-    expect((await resolvePlatformApp(handle))?.id).toBe("app-platform");
+    const { handle, reads } = platformRowCapturingD1(db, () =>
+      retireCapturedPlatformApp(db, "app-platform", "app-platform-b"),
+    );
+
+    expect(await resolvePlatformApp(handle)).toEqual({
+      id: "app-platform",
+      githubAppId: githubAppIdOf(db, "app-platform"),
+      slug: "mstar-inspector",
+      name: "app-platform",
+    });
     expect(reads()).toBe(1);
   });
 });
