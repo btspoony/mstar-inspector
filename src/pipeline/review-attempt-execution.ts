@@ -5022,16 +5022,9 @@ export async function settleAttemptFailure(
    * the paid child is provably gone, so nothing has to be held — but the cause a
    * read lost AFTER that return is still the only evidence of what the failing
    * read was, and it would otherwise be replaced by the reconciler's generic
-   * sentence. The row's own composition
-   * (docs/specs/architecture/review-budget.md) is what the late-observation sync
-   * then rewrites in place.
+   * sentence (docs/specs/architecture/review-budget.md).
    */
   const recordObservation = async (): Promise<void> => {
-    // Where it stopped belongs in the composed text: the reconciler renders this
-    // observation into the row's `error` verbatim, and nothing there can know a
-    // stage the phase already parsed out of the runner's stderr. The detail is
-    // already sanitized exactly as the row's — a credential straddling a cut is
-    // impossible because the cut happened after the exact pass.
     const observedMessage = detail;
     // A stage token is free text the runner produced: it enters the same exact
     // pass as everything else, and when nothing can be proven clean it is
@@ -5041,8 +5034,6 @@ export async function settleAttemptFailure(
         ? observedMessage
         : `${observedMessage} (last stage: ${sanitizedLastStage})`;
     const sanitizedCause = failure.cause === undefined ? undefined : await sanitize(failure.cause);
-    // The cause is bounded only after the exact pass: cutting first would leave
-    // the fragment before the cut plaintext-readable.
     const observedCause =
       failure.cause === undefined
         ? undefined
@@ -5052,12 +5043,6 @@ export async function settleAttemptFailure(
             ? sanitizedCause
             : `${sanitizedCause.slice(0, 499)}…`;
     try {
-      // A row that already tells this attempt's story in words the phase cannot
-      // improve on — a recovery lane that saw a durable result with nothing
-      // staged — is the authoritative account, and recording here would let that
-      // lane's next pass compose its row from this stale text. The lost-reply
-      // lane's placeholder is NOT such a story: it exists only until this
-      // observation arrives, and the late-observation sync rewrites it in place.
       if (await attemptFailureStoryExists(deps.env.DB, attemptId)) return;
       await recordAttemptObservation(deps.env.DB, {
         attemptId,
@@ -5175,11 +5160,6 @@ export async function settleAttemptFailure(
   }
 
   if (failure.class === "unknown") {
-    // A returned runner does not make the outcome readable: a document read
-    // after it can still lose its reply, and this row is left un-settled for
-    // the reconciler. The phase's cause must survive that hand-off too, or the
-    // reconciler's generic lost-reply sentence stands in for the read that
-    // actually failed.
     await recordObservation();
     deps.log.warn(
       {

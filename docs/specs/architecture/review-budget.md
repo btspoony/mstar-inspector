@@ -68,12 +68,14 @@ issuing a zero-length one. The guarded request carries that instant as an
 absolute epoch, never a duration: the container's OWN SHELL computes the bound
 immediately before it starts the command (`remaining = deadline − date +%s`) and
 reserves the 5 s SIGKILL grace — SIGTERM at `deadline − 5 s`, SIGKILL at the
-deadline. A remainder at or below the grace exits 124 without starting
-anything, which is the same confirmed cap stop. A relative `timeout` restarts
-when the process starts, so no host-side number can be absolute; the DO's early
-`deadline-spent` answer is only a fast path. A returned status (`124` included) is a confirmed stop and is recorded
-as one; a lost reply is `unknown` — no Check conclusion, no destruction, no
-capacity release.
+deadline. A remainder at or below the grace writes the wrapper's own sentinel
+to stderr and exits 125 without starting anything, and only that sentinel makes
+it the same confirmed cap stop — 124 stays the platform `timeout`'s own kill. A
+relative `timeout` restarts when the process starts, so no host-side number can
+be absolute; the DO's early `deadline-spent` answer is only a fast path. A
+returned status (`124` included)
+is a confirmed stop and is recorded as one; a lost reply is `unknown` — no Check
+conclusion, no destruction, no capacity release.
 
 A handoff row written before the deadline column existed carries
 `deadline_ms = NULL`. It means "not yet anchored": the next admission anchors
