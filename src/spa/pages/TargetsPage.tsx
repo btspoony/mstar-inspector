@@ -46,6 +46,7 @@ import {
 } from "./TargetSettingsTab";
 import {
   parseAppInstallations,
+  parseDefaultApp,
   parseInstallationRepositories,
   parseTargetCreate,
   parseTargetDetailTab,
@@ -110,51 +111,35 @@ export async function loadRepositoryApps(
 ): Promise<{ apps: RepositoryAppOption[]; defaultApp: ResolvedDefaultAppPayload | null } | null> {
   const payload = await fetchJson(`${base}/api/apps`);
   if (typeof payload !== "object" || payload === null) return null;
-  const apps = (payload as { apps?: unknown }).apps;
+  if (!("apps" in payload)) return null;
+  const apps = payload.apps;
   if (!Array.isArray(apps)) return null;
   const options: RepositoryAppOption[] = [];
   for (const raw of apps) {
     if (typeof raw !== "object" || raw === null) continue;
-    const row = raw as { github_app_id?: unknown; bot_id?: unknown; github_name?: unknown; github_slug?: unknown };
-    if (typeof row.github_app_id !== "number" || typeof row.bot_id !== "string") continue;
+    if (!("github_app_id" in raw) || !("bot_id" in raw)) continue;
+    const { github_app_id: githubAppId, bot_id: botId } = raw;
+    if (typeof githubAppId !== "number" || typeof botId !== "string") continue;
+    const githubName = "github_name" in raw ? raw.github_name : null;
+    const githubSlug = "github_slug" in raw ? raw.github_slug : null;
     const name =
-      typeof row.github_name === "string" && row.github_name !== ""
-        ? row.github_name
-        : typeof row.github_slug === "string" && row.github_slug !== ""
-          ? row.github_slug
-          : String(row.github_app_id);
+      typeof githubName === "string" && githubName !== ""
+        ? githubName
+        : typeof githubSlug === "string" && githubSlug !== ""
+          ? githubSlug
+          : String(githubAppId);
     options.push({
-      app_id: row.github_app_id,
-      bot_id: row.bot_id,
+      app_id: githubAppId,
+      bot_id: botId,
       name,
-      slug: typeof row.github_slug === "string" && row.github_slug !== "" ? row.github_slug : null,
+      slug: typeof githubSlug === "string" && githubSlug !== "" ? githubSlug : null,
     });
   }
-  return { apps: options, defaultApp: readDefaultApp((payload as { default_app?: unknown }).default_app) };
-}
-
-/**
- * The `default_app` block as this dialog needs it — the narrow read the plan
- * assigns to this loader instead of `parseApps`. An absent or unreadable block
- * reads as "no resolved default": the dialog then renders as before and the
- * server refusal is what holds the Free rule.
- */
-function readDefaultApp(value: unknown): ResolvedDefaultAppPayload | null {
-  if (typeof value !== "object" || value === null) return null;
-  if (!("bot_id" in value) || !("github_app_id" in value) || !("platform_app" in value)) return null;
-  const { bot_id: botId, github_app_id: githubAppId, platform_app: platform } = value;
-  if (botId !== null && typeof botId !== "string") return null;
-  if (githubAppId !== null && typeof githubAppId !== "number") return null;
-  let block: ResolvedDefaultAppPayload["platform_app"] = null;
-  if (platform !== null) {
-    if (typeof platform !== "object" || !("installed" in platform) || typeof platform.installed !== "boolean") {
-      return null;
-    }
-    const slug = "slug" in platform ? platform.slug : null;
-    if (slug !== null && typeof slug !== "string") return null;
-    block = { slug, installed: platform.installed };
-  }
-  return { bot_id: botId, github_app_id: githubAppId, platform_app: block };
+  return {
+    apps: options,
+    defaultApp:
+      ("default_app" in payload ? parseDefaultApp(payload.default_app) : undefined) ?? null,
+  };
 }
 /** The fixed first row's count pill. */
 export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): string {

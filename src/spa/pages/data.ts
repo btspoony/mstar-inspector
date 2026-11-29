@@ -2025,13 +2025,8 @@ export function parseApps(data: unknown): AppsPayload | null {
   }
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
   // An explicit `null` is the accepted "no resolved default" value; an absent
-  // key is a payload this face cannot read.
-  const defaultApp =
-    data.default_app === null
-      ? null
-      : isResolvedDefaultApp(data.default_app)
-        ? data.default_app
-        : undefined;
+  // or malformed block is a payload this face cannot read.
+  const defaultApp = parseDefaultApp(data.default_app);
   if (defaultApp === undefined) return null;
   if (data.month_plan_rp === undefined && data.quota_error !== true) return null;
   for (const app of data.apps) {
@@ -2085,18 +2080,29 @@ export type ResolvedDefaultAppPayload = {
   github_app_id: number | null;
   platform_app: { slug: string | null; installed: boolean } | null;
 };
-/** The `default_app` block, all-or-nothing like every other payload field. */
-function isResolvedDefaultApp(value: unknown): value is ResolvedDefaultAppPayload {
-  if (!isRecord(value)) return false;
-  if (value.bot_id !== null && typeof value.bot_id !== "string") return false;
-  if (value.github_app_id !== null && typeof value.github_app_id !== "number") return false;
+/**
+ * The `default_app` block, all-or-nothing like every other payload field:
+ * `null` is the accepted "nothing resolved" value, `undefined` means the value
+ * is present but unreadable. One parser for the read payload and the write's
+ * re-resolved answer.
+ */
+export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | null | undefined {
+  if (value === null) return null;
+  if (!isRecord(value)) return undefined;
+  if (value.bot_id !== null && typeof value.bot_id !== "string") return undefined;
+  if (value.github_app_id !== null && typeof value.github_app_id !== "number") return undefined;
   const platform = value.platform_app;
-  if (platform === null) return true;
-  return (
-    isRecord(platform) &&
-    (platform.slug === null || typeof platform.slug === "string") &&
-    typeof platform.installed === "boolean"
-  );
+  if (platform === null) {
+    return { bot_id: value.bot_id, github_app_id: value.github_app_id, platform_app: null };
+  }
+  if (!isRecord(platform)) return undefined;
+  if (platform.slug !== null && typeof platform.slug !== "string") return undefined;
+  if (typeof platform.installed !== "boolean") return undefined;
+  return {
+    bot_id: value.bot_id,
+    github_app_id: value.github_app_id,
+    platform_app: { slug: platform.slug, installed: platform.installed },
+  };
 }
 /** One repository an installation grants — the dialog's multi-select option. */
 export type InstallationRepositoryOption = { repo_id: number; owner: string; name: string };

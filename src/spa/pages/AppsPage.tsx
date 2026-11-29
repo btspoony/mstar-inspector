@@ -40,6 +40,7 @@ import {
   appStatusPill,
   formatCredits,
   parseApps,
+  parseDefaultApp,
   parseUsableBots,
   reviewEnabled,
   type AppsPayload,
@@ -111,7 +112,7 @@ export type AppsTab = "installed" | "created";
  * The write's re-resolved `default_app` block — the same shape the read
  * carries, so the selector renders the server's value (fallback included) with
  * no second read. A body this face cannot read is a failed save, never a local
- * guess. Narrow on purpose: `data.ts` owns the read's all-or-nothing payload.
+ * guess. The shared parser owns the shape; this reader only unwraps the answer.
  */
 function readDefaultAppAnswer(body: string): ResolvedDefaultAppPayload | null {
   let answer: unknown;
@@ -120,17 +121,8 @@ function readDefaultAppAnswer(body: string): ResolvedDefaultAppPayload | null {
   } catch {
     return null;
   }
-  const block = (answer as { default_app?: unknown } | null)?.default_app;
-  if (typeof block !== "object" || block === null) return null;
-  const { bot_id: botId, github_app_id: githubAppId, platform_app: platform } = block as Record<string, unknown>;
-  if (botId !== null && typeof botId !== "string") return null;
-  if (githubAppId !== null && typeof githubAppId !== "number") return null;
-  if (platform === null) return { bot_id: botId, github_app_id: githubAppId, platform_app: null };
-  if (typeof platform !== "object") return null;
-  const { slug, installed } = platform as Record<string, unknown>;
-  if (slug !== null && typeof slug !== "string") return null;
-  if (typeof installed !== "boolean") return null;
-  return { bot_id: botId, github_app_id: githubAppId, platform_app: { slug, installed } };
+  if (typeof answer !== "object" || answer === null || !("default_app" in answer)) return null;
+  return parseDefaultApp(answer.default_app) ?? null;
 }
 const APP_TABS: readonly AppsTab[] = ["installed", "created"];
 const NO_INSTALLED_APPS: ReadonlySet<string> = new Set();
@@ -382,6 +374,20 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     );
     setTab(target);
   }
+  // Fail closed: no membership row for the addressed workspace means no plan
+  // knowledge, so the page renders no writable control at all — a ref-less
+  // legacy mount must never offer a default-App selector a Free workspace's
+  // server would refuse.
+  const defaultAppControl: DefaultAppWrite | undefined =
+    membership === undefined
+      ? undefined
+      : {
+          planFixed: defaultAppPlanFixed,
+          saving: defaultWrite.saving,
+          saved: defaultWrite.saved,
+          failed: defaultWrite.failed,
+          onChoose: (botId) => void chooseDefaultApp(botId),
+        };
   return (
     <AppsView
       locale={locale}
@@ -391,13 +397,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       tab={tab}
       onTabChange={onTabChange}
       onRetry={() => void load()}
-      defaultApp={{
-        planFixed: defaultAppPlanFixed,
-        saving: defaultWrite.saving,
-        saved: defaultWrite.saved,
-        failed: defaultWrite.failed,
-        onChoose: (botId) => void chooseDefaultApp(botId),
-      }}
+      defaultApp={defaultAppControl}
       pendingBind={{
         binding: binding !== null,
         failed: bindFailed,

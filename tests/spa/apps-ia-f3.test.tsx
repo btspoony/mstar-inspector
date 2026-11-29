@@ -376,7 +376,7 @@ const PRO_BOOT: SpaBoot = {
   login: "mallory",
   name: null,
   workspaceRef: "acme",
-  memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "admin", plan: "Pro", planId: "pro" }],
+  memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
 };
 
 async function pickDefaultApp(win: DomWindow, label: string): Promise<void> {
@@ -409,46 +409,121 @@ async function pickDefaultApp(win: DomWindow, label: string): Promise<void> {
   for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
 }
 
-describe("default-App selector (mounted)", () => {
-  test("choosing an App PATCHes the default and renders the answer's block", async () => {
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
-    const realFetch = globalThis.fetch;
-    const sent: Array<{ url: string; method: string; body: string | null }> = [];
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      sent.push({
-        url: String(input),
-        method: init?.method ?? "GET",
-        body: typeof init?.body === "string" ? init.body : null,
-      });
-      const body = JSON.stringify(
-        init?.method === "PATCH"
-          ? { default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null } }
-          : selectorPayload(),
-      );
-      return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
-    }) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    try {
-      await act(async () => root.render(createElement(AppsPage, { boot: PRO_BOOT })));
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-      expect(
-        container.querySelector('[role="combobox"]')?.textContent ?? "",
-      ).toContain("Second App");
-
-      await pickDefaultApp(win, "First App");
-      const write = sent.find((wire) => wire.method === "PATCH");
-      expect(write?.url).toBe("/dashboard/acme/api/default-app");
-      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
-      expect(container.querySelector('[data-slot="default-app"]')?.getAttribute("data-default-app")).toBe(
-        "bot-1",
-      );
-      expect(container.textContent ?? "").toContain(t("en", "apps.defaultApp.saved"));
-    } finally {
+async function mountApps(boot: SpaBoot, payload: AppsPayload, answer: unknown = payload) {
+  const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+  const realFetch = globalThis.fetch;
+  const sent: Array<{ url: string; method: string; body: string | null }> = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const wire = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? init.body : null,
+    };
+    sent.push(wire);
+    return new Response(JSON.stringify(wire.method === "PATCH" ? answer : payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as unknown as typeof fetch;
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  await act(async () => root.render(createElement(AppsPage, { boot })));
+  for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+  return {
+    win,
+    sent,
+    trigger: (): string => container.querySelector('[role="combobox"]')?.textContent ?? "",
+    mark: (): string | null =>
+      container.querySelector('[data-slot="default-app"]')?.getAttribute("data-default-app") ?? null,
+    text: (): string => container.textContent ?? "",
+    pick: (label: string): Promise<void> => pickDefaultApp(win, label),
+    unmount: async (): Promise<void> => {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
       cleanup();
+    },
+  };
+}
+
+describe("default-App selector (mounted)", () => {
+  test("Free manager sees the fixed rule only; a member and an unknown plan see no control", async () => {
+    const free = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+      },
+      selectorPayload(),
+    );
+    try {
+      expect(free.trigger()).toBe("");
+      expect(free.mark()).toBeNull();
+      expect(free.text()).toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await free.unmount();
+    }
+
+    const member = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Pro", planId: "pro" }],
+      },
+      selectorPayload({ viewer: { login: "mallory", role: "member" } }),
+    );
+    try {
+      expect(member.trigger()).toBe("");
+      expect(member.mark()).toBeNull();
+      expect(member.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await member.unmount();
+    }
+
+    // Fail closed: no membership row means no plan knowledge, so no writable control.
+    const unknownPlan = await mountApps(
+      { locale: "en", login: "mallory", name: null, workspaceRef: "acme" },
+      selectorPayload(),
+    );
+    try {
+      expect(unknownPlan.trigger()).toBe("");
+      expect(unknownPlan.mark()).toBeNull();
+      expect(unknownPlan.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await unknownPlan.unmount();
+    }
+  });
+
+  test("writes through PATCH and renders the answer's block, not the chosen row", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload(),
+      // The server re-resolves to its own value (a fallback here), which is
+      // what the selector must render — not the locally chosen bot-1.
+      { default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null } },
+    );
+    try {
+      expect(view.trigger()).toContain("Second App");
+      await view.pick("First App");
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(view.mark()).toBe("bot-2");
+      expect(view.trigger()).toContain("Second App");
+      expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("marks the first visible App when the stored default is stale", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({ default_app: { bot_id: "bot-gone", github_app_id: 999, platform_app: null } }),
+    );
+    try {
+      expect(view.mark()).toBe("bot-1");
+      expect(view.trigger()).toContain("First App");
+    } finally {
+      await view.unmount();
     }
   });
 });
