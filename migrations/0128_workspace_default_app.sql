@@ -16,7 +16,9 @@
 -- decides whether it is honoured.
 --
 -- Unindexed: it is read by primary key (the official workspace's row) or
--- alongside the workspace's own App set, never looked up by value.
+-- alongside the workspace's own App set. The one value scan is the delete
+-- cascade (`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id =
+-- ?`), bounded by the workspace-table row count.
 --
 -- Must apply AFTER 0127.
 

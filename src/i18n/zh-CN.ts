@@ -938,6 +938,8 @@ export const zhCN: Dictionary = {
       "未删除此 App：它是此工作区的最后一个 App，工作区至少保留一个。请先添加或安装另一个 App。",
     deleteRefusedOfficialDefault:
       "此 App 是所有 Free 工作区使用的平台 App。请先改选另一个默认 App，再删除它或关闭共享。",
+    disableRefusedOfficialDefault:
+      "此 App 是所有 Free 工作区使用的平台 App。请先改选另一个默认 App，再停用它。",
     providers: {
       title: "模型提供方",
       status: {

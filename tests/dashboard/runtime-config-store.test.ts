@@ -306,6 +306,24 @@ describe("official workspace write (contract § 7.2.2)", () => {
     expect(audits(db)).toEqual([]);
   });
 
+  test("a disabled stored default cannot be designated", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "acme");
+    seedPlan(db, "acme");
+    seedApp(db, "app-acme", "acme", 6127);
+    setStoredDefault(db, "acme", "app-acme");
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-acme'").run();
+
+    // The pre-read names the App; the batch's official-default guard (which now
+    // requires an active App) then refuses the designation.
+    await expect(
+      setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW }),
+    ).rejects.toMatchObject({ reason: "official_workspace_changed" });
+    expect(storedValue(db)).toBeNull();
+    expect(scopeOf(db, "app-acme")).toEqual({ scope: "owned", shared_at: null });
+    expect(audits(db)).toEqual([]);
+  });
+
   test("self-hosted skips the plan gate: no subscription still designates", async () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "acme");

@@ -1600,6 +1600,7 @@ const officialPaidPlanSql = (workspaceRef: string, selfHostedRef: string) => `($
 const officialDefaultAppSql = (workspaceRef: string, selfHostedRef: string) => `(EXISTS (
            SELECT 1 FROM workspaces w
              JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                                AND a.status = 'active'
              JOIN app_workspaces aw ON aw.app_id = a.id AND aw.workspace_id = w.id
             WHERE w.id = ${workspaceRef} AND w.deleted_at IS NULL)
        AND ${officialPaidPlanSql(workspaceRef, selfHostedRef)})`;

@@ -2564,7 +2564,13 @@ async function appStatusAction(
       return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
     }
   } else {
-    await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
+    const outcome = await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
+    if (outcome.outcome === "official_default_app") {
+      return keyed400(c, "settings.disableRefusedOfficialDefault", undefined, 409);
+    }
+    if (outcome.outcome === "not_found") {
+      return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+    }
   }
   return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "ok");
 }

@@ -120,12 +120,12 @@ const proMemberBoot: SpaBoot = {
 /** The real page's create gate: the reason copy it renders and the trigger's own state. */
 async function readCreateGate(
   shown: SpaBoot,
-): Promise<{ text: string; disabled: boolean; label: string }> {
+): Promise<{ text: string; disabled: boolean; label: string; loaded: boolean }> {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async () =>
     new Response(
-      JSON.stringify({ viewer: { login: "octocat", role: "admin" }, month_plan_rp: null, apps: [] }),
+      JSON.stringify({ viewer: { login: "octocat", role: "admin" }, month_plan_rp: null, default_app: null, apps: [] }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     )) as unknown as typeof fetch;
   const container = win.document.createElement("div");
@@ -135,10 +135,12 @@ async function readCreateGate(
     await act(async () => root.render(createElement(AppsPage, { boot: shown })));
     await act(async () => {});
     const trigger = win.document.querySelector('[data-slot="create-app-chooser"] button');
+    const text = win.document.body.textContent ?? "";
     return {
-      text: win.document.body.textContent ?? "",
+      text,
       disabled: trigger?.hasAttribute("disabled") ?? false,
       label: trigger?.textContent ?? "",
+      loaded: !text.includes(t("en", "common.loadFailed")),
     };
   } finally {
     globalThis.fetch = realFetch;
@@ -208,6 +210,7 @@ describe("AppsPage create eligibility — plan arm", () => {
 
   test("a Free manager's page states the plan rule and still offers shared browsing", async () => {
     const gate = await readCreateGate(freeManagerBoot);
+    expect(gate.loaded).toBe(true);
     expect(gate.text).toContain(t("en", "apps.createUnavailable.plan"));
     expect(gate.text).not.toContain(t("en", "apps.createUnavailable.role"));
     // The trigger is the browse entry point, not App creation: it stays live.
@@ -217,6 +220,7 @@ describe("AppsPage create eligibility — plan arm", () => {
 
   test("a member on a Pro workspace's page shows the role reason", async () => {
     const gate = await readCreateGate(proMemberBoot);
+    expect(gate.loaded).toBe(true);
     expect(gate.text).toContain(t("en", "apps.createUnavailable.role"));
     expect(gate.text).not.toContain(t("en", "apps.createUnavailable.plan"));
     expect(gate.disabled).toBe(true);

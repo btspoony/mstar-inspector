@@ -1003,6 +1003,8 @@ export const en = {
       "This App was not deleted. It is the workspace's last App, and a workspace always keeps one. Add or install another App first.",
     deleteRefusedOfficialDefault:
       "This App is the platform App every Free workspace reviews through. Choose another default App before deleting it or turning sharing off.",
+    disableRefusedOfficialDefault:
+      "This App is the platform App every Free workspace reviews through. Choose another default App before disabling it.",
     providers: {
       title: "Providers",
       status: {

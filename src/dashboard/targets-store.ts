@@ -225,7 +225,8 @@ const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
                   JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                   JOIN github_apps pa ON pa.id = ow.default_app_id
                  WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                   AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared'
+                   AND pa.id = ?3 AND pa.deleted_at IS NULL
+                   AND pa.scope = 'shared' AND pa.status = 'active'
                    AND (EXISTS (SELECT 1 FROM app_workspaces aw
                                  WHERE aw.app_id = pa.id AND aw.workspace_id = ?2)
                      OR EXISTS (SELECT 1 FROM app_installations ai
@@ -254,12 +255,14 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                     JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                     JOIN github_apps pa ON pa.id = ow.default_app_id
                    WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                     AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS platform_exists,
+                     AND pa.deleted_at IS NULL
+                     AND pa.scope = 'shared' AND pa.status = 'active')) AS platform_exists,
          (EXISTS (SELECT 1 FROM review_runtime_settings rs
                     JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                     JOIN github_apps pa ON pa.id = ow.default_app_id
                    WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                     AND pa.deleted_at IS NULL AND pa.scope = 'shared'
+                     AND pa.deleted_at IS NULL
+                     AND pa.scope = 'shared' AND pa.status = 'active'
                      AND (EXISTS (SELECT 1 FROM app_workspaces aw
                                    WHERE aw.app_id = pa.id AND aw.workspace_id = ?1)
                        OR EXISTS (SELECT 1 FROM app_installations ai
@@ -268,7 +271,8 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                     JOIN workspaces ow ON ow.id = rs.value AND ow.deleted_at IS NULL
                     JOIN github_apps pa ON pa.id = ow.default_app_id
                    WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
-                     AND pa.id = ?3 AND pa.deleted_at IS NULL AND pa.scope = 'shared')) AS is_platform,
+                     AND pa.id = ?3 AND pa.deleted_at IS NULL
+                     AND pa.scope = 'shared' AND pa.status = 'active')) AS is_platform,
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate`;
 
 /**

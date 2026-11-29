@@ -572,9 +572,10 @@ const effectivePlanIdSql = (workspaceRef: string): string => `COALESCE(
 /**
  * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` is the
  * caller's trusted integer (`getProAppLimit` — never a CAST of the stored
- * string), every other plan keeps its catalogue column. The twin of
- * `withAppCap` in `entitlement.ts`; the two spellings are one rule and must
- * change together.
+ * string), every other plan keeps its catalogue column — an existing NULL
+ * column stays uncapped while a plan id with NO catalogue row is `0`, never
+ * uncapped. The twin of `withAppCap` in `entitlement.ts`; the two spellings are
+ * one rule and must change together.
  */
 const effectiveAppCapSql = (
   workspaceRef: string,
@@ -584,8 +585,13 @@ const effectiveAppCapSql = (
              WHEN ${selfHostedRef} = 1 THEN NULL
              WHEN ${effectivePlanIdSql(workspaceRef)} = '${FREE_PLAN_ID}' THEN 0
              WHEN ${effectivePlanIdSql(workspaceRef)} = '${PRO_PLAN_ID}' THEN ${proCapRef}
-             ELSE (SELECT p.apps_per_workspace FROM plans p
-                    WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+             ELSE CASE
+               WHEN EXISTS (SELECT 1 FROM plans p
+                             WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+               THEN (SELECT p.apps_per_workspace FROM plans p
+                      WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+               ELSE 0
+             END
            END`;
 
 /**
@@ -1254,15 +1260,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row.github_visibility ?? "unknown";
     },
 
-    async setAppStatus(id: string, status: GithubAppStatus): Promise<boolean> {
-      const res = await db
-        .prepare(
-          `UPDATE github_apps SET status = ?, updated_at = datetime('now')
-           WHERE id = ? AND deleted_at IS NULL`,
-        )
-        .bind(status, id)
-        .run();
-      return res.meta.changes > 0;
+    async setAppStatus(id: string, status: GithubAppStatus): Promise<AppStatusOutcome> {
+      // Disabling the platform App's source is refused inside the mutation, like
+      // the delete/unshare guards; the trailing facts classify a zero change.
+      const guard =
+        status === "disabled" ? ` AND NOT ${officialDefaultAppConditionSql("?1")}` : "";
+      const [write, facts] = await db.batch([
+        db
+          .prepare(
+            `UPDATE github_apps SET status = ?2, updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL${guard}`,
+          )
+          .bind(id, status),
+        db.prepare(DELETE_APP_FACTS_SQL).bind(id),
+      ]);
+      if ((write?.meta.changes ?? 0) > 0) return { outcome: "ok" };
+      const row = facts?.results[0] as { live: number; official_default: number } | undefined;
+      if (row === undefined || row.live !== 1) return { outcome: "not_found" };
+      if (row.official_default === 1) return { outcome: "official_default_app" };
+      throw new Error("apps-store: the App status write changed no row although every guard held");
     },
 
     async setReviewEnabled(id: string, enabled: boolean): Promise<boolean> {
@@ -2421,11 +2437,12 @@ const appDeletableConditionSql = (appRef: string) => `EXISTS (
               AND NOT ${lastVisibleAppConditionSql(appRef)})`;
 
 /**
- * The zero-change classification, read as the batch's LAST statement: the
- * liveness and official-default facts a refusal is made of, taken inside the
- * transaction that refused, so no later write can rewrite the reason. Only the
- * facts the classifier reads are selected — the last-App veto is answered by
- * the stamp changing no row while these two are clear.
+ * The zero-change classification shared by the delete and disable guards, read
+ * as the batch's LAST statement: the liveness and official-default facts a
+ * refusal is made of, taken inside the transaction that refused, so no later
+ * write can rewrite the reason. Only the facts the classifier reads are
+ * selected — the last-App veto is answered by the stamp changing no row while
+ * these two are clear.
  */
 const DELETE_APP_FACTS_SQL = `
   SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
@@ -2440,6 +2457,17 @@ const DELETE_APP_FACTS_SQL = `
 export type AppDeleteOutcome =
   | { outcome: "deleted" }
   | { outcome: "last_app" }
+  | { outcome: "official_default_app" }
+  | { outcome: "not_found" };
+
+/**
+ * The status transition's outcome. Refusals are VALUES like the delete's: the
+ * route maps them to frozen status/body pairs. Disabling the App that is the
+ * official workspace's stored default is refused — it would silently remove
+ * the platform App every Free workspace reviews through.
+ */
+export type AppStatusOutcome =
+  | { outcome: "ok" }
   | { outcome: "official_default_app" }
   | { outcome: "not_found" };
 
@@ -3005,7 +3033,8 @@ const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
 const DEFAULT_APP_WRITE_FACTS_SQL = `
   SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
          EXISTS (SELECT 1 FROM github_apps a
-                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared,
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL
+                    AND a.scope = 'shared' AND a.status = 'active') AS app_shared,
          EXISTS (SELECT 1 FROM app_workspaces ao
                   WHERE ao.app_id = ?2 AND ao.workspace_id = w.id) AS app_owned,
          ${visibleAppConditionSql("?2")} AS visible,
@@ -3020,7 +3049,8 @@ const SET_DEFAULT_APP_SQL = `
      AND ${visibleAppConditionSql("?2")}
      AND (NOT ${officialWorkspaceConditionSql("?1")}
           OR (EXISTS (SELECT 1 FROM github_apps a
-                       WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared')
+                       WHERE a.id = ?2 AND a.deleted_at IS NULL
+                         AND a.scope = 'shared' AND a.status = 'active')
               AND EXISTS (SELECT 1 FROM app_workspaces ao
                            WHERE ao.app_id = ?2 AND ao.workspace_id = ?1)))`;
 
