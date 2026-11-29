@@ -11,7 +11,6 @@ tags:
   - webhook-routing
   - byok
   - design-contract
-  - v0-5
 related_components:
   - github_apps
   - app_provider_keys

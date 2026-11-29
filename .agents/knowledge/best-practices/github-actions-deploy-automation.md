@@ -73,4 +73,4 @@ mstar-inspector 的 live 部署从手动 runbook（`docs/deploy.md`：D1 migrati
 ## Examples
 
 - 本仓库 `.github/workflows/deploy.yml`（2026-09-01 交付，QC Approve 3/3 + QA PASS）。
-- 完整决策记录：v1.0 部署自动化专项 spec §4（AL-26-1…AL-26-5 RESOLVED；spec 过程本地存档，未入库）。
+- 决策全集：本页 Guidance 即决策摘要，AL-26-1…AL-26-5 全部 RESOLVED（2026-09-01）。原始过程的未入库存档不构成引用目标。
