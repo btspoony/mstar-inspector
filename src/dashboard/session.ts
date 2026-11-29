@@ -169,46 +169,78 @@ export function randomToken(byteLength = 16): string {
   return base64urlEncode(bytes);
 }
 
+const RETURN_PATH_BASE = "https://placeholder.invalid";
+
 /**
  * The one return path the login leg will honour: this origin's setup route.
- * It must stay a path (never an authority), so a `//` or a backslash refuses
- * it, and 512 chars keeps the signed cookie well under a header budget.
+ * The raw string is only a candidate — it is resolved against a placeholder
+ * origin and accepted only when EVERY part of the normalization is a no-op:
+ * the same origin, the same pathname, still under `/setup/`, no `//`, no
+ * backslash. That refuses an explicit scheme or authority, and any `.`/`..`
+ * segment in raw or percent-encoded form (normalization would shorten the
+ * path, so the pathname would no longer match). 512 chars keeps the signed
+ * cookie under a header budget.
  */
 export function safeReturnPath(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   if (value.length === 0 || value.length > 512) return null;
   if (!value.startsWith("/setup/")) return null;
   if (value.includes("//") || value.includes("\\")) return null;
-  return value;
+  const queryAt = value.indexOf("?");
+  const rawPath = queryAt === -1 ? value : value.slice(0, queryAt);
+  let url: URL;
+  try {
+    url = new URL(value, RETURN_PATH_BASE);
+  } catch {
+    return null;
+  }
+  if (url.origin !== RETURN_PATH_BASE) return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.pathname !== rawPath) return null;
+  if (!url.pathname.startsWith("/setup/")) return null;
+  if (url.pathname.includes("//") || url.pathname.includes("\\")) return null;
+  return `${url.pathname}${url.search}`;
 }
 
 /**
- * OAuth CSRF state: HMAC-signed random token plus the optional post-sign-in
- * return path, filtered here so the callback never has to trust it again.
- * The signed value doubles as both the state cookie value and the `state`
- * authorize param.
+ * OAuth CSRF state: HMAC-signed random token, its own expiry, and the optional
+ * post-sign-in return path (filtered here, so the callback never trusts it
+ * again). The signed value doubles as both the state cookie value and the
+ * `state` authorize param.
  */
-export async function createStateValue(secret: string, returnTo?: string | null): Promise<string> {
-  const accepted = safeReturnPath(returnTo);
-  return signValue(JSON.stringify({ nonce: randomToken(), returnTo: accepted }), secret);
+export async function createStateValue(
+  secret: string,
+  returnTo?: string | null,
+  nowMs = Date.now(),
+): Promise<string> {
+  return signValue(
+    JSON.stringify({
+      nonce: randomToken(),
+      returnTo: safeReturnPath(returnTo),
+      exp: Math.floor(nowMs / 1000) + OAUTH_STATE_MAX_AGE_SEC,
+    }),
+    secret,
+  );
 }
 
 /**
- * Callback check: state param must equal the cookie value AND verify.
- * Answers the carried return path (`null` when the flow asked for none) or
- * null when the state itself is unacceptable.
+ * Callback check: state param must equal the cookie value AND verify AND be
+ * unexpired. Answers the carried return path (`null` when the flow asked for
+ * none) or null when the state itself is unacceptable.
  */
 export async function verifyStateValue(
   cookieValue: string | undefined,
   stateParam: string | null | undefined,
   secret: string,
+  nowMs = Date.now(),
 ): Promise<{ returnTo: string | null } | null> {
   if (!cookieValue || !stateParam) return null;
   if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(stateParam))) return null;
   const raw = await verifyValue(cookieValue, secret);
   if (raw === null) return null;
   try {
-    const payload = JSON.parse(raw) as { returnTo?: unknown };
+    const payload = JSON.parse(raw) as { returnTo?: unknown; exp?: unknown };
+    if (typeof payload.exp !== "number" || payload.exp <= Math.floor(nowMs / 1000)) return null;
     return { returnTo: safeReturnPath(typeof payload.returnTo === "string" ? payload.returnTo : null) };
   } catch {
     return null;

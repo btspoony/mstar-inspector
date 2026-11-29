@@ -135,16 +135,28 @@ async function call(db: TestD1, path: string, login: string | null): Promise<Res
 const setupPath = (workspace: string, installationId: number | string = INSTALLATION): string =>
   `/setup/${workspace}/${APP}?installation_id=${installationId}`;
 
-/** The installation table's exact contents — the assertion every refusal owes. */
-const installationRows = (db: TestD1): string =>
-  JSON.stringify(
-    db.raw
+/**
+ * Every table a refused setup visit must leave untouched. The route only
+ * reads; the claim is `completeInstallationBind`'s write, so a refusal that
+ * changed any of these three is a regression the count alone would hide.
+ */
+const written = (db: TestD1): string =>
+  JSON.stringify({
+    installations: db.raw
       .query(
         `SELECT app_id, installation_id, bound_workspace_id, removed_at
            FROM github_app_installations ORDER BY app_id, installation_id`,
       )
       .all(),
-  );
+    installStates: db.raw
+      .query("SELECT github_app_id, workspace_id FROM app_installations ORDER BY github_app_id, workspace_id")
+      .all(),
+    installChain: db.raw
+      .query(
+        "SELECT github_app_id, workspace_id, position, bot_id FROM app_install_bots ORDER BY github_app_id, workspace_id, position",
+      )
+      .all(),
+  });
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -154,18 +166,18 @@ afterEach(() => {
 describe("GET /setup/{workspaceId}/{appId}", () => {
   test("a malformed installation_id answers 400 and writes nothing", async () => {
     const db = await world();
-    const before = installationRows(db);
+    const before = written(db);
     for (const bad of ["", "abc", "0", "-1", "1.5", "99999999999999999999"]) {
       const res = await call(db, setupPath(OWNER, bad), "alice");
       expect(res.status, bad).toBe(400);
       expect(res.headers.get("content-type")).toContain("text/html");
     }
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("an unknown App, an unknown workspace and a workspace mismatch all answer 404", async () => {
     const db = await world();
-    const before = installationRows(db);
+    const before = written(db);
     const unknownApp = `/setup/${OWNER}/app-missing?installation_id=${INSTALLATION}`;
     const unknownWorkspace = `/setup/ws-missing/${APP}?installation_id=${INSTALLATION}`;
     // The owned App is not claimable by another workspace.
@@ -174,60 +186,60 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
       const res = await call(db, path, "alice");
       expect(res.status, path).toBe(404);
     }
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("a signed-out visit answers 302 to login carrying the setup path as return_to", async () => {
     const db = await world();
-    const before = installationRows(db);
+    const before = written(db);
     const path = setupPath(OWNER);
     const res = await call(db, path, null);
     expect(res.status).toBe(302);
     const location = new URL(res.headers.get("Location") ?? "", "https://worker.local");
     expect(location.pathname).toBe("/dashboard/login");
     expect(location.searchParams.get("return_to")).toBe(path);
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("a non-manager answers 403 and writes nothing", async () => {
     const db = await world();
     seedWorkspaceMember(db, OWNER, "carol", "member");
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OWNER), "carol");
     expect(res.status).toBe(403);
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("an installation already claimed here answers 302 to the App detail, no write", async () => {
     const db = await world({ boundTo: OWNER });
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OWNER), "alice");
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(`/dashboard/${OWNER}/apps/${GITHUB_APP_ID}?from=installed`);
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("an installation claimed by another live workspace answers 409 naming the conflict", async () => {
     const db = await world({ scope: "shared", boundTo: OTHER });
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OWNER), "alice");
     expect(res.status).toBe(409);
     const body = await res.text();
     expect(body).toContain("already bound to another workspace");
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("an installation GitHub no longer reports (removed) answers 404, no write", async () => {
     const db = await world({ removed: true });
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OWNER), "alice");
     expect(res.status).toBe(404);
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 
   test("a claimable pending installation answers 302 to GitHub authorize with the bind state", async () => {
     const db = await world();
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OWNER), "alice");
     expect(res.status).toBe(302);
     const location = new URL(res.headers.get("Location") ?? "");
@@ -250,7 +262,21 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
       returnTo: `/dashboard/${OWNER}/apps/${GITHUB_APP_ID}?from=installed`,
     });
     // Starting the step-up is not a claim: nothing is written until the callback.
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
+  });
+
+  test("a shared App reached through a nonexistent workspace answers 404 without a login redirect", async () => {
+    const db = await world({ scope: "shared" });
+    const before = written(db);
+    const ghost = setupPath("ws-does-not-exist");
+    // Signed out AND signed in: the workspace is the App's admission, so the
+    // answer never becomes "sign in first" for a workspace that is not there.
+    for (const login of [null, "bob"]) {
+      const res = await call(db, ghost, login);
+      expect(res.status, String(login)).toBe(404);
+      expect(res.headers.get("Location"), String(login)).toBeNull();
+    }
+    expect(written(db)).toBe(before);
   });
 
   test("a shared App of another workspace is claimable here", async () => {
@@ -263,24 +289,24 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
   test("maintenance mode answers 503 and writes nothing", async () => {
     const db = await world();
     await setMaintenanceMode(db, { enabled: true, reason: "backfill", actor: "operator" }, "2026-11-17T09:00:00.000Z");
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OWNER), "alice");
     expect(res.status).toBe(503);
     expect(await res.text()).toContain("Under maintenance");
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 });
 
 describe("the setup step-up completes the claim", () => {
   test("setup → authorize → callback binds the installation and lands on the App detail", async () => {
     const db = await world({ scope: "shared" });
-    const before = installationRows(db);
+    const before = written(db);
     const started = await call(db, setupPath(OTHER), "bob");
     expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
     expect(state.length).toBeGreaterThan(0);
     // Starting the step-up writes nothing; the claim is the callback's write.
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
 
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input);
@@ -326,10 +352,10 @@ describe("the setup step-up completes the claim", () => {
 
   test("a repeat setup visit after the claim is a redirect to the App detail, no new write", async () => {
     const db = await world({ scope: "shared", boundTo: OTHER });
-    const before = installationRows(db);
+    const before = written(db);
     const res = await call(db, setupPath(OTHER), "bob");
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(`/dashboard/${OTHER}/apps/${GITHUB_APP_ID}?from=installed`);
-    expect(installationRows(db)).toBe(before);
+    expect(written(db)).toBe(before);
   });
 });

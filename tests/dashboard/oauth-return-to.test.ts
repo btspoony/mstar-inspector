@@ -8,9 +8,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import {
   OAUTH_STATE_COOKIE,
+  OAUTH_STATE_MAX_AGE_SEC,
   SESSION_COOKIE,
   createSessionValue,
   createStateValue,
+  safeReturnPath,
   verifyStateValue,
 } from "../../src/dashboard/session";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -106,6 +108,7 @@ describe("the login state carries one restricted return path", () => {
   test("only this origin's setup route is accepted; everything else is dropped", async () => {
     const rejected = [
       "https://evil.example",
+      "https://evil.example/setup/app",
       "//evil.example",
       "/setupok/app",
       "/dashboard/ws/apps/1",
@@ -119,12 +122,42 @@ describe("the login state carries one restricted return path", () => {
     }
   });
 
+  test("dot segments — raw and percent-encoded — never survive normalization into an accepted path", async () => {
+    const rejected = [
+      "/setup/../dashboard",
+      "/setup/./../dashboard",
+      "/setup/ws/../../dashboard",
+      "/setup/%2e%2e/dashboard",
+      "/setup/%2E%2E/dashboard",
+      "/setup/ws/%2e%2e/%2e%2e/dashboard",
+      "/setup/ws/%2E./..%2Fdashboard",
+      "/setup/ws/app/..",
+      "/setup/ws/./app",
+    ];
+    for (const value of rejected) {
+      const state = await createStateValue(SESSION_SECRET, value);
+      expect(await verifyStateValue(state, state, SESSION_SECRET), value).toEqual({ returnTo: null });
+    }
+    // The same rule at the helper itself, so a future caller cannot skip it.
+    for (const value of rejected) expect(safeReturnPath(value), value).toBeNull();
+    expect(safeReturnPath("/setup/ws/app?installation_id=1")).toBe("/setup/ws/app?installation_id=1");
+  });
+
   test("a tampered or mismatched state still fails closed", async () => {
     const state = await createStateValue(SESSION_SECRET, SETUP);
     const other = await createStateValue(SESSION_SECRET, SETUP);
     expect(await verifyStateValue(state, other, SESSION_SECRET)).toBeNull();
     expect(await verifyStateValue(state, null, SESSION_SECRET)).toBeNull();
     expect(await verifyStateValue(state, state, "another-secret-entirely-32-bytes!")).toBeNull();
+  });
+
+  test("an expired state is refused even though its signature and cookie match", async () => {
+    const now = Date.parse("2026-11-29T00:00:00.000Z");
+    const stale = await createStateValue(SESSION_SECRET, SETUP, now - OAUTH_STATE_MAX_AGE_SEC * 1000 - 1000);
+    expect(await verifyStateValue(stale, stale, SESSION_SECRET, now)).toBeNull();
+    // One second inside the window still verifies — the check is the expiry, not the clock.
+    const fresh = await createStateValue(SESSION_SECRET, SETUP, now - OAUTH_STATE_MAX_AGE_SEC * 1000 + 1000);
+    expect(await verifyStateValue(fresh, fresh, SESSION_SECRET, now)).toEqual({ returnTo: SETUP });
   });
 });
 

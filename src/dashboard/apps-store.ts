@@ -631,14 +631,18 @@ const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
 
 /**
  * Claim admission (AC-4): an App this workspace owns, or a shared App it may
- * reach. `?3` is the claiming workspace. The shared branch keeps every
- * requirement of `APP_BINDABLE_SQL` (including a live association), and
- * `g.deleted_at IS NULL` applies to both branches.
+ * reach, and only ever for a LIVE requesting workspace. `?3` is the claiming
+ * workspace: a retired or unknown id admits nothing, so an App it cannot
+ * reach answers 404 instead of sending the caller through a login redirect.
+ * The shared branch keeps every requirement of `APP_BINDABLE_SQL` (including a
+ * live association), and `g.deleted_at IS NULL` applies to both branches.
  */
 const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
           OR EXISTS (SELECT 1 FROM app_workspaces aw
                        JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
-                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))`;
+                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))
+          AND EXISTS (SELECT 1 FROM workspaces rws
+                       WHERE rws.id = ?3 AND rws.deleted_at IS NULL)`;
 
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
