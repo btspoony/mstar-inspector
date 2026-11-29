@@ -1377,6 +1377,37 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
+     * The workspaces this login could claim `appId`'s installations for: live
+     * workspaces where the login is owner/admin AND the App is `shared` or owned
+     * by that workspace. The setup URL names no workspace (one GitHub App has
+     * one setup URL), so this read is what decides which one the caller may
+     * claim into — and it is the only source of truth for an offered choice.
+     */
+    async listClaimableWorkspacesForUser(
+      appId: string,
+      login: string,
+    ): Promise<Array<{ id: string; name: string }>> {
+      const res = await db
+        .prepare(
+          `SELECT w.id, w.name FROM workspaces w
+             JOIN workspace_members wm ON wm.workspace_id = w.id
+             JOIN users u ON u.id = wm.user_id
+             JOIN github_apps g ON g.id = ?1
+            WHERE u.github_login = ?2 COLLATE NOCASE
+              AND wm.role IN ('owner', 'admin')
+              AND w.deleted_at IS NULL
+              AND g.deleted_at IS NULL
+              AND (${APP_BINDABLE_SQL}
+                   OR EXISTS (SELECT 1 FROM app_workspaces aw
+                               WHERE aw.app_id = g.id AND aw.workspace_id = w.id))
+            ORDER BY w.name COLLATE NOCASE, w.id`,
+        )
+        .bind(appId, login)
+        .all<{ id: string; name: string }>();
+      return res.results;
+    },
+
+    /**
      * The App's installations as `workspaceId` may see them, each with the live
      * workspace that claimed it. The App's owner sees every row — that is how
      * it learns an installation is taken by another workspace; anyone else sees

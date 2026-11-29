@@ -1,9 +1,11 @@
 /**
- * The GitHub setup URL (`{origin}/setup/{workspaceId}/{appId}`) is where a
- * fresh install lands. GitHub supplies an untrusted `installation_id`; the
- * route decides and hands the claim to the existing OAuth step-up, so nothing
- * is written here — every refusal must leave `github_app_installations`
- * byte-identical.
+ * The GitHub setup URL is App-level: one GitHub App has ONE setup URL, and
+ * every consumer that installs a shared App is sent to it. The route therefore
+ * cannot name a workspace in its path — it resolves the claiming workspace from
+ * the signed-in manager, offering a chooser when several qualify. GitHub
+ * supplies an untrusted `installation_id`; the route decides and hands the
+ * claim to the existing bind step-up, so nothing is written here and
+ * `completeInstallationBind` stays the only writer.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
@@ -16,7 +18,8 @@ import type { Env } from "../../src/worker/env";
 
 const SESSION_SECRET = ["test", "setup", "route", "session", "secret", "32"].join("-");
 const OWNER = "ws-setup-owner";
-const OTHER = "ws-setup-other";
+const SECOND = "ws-setup-second";
+const FOREIGN = "ws-setup-foreign";
 const APP = "app-setup";
 const GITHUB_APP_ID = 9601;
 const INSTALLATION = 6101;
@@ -36,13 +39,18 @@ function makeEnv(db: TestD1): Env {
   } as unknown as Env;
 }
 
-function seedWorkspace(db: TestD1, id: string): void {
+function seedWorkspace(db: TestD1, id: string, name = id): void {
   db.raw
     .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES (?, ?, ?, 'x', ?)")
-    .run(id, id, id, "2026-01-01T00:00:00.000Z");
+    .run(id, id, name, "2026-01-01T00:00:00.000Z");
 }
 
-async function seedApp(db: TestD1, workspaceId: string, scope: "owned" | "shared" = "owned"): Promise<void> {
+async function seedApp(
+  db: TestD1,
+  workspaceId: string,
+  options: { scope?: "owned" | "shared"; deleted?: boolean } = {},
+): Promise<void> {
+  const scope = options.scope ?? "owned";
   const pem = await createSecretbox(TEST_KEY).encryptSecret(
     await testAppPem(),
     `github_apps.private_key_enc:${APP}`,
@@ -51,8 +59,8 @@ async function seedApp(db: TestD1, workspaceId: string, scope: "owned" | "shared
     .prepare(
       `INSERT INTO github_apps
          (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
-          created_by, status, scope, shared_at, created_at, updated_at)
-       VALUES (?, 'setup-app', ?, 'setup-app', ?, 'enc', 'x', 'active', ?, ?, ?, ?)`,
+          created_by, status, scope, shared_at, deleted_at, created_at, updated_at)
+       VALUES (?, 'setup-app', ?, 'setup-app', ?, 'enc', 'x', 'active', ?, ?, ?, ?, ?)`,
     )
     .run(
       APP,
@@ -60,20 +68,23 @@ async function seedApp(db: TestD1, workspaceId: string, scope: "owned" | "shared
       pem,
       scope,
       scope === "shared" ? "2026-01-01T00:00:00.000Z" : null,
+      options.deleted === true ? "2026-01-02T00:00:00.000Z" : null,
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     );
   db.raw.prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES (?, ?)").run(APP, workspaceId);
   db.raw
     .prepare(
-      `INSERT INTO review_bots (id, workspace_id, name, multiplier, scope, shared_at, created_at, updated_at)
-       VALUES (?, ?, 'setup-app', 1, ?, ?, ?, ?)`,
+      `INSERT INTO review_bots (id, workspace_id, name, multiplier, scope, shared_at, deleted_at,
+                               created_at, updated_at)
+       VALUES (?, ?, 'setup-app', 1, ?, ?, ?, ?, ?)`,
     )
     .run(
       APP,
       workspaceId,
       scope,
       scope === "shared" ? "2026-01-01T00:00:00.000Z" : null,
+      options.deleted === true ? "2026-01-02T00:00:00.000Z" : null,
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     );
@@ -111,15 +122,28 @@ function seedInstallation(
     );
 }
 
+/**
+ * `alice` manages OWNER and, when asked, SECOND. The App is OWNER's, shared or
+ * owned: a shared App makes every managed workspace of the installer a
+ * candidate, an owned App names only its own workspace.
+ */
 async function world(
-  options: { scope?: "owned" | "shared"; boundTo?: string | null; removed?: boolean } = {},
+  options: {
+    scope?: "owned" | "shared";
+    boundTo?: string | null;
+    removed?: boolean;
+    deleted?: boolean;
+    second?: boolean;
+  } = {},
 ): Promise<TestD1> {
   const db = createMigratedTestD1();
-  seedWorkspace(db, OWNER);
-  seedWorkspace(db, OTHER);
+  seedWorkspace(db, OWNER, "Owner workspace");
+  seedWorkspace(db, SECOND, "Second workspace");
+  seedWorkspace(db, FOREIGN, "Foreign workspace");
   seedWorkspaceMember(db, OWNER, "alice", "owner");
-  seedWorkspaceMember(db, OTHER, "bob", "owner");
-  await seedApp(db, OWNER, options.scope ?? "owned");
+  seedWorkspaceMember(db, FOREIGN, "bob", "owner");
+  if (options.second === true) seedWorkspaceMember(db, SECOND, "alice", "admin");
+  await seedApp(db, OWNER, { scope: options.scope ?? "owned", deleted: options.deleted });
   seedInstallation(db, options);
   return db;
 }
@@ -132,8 +156,8 @@ async function call(db: TestD1, path: string, login: string | null): Promise<Res
   return worker.fetch(new Request(`https://worker.local${path}`, { headers }), makeEnv(db));
 }
 
-const setupPath = (workspace: string, installationId: number | string = INSTALLATION): string =>
-  `/setup/${workspace}/${APP}?installation_id=${installationId}`;
+const setupPath = (installationId: number | string = INSTALLATION, workspace?: string): string =>
+  `/setup/${APP}?installation_id=${installationId}${workspace === undefined ? "" : `&workspace=${workspace}`}`;
 
 /**
  * Every table a refused setup visit must leave untouched. The route only
@@ -163,36 +187,36 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-describe("GET /setup/{workspaceId}/{appId}", () => {
+describe("GET /setup/{appId}", () => {
   test("a malformed installation_id answers 400 and writes nothing", async () => {
     const db = await world();
     const before = written(db);
     for (const bad of ["", "abc", "0", "-1", "1.5", "99999999999999999999"]) {
-      const res = await call(db, setupPath(OWNER, bad), "alice");
+      const res = await call(db, setupPath(bad), "alice");
       expect(res.status, bad).toBe(400);
       expect(res.headers.get("content-type")).toContain("text/html");
     }
     expect(written(db)).toBe(before);
   });
 
-  test("an unknown App, an unknown workspace and a workspace mismatch all answer 404", async () => {
-    const db = await world();
-    const before = written(db);
-    const unknownApp = `/setup/${OWNER}/app-missing?installation_id=${INSTALLATION}`;
-    const unknownWorkspace = `/setup/ws-missing/${APP}?installation_id=${INSTALLATION}`;
-    // The owned App is not claimable by another workspace.
-    const mismatch = setupPath(OTHER);
-    for (const path of [unknownApp, unknownWorkspace, mismatch]) {
-      const res = await call(db, path, "alice");
-      expect(res.status, path).toBe(404);
-    }
-    expect(written(db)).toBe(before);
+  test("an unknown or deleted App answers 404 and writes nothing", async () => {
+    const unknown = await world();
+    const before = written(unknown);
+    const missing = await call(unknown, `/setup/app-missing?installation_id=${INSTALLATION}`, "alice");
+    expect(missing.status).toBe(404);
+    expect(written(unknown)).toBe(before);
+
+    const retired = await world({ deleted: true });
+    const retiredBefore = written(retired);
+    const gone = await call(retired, setupPath(), "alice");
+    expect(gone.status).toBe(404);
+    expect(written(retired)).toBe(retiredBefore);
   });
 
-  test("a signed-out visit answers 302 to login carrying the setup path as return_to", async () => {
+  test("a signed-out visit answers 302 to login carrying the whole setup path", async () => {
     const db = await world();
     const before = written(db);
-    const path = setupPath(OWNER);
+    const path = setupPath();
     const res = await call(db, path, null);
     expect(res.status).toBe(302);
     const location = new URL(res.headers.get("Location") ?? "", "https://worker.local");
@@ -201,46 +225,54 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
-  test("a non-manager answers 403 and writes nothing", async () => {
+  test("a login with no managed candidate answers 403 and writes nothing", async () => {
+    // The App is OWNER's and unshared, so FOREIGN's manager can reach nothing.
     const db = await world();
-    seedWorkspaceMember(db, OWNER, "carol", "member");
     const before = written(db);
-    const res = await call(db, setupPath(OWNER), "carol");
+    const res = await call(db, setupPath(), "bob");
     expect(res.status).toBe(403);
     expect(written(db)).toBe(before);
   });
 
-  test("an installation already claimed here answers 302 to the App detail, no write", async () => {
-    const db = await world({ boundTo: OWNER });
+  test("a non-manager in the owning workspace answers 403", async () => {
+    const db = await world();
+    seedWorkspaceMember(db, OWNER, "carol", "member");
     const before = written(db);
-    const res = await call(db, setupPath(OWNER), "alice");
+    const res = await call(db, setupPath(), "carol");
+    expect(res.status).toBe(403);
+    expect(written(db)).toBe(before);
+  });
+
+  test("an installation already claimed by one of my workspaces answers 302 there, no write", async () => {
+    const db = await world({ scope: "shared", boundTo: OWNER });
+    const before = written(db);
+    const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(`/dashboard/${OWNER}/apps/${GITHUB_APP_ID}?from=installed`);
     expect(written(db)).toBe(before);
   });
 
-  test("an installation claimed by another live workspace answers 409 naming the conflict", async () => {
-    const db = await world({ scope: "shared", boundTo: OTHER });
+  test("an installation claimed by a live workspace I do not manage answers 409, no write", async () => {
+    const db = await world({ scope: "shared", boundTo: FOREIGN });
     const before = written(db);
-    const res = await call(db, setupPath(OWNER), "alice");
+    const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(409);
-    const body = await res.text();
-    expect(body).toContain("already bound to another workspace");
+    expect(await res.text()).toContain("already bound to another workspace");
     expect(written(db)).toBe(before);
   });
 
-  test("an installation GitHub no longer reports (removed) answers 404, no write", async () => {
+  test("an installation GitHub no longer reports answers 404, no write", async () => {
     const db = await world({ removed: true });
     const before = written(db);
-    const res = await call(db, setupPath(OWNER), "alice");
+    const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(404);
     expect(written(db)).toBe(before);
   });
 
-  test("a claimable pending installation answers 302 to GitHub authorize with the bind state", async () => {
+  test("one managed candidate goes straight to GitHub authorize with the bind state", async () => {
     const db = await world();
     const before = written(db);
-    const res = await call(db, setupPath(OWNER), "alice");
+    const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(302);
     const location = new URL(res.headers.get("Location") ?? "");
     expect(location.origin).toBe("https://github.com");
@@ -249,8 +281,7 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
     expect(state.length).toBeGreaterThan(0);
     expect(res.headers.getSetCookie().some((cookie) => cookie.startsWith(`${BIND_COOKIE}=${state}`))).toBe(true);
 
-    // The signed state is the POST route's payload: same identities, same
-    // landing, so the callback has one shape to verify.
+    // The signed state is the POST route's payload: one shape for the callback.
     const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
     expect(decoded).toMatchObject({
       kind: "installation-bind",
@@ -265,32 +296,55 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
-  test("a shared App reached through a nonexistent workspace answers 404 without a login redirect", async () => {
-    const db = await world({ scope: "shared" });
+  test("several managed candidates render a chooser whose options re-enter with the chosen workspace", async () => {
+    const db = await world({ scope: "shared", second: true });
     const before = written(db);
-    const ghost = setupPath("ws-does-not-exist");
-    // Signed out AND signed in: the workspace is the App's admission, so the
-    // answer never becomes "sign in first" for a workspace that is not there.
-    for (const login of [null, "bob"]) {
-      const res = await call(db, ghost, login);
-      expect(res.status, String(login)).toBe(404);
-      expect(res.headers.get("Location"), String(login)).toBeNull();
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const body = await res.text();
+    // Each candidate is offered, carrying the same installation and its own id.
+    for (const workspace of [OWNER, SECOND]) {
+      expect(body).toContain(`workspace=${workspace}`);
     }
+    expect(body).toContain(`installation_id=${INSTALLATION}`);
+    expect(body).toContain("Owner workspace");
+    expect(body).toContain("Second workspace");
+    // The foreign workspace is not a candidate, so it is not offered.
+    expect(body).not.toContain(`workspace=${FOREIGN}`);
+    // A chooser writes nothing and starts no step-up.
+    expect(res.headers.get("Location")).toBeNull();
     expect(written(db)).toBe(before);
   });
 
-  test("a shared App of another workspace is claimable here", async () => {
-    const db = await world({ scope: "shared" });
-    const res = await call(db, setupPath(OTHER), "bob");
+  test("?workspace= naming a candidate starts the step-up for exactly that workspace", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const res = await call(db, setupPath(INSTALLATION, SECOND), "alice");
     expect(res.status).toBe(302);
-    expect(new URL(res.headers.get("Location") ?? "").origin).toBe("https://github.com");
+    const location = new URL(res.headers.get("Location") ?? "");
+    expect(location.origin).toBe("https://github.com");
+    const state = location.searchParams.get("state") ?? "";
+    const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
+    expect(decoded.workspaceId).toBe(SECOND);
+    expect(decoded.returnTo).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+  });
+
+  test("?workspace= naming a workspace I do not manage answers 403 and writes nothing", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const before = written(db);
+    for (const workspace of [FOREIGN, "ws-does-not-exist"]) {
+      const res = await call(db, setupPath(INSTALLATION, workspace), "alice");
+      expect(res.status, workspace).toBe(403);
+      expect(res.headers.get("Location"), workspace).toBeNull();
+    }
+    expect(written(db)).toBe(before);
   });
 
   test("maintenance mode answers 503 and writes nothing", async () => {
     const db = await world();
     await setMaintenanceMode(db, { enabled: true, reason: "backfill", actor: "operator" }, "2026-11-17T09:00:00.000Z");
     const before = written(db);
-    const res = await call(db, setupPath(OWNER), "alice");
+    const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(503);
     expect(await res.text()).toContain("Under maintenance");
     expect(written(db)).toBe(before);
@@ -299,9 +353,9 @@ describe("GET /setup/{workspaceId}/{appId}", () => {
 
 describe("the setup step-up completes the claim", () => {
   test("setup → authorize → callback binds the installation and lands on the App detail", async () => {
-    const db = await world({ scope: "shared" });
+    const db = await world({ scope: "shared", second: true });
     const before = written(db);
-    const started = await call(db, setupPath(OTHER), "bob");
+    const started = await call(db, setupPath(INSTALLATION, SECOND), "alice");
     expect(started.status).toBe(302);
     const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
     expect(state.length).toBeGreaterThan(0);
@@ -313,7 +367,7 @@ describe("the setup step-up completes the claim", () => {
       const json = (body: unknown, status = 200) =>
         new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
       if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
-      if (url === "https://api.github.com/user") return json({ login: "bob", name: null, avatar_url: null, id: 1 });
+      if (url === "https://api.github.com/user") return json({ login: "alice", name: null, avatar_url: null, id: 1 });
       if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "tok" }, 201);
       if (/\/app\/installations\/\d+$/.test(url)) {
         return json({ id: INSTALLATION, account: { login: "acme-org", type: "Organization" } });
@@ -327,35 +381,35 @@ describe("the setup step-up completes the claim", () => {
         `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
         {
           headers: {
-            Cookie: `${SESSION_COOKIE}=${await createSessionValue("bob", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
           },
         },
       ),
       makeEnv(db),
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("Location")).toBe(`/dashboard/${OTHER}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(callback.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
 
     const bound = db.raw
       .query("SELECT bound_workspace_id FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
       .get(APP, INSTALLATION) as { bound_workspace_id: string | null };
-    expect(bound.bound_workspace_id).toBe(OTHER);
+    expect(bound.bound_workspace_id).toBe(SECOND);
     expect(
       db.raw
         .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = ? AND workspace_id = ?")
-        .get(APP, OTHER),
+        .get(APP, SECOND),
     ).not.toBeNull();
     expect(
-      db.raw.query("SELECT bot_id FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ?").all(APP, OTHER),
+      db.raw.query("SELECT bot_id FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ?").all(APP, SECOND),
     ).toEqual([{ bot_id: APP }]);
   });
 
   test("a repeat setup visit after the claim is a redirect to the App detail, no new write", async () => {
-    const db = await world({ scope: "shared", boundTo: OTHER });
+    const db = await world({ scope: "shared", second: true, boundTo: SECOND });
     const before = written(db);
-    const res = await call(db, setupPath(OTHER), "bob");
+    const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/${OTHER}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(res.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
     expect(written(db)).toBe(before);
   });
 });

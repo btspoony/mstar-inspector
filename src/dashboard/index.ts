@@ -2568,7 +2568,9 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         ? null
         : { id: claimed.installation_id, account_login: claimed.account_login, removed: claimed.removed_at !== null };
     // The manifest's own setup URL: an operator action, so a manager only.
-    const claimSetupUrl = `${new URL(c.req.url).origin}/setup/${member.scope.workspaceId}/${appRow.id}`;
+    // It names the APP and no workspace — one GitHub App has one setup URL, and
+    // every consumer installing the shared App is sent to the same one.
+    const claimSetupUrl = `${new URL(c.req.url).origin}/setup/${appRow.id}`;
     if (blockedReason !== null) {
       const effective = target === null ? null : effectiveTargetSettings(target, defaults);
       const checkGate = effective === null ? null : checkGateOf(effective);
@@ -5120,12 +5122,71 @@ async function mintBindState(
   return { authorizeUrl: buildAuthorizeUrl(secrets.clientId, callbackUri, state, BIND_OAUTH_SCOPE) };
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * Workspace chooser for the App-level setup URL: one GitHub App has one setup
+ * URL, so a manager of several claimable workspaces must say which one claims
+ * this installation. Zero-JS links re-enter the route with the chosen
+ * workspace; the page writes nothing and starts no OAuth step-up. Plain
+ * semantic HTML, because `views.ts` is outside this task's files.
+ */
+function setupWorkspaceChooserPage(
+  user: { login: string; name?: string },
+  appName: string,
+  installationId: number,
+  appPath: string,
+  candidates: Array<{ id: string; name: string }>,
+  locale: Locale,
+): string {
+  const options = candidates
+    .map((workspace) => {
+      const href = `/setup/${encodeURIComponent(appPath)}?installation_id=${installationId}&workspace=${encodeURIComponent(workspace.id)}`;
+      return `<li><a class="primary" href="${escapeHtml(href)}">${escapeHtml(workspace.name)}</a></li>`;
+    })
+    .join("\n        ");
+  // Copy rides keys the SPA already ships in both locales: this task owns no
+  // i18n surface, and the claim vocabulary is exactly what the choice states.
+  const title = t(locale, "settings.claimPendingHeading");
+  const display = user.name ? `${user.name} (${user.login})` : user.login;
+  return `<!doctype html>
+<html lang="${locale === "zh_CN" ? "zh-CN" : "en"}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
+</head>
+<body>
+<main>
+  <section>
+    <h2>${escapeHtml(title)}</h2>
+    <p>${escapeHtml(t(locale, "settings.claimExclusive"))}</p>
+    <p class="status">${escapeHtml(appName)} · ${escapeHtml(t(locale, "nav.signedInAs", { name: display }))}</p>
+    <ul>
+        ${options}
+    </ul>
+    <p class="note">${escapeHtml(t(locale, "settings.claimIrreversible"))}</p>
+    <p class="note">${escapeHtml(t(locale, "settings.claimConflict"))}</p>
+  </section>
+</main>
+</body>
+</html>`;
+}
+
 /**
  * The manifest's `setup_url`: GitHub returns a fresh installation here with
- * the untrusted `installation_id`. The route decides, then hands the claim to
- * the existing bind step-up — it writes nothing itself, so every refusal
- * leaves the installations table untouched and `completeInstallationBind`
- * stays the only writer.
+ * the untrusted `installation_id`. The URL names the App only — one GitHub App
+ * has one setup URL, so every consumer installing a shared App arrives here —
+ * and the route resolves WHICH of the caller's managed workspaces claims it.
+ * It hands the claim to the existing bind step-up and writes nothing itself, so
+ * `completeInstallationBind` stays the only writer.
  */
 export async function installationSetupRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -5137,35 +5198,49 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   }
   const db = dashboardD1(c.env);
   if (!db) return c.text("dashboard storage is not configured", 500);
-  // The manifest writes `{origin}/setup/{workspaceId}/{appId}` with the row id
-  // minted before GitHub created the App, so the segment is that id (never the
-  // numeric one). The numeric id comes from the row and the claimable read is
-  // the admission; an unreadable or unclaimable App answers the same 404.
-  const workspaceId = c.req.param("workspaceId") ?? "";
-  const appPath = c.req.param("appId") ?? "";
   const apps = createReviewBotsStore(db);
-  const row = await apps.getAppById(appPath);
-  const app = row === null ? null : await apps.getClaimableAppById(row.id, row.github_app_id, workspaceId);
-  if (app === null) return c.html(notFoundPage(locale), 404);
-  const setupPath = `/setup/${workspaceId}/${appPath}?installation_id=${installationId}`;
+  // The path segment is the App's row id (what the manifest mints, never the
+  // numeric GitHub id); a retired or unknown App answers the same 404.
+  const appPath = c.req.param("appId") ?? "";
+  const app = await apps.getAppById(appPath);
+  if (app === null || app.deleted_at !== null) return c.html(notFoundPage(locale), 404);
+
+  const setupPath = `/setup/${appPath}?installation_id=${installationId}`;
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
   if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
-  const access = await getWorkspaceAccessById(db, workspaceId, session.login);
-  if (access === null || access.user === null) return c.html(notFoundPage(locale), 404);
-  if (!canManageRole(access.role)) return c.html(forbiddenPage(session.login, locale), 403);
-  const admission = await bindAdmission(apps, app, installationId, workspaceId);
-  const appDetail = `/dashboard/${encodeURIComponent(workspaceId)}/apps/${app.github_app_id}?from=installed`;
-  if (admission.kind === "bound") return c.redirect(appDetail, 302);
-  if (admission.kind === "bound_elsewhere") {
+
+  const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
+  if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
+  const requested = c.req.query("workspace");
+  if (requested !== undefined && !candidates.some((workspace) => workspace.id === requested)) {
+    return c.html(forbiddenPage(session.login, locale), 403);
+  }
+
+  const binding = await apps.getInstallationBinding(app.id, installationId);
+  if (binding !== null && binding.removed_at === null && binding.bound_workspace_id !== null) {
+    const claimedBy = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
+    if (claimedBy !== undefined) {
+      return c.redirect(
+        `/dashboard/${encodeURIComponent(claimedBy.id)}/apps/${app.github_app_id}?from=installed`,
+        302,
+      );
+    }
     return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
   }
-  if (admission.kind !== "pending") {
+  if (binding === null || binding.removed_at !== null) {
     return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
   }
+
+  if (requested === undefined && candidates.length > 1) {
+    return c.html(
+      setupWorkspaceChooserPage(session, app.name, installationId, appPath, candidates, locale),
+    );
+  }
+  const chosen = requested === undefined ? candidates[0]! : candidates.find((w) => w.id === requested)!;
   const { authorizeUrl } = await mintBindState(c, secrets, {
     login: session.login,
-    workspaceId,
-    workspaceRef: workspaceId,
+    workspaceId: chosen.id,
+    workspaceRef: chosen.id,
     app,
     installationId,
   });

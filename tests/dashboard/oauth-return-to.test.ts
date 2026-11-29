@@ -19,7 +19,7 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { Env } from "../../src/worker/env";
 
 const SESSION_SECRET = ["test", "return", "to", "session", "secret", "32b"].join("-");
-const SETUP = "/setup/ws-setup-owner/app-setup?installation_id=6101";
+const SETUP = "/setup/app-setup?installation_id=6101";
 
 function makeEnv(db: TestD1): Env {
   return {

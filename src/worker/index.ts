@@ -391,12 +391,13 @@ app.get("/healthz", (c) => c.json({ ok: true, version: `v${APP_VERSION}` }));
 app.route("/dashboard", dashboardApp);
 /**
  * The manifest's `setup_url` target: GitHub returns a fresh installation here
- * with `installation_id`. It sits OUTSIDE `/dashboard/*` on purpose — the
- * install arrives without a workspace segment in the URL family the tenant
- * gate classifies, and the route resolves its own workspace from the path.
- * The maintenance window still closes it, exactly as it closes the dashboard.
+ * with `installation_id`. One GitHub App has ONE setup URL, so this path names
+ * the App only — every consumer installing the shared App arrives here, and the
+ * route resolves the claiming workspace from the signed-in manager. It sits
+ * OUTSIDE `/dashboard/*` on purpose (no workspace segment to classify), and
+ * the maintenance window still closes it, exactly as it closes the dashboard.
  */
-app.get("/setup/:workspaceId/:appId", dashboardMaintenanceGate, installationSetupRoute);
+app.get("/setup/:appId", dashboardMaintenanceGate, installationSetupRoute);
 app.post("/webhook/:workspaceId/:appId", async (c) => {
   const contentLength = Number(c.req.header("content-length") ?? "0");
   if (contentLength > WEBHOOK_BODY_LIMIT) {
