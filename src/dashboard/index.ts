@@ -4871,19 +4871,24 @@ async function requireTargetManagerJson(
 
 /**
  * The installations `workspaceId` may ACT ON — the authorization scope every
- * reader that walks GitHub needs. A shared App is reachable platform-wide, so
- * its owner may see the rows claimed elsewhere; an App that is not shared
- * reveals only this workspace's own claim. Keep this the narrow read: the
- * repository walker mints installation tokens from whatever it returns.
+ * reader that walks GitHub needs, so keep it the narrow read: the repository
+ * walker mints installation tokens from whatever it returns.
+ *
+ * - A SHARED App is reachable platform-wide, so its owner may act on the rows
+ *   claimed elsewhere: `listInstallationsBoundTo`.
+ * - An App that is not shared by THIS workspace (`owned`, or another
+ *   workspace's unshared App) reveals only this workspace's own claim plus the
+ *   rows nobody live has claimed (`listInstallationsClaimedOrUnclaimed`). A
+ *   consumer's claim survives an unshare, and the owner must not act on it.
  */
 function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
   workspaceId: string,
 ) {
-  return app.scope === "shared" || app.workspace_id !== workspaceId
+  return app.scope === "shared"
     ? apps.listInstallationsBoundTo(app.id, workspaceId)
-    : apps.listInstallations(app.id);
+    : apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId);
 }
 
 /**

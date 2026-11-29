@@ -349,6 +349,42 @@ describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories
     expect(listings.map((call) => call.authorization)).toEqual(["Bearer tok-11", "Bearer tok-12"]);
   });
 
+  test("an owned App never walks an installation claimed by another live workspace", async () => {
+    // DEBT-02: after an unshare, a consumer's claim survives. The owner's walker
+    // must act on its own claim and the unclaimed rows only — never mint a token
+    // for someone else's live claim.
+    const { db } = await seededWorld({ installations: [31, 32, 33] });
+    const boundElsewhere = async (id: number, workspace: string | null): Promise<void> => {
+      await db
+        .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE installation_id = ?")
+        .bind(workspace, id)
+        .run();
+    };
+    await boundElsewhere(31, OTHER_WS); // another LIVE workspace's claim
+    await boundElsewhere(32, "default"); // this workspace's own claim
+    const calls = stubRepositories({
+      32: [{ id: 401, name: "own", owner: "acme" }],
+      33: [{ id: 402, name: "free", owner: "acme" }],
+    });
+
+    const res = await get(db, `/dashboard/default/api/apps/${APP_ID}/installation-repositories`, "mallory");
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      repositories: [
+        { repo_id: 401, owner: "acme", name: "own", claimed: false },
+        { repo_id: 402, owner: "acme", name: "free", claimed: false },
+      ],
+      degraded: false,
+    });
+    const mints = calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url);
+    expect(mints).toEqual([
+      "https://api.github.com/app/installations/32/access_tokens",
+      "https://api.github.com/app/installations/33/access_tokens",
+    ]);
+    expect(mints).not.toContain("https://api.github.com/app/installations/31/access_tokens");
+  });
+
   test("a failed token mint degrades that installation only", async () => {
     const { db } = await seededWorld({ installations: [61, 62] });
     const calls = stubRepositories({ 62: [{ id: 611, name: "api", owner: "acme" }] });

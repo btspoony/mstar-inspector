@@ -1369,6 +1369,32 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
+    /**
+     * The App's live installations that `workspaceId` may act on when the App is
+     * NOT shared: its own claim plus the rows nobody live has claimed. A row
+     * claimed by another LIVE workspace is excluded — after an unshare the owner
+     * must not mint an installation token for a consumer's claim. A claim by a
+     * retired workspace reads as unclaimed, the same rule every other read uses.
+     */
+    async listInstallationsClaimedOrUnclaimed(
+      appId: string,
+      workspaceId: string,
+    ): Promise<AppInstallationRow[]> {
+      const res = await db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at FROM github_app_installations i
+            WHERE i.app_id = ?1 AND i.removed_at IS NULL
+              AND (i.bound_workspace_id IS NULL
+                   OR i.bound_workspace_id = ?2
+                   OR NOT EXISTS (SELECT 1 FROM workspaces w
+                                   WHERE w.id = i.bound_workspace_id AND w.deleted_at IS NULL))
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        )
+        .bind(appId, workspaceId)
+        .all<AppInstallationRow>();
+      return res.results;
+    },
+
     async getInstallationBinding(
       appId: string,
       installationId: number,
