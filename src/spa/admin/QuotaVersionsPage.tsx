@@ -205,15 +205,21 @@ function QuotaVersionDetails({
       </p>
       <ul className="flex flex-col gap-0.5">
         {plans.map((plan) => {
-          // An absent key means this version does not cover the plan at all;
-          // an explicit null means covered without a ceiling.
-          const ceiling =
-            plan.id in row.monthlyRp
-              ? (row.monthlyRp[plan.id] ?? t(locale, "admin.quotaVersions.detailsUnlimited"))
-              : t(locale, "admin.quotaVersions.detailsNotCovered");
+          // An absent own key — Object.hasOwn, matching the server's coverage
+          // test — means this version does not cover the plan at all; an
+          // explicit null means covered without a ceiling. The coverage
+          // statement is its own sentence: the RP unit attaches only to a
+          // published number, so no key passes it through a template hole.
+          const covered = Object.hasOwn(row.monthlyRp, plan.id);
+          const line = covered
+            ? t(locale, "admin.quotaVersions.detailsCeiling", {
+                plan: plan.name,
+                ceiling: row.monthlyRp[plan.id] ?? t(locale, "admin.quotaVersions.detailsUnlimited"),
+              })
+            : t(locale, "admin.quotaVersions.detailsNotCovered", { plan: plan.name });
           return (
             <li key={plan.id} className="text-sm tabular-nums">
-              {t(locale, "admin.quotaVersions.detailsCeiling", { plan: plan.name, ceiling })}
+              {line}
             </li>
           );
         })}

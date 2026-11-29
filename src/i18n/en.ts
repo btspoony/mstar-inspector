@@ -1653,7 +1653,7 @@ export const en = {
       detailsRpPerCredit: "RP per credit: {value}",
       detailsCeiling: "{plan}: {ceiling} RP monthly",
       detailsUnlimited: "unlimited",
-      detailsNotCovered: "not covered by this version",
+      detailsNotCovered: "{plan}: not covered by this version",
       publish: "Create version",
       previewCount:
         "{count} of {total} workspaces would be over their monthly limit at today's usage under these numbers.",

@@ -1551,7 +1551,7 @@ export const zhCN: Dictionary = {
       detailsRpPerCredit: "每额度 RP：{value}",
       detailsCeiling: "{plan}：{ceiling} RP / 月",
       detailsUnlimited: "无上限",
-      detailsNotCovered: "此版本不覆盖",
+      detailsNotCovered: "{plan}：此版本不覆盖",
       publish: "创建版本",
       previewCount: "按今日用量，{total} 个工作区中有 {count} 个会超出月度上限。",
       previewNone: "按今日用量，没有工作区会超出月度上限。",

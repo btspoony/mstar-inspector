@@ -307,22 +307,76 @@ describe("console quota versions page", () => {
 
     const detailsCell = surface.container.querySelector('[id^="details-"]');
     const body = detailsCell?.textContent ?? "";
-    const absentText = t("en", "admin.quotaVersions.detailsNotCovered");
-    const unlimitedText = t("en", "admin.quotaVersions.detailsUnlimited");
-    expect(absentText).not.toBe(unlimitedText);
-    expect(body).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: absentText }),
-    );
-    expect(body).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", {
-        plan: "Unlimited",
-        ceiling: unlimitedText,
-      }),
-    );
+    const absentLine = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+    const unlimitedCeiling = t("en", "admin.quotaVersions.detailsCeiling", {
+      plan: "Unlimited",
+      ceiling: t("en", "admin.quotaVersions.detailsUnlimited"),
+    });
+    expect(absentLine).not.toBe(unlimitedCeiling);
+    // The coverage statement is its own sentence: no RP unit attaches to it.
+    expect(absentLine).not.toContain("RP");
+    expect(body).toContain(absentLine);
+    expect(body).toContain(unlimitedCeiling);
     expect(body).not.toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: unlimitedText }),
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: absentLine }),
     );
     await surface.close();
+  });
+
+  test("a prototype-member plan id reads as not covered, and an empty version covers nothing", async () => {
+    // The server's coverage decision is Object.hasOwn; a catalogue plan whose
+    // id lives only on Object.prototype must not pass for a published key.
+    const inherited = {
+      ...DATA,
+      plans: [{ id: "constructor", name: "Constructor" }, ...DATA.plans],
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(inherited));
+
+    await surface.click(expandToggle(surface, 1));
+
+    const body = surface.container.querySelector('[id^="details-"]')?.textContent ?? "";
+    expect(body).toContain(t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Constructor" }));
+    // The prototype object itself must never surface as a published ceiling.
+    expect(body).not.toContain("native code");
+    await surface.close();
+
+    const empty = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: {},
+        },
+      ],
+    };
+    const bare = await mount(() => json(empty));
+
+    await bare.click(expandToggle(bare, 1));
+
+    const bareBody = bare.container.querySelector('[id^="details-"]')?.textContent ?? "";
+    for (const plan of DATA.plans) {
+      expect(bareBody).toContain(t("en", "admin.quotaVersions.detailsNotCovered", { plan: plan.name }));
+    }
+    // With no published ceilings at all, the unit must not appear anywhere.
+    expect(bareBody).not.toContain("RP monthly");
+    await bare.close();
+  });
+
+  test("the coverage statement carries no unit in either locale", () => {
+    expect(t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 })).toContain("RP");
+    expect(t("zh_CN", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 })).toContain("RP");
+    const enAbsent = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+    const zhAbsent = t("zh_CN", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+    expect(enAbsent).not.toContain("RP");
+    expect(zhAbsent).not.toContain("RP");
+    expect(zhAbsent).toContain("Pro");
+    expect(enAbsent).toContain("Pro");
   });
 
   test("opening another version's toggle moves the single details row", async () => {
