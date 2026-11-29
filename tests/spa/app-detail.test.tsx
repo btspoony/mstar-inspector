@@ -959,7 +959,7 @@ describe("Blocked and pending installations (static SSR)", () => {
     const installed = renderDetail(blockedPayload(), "installations");
     expect(installed).not.toContain(t("en", "settings.installLink"));
     expect(installed).not.toContain('href="https://github.com/apps/demo/installations/new"');
-    expect(installed).not.toContain(t("en", "settings.installPendingBind"));
+    expect(installed).not.toContain(t("en", "settings.claimAction"));
 
     expect(installed).not.toContain(t("en", "settings.appInfoDeliveryUrl"));
     expect(installed).not.toContain(t("en", "settings.appInfoRefresh"));
@@ -981,7 +981,7 @@ describe("Blocked and pending installations (static SSR)", () => {
       ],
     };
     const markup = renderDetail(pending, "installations");
-    expect(markup.match(new RegExp(t("en", "settings.installPendingBind"), "g"))).toHaveLength(2);
+    expect(markup.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
     expect(markup).toContain("acme");
     expect(markup).toContain(t("en", "settings.installPendingUnknownAccount", { id: "501" }));
 
@@ -989,7 +989,7 @@ describe("Blocked and pending installations (static SSR)", () => {
       { ...pending, installation: { id: 4242, account_login: "acme", removed: false } },
       "installations",
     );
-    expect(bound).not.toContain(t("en", "settings.installPendingBind"));
+    expect(bound).not.toContain(t("en", "settings.claimAction"));
   });
 
   test("an owned target offers no bind action — the route refuses a non-shared bot", () => {
@@ -1001,7 +1001,7 @@ describe("Blocked and pending installations (static SSR)", () => {
       ],
     };
     const markup = renderDetail(ownedPending, "installations");
-    expect(markup).not.toContain(t("en", "settings.installPendingBind"));
+    expect(markup).not.toContain(t("en", "settings.claimAction"));
     expect(markup).toContain('href="https://github.com/apps/demo/installations/new"');
   });
 

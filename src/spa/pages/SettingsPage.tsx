@@ -500,6 +500,7 @@ export function AppInstallSection({
   app,
   installation,
   pendingInstallations,
+  claimSetupUrl = null,
   blocked,
   showIdentity = true,
   onReload,
@@ -509,6 +510,7 @@ export function AppInstallSection({
   app: AppInstallApp;
   installation: SettingsManagePayload["installation"];
   pendingInstallations: SettingsManagePayload["pending_installations"];
+  claimSetupUrl?: string | null;
   blocked: boolean;
   showIdentity?: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
@@ -556,7 +558,12 @@ export function AppInstallSection({
         <>
           {pendingInstallations.length === 0 ? null : (
             <div className="flex flex-col gap-2">
-              <p className="text-sm font-medium">{t(locale, "settings.installPending")}</p>
+              <p className="text-sm font-medium">{t(locale, "settings.claimPendingHeading")}</p>
+              {/* The exclusivity and the irreversibility are the claim's own facts, not a warning. */}
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimExclusive")}</p>
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimConflict")}</p>
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimIrreversible")}</p>
+              <p className="text-xs text-muted-foreground">{t(locale, "apps.installReturnHint")}</p>
               <ul className="flex flex-col gap-2">
                 {pendingInstallations.map((row) => (
                   <li key={row.installation_id} className="flex items-center gap-2 text-sm">
@@ -567,6 +574,7 @@ export function AppInstallSection({
                           })
                         : row.account_login}
                     </span>
+                    <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
                     {row.can_bind ? (
                       <Button
                         type="button"
@@ -575,7 +583,7 @@ export function AppInstallSection({
                         disabled={binding !== null}
                         onClick={() => void bindInstallation(row.installation_id)}
                       >
-                        {t(locale, "settings.installPendingBind")}
+                        {t(locale, "settings.claimAction")}
                       </Button>
                     ) : null}
                   </li>
@@ -590,6 +598,17 @@ export function AppInstallSection({
           )}
         </>
       ) : null}
+      {blocked || claimSetupUrl === null ? null : (
+        <div className="flex flex-col gap-1" data-slot="claim-setup-url">
+          <p className="text-xs text-muted-foreground">
+            {t(locale, "settings.setupUrlLabel")}{" "}
+            <code className="select-all rounded bg-muted px-1 py-0.5 font-mono text-foreground">
+              {claimSetupUrl}
+            </code>
+          </p>
+          <p className="text-xs text-muted-foreground">{t(locale, "settings.setupUrlHint")}</p>
+        </div>
+      )}
       {installation === null ? null : (
         <p className="text-sm text-muted-foreground">
           {installation.account_login === null
@@ -658,7 +677,16 @@ export function AppInstallationsSection({
     },
     {
       header: t(locale, "settings.installationsState"),
-      cell: () => <StatusBadge tone="success">{t(locale, "settings.installationsLive")}</StatusBadge>,
+      cell: (row) =>
+        row.bound_workspace_name == null ? (
+          <StatusBadge tone="success">{t(locale, "settings.installationsLive")}</StatusBadge>
+        ) : (
+          // A claim by any workspace reads as a warn: the owner identifies a
+          // foreign claimer by the name it does not recognise.
+          <span className="text-(--tone-warn-fg)">
+            {t(locale, "settings.claimBoundTo", { workspace: row.bound_workspace_name })}
+          </span>
+        ),
     },
   ];
   return (

@@ -551,7 +551,7 @@ export const en = {
     },
     cardOwner: "by {workspace}",
     cardInstall: "Install",
-    installReturnHint: "After installing on GitHub, come back and bind the installation.",
+    installReturnHint: "After installing on GitHub, GitHub returns here to finish claiming.",
     chain: {
       empty: "This App mounts no bot yet.",
       pendingBind: "The bot chain appears once the installation is bound to this workspace.",
@@ -1181,10 +1181,19 @@ export const en = {
     installBoundNoAccount: "Bound to installation {id}; GitHub has not reported its account yet.",
     installRemoved:
       "GitHub no longer has this installation, so reviews are paused. Installing it again resumes them on this target.",
-    installPending: "Waiting to be bound",
+    installPending: "Available to claim",
     installPendingUnknownAccount: "Installation {id} (account not reported yet)",
-    installPendingBind: "Bind to this target",
-    installBindFailed: "The installation could not be bound. Reload this page and try again.",
+    claimPendingHeading: "This installation is available to claim",
+    claimExclusive:
+      "One installation belongs to one workspace: claiming it takes it for this workspace alone.",
+    claimIrreversible: "A claim cannot be undone here — this page offers no unbind and no transfer.",
+    claimAction: "Claim for this workspace",
+    claimConflict: "If another workspace claims it first, this action is refused.",
+    claimBoundTo: "Claimed by {workspace}",
+    setupUrlLabel: "GitHub setup URL",
+    setupUrlHint:
+      "Set this as the App's setup URL in its GitHub settings so a fresh install returns here and claims itself. This Worker cannot update an App created before this field existed — those keep the claim action on the installations tab.",
+    installBindFailed: "The installation could not be claimed. Reload this page and try again.",
     reviewGate: "Review gate",
     reviewGateCopy: "The Check passes only when the verdict is one of these and the score meets the floor.",
     reviewGateScore: "Minimum score (0–100)",

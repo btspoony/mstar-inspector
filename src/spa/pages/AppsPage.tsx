@@ -532,6 +532,9 @@ function PendingInstallationLine({
           t(locale, "settings.installPendingUnknownAccount", { id: pending.installation_id })}
       </span>
       <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
+      <span>{t(locale, "settings.claimExclusive")}</span>
+      <span>{t(locale, "settings.claimConflict")}</span>
+      <span>{t(locale, "settings.claimIrreversible")}</span>
       <span>{t(locale, "apps.installReturnHint")}</span>
       {pending.can_bind ? (
         <Button
@@ -544,7 +547,7 @@ function PendingInstallationLine({
             pendingBind?.onBind(pending);
           }}
         >
-          {t(locale, "settings.installPendingBind")}
+          {t(locale, "settings.claimAction")}
         </Button>
       ) : null}
     </span>

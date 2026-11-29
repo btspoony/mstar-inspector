@@ -2562,7 +2562,13 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         },
       });
     }
-    const binding = null;
+    const claimed = await store.getBoundInstallationForWorkspace(appRow.id, member.scope.workspaceId);
+    const binding =
+      claimed === null
+        ? null
+        : { id: claimed.installation_id, account_login: claimed.account_login, removed: claimed.removed_at !== null };
+    // The manifest's own setup URL: an operator action, so a manager only.
+    const claimSetupUrl = `${new URL(c.req.url).origin}/setup/${member.scope.workspaceId}/${appRow.id}`;
     if (blockedReason !== null) {
       const effective = target === null ? null : effectiveTargetSettings(target, defaults);
       const checkGate = effective === null ? null : checkGateOf(effective);
@@ -2607,6 +2613,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
           github_visibility: appRow.github_visibility ?? null,
         },
         installation: binding,
+        claim_setup_url: claimSetupUrl,
         installations: await installationsVisibleTo(store, appRow, member.scope.workspaceId),
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
       });
@@ -2699,6 +2706,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         ...targetOwned.app,
       },
       installation: binding,
+      claim_setup_url: claimSetupUrl,
       pending_installations:
         appRow.scope === "shared"
           ? await store.listPendingInstallations(appRow.id, canManageApp(member.scope))
@@ -4858,14 +4866,27 @@ async function requireTargetManagerJson(
   };
 }
 
-function installationsVisibleTo(
+/**
+ * The App's installations as `workspaceId` may see them, each naming the live
+ * workspace that claimed it. The App's owner sees every row — that is how it
+ * learns an installation is taken by another workspace; anyone else sees the
+ * rows it claimed. Uninstalled rows are out: the roster is install state, and
+ * the install block carries a bound row GitHub no longer has.
+ */
+async function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
-  app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
+  app: Pick<GithubAppRow, "id">,
   workspaceId: string,
 ) {
-  return app.scope === "shared" || app.workspace_id !== workspaceId
-    ? apps.listInstallationsBoundTo(app.id, workspaceId)
-    : apps.listInstallations(app.id);
+  const rows = await apps.listInstallationsWithClaim(app.id, workspaceId);
+  return rows
+    .filter((row) => row.removed_at === null)
+    .map(({ installation_id, account_login, seen_at, bound_workspace_name }) => ({
+      installation_id,
+      account_login,
+      seen_at,
+      bound_workspace_name,
+    }));
 }
 
 export type ViewerRelation = "both" | "created" | "installed";

@@ -63,7 +63,7 @@ const render = (data: AppsPayload): string =>
   );
 
 const bindActions = (html: string): number =>
-  html.split(t("en", "settings.installPendingBind")).length - 1;
+  html.split(t("en", "settings.claimAction")).length - 1;
 
 /** Mount the real page over a stubbed list read, so the flow itself is exercised. */
 async function mountPage(data: AppsPayload) {
@@ -81,7 +81,7 @@ async function mountPage(data: AppsPayload) {
   await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
   await act(async () => {});
   const buttons = [...win.document.querySelectorAll("button")].filter(
-    (node) => node.textContent === t("en", "settings.installPendingBind"),
+    (node) => node.textContent === t("en", "settings.claimAction"),
   );
   return {
     sent,
@@ -155,5 +155,33 @@ describe("F2-10 — only a row the server says may bind offers the action", () =
     } finally {
       await page.cleanup();
     }
+  });
+});
+
+/**
+ * AC-6 on the Apps list: the pending row speaks in claim terms — it says the
+ * installation is available to claim and that GitHub comes back here, so the
+ * reader knows the click finishes an install they just started.
+ */
+describe("claim copy on the pending row", () => {
+  test("a pending installation reads as claimable, and the install hint names the return", () => {
+    const html = render(payload({ pending_installations: [pendingRow()] }));
+    expect(html).toContain(t("en", "settings.installPending"));
+    expect(html).toContain(t("en", "apps.installReturnHint"));
+    expect(t("en", "apps.installReturnHint").toLowerCase()).toContain("claim");
+    // AC-6: the row states the claim is exclusive, next to the action itself.
+    expect(html).toContain(t("en", "settings.claimExclusive"));
+    expect(html).toContain(t("en", "settings.claimIrreversible"));
+    expect(html).toContain(t("en", "settings.claimConflict"));
+    expect(bindActions(html)).toBe(1);
+  });
+
+  test("the claim action is the one control, and only when the server says so", () => {
+    const manager = render(payload({ pending_installations: [pendingRow()] }));
+    expect(manager).toContain(t("en", "settings.claimAction"));
+    const member = render(
+      payload({ viewer: { login: "octocat", role: "member" }, pending_installations: [pendingRow({ can_bind: false })] }),
+    );
+    expect(member).not.toContain(t("en", "settings.claimAction"));
   });
 });

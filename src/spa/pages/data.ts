@@ -91,7 +91,7 @@ export type AppsPayload = {
     owned?: boolean;
     installed?: boolean;
     month?: { used_rp: number; owned: boolean; multiplier: number | null } | null;
-    installations?: Array<{ installation_id: number; account_login: string | null; seen_at: string }>;
+    installations?: InstallationRow[];
     chain?: AppChainEntry[];
     bot_id?: string;
     github_name: string | null;
@@ -528,6 +528,18 @@ export type AppChainEntry = {
   runtime: string | null;
 };
 /**
+ * One live installation of the App as the settings read serves it.
+ * `bound_workspace_name` names the live workspace that claimed it — an owner
+ * reads "taken by another workspace" off this field, so it is null exactly
+ * when nobody claims the installation.
+ */
+export type InstallationRow = {
+  installation_id: number;
+  account_login: string | null;
+  seen_at: string;
+  bound_workspace_name?: string | null;
+};
+/**
  * The install-state slice every App face carries: the workspace's own live
  * installations of this App and its ordered chain. `pending_installations` is
  * what tells "the chain appears once an installation is bound" from "nothing is
@@ -536,7 +548,7 @@ export type AppChainEntry = {
  */
 export type AppChain = {
   chain?: AppChainEntry[];
-  installations?: Array<{ installation_id: number; account_login: string | null; seen_at: string }>;
+  installations?: InstallationRow[];
   pending_installations?: PendingInstallation[];
 };
 function isAppChainEntry(value: unknown): value is AppChainEntry {
@@ -703,6 +715,10 @@ export type TargetReviewSlice = {
   >;
   check_gate: CheckGateSettings | null;
 };
+/** A roster row; `bound_workspace_name` is optional so older fixture shapes parse. */
+function isInstallationRow(value: unknown): value is InstallationRow {
+  return isPendingInstallationList([value]) && isNullableString((value as Record<string, unknown>).bound_workspace_name ?? null);
+}
 function isPendingInstallationList(value: unknown): value is PendingInstallation[] {
   return (
     Array.isArray(value) &&
@@ -738,7 +754,7 @@ export type SettingsAppMeta = BotSettingsAppMeta & {
   review_enabled: boolean;
 };
 type SettingsHealth = {
-  installations: Array<{ installation_id: number; account_login: string | null; seen_at: string }>;
+  installations: InstallationRow[];
   delivery_summary?: {
     latest: { event_name: string | null; outcome: string; status_code: number | null; created_at: string } | null;
     rejected24h: number;
@@ -939,6 +955,12 @@ export function appDisplayName(app: {
     (app.github_app_id === null ? "the app" : String(app.github_app_id))
   );
 }
+/**
+ * The manifest `setup_url` this App would register today, present only for a
+ * manager (the URL is an operator action, not a reading). Apps created before
+ * the field shipped keep claiming through the pending list.
+ */
+type ClaimSetupUrl = { claim_setup_url?: string | null };
 type SettingsManageBase = AppDetailViewerFacts & {
   can_manage: true;
   workspace_id: string;
@@ -949,7 +971,7 @@ type SettingsManageBase = AppDetailViewerFacts & {
   targets_many?: boolean;
   official_workspace?: boolean;
   can_configure_bot?: boolean;
-} & AppChain & BotConfigSections;
+} & ClaimSetupUrl & AppChain & BotConfigSections;
 /**
  * The manager face of an App whose workspace holds a repository under it: the
  * App's own facts, the bot's sections and the target-owned review policy.
@@ -975,7 +997,7 @@ export type SettingsUntargetedPayload = SettingsManageBase & {
  * chains, custom providers, sandbox image or metadata. Those belong to the
  * owning workspace, so their absence is the contract, not a degradation.
  */
-export type SettingsBlockedPayload = AppDetailViewerFacts & {
+export type SettingsBlockedPayload = AppDetailViewerFacts & ClaimSetupUrl & {
   can_manage: true;
   blocked: true;
   blocked_reason: BlockedReason;
@@ -991,7 +1013,7 @@ export type SettingsBlockedPayload = AppDetailViewerFacts & {
  * target-owned slice is absent and `target_id` is an explicit `null` — the
  * shape the SPA's `targets_many` notice reads.
  */
-export type SettingsBlockedManyPayload = AppDetailViewerFacts & AppChain & {
+export type SettingsBlockedManyPayload = AppDetailViewerFacts & ClaimSetupUrl & AppChain & {
   can_manage: true;
   blocked: true;
   blocked_reason: BlockedReason;
@@ -1012,7 +1034,7 @@ export type SettingsBlockedManyPayload = AppDetailViewerFacts & AppChain & {
  * The installed face renders for it: the blocked warning, the installation
  * roster and the chain the workspace still mounts.
  */
-export type SettingsBlockedInstallPayload = AppDetailViewerFacts & AppChain & {
+export type SettingsBlockedInstallPayload = AppDetailViewerFacts & ClaimSetupUrl & AppChain & {
   can_manage: true;
   blocked: true;
   blocked_reason: BlockedReason;
@@ -2524,8 +2546,9 @@ export function parseSettings(data: unknown): SettingsPayload | null {
   if (data.app.sandbox_image_id !== undefined && typeof data.app.sandbox_image_id !== "string") return null;
   if (!isBotScope(data.app.scope)) return null;
   if (data.installation !== null && !isBoundInstallation(data.installation)) return null;
+  if (data.claim_setup_url !== undefined && !isNullableString(data.claim_setup_url)) return null;
   if (!isPendingBindInstallationList(data.pending_installations)) return null;
-  if (!Array.isArray(data.installations)) return null;
+  if (!Array.isArray(data.installations) || !data.installations.every(isInstallationRow)) return null;
   if (!isProviderKeyRowList(data.keys)) return null;
   if (!Array.isArray(data.model_role_ids) || !isStringArray(data.model_role_ids)) return null;
   if (!Array.isArray(data.custom_provider_api_ids) || !isStringArray(data.custom_provider_api_ids)) return null;
