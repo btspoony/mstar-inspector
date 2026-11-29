@@ -1,6 +1,6 @@
 ---
 module: background sweeps
-date: 2026-11-10
+date: 2026-10-26
 problem_type: best_practice
 category: best-practices
 severity: medium

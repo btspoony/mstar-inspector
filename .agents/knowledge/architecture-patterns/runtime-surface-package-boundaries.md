@@ -1,6 +1,6 @@
 ---
 module: package boundaries
-date: 2026-11-10
+date: 2026-10-23
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium

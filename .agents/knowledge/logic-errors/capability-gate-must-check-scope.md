@@ -6,7 +6,7 @@ category: logic-errors
 severity: high
 symptoms:
   - a `free` workspace that runs a review with its own GitHub App is treated as a shared-bot use and skipped, leaving a failure row that says the plan does not include the shared bot
-  - every caller of the shared-resource gate is refused regardless of the resource's own scope, because the gate never checks `bot.scope === "shared"`
+  - the enqueue path applies the gate unconditionally and the gate never checks `bot.scope === "shared"`, so a workspace running its own bot is refused as though it were a shared-bot use and a failure row claims the plan lacks the shared bot
   - the suite stays green, because it only exercises the rejection path the gate already implements
 root_cause: The capability name (`shared_bot_allowed`) describes a mode of the resource while a call site only holds a workspace, so the "should I check at all" decision was pushed onto every call site; the enqueue path answered it unconditionally, while the creation path, whose entry point is named `createOnSharedBot`, did not.
 resolution_type: code_fix
