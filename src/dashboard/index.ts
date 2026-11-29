@@ -5223,7 +5223,14 @@ function setupConfirmPage(input: {
     <h2>${escapeHtml(title)}</h2>
     <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>
     <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(t(input.locale, "nav.signedInAs", { name: display }))}</p>
-    ${input.accountLogin === null ? "" : `<p class="status">${escapeHtml(t(input.locale, "targets.addDialog.installationRow", { account: input.accountLogin, id: String(input.installationId), time: t(input.locale, "common.time.justNow") }))}</p>`}
+    <p class="status">${escapeHtml(
+      input.accountLogin === null
+        ? t(input.locale, "settings.installPendingUnknownAccount", { id: String(input.installationId) })
+        : t(input.locale, "settings.claimConfirmAccount", {
+            account: input.accountLogin,
+            id: String(input.installationId),
+          }),
+    )}</p>
     <ul>
         ${forms}
     </ul>

@@ -21,6 +21,7 @@ import {
   verifyValue,
 } from "../../src/dashboard/session";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
+import { t } from "../../src/i18n";
 import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import type { Env } from "../../src/worker/env";
@@ -539,20 +540,30 @@ describe("GET /setup/{appId}", () => {
   });
 
   test("the confirmation page names the installation's GitHub account (probe and stored row)", async () => {
-    // A missing row: the App-JWT probe is the only source of the account.
-    const probed = await world({ scope: "shared" });
-    stubInstallationAccount("reports");
+    // A MISSING row: the App-JWT probe is the only source of the account.
+    const probed = await world({ scope: "shared", missingRow: true });
+    const probeGithub = stubInstallationAccount("reports");
     const probedPage = await call(probed, setupPath(), "alice");
     expect(probedPage.status).toBe(200);
-    expect(await probedPage.text()).toContain("acme-org");
+    const probedHtml = await probedPage.text();
+    expect(probeGithub.calls).toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+    expect(probedHtml).toContain(
+      t("en", "settings.claimConfirmAccount", { account: "acme-org", id: String(INSTALLATION) }),
+    );
 
     // An existing row: the stored `account_login` is the source, no probe needed.
     const stored = await world({ scope: "shared" });
-    const github = stubInstallationAccount("missing");
+    const storedGithub = stubInstallationAccount("missing");
     const storedPage = await call(stored, setupPath(), "alice");
     expect(storedPage.status).toBe(200);
-    expect(await storedPage.text()).toContain("acme-org");
-    expect(github.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+    const storedHtml = await storedPage.text();
+    expect(storedGithub.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
+    expect(storedHtml).toContain(
+      t("en", "settings.claimConfirmAccount", { account: "acme-org", id: String(INSTALLATION) }),
+    );
+    // No timestamp is invented: the stored row's `seen_at` never becomes "now".
+    expect(storedHtml).not.toContain("just now");
+    expect(storedHtml).not.toContain("seen");
   });
 
   test("the confirmation page is never cached", async () => {

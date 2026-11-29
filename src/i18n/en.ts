@@ -1191,6 +1191,7 @@ export const en = {
     claimAction: "Claim for this workspace",
     claimConflict: "If another workspace claims it first, this action is refused.",
     claimBoundTo: "Taken by {workspace}",
+    claimConfirmAccount: "GitHub account: {account} · installation {id}",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "Set the App's Setup URL in its GitHub settings to this address: GitHub then returns every fresh install here — of a shared App or an owned one — and the claim runs automatically. This Worker cannot set it for an App created before this field existed; an existing shared App is still claimed by hand from the pending list on the installations tab, and an existing owned App has no claim action and needs none to review.",
