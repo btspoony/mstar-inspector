@@ -5700,20 +5700,22 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (botId === "" || repositories.length === 0) {
     return c.json({ error: "no repositories selected" }, 400);
   }
+  // The Free block runs before any App lookup: it answers from the workspace's
+  // own plan/default state and the requested id alone, so naming an App the
+  // workspace cannot see still gets the platform verdict, and a crafted
+  // request never reaches GitHub. Pro/Unlimited pass straight through.
+  const platformVerdict = await resolveAddRepositoryApp(
+    member.db,
+    member.scope.workspaceId,
+    deploymentModeOf(c.env.DEPLOYMENT_MODE),
+    botId,
+  );
+  if (!platformVerdict.ok) return c.json({ error: platformVerdict.reason }, 409);
   const apps = createReviewBotsStore(member.db);
   const named = await apps.getAppById(botId);
   if (!named || named.deleted_at !== null) return c.json({ error: "unknown app" }, 404);
   const app = await resolveScopedApp(apps, String(named.github_app_id), member.scope);
   if (!app) return c.json({ error: "unknown app" }, 404);
-  // The Free block runs before any installation walk: a crafted request never
-  // reaches GitHub, and Pro/Unlimited pass straight through.
-  const platformVerdict = await resolveAddRepositoryApp(
-    member.db,
-    member.scope.workspaceId,
-    deploymentModeOf(c.env.DEPLOYMENT_MODE),
-    app.id,
-  );
-  if (!platformVerdict.ok) return c.json({ error: platformVerdict.reason }, 409);
   const walked = await walkInstallationRepositories(
     member.db,
     app,

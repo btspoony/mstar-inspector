@@ -579,6 +579,18 @@ describe("add-repository dialog (static SSR)", () => {
     expect(confirmDisabled(markup)).toBe(true);
   });
 
+  test("Free with a platform App that has no install destination is unavailable, never a CTA-less S2", () => {
+    const markup = renderBody({
+      apps: [app()],
+      locked: true,
+      platformApp: { slug: null, installed: false },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain("github.com/apps");
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
   test("an unlocked dialog keeps its App selector whatever the platform block says", () => {
     const markup = renderBody({ apps: [app()], platformApp: null });
     expect(markup).toContain('role="combobox"');
@@ -1379,7 +1391,7 @@ describe("the list failure face", () => {
 });
 
 describe("the Free add-repository face (mounted)", () => {
-  test("the payload's platform App is preselected and read, with no selector", async () => {
+  test("the platform App's repositories are offered and the other App's are not", async () => {
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
       if (wire.url.endsWith("/api/apps")) {
         return wireJson({
@@ -1398,8 +1410,12 @@ describe("the Free add-repository face (mounted)", () => {
       }
       if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
       if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
-      if (wire.url.endsWith("/installation-repositories")) {
+      if (wire.url.endsWith("/api/apps/9402")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/api/apps/9401/installation-repositories")) {
         return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      if (wire.url.endsWith("/api/apps/9402/installation-repositories")) {
+        return listing([{ repo_id: 502, owner: "acme", name: "web" }]);
       }
       return wireJson({});
     });
@@ -1412,9 +1428,64 @@ describe("the Free add-repository face (mounted)", () => {
       const dialog = view.dialog();
       expect(dialog?.textContent ?? "").toContain(t("en", "targets.addDialog.platformFixed"));
       expect(dialog?.querySelector('[role="combobox"]')).toBeNull();
-      // The fixed App is the one whose installations were read — not the first row.
-      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9401"))).toBe(true);
-      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9402"))).toBe(false);
+
+      // The fixed App is the platform App, not the first row: its repositories
+      // are the ones offered, and the other App's never appear.
+      await filter(view.win, "acme");
+      expect(listed(view.win)).toEqual(["acme/api"]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a switcher navigation re-reads the plan: Free locks, Pro unlocks, Free locks again", async () => {
+    const boot: SpaBoot = {
+      ...BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const appsPayload = () =>
+      wireJson({
+        viewer: { login: "mallory", role: "owner" },
+        apps: [
+          { github_app_id: 9402, bot_id: "bot-2", github_name: "Second App", github_slug: "second-app" },
+          { github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" },
+        ],
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 9401,
+          platform_app: { slug: "acme-inspector", installed: true },
+        },
+        shared_bots: [],
+      });
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsPayload();
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      return wireJson({});
+    });
+    const switchTo = async (path: string): Promise<void> => {
+      view.win.history.pushState(null, "", path);
+      await view.rerender(createElement(TargetsPage, { boot }));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    };
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      expect(view.dialog()?.querySelector('[role="combobox"]')).toBeNull();
+
+      await switchTo("/dashboard/beta/repos");
+      expect(view.dialog()?.querySelector('[role="combobox"]')).not.toBeNull();
+
+      await switchTo("/dashboard/acme/repos");
+      expect(view.dialog()?.querySelector('[role="combobox"]')).toBeNull();
     } finally {
       await view.unmount();
     }

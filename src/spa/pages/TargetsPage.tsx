@@ -434,10 +434,13 @@ export function AddRepositoryDialogBody({
   const selectedApp = apps.find((app) => String(app.app_id) === appId) ?? null;
   const fixedApp = apps.find((app) => app.app_id === defaultAppId) ?? null;
   const installed = installations.state === "ok" && installations.installations.length > 0;
-  // S3 (no platform App) or S2 (not installed here): nothing the dialog could
-  // submit would pass the server rule, so it explains the block instead.
-  const platformBlocked = locked && (platformApp === null || !platformApp.installed);
+  // S3 (no platform App, or one with no install destination) or S2 (not
+  // installed here): nothing the dialog could submit would pass the server
+  // rule, so it explains the block instead. An install prompt always carries a
+  // destination, so a slugless App is never S2.
   const platformInstallHref = appInstallHref(platformApp?.slug ?? null);
+  const platformUnavailable = platformApp === null || platformInstallHref === null;
+  const platformBlocked = locked && (platformUnavailable || !platformApp.installed);
   const confirmDisabled =
     platformBlocked ||
     apps.length === 0 ||
@@ -459,7 +462,7 @@ export function AddRepositoryDialogBody({
           <p className="text-sm text-muted-foreground">
             {t(
               locale,
-              platformApp === null
+              platformUnavailable
                 ? "targets.addDialog.platformUnavailable"
                 : "targets.addDialog.platformInstallRequired",
             )}
@@ -877,12 +880,13 @@ function canManageHere(boot: SpaBoot): boolean {
   return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
 }
 /**
- * Free-ness for the add dialog: the addressed membership row's plan id through
- * the predicate the server uses. No row means no plan knowledge — the dialog
+ * Free-ness for the add dialog, read from the workspace the PATH addresses —
+ * the same `apiBase` source the reads use, so a `pushState` switch re-evaluates
+ * it without a reload. No membership row means no plan knowledge: the dialog
  * keeps its selector and the server refusal is what holds the rule.
  */
-function isFreeWorkspaceHere(boot: SpaBoot): boolean {
-  const ref = boot.workspaceRef;
+function isFreeWorkspaceHere(boot: SpaBoot, base: string): boolean {
+  const ref = base === "/dashboard" ? null : base.slice("/dashboard/".length);
   const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
   return membership !== undefined && isFreeTierPlan(membership.planId);
 }
@@ -972,7 +976,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           defaultApp={defaultApp}
           // An absent block means this read knows no platform fact; the POST is
           // still refused, so the dialog is left exactly as it was.
-          locked={defaultApp !== null && isFreeWorkspaceHere(boot)}
+          locked={defaultApp !== null && isFreeWorkspaceHere(boot, base)}
           existingRepoIds={existingRepoIds}
           onAdded={() => void load({ background: true })}
         />

@@ -1011,6 +1011,14 @@ describe("Free add-repository gate (route mapping)", () => {
     expect(await res.json()).toEqual({ error: "platform_app_not_installed" });
   });
 
+  test("Free naming the uninstalled platform App gets the platform verdict, not a 404", async () => {
+    const { env } = await gateWorld({ platform: "not_installed" });
+
+    const res = await postTargets("octocat", env, PLATFORM_APP);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "platform_app_not_installed" });
+  });
+
   test("Free with no platform App at all is refused platform_app_unavailable", async () => {
     const { env } = await gateWorld({ platform: "unavailable" });
 
