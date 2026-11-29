@@ -49,7 +49,12 @@ import {
 import { attachCheckAtAcceptance, createCheckLifecycle } from "../pipeline/checks";
 import { createReviewCommenter } from "../pipeline/comment";
 import { createSecretbox } from "../dashboard/secretbox";
-import { dashboardApp, dashboardMaintenanceGate, dashboardTenantGate } from "../dashboard/index";
+import {
+  dashboardApp,
+  dashboardMaintenanceGate,
+  dashboardTenantGate,
+  installationSetupRoute,
+} from "../dashboard/index";
 import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
@@ -384,6 +389,14 @@ export async function settleRefusedAfterAttach(input: {
 
 app.get("/healthz", (c) => c.json({ ok: true, version: `v${APP_VERSION}` }));
 app.route("/dashboard", dashboardApp);
+/**
+ * The manifest's `setup_url` target: GitHub returns a fresh installation here
+ * with `installation_id`. It sits OUTSIDE `/dashboard/*` on purpose — the
+ * install arrives without a workspace segment in the URL family the tenant
+ * gate classifies, and the route resolves its own workspace from the path.
+ * The maintenance window still closes it, exactly as it closes the dashboard.
+ */
+app.get("/setup/:workspaceId/:appId", dashboardMaintenanceGate, installationSetupRoute);
 app.post("/webhook/:workspaceId/:appId", async (c) => {
   const contentLength = Number(c.req.header("content-length") ?? "0");
   if (contentLength > WEBHOOK_BODY_LIMIT) {

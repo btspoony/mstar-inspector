@@ -170,22 +170,49 @@ export function randomToken(byteLength = 16): string {
 }
 
 /**
- * OAuth CSRF state: HMAC-signed random token. The signed value doubles as
- * both the state cookie value and the `state` authorize param.
+ * The one return path the login leg will honour: this origin's setup route.
+ * It must stay a path (never an authority), so a `//` or a backslash refuses
+ * it, and 512 chars keeps the signed cookie well under a header budget.
  */
-export async function createStateValue(secret: string): Promise<string> {
-  return signValue(randomToken(), secret);
+export function safeReturnPath(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length === 0 || value.length > 512) return null;
+  if (!value.startsWith("/setup/")) return null;
+  if (value.includes("//") || value.includes("\\")) return null;
+  return value;
 }
 
-/** Callback check: state param must equal the cookie value AND verify. */
+/**
+ * OAuth CSRF state: HMAC-signed random token plus the optional post-sign-in
+ * return path, filtered here so the callback never has to trust it again.
+ * The signed value doubles as both the state cookie value and the `state`
+ * authorize param.
+ */
+export async function createStateValue(secret: string, returnTo?: string | null): Promise<string> {
+  const accepted = safeReturnPath(returnTo);
+  return signValue(JSON.stringify({ nonce: randomToken(), returnTo: accepted }), secret);
+}
+
+/**
+ * Callback check: state param must equal the cookie value AND verify.
+ * Answers the carried return path (`null` when the flow asked for none) or
+ * null when the state itself is unacceptable.
+ */
 export async function verifyStateValue(
   cookieValue: string | undefined,
   stateParam: string | null | undefined,
   secret: string,
-): Promise<boolean> {
-  if (!cookieValue || !stateParam) return false;
-  if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(stateParam))) return false;
-  return (await verifyValue(cookieValue, secret)) !== null;
+): Promise<{ returnTo: string | null } | null> {
+  if (!cookieValue || !stateParam) return null;
+  if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(stateParam))) return null;
+  const raw = await verifyValue(cookieValue, secret);
+  if (raw === null) return null;
+  try {
+    const payload = JSON.parse(raw) as { returnTo?: unknown };
+    return { returnTo: safeReturnPath(typeof payload.returnTo === "string" ? payload.returnTo : null) };
+  } catch {
+    return null;
+  }
 }
 
 

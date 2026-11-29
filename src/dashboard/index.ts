@@ -25,6 +25,7 @@ import {
   expireCookie,
   randomToken,
   readSessionValue,
+  safeReturnPath,
   serializeCookie,
   signValue,
   timingSafeEqual,
@@ -886,12 +887,33 @@ function isOperatorReadPath(path: string, method: string): boolean {
   );
 }
 
+/**
+ * The login leg's return path: the `return_to` query when present, else the
+ * same-origin `/dashboard/login` URL in the Referer — a browser form POST
+ * drops the query, and the setup route bounces here with the return preserved.
+ */
+function loginReturnTo(c: DashboardContext): string | null {
+  const asked = c.req.query("return_to");
+  if (asked !== undefined) return safeReturnPath(asked);
+  const referer = c.req.header("Referer");
+  if (!referer) return null;
+  try {
+    const url = new URL(referer);
+    if (url.origin !== new URL(c.req.url).origin) return null;
+    if (url.pathname !== "/dashboard/login") return null;
+    return safeReturnPath(url.searchParams.get("return_to"));
+  } catch {
+    return null;
+  }
+}
+
 async function startOAuthLogin(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const returnTo = loginReturnTo(c);
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
-  if (session) return c.redirect(await signedInLanding(c.env, session.login), 302);
-  const state = await createStateValue(secrets.sessionSecret);
+  if (session) return c.redirect(returnTo ?? (await signedInLanding(c.env, session.login)), 302);
+  const state = await createStateValue(secrets.sessionSecret, returnTo);
   c.header("Set-Cookie", serializeCookie(OAUTH_STATE_COOKIE, state, OAUTH_STATE_MAX_AGE_SEC));
   const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/callback`;
   return c.redirect(buildAuthorizeUrl(secrets.clientId, callbackUri, state), 302);
@@ -908,12 +930,12 @@ dashboardApp.get("/oauth/callback", async (c) => {
     return completeInstallationBind(c, secrets, bindCookie);
   }
   c.header("Set-Cookie", expireCookie(OAUTH_STATE_COOKIE));
-  const stateOk = await verifyStateValue(
+  const state = await verifyStateValue(
     getCookie(c, OAUTH_STATE_COOKIE),
     c.req.query("state"),
     secrets.sessionSecret,
   );
-  if (!stateOk) {
+  if (state === null) {
     logOAuthFailure("state_verify", "state_mismatch");
     return c.html(errorPage(t(requestLocale(c), "common.oauth.stateInvalid"), requestLocale(c)), 400);
   }
@@ -959,7 +981,7 @@ dashboardApp.get("/oauth/callback", async (c) => {
   c.header("Set-Cookie", serializeCookie(SESSION_COOKIE, session, SESSION_MAX_AGE_SEC), {
     append: true,
   });
-  const landing = await signedInLanding(c.env, user.login);
+  const landing = state.returnTo ?? (await signedInLanding(c.env, user.login));
   if (emptyInstance && decision.created) {
     c.header(
       "Set-Cookie",
@@ -5021,6 +5043,12 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   return c.json({ chain: await appChainRead(member.db, app.id, member.scope.workspaceId) });
 };
 
+/**
+ * The installation's own state, read at the callback. The App-level admission
+ * is the caller's lookup: the POST route reads a shared App, the setup route
+ * and the callback read a claimable one (owner or shared), so what is left
+ * here is whether THIS installation may still be claimed.
+ */
 async function bindAdmission(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppTenantRow, "id">,
@@ -5033,10 +5061,92 @@ async function bindAdmission(
   if (binding === null || binding.removed_at !== null) return { kind: "unknown_installation" };
   if (binding.bound_workspace_id === workspaceId) return { kind: "bound" };
   if (binding.bound_workspace_id !== null) return { kind: "bound_elsewhere" };
-  const pending = await apps.listPendingInstallations(app.id, true);
-  return pending.some((row) => row.installation_id === installationId)
-    ? { kind: "pending" }
-    : { kind: "unknown_installation" };
+  return { kind: "pending" };
+}
+
+/**
+ * Mint the step-up state both claim starts hand GitHub: the POST bind route
+ * and the setup route. One shape, one landing, so the callback verifies a
+ * single payload. Sets the bind cookie and answers the authorize URL.
+ */
+async function mintBindState(
+  c: DashboardContext,
+  secrets: NonNullable<ReturnType<typeof dashboardSecrets>>,
+  input: {
+    login: string;
+    workspaceId: string;
+    workspaceRef: string;
+    app: Pick<GithubAppTenantRow, "id" | "github_app_id">;
+    installationId: number;
+  },
+): Promise<{ authorizeUrl: string }> {
+  const payload: BindStatePayload = {
+    kind: BIND_STATE_KIND,
+    nonce: randomToken(),
+    login: input.login,
+    workspaceId: input.workspaceId,
+    botId: input.app.id,
+    githubAppId: input.app.github_app_id,
+    installationId: input.installationId,
+    returnTo: `/dashboard/${encodeURIComponent(input.workspaceRef)}/apps/${input.app.github_app_id}?from=installed`,
+    exp: Math.floor(Date.now() / 1000) + BIND_STATE_MAX_AGE_SEC,
+  };
+  const state = await signValue(JSON.stringify(payload), secrets.sessionSecret);
+  c.header("Set-Cookie", serializeCookie(BIND_STATE_COOKIE, state, BIND_STATE_MAX_AGE_SEC));
+  const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/callback`;
+  return { authorizeUrl: buildAuthorizeUrl(secrets.clientId, callbackUri, state, BIND_OAUTH_SCOPE) };
+}
+
+/**
+ * The manifest's `setup_url`: GitHub returns a fresh installation here with
+ * the untrusted `installation_id`. The route decides, then hands the claim to
+ * the existing bind step-up — it writes nothing itself, so every refusal
+ * leaves the installations table untouched and `completeInstallationBind`
+ * stays the only writer.
+ */
+export async function installationSetupRoute(c: DashboardContext): Promise<Response> {
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const locale = requestLocale(c);
+  const installationId = Number(c.req.query("installation_id") ?? "");
+  if (!Number.isSafeInteger(installationId) || installationId <= 0) {
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 400);
+  }
+  const db = dashboardD1(c.env);
+  if (!db) return c.text("dashboard storage is not configured", 500);
+  // The manifest writes `{origin}/setup/{workspaceId}/{appId}` with the row id
+  // minted before GitHub created the App, so the segment is that id (never the
+  // numeric one). The numeric id comes from the row and the claimable read is
+  // the admission; an unreadable or unclaimable App answers the same 404.
+  const workspaceId = c.req.param("workspaceId") ?? "";
+  const appPath = c.req.param("appId") ?? "";
+  const apps = createReviewBotsStore(db);
+  const row = await apps.getAppById(appPath);
+  const app = row === null ? null : await apps.getClaimableAppById(row.id, row.github_app_id, workspaceId);
+  if (app === null) return c.html(notFoundPage(locale), 404);
+  const setupPath = `/setup/${workspaceId}/${appPath}?installation_id=${installationId}`;
+  const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
+  if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(setupPath)}`, 302);
+  const access = await getWorkspaceAccessById(db, workspaceId, session.login);
+  if (access === null || access.user === null) return c.html(notFoundPage(locale), 404);
+  if (!canManageRole(access.role)) return c.html(forbiddenPage(session.login, locale), 403);
+  const admission = await bindAdmission(apps, app, installationId, workspaceId);
+  const appDetail = `/dashboard/${encodeURIComponent(workspaceId)}/apps/${app.github_app_id}?from=installed`;
+  if (admission.kind === "bound") return c.redirect(appDetail, 302);
+  if (admission.kind === "bound_elsewhere") {
+    return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
+  }
+  if (admission.kind !== "pending") {
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+  }
+  const { authorizeUrl } = await mintBindState(c, secrets, {
+    login: session.login,
+    workspaceId,
+    workspaceRef: workspaceId,
+    app,
+    installationId,
+  });
+  return c.redirect(authorizeUrl, 302);
 }
 
 const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> => {
@@ -5061,26 +5171,14 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   const secrets = dashboardSecrets(c.env);
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
   const workspaceRef = c.req.param("workspaceRef") ?? member.scope.workspaceId;
-  const payload: BindStatePayload = {
-    kind: BIND_STATE_KIND,
-    nonce: randomToken(),
+  const { authorizeUrl } = await mintBindState(c, secrets, {
     login: member.session.login,
     workspaceId: member.scope.workspaceId,
-    botId: app.id,
-    githubAppId: app.github_app_id,
+    workspaceRef,
+    app,
     installationId,
-    returnTo: `/dashboard/${encodeURIComponent(workspaceRef)}/apps/${app.github_app_id}?from=installed`,
-    exp: Math.floor(Date.now() / 1000) + BIND_STATE_MAX_AGE_SEC,
-  };
-  const state = await signValue(JSON.stringify(payload), secrets.sessionSecret);
-  c.header("Set-Cookie", serializeCookie(BIND_STATE_COOKIE, state, BIND_STATE_MAX_AGE_SEC));
-  const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/callback`;
-  return c.json({
-    botId: app.id,
-    installationId,
-    bound: false,
-    authorize_url: buildAuthorizeUrl(secrets.clientId, callbackUri, state, BIND_OAUTH_SCOPE),
   });
+  return c.json({ botId: app.id, installationId, bound: false, authorize_url: authorizeUrl });
 };
 
 async function completeInstallationBind(
@@ -5119,8 +5217,8 @@ async function completeInstallationBind(
   };
   if ((await manager()) === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   const apps = createReviewBotsStore(db);
-  const app = await apps.getLiveSharedAppById(state.botId);
-  if (app === null || app.github_app_id !== state.githubAppId) {
+  const app = await apps.getClaimableAppById(state.botId, state.githubAppId, state.workspaceId);
+  if (app === null) {
     return fail("common.oauth.bindUnavailable", 404, "unknown_app");
   }
   const admission = await bindAdmission(apps, app, state.installationId, state.workspaceId);

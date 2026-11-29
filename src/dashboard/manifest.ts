@@ -72,6 +72,7 @@ export type ManifestPayload = {
   url: string;
   hook_attributes: { url: string };
   redirect_url: string;
+  setup_url: string;
   public: false;
   default_events: ["pull_request", "issue_comment", "check_run"];
   default_permissions: {
@@ -105,7 +106,9 @@ export function buildAppName(login: string): string {
  * form-action query instead (GitHub echoes it back next to `code`). B5: the
  * webhook is the App's OWN route `{origin}/webhook/{workspaceId}/{appId}` —
  * both ids exist before GitHub creates the App, so the hook URL needs no
- * GitHub fact and survives a rename.
+ * GitHub fact and survives a rename. `setup_url` is where GitHub returns a
+ * fresh installation (with `installation_id`), so the installing workspace
+ * claims it without hunting for a bind button.
  */
 export function buildManifest(
   origin: string,
@@ -118,6 +121,7 @@ export function buildManifest(
     url: origin,
     hook_attributes: { url: `${origin}/webhook/${workspaceId}/${appId}` },
     redirect_url: `${origin}/dashboard/manifest/callback`,
+    setup_url: `${origin}/setup/${workspaceId}/${appId}`,
     public: false,
     default_events: ["pull_request", "issue_comment", "check_run"],
     default_permissions: {
