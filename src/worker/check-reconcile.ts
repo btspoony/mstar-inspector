@@ -663,9 +663,6 @@ async function reconcileCheckAttempt(
   }
   const gate = gateRead.kind === "read" ? gateRead.value : null;
   const review = reviewRead.kind === "read" ? reviewRead.value : null;
-  // The recovery lane holds no job payload: the executing Bot's id comes off
-  // the row `begin` stamped, so its first freeze and proof correction compose
-  // the SAME line the foreground would have.
   const executor = proof === null ? undefined : await readCheckExecutor(db, scope, owned.executorBotId);
   const conclusion = terminalConclusion(owned, proof, gate, review, executor);
   let authorizedReplacement = false;
@@ -862,22 +859,7 @@ async function reconcileCheckAttempt(
       }
       return;
     }
-    // A conclusion-only match is NOT delivery: the run carries the right
-    // conclusion but no — or different — approved text, so this handoff's
-    // wording never reached the user.
-    //
-    // An ALREADY-CONCLUDED run is nevertheless never rewritten (plan global
-    // constraint: "a Check that already has a conclusion is left alone"). The
-    // new persisted-launch selection can reach rows whose run another lane
-    // concluded, and re-updating a finished run is a write this lane may not
-    // make. The honest local end is the attempt ladder with the fact recorded;
-    // the §7.9a CORRECTION path is the one exception — there the concluded run
-    // carries this row's OWN unconfirmed record and the proof's conclusion must
-    // reach it.
     if (!isCorrection) {
-      // A terminal update this lane already dispatched is READ BACK, never re-sent
-      // and never charged while its reply may still arrive: the concluded run keeps
-      // its own text, and the row waits without spending an attempt.
       if ((await readTerminalDispatch(db, attemptId)) !== null && beforeDeadline) {
         await releaseCheckClaim(db, attemptId, lease, now());
         log.info(
@@ -893,7 +875,6 @@ async function reconcileCheckAttempt(
       );
       return;
     }
-    // The correction's own text: fall through and send the frozen intent to THAT run.
   }
 
   if ((await readTerminalDispatch(db, attemptId)) !== null) {

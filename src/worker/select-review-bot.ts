@@ -14,10 +14,8 @@ import { sumMonthlyRp } from "../store/usage-store";
 export type ChainBot = {
   botId: string;
   position: number;
-  /** The bot's owner workspace; equal to the consuming workspace for an own bot. */
   workspaceId: string;
   scope: BotScope;
-  /** The bot's default ceiling, or NULL for none. An override may replace it. */
   monthlyRp: number | null;
 };
 
@@ -34,14 +32,15 @@ export type RelayOutcome =
   | { kind: "selected"; botId: string }
   | { kind: "refused"; refusal: RelayRefusal };
 
-/** Everything the walk needs that is not a chain row. */
+/**
+ * Everything the walk needs that is not a chain row. `now` is one instant for
+ * the whole walk, and `level` arrives already resolved by the caller.
+ */
 export type RelayInput = {
   db: DashboardD1;
   mode: "saas" | "self-hosted";
   target: ReviewTargetRow;
-  /** The INSTANT the delivery is being admitted — one value for the whole walk. */
   now: Date;
-  /** The review level's weight, resolved once by the caller. */
   level: "quick" | "default" | "deep";
 };
 
@@ -62,6 +61,7 @@ export async function readChain(
   const res = await db
     // shortcut: tenant-bypass — the chain statement scopes by the install's own
     // (app, workspace) key; the projection carries no tenant-visible name.
+    // upgrade: tenant-filter it once a caller reads the chain without naming its workspace.
     .prepare(CHAIN_SQL)
     .bind(appId, workspaceId)
     .all<{ bot_id: string; position: number; workspace_id: string; scope: BotScope; monthly_rp: number | null }>();
@@ -88,6 +88,7 @@ export async function readBotCeiling(
   const row = await db
     // shortcut: tenant-bypass — addressed by the bot's own id; the projection is
     // one price column, no identity or ownership.
+    // upgrade: tenant-filter it once this price is read outside the consuming workspace's walk.
     .prepare(`SELECT monthly_rp AS monthlyRp FROM review_bots WHERE id = ?1 AND deleted_at IS NULL`)
     .bind(botId)
     .first<{ monthlyRp: number | null }>();
@@ -119,26 +120,13 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
   let botBlocked: string | null = null;
 
   for (const bot of chain) {
-    // A bot the owner stopped sharing is skipped BEFORE any read, own or not:
-    // the chain row stays mounted as unavailable (D29), and neither the plan
-    // allowance nor the bot's own ceiling may spend a query on it.
     if (bot.scope !== "shared" && bot.workspaceId !== target.workspace_id) {
-      // Not shared and not ours: the owner stopped sharing. Skip, never refuse.
       continue;
     }
     if (bot.workspaceId === target.workspace_id) {
-      // ZERO quota reads from here to the return: an own bot is admitted by
-      // ownership alone (D15). Its stored price is enforced at the CHARGE
-      // (`chargeUsage` refuses an out-of-domain multiplier for every path), so
-      // selection here needs no read and cannot admit an unpriceable charge.
       return { kind: "selected", botId: bot.botId };
     }
     if (mode === "self-hosted") {
-      // Self-hosted has no plan and no quota: the plan is unlimited by
-      // definition, so a shared bot is selected without touching a profile or a
-      // ceiling. Resolving one there would refuse on an absent profile row for a
-      // deployment that never needed quota at all. The price domain is enforced
-      // at the charge for this path too.
       return { kind: "selected", botId: bot.botId };
     }
 
@@ -150,25 +138,17 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
       botScope: "shared",
     });
     if (!capability.ok && capability.refusal.kind === "shared-bot") {
-      // The plan does not INCLUDE a shared bot: a capability fact, never a
-      // quota one, so it maps to `shared-bot-not-included` (D30 rule 3).
       capabilityBlocked = true;
       continue;
     }
 
     const month = quotaMonth(now);
     const profile = await resolveWorkspaceQuotaProfile(db, target.workspace_id, month.month, now.toISOString());
-    // The consumer's price: this walk reaches it only for a SHARED bot, whose
-    // owner is another workspace, so `readBotMultiplier` answers the stored
-    // factor. The own-bot fast path above is the ×1 case and reads no price.
     const multiplier = await readBotMultiplier(db, bot.botId, target.workspace_id);
     if (multiplier === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
     const cost = rpFor(level, multiplier, profile);
-    // An unrepresentable price is refused, never metered: the writers bound both
-    // factors, so only a row from elsewhere reaches this.
     if (cost === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
 
-    // Plan month: SHARED RP ONLY — an own bot's spend never counts here.
     const sharedUsed = await sharedMonthlyRp(db, target.workspace_id, month);
     const planMonth = await checkEntitlement({
       db,
@@ -184,7 +164,6 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
       continue;
     }
 
-    // This bot's month, for THIS workspace.
     const ceiling = await readBotCeiling(db, bot.botId, target.workspace_id);
     const botUsed = await sumMonthlyRp(db, target.workspace_id, month.startIso, month.endIso, bot.botId);
     if (ceiling !== null && botUsed + cost > ceiling) {
@@ -195,15 +174,12 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
     return { kind: "selected", botId: bot.botId };
   }
 
-  // One refusal, in the order the product round fixed (D30): a plan month that
-  // blocked any shared bot outranks a per-bot ceiling.
   if (planBlocked) return { kind: "refused", refusal: { kind: "quota-plan" } };
   if (botBlocked !== null) return { kind: "refused", refusal: { kind: "quota-bot", botId: botBlocked } };
   if (capabilityBlocked) return { kind: "refused", refusal: { kind: "shared-bot-not-included" } };
   return { kind: "refused", refusal: { kind: "no-review-bot" } };
 }
 
-/** The month's SHARED RP for one workspace — the plan month's own sum. */
 async function sharedMonthlyRp(
   db: DashboardD1,
   workspaceId: string,

@@ -189,7 +189,6 @@ export type TargetReviewConfig = {
   checkMinScore?: number;
   checkPassVerdicts?: readonly PrVerdict[];
   reviewDrafts?: boolean;
-  /** Written in the same UPDATE as `follow`, so detaching is atomic. */
   reviewEnabled?: boolean;
   follow?: 0 | 1;
 };

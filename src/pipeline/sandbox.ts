@@ -296,8 +296,6 @@ export class SandboxV1 extends DurableObject {
           const written = await this.writeMarker(container, marker, markerOpts, deadlineEpochMs);
           if (!written) return { kind: "unavailable" };
         }
-        // The write is proved by reading it back, so `provisioned` never means
-        // "I sent a write": it means the slot carries this attempt's bytes.
         const confirmed = await this.readMarker(container, deadlineEpochMs);
         if (confirmed.kind !== "bytes" || confirmed.text !== marker) {
           return { kind: "unavailable" };
@@ -393,11 +391,6 @@ export class SandboxV1 extends DurableObject {
     });
   }
 
-  /**
-   * `destroyed` and `stopped` both fence the slot; `stopped` is the platform
-   * having ended the incarnation already, which the caller's retention proof
-   * makes equivalent to destroying it. `unknown` destroys nothing.
-   */
   async destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome> {
     if (!isRetentionProof(retention)) return "unknown";
     return this.exclusive(async () => {
@@ -427,12 +420,6 @@ export class SandboxV1 extends DurableObject {
     this.revoked = true;
   }
 
-  /**
-   * The marker's verdict on one sampled running slot. `absent` (the file is not
-   * there) and `unreadable` (the read gave no verdict inside the deadline) are
-   * different observations and stay apart: only the first can be repaired by
-   * writing the marker.
-   */
   private async readMarker(
     container: Container,
     deadlineEpochMs: number,
@@ -450,7 +437,6 @@ export class SandboxV1 extends DurableObject {
     }
   }
 
-  /** Write the marker; `false` when it did not land or did not answer in time. */
   private async writeMarker(
     container: Container,
     marker: string,
@@ -555,8 +541,6 @@ export class SandboxV1 extends DurableObject {
     }
     const output =
       deadlineMs === undefined ? await drained : await boundedAwait(drained, deadlineMs + KILL_GRACE_MS);
-    // The command demonstrably ran (it was opened); the reply missed the timer.
-    // Its output may already be durable on the slot, so this is a lost reply.
     if (output === AWAIT_EXPIRED) {
       return {
         kind: "reply-lost",

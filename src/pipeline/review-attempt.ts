@@ -9,8 +9,6 @@ import {
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "../dashboard/app-config-store";
-// The credential encryption leaf (AES-256-GCM envelope): the paid session's
-// exact gate set is sealed at rest, never stored in the clear.
 import { createSecretbox } from "../dashboard/secretbox";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
@@ -1048,11 +1046,6 @@ export type ReviewAttemptProgress = {
   secretValues: string[];
   runnerStartedAt: number | undefined;
   runnerReturned: boolean;
-  /**
-   * The runner's last traced stage, read from its stderr the moment it returned.
-   * It rides the progress object so a throw raised AFTER the runner (a lost
-   * document read, a nonzero exit) still hands the stage to the caller's record.
-   */
   lastStage?: string;
 };
 
@@ -1099,11 +1092,6 @@ export class BudgetExhaustedError extends Error {
   constructor(
     readonly outcome: BudgetExhaustedOutcome,
     message: string,
-    /**
-     * The runner's last traced stage, when its stderr was readable at this
-     * point. Data next to `message`, never parsed back out of it: settlement
-     * logs it as `last_stage` so an operator sees where the budget ran out.
-     */
     readonly lastStage?: string,
   ) {
     super(message);
@@ -1186,8 +1174,6 @@ async function boundedRead(
   try {
     read = await sandbox.runMarked(marker, command, { timeout: timeoutMs });
   } catch (err) {
-    // Same contract as the boundary itself: sanitize against this call's own
-    // command, reserve the elapsed suffix, and never echo what cannot be proven.
     read = { kind: "reply-lost", cause: execCause(err, openedAtMs, execSensitiveValues(command)) };
   }
   if (read.kind !== "ran") {
@@ -1394,9 +1380,6 @@ async function readTokenUsage(
       true,
     );
   } catch (err) {
-    // Usage is never a gate on review correctness: a transport fault on this
-    // read alone cannot discard a valid paid result — log it once and record
-    // nothing, unlike the proof readers whose faults must stay fatal.
     log.warn(
       { ...fields, token_usage: "read-failed", error: err instanceof Error ? err.message : String(err) },
       "token-usage document read faulted — left unrecorded",
@@ -1585,8 +1568,8 @@ function buildRunnerEnv(appCfg: RunnerAppConfig): Record<string, string> {
 }
 
 /**
- * safety: Build the runner's credential transport: the versioned stdin payload
- * (packages/shared/src/credential-payload) plus the exact key VALUES it carries — the
+ * Build the runner's credential transport: the versioned stdin payload
+ * (packages/shared/src/credential-payload.ts) plus the exact key VALUES it carries — the
  * SEC-01 exact-redaction list. ONE resolution serves both, so the recorded
  * secret list can never drift from the keys the session actually saw.
  *
@@ -1680,7 +1663,6 @@ function sessionSecretValues(runnerEnv: Record<string, string>, keyValues: reado
 /** Characters of an exec's stderr tail carried by its failure message. */
 export const STDERR_TAIL_MAX = 600;
 
-/** Bound on a stage name — the runner's vocabulary is short words, never a payload. */
 const STAGE_NAME_MAX_CHARS = 60;
 
 /**
@@ -1711,8 +1693,6 @@ export function lastRunnerStage(stderr: string, secretValues: readonly string[] 
     try {
       parsed = JSON.parse(line);
     } catch {
-      // A stage trace split across lines (or interleaved with other output) is
-      // not this event; an earlier complete one still stands.
       continue;
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
@@ -1766,11 +1746,6 @@ function toBase64Utf8(text: string): string {
   return btoa(binary);
 }
 
-/**
- * The cause suffix a lost reply's message carries. The boundary hands back
- * bounded evidence (error name, message, elapsed time) or nothing; this never
- * invents text, so an older outcome keeps its exact wording.
- */
 function lostReplyCause(read: { kind: string; cause?: string }): string {
   return read.cause === undefined ? "" : ` — ${read.cause}`;
 }
@@ -1791,9 +1766,6 @@ async function markedCommand(
   try {
     return await sandbox.runMarked(marker, command, opts);
   } catch (err) {
-    // An RPC that never answered is an issued exec with no reply. The cause gets
-    // the boundary's own sanitize+bound policy, so a rejection cannot smuggle an
-    // unbounded or command-bearing message past it.
     return { kind: "reply-lost", cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)) };
   }
 }
@@ -1884,8 +1856,6 @@ async function runPaidCommand(
         `the attempt container was lost after its launch was claimed (${read.kind}) — the paid exec was never sent`,
       );
     case "reply-lost":
-      // The cause rides the message AND its own field: the message is what an
-      // operator reads on the PR page, the field is what a log query filters.
       log.warn(
         read.cause === undefined
           ? { ...fields }
@@ -1902,7 +1872,6 @@ async function runPaidCommand(
   }
 }
 
-/** Unreachable by construction: the compiler proves every outcome is handled. */
 function noMarkedOutcome(outcome: never): never {
   throw new Error(`review sandbox: unhandled marked outcome ${JSON.stringify(outcome)}`);
 }
@@ -2085,8 +2054,6 @@ export async function prepareReviewAttempt(input: {
     );
   }
   if (provisioned.kind === "misconfigured") {
-    // A missing image is setup, not weather: retrying re-reads the same absent
-    // binding forever, so it settles as a terminal configuration fault.
     throw new ConfigUnresolvedError(
       `attempt ${attemptId}: no container image is bound for its slot — nothing was started`,
     );
@@ -2141,7 +2108,6 @@ export async function prepareReviewAttempt(input: {
  */
 export async function runReviewAttempt(input: {
   deps: { log: AttemptLog; env: { DB: D1Like; DASHBOARD_ENCRYPTION_KEY?: string } };
-  /** The absolute instant the exec is killed at (`anchorRunnerBudget`'s end). */
   deadlineMs: number;
   sandbox: ReviewSandbox;
   headSha: string;
@@ -2157,7 +2123,6 @@ export async function runReviewAttempt(input: {
   prContext: PrContext | undefined;
   runnerAnchor: RunnerBudgetAnchor;
   observedChangedLines: number | null;
-  /** The resolved seat count the runner partitions into; absent = `REVIEW_SEATS[level]`. */
   seats?: number;
   progress: ReviewAttemptProgress;
   attemptId: string;
@@ -2198,8 +2163,6 @@ export async function runReviewAttempt(input: {
   try {
     entry = launchVerdict(await readReviewLaunch(deps.env.DB, attemptId));
   } catch (err) {
-    // An already-classified unknown (an undecodable persisted result) keeps its
-    // own code: a fresh read fault must not overwrite a fact this row already proves.
     if (err instanceof AttemptUnknownError) throw err;
     const detail = redactExactSecrets(
       redactSecrets(err instanceof Error ? err.message : String(err)),
@@ -2245,9 +2208,6 @@ export async function runReviewAttempt(input: {
     default:
       return noLaunchState(entry);
   }
-  // The run-scoped nonce the runner stamps its usage document with: minted
-  // here, transported on the runner input, and checked on read-back, so an
-  // old document that survived a failed clear is provably not this run's.
   const tokenUsageNonce = crypto.randomUUID();
   const runnerInput = {
     worktreePath: CLONE_DIR,
@@ -2304,21 +2264,11 @@ export async function runReviewAttempt(input: {
   const runnerEnv = buildRunnerEnv(appCfg);
   const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders);
   progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
-  // SEC-01 resume (I-000685): the exact set this exec is about to hand the model
-  // — the provider keys it transports plus the installation token it minted — is
-  // sealed HERE, BEFORE the exec: an encryption failure is a PRE-SPEND failure of
-  // the paid step (nothing paid, nothing persisted). The ciphertext then rides the
-  // POST-SPEND statement that records the result, so a persisted row and its seal
-  // are durable together and neither can exist without the other.
   const gateSecretsEnc = await sealGateSecrets(
     deps.env.DASHBOARD_ENCRYPTION_KEY,
     attemptId,
     progress.secretValues,
   );
-  // §7.8: with a recheck input the runner gains `--recheck-out` — the seat
-  // writes its validated document to the audited fixed path before the
-  // envelope reaches stdout. `--report-out` rides whenever the report seat
-  // has context to work with.
   const runnerCmd = runnerCommand(
     RUNNER_PATH,
     level,
@@ -2337,8 +2287,6 @@ export async function runReviewAttempt(input: {
   try {
     launch = await claimReviewLaunch(deps.env.DB, attemptId, Date.now());
   } catch (err) {
-    // The claim reads the row back, so the same rule holds: a classified unknown
-    // is not a claim fault.
     if (err instanceof AttemptUnknownError) throw err;
     const detail = redactExactSecrets(
       redactSecrets(err instanceof Error ? err.message : String(err)),
@@ -2401,9 +2349,6 @@ export async function runReviewAttempt(input: {
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {
-      // A proof outcome above the exec proves the paid exec was never issued, so
-      // the row may move to `failed` — the same terminal no-result the deadline
-      // refusal records.
       progress.runnerStartedAt = undefined;
       await recordReviewFailure(deps.env.DB, attemptId, Date.now());
       throw err;
@@ -2417,8 +2362,6 @@ export async function runReviewAttempt(input: {
   }
   progress.runnerReturned = true;
   const runnerElapsedMs = Date.now() - progress.runnerStartedAt;
-  // Where the review stopped, once, for every path below: the runner traces each
-  // stage to stderr and nothing else on this row can say it.
   const lastStage = lastRunnerStage(run.stderr, progress.secretValues);
   progress.lastStage = lastStage;
   if (run.exitCode === 124) {
@@ -2446,9 +2389,6 @@ export async function runReviewAttempt(input: {
     );
   }
   if (run.exitCode !== 0) {
-    // The detail text already names the stage for a reader; the own property
-    // carries it as DATA too, so the failure record and its log field get it
-    // without anything reparsing the sentence.
     const detail = runnerFailureDetail(run, progress.secretValues, lastStage);
     const failure = new Error(detail);
     if (lastStage !== undefined) (failure as Error & { lastStage?: string }).lastStage = lastStage;
@@ -2491,11 +2431,6 @@ export async function runReviewAttempt(input: {
       ? await readReportDoc(sandbox, marker, progress.secretValues, headSha, deps.log, fields)
       : null;
 
-  // The token-usage read rides the applied-model read's billed window —
-  // the same concurrent-window rule as the recheck document+status pair
-  // (GUARD_TIMED_SANDBOX_STEPS). The token-usage document is read only for
-  // a caller that can attribute the spend to the attempt's own target — an
-  // unattributable row is never written.
   const [appliedProvider, tokenUsage] = await Promise.all([
     readAppliedProvider(sandbox, marker, progress.secretValues, deps.log, fields),
     targetId !== undefined && usageWorkspaceId !== undefined

@@ -72,7 +72,6 @@ async function readObservedCause(
   return row?.observation ?? null;
 }
 
-/** Position of the head in the canonical attempt key's flat tuple (`attemptKey`). */
 const ATTEMPT_KEY_HEAD_INDEX = 5;
 
 /**
@@ -169,7 +168,6 @@ export type ReviewRouteLogFields =
   | (ConsumerLogFields & { recheck_replayed?: boolean })
   | {
       event: "review_late_observation_selector_failed" | "review_late_observation_sync_failed";
-      /** The fault's own message — the cause this lane used to swallow. */
       error_cause: string;
       attempt_id?: string;
     };
@@ -454,9 +452,6 @@ async function settleLostReplies(
     return;
   }
   for (const handoff of candidates) {
-    // The fallback sentence is a constant per row shape — the shared constant
-    // is also the PROOF the late-observation sync uses to tell a row this
-    // reconciler wrote from a row any other producer owns.
     const detail =
       handoff.deadlineMs === null ? LOST_REPLY_FALLBACK_ERROR_UNANCHORED : LOST_REPLY_FALLBACK_ERROR;
     // The RELEASE is all this pass owes unconditionally. The record may already
@@ -495,19 +490,10 @@ async function settleLostReplies(
       ...(failure === null
         ? []
         : [
-            // The record FIRST — its own row count is what the revoke below is
-            // gated on (SQL cannot read a later statement's result).
             settlementRecordInsertStatement(env.DB, failure, handoff.attemptId, LAUNCH_STILL_LIVE_SQL),
-            // Immediately after it: only a pass whose insert created the record
-            // retires the row, and the insert's own count is the gate.
             revokeUnsettledLaunchStatement(env.DB, handoff.attemptId, nowMs),
           ]),
-      // The landed fact, in the batch that moves the row: it lands when a record
-      // is durable at this point (our insert above counts) and the row is still
-      // live, so a stop right after this batch never loses it.
       recordLandedEffectStatement(env.DB, handoff.attemptId, "failure-row", LAUNCH_STILL_LIVE_SQL),
-      // The lease ends with the review: the row stops counting against the caps
-      // at once, and it stays so a same-PR successor still owes the stop proof.
       expireInflightStatement(
         env.DB,
         {
@@ -520,8 +506,6 @@ async function settleLostReplies(
         nowMs,
         LAUNCH_STILL_LIVE_SQL,
       ),
-      // The release — only a `launched` row moves, so one pass wins it — and the
-      // settlement start, which closes the batch and reads the release's count.
       recordReviewFailureStatement(env.DB, handoff.attemptId, nowMs),
       beginAttemptSettlementStatement(env.DB, handoff.deliveryKey, nowMs),
     ];
@@ -529,12 +513,8 @@ async function settleLostReplies(
     try {
       moved = await env.DB.batch(statements as D1PreparedStatement[]);
     } catch {
-      // The batch is atomic: nothing moved, the row is untouched and the next pass retries it.
       continue;
     }
-    // The release is the gate (the settlement start closes the batch): a row
-    // another pass terminalized in between gets no settlement effects from this
-    // one.
     if ((moved[moved.length - 2]?.meta.changes ?? 0) !== 1) continue;
     // ...composed, but never gating the release: a lost observation read is not
     // evidence that nothing was observed, so the release above stands, the record
@@ -547,9 +527,6 @@ async function settleLostReplies(
       );
       continue;
     }
-    // The ownership proof is the guarded insert's own row count (statement 0):
-    // zero means the attempt's record already existed (any build's), and only the
-    // creating pass may stamp the head.
     const owned = failure !== null && (moved[0]?.meta.changes ?? 0) === 1;
     const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
     landed.add("failure-row");
@@ -660,7 +637,6 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         nowMs,
       );
     } catch {
-      // Stays selected; the next pass retries it.
     }
   }
   // The lost-reply observation window (I-000694). The live settlement must
@@ -677,17 +653,6 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   // move a live child's stop earlier.
   const lostReply = await getLostReplySettleMs(env.DB);
   await settleLostReplies(env, lostReply.settleMs, nowMs, env.log);
-  // The late observation, once. The settlement composes its row from the
-  // observation it can read at insertion time; a phase that records its cause
-  // afterwards — after the pass settled the attempt — would otherwise leave a
-  // row stating only the fallback. This is the ONE repair: attempt-keyed, in
-  // place. Idempotence is content, never a clock: only the reconciler's own
-  // fallback shape (its code, its sentence, its summary) is selected, a row
-  // already carrying the observation leaves the lane for good, and a row any
-  // other producer wrote is never touched. A fault leaves the row selected
-  // for the next pass — and is LOGGED: a lane that fails every pass while
-  // silently swallowing the reason is invisible, and the sibling lost-reply
-  // catch below is the shape this pass already uses.
   let lateObserved: AttemptHandoff[] = [];
   try {
     lateObserved = await listLateObservedFailures(env.DB, {
@@ -715,8 +680,6 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         message: authorFacingMessage(observed.code, observed),
       });
     } catch (err) {
-      // The row stays selected (content, never a clock), and the fault is
-      // visible: without this line a permanently failing sync is undiagnosable.
       env.log?.info?.(
         {
           event: "review_late_observation_sync_failed",

@@ -43,6 +43,15 @@ reserveMs       = 90 000 (bounded output reads)
                 + 120 000 (Worker tail slack)
                 + terminalizeMs            (live Check terminalize window, 1 000–30 000)
 runnerCutoffMs  = deadlineMs − reserveMs
+The reserve bills the whole post-runner tail; the `queued` → `in_progress`
+promotion and every pre-runner sandbox step (clone, captures, numstat, the input
+write) spend the round's own clock BEFORE the cutoff, so none of them is billed
+twice. The terminalize term is the message's LIVE budget, never the documented
+default: an operator who raises the setting owes the difference out of the
+runner window. Tier maxima are table policy sized INSIDE the cutoff for every
+supported terminalize value — `quick < default < deep <= cap − reserve` over the
+whole `[1 000, 30 000]` range — and the table is a CEILING the derivation
+enforces, not a reservation.
 ```
 
 At the 20-minute default and the 10 000 ms terminalize default the reserve is
@@ -73,6 +82,29 @@ had) and the store's conditional write makes the first writer win, so every
 delivery of that attempt reads the same instant. A row that is still unanchored
 after that write refuses to run.
 
+**Row state beside the payload.** `payload_json` holds the queue payload, which
+is what a recovery re-enqueue sends and what the delivery key hashes, so the
+attempt's observation and the reviewed head are stored under their own keys in
+the same JSON and stripped before a payload is read back — neither may change an
+existing attempt's delivery identity. A stored observation whose code is off the
+failure-code vocabulary reads as nothing observed. The recovery pass composes its
+failure row from the observation — the observed cause is the operator's, the code
+is the throw site's — and falls back to its own deadline sentence only when none
+exists; it attributes the row to the reviewed head, never to the frozen Check
+identity, which admission can pin to an older commit than the checkout landed on.
+
+A failure row written by a lane in words the phase cannot improve on ("publication
+never started …") must stand: a phase arriving after it records no observation. The
+lost-reply lane's own placeholder row is the exception — it exists precisely
+because no observation had arrived, so the late-observation sync rewrites that
+exact shape (its code, one of its two fallback sentences, its summary) in place and
+never touches a row any other producer wrote.
+
+An attempt id is an opaque string, so a predicate that matches the attempt's
+`<attempt>:<stage>` sub-record namespace builds its `LIKE` pattern with `\`, `%`
+and `_` escaped and declares `ESCAPE '\'`; without both, an id containing one of
+those characters would match more than itself.
+
 | Tier | `tierMaxMs` | Guard TTL floor |
 |------|-------------|-------------------|
 | `quick` | 480 000 | 2 292 s |
@@ -85,7 +117,10 @@ The diff size is known before the runner starts because the numstat is already r
 partition. That size allocates the budget within the tier:
 
 - One work unit per textual changed line, with a minimum of one unit per file.
-- The floor is priced per tier by the seats that tier dispatches, never by one model call:
+- The floor is priced per tier by the seats that tier dispatches, never by one model call. No
+  allocation reads it any more: the request is the tier ceiling at every size, and every ceiling
+  already clears its own floor, so the floor survives as the documented lower bound the ceiling
+  must fund — a constant nothing reads is not an invariant:
   `floor(tier) = 60 000 + PR_REVIEW_TIER_BUDGETS[tier].maxSeats × 220 000`, clamped to
   `tierMaxMs`. The 60 000 ms tail mirrors the runner's `PUBLICATION_TAIL_MS`. The 220 000 ms seat
   figure is measured, not a guess: over 30 days of successful reviews (n = 1 361) the round
@@ -224,6 +259,33 @@ assumed away, and three owners cover it in order — each named, none implied:
    sweep interval plus the 5-minute quiet window, and one Check lease for the
    conclusion — not instantly, and not never.
 
+**The settlement record is one guarded insert.** A settlement record is the row
+keyed by the ATTEMPT itself, or — for a build before that key — a row carrying the
+attempt in `track_id`, outside the attempt's `<attempt>:<stage>` sub-record
+namespace, in a stage the settlement writes: a per-round or diagnostic row
+(`usage`, `recheck`, `rate-limit`) is attributed to the attempt but never settles
+it, even when only its `track_id` names the attempt. The insert is guarded by that
+same existence predicate and evaluated inside the write, so existence is a fact of
+the batch — a concurrent settlement cannot slip a record in between the decision
+and the statement. Its `changes` is the only proof that THIS pass created the
+record, and hence the only proof the head-wide claim may rest on; `ON CONFLICT(id)`
+keeps two simultaneous replays harmless. A retry under the SAME attempt id
+therefore adds no second record, while a retry under a NEW attempt id is a
+different attempt and legitimately gets its own.
+
+A REFUSED round's accounting is a separate durability problem, because the round
+sent nothing and may owe a failure row plus its attribution. Its intent is a
+marker row (`review_refusal_pending`) written before any effect, and the presence
+of that marker — not of the duty row whose insert may never have committed — is
+what tells every settlement lane the attempt still owes its round's effects. The
+duty row carries what to write, the failure row and the attribution row carry what
+already landed, and only the failure lane reads them: the publication lane must
+never be blocked by round accounting, because a clean review's accounting is
+best-effort. A row is owed only when the duty says one was SHIPPED; a cancelled
+round, or one that sent nothing, owes the attribution alone. The live settlement
+and the recovery pass share one plan, so neither can discharge an incomplete
+ledger.
+
 **What these tests cannot prove, and must be observed on the platform before
 enabling.** The tests own the database, the clock and the command line; they do
 not own Cloudflare's behaviour. Before the route carries real deliveries:
@@ -233,6 +295,9 @@ not own Cloudflare's behaviour. Before the route carries real deliveries:
   not re-run);
 - `step.do` **retries** honour the declared `retries.limit` (claim 2's transient
   case is a model of that policy, not the platform's implementation);
+- a thrown error that crossed a step boundary or a retry is rebuilt without its
+  prototype, so settlement reads a throw's facts as plain data, never through
+  `instanceof`;
 - `Workflow.get(id).status()` **rejects** for an id that has no instance
   (claim 5's proof reads that answer; if it synthesizes a status, the probe
   confirms nothing);
@@ -265,7 +330,10 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
   successors, unconfirmed handoffs and orphaned comment claims.
 - `src/workflow/review.ts` — the five durable phases, the settlement step and the successor step.
 - `src/store/inflight-store.ts` — the guard row; an expired row whose paid state is unknown holds the
-  PR and its capacity until a fact says the paid process stopped.
+  PR and its capacity until a fact says the paid process stopped. A FAILED attempt is the exception:
+  its outcome is terminal and the release that wrote it also shortened the lease, so the row stops
+  counting toward the caps while the row itself STAYS — a same-PR successor must still prove the
+  container's stop before it takes the PR.
 - `src/pipeline/review-attempt-execution.ts` — derives each phase's windows from that instant and
   writes it as the Check row's `execution_deadline_ms`; writes the moved-head successor intent before
   it terminalizes the old Check; marks a settlement complete only at its own end.

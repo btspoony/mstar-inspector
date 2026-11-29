@@ -10,9 +10,9 @@
  * in plain words. It never names our mechanism (the sandbox, its markers, our
  * class names, our millisecond arithmetic): the mechanism stays in the row's
  * `error` detail, which the UI only shows inside the collapsed block.
+ *
+ * The list below is closed: adding one is a deliberate act.
  */
-
-/** The closed set of operator-facing failure codes. Adding one is a deliberate act. */
 export const FAILURE_CODES = [
   "review.config.unresolved",
   "review.container.unavailable",

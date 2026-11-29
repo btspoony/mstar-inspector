@@ -37,7 +37,6 @@
  */
 import type { D1Like } from "../store/types";
 
-/** The report's stated window: complete attempts admitted in the last 30 days. */
 export const DURATION_REPORT_WINDOW_DAYS = 30;
 
 const DAY_MS = 86_400_000;

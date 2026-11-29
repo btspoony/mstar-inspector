@@ -146,6 +146,8 @@ export async function readBotMultiplier(
   const row = await db
     // shortcut: tenant-bypass — addressed by the bot's own id, and the
     // projection is that single price column: no identity, no ownership.
+    // upgrade: collapse this read and the ownership probe below into one
+    // workspace-scoped statement.
     .prepare(`SELECT multiplier FROM review_bots WHERE id = ? AND deleted_at IS NULL`)
     .bind(botId)
     .first<{ multiplier: number }>();
@@ -156,7 +158,8 @@ export async function readBotMultiplier(
   // that true for every read of this table.
   const own = await db
     // shortcut: tenant-bypass — by the bot's own id, plus the caller's own
-    // workspace; the projection is one constant flag.
+    // workspace; the projection is one constant flag. upgrade: same collapse —
+    // one workspace-scoped statement answers both price and ownership.
     .prepare(`SELECT 1 AS owned FROM review_bots WHERE id = ?1 AND workspace_id = ?2 AND deleted_at IS NULL`)
     .bind(botId, workspaceId)
     .first<{ owned: number }>();

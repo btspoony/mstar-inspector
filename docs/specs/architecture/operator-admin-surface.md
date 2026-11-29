@@ -38,6 +38,11 @@ prefixes, so no dispatch-order coupling exists).
 Session: reuse the existing signed-cookie session. An admin request without a
 valid session is a 404 (not a redirect to login, which would confirm the path).
 
+A handler fault answers `500 { "error": "internal_error", "detail": … }` rather
+than Hono's bare text: `detail` is the error's redacted `name: message`, because
+this surface is where a deployment gets diagnosed and a provider or GitHub
+message can carry a token verbatim.
+
 ### 3. Surfaces
 
 ### 3.1 Server flags
@@ -90,6 +95,48 @@ forbidden.
 
 Both workspace and user reads are single-statement reads with the counts
 resolved in SQL, not N+1; the bot read is a single name-ordered join.
+
+- `GET /_internal_admin/api/runtime` answers the console snapshot: the
+  maintenance window as read once per request (the card's answer and its
+  `maintenance` block name the same read), the sweep and reconcile settings with
+  their bounds, the attempt cap, the lost-reply grace, the seat settings with
+  theirs (the same PATCH's `seatSettings` body owns those writes), the paused-App
+  count, an `appsHref`, and the shared review-run derivation its card renders —
+  `unreadableSource` names which read failed. `pausedApps` counts live Apps with
+  `review_enabled = 0`; a per-repository pause lives on the target and is not
+  folded in. `appsHref` needs a workspace segment — the unscoped `/dashboard/apps`
+  is a redirect root — so it prefers the first membership whose role is `owner`
+  or `admin`, then a sole-workspace boot, then the first membership by name, and
+  is null with no membership at all. `admissionDrops24h` counts the last 24
+  hours of `review_failures` `pipeline` rows grouped by the refusal reason
+  carried in the error prefix (`pr-held`, `system-cap`, `workspace-cap`,
+  `error`). The reason is not a column and never a stage value, so the count
+  derives it — and it matches with a prefix `substr` plus `instr`, never `LIKE`:
+  a wildcard pattern over a long stored `error` makes D1 answer `LIKE or GLOB
+  pattern too complex: SQLITE_ERROR`, which turns the whole runtime read into a
+  500. A new drop format extends those predicates in the same change.
+- `GET /_internal_admin/api/runtime/bot-multipliers` answers the per-Bot
+  multiplier distribution. The read lives in `apps-store`, the only
+  `review_bots` reader outside the maintenance allowlist, because the view needs
+  a Bot's name and owning workspace and a maintenance read may project neither;
+  the route holds the operator gate and the response and nothing else. It is
+  read-only — no write, no audit action, no configuration key — and unaudited,
+  like every list read.
+
+- `GET /_internal_admin/api/runtime/duration-report?capMs=` answers the review-duration
+  distribution over a 30-day window: a sample size, nearest-rank percentiles (each an
+  observed duration, never an average), three half-open phase buckets — queue wait
+  `[enqueued_ms, created_ms)`, execution `[created_ms, min(persisted_at_ms, settling_ms))`,
+  publication `[min(persisted_at_ms, settling_ms), settled_ms)` — and the share of complete
+  intervals over the caller's candidate cap with the phase whose cumulative boundary first
+  crossed it. An attempt is in the cohort only when `settled_ms` is written, the settlement's
+  own completion record is present, and a frozen Check pair reads terminal at or before that
+  instant; everything else counts under one of five named exclusions (`check-open-at-settle`,
+  `no-settlement-record`, `no-boundary`, `unsettled`, `pre-prepare`) and is never supplied as
+  zero, because "not measured" and "took no time" are different answers. The record states only
+  that this settlement considered the publication obligation discharged — not that every
+  obligation closed, and nothing about the delivery idempotency key, which is a transporter
+  fact. `capMs` is analysis only: the route writes no configuration.
 
 ### 3.4 Support grants
 
@@ -254,11 +301,20 @@ ceilings, and the plan catalogue. The judging profile, intervals, next ordinal
 and missing-plan notice are derived from that same snapshot. A present NULL
 ceiling is covered. The judging profile covers the month's first UTC instant,
 falling back to the earliest profile if none has started; an empty profile
-table throws rather than inventing an unlimited version.
+table throws rather than inventing an unlimited version. The console READ is
+the exception: an empty table is a fresh deployment, not a read failure, so it
+answers an empty version list and the operator still gets the form that
+publishes the first version. Its `current` marker names the version a workspace
+with NO binding gets — the profile in force at this instant, not the one
+covering the month's 1st — because a bound workspace may sit on an older version
+and the binding is the point.
 
 Publication requires `effectiveFrom` (a UTC `YYYY-MM-DD` date) after the current
 month's first day, a ceiling for every catalogue plan, positive integer pricing
-factors and positive integer or NULL ceilings. Missing/invalid input or preview
+factors and positive integer or NULL ceilings. The rate divides every amount on
+every face, so the writer applies the bounded WRITE domain
+(`isRpPerCredit`): a rate above it would scale every real spend to `0.00`.
+Missing/invalid input or preview
 is 400. The handler recomputes impact: a changed result is 409 and requires a
 new preview. An already-used effective date is also 409. `version` is derived
 inside the insert as `MAX(version) + 1`, with unique constraints on version and

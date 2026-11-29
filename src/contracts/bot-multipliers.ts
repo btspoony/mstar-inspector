@@ -24,6 +24,5 @@ export type BotMultiplierGroup = {
 };
 
 export type BotMultipliersReport = {
-  /** Ascending by multiplier; empty when no live Bot exists. */
   groups: BotMultiplierGroup[];
 };

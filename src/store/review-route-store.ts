@@ -1,21 +1,10 @@
 /**
- * The review route's durable handoffs (migration 0083).
+ * The review route's durable handoffs: `review_attempt_handoffs` — the
+ * admission's handoff record and its settle-once mark — and `review_successors`,
+ * the moved head's outbox.
  *
- * Two records make the route's transitions survive an interrupted host:
- *
- * - `review_attempt_handoffs` — the admission's handoff record, written BEFORE
- *   the Workflow instance is created. The delivery key is the stable identity of
- *   the queue message, so a redelivery finds the same row and replays the same
- *   attempt id (the UNIQUE attempt id makes a second attempt impossible). The
- *   row's state records the create outcome, and its settle-once mark keeps a
- *   re-executed settlement step from settling twice.
- * - `review_successors` — the moved head's outbox. The dedupe key is the
- *   observed head's identity, so one moved head records at most one successor;
- *   a delivery pass (immediate, then the reconciler) sends it and marks it
- *   delivered only after the queue accepted it.
- *
- * Store module boundary (compass contracts A): D1 types only, no pipeline or
- * worker imports.
+ * See `docs/specs/architecture/review-budget.md` § Deployment gate — the review
+ * route for the recovery claims those records exist to satisfy.
  */
 import type { KVNamespace } from "@cloudflare/workers-types";
 import { REVIEW_ATTEMPT_CAP_MAX_MS } from "../dashboard/runtime-config-store";
@@ -45,16 +34,7 @@ export type AttemptHandoffState = "owed" | "ambiguous" | "created" | "failed";
  */
 export type AttemptObservation = { code: FailureCode; message: string; cause?: string };
 
-/** The `payload_json` key the observation rides under, never part of the payload. */
 const OBSERVATION_KEY = "attemptObservation";
-
-/**
- * The `payload_json` key the reviewed head rides under, never part of the
- * payload: the same row-state convention the observation uses, because
- * `payload` is what a recovery re-enqueue sends and what `deliveryKeyOf`
- * hashes, so a second key in the body would change an existing attempt's
- * delivery identity.
- */
 const REVIEWED_HEAD_KEY = "reviewedHeadSha";
 
 /**
@@ -86,42 +66,25 @@ export const LOST_REPLY_FALLBACK_SHAPE = {
   fallbackMessage: FAILURE_SUMMARIES["review.paid.reply_lost"],
 } as const;
 
+/**
+ * One handoff row. `deadlineMs`, `createdMs` and the row-state keys
+ * (`observation`, `reviewedHeadSha`) are specified in
+ * `docs/specs/architecture/review-budget.md` § One absolute deadline and § Row
+ * state beside the payload — the store writes and reads them, it does not restate
+ * their contract here.
+ */
 export type AttemptHandoff = {
   deliveryKey: string;
   attemptId: string;
   payload: ReviewJobPayload;
   state: AttemptHandoffState;
-  /**
-   * The attempt's hard stop, frozen when this row was first written: the
-   * claiming delivery's `createdMs` (its entry instant) plus the operator's
-   * end-to-end cap. Every replay of the same attempt reads it instead of
-   * re-deriving it. `null` only on a row written before the column existed —
-   * "not yet anchored"; the next admission anchors it ONCE from `createdMs`
-   * (the only instant that attempt actually had), never from a later
-   * delivery's clock.
-   */
   deadlineMs: number | null;
   enqueuedMs: number | null;
-  /** The origin `deadlineMs` counted its cap from — the ONE round-clock origin. */
   createdMs: number;
   settledMs: number | null;
   settledEffects: SettlementEffect[] | null;
   settlingMs: number | null;
-  /**
-   * The live settlement's own record of why this attempt's outcome could not be
-   * concluded, or `null` when nothing was observed (or the row predates the
-   * write). The recovery pass composes its failure row from THIS — the observed
-   * cause is the operator's, the code is the throw site's — and falls back to
-   * its own deadline sentence only when no observation exists.
-   */
   observation: AttemptObservation | null;
-  /**
-   * The head this attempt's checkout actually resolved, recorded by prepare
-   * before any paid step, or `null` when no head was resolved (or the row
-   * predates the write). Recovery attributes the failure row to THIS — never to
-   * the frozen Check identity, which admission can pin to an older commit than
-   * the checkout landed on.
-   */
   reviewedHeadSha: string | null;
 };
 
@@ -228,16 +191,10 @@ type HandoffRow = {
   settled_ms: number | null;
   settled_effects: string | null;
   settling_ms: number | null;
-  /** The last pass that TOOK the row for a settlement attempt, or `null`. */
   settle_attempt_ms: number | null;
 };
 
 function toHandoff(row: HandoffRow): AttemptHandoff {
-  // The observation and the reviewed head share the row but never the payload:
-  // `payload` is what a recovery re-enqueue sends and what `deliveryKeyOf`
-  // hashes, so leaking either key would change the delivery identity of an
-  // existing attempt. Destructuring keeps the parse fail-fast (a non-object body
-  // throws, as before).
   const {
     [OBSERVATION_KEY]: raw,
     [REVIEWED_HEAD_KEY]: reviewedHead,
@@ -259,12 +216,6 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
   };
 }
 
-/**
- * Anything off the vocabulary — a foreign key, a non-string message or cause,
- * a payload from another build — reads as "nothing was observed", so the
- * recovery pass falls back to its own sentence instead of rendering an unknown
- * string as an author-facing code.
- */
 function toObservation(value: unknown): AttemptObservation | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const { code, message, cause } = value as Record<string, unknown>;
@@ -558,7 +509,6 @@ export type RecheckOutcome = "ok" | "failed" | "absent" | "skipped";
 export type RecheckDuty = {
   attemptId: string;
   headSha: string;
-  /** The sanitized shipped-failure detail; `null` = no row owed. */
   failureError: string | null;
   outcome: RecheckOutcome;
 };
@@ -579,35 +529,18 @@ ON CONFLICT(attempt_id) DO NOTHING
 const READ_RECHECK_ATTRIBUTION_SQL = `SELECT 1 AS present FROM review_recheck_attributions WHERE attempt_id = ?`;
 const FAILURE_ROW_EXISTS_SQL = `SELECT 1 AS present FROM review_failures WHERE id = ?`;
 
-/**
- * The escape for a LIKE pattern built from an id: `\`, `%` and `_` are literal
- * characters in an attempt id, not wildcards, and the predicate below carries
- * `ESCAPE '\'` so an id that contains one matches only itself.
- */
+/** See `docs/specs/architecture/review-budget.md` § Row state beside the payload. */
 function likeLiteral(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-/** The LIKE pattern of one attempt's sub-record namespace (`<attempt>:<stage>`). */
 function subRecordPattern(attemptId: string): string {
   return `${likeLiteral(attemptId)}:%`;
 }
 
 /**
- * What a settlement record IS, positively: the row keyed by the ATTEMPT itself,
- * or — for a build before that key — a row carrying the attempt in `track_id`,
- * outside the attempt's `<attempt>:<stage>` sub-record namespace, in a STAGE the
- * settlement writes. The last arm is the dashboard's own "this row is a review
- * failure" test (`stage NOT IN (ATTRIBUTION_EXCLUDED_STAGES)`): a per-round or
- * diagnostic row (`usage`, `recheck`, `rate-limit`) is attributed to the attempt
- * but never settles it, so it cannot stand in for the settlement record — even
- * when its id is a random uuid and only its `track_id` names the attempt.
- *
- * Binds: `?1` is the attempt id, `?2` its escaped `<attempt>:%` pattern; nothing
- * else. Evaluating this inside the write, rather than reading it first, is what
- * makes existence a fact of the batch: a concurrent settlement cannot slip a
- * record in between the decision and the statement, and every statement of the
- * batch sees the same rows.
+ * See `docs/specs/architecture/review-budget.md` § The settlement record is one
+ * guarded insert.
  */
 const SETTLEMENT_RECORD_EXISTS = `(f.id = ?1 OR (f.track_id = ?1
    AND f.id NOT LIKE ?2 ESCAPE '\\'
@@ -616,25 +549,19 @@ const SETTLEMENT_RECORD_MISSING = `NOT EXISTS (SELECT 1 FROM review_failures f W
 const SETTLEMENT_RECORD_PRESENT = `EXISTS (SELECT 1 FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS})`;
 
 /**
- * The settlement record's insert, guarded by its OWN existence predicate. One
- * row per attempt for any build's row, and the statement's `changes` is the
- * proof that THIS pass created it — the only proof the head-wide claim may rest
- * on. `ON CONFLICT(id)` keeps two simultaneous replays harmless.
+ * The settlement record's insert, guarded by its OWN existence predicate — see
+ * `docs/specs/architecture/review-budget.md` § The settlement record is one
+ * guarded insert.
  *
- * A retry that carries the SAME attempt id therefore cannot add a second record:
- * the first record is keyed by that id and the guard sees it. A retry under a NEW
- * attempt id is a different attempt and legitimately gets its own record — no
- * guard may prevent that, and none does.
+ * `extraGuard` is a caller's own precondition, ANDed into the guard. It may only
+ * use the same `?1` (attempt) bind, because the release batch passes its launch
+ * precondition and a race that terminalized the row another way must write no
+ * record at all.
  */
 export function settlementRecordInsertStatement(
   db: D1Like,
   input: ReviewFailureInput,
   attemptId: string,
-  /**
-   * A caller's own precondition, ANDed into the guard. It may only use the same
-   * `?1` (attempt) bind — the release batch passes its launch precondition, so a
-   * race that terminalized the row another way writes no record at all.
-   */
   extraGuard = "",
 ): D1StatementLike {
   assertFailureStage(input.stage);
@@ -688,14 +615,16 @@ export function revokeUnsettledLaunchStatement(db: D1Like, attemptId: string, no
  * moves the attempt's launch row. It lands only when the attempt's settlement
  * record is durable at this point of the batch — an insert earlier in the same
  * batch counts, so a stop right after the batch never leaves the release without
- * its fact — and a caller may AND in its own precondition on `?1`. `settled_ms`
- * is NOT set here: the settlement rule still decides completeness.
+ * its fact. `settled_ms` is NOT set here: the settlement rule still decides
+ * completeness.
+ *
+ * `extraGuard` is a caller's own precondition on the same `?1` (attempt) bind,
+ * for the same reason as `settlementRecordInsertStatement`.
  */
 export function recordLandedEffectStatement(
   db: D1Like,
   attemptId: string,
   effect: SettlementEffect,
-  /** A caller's precondition on the same `?1` (attempt) bind — see the insert above. */
   extraGuard = "",
 ): D1StatementLike {
   return db
@@ -713,22 +642,15 @@ export function recordLandedEffectStatement(
     .bind(attemptId, subRecordPattern(attemptId), effect);
 }
 /**
- * A row for this attempt that is NOT the lost-reply lane's placeholder: `error`
- * outside the fallback sentences, or another code, or another summary. Any such
- * row is a lane-authored story ("publication never started …") and the phase's
- * later observation must not replace it.
+ * See `docs/specs/architecture/review-budget.md` § The settlement record is one
+ * guarded insert.
  *
- * Keyed on `id`, which every settlement writer sets to the ATTEMPT id (the
- * live settlement and `landFailureEffect` alike), so the guard is one
- * primary-key lookup. The `track_id` arm belongs to the settlement's own
- * existence predicate (`SETTLEMENT_RECORD_MISSING`) and is not needed here: a row
- * this guard must judge was written by a build whose id IS the attempt, and the
- * per-stage `<attempt>:recheck` row is deliberately not this attempt's story.
- *
- * A fallback-shaped row is deliberately NOT a story: it exists precisely because
- * no observation had arrived, and the late-observation sync rewrites it in place
- * — so recording the observation is what makes that repair possible. COALESCE
- * keeps a NULL code/message (a pre-0106 row) on the "story" side.
+ * Keyed on `id`, which every settlement writer sets to the ATTEMPT id, so the
+ * guard is one primary-key lookup. The `track_id` arm belongs to
+ * `SETTLEMENT_RECORD_MISSING` and is not needed here: a row this guard must judge
+ * was written by a build whose id IS the attempt, and the per-stage
+ * `<attempt>:recheck` row is deliberately not this attempt's story. COALESCE keeps
+ * a NULL code/message (a pre-0106 row) on the "story" side.
  */
 const ATTEMPT_FAILURE_STORY_SQL = `
 SELECT 1 AS present FROM review_failures
@@ -774,7 +696,9 @@ const CLEAR_REFUSAL_PENDING_SQL = `DELETE FROM review_refusal_pending WHERE atte
 /**
  * Record the refusal INTENT, before any accounting effect. Its presence — not
  * the duty's — is what tells every settlement lane downstream that this attempt
- * refused a review and owes its round's effects.
+ * refused a review and owes its round's effects; see
+ * `docs/specs/architecture/review-budget.md` § The settlement record is one
+ * guarded insert.
  */
 export async function markRefusalPending(db: D1Like, attemptId: string, nowMs: number): Promise<void> {
   await db.prepare(MARK_REFUSAL_PENDING_SQL).bind(attemptId, nowMs).run();
@@ -887,24 +811,14 @@ async function settlementPlan(
     required = ["skip"];
   } else if (landed.has("failure-row")) {
     required = settlementObligationsOf(handoff.payload, checkInvolved);
-    // (The refused round's two effects are read from durable facts below.)
   } else if (landed.has("publication")) {
     required = ["publication"];
     if (checkInvolved) required.push("check");
   } else {
     return null;
   }
-  // The refused round's effects come from DURABLE FACTS, and only the FAILURE
-  // lane reads them: the publication lane must never be blocked by round state
-  // (a clean review's accounting is best-effort). The refusal MARKER is what says
-  // a round is owed at all — a duty row whose insert never committed cannot hide
-  // the obligation — while the duty carries what to write and the row/fact carry
-  // what already landed. The live settlement and the recovery pass share this
-  // plan, so neither can discharge an incomplete ledger.
   if (required.includes("failure-row") && (await readRefusalPending(db, input.attemptId))) {
     const duty = await readRecheckDuty(db, input.attemptId);
-    // A row is owed only when the duty says one was shipped (a cancelled round or
-    // one that sent nothing owes the attribution alone).
     if (duty !== null && duty.failureError !== null) {
       if (await recheckRowExists(db, input.attemptId)) landed.add("recheck-row");
       else required.push("recheck-row");
@@ -956,10 +870,6 @@ export async function landFailureEffect(
   const mark = await settlementStatementForEffects(db, { attemptId: input.attemptId, landed }, nowMs);
   if (mark === null) return { landed: false, owned: false };
   const results = await db.batch([settlementRecordInsertStatement(db, input.failure, input.attemptId), mark]);
-  // The row insert is second-to-last; the mark always closes the batch. Its own
-  // `changes` is the ownership proof: the insert carries the existence predicate,
-  // so zero means the attempt's record already existed — this pass created
-  // nothing and may not stamp the head.
   const insert = results[results.length - 2];
   return { landed: true, owned: (insert?.meta.changes ?? 0) === 1 };
 }
@@ -988,7 +898,6 @@ export async function stampOwedSettlementClaim(
 ): Promise<AbandonClaimWrite | null> {
   if (!input.owned) return null;
   const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
-  // The owner still defers to a settlement another actor completed in between.
   if (handoff === null || handoff.settledMs !== null) return null;
   return putAbandonClaim(kv, input.key, IDEM_FAILED, input.ttlSeconds);
 }

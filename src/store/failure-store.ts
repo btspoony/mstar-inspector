@@ -18,9 +18,12 @@
  * writes one row (stage="parse") before acking; the infra-failure catch
  * writes one best-effort row (stage="runner" | "sandbox" | "pipeline")
  * before each rethrow, so a DLQ'd message leaves up to QUEUE_MAX_ATTEMPTS rows
- * (one per delivery: 1 initial + the queue's max_retries). There is no update/delete
- * face by design — audit-log semantics (the cron sweep
- * counts rows over a created_at window; it never mutates them).
+ * (one per delivery: 1 initial + the queue's max_retries). There is no delete
+ * face by design — audit-log semantics (the cron sweep counts rows over a
+ * created_at window; it never mutates them). The one non-append write is
+ * `reclassify`, which corrects a row's classification once the outcome is known
+ * — leaving the append-only entry would keep a summary that contradicts what
+ * actually happened.
  *
  * created_at contract (BUG-03, documented — no schema rebuild): `record`
  * NEVER writes created_at — the column is ALWAYS the DDL DEFAULT
@@ -96,13 +99,23 @@ export {
  * reviewable sha). `error` is the attempt's structured error detail.
  * `target_id` is the `review_targets` row the run was executing for: the
  * tenant faces bind it, so a row without one belongs to no workspace.
+ *
+ * `id` is optional: a caller-supplied one makes the write replay-safe (one row
+ * per attempt, or per attempt+stage); absent, a random id is minted. `code` and
+ * `message` are REQUIRED, because a NULL code is how a pre-0106 row reads — a
+ * new row without one would be indistinguishable from history. `error` stays
+ * the raw mechanism text the operator counters match by exact shape; `message`
+ * is the author-facing sentence beside it. `trackId` is the attempt id, or the
+ * caller's own id for a failure that never reached an attempt, defaulting to
+ * the row id.
+ *
+ * `quotaScope` names WHICH ceiling refused a quota refusal (the workspace's
+ * plan month, or one bot's own month) and is absent for every other stage.
+ * `quotaBotId` is the bot a `'bot'` refusal named, never the App id: a plan
+ * refusal has no bot, and a fabricated id is worse than a NULL an operator can
+ * rule out.
  */
 export type ReviewFailureInput = {
-  /**
-   * Optional deterministic row key (the attempt, or an attempt+stage). With it the
-   * insert is idempotent, so a replay cannot append a second row for one fact;
-   * absent, the row gets a random id.
-   */
   id?: string;
   target_id: string;
   installation_id: number;
@@ -112,35 +125,10 @@ export type ReviewFailureInput = {
   head_sha: string;
   stage: FailureStage;
   error: string;
-  /**
-   * The closed operator-facing code (`src/contracts/failure-codes.ts`).
-   * REQUIRED: a NULL code now means "recorded before classification existed",
-   * so a new row that omits one would be indistinguishable from a historical
-   * row and unfindable by its incident code.
-   */
   code: FailureCode;
-  /**
-   * For a quota refusal, WHICH ceiling refused: the workspace's plan month
-   * ('plan') or one bot's own month ('bot'). Absent for every other stage and
-   * for historical rows, where the distinction did not exist.
-   */
   quotaScope?: "plan" | "bot" | null;
-  /**
-   * The bot a 'bot' refusal named. Never the App id: a plan refusal has no bot,
-   * and a fabricated id is worse than a NULL an operator can rule out.
-   */
   quotaBotId?: string | null;
-  /**
-   * The attempt id the failure belongs to (the Workflow instance id), or a
-   * caller-chosen id for a failure that never reached an attempt. Absent, the
-   * row's own id is the track id.
-   */
   trackId?: string;
-  /**
-   * The PR author's one-sentence summary for `code`. Lives beside `error`, not
-   * inside it: `error` stays the raw mechanism text every operator counter and
-   * exact-text read already depends on. REQUIRED for the same reason as `code`.
-   */
   message: string;
 };
 
@@ -153,14 +141,11 @@ export type ReviewFailureRow = Omit<ReviewFailureInput, "code" | "trackId"> & {
 };
 
 /**
- * The admission-refusal reasons an operator sees on the runtime page. The
- * terminal drop row `handleGuardHeld` writes (`src/pipeline/consumer.ts`)
- * carries the reason inside either error prefix:
- * `review dropped after <n> refused retries: <reason> (…)` or
- * `review dropped: comment claim restore failed: <detail>; admission refused: <reason> (…)`.
- * It is not a column and never becomes a stage value, so the read below
- * derives it. New drop formats in `handleGuardHeld` must extend the
- * predicates below to keep these counts complete.
+ * The admission-refusal reasons the runtime page counts. A terminal drop row
+ * (`handleGuardHeld`, `src/pipeline/consumer.ts`) carries its reason inside one
+ * of two error prefixes, so this vocabulary is derived from the error text and
+ * never becomes a stage value — see the admission-drop contract in
+ * `docs/specs/architecture/operator-admin-surface.md` § 3.3.
  */
 export const ADMISSION_DROP_REASONS = Object.freeze([
   "pr-held",
@@ -176,11 +161,6 @@ export type AdmissionDropCounts = Record<AdmissionDropReason, number>;
 
 export type FailureStore = {
   record(input: ReviewFailureInput): Promise<void>;
-  /**
-   * Rewrite a row's CLASSIFICATION after the fact (code + author sentence) when
-   * a step recorded it before the outcome was known. Append-only would leave a
-   * summary that contradicts what actually happened.
-   */
   reclassify(input: { id: string; code: FailureCode; message: string }): Promise<void>;
   listRecent(limit?: number): Promise<ReviewFailureRow[]>;
   countAdmissionDrops24h(): Promise<AdmissionDropCounts>;
@@ -196,15 +176,6 @@ export type FailureStoreWithCounts = FailureStore & {
 };
 
 const LIST_RECENT_DEFAULT_LIMIT = 50;
-
-/**
- * The two sentence shapes an admission drop writes. Matched with a prefix
- * `substr` plus `instr`, never `LIKE`: D1 answers
- * `LIKE or GLOB pattern too complex: SQLITE_ERROR` once a stored `error` is
- * long enough for a wildcard pattern's backtracking to overrun SQLite's step
- * budget, which turned the operator gauge into a 500 for the whole runtime
- * read. Keep new drop formats on these predicates.
- */
 const ADMISSION_DROP_AFTER_PREFIX = "review dropped after ";
 const ADMISSION_DROP_RESTORE_PREFIX = "review dropped: comment claim restore failed: ";
 
@@ -246,11 +217,15 @@ export function assertFailureStage(stage: string): void {
  * mint a second row for one attempt. The caller commits this in the SAME
  * D1 batch as the attempt's settle-once mark, which is what makes "the row
  * exists" and "the fact is recorded" a single step.
+ *
+ * `rowId` is the deterministic row key: the attempt, or the attempt+stage for a
+ * per-stage row. Passing it is the only way to write a row a later
+ * `reclassify` can address, since the random id of an unidentified row is
+ * unknowable to the caller.
  */
 export function settlementFailureRowStatement(
   db: D1Like,
   input: ReviewFailureInput,
-  /** The deterministic row key: the attempt, or the attempt+stage for a per-stage row. */
   rowId: string,
 ): D1StatementLike {
   assertFailureStage(input.stage);
@@ -293,16 +268,10 @@ export function createFailureStore(db: D1Like): FailureStoreWithCounts {
           `failure-store: stage ${JSON.stringify(input.stage)} is not on the producer vocabulary (${FAILURE_STAGES.join(" | ")}) — zero rows written`,
         );
       }
-      // An explicit identity makes the write REPLAY-SAFE: one row per caller-chosen
-      // key (an attempt, or an attempt+stage), so a retried collect cannot count
-      // the same fact twice.
       if (input.id !== undefined) {
         await settlementFailureRowStatement(db, input, input.id).run();
         return;
       }
-      // An explicit identity is required for reclassification; without one the
-      // row's own id IS the track id: one value, written twice, so a failure
-      // that never reached an attempt is still locatable.
       const rowId = crypto.randomUUID();
       await db
         .prepare(

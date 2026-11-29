@@ -64,7 +64,6 @@ export type PublicationPayload = {
   lineIntents: LineIntent[];
   attemptId?: string;
   admittedAttemptId?: string;
-  /** The runner's seat coverage for this round (null: none — old runner or no usable seat output). */
   seatCoverage?: ReviewCoverage | null;
 };
 

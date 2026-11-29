@@ -264,13 +264,6 @@ export type WebhookOutcome =
     }
   | { kind: "installation_removed"; installationId: number }
   | {
-      /**
-       * A `check_run.rerequested` delivery on one of this App's runs. The
-       * payload's `prNumber` is advisory (null when GitHub omitted the
-       * pull_requests list); the route resolves the authoritative
-       * owner/repo/pr/head from the `review_checks` row the run id names
-       * before it enqueues.
-       */
       kind: "check_rerun";
       checkRunId: number;
       installationId: number;
@@ -349,12 +342,6 @@ const issueCommentSchema = z.object({
   sender: z.object({ type: z.string().optional(), login: z.string().optional() }).nullable().optional(),
 });
 
-/**
- * The `check_run` face's loose shape: only the fields classification and the
- * route's `review_checks` lookup need. `pull_requests` is optional and often
- * empty (fork PRs carry no array and `head_branch` is null), so the PR
- * identity it yields is advisory — the route's row lookup is authoritative.
- */
 const checkRunSchema = z.object({
   action: z.string(),
   installation: installationSchema,
@@ -529,16 +516,6 @@ function classifyParsed(
   return { kind: "ignore", reason: `event ${eventName} is not whitelisted` };
 }
 
-
-/**
- * `check_run` classification: only `rerequested` is reviewable — GitHub
- * sends it when someone clicks Re-run on a concluded run. The run must be
- * ours (`check_run.app.id` vs. the resolved row's `github_app_id`); the
- * `review_checks` row that run id names is the authoritative
- * owner/repo/pr/head source (a fork PR carries an empty `pull_requests`
- * list), so the outcome carries only the lookup handles, and the route
- * resolves them before it enqueues.
- */
 function classifyCheckRun(parsed: unknown, trigger: ReviewTriggerContext): WebhookOutcome {
   if (parsed === null) {
     return { kind: "reject", status: 400, reason: "invalid JSON body" };

@@ -946,19 +946,14 @@ export type AppConfigD1 = {
   batch(statements: AppConfigStatement[]): Promise<AppConfigBatchResult[]>;
 };
 
-/**
- * Create the per-App config store over one D1 handle, bound to the envelope
- * master key (the raw DASHBOARD_ENCRYPTION_KEY value — NOT validated here;
- * lazy first-use, same contract as createSecretbox).
- */
-/** F12: whose bot a configuration write targets, and the authority claimed. */
+/** Whose bot a configuration write targets, and the authority claimed. */
 export type BotWriteAuthority = {
   botId: string;
   workspaceId: string;
   role: WorkspaceRole;
 };
 
-/** F12: the store's own refusal — a mutation without authority never runs. */
+/** The store's own refusal — a mutation without authority never runs. */
 export class BotWriteForbiddenError extends Error {
   constructor(botId: string) {
     super(`bot configuration write refused for ${JSON.stringify(botId)}`);
@@ -967,7 +962,7 @@ export class BotWriteForbiddenError extends Error {
 }
 
 /**
- * F1: the bot is archived. A subclass so a caller that only knows the forbidden
+ * The bot is archived. A subclass so a caller that only knows the forbidden
  * refusal keeps working; routes map it to 409 (`settings.error.botArchived`).
  */
 export class BotArchivedError extends BotWriteForbiddenError {
@@ -980,16 +975,6 @@ export class BotArchivedError extends BotWriteForbiddenError {
 export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | undefined) {
   const box = createSecretbox(encryptionKey);
 
-  /**
-   * F12: the store boundary guard every bot configuration mutation runs FIRST.
-   * Ownership is `review_bots.workspace_id` (D5/D34 — no App owns a bot), and
-   * the role must be owner or admin.
-   *
-   * `targetId` is the id the mutation ACTUALLY writes, and the authority is
-   * bound to it: an authority naming a bot the caller owns cannot authorize a
-   * write to a different bot. A caller that bypasses the route — a future code
-   * path, a test, a maintenance script — is refused here too.
-   */
   async function requireBotWrite(
     authority: BotWriteAuthority | undefined,
     targetId: string,
@@ -999,9 +984,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     if (authority.role !== "owner" && authority.role !== "admin") {
       throw new BotWriteForbiddenError(targetId);
     }
-    // `review_bots` has ONE reader module (apps-store); the guard asks it
-    // rather than opening a second read site. An archived bot is refused like
-    // another workspace's: its only transition is archive/restore.
+    // see docs/specs/feature/repository-target-model.md § Tenant isolation
     const owner = await readBotWriteTarget(db, targetId);
     if (owner === null || owner.workspaceId !== authority.workspaceId) {
       throw new BotWriteForbiddenError(targetId);
@@ -1009,35 +992,21 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     if (owner.archived) throw new BotArchivedError(targetId);
   }
 
-  /**
-   * The archive guard every configuration mutation carries INSIDE its own
-   * statement: an archive that lands between `requireBotWrite`'s read and this
-   * write changes zero rows instead of configuring a locked bot. Correlated on
-   * the target table's own `bot_id`, so no caller threads an extra bind.
-   */
   function liveBot(table: string): string {
     return `EXISTS (SELECT 1 FROM review_bots b
                      WHERE b.id = ${table}.bot_id
                        AND b.deleted_at IS NULL AND b.archived_at IS NULL)`;
   }
 
-  /** The same guard for `INSERT ... SELECT`, whose target has no alias. */
   const LIVE_BOT_BY_PARAM = `EXISTS (SELECT 1 FROM review_bots b
                                       WHERE b.id = ? AND b.deleted_at IS NULL AND b.archived_at IS NULL)`;
 
-  /**
-   * The state proof a mutation's own batch carries as its FIRST statement.
-   * Each guarded statement also carries the predicate, but a statement that
-   * wrote nothing cannot say WHY — and reading that afterwards is unsound: an
-   * archive followed by a restore between the write and the read would report
-   * success for a write that never happened. Inside the batch the probe and the
-   * write see one transaction, so the outcome is the state the write saw.
-   * `present` separates a DELETED bot (a forbidden target) from an ARCHIVED one.
-   */
   function liveProbeStatement(appId: string): AppConfigStatement {
     return db
       // shortcut: tenant-bypass — addressed by the bot id the caller already
-      // passed ownership + role on; projects two EXISTS flags only.
+      // passed ownership + role on; projects two EXISTS flags only. upgrade:
+      // when a caller can reach this probe without `requireBotWrite` having
+      // checked ownership and role first.
       .prepare(
         `SELECT EXISTS (SELECT 1 FROM review_bots b
                          WHERE b.id = ? AND b.deleted_at IS NULL AND b.archived_at IS NULL) AS live,
@@ -1046,7 +1015,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       .bind(appId, appId);
   }
 
-  /** One mutation as ONE batch behind that probe; `results` are the write's own. */
   async function guardedBatch(
     appId: string,
     statements: AppConfigStatement[],
@@ -1055,11 +1023,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     return { results, state: targetStateOf(probe) };
   }
 
-  /**
-   * What a write that changed nothing means, from the state the WRITE saw: an
-   * archived bot is the archive refusal, a DELETED (or absent) one is the same
-   * forbidden refusal `requireBotWrite` gives. Never one reported as the other.
-   */
   function refuseTarget(appId: string, state: TargetState): never {
     throw state === "archived" ? new BotArchivedError(appId) : new BotWriteForbiddenError(appId);
   }
@@ -1087,13 +1050,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     return left < right ? -1 : 1;
   }
 
-  /**
-   * The 0024 sentinel row's repair, run on first touch. It rewrites credential
-   * material and changes the externally visible `key_id`, so both statements
-   * carry the archive predicate: an archived bot's row is never rewritten, and
-   * a caller that read it live still sees the promoted shape in memory — the
-   * stored envelope stays decryptable under the legacy AAD either way.
-   */
   async function promoteLegacyKeyRow(spec: KeyTable, row: AppProviderKeyRow): Promise<AppProviderKeyRow> {
     const plain = await box.decryptSecret(row.key_enc, spec.legacyAad(row.bot_id, row.provider));
     const keyId = await providerKeyId(plain);
@@ -1178,8 +1134,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       if (opts.endpoint !== undefined) bind.push(opts.endpoint.base_url, opts.endpoint.api);
     }
     if (opts.newDeclaration === true) bind.push(appId, appId, provider);
-    // The archive guard rides the INSERT: a bot archived after the authority
-    // read inserts nothing, and the caller's refusal path names the reason.
     bind.push(appId);
     return db
       .prepare(
@@ -1277,10 +1231,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     const keyEnc = await box.encryptSecret(plainKey, spec.aad(appId, provider, keyId));
     const statements = [keyInsertStatement(spec, appId, provider, keyId, keyEnc, opts)];
     if (opts.models !== undefined) {
-      // The evidence row is written only for the key row THIS batch just wrote:
-      // `changes() > 0` is the key statement's own result, so a refused key write
-      // (an archive between the authority read and the batch) leaves the model
-      // evidence of an already-stored key untouched.
       statements.push(
         db
           .prepare(
@@ -1682,9 +1632,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
           : upsertModelChainSeatStatement(appId, role, name);
       });
       if (statements.length > 0) {
-        // Every seat statement carries the archive guard, so an archived bot
-        // writes no seat at all — and the in-batch probe names the reason rather
-        // than reporting a silent no-op as success.
         const { results, state } = await guardedBatch(appId, statements);
         if (state !== "live" && results.every((result) => result.meta.changes === 0)) refuseTarget(appId, state);
       }
@@ -1827,7 +1774,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       modelIds: string[],
       modelsMeta?: CustomProviderModelsMeta,
     ): Promise<void> {
-      // F12: this method had no guard at all — it now runs the same one.
       await requireBotWrite(authority, appId);
       assertCustomProviderModelIds(modelIds);
       if (modelsMeta !== undefined) assertCustomProviderModelsMeta(modelsMeta, modelIds);
@@ -1906,8 +1852,6 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       plainKey: string,
       endpoint: { base_url: string; api: string },
     ): Promise<void> {
-      // F12: authority FIRST — before any declaration read can leak whether a
-      // provider exists on a bot this caller does not own.
       await requireBotWrite(authority, appId);
       const declared = await db
         .prepare(`SELECT provider_id FROM bot_custom_providers WHERE bot_id = ? AND provider_id = ?`)

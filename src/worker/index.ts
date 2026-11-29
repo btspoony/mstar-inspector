@@ -107,25 +107,6 @@ export function deliveryOutcomeFromWebhook(
   return sharedBotRefused ? "skipped" : "ok";
 }
 
-/**
- * `check_run.rerequested` → the outcome the route may act on: the resolved
- * job, or an `ignore` when the run's `review_checks` row proves no ownership
- * (a foreign or pre-Checks run) or the lookup faults (fail-closed: a rerun
- * that cannot prove ownership is a retry, not a review).
- *
- * The attempt row — not the payload — is the authoritative PR identity (a
- * fork PR's delivery carries an empty `pull_requests` list), and
- * `(github_app_id, check_run_id)` is the only "this App owns that run"
- * proof. `owner`/`repo` come from the DELIVERY instead, because the row may
- * name a repository that has since been renamed while `target` was resolved
- * by the payload's current name: the job and the target must agree.
- * `installation_id` likewise comes from the DELIVERY — classification already
- * id must not override it; only `pr_number` stays row-authoritative.
- * The rerun targets the PR's CURRENT head, resolved from the `pull_requests`
- * watermark; the run's own `head_sha` is the fallback when the watermark row
- * is absent or its read faults (fail-open, matching the watermark read posture
- * elsewhere). The run id still proves App ownership of the review.
- */
 async function resolveCheckRerunOutcome(
   db: D1Database,
   row: Pick<GithubAppTenantRow, "id" | "github_app_id">,
@@ -134,8 +115,6 @@ async function resolveCheckRerunOutcome(
   target: ReviewTargetRow | null,
   webhookRef: string,
 ): Promise<Exclude<WebhookOutcome, { kind: "check_rerun" }>> {
-  // `undefined` = the lookup faulted; `null` = the lookup ran and no row owns
-  // the run — the two must not share the `check_rerun_no_attempt` reason.
   const attempt = await findCheckAttemptByRunId(db, row.github_app_id, rerun.checkRunId).catch(
     (err: unknown) => {
       webhookWarn(
@@ -173,12 +152,6 @@ async function resolveCheckRerunOutcome(
         repo: rerun.repo,
         prNumber: attempt.prNumber,
       });
-      // The ledger row is a denormalized copy of the PR head: when it names a
-      // different commit, that is the head the operator's rerun should review.
-      // Comparing timestamps cannot decide which head is newer (the attempt is
-      // created after GitHub saw its own commit), so a lagging row is caught
-      // later by the checkout fence, which settles without paying rather than
-      // reviewing a stale commit.
       if (
         watermark !== null &&
         watermark.headSha !== null &&
@@ -591,9 +564,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       });
       if (routeGate.degraded) console.warn(line);
       else console.log(line);
-        // The outcome decides the reason: a paused App or a global kill switch
-        // still reads `paused` (and so records the same null reason the
-        // gate-on path would), never a gate it was never refused by.
         const outcome = deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, false, true);
       try {
         await appsStore.recordDelivery({
@@ -628,8 +598,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       if (relay.kind === "selected") {
         selectedBotId = relay.botId;
       } else {
-        // The relay's refusal becomes the delivery's one refusal. `quota-bot`
-        // names the bot on the failure row and the log, never on the public Check.
         const r = relay.refusal;
         refusal =
           r.kind === "quota-plan"
@@ -658,9 +626,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
       statusCode: settled.kind === "reject" ? settled.status : null,
       repositoryFullName: webhookRepositoryFullName(classified),
-      // A refusal is the delivery's reason; a rejected body keeps its own. The
-      // public sentence names no allowance, but the row is the operator's record
-      // of WHY this delivery produced nothing.
       reason:
         settled.kind === "reject"
           ? settled.reason
@@ -758,11 +723,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     return c.text("ignored", 200);
   }
   const skipSettlement = refusalSkipSettlement({ db, target: target! });
-  // GitHub redelivers a webhook with the SAME delivery id, and a redelivery is
-  // the original Re-run request, not a new one. The per-head KV claim cannot
-  // dedup it once the PR has moved (the resolved head changed), so the delivery
-  // id is the guard at this layer: claim only after the enqueue succeeded, so a
-  // failed send stays retriable.
   const rerunDeliveryKey =
     outcome.kind === "check_rerun" && githubDeliveryId !== null
       ? `check-rerun-delivery:${row.github_app_id}:${githubDeliveryId}`
@@ -785,10 +745,6 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       );
     }
   }
-  // The relay froze its choice above, or refused. A refused delivery never
-  // reaches the queue — `handleReviewJob` takes the skip tail before the send —
-  // so the id on this payload is unused in that case. An own-bot-only install
-  // still resolves to the App's own id, which IS its bot's id there.
   const selectedBotIdOrRefused = selectedBotId;
   const handleOutcome = await handleReviewJob(
     {
@@ -942,12 +898,7 @@ export async function runReviewQueueBatch(
     platform_unreadable: run.platform.unreadable,
     batch_messages: batch.messages.length,
   };
-  // A read fault is not a cause: nothing routed, nothing settled, batch thrown
-  // back for redelivery. `settleHaltedBatch` only accepts PROVEN halt states.
   if (run.state === "unreadable-state") {
-    // `unreadableSource` names WHICH read failed — the gate's own fields stay
-    // printed beside it, so a healthy gate under a failed maintenance read
-    // can never look like a gate fault.
     const source = run.unreadableSource ?? "gate";
     console.warn(
       JSON.stringify({
@@ -965,29 +916,15 @@ export async function runReviewQueueBatch(
     );
   }
   const consumer = await loadConsumer();
-  // The maintenance window defers EVERY settlement face, not just the running
-  // path: a halted batch acked here would drop the review without retry. The
-  // consumer's deferral path carries the halt through instead of
-  // `settleHaltedBatch` — a spent delivery still writes the pause/gate-cause
-  // row, settles its Check and stamps its own replay-outbox mark, so the
-  // sweep re-issues it once reviews run again. `paused-maintenance` is the
-  // derivation's own name for this defer: it carries no halt of its own, so a
-  // spent row is a genuine maintenance deferral, not a pause/gate row.
   if (run.state === "paused-maintenance") {
     await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env), undefined);
     return;
   }
-  // A proven halt under a closed window defers too: this second read happens
-  // only for halt states (they skip the derivation's window read), so the
-  // answer and the action can never disagree. A stale OPEN answer is harmless
-  // — the batch then settles by its halt like it always did; never throws.
   if (maintenanceClosed(await getMaintenanceMode(env.DB))) {
     await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env), run.state);
     return;
   }
   if (run.state === "paused-platform") {
-    // The settlement logs the batch line itself; a second gate-shaped line here
-    // would name the wrong cause.
     await consumer.settleHaltedBatch(batch, env, run.state);
     return;
   }
@@ -1057,7 +994,6 @@ export default {
         DB: db,
         REVIEW_QUEUE: env.REVIEW_QUEUE,
         IDEMPOTENCY_KV: routeKv,
-        // The pass owns the refused round's accounting replay, including its log line.
         log: defaultSweepLog,
       });
     } catch (error) {

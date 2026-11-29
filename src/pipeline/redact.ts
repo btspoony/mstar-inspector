@@ -23,9 +23,6 @@ export function redactSecrets(text: string): string {
  */
 export function boundedCheckDetail(detail: string, maxChars = 240): string {
   if (detail.length <= maxChars) return detail;
-  // `[^()]` — not `[^)]`: a parenthesised token earlier in the text must not be
-  // swallowed into the tail. The tail is capped too: a long tail joined to an
-  // already-long body is truncated like everything else, never re-appended whole.
   const attemptMatch = /(\(attempt [^()]+\))$/.exec(detail);
   const tail = attemptMatch?.[1];
   const marker = "…";
@@ -205,8 +202,10 @@ export function redactLedgerText(text: string, secrets: readonly string[]): stri
  *
  * Shape patterns (`redactSecrets`) stay OUT: their long-hex rule rewrites a
  * host-written `head_sha`.
+ *
+ * Limit: a credential split across two leaves, or one the model double-escaped
+ * (it decodes to literal `\uXXXX` text), is missed.
  */
-// limit: a credential split across two leaves, or one the model double-escaped (it decodes to literal `\uXXXX` text), is missed.
 export function redactDocument<T>(
   value: T,
   secrets: readonly string[],

@@ -171,12 +171,6 @@ export default {
   },
 };
 
-/**
- * A smoke slot has to be PROVISIONED before any command reaches it: since the
- * slot model change, `runCommand` never starts a container, so a fresh smoke
- * handle would answer `ContainerNotRunningError`. The marker is the smoke's own
- * (it reviews nothing), and the deadline is one smoke window.
- */
 async function smokeSandbox(env: SmokeEnv, id: string): Promise<ReviewSandbox> {
   const sandbox = await getSandbox(env.SANDBOX, id);
   const provisioned = await sandbox.provision(attemptMarker(id), {
