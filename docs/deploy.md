@@ -1938,10 +1938,11 @@ cannot write it: GitHub's REST API exposes `GET /app` and no `PATCH /app`.
 2. In the GitHub App settings (`https://github.com/settings/apps/<app-name>`),
    under **Post installation**, set **Setup URL** to that value and save. Leave
    **Redirect on update** off — only a fresh install redirects.
-3. Verify: a new installation returns to a confirmation page, where the
-   signed-in manager picks one of their claimable workspaces (one form per
-   candidate), confirms, and finishes the GitHub authorize step-up. Nothing is
-   backfilled for installations that already exist.
+3. Verify: a new installation returns to a confirmation page showing the
+   installation's GitHub account, where the signed-in manager picks one of
+   their claimable workspaces (one form per candidate, even a single one),
+   confirms, and finishes the GitHub authorize step-up. Nothing is backfilled
+   for installations that already exist.
 
 What an App without the setting keeps, and what it does not:
 
