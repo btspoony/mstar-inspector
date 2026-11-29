@@ -1,16 +1,10 @@
 ---
-title: GitHub App headless 验证模式（installation-tokens API）
 category: best-practices
 problem_type: best_practice
 module: app-gateway
 severity: low
 date: 2026-08-26
-status: active
-created_at: 2026-08-26
 last_updated: 2026-08-26
-source: gateway worker
-iteration: v0.2
-verified: true
 ---
 
 # GitHub App headless 验证模式（installation-tokens API）

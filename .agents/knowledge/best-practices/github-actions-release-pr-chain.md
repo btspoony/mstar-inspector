@@ -4,7 +4,6 @@ date: 2026-09-07
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: release PR chain
 tags:
   - github-actions
   - release

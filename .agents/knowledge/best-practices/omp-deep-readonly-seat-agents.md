@@ -9,11 +9,10 @@ applies_when:
   - "Spawning omp parent-session deep review seats from HARNESS_PLUGIN_ROOT"
   - "Copying mstar-harness agents/*.md into a sandbox .omp/agents directory"
   - "Bumping the omp SDK (the seat contract is coupled to its tool-list and structured-result handling)"
-topic: review deep-runner orchestration
 tags:
   - omp
   - deep-review
-  - restrictToolNames
+  - restrict-tool-names
   - seat-agents
 ---
 

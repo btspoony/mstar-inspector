@@ -8,7 +8,6 @@ applies_when:
   - "Posting per-line PR review comments via the GitHub pulls API"
   - "Anchoring machine-generated findings to diff line positions"
   - "Keeping a COMMENT-only event lock while adding line comments"
-topic: review quality (M3)
 tags:
   - github-api
   - pull-requests

@@ -4,7 +4,6 @@ date: 2026-09-12
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: insights daily stacked charts
 tags:
   - d1
   - insights
@@ -12,7 +11,6 @@ tags:
   - additive-api
   - zero-filled-grids
   - week-buckets
-title: "D1 additive time-bucket distributions: JS zero-filled grids, single week definition, clock-drift union"
 related_components:
   - src/dashboard/insights-store.ts
   - src/dashboard/insights-dates.ts
@@ -24,7 +22,7 @@ related_components:
 
 ## Context
 
-2026-09-12 的 insights 堆叠图表迭代给 `/api/insights/summary` 增加按天/周分桶的 findings 分布（`findings_distribution`），供 SPA 堆叠柱状时间序列消费。约束：**additive-only**（既有字段逐字节零 diff）、D1（SQLite 方言）、窗口 7/30/90 天、桶内 series 是固定的 severity 键集（schema enum 锁定）。本文沉淀桶网格的构造纪律——这些点在 review 中被反复问询，且每一处都有明确的「错法」。
+2026-09-12 的 insights 堆叠图表迭代给 `/api/insights/summary` 增加按天/周分桶的 findings 分布（`findings_distribution`），供 SPA 堆叠柱状时间序列消费。约束：**additive-only**（既有字段逐字节零 diff）、D1（SQLite 方言）、窗口 7/30/90 天、桶内 series 是固定的 severity 键集（schema enum 锁定）。本文沉淀桶网格的构造纪律：JS 零填充网格、单一周定义、clock-drift union——这些点在 review 中被反复问询，且每一处都有明确的「错法」。
 
 ## Guidance
 

@@ -9,7 +9,6 @@ applies_when:
   - "Designing multi-tenant credential or model-chain resolution for per-App/per-tenant review jobs"
   - "Deciding whether an operator-level (global) key/model fallback is acceptable in a BYOK product"
   - "Implementing fail-closed gates for incomplete tenant configuration in queue consumers"
-topic: legacy webhook retirement
 tags:
   - multi-tenant
   - byok

@@ -75,7 +75,7 @@ git -C '<cloneDir>' diff '<mergeBaseSha>' '<headSha>' > '<diffPath>' && <same bo
 
 The 20,000-line ceiling is a limit on rendering a diff through the diff media type, not on the repository objects. GitHub still reports the PR's base ref and its comparison, and `merge_base_commit.sha` is exactly the commit the PR's changes are measured from: base advances since the fork do not appear, so the two-dot `merge-base..head` diff equals the PR's own change set. Because the head commit is already in the clone, one depth-1 fetch of the merge base is enough history for `git diff`, and the resulting bytes travel the existing bounded read like any other capture.
 
-Measured on the prototype recorded in `{PLAN_DIR}/100-diff-too-large-fallback.md`, against that PR:
+Measured on 2026-11-07 against a diverged PR whose local merge-base diff is 69,205 lines and 2,743,756 B across 113 files:
 
 - `gh pr diff` → exit 1, `HTTP 406 … exceeded the maximum number of lines (20000)`, 0-byte file.
 - `gh api repos/<owner>/<repo>/compare/<base>...<head>` → `merge_base_commit.sha` present, `ahead_by: 155`, `behind_by: 7`, `status: diverged`.

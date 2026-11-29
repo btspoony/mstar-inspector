@@ -5,7 +5,6 @@ last_updated: 2026-11-11
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: check conclusion and publication proof
 tags:
   - check-runs
   - publication-proof
@@ -18,7 +17,7 @@ tags:
 
 ## Pair
 
-Every fast-path version of the review-Check wait (plan 313, 2026-11-06, commits `36a633cc`,
+Every fast-path version of the review-Check wait (2026-11-06, commits `36a633cc`,
 `f5164a99`, `2488f1fa`, `d1981eb0`) was falsified by a writer-side fact. The shipped rule is:
 the wait ends only on a readable persisted publication proof or the execution deadline.
 

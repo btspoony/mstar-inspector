@@ -4,7 +4,6 @@ date: 2026-11-26
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: failure diagnostics
 applies_when:
   - recording or rendering a review failure
   - publishing failure text to a public surface (GitHub Check, PR comment)

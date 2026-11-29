@@ -2,13 +2,9 @@
 module: dashboard / SPA URL-derived page state (router popstate contract)
 date: 2026-09-07
 last_updated: 2026-09-07
-description: "Pages with URL-derived state must re-derive from location via one []-mounted popstate listener on shared pure helpers: navigate() dispatches a synthetic popstate so pushes and history both reach the page, replaceState writes never fire it (loop-free), and remount-key is inert (setPath same-path bail)"
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dashboard polish round 2
-source: dashboard polish round 2 (T2 task; ruling AD-1)
-status: active
 tags:
   - spa
   - router

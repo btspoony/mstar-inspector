@@ -19,7 +19,7 @@ tags:
 
 ## Context
 
-plan「应用详情页反馈」交付时，其 workflow Assignment 头部的 `Working branch` 字段写了带描述的值（`feat/77-... (created from main; checked out in the worktree)` 而非裸分支名）。该 prose 顺着引擎链传播：execution lease 的 `worktree_path`/`working_branch` 记成 prose 值 → handoff 的 `source_branch` 跟着错 → `complete` 在校验分支一致性时拒绝 → 整个 workflow（024）无引擎动词可挽回，只能废弃并另注册新 workflow（025）重走全部状态步。
+应用详情页反馈交付（2026-09-19，PR #52）时，其 workflow Assignment 头部的 `Working branch` 字段写了带描述的值（`feat/<topic> (created from main; checked out in the worktree)` 而非裸分支名）。该 prose 顺着引擎链传播：execution lease 的 `worktree_path`/`working_branch` 记成 prose 值 → handoff 的 `source_branch` 跟着错 → `complete` 在校验分支一致性时拒绝 → 这样的 workflow 无引擎动词可挽回，只能废弃并另注册一个新 workflow 重走全部状态步。
 
 ## Guidance
 
@@ -40,6 +40,6 @@ plan「应用详情页反馈」交付时，其 workflow Assignment 头部的 `Wo
 
 ## Examples
 
-- ❌ `Working branch: feat/77-app-detail-page-feedback (created from main; checked out in the worktree)`
-- ✅ `Working branch: feat/77-app-detail-page-feedback`（来历说明写正文）
-- 复盘记录：plan「应用详情页反馈」Delivery tail + coordination note（2026-09-19）；教训在本迭代（2026-09-20 收口）结晶。
+- ❌ `Working branch: feat/<topic> (created from main; checked out in the worktree)`
+- ✅ `Working branch: feat/<topic>`（来历说明写正文）
+- 写错没有 reset 动词：2026-09-19 应用详情页反馈交付的 workflow 因头部 `Working branch` 带 prose，`complete` 分支校验拒绝、只能废弃重注册；2026-09-20 收口时把该发现前移成 prepare 之前逐字核对。

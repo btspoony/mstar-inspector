@@ -4,7 +4,6 @@ date: 2026-11-07
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: failure partition and continuation events
 tags:
   - review-failures
   - dashboard

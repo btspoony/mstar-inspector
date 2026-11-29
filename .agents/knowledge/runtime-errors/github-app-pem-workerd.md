@@ -1,5 +1,4 @@
 ---
-title: GitHub App PEM 在 workerd 上铸 JWT 的 PKCS#1→PKCS#8 陷阱
 category: runtime-errors
 problem_type: runtime_error
 symptoms:
@@ -10,12 +9,7 @@ resolution_type: code_fix
 module: app-gateway
 severity: high
 date: 2026-08-26
-status: active
-created_at: 2026-08-26
 last_updated: 2026-08-26
-source: gateway worker
-iteration: v0.2
-verified: true
 ---
 
 # GitHub App PEM 在 workerd 上铸 JWT 的 PKCS#1→PKCS#8 陷阱

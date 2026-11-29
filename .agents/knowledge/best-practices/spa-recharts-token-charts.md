@@ -5,7 +5,6 @@ last_updated: 2026-10-16
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: insights chart library migration
 tags:
   - recharts
   - charts

@@ -10,7 +10,6 @@ symptoms:
   - "Tests pass and typecheck is clean because no CSS/DOM assertion covers visibility of inactive panels"
 root_cause: "Radix TabsContent renders hidden via Presence (hidden: !present); forceMount pins present=true, so `hidden` is never applied — and the repo had no data-[state=inactive] hiding CSS. In-active-panel hiding must be supplied by the consumer when forceMount is used."
 resolution_type: code_fix
-topic: app detail model chains
 tags:
   - radix
   - tabs

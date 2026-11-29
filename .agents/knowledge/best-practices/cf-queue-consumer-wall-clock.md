@@ -8,7 +8,6 @@ severity: high
 applies_when:
   - "Sizing Cloudflare Queue consumer timeouts for sandbox review jobs"
   - "Setting EXEC/runner budgets larger than 10 minutes"
-topic: review deep-run budget
 tags:
   - cloudflare-queues
   - wall-clock
@@ -20,7 +19,7 @@ tags:
 
 ## Context
 
-v0.4 D5 originally locked a 30 minute deep runner (`1_800_000` ms). Plan QC found Cloudflare Queue **consumers are capped at 15 minutes wall-clock per invocation** (platform, non-configurable). A 30 minute in-consumer run is killed mid-flight; `finally` (guard release, sandbox destroy) may not run; retries burn quota and still DLQ.
+The deep runner was originally locked at 30 minutes (`1_800_000` ms). Plan QC found Cloudflare Queue **consumers are capped at 15 minutes wall-clock per invocation** (platform, non-configurable). A 30 minute in-consumer run is killed mid-flight; `finally` (guard release, sandbox destroy) may not run; retries burn quota and still DLQ.
 
 ## Guidance
 

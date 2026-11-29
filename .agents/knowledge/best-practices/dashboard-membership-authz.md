@@ -5,7 +5,6 @@ last_updated: 2026-11-05
 problem_type: best_practice
 category: best-practices
 severity: high
-topic: dashboard access control
 tags:
   - oauth
   - open-signin

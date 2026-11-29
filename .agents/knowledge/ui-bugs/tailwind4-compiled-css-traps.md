@@ -4,7 +4,6 @@ date: 2026-09-10
 problem_type: ui_bug
 category: ui-bugs
 severity: high
-topic: design language v2
 tags:
   - tailwind-v4
   - css-first-config
@@ -12,7 +11,6 @@ tags:
   - dead-classes
   - preflight
   - built-css-pins
-title: "Tailwind v4 compiled-CSS traps: dead utilities without theme keys + bare border currentColor + variant-prefix dedupe defeat"
 symptoms:
   - "visual feedback missing/incorrect while component tests stay green"
   - "rules absent from (or wrong-valued in) dist/spa/app-assets/*.css"
@@ -20,10 +18,9 @@ symptoms:
 root_cause: "Tailwind v4 generates utilities only from @theme keys (missing --color-* mapping = dead class); bare width-only border inherits border-color from currentColor under preflight; an override whose variant prefix differs from the copy-in base class survives tailwind-merge (prefixes differ) and loses the cascade (variant-scoped specificity wins)"
 resolution_type: code_fix
 last_updated: 2026-09-18
-source: design language v2
 ---
 
-# Tailwind v4 compiled-CSS traps（编译产物两类静默失败）
+# Tailwind v4 compiled-CSS traps（无 theme key 的死类、裸 border 的 currentColor、变体前缀错位击败去重）
 
 ## Problem
 

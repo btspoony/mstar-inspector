@@ -9,7 +9,6 @@ applies_when:
   - "Reviewing prose about SDK behaviour after a dependency upgrade"
   - "Two descriptions disagree about an installed package's mechanism"
   - "The only artefact at hand is a package's built bundle"
-topic: verifying pinned dependency behaviour
 tags:
   - dependency-verification
   - sdk

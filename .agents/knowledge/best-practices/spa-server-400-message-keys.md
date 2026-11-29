@@ -2,13 +2,9 @@
 module: dashboard / server-400 message-key localization (worker inventory + SPA resolver)
 date: 2026-09-06
 last_updated: 2026-09-06
-description: "Plain-text server 400s localize via a compile-gated key inventory: worker emits { key, message, params? } with the English face interpolated from the same dictionary entry; the SPA resolves t(key) through an isDictionaryKey gate with a never-blank fallback chain"
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: dashboard UI/UX polish
-source: dashboard UI/UX polish (T4 task; contract amendments ratified in the same pass)
-status: active
 tags:
   - i18n
   - spa

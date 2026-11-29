@@ -4,7 +4,6 @@ date: 2026-10-14
 problem_type: best_practice
 category: best-practices
 severity: medium
-topic: production deploy trigger and guard
 tags:
   - github-actions
   - github-token

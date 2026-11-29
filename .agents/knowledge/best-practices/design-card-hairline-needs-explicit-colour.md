@@ -49,8 +49,8 @@ A component that owns a card-like surface must set the hairline colour itself:
 
 Two independent QC rounds caught the same class of defect in one iteration:
 
-- Plan 102 QC seat 1 — `GroupCard` rendered no hairline colour; the test asserted `bg-card` only, so the regression was invisible.
-- Plan 104 QC seat 1 — `DataTable`'s shell and rows used bare `border` / `border-b`, resolving to `currentColor` at full strength.
+- 2026-10-30 (`7581e8e0`) — `GroupCard` rendered no hairline colour; the test asserted `bg-card` only, so the regression was invisible.
+- 2026-10-31 (`919367e6`) — `DataTable`'s shell and rows used bare `border` / `border-b`, resolving to `currentColor` at full strength.
 
 Both were fixed by adding the token colour at the consumer, never by editing `ui/*` (those copy-ins are deliberately untouched in this repo).
 

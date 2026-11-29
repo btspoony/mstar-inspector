@@ -8,7 +8,6 @@ applies_when:
   - "Adding or changing a sandbox runtime image for review execution"
   - "Wiring App-selected runtime configuration into the review pipeline"
   - "Deciding what may be baked into a container image vs synthesized at runtime"
-topic: sandbox image registry
 tags:
   - sandbox-image
   - registry

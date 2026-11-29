@@ -9,7 +9,6 @@ applies_when:
   - "Designing finding/fingerprint identity across PRs or review rounds"
   - "Any identity/hash field that consumes model-controlled text"
   - "Deduplicating LLM review output stored in D1"
-topic: finding fingerprint dedup
 tags:
   - fingerprint
   - dedup
@@ -48,4 +47,4 @@ tags:
 
 - 实现：`src/store/fingerprint.ts`（纯函数、零 import）+ `artifact-store.ts` 的写入侧消费点：persist 写入时算指纹（put），apply 按指纹复用既有 finding 行 id —— 身份只在写入时生成，读取端只查 `findings.fingerprint`
 - 测试 pin 形状：`tests/store/fingerprint.test.ts`（golden 向量 `c3f136c3fe89ebbb`、REDACTED 双 finding 不等、CJK 标点）
-- QC 交互发现全文：v0.8 第二席 QC 深审 F-001
+- 第二席 QC 深审 F-001 就落在这条交互上：两个不同 finding 的 secret 形 hint 脱敏后塌缩成同一 marker，共享一个指纹身份 → 跨 finding false-repeat
