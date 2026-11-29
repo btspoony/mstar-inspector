@@ -660,7 +660,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
     expect(auditRows(db)).toEqual([]);
   });
 
-  test("a Free target answers the paid-plan 409 and writes nothing", async () => {
+  test("a Free target answers the paid-plan refusal and writes nothing", async () => {
     const db = createMigratedTestD1();
     insertUser(db, OPERATOR);
     insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
