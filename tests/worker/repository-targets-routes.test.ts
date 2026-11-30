@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
-import { SHARED_BOT_REFUSAL } from "../../src/dashboard/entitlement";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
@@ -9,6 +8,7 @@ import { syncSplitPair, createMigratedTestD1, seedDefaultMemberships, seedTarget
 import { testAppPem } from "../helpers/rsa-key";
 import type { Env } from "../../src/worker/env";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
+import { t } from "../../src/i18n";
 
 const SESSION_SECRET = ["test", "targets", "session", "secret", "32-bytes!"].join("-");
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -689,7 +689,13 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: SHARED_BOT_REFUSAL("free") });
+    expect(await res.json()).toEqual({
+      key: "targets.addDialog.sharedBotNotInPlan",
+      params: { plan: "free" },
+      // `message` is that key rendered in `en` for logs and support; resolve it
+      // from the dictionary so a copy edit does not fail this assertion.
+      message: t("en", "targets.addDialog.sharedBotNotInPlan", { plan: "free" }),
+    });
     expect(defaultTargets(db)).toBe(0);
   });
 

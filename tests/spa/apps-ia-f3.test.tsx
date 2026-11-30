@@ -328,7 +328,7 @@ function renderApps(payload: AppsPayload, write: Partial<DefaultAppWrite> = {}):
           planFixed: false,
           saving: false,
           saved: false,
-          failed: false,
+          failure: null,
           onChoose: () => {},
           ...write,
         },
@@ -362,7 +362,7 @@ describe("default-App selector", () => {
     expect(markup).toContain('data-slot="default-app-single"');
     expect(markup).toContain("Only App");
     expect(markup).not.toContain('role="combobox"');
-    expect(markup).not.toContain(t("en", "apps.defaultApp.saveFailed"));
+    expect(markup).not.toContain(t("en", "common.saveFailed"));
   });
 
   test("a member renders neither the control nor the Free statement", () => {

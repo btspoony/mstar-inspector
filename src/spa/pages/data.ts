@@ -2215,12 +2215,24 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
 /**
  * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
+ *
+ * A refusal arrives in one of two shapes and both must survive parsing, or the
+ * dialog loses the cause and can only say "could not save":
+ * - a bare `error` token — the early plan/platform rules, answered before the
+ *   create loop, with no `created` list at all;
+ * - a keyed body — the shared-bot capability refusal — also without `created`.
+ * `refusal` reports that shape, and only that shape: a body carrying a `created`
+ * list is an outcome (the route's partial answers carry `error` beside it), so
+ * the caller can never read a refusal as an empty successful creation. Any
+ * other body stays unreadable, so a malformed answer is never mistaken for a
+ * refusal the dialog can name.
  */
 export function parseTargetCreate(body: string): {
   created: CreatedTarget[];
   duplicates: InstallationRepositoryOption[];
   refused: InstallationRepositoryOption[];
   error: string | null;
+  refusal: boolean;
 } | null {
   let parsed: unknown;
   try {
@@ -2228,9 +2240,12 @@ export function parseTargetCreate(body: string): {
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.created)) return null;
+  if (!isRecord(parsed)) return null;
+  const refusal = typeof parsed.error === "string" || typeof parsed.key === "string";
+  const written = Array.isArray(parsed.created) ? parsed.created : refusal ? [] : null;
+  if (written === null) return null;
   const created: CreatedTarget[] = [];
-  for (const value of parsed.created) {
+  for (const value of written) {
     if (!isRecord(value)) continue;
     const { target_id, repo_id, repo_owner, repo_name } = value;
     if (
@@ -2259,6 +2274,9 @@ export function parseTargetCreate(body: string): {
     duplicates: parseRows(parsed.duplicates),
     refused: parseRows(parsed.refused),
     error: typeof parsed.error === "string" ? parsed.error : null,
+    // Only a body with no `created` list is a refusal. A partial outcome uses
+    // the same `error` field to name the rule that cut it short.
+    refusal: refusal && !Array.isArray(parsed.created),
   };
 }
 /**

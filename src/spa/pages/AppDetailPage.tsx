@@ -27,6 +27,7 @@ import {
   SettingsView,
   pendingConfirmCopy,
   postPinnedOutcome,
+  settingsErrorMessage,
 } from "./SettingsPage";
 import { AppDeliveryTab } from "./AppDeliveryTab";
 import { fetchJson, patchJson } from "../api";
@@ -891,31 +892,52 @@ export function AppShareSection({
 }) {
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [stale, setStale] = useState(false);
+  // The warn a landed write leaves behind until a read has seen it. It is the
+  // lock as well as the copy: while it is set the switch keeps its pre-write
+  // direction and refuses to act on it.
+  const [stale, setStale] = useState<OpNotice | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  // A re-read that published a fresh scope is the only thing that clears the
-  // stale lock; until then the switch keeps its pre-write direction and must
-  // not act on it (see `submitScope`).
-  useEffect(() => setStale(false), [app.scope]);
+  // A landing — a re-read that replaced the payload — is what releases the
+  // switch, and it releases it even when the landed scope reads the same,
+  // because the lock means "no read has seen this write yet", not "the scope
+  // changed". `appRef` is the identity read at await time: the page's reload
+  // answers false both when it failed and when a newer reload superseded it, so
+  // only a landing that arrives after this section's own reload started can
+  // stand in for the read it did not get.
+  const appRef = useRef(app);
+  appRef.current = app;
+  useEffect(() => setStale(null), [app]);
   async function submitScope(scope: "owned" | "shared"): Promise<void> {
     setBusy(true);
     try {
-      const { status } = await patchJson(
+      const { status, body } = await patchJson(
         `${apiBase()}/api/apps/${encodeURIComponent(appId)}/scope`,
         { scope, ...(scope === "owned" ? { confirm: true } : {}) },
       );
       if (status < 200 || status >= 300) {
-        setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+        // This route's 404/409 refusals still carry English prose and no key,
+        // so the resolver's write fallback is the only copy they can render —
+        // recorded in docs/specs/feature/bot-scope-and-claiming.md § Known
+        // limitations.
+        setNotice({ kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") });
         return;
       }
       const saved = t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved");
       // The write landed, so the rendered state must come from a re-read: the
       // old scope is now a lie in both directions, and acting on it would send
-      // the wrong transition (a second share-on instead of the revoke).
+      // the wrong transition (a second share-on instead of the revoke). The
+      // baseline is taken here, after the PATCH and before this section's own
+      // reload: a read that landed during the write predates it and cannot
+      // vouch for it, while one that lands from here on supersedes the reload
+      // and carries the post-write truth.
+      const beforeRead = appRef.current;
       if (!(await onReload({ background: true }))) {
-        setStale(true);
-        setNotice({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
-        return;
+        // No landing since this read started: the reload genuinely failed, so
+        // the switch keeps its pre-write direction and stays locked.
+        if (appRef.current === beforeRead) {
+          setStale({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
+          return;
+        }
       }
       setNotice({ kind: "success", message: saved });
     } catch {
@@ -943,9 +965,9 @@ export function AppShareSection({
             role="switch"
             aria-checked={sharing}
             variant="secondary"
-            disabled={busy || stale}
+            disabled={busy || stale !== null}
             onClick={() => {
-              if (busy || stale) return;
+              if (busy || stale !== null) return;
               if (sharing) setPending(true);
               else void submitScope("shared");
             }}
@@ -953,7 +975,7 @@ export function AppShareSection({
             {t(locale, "apps.shareAppSwitch")}
           </Button>
         </div>
-        <NoticeRegion notice={notice} />
+        <NoticeRegion notice={stale ?? notice} />
       </div>
       {pending ? (
         <Dialog open onOpenChange={(open) => { if (!open) setPending(false); }}>

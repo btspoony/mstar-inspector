@@ -382,6 +382,83 @@ describe("the installed empty state renders ONE create control", () => {
   });
 });
 
+describe("the default-App write renders its refusal through the one resolver", () => {
+  const PRO_BOOT: SpaBoot = {
+    ...BOOT,
+    memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+  };
+  const twoApps = (): Record<string, unknown> => ({
+    viewer: { login: "mallory", role: "admin" },
+    apps: [
+      app({ github_app_id: 101, bot_id: "bot-1", github_name: "First App", github_slug: "first" }),
+      app({ github_app_id: 102, bot_id: "bot-2", github_name: "Second App", github_slug: "second" }),
+    ],
+    shared_bots: [],
+    shared_apps: [],
+    default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null },
+    month_plan_rp: null,
+    quota_error: false,
+  });
+
+  const writeAndRead = async (refusal: Response): Promise<string> => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? refusal
+        : new Response(JSON.stringify(twoApps()), { status: 200, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: PRO_BOOT })));
+      await settle();
+      const trigger = win.document.querySelector('[role="combobox"]');
+      await act(async () => {
+        trigger?.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+        trigger?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      const option = [...win.document.querySelectorAll('[role="option"]')].find((node) => node.textContent === "First App");
+      await act(async () => {
+        option?.dispatchEvent(new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+        option?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await settle();
+      return container.textContent ?? "";
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  };
+
+  test("a keyed planFixed refusal renders its own copy, never the generic fallback", async () => {
+    const text = await writeAndRead(
+      new Response(JSON.stringify({ key: "apps.defaultApp.planFixed", message: "On the Free plan…" }), {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(text).toContain(t("en", "apps.defaultApp.planFixed"));
+    expect(text).not.toContain(t("en", "common.saveFailed"));
+  });
+
+  test("a keyless refusal renders the write fallback, never the server prose", async () => {
+    const text = await writeAndRead(
+      new Response(JSON.stringify({ message: "that App is not visible here" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(text).toContain(t("en", "common.saveFailed"));
+    expect(text).not.toContain("that App is not visible here");
+    expect(text).not.toContain(t("en", "apps.defaultApp.planFixed"));
+  });
+});
+
 /**
  * QC F3-4: a browser Back/Forward onto the legacy `?tab=bots` address must land
  * on `/bots`. The parsed tab can equal the CURRENT one (`?tab=bots` resolves to

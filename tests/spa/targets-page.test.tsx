@@ -1313,6 +1313,47 @@ describe("target create parser", () => {
     ]);
     expect(parsed?.duplicates).toEqual([{ repo_id: 501, owner: "acme", name: "api" }]);
   });
+
+  test("a keyed refusal with no created list is readable, so the dialog reaches the resolver", () => {
+    const parsed = parseTargetCreate(
+      JSON.stringify({ key: "targets.addDialog.sharedBotNotInPlan", params: { plan: "free" }, message: "x" }),
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed?.created).toEqual([]);
+    expect(parsed?.error).toBeNull();
+    expect(parsed?.refusal).toBe(true);
+  });
+
+  test("an early platform token refusal (no created list, no key) is readable and keeps its token", () => {
+    for (const token of ["platform_app_unavailable", "platform_app_not_installed", "platform_app_required"]) {
+      const parsed = parseTargetCreate(JSON.stringify({ error: token }));
+      expect(parsed, token).not.toBeNull();
+      expect(parsed?.error).toBe(token);
+      expect(parsed?.created).toEqual([]);
+      expect(parsed?.duplicates).toEqual([]);
+      expect(parsed?.refused).toEqual([]);
+      expect(parsed?.refusal).toBe(true);
+    }
+  });
+
+  test("a partial-outcome body is not a refusal, whatever it carries beside `created`", () => {
+    const parsed = parseTargetCreate(
+      JSON.stringify({
+        error: "platform_app_required",
+        created: [{ target_id: "t-9", repo_id: 901, repo_owner: "acme", repo_name: "new" }],
+        refused: [{ repo_id: 502, owner: "acme", name: "web" }],
+      }),
+    );
+    expect(parsed?.refusal).toBe(false);
+    expect(parsed?.created).toHaveLength(1);
+    expect(parsed?.refused).toHaveLength(1);
+  });
+
+  test("a body that is neither a partial outcome nor a structured refusal stays unreadable", () => {
+    expect(parseTargetCreate(JSON.stringify({ message: "Server prose" }))).toBeNull();
+    expect(parseTargetCreate(JSON.stringify({ created: "nope" }))).toBeNull();
+    expect(parseTargetCreate("not json")).toBeNull();
+  });
 });
 
 describe("the list failure face", () => {
@@ -1839,6 +1880,117 @@ describe("add-repository dialog preselect (S7)", () => {
       expect(view.sent.some((wire) => wire.url.endsWith("/api/apps/9999"))).toBe(false);
     } finally {
       await view.unmount();
+    }
+  });
+});
+
+describe("target creation refusal copy (I-000779)", () => {
+  const proBoot: SpaBoot = {
+    ...BOOT,
+    memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+  };
+  const SHARED_BOT_PROSE =
+    "This target was not created on the shared bot. The shared bot is not included in this workspace's plan (free). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.";
+
+  const submitOnce = async (answer: () => Response): Promise<string> => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: proBoot }), (wire) => {
+      if (wire.url.endsWith("/api/targets") && wire.method === "POST") return answer();
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.endsWith("/api/apps")) {
+        return wireJson({
+          viewer: { login: "mallory", role: "owner" },
+          apps: [{ github_app_id: 9401, bot_id: "bot-1", github_name: "Acme Inspector", github_slug: "acme-inspector" }],
+          default_app: null,
+          shared_bots: [],
+        });
+      }
+      if (wire.url.endsWith("/api/apps/9401")) return settingsWith(INSTALLED);
+      if (wire.url.endsWith("/installation-repositories")) return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      return wireJson({});
+    });
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+      await filter(view.win, "acme");
+      await view.click(
+        view.win.document.querySelector('[role="dialog"] input[type="checkbox"]') as unknown as DomElement | null,
+      );
+      await view.click(confirmButton(view.win));
+      return view.dialog()?.textContent ?? "";
+    } finally {
+      await view.unmount();
+    }
+  };
+
+  test("the shared-bot capability refusal renders its dictionary copy, never the body's message", async () => {
+    // The server sets `message` to the same sentence; a differing one proves
+    // the resolver reads `key`+`params` and never echoes `message`.
+    const text = await submitOnce(() =>
+      wireJson(
+        {
+          key: "targets.addDialog.sharedBotNotInPlan",
+          params: { plan: "free" },
+          message: `${SHARED_BOT_PROSE} (server prose)`,
+        },
+        400,
+      ),
+    );
+    expect(text).toContain(t("en", "targets.addDialog.sharedBotNotInPlan", { plan: "free" }));
+    expect(text).not.toContain("(server prose)");
+    expect(text).not.toContain(t("en", "common.saveFailed"));
+  });
+
+  test("a keyless refusal (the App share route's shape) renders the write fallback, never the prose", async () => {
+    const text = await submitOnce(() => wireJson({ error: "app is outside the official workspace" }, 409));
+    expect(text).toContain(t("en", "common.saveFailed"));
+    expect(text).not.toContain("app is outside the official workspace");
+  });
+
+  test("an unknown key and a non-interpolable params map render the write fallback", async () => {
+    for (const body of [
+      { key: "targets.addDialog.from_a_newer_server", message: "Server prose" },
+      { key: "targets.addDialog.sharedBotNotInPlan", params: { plan: { id: "free" } }, message: "Server prose" },
+    ]) {
+      const text = await submitOnce(() => wireJson(body, 400));
+      expect(text).toContain(t("en", "common.saveFailed"));
+      expect(text).not.toContain("Server prose");
+    }
+  });
+
+  test.each([
+    ["platform_app_unavailable", "targets.addDialog.platformUnavailable"],
+    ["platform_app_not_installed", "targets.addDialog.platformInstallRequired"],
+    ["platform_app_required", "targets.addDialog.platformFixed"],
+  ] as const)(
+    "the early %s refusal (bare token, no created list) renders its own copy, not the fallback",
+    async (token, key) => {
+      const text = await submitOnce(() => wireJson({ error: token }, 409));
+      expect(text).toContain(t("en", key));
+      expect(text).not.toContain(t("en", "common.saveFailed"));
+    },
+  );
+
+  test("a 2xx whose body is a refusal shape never reads as an empty successful creation", async () => {
+    // A proxy or intermediary can turn the refusal's status into a 2xx while the
+    // body stays a refusal. `submitOnce` returns the dialog's text (`""` once it
+    // has closed), so an empty string is exactly the bug: the dialog closed as
+    // if the rows were created.
+    const cases = [
+      { body: { error: "platform_app_required" }, copy: "targets.addDialog.platformFixed" },
+      {
+        body: { key: "targets.addDialog.sharedBotNotInPlan", params: { plan: "free" }, message: SHARED_BOT_PROSE },
+        copy: "targets.addDialog.sharedBotNotInPlan",
+      },
+    ] as const;
+    for (const { body, copy } of cases) {
+      const text = await submitOnce(() => wireJson(body, 200));
+      expect(text, JSON.stringify(body)).not.toBe("");
+      expect(text).toContain(copy === "targets.addDialog.sharedBotNotInPlan"
+        ? t("en", copy, { plan: "free" })
+        : t("en", copy));
+      expect(text).not.toContain(t("en", "common.saveFailed"));
     }
   });
 });

@@ -443,20 +443,6 @@ export function ACCEPT_MEMBER_CAP_REFUSAL(includedMembers: number): string {
   return `You were not added. This workspace is at its plan's limit of ${includedMembers} members. An owner or admin must remove a member, or the workspace must move to a larger plan, before this invite can be accepted. The invite is still pending.`;
 }
 
-/**
- * The Product copy for a target creation the shared-bot capability refuses,
- * verbatim (§ Refusal copy). Answered as the 400 body of the form-POST family,
- * which carries no error-code field — so this text IS the refusal.
- *
- * It names the plan because this reader can act on it: use an App the
- * workspace owns, or have an operator move the workspace to a plan that
- * includes the shared bot. The plan id interpolates as stored; every
- * server-built refusal body on this surface is English.
- */
-export function SHARED_BOT_REFUSAL(planId: string): string {
-  return `This target was not created on the shared bot. The shared bot is not included in this workspace's plan (${planId}). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.`;
-}
-
 /** Refusal for a creation / acceptance that would exceed the free slot: a 409 body. */
 export class FreeWorkspaceSlotError extends Error {
   constructor(body: string) {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type SubmitEvent, type ReactNode } from "react";
+import { useEffect, useState, type SubmitEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, Plus } from "lucide-react";
 import { isDictionaryKey, t, type DictionaryKey } from "../../i18n";
 import {
@@ -28,6 +28,7 @@ import { SectionCard, SectionCardTitle } from "../components/SectionCard";
 import { fetchJson, postForm, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
+import { requestOwnership } from "../request-ownership";
 import { apiBase, currentOrigin } from "../workspace-base";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
@@ -148,28 +149,37 @@ export function verifyRefusalMessage(locale: SpaBoot["locale"], status: number, 
       );
   }
 }
-export function settingsErrorMessage(locale: SpaBoot["locale"], body: string): string {
+/**
+ * The SPA's one refusal → copy boundary. Copy comes only from the dictionary:
+ * a body carrying a `key` this build knows renders that key's copy; anything
+ * else — an unknown key from a newer server, non-interpolable params, a bare
+ * token, a raw body — renders the fallback its CALL SITE names, because the
+ * resolver serves both a settings write and the provider-model preview `GET`.
+ * A server `message` is never rendered: it is `en`, unbounded, and carries no
+ * stable identity a translator or a test could hold.
+ */
+export function settingsErrorMessage(
+  locale: SpaBoot["locale"],
+  body: string,
+  fallback: "common.loadFailed" | "common.saveFailed",
+): string {
   try {
     const parsed = JSON.parse(body) as {
       key?: unknown;
       params?: unknown;
       code?: unknown;
-      message?: unknown;
       selector?: unknown;
     };
     if (typeof parsed.key === "string" && isDictionaryKey(parsed.key)) {
-      if (!paramsInterpolable(parsed.params)) return t(locale, "common.loadFailed");
+      if (!paramsInterpolable(parsed.params)) return t(locale, fallback);
       return t(locale, parsed.key, parsed.params as Record<string, string | number> | undefined);
     }
     if (parsed.code === "not_in_verified_models" && typeof parsed.selector === "string") {
       return t(locale, "settings.membership.not_in_verified_models", { selector: parsed.selector });
     }
-    if (typeof parsed.message === "string" && parsed.message.trim()) {
-      return parsed.message.trim();
-    }
   } catch {
   }
-  return body.trim() || t(locale, "common.loadFailed");
+  return t(locale, fallback);
 }
 /**
  * Resolve a settings/pinned POST response to its op outcome: a mapped 4xx
@@ -185,7 +195,7 @@ export function settingsOpOutcome(
   successMessage?: string,
 ): OpNotice {
   if (status < 200 || status >= 300) {
-    return { kind: "error", message: settingsErrorMessage(locale, body) };
+    return { kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") };
   }
   if (removeChanged(body) === false) {
     return { kind: "warn", message: t(locale, "settings.removeNoChange") };
@@ -370,7 +380,7 @@ export function AppInfoSection({
       });
       const body = await res.text();
       if (!res.ok) {
-        const failure: OpNotice = { kind: "error", message: settingsErrorMessage(locale, body) };
+        const failure: OpNotice = { kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") };
         setNotice(failure);
         return;
       }
@@ -524,7 +534,11 @@ export function AppInstallSection({
   const href = appInstallHref(slug);
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
+  // The bind busy row belongs to the request that owns it: an older request's
+  // `finally` must not re-enable the button a newer request still holds.
+  const [bindOwnership] = useState(requestOwnership);
   async function bindInstallation(installationId: number): Promise<void> {
+    const request = bindOwnership.begin();
     setBinding(installationId);
     setBindFailed(false);
     try {
@@ -536,7 +550,7 @@ export function AppInstallSection({
       if (outcome === "authorize") return;
       await onReload({ background: true });
     } finally {
-      setBinding(null);
+      if (bindOwnership.owns(request)) setBinding(null);
     }
   }
   const body = (

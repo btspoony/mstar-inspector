@@ -107,6 +107,8 @@ export type CheckAttempt = {
   correctionGeneration: number | null;
   correctionDispatchedMs: number | null;
   createdAtMs: number;
+  /** The Bot `begin` recorded for this attempt; null before that write and on a pre-0126 row. */
+  executorBotId: string | null;
 };
 
 /** The remote facts an adapter read from GitHub (spec §7.9) — evidence, not opinion. */
@@ -367,6 +369,7 @@ function attemptOf(row: ReviewCheckRow): CheckAttempt {
     correctionGeneration: row.correction_generation,
     correctionDispatchedMs: row.correction_dispatched_ms,
     createdAtMs: row.created_ms,
+    executorBotId: row.executor_bot_id,
   };
 }
 

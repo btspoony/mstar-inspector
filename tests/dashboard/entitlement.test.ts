@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { checkEntitlement, SHARED_BOT_REFUSAL } from "../../src/dashboard/entitlement";
+import { checkEntitlement } from "../../src/dashboard/entitlement";
+import { t } from "../../src/i18n";
 import type { DeploymentMode } from "../../src/worker/env";
 import type { WorkspaceStoreD1 } from "../../src/dashboard/workspace-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -325,10 +326,16 @@ describe("checkEntitlement — the plan is read per call", () => {
   });
 });
 
-describe("SHARED_BOT_REFUSAL", () => {
-  test("names the plan this reader can change, verbatim", () => {
-    expect(SHARED_BOT_REFUSAL("free")).toBe(
+/**
+ * The refusal is copy, so it lives in the dictionary beside the other add-dialog
+ * faces — not in a server constant. The sentence is the retired `en` one
+ * verbatim, with the plan interpolated, so no information is lost.
+ */
+describe("the shared-bot refusal copy", () => {
+  test("names the plan this reader can change, verbatim, in both locales", () => {
+    expect(t("en", "targets.addDialog.sharedBotNotInPlan", { plan: "free" })).toBe(
       "This target was not created on the shared bot. The shared bot is not included in this workspace's plan (free). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.",
     );
+    expect(t("zh_CN", "targets.addDialog.sharedBotNotInPlan", { plan: "free" })).toContain("free");
   });
 });
