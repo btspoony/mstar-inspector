@@ -2824,3 +2824,284 @@ describe("client credentials (migration 0130)", () => {
     expect(await store.getAppById("app-never")).toBeNull();
   });
 });
+
+describe("repo claims (migration 0131)", () => {
+  const OWNER = "ws-owner";
+  const OTHER = "ws-other";
+  const INSTALL = 901;
+
+  function repoClaimsWorld(): { db: TestD1; store: ReturnType<typeof createReviewBotsStore>; actor: string } {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OWNER);
+    seedWorkspace(db, OTHER);
+    seedScopedBot(db, "app-repo", { workspaceId: OWNER, scope: "shared" });
+    // The owner's state and chain, exactly as `createApp` writes them: the
+    // claim batch copies this chain for a new claiming workspace.
+    db.raw.run(
+      `INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+         VALUES ('app-repo', '${OWNER}', '2026-01-01T00:00:00.000Z');
+       INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+         VALUES ('app-repo', '${OWNER}', 1, 'app-repo');`,
+    );
+    seedInstallation(db, "app-repo", INSTALL);
+    return {
+      db,
+      store: createReviewBotsStore(db),
+      actor: seedWorkspaceMember(db, OWNER, "repo-manager", "owner"),
+    };
+  }
+
+  const ref = (repoId: number) => ({ repoId, owner: "acme", name: `repo-${repoId}` });
+
+  type ClaimRow = {
+    repo_id: number;
+    workspace_id: string;
+    repo_owner: string;
+    repo_name: string;
+    claimed_at: string;
+  };
+
+  const claimRows = (db: TestD1): ClaimRow[] =>
+    db.raw
+      .query(
+        `SELECT repo_id, workspace_id, repo_owner, repo_name, claimed_at
+           FROM installation_repo_claims WHERE app_id = 'app-repo' ORDER BY repo_id`,
+      )
+      .all() as ClaimRow[];
+
+  test("claims every candidate for the workspace, and one repo has one owner", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const stamp = await store.currentTimestamp();
+
+    const result = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11), ref(12)],
+      stamp,
+    });
+
+    expect(result).toEqual({ claimed: [ref(11), ref(12)], skipped: [], refused: null });
+    expect(claimRows(db)).toEqual([
+      { repo_id: 11, workspace_id: OWNER, repo_owner: "acme", repo_name: "repo-11", claimed_at: stamp },
+      { repo_id: 12, workspace_id: OWNER, repo_owner: "acme", repo_name: "repo-12", claimed_at: stamp },
+    ]);
+  });
+
+  test("two workspaces claim disjoint sets; a third sees the owner named and its row unchanged", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    const stamp = await store.currentTimestamp();
+
+    const first = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11), ref(12)],
+      stamp,
+    });
+    expect(first.claimed).toEqual([ref(11), ref(12)]);
+    const ownerRows = claimRows(db);
+
+    const second = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: otherActor,
+      repos: [ref(13)],
+      stamp,
+    });
+    expect(second).toEqual({ claimed: [ref(13)], skipped: [], refused: null });
+
+    // A later batch that collides on 11 claims only its own repository and
+    // reports the owner of the rest — never taking the row.
+    const third = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: otherActor,
+      repos: [ref(11), ref(14)],
+      stamp,
+    });
+    expect(third.claimed).toEqual([ref(14)]);
+    expect(third.skipped).toEqual([{ ...ref(11), workspaceId: OWNER, workspaceName: OWNER }]);
+    expect(third.refused).toBeNull();
+
+    // The first workspace's rows are byte-for-byte what they were.
+    expect(claimRows(db).slice(0, 2)).toEqual(ownerRows);
+  });
+
+  test("a same-workspace replay is idempotent and reads back as claimed", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const stamp = await store.currentTimestamp();
+
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11)],
+      stamp,
+    });
+    const rows = claimRows(db);
+
+    const replay = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11)],
+      stamp,
+    });
+    expect(replay).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+    expect(claimRows(db)).toEqual(rows);
+  });
+
+  test("the install state and the owner's chain are created once, and bound_workspace_id is never written", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const stamp = await store.currentTimestamp();
+    const bindings = (): unknown =>
+      db.raw.query("SELECT installation_id, bound_workspace_id FROM github_app_installations").all();
+
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: seedWorkspaceMember(db, OTHER, "other-manager", "admin"),
+      repos: [ref(11)],
+      stamp,
+    });
+
+    expect(
+      db.raw.query("SELECT github_app_id, workspace_id FROM app_installations WHERE workspace_id = ?").all(OTHER),
+    ).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
+    expect(
+      db.raw.query("SELECT position, bot_id FROM app_install_bots WHERE workspace_id = ?").all(OTHER),
+    ).toEqual([{ position: 1, bot_id: "app-repo" }]);
+
+    // The legacy binding is a different claim surface; this path never touches it.
+    expect(bindings()).toEqual([{ installation_id: INSTALL, bound_workspace_id: null }]);
+    expect(actor).not.toBeNull();
+  });
+
+  test("a live legacy-bound installation refuses repo claims; a retired one does not", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    const stamp = await store.currentTimestamp();
+    claimRow(db, "app-repo", INSTALL, OWNER);
+
+    const refused = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: otherActor,
+      repos: [ref(11)],
+      stamp,
+    });
+    expect(refused).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(db)).toEqual([]);
+
+    // The binding's workspace is retired: the installation reads as unclaimed.
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OWNER]);
+    const admitted = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: otherActor,
+      repos: [ref(11)],
+      stamp,
+    });
+    expect(admitted).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+    expect(actor).not.toBeNull();
+  });
+
+  test("a retired workspace or a demoted manager writes zero rows", async () => {
+    const retired = repoClaimsWorld();
+    const stamp = await retired.store.currentTimestamp();
+    retired.db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OWNER]);
+    expect(
+      await retired.store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: retired.actor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(retired.db)).toEqual([]);
+
+    const demoted = repoClaimsWorld();
+    demoted.db.raw.run("UPDATE workspace_members SET role = 'member' WHERE workspace_id = ?", [OWNER]);
+    expect(
+      await demoted.store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: demoted.actor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(demoted.db)).toEqual([]);
+  });
+
+  test("an empty candidate list writes nothing and is not a refusal", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: actor,
+        repos: [],
+        stamp: await store.currentTimestamp(),
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: null });
+    expect(claimRows(db)).toEqual([]);
+    // The fixture's owner state is the only one; an empty batch creates nothing.
+    expect(db.raw.query("SELECT workspace_id FROM app_installations").all()).toEqual([{ workspace_id: OWNER }]);
+  });
+
+  test("the reads name an installation's claims, a workspace's installations and its repo ids", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    const stamp = await store.currentTimestamp();
+    seedInstallation(db, "app-repo", INSTALL + 1);
+
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11), ref(12)],
+      stamp,
+    });
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL + 1,
+      workspaceId: OTHER,
+      actorUserId: otherActor,
+      repos: [ref(21)],
+      stamp,
+    });
+
+    expect(await store.listRepoClaims("app-repo", INSTALL)).toEqual([
+      { repoId: 11, repoOwner: "acme", repoName: "repo-11", workspaceId: OWNER, workspaceName: OWNER },
+      { repoId: 12, repoOwner: "acme", repoName: "repo-12", workspaceId: OWNER, workspaceName: OWNER },
+    ]);
+    expect(await store.listRepoClaims("app-repo", INSTALL + 1)).toEqual([
+      { repoId: 21, repoOwner: "acme", repoName: "repo-21", workspaceId: OTHER, workspaceName: OTHER },
+    ]);
+
+    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL]);
+    expect(await store.listRepoClaimInstallations("app-repo", OTHER)).toEqual([INSTALL + 1]);
+    expect(await store.listRepoClaimInstallations("app-repo", "ws-nobody")).toEqual([]);
+
+    expect(await store.listWorkspaceRepoClaimIds("app-repo", OWNER)).toEqual(new Set([11, 12]));
+    expect(await store.listWorkspaceRepoClaimIds("app-repo", OTHER)).toEqual(new Set([21]));
+    expect(await store.listWorkspaceRepoClaimIds("app-repo", "ws-nobody")).toEqual(new Set());
+  });
+});

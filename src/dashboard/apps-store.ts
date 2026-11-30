@@ -208,6 +208,25 @@ export type BindInstallationOutcome =
   | "not_manager";
 
 /**
+ * One repository a caller wants to claim: the identity GitHub gave it plus the
+ * names it reported at claim time. The names are display text — `repo_id` is
+ * the identity a rename cannot move.
+ */
+export type RepoClaimRef = { repoId: number; owner: string; name: string };
+
+/**
+ * One claim batch's outcome: the candidates this workspace now owns, the ones
+ * another workspace already owned (named, never taken), and the single refusal
+ * that answers when nothing could be written because the workspace or the
+ * actor's membership stopped being live mid-flow.
+ */
+export type RepoClaimOutcome = {
+  claimed: RepoClaimRef[];
+  skipped: Array<RepoClaimRef & { workspaceId: string; workspaceName: string | null }>;
+  refused: "workspace_gone" | null;
+};
+
+/**
  * One installation INCLUDING a removed one — the bound-state read. Unlike
  * `AppInstallationRow` (the install-health panel's PRESENT rows), a removed
  * installation is exactly what this answers: a target keeps its binding
@@ -575,7 +594,13 @@ function installStateInsert(
     .bind(appId, workspaceId);
 }
 
-const BIND_WROTE_GUARD = " AND changes() > 0";
+/**
+ * The install-state guard both claim paths share: `changes()` is the affected
+ * count of the statement immediately before the insert, so the state and the
+ * chain are created only when that write actually landed — a bind or a claim
+ * batch that was refused or fully skipped writes none.
+ */
+const WROTE_GUARD = " AND changes() > 0";
 
 async function isWorkspaceManager(
   db: AppsStoreD1,
@@ -615,6 +640,57 @@ function installChainCopy(
                              AND ib.workspace_id = ?2)`,
     )
     .bind(appId, workspaceId);
+}
+
+/**
+ * One claim batch's INSERT: every candidate in one statement over a JSON array,
+ * so the whole batch is a single write whose guards see one snapshot. The four
+ * `EXISTS` restate the callback's checks inside the write — a workspace retired
+ * or a manager demoted after the callback checked writes zero rows — and the
+ * last one is compass D9: a live `bound_workspace_id` owns the whole
+ * installation and admits no repo claim, while a retired binding's workspace
+ * reads as unclaimed (the rule `getInstallationBinding` already applies).
+ * `ON CONFLICT` keeps an already-owned repository with its owner; the read-back
+ * reports who that is.
+ */
+function repoClaimInsert(
+  db: AppsStoreD1,
+  input: { appId: string; installationId: number; workspaceId: string; actorUserId: string; stamp: string; reposJson: string },
+): AppsStoreStatement {
+  return db
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       SELECT ?1, ?2, json_extract(j.value, '$.repo_id'), ?3,
+              json_extract(j.value, '$.owner'), json_extract(j.value, '$.name'), ?4, ?5
+         FROM json_each(?6) AS j
+        WHERE EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND g.deleted_at IS NULL)
+          AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?3 AND ws.deleted_at IS NULL)
+          AND EXISTS (SELECT 1 FROM workspace_members wm
+                       WHERE wm.workspace_id = ?3 AND wm.user_id = ?4 AND wm.role IN ('owner','admin'))
+          AND NOT EXISTS (SELECT 1 FROM github_app_installations i
+                           JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                          WHERE i.app_id = ?1 AND i.installation_id = ?2)
+       ON CONFLICT (app_id, repo_id) DO NOTHING`,
+    )
+    .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId, input.stamp, input.reposJson);
+}
+
+/**
+ * The batch's last statement: every candidate's current owner, so the caller
+ * splits `claimed` from `skipped` by what the database holds — never by what the
+ * insert hoped to write. A row this batch created and a row a replay finds are
+ * the same row here, which is what makes a repeat claim idempotent.
+ */
+function repoClaimReadBack(db: AppsStoreD1, appId: string, repoIdsJson: string): AppsStoreStatement {
+  return db
+    .prepare(
+      `SELECT c.repo_id, c.workspace_id, w.name AS workspace_name
+         FROM installation_repo_claims c
+         LEFT JOIN workspaces w ON w.id = c.workspace_id
+        WHERE c.app_id = ?1 AND c.repo_id IN (SELECT value FROM json_each(?2))`,
+    )
+    .bind(appId, repoIdsJson);
 }
 
 async function readClock(db: AppsStoreD1): Promise<string> {
@@ -1681,7 +1757,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
               ),
             ]),
         bind,
-        installStateInsert(db, appId, workspaceId, BIND_WROTE_GUARD),
+        installStateInsert(db, appId, workspaceId, WROTE_GUARD),
         installChainCopy(db, appId, workspaceId),
         ...(record === undefined ? [] : [installRecordCompensate(db, record.id)]),
       ]);
@@ -1809,6 +1885,122 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         )
         .bind(appId, workspaceId)
         .first<{ installation_id: number; account_login: string | null; removed_at: string | null }>();
+    },
+
+    /**
+     * Claim every candidate repository of one installation for `workspaceId` in
+     * ONE batch: the guarded insert, the install state and the owner's chain
+     * (each keyed off the previous statement's `changes() > 0`), then the
+     * read-back that decides `claimed` versus `skipped`. Nothing here writes
+     * `bound_workspace_id` — the legacy binding is a different claim surface and
+     * only ever consulted.
+     *
+     * `refused` is the batch's empty-write answer: the insert's guards admit
+     * nothing while candidates were offered, so the workspace is retired or the
+     * actor is no longer its manager (or a live legacy binding owns the whole
+     * installation). The callback's earlier checks already told those apart; this
+     * is the same verdict they answer at the write.
+     */
+    async claimInstallationRepos(input: {
+      appId: string;
+      installationId: number;
+      workspaceId: string;
+      actorUserId: string;
+      repos: RepoClaimRef[];
+      stamp: string;
+    }): Promise<RepoClaimOutcome> {
+      if (input.repos.length === 0) return { claimed: [], skipped: [], refused: null };
+      const reposJson = JSON.stringify(
+        input.repos.map((repo) => ({ repo_id: repo.repoId, owner: repo.owner, name: repo.name })),
+      );
+      const repoIdsJson = JSON.stringify(input.repos.map((repo) => repo.repoId));
+      const results = await db.batch([
+        repoClaimInsert(db, { ...input, reposJson }),
+        installStateInsert(db, input.appId, input.workspaceId, WROTE_GUARD),
+        installChainCopy(db, input.appId, input.workspaceId),
+        repoClaimReadBack(db, input.appId, repoIdsJson),
+      ]);
+
+      const holders = new Map(
+        (results[3]!.results as Array<{ repo_id: number; workspace_id: string; workspace_name: string | null }>).map(
+          (row) => [row.repo_id, row],
+        ),
+      );
+      const claimed: RepoClaimRef[] = [];
+      const skipped: RepoClaimOutcome["skipped"] = [];
+      for (const repo of input.repos) {
+        const holder = holders.get(repo.repoId);
+        if (holder === undefined) continue;
+        if (holder.workspace_id === input.workspaceId) {
+          claimed.push(repo);
+        } else {
+          skipped.push({ ...repo, workspaceId: holder.workspace_id, workspaceName: holder.workspace_name });
+        }
+      }
+      const refused = claimed.length === 0 && skipped.length === 0 ? "workspace_gone" : null;
+      return { claimed, skipped, refused };
+    },
+
+    /**
+     * One installation's claims as the result page reads them: every row with
+     * its claiming workspace's name, including a claim held by a workspace that
+     * has since been retired (`workspace_name` NULL) — the row is what the
+     * result page reports, and hiding it would claim the repository is free.
+     */
+    async listRepoClaims(
+      appId: string,
+      installationId: number,
+    ): Promise<
+      Array<{
+        repoId: number;
+        repoOwner: string;
+        repoName: string;
+        workspaceId: string;
+        workspaceName: string | null;
+      }>
+    > {
+      const res = await db
+        .prepare(
+          `SELECT c.repo_id AS repoId, c.repo_owner AS repoOwner, c.repo_name AS repoName,
+                  c.workspace_id AS workspaceId, w.name AS workspaceName
+             FROM installation_repo_claims c
+             LEFT JOIN workspaces w ON w.id = c.workspace_id
+            WHERE c.app_id = ?1 AND c.installation_id = ?2
+            ORDER BY c.repo_id`,
+        )
+        .bind(appId, installationId)
+        .all<{
+          repoId: number;
+          repoOwner: string;
+          repoName: string;
+          workspaceId: string;
+          workspaceName: string | null;
+        }>();
+      return res.results;
+    },
+
+    /** The installations this workspace holds at least one claim on, for one App. */
+    async listRepoClaimInstallations(appId: string, workspaceId: string): Promise<number[]> {
+      const res = await db
+        .prepare(
+          `SELECT DISTINCT installation_id FROM installation_repo_claims
+            WHERE app_id = ?1 AND workspace_id = ?2
+            ORDER BY installation_id`,
+        )
+        .bind(appId, workspaceId)
+        .all<{ installation_id: number }>();
+      return res.results.map((row) => row.installation_id);
+    },
+
+    /** Every repository this workspace claims on this App, as the enforcement walk reads it. */
+    async listWorkspaceRepoClaimIds(appId: string, workspaceId: string): Promise<Set<number>> {
+      const res = await db
+        .prepare(
+          `SELECT repo_id FROM installation_repo_claims WHERE app_id = ?1 AND workspace_id = ?2`,
+        )
+        .bind(appId, workspaceId)
+        .all<{ repo_id: number }>();
+      return new Set(res.results.map((row) => row.repo_id));
     },
 
     async listPendingInstallations(
