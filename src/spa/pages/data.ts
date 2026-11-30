@@ -947,6 +947,8 @@ type AppDetailViewerFacts = {
    */
   client_secret_configured?: boolean;
   client_secret_settable?: boolean;
+  /** The numeric App a save targets when `app.github_app_id` is null (bot face). */
+  client_secret_github_app_id?: number | null;
 };
 /** (spec §2): a non-manager gets the identity-only face (no ops stores). */
 export type SettingsReadOnlyPayload = AppDetailViewerFacts & {

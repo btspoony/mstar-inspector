@@ -3415,12 +3415,9 @@ const appSettingsRoute = async (c: DashboardContext) => {
   // settable: nobody else acts on it.
   const clientSecretFacts = {
     ...facts,
-    client_secret_github_app_id: facts.client_secret_settable ? appRow!.github_app_id : null,
+    client_secret_github_app_id:
+      facts.client_secret_settable && appRow !== null ? appRow.github_app_id : null,
   };
-  // The bot face carries no App row: the App comes from the mount record
-  // (`app_install_bots`), never from a same-id guess. No mount, or several
-  // mounts naming different Apps, means this read cannot know whose credential
-  // it would be stating, so it states none.
   try {
     c.header("Cache-Control", "private, no-store");
     const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);

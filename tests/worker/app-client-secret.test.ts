@@ -321,6 +321,9 @@ describe("GET /api/review-bots/:botId/settings — client secret payload flags",
     expect(before.can_manage).toBe(true);
     expect(before.client_secret_configured).toBe(false);
     expect(before.client_secret_settable).toBe(true);
+    // The bot face's own `app.github_app_id` is null, so the payload must name
+    // the numeric App the save targets while the control is settable.
+    expect(before.client_secret_github_app_id).toBe(GITHUB_APP_ID);
 
     stubGithub({ client_id: "Iv1.first" });
     expect((await post(db, "dana", { client_secret: "creator-secret" })).status).toBe(200);

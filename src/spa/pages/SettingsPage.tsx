@@ -227,7 +227,7 @@ export function SettingsView({
           credentialsSlot={
             <AppClientSecretRow
               locale={locale}
-              githubAppId={payload.app.github_app_id}
+              githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
               configured={payload.client_secret_configured === true}
               settable={payload.client_secret_settable === true}
             />

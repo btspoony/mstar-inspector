@@ -1442,6 +1442,56 @@ describe("client secret control (v130)", () => {
       cleanup();
     }
   });
+
+  test("a bot-face payload with no app id saves through the mounted App's numeric id (mounted)", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/1");
+    const realFetch = globalThis.fetch;
+    const posted: string[] = [];
+    const botPayload = {
+      ...managePayload,
+      app: { ...managePayload.app, github_app_id: null },
+      client_secret_github_app_id: 8101,
+      client_secret_settable: true,
+      client_secret_configured: false,
+    };
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("/models")) return Response.json({ groups: [] });
+      if (url.endsWith("/client-secret")) {
+        posted.push(url);
+        return Response.json({ configured: true });
+      }
+      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      return Response.json(botPayload);
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "1" })));
+      const slot = (): HTMLElement | null =>
+        container.querySelector('[data-slot="app-client-secret"]') as unknown as HTMLElement | null;
+      expect(slot()?.querySelector('input[type="password"]')).not.toBeNull();
+      const field = slot()?.querySelector('input[type="password"]') as HTMLInputElement;
+      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(field, "mounted-app-secret");
+        field.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => {
+        slot()
+          ?.querySelector("form")
+          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      await act(async () => {});
+      expect(posted).toHaveLength(1);
+      expect(posted[0]).toContain("/api/apps/8101/client-secret");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
 });
 
 /**

@@ -599,7 +599,7 @@ export function InstalledAppFace({
           server says this viewer may set it. */}
       <AppClientSecretSection
         locale={locale}
-        githubAppId={payload.app.github_app_id}
+        githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
         configured={payload.client_secret_configured === true}
         settable={payload.client_secret_settable === true}
         onReload={onReload}
@@ -820,7 +820,7 @@ export function AppDetailView({
             {payload.blocked ? (
               <AppClientSecretSection
                 locale={locale}
-                githubAppId={payload.app.github_app_id}
+                githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
                 configured={payload.client_secret_configured === true}
                 settable={payload.client_secret_settable === true}
                 onReload={onReload}
@@ -839,7 +839,7 @@ export function AppDetailView({
                     </p>
                     <AppClientSecretRow
                       locale={locale}
-                      githubAppId={payload.app.github_app_id}
+                      githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
                       configured={payload.client_secret_configured === true}
                       settable={payload.client_secret_settable === true}
                       onReload={onReload}
