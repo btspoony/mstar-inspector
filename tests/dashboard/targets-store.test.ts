@@ -481,10 +481,11 @@ describe("delivery resolution (select, then bind)", () => {
     store: ReturnType<typeof createTargetsStore>,
     botId: string,
     repo: { id: number | null; owner: string; name: string },
+    installationId: number | null = null,
   ) {
     const candidate = await store.selectByRepo(botId, repo);
     if (candidate === null) return null;
-    return store.bindRepoIdentity(botId, candidate, repo);
+    return store.bindRepoIdentity(botId, candidate, repo, installationId);
   }
 
   test("a delivery resolves by repository id and answers null for an unknown one", async () => {
@@ -613,6 +614,57 @@ describe("delivery resolution (select, then bind)", () => {
     expect(await resolveVia(store, "bot-amb", { id: null, owner: "acme", name: "two" })).toBeNull();
     expect(targetRow(db, "t-dup-a").repo_id).toBeNull();
     expect(targetRow(db, "t-dup-b").repo_id).toBeNull();
+  });
+
+  test("bindRepoIdentity re-checks admission and removal at the write", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // A foreign-owned App, installation 82 live, one legacy row for acme/widgets.
+    seedBot(db, "bot-bind-guard", OTHER_WS);
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('octocat', 'octocat', 'member', datetime('now'))")
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-bind', 'bot-bind-guard', 91, 'acme', datetime('now'), ?, NULL)`,
+      )
+      .run(WS);
+    seedTarget(db, {
+      id: "t-bind-legacy",
+      botId: "bot-bind-guard",
+      workspaceId: WS,
+      repoId: undefined,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    db.raw.prepare("UPDATE review_targets SET repo_id = NULL WHERE id = 't-bind-legacy'").run();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-bind-guard', 91, 9801, ?, 'acme', 'widgets', 'octocat', datetime('now'))`,
+      )
+      .run(WS);
+    const store = createTargetsStore(db);
+    const repo = { id: 9801 as number | null, owner: "acme", name: "widgets" };
+    const candidate = await store.selectByRepo("bot-bind-guard", repo);
+    expect(candidate?.binding).toBe("claim");
+
+    // GitHub removes the installation AFTER the admission check passed and
+    // BEFORE the write: the guarded UPDATE re-checks the same predicate and
+    // binds nothing — the legacy row keeps its null identity.
+    db.raw
+      .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 91")
+      .run();
+    expect(await store.bindRepoIdentity("bot-bind-guard", candidate!, repo, 91)).toBeNull();
+    expect((targetRow(db, "t-bind-legacy") as { repo_id: number | null }).repo_id).toBeNull();
+
+    // With the installation live again, the same binding goes through.
+    db.raw.prepare("UPDATE github_app_installations SET removed_at = NULL WHERE installation_id = 91").run();
+    const bound = await store.bindRepoIdentity("bot-bind-guard", candidate!, repo, 91);
+    expect(bound?.repo_id).toBe(9801);
+    expect((targetRow(db, "t-bind-legacy") as { repo_id: number | null }).repo_id).toBe(9801);
   });
 });
 

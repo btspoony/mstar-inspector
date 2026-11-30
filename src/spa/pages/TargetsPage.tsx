@@ -52,6 +52,7 @@ import {
   parseTargetCreate,
   parseTargetDetailTab,
   parseTargets,
+  targetCreateRefusal,
   targetDetailTabQuery,
   type AppDetailSearch,
   type InstallationRepository,
@@ -860,27 +861,33 @@ export function AddRepositoryDialog({
           const settled = new Set(settledIds);
           setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
         }
-        if (parsed.unclaimedRepoIds.length > 0) {
-          // The claim refusal names repositories the workspace has not
-          // claimed; render their names from the walked list (the ids alone
-          // are noise), and keep confirm usable for the claimed rest.
-          const names = parsed.unclaimedRepoIds.map((repoId) => {
-            const row = repositories.state === "ok" && repositories.repositories.find((r) => r.repo_id === repoId);
-            return row ? `${row.owner}/${row.name}` : `#${repoId}`;
+        if (parsed.unclaimedRepoIds.length > 0 || parsed.refused.length > 0) {
+          // The claim gate's two refusal shapes: the unclaimed repositories
+          // and the not-installed ones render their names from the refused
+          // rows and the walked list (the ids alone are noise), and confirm
+          // stays usable for the claimed rest.
+          const refusal = targetCreateRefusal(parsed, (repoId) => {
+            const row =
+              repositories.state === "ok"
+                ? repositories.repositories.find((candidate) => candidate.repo_id === repoId)
+                : undefined;
+            return row ? `${row.owner}/${row.name}` : null;
           });
-          if (parsed.created.length > 0) {
-            onAdded();
+          if (refusal !== null) {
+            if (parsed.created.length > 0) {
+              onAdded();
+              setNotice({
+                kind: "warn",
+                message: t(locale, `targets.addDialog.${refusal.key}`, { names: refusal.names }),
+              });
+              return;
+            }
             setNotice({
-              kind: "warn",
-              message: t(locale, "targets.addDialog.unclaimed", { names: names.join(", ") }),
+              kind: "error",
+              message: t(locale, `targets.addDialog.${refusal.key}`, { names: refusal.names }),
             });
             return;
           }
-          setNotice({
-            kind: "error",
-            message: t(locale, "targets.addDialog.unclaimed", { names: names.join(", ") }),
-          });
-          return;
         }
         if (parsed.created.length > 0) {
           onAdded();

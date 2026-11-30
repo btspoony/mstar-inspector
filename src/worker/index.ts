@@ -529,7 +529,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
         delivery.target = null;
         return null;
       }
-      const bound = await targetsStore.bindRepoIdentity(row.id, candidate, repo);
+      const bound = await targetsStore.bindRepoIdentity(row.id, candidate, repo, delivery.installationId);
       if (bound === null) {
         // The binding lost its race (another row took the identity): the
         // delivery resolves to nothing rather than attributing it.

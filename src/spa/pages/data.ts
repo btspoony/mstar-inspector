@@ -2285,6 +2285,37 @@ export function parseTargetCreate(body: string): {
     error: typeof parsed.error === "string" ? parsed.error : null,
   };
 }
+
+/**
+ * The claim gate's two refusal shapes, resolved to the dialog copy they
+ * render: `target_repo_unclaimed` (a `404` carrying `repo_ids`, with or
+ * without the partial `created` settlement) and `repository_not_installed` (a
+ * `400` carrying the same `repo_ids` for repositories the App's installations
+ * do not grant). Names come from the refused rows first, then the walked
+ * repository list; unknown ids degrade to `#id`. Any other error is none of
+ * this helper's shapes.
+ */
+export function targetCreateRefusal(
+  parsed: {
+    error: string | null;
+    refused: InstallationRepositoryOption[];
+    unclaimedRepoIds: number[];
+  },
+  nameOf: (repoId: number) => string | null,
+): { key: "unclaimed" | "notInstalled"; names: string } | null {
+  const key =
+    parsed.error === "target_repo_unclaimed"
+      ? "unclaimed"
+      : parsed.error === "repository_not_installed"
+        ? "notInstalled"
+        : null;
+  if (key === null) return null;
+  const names = new Set<string>();
+  for (const row of parsed.refused) names.add(`${row.owner}/${row.name}`);
+  for (const repoId of parsed.unclaimedRepoIds) names.add(nameOf(repoId) ?? `#${repoId}`);
+  return { key, names: [...names].join(", ") };
+}
+
 /**
  * `POST /api/workspaces` 201 body — the new workspace's ref plus the page the
  * creator lands on (that workspace's repository overview). The landing is

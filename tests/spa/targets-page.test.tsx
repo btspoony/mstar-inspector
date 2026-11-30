@@ -17,7 +17,7 @@ import {
   targetStatusPill,
 } from "../../src/spa/pages/TargetsPage";
 import type { InstallationsState, RepositoryOptionsState } from "../../src/spa/pages/TargetsPage";
-import { parseTargetCreate, parseTargetDetailTab, targetDetailTabQuery } from "../../src/spa/pages/data";
+import { parseTargetCreate, parseTargetDetailTab, targetCreateRefusal, targetDetailTabQuery } from "../../src/spa/pages/data";
 import { TargetSettingsTab } from "../../src/spa/pages/TargetSettingsTab";
 import type {
   InstallationRepository,
@@ -567,6 +567,49 @@ describe("add-repository dialog (static SSR)", () => {
     );
     expect(markup).toContain(names);
     expect(confirmDisabled(markup)).toBe(false);
+  });
+
+  test("the refusal copy distinguishes unclaimed from not-installed", () => {
+    const names = "acme/web";
+    const nameOf = (repoId: number): string | null => (repoId === 802 ? names : null);
+    // The walk-level 404 carries only `{error, repo_ids}`.
+    expect(
+      targetCreateRefusal(
+        { error: "target_repo_unclaimed", refused: [], unclaimedRepoIds: [802] },
+        nameOf,
+      ),
+    ).toEqual({ key: "unclaimed", names: "acme/web" });
+    // The store-level partial 404 names the refused rows instead.
+    expect(
+      targetCreateRefusal(
+        { error: "target_repo_unclaimed", refused: [{ repo_id: 802, owner: "acme", name: "web" }], unclaimedRepoIds: [] },
+        nameOf,
+      ),
+    ).toEqual({ key: "unclaimed", names: "acme/web" });
+    // `repository_not_installed` carries the same `repo_ids` — a different copy.
+    expect(
+      targetCreateRefusal(
+        { error: "repository_not_installed", refused: [], unclaimedRepoIds: [802] },
+        nameOf,
+      ),
+    ).toEqual({ key: "notInstalled", names: "acme/web" });
+    // Any other error is none of this helper's shapes.
+    expect(
+      targetCreateRefusal({ error: "platform_app_required", refused: [], unclaimedRepoIds: [] }, nameOf),
+    ).toBeNull();
+
+    const markup = renderBody({
+      apps: [app()],
+      selected: [502],
+      notice: {
+        kind: "error",
+        message: t("en", "targets.addDialog.notInstalled", { names }),
+      },
+    });
+    expect(markup).toContain(
+      t("en", "targets.addDialog.notInstalled").replace("{names}", names),
+    );
+    expect(markup).not.toContain(t("en", "targets.addDialog.unclaimed").replace("{names}", names));
   });
 
   test("a degraded answer says the list may be incomplete", () => {

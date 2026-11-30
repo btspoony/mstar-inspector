@@ -346,6 +346,7 @@ export const zhCN: Dictionary = {
       degraded: "部分安装无法读取 — 此列表可能不完整。",
       duplicates: "以下仓库已存在：{names}",
       unclaimed: "以下仓库尚未被本工作区认领：{names}。请先在应用页面完成认领。",
+      notInstalled: "以下仓库尚未被本应用的任何安装授予：{names}。待 GitHub 授权后请重新检查。",
       platformFixed: "此工作区的仓库通过平台应用进行评审。",
       platformInstallRequired: "此工作区通过平台应用进行评审，请先安装平台应用后继续。",
       platformUnavailable: "平台应用尚未就绪，请稍后重试或联系运营方。",

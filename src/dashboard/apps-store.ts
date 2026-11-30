@@ -14,6 +14,7 @@ import {
   OFFICIAL_WORKSPACE_KEY,
   getProAppLimit,
 } from "./runtime-config-store";
+import { repoAdmissionSql } from "./targets-store";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
@@ -1956,7 +1957,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * the rows it claimed. A removed row keeps its claim, and `removed_at` says
      * the installation is gone. A workspace holding repo claims on an
      * installation sees that installation too (restricted to ITS claims), so a
-     * claim-only workspace reaches the add-repository dialog.
+     * claim-only workspace reaches the add-repository dialog — including an
+     * OAuth-first claim whose webhook row does not exist yet (the second UNION
+     * branch fabricates the bare identity; the walk mints through the App JWT).
      */
     async listInstallationsWithClaim(
       appId: string,
@@ -1985,7 +1988,15 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                                 JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
                                WHERE c.app_id = i.app_id AND c.installation_id = i.installation_id
                                  AND c.workspace_id = ?2))
-            ORDER BY i.seen_at DESC, i.installation_id`,
+            UNION
+            SELECT DISTINCT c.installation_id, NULL, NULL, NULL, NULL, NULL
+              FROM installation_repo_claims c
+              JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+             WHERE c.app_id = ?1 AND c.workspace_id = ?2
+               AND NOT EXISTS (SELECT 1 FROM github_app_installations i
+                                WHERE i.app_id = c.app_id AND i.installation_id = c.installation_id
+                                  AND i.removed_at IS NULL)
+            ORDER BY seen_at DESC, installation_id`,
         )
         .bind(appId, workspaceId)
         .all<
@@ -2156,24 +2167,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       installationId: number | null,
     ): Promise<boolean> {
       const row = await db
-        .prepare(
-          `SELECT EXISTS (
-             SELECT 1 FROM workspaces w WHERE w.id = ?4 AND w.deleted_at IS NULL
-           ) AND NOT (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
-                                                  WHERE i.app_id = ?1 AND i.installation_id = ?3
-                                                    AND i.removed_at IS NOT NULL)
-           ) AND (
-             EXISTS (SELECT 1 FROM installation_repo_claims c
-                      WHERE c.app_id = ?1 AND c.repo_id = ?2 AND c.workspace_id = ?4)
-             OR (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
-                                              JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
-                                             WHERE i.app_id = ?1 AND i.installation_id = ?3
-                                               AND i.removed_at IS NULL AND i.bound_workspace_id = ?4))
-             OR EXISTS (SELECT 1 FROM app_workspaces aw
-                          JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
-                         WHERE aw.app_id = ?1 AND aw.workspace_id = ?4)
-           ) AS admitted`,
-        )
+        .prepare(`SELECT ${repoAdmissionSql("?1", "?2", "?3", "?4")} AS admitted`)
         .bind(appId, repoId, installationId, workspaceId)
         .first<{ admitted: number }>();
       return row?.admitted === 1;
