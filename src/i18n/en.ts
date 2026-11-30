@@ -591,7 +591,6 @@ export const en = {
     shareAppStateOff: "Not shared",
     shareAppStop: "Stop sharing",
     shareAppSwitch: "Share this app",
-    shareAppConfirm: "Share this app with every workspace? Anyone may install it.",
     shareAppConfirmOff: "Stop sharing this app? Every other workspace loses it.",
     shareAppSaved: "This app is now shared with every workspace.",
     unshareAppSaved: "This app is no longer shared.",

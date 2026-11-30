@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
+import { APP_ROUTES } from "../../src/dashboard/index";
 import {
   parseAppDetailSearch,
   type AppDetailTab,
   type SettingsManagePayload,
   type SettingsUntargetedPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
-import { withMarkup } from "./dom";
+import { AppDetailView, AppShareSection } from "../../src/spa/pages/AppDetailPage";
+import { installDom, withMarkup } from "./dom";
 
 const managePayload: SettingsManagePayload = {
   can_manage: true,
@@ -170,6 +172,206 @@ describe("creator face — one merged GitHub App section", () => {
       },
     });
     expect(markup).not.toContain("24h");
+  });
+});
+
+/**
+ * The App share section's own mount, mirroring the bot share switch's harness:
+ * one captured PATCH, one reload counter, and an optional gate so a test can
+ * hold the write in flight.
+ */
+async function mountShare(scope: "owned" | "shared", status = 200, body = "{}", gate?: Promise<void>) {
+  const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/1");
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  const sent: { path: string; method: string; body: unknown }[] = [];
+  const reloads: number[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    sent.push({
+      path: new URL(String(input), "http://localhost").pathname,
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+    });
+    if ((init?.method ?? "GET") === "PATCH") await gate;
+    return new Response(body, { status, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await act(async () => {
+      root.render(
+        createElement(AppShareSection, {
+          locale: "en" as const,
+          appId: "1",
+          app: { scope },
+          onReload: async () => {
+            reloads.push(1);
+            return true;
+          },
+        }),
+      );
+    });
+    await act(async () => {});
+  } catch (err) {
+    globalThis.fetch = originalFetch;
+    throw err;
+  }
+  const switchControl = () => container.querySelector('[role="switch"]') as unknown as HTMLButtonElement | null;
+  const dialog = () => win.document.querySelector('[role="dialog"]') as unknown as HTMLElement | null;
+  const buttonIn = (host: Element | null, label: string) =>
+    ([...(host?.querySelectorAll("button") ?? [])] as HTMLButtonElement[]).find(
+      (button) => button.textContent === label,
+    ) ?? null;
+  const click = async (target: Element | null) => {
+    await act(async () => {
+      target?.dispatchEvent(
+        new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as unknown as Event,
+      );
+    });
+  };
+  return {
+    container,
+    sent,
+    reloads,
+    switchControl,
+    dialog,
+    buttonIn,
+    click,
+    scopeCalls: () => sent.filter((row) => row.path.endsWith("/scope")),
+    cleanup: async () => {
+      await act(async () => root.unmount());
+      globalThis.fetch = originalFetch;
+      cleanup();
+    },
+  };
+}
+
+/** The route table is the address's authority — a rename fails here, not silently. */
+function registeredAppScopePath(appId: string): string {
+  const route = APP_ROUTES.find((row) => row.method === "patch" && row.path === "/api/apps/:appId/scope");
+  if (route === undefined) throw new Error("no PATCH /api/apps/:appId/scope route is registered");
+  return `/dashboard/acme${route.path.replace(":appId", appId)}`;
+}
+
+describe("creator face — the share block is one framed section", () => {
+  test("the share block is a FlowSection and its control is a switch", async () => {
+    const markup = renderToStaticMarkup(
+      createElement(AppShareSection, {
+        locale: "en" as const,
+        appId: "1",
+        app: { scope: "owned" },
+        onReload: async () => true,
+      }),
+    );
+    const found = await withMarkup(markup, (container) => {
+      const section = [...container.querySelectorAll('[data-slot="flow-section"]')].find(
+        (node) => node.querySelector('[data-slot="app-share"]') !== null,
+      );
+      const control = section?.querySelector('[role="switch"]') ?? null;
+      return {
+        framed: section !== undefined,
+        checked: control?.getAttribute("aria-checked") ?? null,
+        label: control?.textContent ?? null,
+        // The section frame carries the header the neighbours have.
+        header: section?.querySelector('[data-slot="flow-section-header"]')?.textContent ?? null,
+      };
+    });
+    expect(found).toEqual({
+      framed: true,
+      checked: "false",
+      label: t("en", "apps.shareAppSwitch"),
+      header: t("en", "bots.fieldSharing"),
+    });
+  });
+
+  test("the switch is the non-destructive variant in both states", async () => {
+    for (const [scope, label] of [
+      ["owned", "apps.shareAppSwitch"],
+      ["shared", "apps.shareAppStop"],
+    ] as const) {
+      const markup = renderToStaticMarkup(
+        createElement(AppShareSection, {
+          locale: "en" as const,
+          appId: "1",
+          app: { scope },
+          onReload: async () => true,
+        }),
+      );
+      const found = await withMarkup(markup, (container) => {
+        const control = container.querySelector('[role="switch"]');
+        const all = [...container.querySelectorAll("[class]")];
+        return {
+          label: control?.textContent ?? null,
+          destructive: all.filter((node) =>
+            /\b(?:bg-destructive|text-destructive)\b/.test(node.className),
+          ).length,
+          secondary: control?.className.includes("bg-secondary") ?? false,
+        };
+      });
+      expect(found).toEqual({ label: t("en", label), destructive: 0, secondary: true });
+    }
+  });
+
+  test("turning sharing on writes at once — no dialog, no confirm flag", async () => {
+    const view = await mountShare("owned");
+    try {
+      await view.click(view.switchControl());
+      expect(view.dialog()).toBeNull();
+      expect(view.scopeCalls()).toEqual([
+        { path: registeredAppScopePath("1"), method: "PATCH", body: { scope: "shared" } },
+      ]);
+      expect(view.reloads).toHaveLength(1);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("turning sharing off asks first and writes only after confirming", async () => {
+    const view = await mountShare("shared");
+    try {
+      expect(view.switchControl()?.getAttribute("aria-checked")).toBe("true");
+      await view.click(view.switchControl());
+      expect(view.scopeCalls()).toEqual([]);
+      expect(view.dialog()?.textContent).toContain(t("en", "apps.shareAppConfirmOff"));
+
+      const confirm = view.buttonIn(view.dialog(), t("en", "apps.shareAppStop"));
+      // The one destructive-variant control in the section is this dialog action.
+      expect(confirm?.className.includes("destructive")).toBe(true);
+      await view.click(confirm);
+
+      expect(view.scopeCalls()).toEqual([
+        { path: registeredAppScopePath("1"), method: "PATCH", body: { scope: "owned", confirm: true } },
+      ]);
+      expect(view.reloads).toHaveLength(1);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a write in flight disables the switch, so a second toggle cannot fire", async () => {
+    let land!: () => void;
+    const gate = new Promise<void>((resolve) => (land = resolve));
+    const view = await mountShare("owned", 200, "{}", gate);
+    try {
+      await view.click(view.switchControl());
+      expect(view.switchControl()?.disabled).toBe(true);
+      expect(view.scopeCalls()).toHaveLength(1);
+      land();
+      await act(async () => {});
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a refusal renders the section's write fallback and never the server prose", async () => {
+    const view = await mountShare("owned", 409, JSON.stringify({ error: "app is outside the official workspace" }));
+    try {
+      await view.click(view.switchControl());
+      expect(view.container.textContent).toContain(t("en", "common.saveFailed"));
+      expect(view.container.textContent).not.toContain("app is outside the official workspace");
+    } finally {
+      await view.cleanup();
+    }
   });
 });
 

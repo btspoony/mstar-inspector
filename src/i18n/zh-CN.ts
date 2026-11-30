@@ -554,7 +554,6 @@ export const zhCN: Dictionary = {
     shareAppStateOff: "未共享",
     shareAppStop: "停止共享",
     shareAppSwitch: "共享此应用",
-    shareAppConfirm: "将此应用共享给所有工作区？任何工作区都可以安装它。",
     shareAppConfirmOff: "停止共享此应用？所有其他工作区都将无法使用它。",
     shareAppSaved: "此应用现已共享给所有工作区。",
     unshareAppSaved: "此应用已停止共享。",

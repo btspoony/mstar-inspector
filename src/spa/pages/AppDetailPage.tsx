@@ -873,6 +873,10 @@ export function AppDetailView({
  * same confirm-then-write shape the bot's share switch uses. Sharing is an
  * App property — a shared App is installable by any workspace — never a bot
  * property, so the control lives here and nowhere on the bot page.
+ *
+ * The control is a switch and is non-destructive in both states: turning
+ * sharing on only adds installability, so it writes at once, and the one
+ * destructive-variant button in the section is the revoke dialog's action.
  */
 export function AppShareSection({
   locale,
@@ -913,33 +917,40 @@ export function AppShareSection({
   }
   const sharing = app.scope === "shared";
   return (
-    <div className="flex flex-col gap-2 py-3" data-slot="app-share">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <StatusBadge tone={sharing ? "accent" : "neutral"}>
-            {t(locale, sharing ? "apps.shareAppStateOn" : "apps.shareAppStateOff")}
-          </StatusBadge>
-          <span className="text-sm text-muted-foreground">
-            {t(locale, sharing ? "apps.shareAppOnBody" : "apps.shareAppOffBody")}
-          </span>
+    <FlowSection title={t(locale, "bots.fieldSharing")}>
+      <div className="flex flex-col gap-2" data-slot="app-share">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <StatusBadge tone={sharing ? "accent" : "neutral"}>
+              {t(locale, sharing ? "apps.shareAppStateOn" : "apps.shareAppStateOff")}
+            </StatusBadge>
+            <span className="text-sm text-muted-foreground">
+              {t(locale, sharing ? "apps.shareAppOnBody" : "apps.shareAppOffBody")}
+            </span>
+          </div>
+          <Button
+            type="button"
+            role="switch"
+            aria-checked={sharing}
+            variant="secondary"
+            disabled={busy}
+            onClick={() => {
+              if (busy) return;
+              if (sharing) setPending(true);
+              else void submitScope("shared");
+            }}
+          >
+            {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
+          </Button>
         </div>
-        <Button
-          type="button"
-          variant={sharing ? "destructive-outline" : "secondary"}
-          onClick={() => setPending(true)}
-        >
-          {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
-        </Button>
+        <NoticeRegion notice={notice} />
       </div>
-      <NoticeRegion notice={notice} />
       {pending ? (
         <Dialog open onOpenChange={(open) => { if (!open) setPending(false); }}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>{t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}</DialogTitle>
-              <DialogDescription>
-                {t(locale, sharing ? "apps.shareAppConfirmOff" : "apps.shareAppConfirm")}
-              </DialogDescription>
+              <DialogTitle>{t(locale, "apps.shareAppStop")}</DialogTitle>
+              <DialogDescription>{t(locale, "apps.shareAppConfirmOff")}</DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <DialogClose asChild>
@@ -949,16 +960,16 @@ export function AppShareSection({
               </DialogClose>
               <Button
                 type="button"
-                variant={sharing ? "destructive" : "default"}
+                variant="destructive"
                 disabled={busy}
-                onClick={() => void submitScope(sharing ? "owned" : "shared")}
+                onClick={() => void submitScope("owned")}
               >
-                {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
+                {t(locale, "apps.shareAppStop")}
               </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
       ) : null}
-    </div>
+    </FlowSection>
   );
 }
