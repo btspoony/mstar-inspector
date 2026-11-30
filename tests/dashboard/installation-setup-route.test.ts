@@ -34,6 +34,9 @@ const APP = "app-setup";
 const GITHUB_APP_ID = 9601;
 const INSTALLATION = 6101;
 const BIND_COOKIE = "__Host-mstar-bind-state";
+const APP_STATE_COOKIE = "__Host-mstar-app-user-state";
+/** The APP's stored OAuth client id — what the repo-claim start authorizes with. */
+const APP_CLIENT_ID = "app-setup-client-id";
 const TEST_KEY = Buffer.alloc(32, 13).toString("base64");
 
 function makeEnv(db: TestD1): Env {
@@ -58,24 +61,41 @@ function seedWorkspace(db: TestD1, id: string, name = id): void {
 async function seedApp(
   db: TestD1,
   workspaceId: string,
-  options: { scope?: "owned" | "shared"; deleted?: boolean } = {},
+  options: {
+    scope?: "owned" | "shared";
+    deleted?: boolean;
+    /** A stored OAuth credential: the repo-claim face's precondition. */
+    clientSecret?: boolean;
+    /** `null` with a secret means an incomplete credential (409 on the POST). */
+    clientId?: string | null;
+  } = {},
 ): Promise<void> {
   const scope = options.scope ?? "owned";
   const pem = await createSecretbox(TEST_KEY).encryptSecret(
     await testAppPem(),
     `github_apps.private_key_enc:${APP}`,
   );
+  const clientSecretEnc =
+    options.clientSecret === true
+      ? await createSecretbox(TEST_KEY).encryptSecret(
+          "app-client-secret",
+          `github_apps.client_secret_enc:${APP}`,
+        )
+      : null;
   db.raw
     .prepare(
       `INSERT INTO github_apps
          (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
-          created_by, status, scope, shared_at, deleted_at, created_at, updated_at)
-       VALUES (?, 'setup-app', ?, 'setup-app', ?, 'enc', 'x', 'active', ?, ?, ?, ?, ?)`,
+          client_id, client_secret_enc, created_by, status, scope, shared_at, deleted_at,
+          created_at, updated_at)
+       VALUES (?, 'setup-app', ?, 'setup-app', ?, 'enc', ?, ?, 'x', 'active', ?, ?, ?, ?, ?)`,
     )
     .run(
       APP,
       GITHUB_APP_ID,
       pem,
+      clientSecretEnc === null ? null : (options.clientId === undefined ? APP_CLIENT_ID : options.clientId),
+      clientSecretEnc,
       scope,
       scope === "shared" ? "2026-01-01T00:00:00.000Z" : null,
       options.deleted === true ? "2026-01-02T00:00:00.000Z" : null,
@@ -144,6 +164,10 @@ async function world(
     removed?: boolean;
     deleted?: boolean;
     second?: boolean;
+    /** The App stores an OAuth credential (the repo-claim face). */
+    clientSecret?: boolean;
+    /** `null` with `clientSecret: true` is an incomplete credential. */
+    clientId?: string | null;
     /** No `github_app_installations` row yet — the webhook has not landed. */
     missingRow?: boolean;
   } = {},
@@ -155,7 +179,12 @@ async function world(
   seedWorkspaceMember(db, OWNER, "alice", "owner");
   seedWorkspaceMember(db, FOREIGN, "bob", "owner");
   if (options.second === true) seedWorkspaceMember(db, SECOND, "alice", "admin");
-  await seedApp(db, OWNER, { scope: options.scope ?? "owned", deleted: options.deleted });
+  await seedApp(db, OWNER, {
+    scope: options.scope ?? "owned",
+    deleted: options.deleted,
+    clientSecret: options.clientSecret,
+    clientId: options.clientId,
+  });
   if (options.missingRow !== true) seedInstallation(db, options);
   return db;
 }
@@ -330,22 +359,58 @@ describe("GET /setup/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
-  test("an installation already claimed by one of my workspaces answers 302 there, no write", async () => {
+  test("an installation already claimed by one of my workspaces answers the fully-claimed notice, no write", async () => {
+    // Compass D9: a live legacy binding owns the WHOLE installation, so no repo
+    // claim is offered — not even to the workspace that holds it. The old
+    // landing (its App detail) stays one click away inside the notice.
     const db = await world({ scope: "shared", boundTo: OWNER });
     const before = written(db);
     const res = await call(db, setupPath(), "alice");
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/${OWNER}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Location")).toBeNull();
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
+    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Owner workspace" }));
+    expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+    // No form, no intent cookie: nothing can be claimed from here.
+    expect(html).not.toContain('name="workspace"');
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
     expect(written(db)).toBe(before);
   });
 
-  test("an installation claimed by a live workspace I do not manage answers 409, no write", async () => {
+  test("an installation claimed by a live workspace I do not manage answers the same notice, no write", async () => {
     const db = await world({ scope: "shared", boundTo: FOREIGN });
     const before = written(db);
     const res = await call(db, setupPath(), "alice");
-    expect(res.status).toBe(409);
-    expect(await res.text()).toContain("already bound to another workspace");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Location")).toBeNull();
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
+    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Foreign workspace" }));
+    // The owner is not one of alice's candidates, so no detail link is offered.
+    expect(html).not.toContain("/apps/");
+    expect(html).not.toContain('name="workspace"');
     expect(written(db)).toBe(before);
+  });
+
+  test("the fully-claimed notice is answered on the POST too, no OAuth and no write", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const before = written(db);
+    // A form minted before the binding landed: the POST must re-check and refuse
+    // instead of starting an authorization for an owned installation.
+    const form = await formOf(db, "alice", SECOND);
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = ? AND installation_id = ?")
+      .run(FOREIGN, APP, INSTALLATION);
+    const bound = written(db);
+    const res = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Location")).toBeNull();
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
+    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Foreign workspace" }));
+    expect(written(db)).toBe(bound);
+    expect(before).not.toBe(bound);
   });
 
   test("a removal webhook for an unknown installation leaves a tombstone the setup route refuses", async () => {
@@ -818,12 +883,14 @@ describe("the setup step-up completes the claim", () => {
     ).toEqual([{ bot_id: APP }]);
   });
 
-  test("a repeat setup visit after the claim is a redirect to the App detail, no new write", async () => {
+  test("a repeat setup visit after the claim answers the fully-claimed notice, no new write", async () => {
     const db = await world({ scope: "shared", second: true, boundTo: SECOND });
     const before = written(db);
     const res = await call(db, setupPath(), "alice");
-    expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Second workspace" }));
+    expect(html).toContain(`href="/dashboard/${SECOND}/apps/${GITHUB_APP_ID}"`);
     expect(written(db)).toBe(before);
   });
 });
@@ -1064,7 +1131,9 @@ describe("the install race: the browser may arrive before the webhook", () => {
     const db = await world({ scope: "shared", second: true, boundTo: FOREIGN });
     const before = written(db);
     const res = await call(db, setupPath(INSTALLATION, SECOND), "alice");
-    expect(res.status).toBe(409);
+    // The binding owns the installation in full, so the page reports it (200)
+    // and offers nothing; the owner's row keeps its exact binding and seen_at.
+    expect(res.status).toBe(200);
     expect(written(db)).toBe(before);
   });
 
@@ -1078,5 +1147,327 @@ describe("the install race: the browser may arrive before the webhook", () => {
     // An unconfirmed installation is never written, so the three tables stay as
     // they were — the inferred upsert happens only after GitHub confirms it.
     expect(written(db)).toBe(before);
+  });
+});
+
+/**
+ * The repo-claim face. An App with a stored OAuth credential lists the
+ * installation's repositories and asks GitHub, per repository, whether the
+ * signed-in login administers it — the only pre-authorization source of that
+ * fact. GitHub is stubbed at `fetch`; no live call is made.
+ *
+ * `admin` decides the permission answer for a repository (`true` = admin,
+ * `false` = 200 with another permission, `"unknown"` = 500), `listing` what the
+ * installation token's listing returns, and a `null` listing simulates an
+ * unusable read.
+ */
+function stubRepos(
+  options: {
+    admin?: (repo: string) => boolean | "unknown";
+    listing?: Array<{ id: number; name: string; owner: string }> | null;
+    accessToken?: string | null;
+  } = {},
+): { calls: string[] } {
+  const calls: string[] = [];
+  const listing =
+    options.listing === undefined
+      ? [
+          { id: 7001, name: "alpha", owner: "acme" },
+          { id: 7002, name: "beta", owner: "acme" },
+        ]
+      : options.listing;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    calls.push(url);
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) {
+      return options.accessToken === null
+        ? json({ message: "Not Found" }, 404)
+        : json({ token: "installation-token" }, 201);
+    }
+    if (url.startsWith("https://api.github.com/installation/repositories")) {
+      // GitHub's own row shape: the repository's `id`, and the owner as an
+      // object. A `null` listing stands for an unusable read.
+      return listing === null
+        ? json({ message: "boom" }, 502)
+        : json({
+            repositories: listing.map((repo) => ({
+              id: repo.id,
+              name: repo.name,
+              owner: { login: repo.owner },
+            })),
+          });
+    }
+    if (/\/collaborators\/[^/]+\/permission$/.test(url)) {
+      const repo = decodeURIComponent(url.split("/repos/")[1]!.split("/")[1]!);
+      const answer = (options.admin ?? (() => true))(repo);
+      if (answer === "unknown") return json({ message: "boom" }, 500);
+      return json({ permission: answer ? "admin" : "read" });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as unknown as typeof fetch;
+  return { calls };
+}
+
+describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", () => {
+  test("lists exactly the repositories the caller administers", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const before = written(db);
+    const github = stubRepos({ admin: (repo) => repo === "alpha" });
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimRepoListHeading"));
+    expect(html).toContain(t("en", "settings.claimRepoWillClaim"));
+    // Only the administered repository is offered as a claim.
+    expect(html).toContain("acme/alpha");
+    expect(html).not.toContain("acme/beta");
+    // Both candidates still get their own form.
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    // The listing and one probe per repository ran; the probe names the login.
+    expect(github.calls).toContain(
+      "https://api.github.com/repos/acme/alpha/collaborators/alice/permission",
+    );
+    expect(github.calls).toContain(
+      "https://api.github.com/repos/acme/beta/collaborators/alice/permission",
+    );
+    // A GET is still not a claim.
+    expect(written(db)).toBe(before);
+  });
+
+  test("a user who administers nothing answers the no-admin notice, no form and no write", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const before = written(db);
+    const github = stubRepos({ admin: () => false });
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimNoAdminTitle"));
+    expect(html).toContain(t("en", "settings.claimNoAdmin", { account: "acme-org" }));
+    // Nothing is offered and nothing is authorized.
+    expect(html).not.toContain('name="workspace"');
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+    expect(github.calls.some((url) => url.includes("github.com/login/oauth"))).toBe(false);
+    expect(written(db)).toBe(before);
+  });
+
+  test("an unknown probe answer falls back to the whole list under the generic note", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    stubRepos({ admin: () => "unknown" });
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    // Never "you administer nothing" on a GitHub hiccup: the callback decides.
+    expect(html).not.toContain(t("en", "settings.claimNoAdminTitle"));
+    expect(html).toContain(t("en", "settings.claimRepoNote"));
+    expect(html).toContain("acme/alpha");
+    expect(html).toContain("acme/beta");
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+  });
+
+  test("a listing the budget cut short answers the generic list, not a refusal", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    // The repository cap is the deterministic stand-in for an over-budget probe:
+    // above ADMIN_PROBE_MAX_REPOS (200) the probe is skipped entirely.
+    const many = Array.from({ length: 201 }, (_, index) => ({
+      id: 8000 + index,
+      owner: "acme",
+      name: `repo-${index}`,
+    }));
+    stubRepos({ listing: many });
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimRepoNote"));
+    expect(html).toContain("acme/repo-0");
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+  });
+
+  test("an unusable installation listing answers the generic list too", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    stubRepos({ listing: null });
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimRepoNote"));
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+  });
+});
+
+describe("POST /setup/{appId}, App without a stored secret: the org-admin start unchanged", () => {
+  test("the POST mints the dashboard bind state and redirects to the dashboard's authorize URL", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const form = await formOf(db, "alice", SECOND);
+    const res = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("Location") ?? "");
+    expect(location.origin).toBe("https://github.com");
+    expect(location.pathname).toBe("/login/oauth/authorize");
+    expect(location.searchParams.get("client_id")).toBe("oauth-client-id");
+    expect(location.searchParams.get("scope")).toBe("read:user read:org");
+    // The bind cookie, not the App user cookie.
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${BIND_COOKIE}=`))).toBe(true);
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(false);
+  });
+});
+
+describe("POST /setup/{appId}, App with a stored secret: the App user start", () => {
+  test("mints the App user state against the APP's client id and redirects to its authorize URL", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const form = await formOf(db, "alice", SECOND);
+    const res = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("Location") ?? "");
+    expect(location.origin).toBe("https://github.com");
+    expect(location.searchParams.get("client_id")).toBe(APP_CLIENT_ID);
+    // An App user token's permissions come from the App, so no scope is asked.
+    expect(location.searchParams.get("scope")).toBeNull();
+    expect(location.searchParams.get("redirect_uri")).toBe(
+      "https://worker.local/dashboard/oauth/app-callback",
+    );
+
+    // Both cookies: the App user state, then the intent's expiry (one-time use).
+    const cookies = res.headers.getSetCookie();
+    const stateCookie = cookies.filter((v) => v.startsWith(`${APP_STATE_COOKIE}=`));
+    expect(stateCookie).toHaveLength(1);
+    expect(cookies.filter((v) => v.startsWith(`${INTENT_COOKIE}=`))[0]).toContain("Max-Age=0");
+    expect(cookies.some((v) => v.startsWith(`${BIND_COOKIE}=`))).toBe(false);
+
+    // The signed state carries the result page as its landing.
+    const state = location.searchParams.get("state") ?? "";
+    const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
+    expect(decoded.kind).toBe("app-user");
+    expect(decoded.appId).toBe(APP);
+    expect(decoded.githubAppId).toBe(GITHUB_APP_ID);
+    expect(decoded.installationId).toBe(INSTALLATION);
+    expect(decoded.workspaceId).toBe(SECOND);
+    expect(decoded.login).toBe("alice");
+    expect(decoded.returnTo).toBe(
+      `/setup/${APP}/result?installation_id=${INSTALLATION}&workspace=${SECOND}`,
+    );
+  });
+
+  test("a secret with a NULL client id answers 409 and starts no authorization", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true, clientId: null });
+    const before = written(db);
+    const form = await formOf(db, "alice", SECOND);
+    const res = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(res.status).toBe(409);
+    expect(res.headers.get("Location")).toBeNull();
+    const html = await res.text();
+    expect(html).toContain(t("en", "common.oauth.bindUnavailable"));
+    // No authorization was started and nothing was written.
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(false);
+    expect(written(db)).toBe(before);
+  });
+});
+
+describe("GET /setup/{appId}/result", () => {
+  const resultPath = (workspace = OWNER): string =>
+    `/setup/${APP}/result?installation_id=${INSTALLATION}&workspace=${workspace}`;
+
+  /** One claim row, as the callback's batch wrote it. */
+  function seedClaim(
+    db: TestD1,
+    repoId: number,
+    name: string,
+    workspaceId: string,
+    installationId = INSTALLATION,
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, ?, ?, ?, 'acme', ?, (SELECT id FROM users WHERE github_login = 'alice'),
+                 '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(APP, installationId, repoId, workspaceId, name);
+  }
+
+  test("splits the installation's claims into this workspace's and another's", async () => {
+    const db = await world({ scope: "shared", second: true, boundTo: null, clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    seedClaim(db, 7002, "beta", SECOND);
+    const before = written(db);
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimResultHeading"));
+    expect(html).toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
+    expect(html).toContain("acme/alpha");
+    expect(html).toContain(t("en", "settings.claimResultSkipped"));
+    // The skipped list names the owning workspace next to the repository.
+    expect(html).toContain("acme/beta — Second workspace");
+    // The App detail is reachable from the page.
+    expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+    // Reads only.
+    expect(written(db)).toBe(before);
+  });
+
+  test("nothing claimed: names the owning workspaces instead of an empty page", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", SECOND);
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(
+      t("en", "settings.claimResultNone", { workspace: "Owner workspace", owners: "Second workspace" }),
+    );
+    expect(html).toContain("acme/alpha — Second workspace");
+    expect(html).not.toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
+  });
+
+  test("an installation with no claim at all renders the heading and the App link only", async () => {
+    const db = await world({ scope: "shared", clientSecret: true });
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimResultHeading"));
+    // No owner to name: the sentence is omitted rather than printed with a blank.
+    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace", owners: "" }));
+    expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+  });
+
+  test("a foreign or unknown workspace answers 403, no read and no write", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", FOREIGN);
+    const before = written(db);
+    for (const workspace of [FOREIGN, "ws-does-not-exist", ""]) {
+      const res = await call(db, resultPath(workspace), "alice");
+      expect(res.status, workspace).toBe(403);
+      expect(await res.text()).toContain(t("en", "common.error.forbiddenTitle"));
+    }
+    expect(written(db)).toBe(before);
+  });
+
+  test("a signed-out visit bounces to login carrying the whole result path", async () => {
+    const db = await world({ scope: "shared", clientSecret: true });
+    const path = resultPath(OWNER);
+    const res = await call(db, path, null);
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("Location") ?? "", "https://worker.local");
+    expect(location.pathname).toBe("/dashboard/login");
+    expect(location.searchParams.get("return_to")).toBe(path);
+  });
+
+  test("a malformed installation_id answers 400 before any claim read", async () => {
+    const db = await world({ scope: "shared", clientSecret: true });
+    for (const bad of ["", "abc", "0", "-1"]) {
+      const res = await call(db, `/setup/${APP}/result?installation_id=${bad}&workspace=${OWNER}`, "alice");
+      expect(res.status, bad).toBe(400);
+    }
+  });
+
+  test("another installation's claims never appear on this result", async () => {
+    const db = await world({ scope: "shared", clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    seedClaim(db, 7009, "elsewhere", OWNER, INSTALLATION + 1);
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("acme/alpha");
+    expect(html).not.toContain("acme/elsewhere");
   });
 });

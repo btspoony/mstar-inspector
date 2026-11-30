@@ -1147,6 +1147,17 @@ export const zhCN: Dictionary = {
     claimNoAdminTitle: "没有可认领的仓库",
     claimNoAdmin:
       "此安装属于 GitHub 账号 {account}，但你不是其中任何仓库的管理员。认领需要至少一个仓库的 admin 权限，因此未写入任何认领。",
+    claimRepoListHeading: "此安装中的仓库",
+    claimRepoWillClaim: "将被认领的仓库",
+    claimRepoNote: "只会认领你具有 admin 权限的仓库；已被其他工作区占用的仓库会被跳过，不会被抢占。",
+    claimResultHeading: "认领结果",
+    claimResultClaimed: "已认领到 {workspace}",
+    claimResultSkipped: "已跳过 — 已被其他工作区占用",
+    claimResultNone: "未为 {workspace} 认领任何仓库：你在该安装中可管理的仓库已全部归属于 {owners}。",
+    claimFullyClaimedTitle: "此安装已被认领",
+    claimFullyClaimed: "此安装已整体归属 {workspace}。其仓库都属于该工作区，此处没有可认领的内容。",
+    claimCreatorSetupPending:
+      "需由 App 的创建者先保存其 OAuth client secret，才能进行仓库级认领；在此之前，此安装只能由账号管理员整体认领。",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "把该 App 的 GitHub 设置里的 Setup URL 填成此地址：此后无论是共享 App 还是自有 App，新安装都会自动回到本页完成认领。本 Worker 无法为早于此字段创建的 App 补写该值；已有的共享 App 仍可在「已安装」标签页的待认领列表里手动认领，已有的自有 App 没有认领操作，也不需要认领即可评审。",

@@ -151,6 +151,7 @@ import {
   isInstallationVisibleToUser,
   mintInstallationAccessToken,
   mintInstallationJwt,
+  probeRepoAdmin,
   type InstallationAccount,
   type InstallationRepository,
 } from "./github-app-metadata";
@@ -5543,12 +5544,129 @@ type SetupIntentPayload = {
 };
 
 /**
+ * The setup faces' document skeleton. Plain semantic HTML and a local
+ * document, because `views.ts` is outside this task's files.
+ */
+function setupDocument(title: string, inner: string, locale: Locale): string {
+  return `<!doctype html>
+<html lang="${locale === "zh_CN" ? "zh-CN" : "en"}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
+</head>
+<body>
+<main>
+  <section>
+${inner}
+  </section>
+</main>
+</body>
+</html>`;
+}
+
+/** One `owner/name` per line, or nothing: an empty list is the caller's story. */
+function repositoryListHtml(repository: string): string {
+  return repository === "" ? "" : `<ul>\n        ${repository}\n    </ul>`;
+}
+
+/**
+ * A claim notice with an optional way back into the console: the legacy
+ * binding's fully-claimed face links the owning workspace's App detail, which
+ * is where the previous redirect landed.
+ */
+function claimNoticePage(input: {
+  titleKey: Parameters<typeof t>[1];
+  messageKey: Parameters<typeof t>[1];
+  params?: Record<string, string>;
+  locale: Locale;
+  link?: { href: string; label: string } | undefined;
+  /** A second sentence the notice face has to carry (e.g. what unblocks it). */
+  hint?: string;
+}): string {
+  const title = t(input.locale, input.titleKey);
+  const link =
+    input.link === undefined
+      ? ""
+      : `    <p><a href="${escapeHtml(input.link.href)}">${escapeHtml(input.link.label)}</a></p>`;
+  const hint =
+    input.hint === undefined ? "" : `    <p class="note">${escapeHtml(input.hint)}</p>`;
+  return setupDocument(
+    title,
+    `    <h2>${escapeHtml(title)}</h2>
+    <p class="status">${escapeHtml(t(input.locale, input.messageKey, input.params))}</p>
+${[hint, link].filter((block) => block !== "").join("\n")}`,
+    input.locale,
+  );
+}
+
+/**
+ * The setup flow's result: what the callback's batch claimed for the chosen
+ * workspace, and what another workspace already owned. A claim is never taken,
+ * so an empty claimed list is explained by its owners, not called a failure.
+ */
+function claimResultPage(input: {
+  locale: Locale;
+  workspaceName: string;
+  claimed: Array<{ owner: string; name: string }>;
+  skipped: Array<{ owner: string; name: string; ownerName: string }>;
+  appHref: string;
+}): string {
+  const title = t(input.locale, "settings.claimResultHeading");
+  const claimedBlock =
+    input.claimed.length === 0
+      ? ""
+      : `    <p class="status">${escapeHtml(
+          t(input.locale, "settings.claimResultClaimed", { workspace: input.workspaceName }),
+        )}</p>
+${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}`;
+  const skippedBlock =
+    input.skipped.length === 0
+      ? ""
+      : `    <p class="note">${escapeHtml(t(input.locale, "settings.claimResultSkipped"))}</p>
+${repositoryListHtml(
+  input.skipped
+    .map((repo) => escapeHtml(`${repo.owner}/${repo.name} — ${repo.ownerName}`))
+    .join("\n        "),
+)}`;
+  // "Nothing was claimed" is only explained when someone else owns something:
+  // an installation with no claims at all has no owner to name, so the page
+  // stays the heading plus the App link rather than a sentence with a blank.
+  const noneBlock =
+    input.claimed.length === 0 && input.skipped.length > 0
+      ? `    <p class="note">${escapeHtml(
+          t(input.locale, "settings.claimResultNone", {
+            workspace: input.workspaceName,
+            owners: [...new Set(input.skipped.map((repo) => repo.ownerName))].join(", "),
+          }),
+        )}</p>`
+      : "";
+  return setupDocument(
+    title,
+    [
+      `    <h2>${escapeHtml(title)}</h2>`,
+      claimedBlock,
+      skippedBlock,
+      noneBlock,
+      `    <p><a href="${escapeHtml(input.appHref)}">${escapeHtml(t(input.locale, "appDetail.documentPage"))}</a></p>`,
+    ]
+      .filter((block) => block !== "")
+      .join("\n"),
+    input.locale,
+  );
+}
+
+/**
  * The confirmation page for the App-level setup URL. A GET never starts OAuth:
  * the caller must submit one of these zero-JS forms, which carry the signed
  * intent as a hidden token. One candidate renders one form; several render one
  * form each, so the workspace is an explicit choice rather than a redirect
- * parameter. Plain semantic HTML, because `views.ts` is outside this task's
- * files.
+ * parameter.
+ *
+ * `repositories` is the App-with-secret face's list: `complete` means those are
+ * exactly the repositories that will be claimed (the user administers each of
+ * them), while an incomplete read lists the whole installation under the
+ * "only what you administer" note and leaves the decision to the callback.
  */
 function setupConfirmPage(input: {
   user: { login: string; name?: string };
@@ -5561,6 +5679,9 @@ function setupConfirmPage(input: {
   /** Pre-select/highlight only: the POST still re-checks eligibility. */
   preselected: string | null;
   intentToken: string;
+  /** `null` for an App without a stored secret: the installation-wide face. */
+  repositories: InstallationRepository[] | null;
+  repositoriesComplete: boolean;
   locale: Locale;
 }): string {
   const forms = input.candidates
@@ -5581,36 +5702,46 @@ function setupConfirmPage(input: {
   // i18n surface, and the claim vocabulary is exactly what the confirmation states.
   const title = t(input.locale, "settings.claimPendingHeading");
   const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
-  return `<!doctype html>
-<html lang="${input.locale === "zh_CN" ? "zh-CN" : "en"}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(t(input.locale, "common.pageTitle", { page: title, brand: t(input.locale, "nav.brand") }))}</title>
-</head>
-<body>
-<main>
-  <section>
-    <h2>${escapeHtml(title)}</h2>
-    <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>
-    <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(t(input.locale, "nav.signedInAs", { name: display }))}</p>
-    <p class="status">${escapeHtml(
-      input.accountLogin === null
-        ? t(input.locale, "settings.installPendingUnknownAccount", { id: String(input.installationId) })
-        : t(input.locale, "settings.claimConfirmAccount", {
-            account: input.accountLogin,
-            id: String(input.installationId),
-          }),
+  const repositories =
+    input.repositories === null
+      ? ""
+      : `    <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
+    <p class="note">${escapeHtml(
+      t(
+        input.locale,
+        input.repositoriesComplete ? "settings.claimRepoWillClaim" : "settings.claimRepoNote",
+      ),
     )}</p>
-    <ul>
+${repositoryListHtml(
+  input.repositories.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "),
+)}`;
+  return setupDocument(
+    title,
+    [
+      `    <h2>${escapeHtml(title)}</h2>`,
+      `    <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>`,
+      `    <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(
+        t(input.locale, "nav.signedInAs", { name: display }),
+      )}</p>`,
+      `    <p class="status">${escapeHtml(
+        input.accountLogin === null
+          ? t(input.locale, "settings.installPendingUnknownAccount", { id: String(input.installationId) })
+          : t(input.locale, "settings.claimConfirmAccount", {
+              account: input.accountLogin,
+              id: String(input.installationId),
+            }),
+      )}</p>`,
+      repositories,
+      `    <ul>
         ${forms}
-    </ul>
-    <p class="note">${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>
-    <p class="note">${escapeHtml(t(input.locale, "settings.claimConflict"))}</p>
-  </section>
-</main>
-</body>
-</html>`;
+    </ul>`,
+      `    <p class="note">${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>`,
+      `    <p class="note">${escapeHtml(t(input.locale, "settings.claimConflict"))}</p>`,
+    ]
+      .filter((block) => block !== "")
+      .join("\n"),
+    input.locale,
+  );
 }
 
 /**
@@ -5696,6 +5827,88 @@ async function readSetupIntent(
   }
 }
 
+/** Above this many repositories the per-repository probe answers `complete: false`. */
+const ADMIN_PROBE_MAX_REPOS = 200;
+/** Probes in flight at once; each is one GitHub permission read. */
+const ADMIN_PROBE_CONCURRENCY = 8;
+/** Same 5s ceiling the repository listing itself runs under. */
+const ADMIN_PROBE_BUDGET_MS = 5_000;
+
+/**
+ * This ONE installation's repositories through its installation token, plus
+ * that token — the probe needs the same credential. `null` is "no usable
+ * answer" (unreadable key, no token, an unusable listing), never "no
+ * repositories": the caller renders the generic list rather than claiming
+ * nothing.
+ */
+async function installationRepoListing(
+  app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "private_key_enc">,
+  installationId: number,
+  encryptionKey: string | undefined,
+): Promise<{ token: string; repositories: InstallationRepository[] } | null> {
+  if (!encryptionKey) return null;
+  let token: string | null;
+  try {
+    const pem = await createSecretbox(encryptionKey).decryptSecret(
+      app.private_key_enc,
+      `github_apps.private_key_enc:${app.id}`,
+    );
+    token = await mintInstallationAccessToken(
+      installationId,
+      await mintInstallationJwt(app.github_app_id, pem),
+    );
+  } catch (err) {
+    logSettingsFailure("installation_repo_probe_key", app.id, err);
+    return null;
+  }
+  if (token === null) return null;
+  const repositories = await fetchInstallationRepositories(token);
+  return repositories === null ? null : { token, repositories };
+}
+
+/**
+ * Which of the installation's repositories this login administers — the only
+ * pre-authorization source of that fact, so a user with none is told before any
+ * OAuth starts. `complete` is the answer's honesty flag: `false` means an
+ * `"unknown"` probe, the total budget, or the repository cap cut it short, and
+ * the caller must then show the whole list instead of claiming nothing.
+ *
+ * Bounded by `ADMIN_PROBE_MAX_REPOS` (skipped entirely above it), at most
+ * `ADMIN_PROBE_CONCURRENCY` in flight, `ADMIN_PROBE_BUDGET_MS` in total.
+ */
+async function adminRepoProbe(
+  installationToken: string,
+  login: string,
+  repositories: InstallationRepository[],
+): Promise<{ admin: InstallationRepository[]; complete: boolean }> {
+  if (repositories.length > ADMIN_PROBE_MAX_REPOS) return { admin: [], complete: false };
+  const deadline = Date.now() + ADMIN_PROBE_BUDGET_MS;
+  const administered = new Set<number>();
+  let complete = true;
+  let next = 0;
+  const probe = async (): Promise<void> => {
+    while (next < repositories.length) {
+      // `next` advances before the await, so two workers never take one row.
+      const repository = repositories[next++]!;
+      if (Date.now() >= deadline) {
+        complete = false;
+        return;
+      }
+      const answer = await probeRepoAdmin(installationToken, repository.owner, repository.name, login);
+      if (answer === "admin") administered.add(repository.repo_id);
+      if (answer === "unknown") {
+        complete = false;
+        return;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(ADMIN_PROBE_CONCURRENCY, repositories.length) }, probe),
+  );
+  // The installation's own order, so the page reads the same on every load.
+  return { admin: repositories.filter((repository) => administered.has(repository.repo_id)), complete };
+}
+
 /**
  * `GET /setup/{appId}`: the manifest's `setup_url`. GitHub returns a fresh
  * installation here with the untrusted `installation_id`. The URL names the App
@@ -5704,6 +5917,13 @@ async function readSetupIntent(
  * workspaces may claim it. It never starts OAuth: it renders a confirmation page
  * whose zero-JS forms POST the chosen workspace back. Nothing here writes; the
  * row is recorded by `completeInstallationBind`, after the account-admin proof.
+ *
+ * Three faces follow the refusals:
+ *  - a live legacy binding owns the installation outright (compass D9), so the
+ *    page only reports who owns it — it offers no claim and writes nothing;
+ *  - an App without a stored secret keeps the installation-wide org-admin step;
+ *  - an App with a stored secret shows the repositories this caller
+ *    administers — the repo-claim face — because only those can be claimed.
  */
 export async function installationSetupRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -5756,16 +5976,64 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   } else if (binding.removed_at !== null) {
     return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
   } else if (binding.bound_workspace_id !== null) {
-    const claimedBy = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
-    if (claimedBy !== undefined) {
-      return c.redirect(
-        `/dashboard/${encodeURIComponent(claimedBy.id)}/apps/${app.github_app_id}?from=installed`,
-        302,
-      );
-    }
-    return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
+    // A live legacy binding owns the WHOLE installation (compass D9): the
+    // repositories are its own, so this page reports that and offers nothing.
+    const mine = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
+    const owner = mine ?? (await getWorkspaceByRef(db, binding.bound_workspace_id));
+    c.header("Cache-Control", "private, no-store");
+    return c.html(
+      claimNoticePage({
+        titleKey: "settings.claimFullyClaimedTitle",
+        messageKey: "settings.claimFullyClaimed",
+        params: { workspace: owner?.name ?? binding.bound_workspace_id },
+        locale,
+        // The old landing (the owning workspace's App detail) stays one click
+        // away, but only for a workspace this caller manages — otherwise the
+        // detail is a 404 for them.
+        link:
+          mine === undefined
+            ? undefined
+            : {
+                href: `/dashboard/${encodeURIComponent(mine.id)}/apps/${app.github_app_id}`,
+                label: t(locale, "appDetail.documentPage"),
+              },
+      }),
+    );
   } else {
     accountLogin = (await apps.getInstallation(app.id, installationId))?.account_login ?? null;
+  }
+
+  // The repo-claim face: the installation's repositories, then the caller's
+  // per-repository admin bit. An App without a stored secret has no way to
+  // authorize per repository, so it keeps the installation-wide org-admin face.
+  let repositories: InstallationRepository[] | null = null;
+  let repositoriesComplete = true;
+  if (app.client_secret_enc !== null) {
+    const listing = await installationRepoListing(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
+    const probed =
+      listing === null
+        ? { admin: [] as InstallationRepository[], complete: false }
+        : await adminRepoProbe(listing.token, session.login, listing.repositories);
+    if (probed.complete && probed.admin.length === 0) {
+      c.header("Cache-Control", "private, no-store");
+      return c.html(
+        claimNoticePage({
+          titleKey: "settings.claimNoAdminTitle",
+          messageKey: "settings.claimNoAdmin",
+          params: {
+            account:
+              accountLogin ??
+              t(locale, "settings.installPendingUnknownAccount", { id: String(installationId) }),
+          },
+          locale,
+        }),
+      );
+    }
+    // A complete probe lists exactly what will be claimed; an incomplete one
+    // lists the whole installation and lets the callback decide, so a GitHub
+    // hiccup never reads as "you administer nothing".
+    repositories = probed.complete ? probed.admin : (listing?.repositories ?? []);
+    repositoriesComplete = probed.complete;
   }
 
   // A second tab or a reload must not silently invalidate the first page's
@@ -5803,6 +6071,8 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       candidates,
       preselected: preselected ?? null,
       intentToken,
+      repositories,
+      repositoriesComplete,
       locale,
     }),
   );
@@ -5811,8 +6081,14 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
 /**
  * `POST /setup/{appId}`: the explicit confirmation. The intent cookie, the
  * hidden token, the session login and the chosen workspace must all agree
- * before the existing bind step-up starts — otherwise 403 with no write and no
- * OAuth. This is the only half that can start the claim.
+ * before any claim starts — otherwise 403 with no write and no OAuth. This is
+ * the only half that can start the claim.
+ *
+ * Three starts follow the refusals: a live legacy binding answers the
+ * fully-claimed notice (nothing to start), an App without a stored secret keeps
+ * today's installation-wide org-admin step-up, and an App with a stored secret
+ * starts the App USER authorization whose callback claims exactly the
+ * repositories that caller administers.
  */
 export async function installationSetupConfirmRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -5869,29 +6145,116 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   } else if (binding.removed_at !== null) {
     return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
   } else if (binding.bound_workspace_id !== null) {
-    const claimedBy = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
-    if (claimedBy !== undefined) {
-      return c.redirect(
-        `/dashboard/${encodeURIComponent(claimedBy.id)}/apps/${app.github_app_id}?from=installed`,
-        302,
-      );
-    }
-    return c.html(errorPage(t(locale, "common.oauth.bindConflict"), locale), 409);
+    // A live legacy binding owns the installation in full (compass D9): this
+    // start has nothing to offer, whatever App secret state the App is in.
+    const mine = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
+    const owner = mine ?? (await getWorkspaceByRef(db, binding.bound_workspace_id));
+    return c.html(
+      claimNoticePage({
+        titleKey: "settings.claimFullyClaimedTitle",
+        messageKey: "settings.claimFullyClaimed",
+        params: { workspace: owner?.name ?? binding.bound_workspace_id },
+        locale,
+        link:
+          mine === undefined
+            ? undefined
+            : {
+                href: `/dashboard/${encodeURIComponent(mine.id)}/apps/${app.github_app_id}`,
+                label: t(locale, "appDetail.documentPage"),
+              },
+      }),
+    );
   }
 
   // The intent is single-use: the step-up starts and the confirmation form must
-  // not stay replayable. `mintBindState` WRITES the bind cookie with
-  // `c.header(...)`, so the expiry has to be APPENDED after it — appending first
-  // would be replaced.
-  const { authorizeUrl } = await mintBindState(c, secrets, {
+  // not stay replayable. Each mint WRITES its cookie with `c.header(...)`, so
+  // the expiry has to be APPENDED after it — appending first would be replaced.
+  if (app.client_secret_enc === null) {
+    const { authorizeUrl } = await mintBindState(c, secrets, {
+      login: session.login,
+      workspaceId: chosen.id,
+      workspaceRef: chosen.id,
+      app,
+      installationId,
+    });
+    c.header("Set-Cookie", expireCookie(SETUP_INTENT_COOKIE), { append: true });
+    return c.redirect(authorizeUrl, 302);
+  }
+
+  // A stored secret without a client id is an incomplete credential, not a
+  // legacy App (those store neither): no authorization can start.
+  const started = await mintAppUserState(c, secrets, {
     login: session.login,
     workspaceId: chosen.id,
-    workspaceRef: chosen.id,
     app,
     installationId,
+    returnTo: `/setup/${encodeURIComponent(appPath)}/result?installation_id=${installationId}&workspace=${encodeURIComponent(chosen.id)}`,
   });
+  if (started === null) {
+    logOAuthFailure("app_user_claim", "credentials_incomplete");
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 409);
+  }
   c.header("Set-Cookie", expireCookie(SETUP_INTENT_COOKIE), { append: true });
-  return c.redirect(authorizeUrl, 302);
+  return c.redirect(started.authorizeUrl, 302);
+}
+
+/**
+ * `GET /setup/{appId}/result`: where the App user callback lands. It reads the
+ * installation's claims back and splits them for ONE workspace — what that
+ * workspace now owns, and what another workspace already owned (a claim is
+ * skipped, never taken). Reads only, and never cached: the page carries the
+ * caller's workspace scope.
+ */
+export async function installationSetupResultRoute(c: DashboardContext): Promise<Response> {
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const locale = requestLocale(c);
+  const db = dashboardD1(c.env);
+  if (!db) return c.text("dashboard storage is not configured", 500);
+  const apps = createReviewBotsStore(db);
+  const appPath = c.req.param("appId") ?? "";
+  const app = await apps.getAppById(appPath);
+  if (app === null || app.deleted_at !== null) return c.html(notFoundPage(locale), 404);
+
+  const resultRequest = new URL(c.req.url);
+  const resultPath = `${resultRequest.pathname}${resultRequest.search}`;
+  const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
+  if (!session) return c.redirect(`/dashboard/login?return_to=${encodeURIComponent(resultPath)}`, 302);
+
+  const installationId = Number(c.req.query("installation_id") ?? "");
+  if (!Number.isSafeInteger(installationId) || installationId <= 0) {
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 400);
+  }
+  // The workspace must still be one this caller manages: a role removed since
+  // the callback ran must not read that workspace's claim report.
+  const workspaceId = c.req.query("workspace") ?? "";
+  const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
+  const chosen = candidates.find((workspace) => workspace.id === workspaceId);
+  if (chosen === undefined) return c.html(forbiddenPage(session.login, locale), 403);
+
+  const claims = await apps.listRepoClaims(app.id, installationId);
+  const claimed = claims
+    .filter((claim) => claim.workspaceId === chosen.id)
+    .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
+  const skipped = claims
+    .filter((claim) => claim.workspaceId !== chosen.id)
+    .map((claim) => ({
+      owner: claim.repoOwner,
+      name: claim.repoName,
+      // A retired owner keeps its row; the claim is still not the caller's.
+      ownerName: claim.workspaceName ?? claim.workspaceId,
+    }));
+
+  c.header("Cache-Control", "private, no-store");
+  return c.html(
+    claimResultPage({
+      locale,
+      workspaceName: chosen.name,
+      claimed,
+      skipped,
+      appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps/${app.github_app_id}`,
+    }),
+  );
 }
 
 /** The wire form of the client secret: 1–256 characters once trimmed, no control characters. */
@@ -6115,14 +6478,19 @@ async function completeInstallationBind(
       installation_id: state.installationId,
     });
     // A permission refusal, not a sign-in failure: the account is named and the
-    // reader is told which account can manage it.
+    // reader is told which account can manage it. Without a stored secret the
+    // repo-claim path is unavailable, so the notice also says who unblocks it.
     return c.html(
-      noticePage(
-        "common.error.forbiddenTitle",
-        "common.oauth.accountAdminRequired",
+      claimNoticePage({
+        titleKey: "common.error.forbiddenTitle",
+        messageKey: "common.oauth.accountAdminRequired",
+        params: { account: account.login },
         locale,
-        { account: account.login },
-      ),
+        hint:
+          app.client_secret_enc === null
+            ? t(locale, "settings.claimCreatorSetupPending")
+            : undefined,
+      }),
       403,
     );
   }
