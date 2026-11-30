@@ -8,6 +8,12 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-11-30
+
+### Fixed
+
+- **An organization installation can be claimed again when the membership read is unreadable**: the bind callback still proves the signed-in manager administers the installation's GitHub account. A definitive GitHub answer is honoured — an active admin passes, and a proven non-admin (`member`, pending, or any other role/state) is still refused. Only when GitHub cannot answer at all (a token without `read:org` after a prior grant, an organization that restricts OAuth apps, or a timeout) does it fall back to GitHub's own `GET /user/installations` association check. That check proves the caller's user can SEE the installation; it is not proof of organization administration, which is why it is used only as the unreadable-read fallback. A refused claim renders a dedicated account-admin notice naming the installation's GitHub account, not the sign-in-failed page.
+
 ## [1.2.1] - 2026-11-30
 
 ### Changed
