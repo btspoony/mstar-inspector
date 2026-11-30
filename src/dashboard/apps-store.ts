@@ -24,6 +24,10 @@ export type GithubAppRow = {
   name: string;
   private_key_enc: string;
   webhook_secret_enc: string;
+  /** Migration 0130: the public OAuth client id; NULL until configured. */
+  client_id: string | null;
+  /** Migration 0130: the OAuth client secret, sealed under this App's AAD. */
+  client_secret_enc: string | null;
   created_by: string;
   status: GithubAppStatus;
   deleted_at: string | null;
@@ -44,6 +48,13 @@ export type GithubAppRow = {
 };
 
 export type GithubAppStatus = "active" | "disabled";
+
+/**
+ * The guarded credential write's three answers: `set` wrote the row,
+ * `not_creator` found a live App owned by another login, and `unknown_app`
+ * found none (absent or retired). The two refusals write nothing.
+ */
+export type AppClientCredentialsOutcome = "set" | "not_creator" | "unknown_app";
 
 /**
  * An execution-facing App row: the two resolutions INNER JOIN `app_workspaces`,
@@ -92,6 +103,13 @@ export type CreateAppInput = {
   name: string;
   privateKeyEnc: string;
   webhookSecretEnc: string;
+  /**
+   * The manifest conversion's OAuth pair (migration 0130). Omitted by every
+   * other creator (`AppCreated` fixtures and the org-admin path) — an App
+   * without them reads NULL and is filled in later by its creator.
+   */
+  clientId?: string | null;
+  clientSecretEnc?: string | null;
   createdBy: string;
   workspaceId: string;
   /**
@@ -1024,19 +1042,19 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       const capGuard =
         input.mode !== undefined
           ? `
-              AND (${effectiveAppCapSql("?8", "?9", "?10")} IS NULL
+              AND (${effectiveAppCapSql("?10", "?11", "?12")} IS NULL
                    OR (SELECT COUNT(*)
                          FROM app_workspaces w
                          JOIN github_apps b ON b.id = w.app_id
-                        WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL)
-                      < ${effectiveAppCapSql("?8", "?9", "?10")})`
+                        WHERE w.workspace_id = ?10 AND b.deleted_at IS NULL)
+                      < ${effectiveAppCapSql("?10", "?11", "?12")})`
           : input.maxApps === null
             ? ""
             : `
               AND (SELECT COUNT(*)
                      FROM app_workspaces w
                      JOIN github_apps b ON b.id = w.app_id
-                    WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL) < ?9`;
+                    WHERE w.workspace_id = ?10 AND b.deleted_at IS NULL) < ?11`;
       const capBind =
         input.mode !== undefined
           ? [selfHosted, proCap]
@@ -1048,9 +1066,10 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .prepare(
             `INSERT INTO github_apps
                (id, github_slug, github_app_id, name, private_key_enc, webhook_secret_enc,
+                client_id, client_secret_enc,
                 created_by, status, created_at, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', datetime('now'), datetime('now')
-              WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?8 AND deleted_at IS NULL)${capGuard}`,
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', datetime('now'), datetime('now')
+              WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?10 AND deleted_at IS NULL)${capGuard}`,
           )
           .bind(
             id,
@@ -1059,6 +1078,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             input.name,
             input.privateKeyEnc,
             input.webhookSecretEnc,
+            input.clientId ?? null,
+            input.clientSecretEnc ?? null,
             input.createdBy,
             input.workspaceId,
             ...capBind,
@@ -1276,6 +1297,47 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     async getAppById(id: string): Promise<GithubAppTenantRow | null> {
       return db.prepare(APP_READ_SQL.getAppById).bind(id).first<GithubAppTenantRow>();
+    },
+
+    /**
+     * The creator-only credential write. The creator rule lives in the
+     * statement's WHERE, so a role change between the route's check and this
+     * write cannot land it; `COALESCE` keeps a stored Client ID immutable.
+     * A zero-change write is classified by a follow-up read, never guessed.
+     */
+    async setAppClientCredentials(
+      appId: string,
+      input: { clientId: string | null; clientSecretEnc: string },
+      actorLogin: string,
+    ): Promise<AppClientCredentialsOutcome> {
+      const res = await db
+        .prepare(
+          `UPDATE github_apps
+              SET client_id = COALESCE(client_id, ?2), client_secret_enc = ?3,
+                  updated_at = datetime('now')
+            WHERE id = ?1 AND deleted_at IS NULL AND created_by = ?4 COLLATE NOCASE`,
+        )
+        .bind(appId, input.clientId, input.clientSecretEnc, actorLogin)
+        .run();
+      if (res.meta.changes > 0) return "set";
+      const row = await db
+        .prepare(`SELECT created_by, deleted_at FROM github_apps WHERE id = ?`)
+        .bind(appId)
+        .first<{ created_by: string; deleted_at: string | null }>();
+      if (row === null || row.deleted_at !== null) return "unknown_app";
+      return "not_creator";
+    },
+
+    async hasAppClientSecret(appId: string): Promise<boolean> {
+      const row = await db
+        .prepare(
+          `SELECT EXISTS (SELECT 1 FROM github_apps
+                           WHERE id = ? AND deleted_at IS NULL
+                             AND client_secret_enc IS NOT NULL) AS configured`,
+        )
+        .bind(appId)
+        .first<{ configured: number }>();
+      return row?.configured === 1;
     },
 
     async listApps(): Promise<GithubAppRow[]> {

@@ -13,6 +13,7 @@ import {
   visibleApps,
   type GithubAppRow,
 } from "../../src/dashboard/apps-store";
+import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import { checkEntitlement } from "../../src/dashboard/entitlement";
 import {
@@ -2557,5 +2558,141 @@ describe("the add-repository gate reads only what it needs (F5)", () => {
       ok: false,
       reason: "platform_app_required",
     });
+  });
+});
+
+describe("client credentials (migration 0130)", () => {
+  const KEY_32 = btoa("c".repeat(32));
+  const secretAad = (appId: string) => `github_apps.client_secret_enc:${appId}`;
+
+  async function createWithCredentials(
+    db: TestD1,
+    id: string,
+    githubAppId: number,
+    secret: string,
+  ): Promise<{ clientId: string; clientSecretEnc: string }> {
+    const credentials = {
+      clientId: `Iv1.${id}`,
+      clientSecretEnc: await createSecretbox(KEY_32).encryptSecret(secret, secretAad(id)),
+    };
+    await createReviewBotsStore(db).createApp({
+      id,
+      githubAppId,
+      githubSlug: null,
+      name: id,
+      privateKeyEnc: "enc",
+      webhookSecretEnc: "enc",
+      createdBy: "acme",
+      workspaceId: WS,
+      maxApps: null,
+      ...credentials,
+    });
+    return credentials;
+  }
+
+  test("the stored secret round-trips through its App's AAD and the column holds no plaintext", async () => {
+    const db = createMigratedTestD1();
+    const secret = "s3cr3t-plaintext-value";
+    const credentials = await createWithCredentials(db, "app-cred", 6001, secret);
+
+    const row = await createReviewBotsStore(db).getAppById("app-cred");
+    expect(row?.client_id).toBe("Iv1.app-cred");
+    expect(row?.client_secret_enc).toBe(credentials.clientSecretEnc);
+    expect(row?.client_secret_enc).not.toContain(secret);
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      secret,
+    );
+  });
+
+  test("a second set replaces the secret and never overwrites the stored client_id", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6002, "first-secret");
+
+    const rotated = await createSecretbox(KEY_32).encryptSecret("second-secret", secretAad("app-cred"));
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        { clientId: "Iv1.other-client", clientSecretEnc: rotated },
+        "acme",
+      ),
+    ).toBe("set");
+
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_id).toBe("Iv1.app-cred");
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      "second-secret",
+    );
+  });
+
+  test("a null client_id fills the gap on set, and only then", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6003, "first-secret");
+    // An App that predates the credential columns reads NULL.
+    db.raw.prepare(`UPDATE github_apps SET client_id = NULL WHERE id = 'app-cred'`).run();
+
+    const enc = await createSecretbox(KEY_32).encryptSecret("filled-secret", secretAad("app-cred"));
+    expect(await store.setAppClientCredentials("app-cred", { clientId: "Iv1.filled", clientSecretEnc: enc }, "acme")).toBe(
+      "set",
+    );
+    expect((await store.getAppById("app-cred"))?.client_id).toBe("Iv1.filled");
+  });
+
+  test("another App's AAD cannot decrypt the stored value (fail closed)", async () => {
+    const db = createMigratedTestD1();
+    const credentials = await createWithCredentials(db, "app-cred", 6004, "app-own-secret");
+
+    await expect(
+      createSecretbox(KEY_32).decryptSecret(credentials.clientSecretEnc, secretAad("app-other")),
+    ).rejects.toThrow(/decrypt failed/);
+  });
+
+  test("the creator rule is case-insensitive, and anyone else is not_creator with the row untouched", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    const before = await createWithCredentials(db, "app-cred", 6005, "first-secret");
+    const enc = await createSecretbox(KEY_32).encryptSecret("hijacked", secretAad("app-cred"));
+
+    expect(await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: enc }, "ACME")).toBe(
+      "set",
+    );
+    expect(await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: enc }, "mallory")).toBe(
+      "not_creator",
+    );
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_secret_enc).not.toBe(before.clientSecretEnc);
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      "hijacked",
+    );
+  });
+
+  test("an absent or soft-deleted App is unknown_app and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    const enc = await createSecretbox(KEY_32).encryptSecret("x", secretAad("app-gone"));
+
+    expect(await store.setAppClientCredentials("app-never", { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "unknown_app",
+    );
+
+    await createWithCredentials(db, "app-gone", 6006, "first-secret");
+    db.raw.prepare(`UPDATE github_apps SET deleted_at = datetime('now') WHERE id = 'app-gone'`).run();
+    expect(await store.setAppClientCredentials("app-gone", { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "unknown_app",
+    );
+  });
+
+  test("hasAppClientSecret reflects the stored state before and after a set", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6007, "first-secret");
+    db.raw.prepare(`UPDATE github_apps SET client_secret_enc = NULL WHERE id = 'app-cred'`).run();
+
+    expect(await store.hasAppClientSecret("app-cred")).toBe(false);
+    const enc = await createSecretbox(KEY_32).encryptSecret("later", secretAad("app-cred"));
+    await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: enc }, "acme");
+    expect(await store.hasAppClientSecret("app-cred")).toBe(true);
+    expect(await store.hasAppClientSecret("app-never")).toBe(false);
   });
 });
