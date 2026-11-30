@@ -576,6 +576,126 @@ export async function mintInstallationJwt(githubAppId: number, decryptedPem: str
   return mintAppJwt(githubAppId, decryptedPem);
 }
 
+/** One repository of a user-authorized installation, with the user's admin bit. */
+export type UserInstallationRepository = {
+  repo_id: number;
+  owner: string;
+  name: string;
+  admin: boolean;
+};
+
+const USER_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/user/installations";
+
+/**
+ * One installation's repositories as the USER's token sees them — `GET
+ * /user/installations/{id}/repositories?per_page=100`, walking `Link
+ * rel="next"` within this module's budgets. This is where the per-repository
+ * `permissions.admin` bit lives; the installation token's listing has none.
+ *
+ * `admin` is `row.permissions?.admin === true` only: a missing, non-boolean or
+ * otherwise odd value is `false` (fail closed — the claim eligibility is a
+ * proven admin bit, never an inferred one). `null` means the answer was
+ * unusable (non-2xx, network failure, a malformed row or page, a foreign next
+ * link, the page cap): never a partial list, so a caller can never mistake a
+ * truncated answer for "you administer nothing".
+ */
+export async function fetchUserInstallationRepositories(
+  userToken: string,
+  installationId: number,
+): Promise<UserInstallationRepository[] | null> {
+  const base = `${USER_INSTALLATION_REPOSITORIES_URL}/${installationId}/repositories`;
+  try {
+    const headers = {
+      Authorization: `Bearer ${userToken}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "mstar-inspector",
+    };
+    const repositories: UserInstallationRepository[] = [];
+    let url: string | null = `${base}?per_page=100`;
+    const deadline = Date.now() + LISTING_BUDGET_MS;
+    for (let page = 0; url !== null; page++) {
+      if (page >= MAX_REPOSITORY_PAGES) return null;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return null;
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remainingMs)),
+        headers,
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        return null;
+      }
+      const data = (await res.json().catch(() => null)) as unknown;
+      if (typeof data !== "object" || data === null || !("repositories" in data)) return null;
+      const pageRepositories = data.repositories;
+      if (!Array.isArray(pageRepositories)) return null;
+      for (const entry of pageRepositories) {
+        const row = entry as
+          | { id?: unknown; name?: unknown; owner?: { login?: unknown }; permissions?: { admin?: unknown } }
+          | null;
+        const repoId = row?.id;
+        const name = row?.name;
+        const owner = row?.owner?.login;
+        if (typeof repoId !== "number" || typeof name !== "string" || typeof owner !== "string") return null;
+        repositories.push({ repo_id: repoId, owner, name, admin: row?.permissions?.admin === true });
+      }
+      const next = nextListPage(res.headers.get("link"), `${base}?`);
+      if (next.kind === "unusable") return null;
+      url = next.kind === "next" ? next.url : null;
+    }
+    return repositories;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether one login is an admin of `owner/repo` — `GET
+ * /repos/{owner}/{repo}/collaborators/{login}/permission` with the
+ * installation token.
+ *
+ * Tri-state on purpose: `"admin"` and `"other"` are ANSWERS (200 with
+ * `permission: "admin"`, and 200 with anything else or a 404 — outside the
+ * installation, hence not admin), while `"unknown"` means GitHub could not
+ * tell us. A caller may treat `"unknown"` as "ask again later"; it must never
+ * read it as `"other"`.
+ */
+export async function probeRepoAdmin(
+  installationToken: string,
+  owner: string,
+  repo: string,
+  login: string,
+): Promise<"admin" | "other" | "unknown"> {
+  try {
+    const res = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`,
+      {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        headers: {
+          Authorization: `Bearer ${installationToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "mstar-inspector",
+        },
+      },
+    );
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return "other";
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      return "unknown";
+    }
+    const data = (await res.json().catch(() => null)) as { permission?: unknown } | null;
+    if (typeof data?.permission !== "string") return "unknown";
+    return data.permission === "admin" ? "admin" : "other";
+  } catch {
+    return "unknown";
+  }
+}
+
 /**
  * The two states an anonymous `GET /apps/{slug}` can prove. `null` from
  * {@link fetchAppVisibility} is not a third state — it means "no answer", and

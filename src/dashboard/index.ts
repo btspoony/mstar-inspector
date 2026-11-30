@@ -6,6 +6,7 @@ import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
 import {
   BIND_OAUTH_SCOPE,
+  buildAppAuthorizeUrl,
   buildAuthorizeUrl,
   exchangeCodeForToken,
   fetchGitHubUser,
@@ -144,6 +145,7 @@ import {
   fetchAppMetadata,
   fetchAppVisibility,
   fetchInstallationRepositories,
+  fetchUserInstallationRepositories,
   isGithubMetadataStale,
   fetchInstallationAccount,
   isInstallationVisibleToUser,
@@ -759,7 +761,11 @@ export const dashboardTenantGate: Handler<{
 
 dashboardApp.use("*", dashboardTenantGate);
 
-const GUARD_EXEMPT_PATHS = new Set(["/dashboard/login", "/dashboard/oauth/callback"]);
+const GUARD_EXEMPT_PATHS = new Set([
+  "/dashboard/login",
+  "/dashboard/oauth/callback",
+  "/dashboard/oauth/app-callback",
+]);
 
 const WINDOW_OPEN_PATHS = new Set([
   ...GUARD_EXEMPT_PATHS,
@@ -1010,6 +1016,9 @@ dashboardApp.get("/oauth/callback", async (c) => {
   }
   return c.redirect(landing, 302);
 });
+
+/** The App USER authorization's landing (repo claims); see `appUserClaimCallback`. */
+dashboardApp.get("/oauth/app-callback", appUserClaimCallback);
 
 dashboardApp.get("/logout", (c) => {
   c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
@@ -5303,6 +5312,114 @@ async function readBindState(
   return payload as BindStatePayload;
 }
 
+const APP_USER_STATE_COOKIE = "__Host-mstar-app-user-state";
+const APP_USER_STATE_MAX_AGE_SEC = 600;
+const APP_USER_STATE_KIND = "app-user";
+
+/**
+ * The App user authorization's signed state. `appId` is the `github_apps` row
+ * id; `githubAppId` is the numeric id the claimable-App read takes as its
+ * second argument. `returnTo` is the RESULT page (`/setup/…/result`), not a
+ * dashboard page: this flow ends on the setup result, never on the console.
+ */
+export type AppUserStatePayload = {
+  kind: typeof APP_USER_STATE_KIND;
+  nonce: string;
+  login: string;
+  workspaceId: string;
+  appId: string;
+  githubAppId: number;
+  installationId: number;
+  returnTo: string;
+  exp: number;
+};
+
+/**
+ * Verifying reader of {@link AppUserStatePayload}, `readBindState`'s twin.
+ * `reason` tells the two null cases apart: a cookie/param difference is a
+ * mismatch, while a payload that verified but carries an elapsed `exp` is an
+ * expiry — the operator log names which.
+ */
+export type AppUserStateRead =
+  | { ok: true; state: AppUserStatePayload }
+  | { ok: false; reason: "state_mismatch" | "state_expired" };
+
+export async function readAppUserState(
+  cookieValue: string | undefined,
+  stateParam: string | undefined,
+  secret: string,
+): Promise<AppUserStateRead> {
+  const mismatch = { ok: false, reason: "state_mismatch" } as const;
+  if (cookieValue === undefined || stateParam === undefined) return mismatch;
+  const enc = new TextEncoder();
+  if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(stateParam))) return mismatch;
+  const raw = await verifyValue(cookieValue, secret);
+  if (raw === null) return mismatch;
+  let payload: Partial<AppUserStatePayload>;
+  try {
+    payload = JSON.parse(raw) as Partial<AppUserStatePayload>;
+  } catch {
+    return mismatch;
+  }
+  if (payload.kind !== APP_USER_STATE_KIND) return mismatch;
+  if (
+    typeof payload.appId !== "string" ||
+    payload.appId === "" ||
+    typeof payload.githubAppId !== "number" ||
+    !Number.isSafeInteger(payload.githubAppId) ||
+    payload.githubAppId <= 0 ||
+    typeof payload.installationId !== "number" ||
+    !Number.isSafeInteger(payload.installationId) ||
+    payload.installationId <= 0 ||
+    typeof payload.workspaceId !== "string" ||
+    payload.workspaceId === "" ||
+    typeof payload.login !== "string" ||
+    payload.login === "" ||
+    typeof payload.nonce !== "string" ||
+    typeof payload.returnTo !== "string" ||
+    !payload.returnTo.startsWith("/setup/") ||
+    typeof payload.exp !== "number"
+  ) {
+    return mismatch;
+  }
+  if (payload.exp <= Math.floor(Date.now() / 1000)) return { ok: false, reason: "state_expired" };
+  return { ok: true, state: payload as AppUserStatePayload };
+}
+
+/**
+ * Mint the App user authorization state — the repo-claim start's cookie. The
+ * result page is signed IN, so the callback has nothing to recompute; the
+ * cookie expires the moment the callback answers (one-time use rides the
+ * cookie and GitHub's single-use `code`, not a nonce store).
+ */
+export async function mintAppUserState(
+  c: DashboardContext,
+  secrets: NonNullable<ReturnType<typeof dashboardSecrets>>,
+  input: {
+    login: string;
+    workspaceId: string;
+    app: Pick<GithubAppTenantRow, "id" | "github_app_id">;
+    installationId: number;
+    returnTo: string;
+  },
+): Promise<{ authorizeUrl: string }> {
+  const payload: AppUserStatePayload = {
+    kind: APP_USER_STATE_KIND,
+    nonce: randomToken(),
+    login: input.login,
+    workspaceId: input.workspaceId,
+    appId: input.app.id,
+    githubAppId: input.app.github_app_id,
+    installationId: input.installationId,
+    returnTo: input.returnTo,
+    exp: Math.floor(Date.now() / 1000) + APP_USER_STATE_MAX_AGE_SEC,
+  };
+  const state = await signValue(JSON.stringify(payload), secrets.sessionSecret);
+  c.header("Set-Cookie", serializeCookie(APP_USER_STATE_COOKIE, state, APP_USER_STATE_MAX_AGE_SEC));
+  const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/app-callback`;
+  return { authorizeUrl: buildAppAuthorizeUrl(secrets.clientId, callbackUri, state) };
+}
+
 const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -6037,6 +6154,163 @@ async function completeInstallationBind(
   if (outcome === "not_manager") return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   if (outcome === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unbindable");
   if (outcome === "unknown") return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
+  return c.redirect(state.returnTo, 302);
+}
+
+/**
+ * `GET /dashboard/oauth/app-callback`: the App USER authorization's landing —
+ * the repo-claim path's second half. It proves, in this order, the signed
+ * state, the session, the code, the App and its stored credential, the user
+ * GitHub attributes to that code, the caller's management of the state's
+ * workspace, the installation's claimability, and finally the user's
+ * `permissions.admin` on the installation's repositories; only then does it
+ * write.
+ *
+ * Every refusal answers an error/notice page and writes nothing. The state
+ * cookie is expired as the FIRST header of every answer, so one callback can
+ * never be replayed (GitHub's `code` is single-use besides), and the write
+ * itself is one idempotent batch — a replay's own cookie is gone.
+ *
+ * The App user token is used for the profile read and the repository listing
+ * only; it is dropped here and never stored or logged. Neither is the App
+ * secret.
+ */
+export async function appUserClaimCallback(c: DashboardContext): Promise<Response> {
+  c.header("Set-Cookie", expireCookie(APP_USER_STATE_COOKIE));
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const locale = requestLocale(c);
+  const fail = (
+    key: Parameters<typeof t>[1],
+    status: 400 | 403 | 404 | 409 | 500 | 502 | 503,
+    reason: string,
+  ) => {
+    logOAuthFailure("app_user_claim", reason);
+    return c.html(errorPage(t(locale, key), locale), status);
+  };
+
+  // 1. The signed state, cookie and query param compared byte for byte.
+  const read = await readAppUserState(
+    getCookie(c, APP_USER_STATE_COOKIE),
+    c.req.query("state"),
+    secrets.sessionSecret,
+  );
+  if (!read.ok) return fail("common.oauth.stateInvalid", 400, read.reason);
+  const state = read.state;
+
+  // 2. The same login that started the flow, and nobody else's.
+  const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
+  if (!session || session.login.toLowerCase() !== state.login.toLowerCase()) {
+    return fail("common.oauth.stateInvalid", 400, "session_mismatch");
+  }
+
+  // 3. The authorization code's presence and shape, before any GitHub call.
+  const code = c.req.query("code");
+  if (!code) return fail("common.oauth.missingCode", 400, "missing_code");
+  if (!GITHUB_CODE_SHAPE.test(code)) return fail("common.oauth.codeRejected", 400, "unsafe_code_shape");
+
+  const db = dashboardD1(c.env);
+  if (!db) return c.text("dashboard storage is not configured", 500);
+  const apps = createReviewBotsStore(db);
+
+  // 4. The App is still claimable by the state's workspace.
+  const app = await apps.getClaimableAppById(state.appId, state.githubAppId, state.workspaceId);
+  if (app === null) return fail("common.oauth.bindUnavailable", 404, "unknown_app");
+
+  // 5. Both credential halves are stored: a secret without a client id is an
+  // incomplete credential, not a legacy App (those have neither).
+  if (app.client_id === null || app.client_secret_enc === null) {
+    return fail("common.oauth.bindUnavailable", 409, "credentials_missing");
+  }
+
+  // 6. The secret decrypts under this App's AAD; a storage/key fault, not a
+  // refusal of anything the caller did.
+  const encryptionKey = c.env.DASHBOARD_ENCRYPTION_KEY;
+  if (!encryptionKey) return fail("common.oauth.bindUnavailable", 500, "credentials_unreadable");
+  let clientSecret: string;
+  try {
+    clientSecret = await createSecretbox(encryptionKey).decryptSecret(
+      app.client_secret_enc,
+      `github_apps.client_secret_enc:${app.id}`,
+    );
+  } catch (err) {
+    logSettingsFailure("app_user_claim_secret", app.id, err);
+    return fail("common.oauth.bindUnavailable", 500, "credentials_unreadable");
+  }
+
+  // 7. One exchange, the App's own credential — no second exchange function.
+  const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/app-callback`;
+  const token = await exchangeCodeForToken(code, app.client_id, clientSecret, callbackUri);
+  if (!token) return fail("common.oauth.codeRejected", 502, "token_exchange");
+
+  // 8. GitHub's own answer to "whose token is this" must be the same login.
+  const user = await fetchGitHubUser(token);
+  if (!user) return fail("common.oauth.profileFailed", 502, "user_fetch");
+  if (user.login.toLowerCase() !== session.login.toLowerCase()) {
+    return fail("common.oauth.bindDenied", 403, "user_mismatch");
+  }
+
+  // 9. The caller still manages the state's workspace — the actor the claim
+  // batch re-checks inside its own write.
+  const access = await getWorkspaceAccessById(db, state.workspaceId, session.login);
+  if (access === null || access.user === null || !canManageRole(access.role)) {
+    return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
+  }
+  const actorUserId = access.user.id;
+
+  // 10. The installation may still be claimed: a removed row, or a live legacy
+  // binding, refuses; a MISSING row is the install race the App JWT probes.
+  const binding = await apps.getInstallationBinding(app.id, state.installationId);
+  let accountLogin: string | null;
+  if (binding !== null && binding.removed_at !== null) {
+    return fail("common.oauth.bindUnavailable", 404, "installation_removed");
+  }
+  if (binding !== null && binding.bound_workspace_id !== null) {
+    return fail("common.oauth.bindConflict", 409, "legacy_bound");
+  }
+  if (binding === null) {
+    const account = await installationAccountOf(app, state.installationId, encryptionKey);
+    if (account === null) return fail("common.oauth.bindUnavailable", 404, "installation_fetch");
+    accountLogin = account.login;
+  } else {
+    accountLogin = (await apps.getInstallation(app.id, state.installationId))?.account_login ?? null;
+  }
+
+  // 11. The user's own listing of this installation's repositories, filtered
+  // to the ADMIN ones. `null` is "no usable answer" (never "none"); an empty
+  // answer after the filter means this user administers nothing here, so the
+  // claim never starts.
+  const repositories = await fetchUserInstallationRepositories(token, state.installationId);
+  if (repositories === null) return fail("common.oauth.bindUnavailable", 502, "installation_fetch");
+  const admin = repositories.filter((repo) => repo.admin);
+  if (admin.length === 0) {
+    return c.html(
+      noticePage("settings.claimNoAdminTitle", "settings.claimNoAdmin", locale, {
+        account:
+          accountLogin ?? t(locale, "settings.installPendingUnknownAccount", { id: state.installationId }),
+      }),
+      200,
+    );
+  }
+
+  // 12. The window is checked right before the write, as the bind does.
+  const maintenance = await getMaintenanceMode(db);
+  if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
+
+  // 13. One batch: the claims, the install state and the owner's chain (each
+  // keyed off the previous statement's write), and never `bound_workspace_id`.
+  const stamp = await apps.currentTimestamp();
+  const outcome = await apps.claimInstallationRepos({
+    appId: app.id,
+    installationId: state.installationId,
+    workspaceId: state.workspaceId,
+    actorUserId,
+    repos: admin.map((repo) => ({ repoId: repo.repo_id, owner: repo.owner, name: repo.name })),
+    stamp,
+  });
+  if (outcome.refused !== null) return fail("common.oauth.bindDenied", 403, outcome.refused);
+
+  // 14. The signed result page reads what the batch landed.
   return c.redirect(state.returnTo, 302);
 }
 
