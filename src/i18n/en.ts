@@ -258,7 +258,6 @@ export const en = {
 
     installed: {
       metricMounted: "Mounted bots",
-      metricInstallations: "Installations",
       metricSpend: "Used this month",
       chainTitle: "Mounted bots",
       addBot: "Add bot",
@@ -597,7 +596,6 @@ export const en = {
     shareAppStateOff: "Not shared",
     shareAppStop: "Stop sharing",
     shareAppSwitch: "Share this app",
-    shareAppConfirm: "Share this app with every workspace? Anyone may install it.",
     shareAppConfirmOff: "Stop sharing this app? Every other workspace loses it.",
     shareAppSaved: "This app is now shared with every workspace.",
     unshareAppSaved: "This app is no longer shared.",
@@ -1635,6 +1633,7 @@ export const en = {
       officialCurrent: "Current:",
       officialNone: "Not specified",
       officialSelectLabel: "Workspace",
+      officialSelectPlaceholder: "Select a workspace",
       officialSelectAria: "Official workspace",
       officialSave: "Save",
       officialClear: "Clear",

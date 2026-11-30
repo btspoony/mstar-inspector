@@ -3,8 +3,8 @@
  *
  * A workspace that holds a bound installation but no target of its own reads a
  * blocked App whose payload says `target_id: null` + `targets_many: false`. That
- * face must show the warning, the installation roster and the chain it still
- * mounts — not a load error, and not the creator tabs.
+ * face must show the warning and the chain it still mounts — not a load error,
+ * and not the creator tabs.
  */
 import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
@@ -99,17 +99,17 @@ describe("F2-8 — the zero-target blocked face renders the mount it still holds
     expect(appDetailFace((parsed as SettingsPayload).viewer_relation, "installed")).toBe("installed");
   });
 
-  test("the warning, the roster and the chain all render", async () => {
+  test("the warning and the chain render, and no installation roster", async () => {
     const markup = renderFace(blockedInstallPayload());
     // The warning states why the mount reviews nothing.
     expect(markup).toContain(t("en", "appDetail.blockedBotNotShared"));
-    // The roster names the installation this workspace still holds.
-    expect(markup).toContain(t("en", "settings.installations"));
-    expect(markup).toContain("acme-org");
     // The chain renders its mounted row — a mount, not an absent chain.
     expect(markup).toContain("Mounted Bot");
-    const rows = await withMarkup(markup, (container) => container.querySelectorAll("tbody tr").length);
-    expect(rows).toBeGreaterThan(0);
+    await withMarkup(markup, (container) => {
+      expect(container.querySelector('[data-slot="installed-chain"]')).not.toBeNull();
+      // The creator's installation table is a creator-side fact: absent here.
+      expect(container.querySelector("table")).toBeNull();
+    });
     // No creator surface on a mount: the ADR's two-origins rule.
     expect(markup).not.toContain(t("en", "settings.providers.title"));
     expect(markup).not.toContain(t("en", "apps.shareAppSwitch"));

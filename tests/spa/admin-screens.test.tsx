@@ -1893,6 +1893,46 @@ describe("Workspaces screen — official workspace card", () => {
     await surface.close();
   });
 
+  test("no designation paints no selection and withholds Save until the selector changes", async () => {
+    const surface = await page("ok", null);
+    const trigger = surface.container.querySelector("#official-workspace");
+    expect(trigger?.hasAttribute("data-placeholder")).toBe(true);
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
+
+    await surface.openSelect(trigger);
+    await surface.pickOption("Guild");
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.close();
+  });
+
+  test("a submit with no explicit pick writes nothing, designated or not", async () => {
+    const submit = async (surface: Surface): Promise<void> => {
+      const form = surface.container.querySelector("form");
+      await act(async () => {
+        form?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await act(async () => {});
+    };
+
+    const designated = await page("ok", "ws_1");
+    await submit(designated);
+    expect(designated.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    expect(designation(designated)).toBe("Acme");
+
+    await designated.openSelect(designated.container.querySelector("#official-workspace"));
+    await designated.pickOption("Acme");
+    expect((button(designated, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
+    await submit(designated);
+    expect(designated.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    await designated.close();
+
+    const empty = await page("ok", null);
+    await submit(empty);
+    expect(empty.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    expect(designation(empty)).toBe("Not specified");
+    await empty.close();
+  });
+
   test("no designation reads as the empty state and withholds Clear", async () => {
     const surface = await page("ok", null);
     expect(
