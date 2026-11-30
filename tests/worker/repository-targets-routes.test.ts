@@ -1216,24 +1216,36 @@ describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
   });
 
   test("a removed claimed installation is not walked; its live sibling still creates", async () => {
-    // The workspace's claims name installation 11 (live) and installation 12
-    // (removed by GitHub). The removed row must not join the walk — its token
-    // mint would fail and turn the live repository's creation into a 502.
+    // Installation 12 goes LIVE, its claim goes through the real claim batch,
+    // and only then GitHub removes it — the removal tombstones the
+    // installation row and leaves the claim. The removed row must not join
+    // the walk: its token mint would fail and turn the live repository's
+    // creation into a 502.
     const { db, botId } = await consumerWorld([801]);
-    const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "member");
+    const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
     db.raw
       .prepare(
         `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
-         VALUES ('inst-removed', ?, 12, 'org-12', datetime('now'), datetime('now'))`,
+         VALUES ('inst-removed', ?, 12, 'org-12', datetime('now'), NULL)`,
       )
       .run(botId);
+    // The claim batch rides APP_CLAIMABLE_SQL: a shared App with a live
+    // workspace association is claimable by any live workspace's manager.
+    db.raw.prepare("UPDATE github_apps SET scope = 'shared' WHERE id = ?").run(botId);
+    const apps = createReviewBotsStore(db);
+    const claim = await apps.claimInstallationRepos({
+      appId: botId,
+      installationId: 12,
+      workspaceId: OTHER_WS,
+      actorUserId: holder,
+      repos: [{ repoId: 803, owner: "acme", name: "docs" }],
+      stamp: await apps.currentTimestamp(),
+    });
+    expect(claim.refused).toBeNull();
+    expect(claim.claimed.map((row) => row.repoId)).toEqual([803]);
     db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, 12, 803, ?, 'acme', 'docs', ?, datetime('now'))`,
-      )
-      .run(botId, OTHER_WS, holder);
+      .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 12")
+      .run();
     const calls = stubRepositories({ 11: [{ id: 801, owner: "acme", name: "api" }] });
 
     const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
