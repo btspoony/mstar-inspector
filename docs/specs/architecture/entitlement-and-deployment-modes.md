@@ -193,10 +193,11 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
   releases the claim, and the minute reconciler performs the single remote
   update, because the refusal lane owns no adapter and a queued run is never
   read as concluded on the strength of the persisted intent. That is the
-  success path only: an unreadable publication proof or gate settles nothing
-  and leaves the row to the recovery lane, a degraded proof freezes a terminal
-  failure, and a publication or inherited review that already exists decides
-  the conclusion instead of the skip sentence.
+  success path only: any failure while reading the evidence or attaching and
+  settling it — an unreadable proof, a degraded proof or a parse failure among
+  them — leaves the skip success path and is handled by the recovery or failure
+  branch that owns it, and a publication or inherited review that already
+  exists decides the conclusion instead.
 
 The gate reads the bot's scope first: only a bot the platform SHARES consults
 the plan. A workspace's own bot never does — a Free workspace keeps reviewing
@@ -347,14 +348,16 @@ ordinal, its charge and its bot can never disagree.
   pays.
 - **The refusal.** A delivery whose chain yields no admissible bot is refused
   AT ENQUEUE, in the shared-bot gate's shape: the Check is still attached and
-  settles `neutral`, one terminal failure row is recorded — under the `quota`
-  stage for either ceiling (`QUOTA_STAGE`, in `PAGING_EXCLUDED_STAGES` but not
-  `ATTRIBUTION_EXCLUDED_STAGES`: visible on the dashboard, excluded from
-  infrastructure paging), the `entitlement` stage for a capability refusal or an
-  empty chain — and nothing is sent, claimed or started. Both ceilings compare
-  `used + cost > limit`, so a review whose cost exactly fills the remaining
-  headroom is admitted and everything above it is refused — and a month already
-  AT its ceiling refuses every review, because the cheapest one costs 1 RP.
+  settles `neutral` on that gate's skip success path (the same one, and the same
+  conditional boundary, § 5 above), one terminal failure row is recorded — under
+  the `quota` stage for either ceiling (`QUOTA_STAGE`, in
+  `PAGING_EXCLUDED_STAGES` but not `ATTRIBUTION_EXCLUDED_STAGES`: visible on the
+  dashboard, excluded from infrastructure paging), the `entitlement` stage for a
+  capability refusal or an empty chain — and nothing is sent, claimed or
+  started. Both ceilings compare `used + cost > limit`, so a review whose cost
+  exactly fills the remaining headroom is admitted and everything above it is
+  refused — and a month already AT its ceiling refuses every review, because the
+  cheapest one costs 1 RP.
 - **One refusal per delivery, plan before bot before capability.**
   `selectReviewBot` walks the install's chain in position order, takes the first
   bot that passes, and remembers why the rest did not: `quota-plan` outranks
