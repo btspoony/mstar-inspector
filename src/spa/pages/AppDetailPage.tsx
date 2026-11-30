@@ -869,14 +869,14 @@ export function AppDetailView({
 }
 /**
  * "Share this app" (Task 5's second block): the one App-owned mutating
- * control the detail keeps, PATCHing `/api/apps/:appId/scope` behind the
- * same confirm-then-write shape the bot's share switch uses. Sharing is an
+ * control the detail keeps, PATCHing `/api/apps/:appId/scope`. Sharing is an
  * App property — a shared App is installable by any workspace — never a bot
  * property, so the control lives here and nowhere on the bot page.
  *
  * The control is a switch and is non-destructive in both states: turning
- * sharing on only adds installability, so it writes at once, and the one
- * destructive-variant button in the section is the revoke dialog's action.
+ * sharing on only adds installability, so it writes at once, while turning it
+ * off revokes every other workspace's installability and confirms first. The
+ * one destructive-variant button in the section is that dialog's action.
  */
 export function AppShareSection({
   locale,
@@ -887,7 +887,7 @@ export function AppShareSection({
   locale: SpaBoot["locale"];
   appId: string;
   app: { scope: "owned" | "shared" };
-  onReload: (options?: { background?: boolean }) => Promise<unknown>;
+  onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
