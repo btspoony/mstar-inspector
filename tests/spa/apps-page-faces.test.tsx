@@ -315,10 +315,16 @@ describe("pending installations attach to their App's row", () => {
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       sent.push({ url: String(input), method: init?.method ?? "GET" });
       if ((init?.method ?? "GET") === "POST") {
-        return new Response(JSON.stringify({ error: "repo_claims_available", setup_path: "/setup/app-local-1" }), {
-          status: 409,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            error: "repo_claims_available",
+            setup_path: "/setup/app-local-1?installation_id=88123&workspace=acme",
+          }),
+          {
+            status: 409,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       return new Response(
         JSON.stringify(payload([app()], { pending_installations: [PENDING] })),
@@ -339,7 +345,9 @@ describe("pending installations attach to their App's row", () => {
         button?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       });
       await act(async () => {});
-      expect(assign.mock.calls[0]?.[0]).toBe("/setup/app-local-1");
+      // The full path the server named — installation AND workspace — is what
+      // the browser is handed; a bare path would 400 at the setup GET.
+      expect(assign.mock.calls[0]?.[0]).toBe("/setup/app-local-1?installation_id=88123&workspace=acme");
       assign.mockRestore();
       // The handoff is not a failure: no error notice, no reload churn.
       expect(win.document.body.textContent ?? "").not.toContain(t("en", "settings.installBindFailed"));

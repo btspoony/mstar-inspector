@@ -1694,7 +1694,9 @@ describe("GET /setup/{appId}/result", () => {
 
   test("without the attempt cookie the page renders the claim table alone", async () => {
     // The counts are the ONLY source of the skip line: a stale, expired or
-    // foreign cookie — or none at all — must not invent a conflict.
+    // foreign cookie — or none at all — must not invent a conflict. And a
+    // receipt for ANOTHER installation or workspace is that visit's valid
+    // receipt: a mismatching page renders the table but must NOT expire it.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7002, "beta", SECOND);
@@ -1703,7 +1705,8 @@ describe("GET /setup/{appId}/result", () => {
     const html = await res.text();
     expect(html).toContain("acme/alpha");
     expect(html).not.toContain(t("en", "settings.claimResultSkipped"));
-    // A cookie bound to ANOTHER workspace or installation is equally dead.
+    expect(res.headers.getSetCookie().some((value) => value.startsWith(`${CLAIM_RESULT_COOKIE}=;`))).toBe(false);
+    // A cookie bound to ANOTHER workspace or installation is equally dead here.
     for (const foreign of [
       await attemptCookie({ claimed: 0, skipped: 3, workspaceId: SECOND }),
       await attemptCookie({ claimed: 0, skipped: 3, installationId: INSTALLATION + 1 }),
@@ -1712,6 +1715,9 @@ describe("GET /setup/{appId}/result", () => {
       const mismatched = await call(db, resultPath(OWNER), "alice", foreign);
       expect(mismatched.status).toBe(200);
       expect(await mismatched.text()).not.toContain(t("en", "settings.claimResultSkipped"));
+      expect(
+        mismatched.headers.getSetCookie().some((value) => value.startsWith(`${CLAIM_RESULT_COOKIE}=;`)),
+      ).toBe(false);
     }
   });
 
@@ -1734,18 +1740,36 @@ describe("GET /setup/{appId}/result", () => {
   test("nothing claimed: says so without naming the repositories or the owner", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     seedClaim(db, 7001, "alpha", SECOND);
-    // THIS attempt claimed nothing and skipped the conflict: the none line
-    // rides the cookie's claimed count, even though the workspace holds an
-    // unrelated claim elsewhere it does not affect this installation.
+    // THIS attempt claimed nothing and skipped the conflict: the ATTEMPT's own
+    // empty verdict renders, not the installation's current emptiness.
     const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 0, skipped: 1, workspaceId: OWNER }));
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
+    expect(html).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Owner workspace" }));
+    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
     // The other workspace's repository and name stay out of the page.
     expect(html).not.toContain("acme/alpha");
     expect(html).not.toContain("Second workspace");
     expect(html).toContain(t("en", "settings.claimResultSkipped"));
     expect(html).not.toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
+  });
+
+  test("an older claim elsewhere plus an all-conflict attempt never contradict the page", async () => {
+    // The workspace's earlier claim lives on ANOTHER installation; this page
+    // is for the installation the all-conflict attempt ran against. The claim
+    // table is empty here, so the attempt's own empty verdict renders — never
+    // the current-emptiness line that would deny the page's own table.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "mine-earlier", OWNER, INSTALLATION + 1);
+    const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 0, skipped: 1, workspaceId: OWNER }));
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Owner workspace" }));
+    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
+    expect(html).not.toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
+    expect(html).toContain(t("en", "settings.claimResultSkipped"));
+    // The earlier row is the other installation page's, not this one's.
+    expect(html).not.toContain("acme/mine-earlier");
   });
 
   test("an installation with no claim at all says nothing is claimed", async () => {
@@ -1803,7 +1827,8 @@ describe("GET /setup/{appId}/result", () => {
     const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 0, skipped: 1, workspaceId: OWNER }));
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
+    expect(html).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Owner workspace" }));
+    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
     expect(html).toContain(t("en", "settings.claimResultSkipped"));
     expect(html).not.toContain("acme/moved");
     expect(html).not.toContain("Second workspace");

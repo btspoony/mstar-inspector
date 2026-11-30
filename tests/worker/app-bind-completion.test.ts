@@ -191,6 +191,23 @@ const boundTo = (db: TestD1): string | null =>
       .get(APP_ROW, INSTALLATION) as { bound_workspace_id: string | null }
   ).bound_workspace_id;
 
+/** The GitHub answers `GET /setup` needs on the repo-claim face: the installation's listing and the per-repository probe. */
+function stubSetupListings(repositories: Array<{ id: number; name: string }>): void {
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "tok" }, 201);
+    if (/^https:\/\/api\.github\.com\/installation\/repositories\?/.test(url)) {
+      return json({
+        repositories: repositories.map((repo) => ({ id: repo.id, name: repo.name, owner: { login: "acme-org" } })),
+      });
+    }
+    if (/\/collaborators\/[^/]+\/permission$/.test(url)) return json({ permission: "admin" });
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as unknown as typeof fetch;
+}
+
 /**
  * The state the START route signs. Every field is validated by the callback's
  * reader, so an absent installation identity would make the whole flow
@@ -516,9 +533,36 @@ describe("mutual exclusion — the manual bind is not a repo claim's sibling", (
 
     const res = await postBind(db);
     expect(res.status).toBe(409);
-    // The refusal names the recovery (QC wave E): the scoped setup page the
-    // SPA claim actions walk the caller to.
-    expect(await res.json()).toEqual({ error: "repo_claims_available", setup_path: `/setup/${APP_ROW}` });
+    // The refusal names the recovery (QC wave E): the scoped setup page —
+    // WITH the installation and the caller's workspace, because the setup GET
+    // refuses a bare path (installation_id required) and pre-selects the
+    // workspace it names.
+    const body = (await res.json()) as { setup_path?: string };
+    expect(body.setup_path).toBe(`/setup/${APP_ROW}?installation_id=${INSTALLATION}&workspace=${CALLER_WS}`);
+    expect(boundTo(db)).toBeNull();
+
+    // The handoff must be USABLE: GET the returned path as the same caller and
+    // the setup workspace form renders.
+    stubSetupListings([{ id: 7001, name: "alpha" }]);
+    const page = await call(db, body.setup_path ?? "", { headers: await headers("alice"), redirect: "manual" });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain(`name="installation_id" value="${INSTALLATION}"`);
+    expect(html).toContain(`name="workspace" value="${CALLER_WS}"`);
+    expect(html).toMatch(/name="intent" value="[^"]+"/);
+    expect(html).toContain(t("en", "settings.claimAction"));
+  });
+
+  test("a secret with a NULL client id answers credentials_incomplete, not the claim handoff", async () => {
+    // The App-user authorization cannot start without the client id, so the
+    // refusal must not point at the setup flow: the direction is the App
+    // creator's settings (QC2 F-008).
+    const db = await orphanWorld();
+    db.raw.prepare("UPDATE github_apps SET client_secret_enc = 'sealed' WHERE id = ?").run(APP_ROW);
+
+    const res = await postBind(db);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "credentials_incomplete" });
     expect(boundTo(db)).toBeNull();
   });
 

@@ -1161,8 +1161,10 @@ export const zhCN: Dictionary = {
       "GitHub 未能在本 Worker 允许的时间内列出安装 {id} 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。",
     claimResultHeading: "{workspace} 已认领的仓库",
     claimResultClaimed: "当前由 {workspace} 认领",
-    claimResultSkipped: "本次尝试跳过了已被其他工作区认领的仓库；上方列表是它实际认领的部分。",
-    claimResultNone: "{workspace} 当前未认领此 App 的任何仓库。",
+    claimResultSkipped: "本次尝试跳过了已被其他工作区认领的仓库。",
+    claimResultAttemptNone:
+      "本次尝试没有为 {workspace} 认领到任何仓库：它尝试的仓库已被其他工作区认领。",
+    claimResultNone: "{workspace} 当前未认领此安装的任何仓库。",
     claimFullyClaimedTitle: "此安装已被认领",
     claimFullyClaimed: "此安装已整体归属 {workspace}。其仓库都属于该工作区，此处没有可认领的内容。",
     claimFullyClaimedOther: "此安装已被其他工作区整体认领，其仓库不可在此认领。",

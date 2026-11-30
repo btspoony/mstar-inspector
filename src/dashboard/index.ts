@@ -5731,8 +5731,12 @@ function claimResultPage(input: {
   claimed: Array<{ owner: string; name: string }>;
   /** Whether THIS attempt skipped repositories other workspaces already own. */
   attemptSkipped: boolean;
-  /** Whether this attempt (or, with no attempt cookie, the claim table) landed nothing. */
-  nothingClaimed: boolean;
+  /**
+   * The empty-verdict line to render, or `null` for none: the ATTEMPT's own
+   * "claimed nothing" when the attempt cookie is live, the INSTALLATION's
+   * current emptiness when it is not. Two different facts; never both.
+   */
+  noneKey: "settings.claimResultAttemptNone" | "settings.claimResultNone" | null;
   appHref: string;
 }): string {
   const heading = t(input.locale, "settings.claimResultHeading", {
@@ -5750,11 +5754,12 @@ ${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${rep
   const skippedBlock = input.attemptSkipped
     ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimResultSkipped"))}</p>`
     : "";
-  const noneBlock = input.nothingClaimed
-    ? `    <p class="note">${escapeHtml(
-        t(input.locale, "settings.claimResultNone", { workspace: input.workspaceName }),
-      )}</p>`
-    : "";
+  const noneBlock =
+    input.noneKey === null
+      ? ""
+      : `    <p class="note">${escapeHtml(
+          t(input.locale, input.noneKey, { workspace: input.workspaceName }),
+        )}</p>`;
   return setupDocument(
     heading,
     [
@@ -6419,15 +6424,16 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
   // to this login, App, installation and workspace. It is the ONLY source of
   // the skipped-conflict line: another installation's rows must not invent a
   // conflict this attempt never hit, and a moved repository's conflict — which
-  // no installation-scoped read can see — still rides the cookie's counts. The
-  // page renders it once, then the cookie dies.
+  // no installation-scoped read can see — still rides the cookie's counts. A
+  // MATCHING receipt dies with the page that rendered it; a mismatched one is
+  // another visit's valid attempt receipt and is left alone.
   const attempt = await readClaimResult(getCookie(c, CLAIM_RESULT_COOKIE), secrets.sessionSecret, {
     login: session.login,
     appId: app.id,
     installationId,
     workspaceId: chosen.id,
   });
-  c.header("Set-Cookie", expireCookie(CLAIM_RESULT_COOKIE));
+  if (attempt !== null) c.header("Set-Cookie", expireCookie(CLAIM_RESULT_COOKIE));
 
   // The claim table: THIS installation's rows for THIS workspace. A repository
   // the workspace claims through another installation is that page's row, not
@@ -6438,6 +6444,21 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
     .filter((claim) => claim.workspaceId === chosen.id)
     .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
 
+  // The empty verdict is ONE of two facts, never both: an attempt that claimed
+  // nothing says so itself; without an attempt (or with a landed one), the
+  // line describes THIS installation's current emptiness — so an older claim
+  // on another installation can never contradict the page.
+  const noneKey =
+    attempt !== null
+      ? attempt.claimed === 0
+        ? attempt.skipped > 0
+          ? "settings.claimResultAttemptNone"
+          : "settings.claimResultNone"
+        : null
+      : claimed.length === 0
+        ? "settings.claimResultNone"
+        : null;
+
   c.header("Cache-Control", "private, no-store");
   return c.html(
     claimResultPage({
@@ -6445,7 +6466,7 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
       workspaceName: chosen.name,
       claimed,
       attemptSkipped: (attempt?.skipped ?? 0) > 0,
-      nothingClaimed: attempt === null ? claimed.length === 0 : attempt.claimed === 0,
+      noneKey,
       appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps/${app.github_app_id}`,
     }),
   );
@@ -6568,11 +6589,25 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   if (app === null) return c.json({ error: "unknown app" }, 404);
   // An App with a stored client secret claims per repository through the setup
   // flow; its installation-wide bind would overlap that claim surface (compass
-  // D9). The refusal names the one supported recovery — the scoped setup URL —
-  // so both SPA claim actions can walk the caller there instead of dead-ending.
-  // The secret-less App keeps the org-admin bind this route has always served.
+  // D9). The refusal names the one supported recovery — the scoped setup URL,
+  // complete with the installation and the caller's workspace, because the
+  // setup GET refuses a path without an `installation_id` and pre-selects the
+  // workspace it names. The secret-less App keeps the org-admin bind this
+  // route has always served.
   if (app.client_secret_enc !== null) {
-    return c.json({ error: "repo_claims_available", setup_path: `/setup/${app.id}` }, 409);
+    // A secret with a NULL client id cannot start the App-user authorization:
+    // the credential is incomplete, and the setup page itself refuses — so the
+    // direction is the App creator's settings, not the claim handoff.
+    if (app.client_id === null) {
+      return c.json({ error: "credentials_incomplete" }, 409);
+    }
+    return c.json(
+      {
+        error: "repo_claims_available",
+        setup_path: `/setup/${app.id}?installation_id=${installationId}&workspace=${encodeURIComponent(member.scope.workspaceId)}`,
+      },
+      409,
+    );
   }
   const admission = await bindAdmission(apps, app, installationId, member.scope.workspaceId);
   if (admission.kind === "bound") {

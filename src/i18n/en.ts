@@ -1250,9 +1250,10 @@ export const en = {
       "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
     claimResultHeading: "Repositories claimed by {workspace}",
     claimResultClaimed: "Currently claimed by {workspace}",
-    claimResultSkipped:
-      "This attempt skipped repositories that other workspaces already claim; the list above is what it claimed.",
-    claimResultNone: "{workspace} currently claims no repository of this App.",
+    claimResultSkipped: "This attempt skipped repositories that other workspaces already claim.",
+    claimResultAttemptNone:
+      "This attempt claimed nothing for {workspace}: the repositories it tried are already claimed by other workspaces.",
+    claimResultNone: "{workspace} currently claims no repository of this installation.",
     claimFullyClaimedTitle: "Installation already claimed",
     claimFullyClaimed:
       "This installation is claimed in full by {workspace}. Its repositories belong to that workspace, so there is nothing to claim here.",

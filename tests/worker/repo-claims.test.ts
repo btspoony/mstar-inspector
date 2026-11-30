@@ -1004,7 +1004,8 @@ describe("the claim chain", () => {
     expect(chain(db, WS_B)).toEqual([]);
 
     const page = await (await resultPage(db, resultPath(WS_B), "bob", attemptOf(betaDone))).text();
-    expect(page).toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
+    expect(page).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Beta workspace" }));
+    expect(page).not.toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
     expect(page).toContain(t("en", "settings.claimResultSkipped"));
     expect(page).not.toContain(`${ACCOUNT}/repo-11`);
   });
@@ -1065,7 +1066,8 @@ describe("the claim chain", () => {
     // App-wide rows: no name, no id, and no repository of the winner reaches
     // the page.
     const page = await (await resultPage(db, resultPath(WS_B, APP, moved), "bob", attemptOf(betaDone))).text();
-    expect(page).toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
+    expect(page).toContain(t("en", "settings.claimResultAttemptNone", { workspace: "Beta workspace" }));
+    expect(page).not.toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
     expect(page).toContain(t("en", "settings.claimResultSkipped"));
     for (const leak of ["Alpha workspace", encodeURIComponent("Alpha workspace"), WS_A, `${ACCOUNT}/repo-11`]) {
       expect(page, leak).not.toContain(leak);
