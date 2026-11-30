@@ -4024,7 +4024,7 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     );
   });
 
-  test("an unreadable name renders as its id, and a row with no id as \"unknown\"", () => {
+  test("an unreadable NAME renders as the id the caller already holds", () => {
     const unreadable = decideConclusion({
       proof,
       outcome: "expired",
@@ -4034,15 +4034,24 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     });
     expect(unreadable.summary).toContain('Executed by review bot "bot-7f3a"');
     expect(unreadable.summary).toContain(`published as GitHub App "${APP_ID}"`);
+  });
 
-    const noIds = decideConclusion({
+  test("a stored \"unknown\" Bot name is data; only a missing RECORD omits the sentence", () => {
+    // The distinction the contract draws: `executor: null` (no recorded row)
+    // omits the sentence, while a recorded row whose name lookup failed still
+    // names what it has — the id, which `readCheckExecutor` sets to the row's
+    // id and whose template fallback is the literal "unknown".
+    const recordedButNameless = decideConclusion({
       proof,
       outcome: "expired",
       gate,
       review,
-      executor: { appId: APP_ID, appName: null, botId: null, botName: null },
+      executor: { appId: APP_ID, appName: null, botId: null, botName: "unknown" },
     });
-    expect(noIds.summary).toContain('Executed by review bot "unknown"');
+    expect(recordedButNameless.summary).toContain('Executed by review bot "unknown"');
+    expect(recordedButNameless.summary).not.toBe(
+      CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null),
+    );
   });
 
   test("a caller with no recorded executor states executor: null and every summary stays byte-identical", () => {
@@ -4507,6 +4516,64 @@ describe("partial seat coverage rides before the executor sentence", () => {
       expect(decided.summary.endsWith(sentence)).toBe(true);
       expect(decided.summary).toContain(seatLine);
     }
+  });
+
+  test("a pathological coverage line gives way to the required sentence inside the 2,000-char cap", () => {
+    // Three missing seats x three maximal paths: far past the remaining budget
+    // once the facts and the sentence are paid for.
+    const longPath = (n: number) => `src/${String(n).padStart(4, "0")}-${"a".repeat(240)}.ts`;
+    const huge = {
+      seatsTotal: 9,
+      seatsCompleted: 1,
+      stoppedReason: "cap" as const,
+      unreviewed: [0, 1, 2].map((i) => ({
+        seat: `seat-${i}`,
+        scope: [longPath(i * 3), longPath(i * 3 + 1), longPath(i * 3 + 2)],
+        reason: "cap",
+      })),
+    };
+    const hugeLine = partialSeatCoverageLine(huge);
+    // The raw line alone would swallow the sentence.
+    expect(hugeLine.length).toBeGreaterThan(1_500);
+
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate,
+      review: { verdict: "ship it", scorePct: 93, seatCoverage: huge },
+      executor,
+    });
+    expect(decided.summary.length).toBeLessThanOrEqual(2_000);
+    expect(decided.summary.endsWith(sentence)).toBe(true);
+    // The sentence is intact, not a truncated tail.
+    expect(decided.summary).toContain('published as GitHub App "acme-bot".');
+    // Coverage yields from its own end, keeping its headline.
+    expect(decided.summary).toContain(hugeLine.slice(0, 40));
+  });
+
+  test("the same boundary holds for an inherited verdict", () => {
+    const longPath = (n: number) => `src/${String(n).padStart(4, "0")}-${"b".repeat(240)}.ts`;
+    const huge = {
+      seatsTotal: 9,
+      seatsCompleted: 1,
+      stoppedReason: "cap" as const,
+      unreviewed: [0, 1, 2].map((i) => ({
+        seat: `seat-${i}`,
+        scope: [longPath(i * 3), longPath(i * 3 + 1), longPath(i * 3 + 2)],
+        reason: "cap",
+      })),
+    };
+    const decided = decideConclusion({
+      proof: null,
+      outcome: "skipped",
+      gate,
+      review: { verdict: "ship it", scorePct: 92, seatCoverage: huge },
+      inherited: { headSha: SHA, reviewedHeadSha: base },
+      executor,
+    });
+    expect(decided.summary.length).toBeLessThanOrEqual(2_000);
+    expect(decided.summary.endsWith(sentence)).toBe(true);
+    expect(decided.summary).toContain('published as GitHub App "acme-bot".');
   });
 
   test("with no executor the coverage text still renders and nothing follows it", () => {

@@ -966,14 +966,25 @@ export type CheckExecutor = {
   botName: string | null;
 };
 
+/** The summary cap the store enforces (`CHECK_SUMMARY_MAX_CHARS`, spec §7.9). */
+const SUMMARY_MAX_CHARS = 2_000;
+
 /**
  * The ONE order every verdict-bearing summary uses: the frozen facts, then the
  * partial-coverage line, then the executor sentence. Composed structurally —
  * never located by searching the facts, which carry repository-controlled text.
+ *
+ * The sentence is REQUIRED output, so it is reserved inside the cap before the
+ * coverage text is added: a long seat list gives way, never the Bot/App names.
+ * The executor sentence itself is bounded (`boundedText` caps each name at 240),
+ * so the reserve always fits; the facts are short fixed templates.
  */
 function verdictSummary(facts: string, seatLine: string | undefined, executor: CheckExecutor | null): string {
-  const coverage = seatLine === undefined || seatLine === "" ? "" : ` ${seatLine}`;
-  return `${facts}${coverage}${executorLine(executor)}`;
+  const sentence = executorLine(executor);
+  const raw = seatLine === undefined || seatLine === "" ? "" : ` ${seatLine}`;
+  const budget = Math.max(0, SUMMARY_MAX_CHARS - facts.length - sentence.length);
+  const coverage = raw.length <= budget ? raw : raw.slice(0, budget).trimEnd();
+  return `${facts}${coverage}${sentence}`;
 }
 
 function executorLine(executor: CheckExecutor | null): string {
