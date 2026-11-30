@@ -1995,9 +1995,11 @@ GitHub returns a client secret only when it is generated, so the App's
 
 What to expect:
 
-- Any other viewer — another manager, or the creator on a workspace that does
-  not own the App — sees the status line and a hint naming the App creator;
-  the API answers `403 not_app_creator`.
+- Any other viewer — another manager of the owning workspace, or the creator
+  on a workspace that does not own the App — sees the status line and a hint
+  naming the App creator. The API answers `403 not_app_creator` for a
+  non-creator in the owning workspace, and `403 forbidden` for a manager of a
+  workspace that only installs the App (the creator included).
 - Until the secret is stored the App keeps the installation-wide org-admin
   claim (§ 2c). A repository admin who is not an org admin sees the org-admin
   notice with a hint that the App creator must complete this step.
