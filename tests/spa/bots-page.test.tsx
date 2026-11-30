@@ -86,16 +86,59 @@ describe("two sections, not a filter", () => {
     expect(html).toContain('href="/dashboard/acme/bots/bot-owned"');
   });
 
-  test("the create action exists only for a manager, only in the owned section", () => {
+  test("the create action is the page header's primary button, before the table", () => {
     const manager = render(payload(), true);
     const member = render(payload(), false);
     expect(manager).toContain(t("en", "bots.create.open"));
     expect(member).not.toContain(t("en", "bots.create.open"));
-    const ownedAt = manager.indexOf(t("en", "bots.list.ownedSection"));
+    // It lives in the header, above the one panel — not in a group band.
+    const headerEnd = manager.indexOf("</header>");
     const createAt = manager.indexOf(t("en", "bots.create.open"));
-    const sharedAt = manager.indexOf(t("en", "bots.list.sharedSection"));
-    expect(createAt).toBeGreaterThan(ownedAt);
-    expect(createAt).toBeLessThan(sharedAt);
+    const ownedAt = manager.indexOf(t("en", "bots.list.ownedSection"));
+    expect(headerEnd).toBeGreaterThan(0);
+    expect(createAt).toBeGreaterThan(0);
+    expect(createAt).toBeLessThan(headerEnd);
+    expect(createAt).toBeLessThan(ownedAt);
+  });
+
+  test("one panel, no group card, and both groups are band rows in it", () => {
+    const html = render(payload());
+    expect(html).not.toContain('data-slot="group-card"');
+    expect(html).not.toContain('data-slot="empty-state"');
+    expect(html.split('data-slot="table"').length - 1).toBe(1);
+    const ownedAt = html.indexOf(t("en", "bots.list.ownedSection"));
+    const sharedAt = html.indexOf(t("en", "bots.list.sharedSection"));
+    expect(html.indexOf(OWNED.name)).toBeGreaterThan(ownedAt);
+    expect(html.indexOf(SHARED.name)).toBeGreaterThan(sharedAt);
+  });
+});
+
+describe("the metric band", () => {
+  const metricsOf = (html: string): Record<string, string> =>
+    Object.fromEntries(
+      [...html.matchAll(/data-slot="metric-key"[^>]*>([^<]*)<\/span>.*?data-slot="metric-value"[^>]*>([^<]*)<\/span>/gs)].map(
+        (match) => [match[1]!, match[2]!],
+      ),
+    );
+
+  test("three figures: every bot, mine, shared — and only when loaded", () => {
+    expect(metricsOf(render(payload()))).toEqual({
+      [t("en", "bots.list.metricBots")]: "2",
+      [t("en", "bots.list.metricOwned")]: "1",
+      [t("en", "bots.list.metricShared")]: "1",
+    });
+    const loading = withLocation("/dashboard/acme/bots", () =>
+      renderToStaticMarkup(
+        createElement(BotsView, {
+          locale: "en",
+          base: "/dashboard/acme",
+          state: { kind: "loading" } as BotsReadState,
+          canCreate: true,
+          onCreated: () => {},
+        }),
+      ),
+    );
+    expect(loading).not.toContain('data-slot="metric-band"');
   });
 });
 

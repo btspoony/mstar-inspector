@@ -816,7 +816,7 @@ function botsPayload(): UsableBotsPayload {
 }
 
 describe("7. the bots list", () => {
-  test("renders two sections, each naming its bots", async () => {
+  test("one panel with both group bands, each naming its bots", async () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
         locale: "en",
@@ -829,11 +829,14 @@ describe("7. the bots list", () => {
     expect(markup).toContain(t("en", "bots.list.ownedSection"));
     expect(markup).toContain(t("en", "bots.list.sharedSection"));
     await withMarkup(markup, (container) => {
-      expect(container.querySelectorAll('[data-slot="group-card"]').length).toBe(2);
+      // One layer: no group cards, no empty-state card, exactly one table.
+      expect(container.querySelectorAll('[data-slot="group-card"]').length).toBe(0);
+      expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
+      expect(container.querySelectorAll('[data-slot="table"]').length).toBe(1);
     });
   });
 
-  test("the create action sits inside the owned section's header", async () => {
+  test("the create action is the page header's primary button", async () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
         locale: "en",
@@ -844,24 +847,19 @@ describe("7. the bots list", () => {
       }),
     );
     await withMarkup(markup, (container) => {
-      const cards = [...container.querySelectorAll('[data-slot="group-card"]')];
-      expect(cards.length).toBe(2);
-      const ownedCard = cards[0] as HTMLElement;
-      const sharedCard = cards[1] as HTMLElement;
-      expect(ownedCard.textContent).toContain(t("en", "bots.list.ownedSection"));
-      expect(sharedCard.textContent).toContain(t("en", "bots.list.sharedSection"));
-
-      // The trigger is inside the owned card's HEADER, not merely somewhere on
-      // the page: a page-wide text match cannot tell the two headers apart.
-      const header = ownedCard.querySelector('[data-slot="card-header"]');
-      const action = header?.querySelector('[data-slot="card-action"]');
-      expect(action?.textContent).toBe(t("en", "bots.create.open"));
-      expect(sharedCard.querySelector('[data-slot="card-action"]')).toBeNull();
-      expect(sharedCard.textContent).not.toContain(t("en", "bots.create.open"));
+      const header = container.querySelector('[data-slot="page-header"]');
+      // DialogTrigger owns the trigger's data-slot, so identify it by the Button
+      // variant it carries: default is the page's primary control.
+      const trigger = header?.querySelector('[data-variant="default"]');
+      expect(trigger?.textContent).toBe(t("en", "bots.create.open"));
+      expect(trigger?.tagName).toBe("BUTTON");
+      // It is not inside the table, and appears exactly once.
+      expect(container.querySelectorAll('[data-slot="table"] button').length).toBe(0);
+      expect([...container.querySelectorAll("button")]).toHaveLength(1);
     });
   });
 
-  test("each row lands in the section its ownership implies", async () => {
+  test("each row lands under the band its ownership implies", async () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
         locale: "en",
@@ -872,22 +870,21 @@ describe("7. the bots list", () => {
       }),
     );
     await withMarkup(markup, (container) => {
-      const cards = [...container.querySelectorAll('[data-slot="group-card"]')];
-      const namesIn = (card: Element): string[] =>
-        [...card.querySelectorAll("tbody tr")].map((row) => row.querySelector("a")?.textContent ?? "");
-      // Owned rows first, shared rows second — and NOT one flat table.
-      expect(namesIn(cards[0] as HTMLElement)).toEqual(["My Bot", "Retired Bot"]);
-      expect(namesIn(cards[1] as HTMLElement)).toEqual(["Platform Retired Bot", "Their Bot"]);
+      // Split the one table at the shared band: the owned rows precede it.
+      const [ownedPart, sharedPart] = markup.split(t("en", "bots.list.sharedSection"));
+      const namesIn = (part: string): string[] =>
+        [...part.matchAll(/<a[^>]*>([^<]*)<\/a>/g)].map((match) => match[1]!);
+      expect(namesIn(ownedPart!)).toEqual(["My Bot", "Retired Bot"]);
+      expect(namesIn(sharedPart!)).toEqual(["Platform Retired Bot", "Their Bot"]);
       // An archived SHARED bot stays listed with 已归档, not dropped and not
       // mislabelled as a live sharing state.
-      const sharedArchived = rowText(cards[1] as HTMLElement, "Platform Retired Bot");
+      const sharedArchived = rowText(container, "Platform Retired Bot");
       expect(sharedArchived).toContain(t("en", "bots.list.archived"));
       expect(sharedArchived).not.toContain(t("en", "bots.stateShared"));
-      const ownedArchived = rowText(cards[0] as HTMLElement, "Retired Bot");
+      const ownedArchived = rowText(container, "Retired Bot");
       expect(ownedArchived).toContain(t("en", "bots.list.archived"));
       // The live rows still state their sharing state.
-      expect(rowText(cards[1] as HTMLElement, "Their Bot")).toContain(t("en", "bots.stateShared"));
-      expect(container.querySelectorAll("tbody tr").length).toBe(4);
+      expect(rowText(container, "Their Bot")).toContain(t("en", "bots.stateShared"));
     });
   });
 
