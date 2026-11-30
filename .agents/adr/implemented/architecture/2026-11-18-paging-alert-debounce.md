@@ -2,7 +2,7 @@
 
 Status: implemented — the paging lane shipped in `807f9499` and the maintenance lane in
 `a2563f3f`; both replaced an earlier single-row latch that never converged under review.
-Spec: docs/deploy.md § Cron failure sweep
+Spec: docs/deploy.md § Cron failure sweep (architect verdict AL-6)
 
 ## Problem
 

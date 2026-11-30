@@ -11,13 +11,13 @@ An orchestrator can lose contact during a blocking paid call. Losing the reply, 
 
 One absolute hard stop lives in the container across waits and recovery. The Workflow decides whether to continue only at durable progress boundaries. The existing `deep` whole-wave stop and exhaustion precedence in the [budget spec](../../../../docs/specs/architecture/review-budget.md#exhaustion-outcome) remain constraints.
 
-The instant is `enqueued_ms + capMs`, frozen when the delivery is first admitted and written as the Check attempt's `execution_deadline_ms`; no step re-derives it. `EXEC_DEADLINE_WRAPPER` (`src/pipeline/sandbox.ts:178`) computes `remaining = deadline − date +%s` in the container's own shell immediately before the command starts, and refuses rather than issuing a zero-length bound when the window is already spent.
+The instant is `enqueued_ms + capMs`, frozen when the delivery is first admitted and written as the Check attempt's `execution_deadline_ms`; no step re-derives it. `EXEC_DEADLINE_WRAPPER` (`src/pipeline/sandbox.ts`) computes `remaining = deadline − date +%s` in the container's own shell immediately before the command starts, and refuses rather than issuing a zero-length bound when the window is already spent.
 
 A confirmed hard stop is an expected platform decision with its own approved Check summary wording, not a generic fault; see the [failure-status decision](2026-11-21-review-failure-user-facing-status.md).
 
 ## Alternatives considered
 
-- **Workflow-only absolute instant.** The Workflow can anchor a deadline but cannot observe the runner's live progress or outcome mid-run through the blocking call (`reviewAttempt`, `src/pipeline/review-attempt-execution.ts:3922`). Its own timeout is not proof that the container obeyed the deadline ([Workflow step timeouts](https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/#retry-steps)).
+- **Workflow-only absolute instant.** The Workflow can anchor a deadline but cannot observe the runner's live progress or outcome mid-run through the blocking call (`reviewAttempt`, `src/pipeline/review-attempt-execution.ts`). Its own timeout is not proof that the container obeyed the deadline ([Workflow step timeouts](https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/#retry-steps)).
 - **Progress-driven only.** A stuck paid call may never reach the next progress boundary. A continuation check cannot interrupt a call that is already running, so progress cannot replace the container's hard stop.
 
 ## Consequences

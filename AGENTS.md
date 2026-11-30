@@ -11,6 +11,20 @@ Morning Star harness SSOT lives in [`.mstar/AGENTS.md`](.mstar/AGENTS.md) — pa
 3. `.mstar/AGENTS.md`
 4. `mstar-*` skills
 
+## ADR anchors
+
+Renaming or deleting a symbol, table, column, migration, i18n key or spec
+section heading that an ADR names obliges the same change to update every ADR
+that names it — the records are present-tense claims, so a rename that leaves
+them alone makes them false.
+
+`bun scripts/check-adr-anchors.ts` covers the resolvable anchors (`Spec:` lines
+and `path:line`). Symbol anchors are found with `rg <old-name> .agents/adr`.
+
+The grammar is graded, not free-form: a symbol name is the default anchor, and
+an inline `path:line` is the fallback for a claim no symbol names. A
+`path:line` that no longer resolves fails CI.
+
 ## No dependency pins in tests
 
 A test MUST NOT assert a concrete external version, commit SHA, image digest, or
