@@ -171,6 +171,14 @@ export type CreateTargetInput = {
   repoOwner: string;
   repoName: string;
   createdBy: string;
+  /**
+   * The installation that admitted this repository during the caller's walk —
+   * the write-time legacy branch is bound to IT, so a binding of another
+   * installation never rescues a claim removed mid-walk. The add-repository
+   * route always passes it; a null (tests, legacy callers) simply cannot reach
+   * the legacy branch.
+   */
+  installationId?: number | null;
   /** Deployment mode, so the write's plan gate reads the same tier rule as the route. */
   mode: DeploymentMode;
 };
@@ -238,25 +246,28 @@ const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
 
 /**
  * The repo-claim rule stated INSIDE the insert (`?2` workspace, `?3` App,
- * `?4` repo — CREATE_TARGET_SQL's numbering): App ownership, a live legacy
- * binding, or this workspace's own repo claim; a retired workspace admits
- * nothing on any branch. The route has already refused unclaimed repositories
- * after its GitHub walk, so this gate is the TOCTOU backstop: a claim removed
- * during the walk finds the gate already false at the write itself.
+ * `?4` repo, `?9` installation — CREATE_TARGET_SQL's numbering): App ownership,
+ * a live legacy binding OF THE REPOSITORY'S OWN INSTALLATION, or this
+ * workspace's own repo claim; a retired workspace admits nothing on any
+ * branch. The route has already refused unclaimed repositories after its
+ * GitHub walk, so this gate is the TOCTOU backstop: a claim removed during the
+ * walk finds the gate already false at the write itself — and a binding of a
+ * DIFFERENT installation never rescues it.
  */
-function targetClaimGate(workspace: string, app: string, repo: string): string {
+function targetClaimGate(workspace: string, app: string, repo: string, installation: string): string {
   return `(EXISTS (SELECT 1 FROM app_workspaces aw
              JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
             WHERE aw.app_id = ${app} AND aw.workspace_id = ${workspace})
- OR EXISTS (SELECT 1 FROM github_app_installations i
+ OR (${installation} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
              JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
-            WHERE i.app_id = ${app} AND i.bound_workspace_id = ${workspace} AND i.removed_at IS NULL)
+            WHERE i.app_id = ${app} AND i.installation_id = ${installation}
+              AND i.bound_workspace_id = ${workspace} AND i.removed_at IS NULL))
  OR EXISTS (SELECT 1 FROM installation_repo_claims c
              JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
             WHERE c.app_id = ${app} AND c.repo_id = ${repo} AND c.workspace_id = ${workspace}))`;
 }
 
-const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4");
+const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4", "?9");
 
 const CREATE_TARGET_SQL = `
   INSERT INTO review_targets
@@ -301,7 +312,7 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                      AND pa.id = ?3 AND pa.deleted_at IS NULL
                      AND pa.scope = 'shared' AND pa.status = 'active')) AS is_platform,
          (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate,
-         NOT ${targetClaimGate("?1", "?3", "?4")} AS unclaimed`;
+         NOT ${targetClaimGate("?1", "?3", "?4", "?7")} AS unclaimed`;
 
 /**
  * The workspace's review defaults, read once per decision (`effectiveTargetSettings`
@@ -595,10 +606,19 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
             repoName,
             input.createdBy,
             input.mode === "self-hosted" ? 1 : 0,
+            input.installationId ?? null,
           ),
         db
           .prepare(CREATE_TARGET_CLASSIFY_SQL)
-          .bind(input.workspaceId, input.mode === "self-hosted" ? 1 : 0, input.botId, input.repoId, repoOwner, repoName),
+          .bind(
+            input.workspaceId,
+            input.mode === "self-hosted" ? 1 : 0,
+            input.botId,
+            input.repoId,
+            repoOwner,
+            repoName,
+            input.installationId ?? null,
+          ),
       ]);
       if ((write?.meta.changes ?? 0) > 0) {
         const row = await db

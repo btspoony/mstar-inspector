@@ -1017,7 +1017,7 @@ describe("setWorkspaceReviewDefaults (defaults + floor, one writer)", () => {
 });
 
 describe("create (claim gate)", () => {
-  function claimInput(botId: string, repoId: number) {
+  function claimInput(botId: string, repoId: number, installationId: number | null = null) {
     return {
       workspaceId: WS,
       botId,
@@ -1025,6 +1025,7 @@ describe("create (claim gate)", () => {
       repoOwner: "acme",
       repoName: "widgets",
       createdBy: "octocat",
+      installationId,
       mode: "self-hosted" as const,
     };
   }
@@ -1086,7 +1087,7 @@ describe("create (claim gate)", () => {
       .run(WS);
     const store = createTargetsStore(db);
 
-    expect((await store.create(claimInput("bot-bound", 9703))).outcome).toBe("created");
+    expect((await store.create(claimInput("bot-bound", 9703, 66))).outcome).toBe("created");
     expect(targetCount(db)).toBe(1);
   });
 
@@ -1098,5 +1099,47 @@ describe("create (claim gate)", () => {
 
     expect(await store.create(claimInput("bot-foreign-owned", 9705))).toEqual({ outcome: "repo_unclaimed" });
     expect(targetCount(db)).toBe(0);
+  });
+
+  test("a legacy binding on installation A never rescues a removed claim on installation B", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // The App belongs to ANOTHER workspace, so only the claim and legacy
+    // branches can admit; each installation is named by id.
+    seedBot(db, "bot-two-installations", OTHER_WS);
+    const holder = seedUser(db, "octocat");
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-a', 'bot-two-installations', 71, 'acme', datetime('now'), ?, NULL),
+                ('inst-b', 'bot-two-installations', 72, 'acme', datetime('now'), NULL, NULL)`,
+      )
+      .run(WS);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-two-installations', 72, 9711, ?, 'acme', 'widgets', ?, datetime('now'))`,
+      )
+      .run(WS, holder);
+    const store = createTargetsStore(db);
+
+    // The claim admits its repository, named through installation B.
+    expect((await store.create({ ...claimInput("bot-two-installations", 9711), installationId: 72 })).outcome).toBe(
+      "created",
+    );
+    // The claim is removed between the walk and the write: the legacy binding
+    // on installation A must NOT rescue another repository of B — the
+    // write-time legacy check is bound to the repository's own installation
+    // (B), which holds no binding.
+    db.raw.prepare("DELETE FROM installation_repo_claims").run();
+    expect(
+      await store.create({ ...claimInput("bot-two-installations", 9713), installationId: 72 }),
+    ).toEqual({ outcome: "repo_unclaimed" });
+    // A's own repositories stay admitted through A's live legacy binding.
+    expect((await store.create({ ...claimInput("bot-two-installations", 9712), installationId: 71 })).outcome).toBe(
+      "created",
+    );
+    expect(targetCount(db)).toBe(2);
   });
 });

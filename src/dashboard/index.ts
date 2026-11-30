@@ -7233,6 +7233,8 @@ async function walkInstallationRepositories(
   byRepoId: Map<number, InstallationRepository>;
   installations: Array<{ installationId: number; legacy: boolean }>;
   unclaimedRepoIds: Set<number>;
+  /** The installation that admitted each usable repository — the write-time claim gate's legacy branch is bound to it. */
+  admittedBy: Map<number, number>;
   failures: number;
 } | null> {
   if (!encryptionKey) return null;
@@ -7256,6 +7258,7 @@ async function walkInstallationRepositories(
   const byRepoId = new Map<number, InstallationRepository>();
   const walked = new Set<number>();
   const usable = new Set<number>();
+  const admittedBy = new Map<number, number>();
   const walkedInstallations: Array<{ installationId: number; legacy: boolean }> = [];
   let failures = 0;
   for (const installation of installations) {
@@ -7280,6 +7283,11 @@ async function walkInstallationRepositories(
       walked.add(repository.repo_id);
       if (legacy || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
         usable.add(repository.repo_id);
+        // Whichever installation admitted the repository last names it for the
+        // write-time gate — every admitting branch holds on its own (a claim
+        // ignores the installation; owner admits the whole App), so any of
+        // them is a sound write-time answer.
+        admittedBy.set(repository.repo_id, installation.installation_id);
       }
     }
   }
@@ -7287,7 +7295,7 @@ async function walkInstallationRepositories(
   // lives), so a repo usable through one installation stays usable when the
   // same id is listed again by another one.
   const unclaimedRepoIds = new Set([...walked].filter((repoId) => !usable.has(repoId)));
-  return { byRepoId, installations: walkedInstallations, unclaimedRepoIds, failures };
+  return { byRepoId, installations: walkedInstallations, unclaimedRepoIds, admittedBy, failures };
 }
 
 const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Response> => {
@@ -7427,6 +7435,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       repoOwner: repository.owner,
       repoName: repository.name,
       createdBy: member.user.github_login,
+      installationId: walked.admittedBy.get(repository.repo_id) ?? null,
       mode,
     });
     if (outcome.outcome === "created") {

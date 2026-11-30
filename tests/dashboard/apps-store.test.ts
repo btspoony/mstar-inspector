@@ -3445,5 +3445,24 @@ describe("repo claims (migration 0131)", () => {
     expect(await store.listWorkspaceRepoClaimIds("app-repo", OWNER)).toEqual(new Set([11, 12]));
     expect(await store.listWorkspaceRepoClaimIds("app-repo", OTHER)).toEqual(new Set([21]));
     expect(await store.listWorkspaceRepoClaimIds("app-repo", "ws-nobody")).toEqual(new Set());
+
+    // A claim whose installation GitHub removed never joins the walk: the
+    // removal tombstones the installation row and leaves the claim, but the
+    // removed row must not mint a token or fail a live sibling's listing.
+    seedInstallation(db, "app-repo", INSTALL + 2);
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL + 2,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(31)],
+      stamp: await store.currentTimestamp(),
+    });
+    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL, INSTALL + 2]);
+    db.raw
+      .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = ?")
+      .run(INSTALL + 2);
+    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL]);
+    expect(await store.listWorkspaceRepoClaimIds("app-repo", OWNER)).toEqual(new Set([11, 12, 31]));
   });
 });

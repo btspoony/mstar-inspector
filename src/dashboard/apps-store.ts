@@ -2102,9 +2102,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     async listRepoClaimInstallations(appId: string, workspaceId: string): Promise<number[]> {
       const res = await db
         .prepare(
-          `SELECT DISTINCT installation_id FROM installation_repo_claims
-            WHERE app_id = ?1 AND workspace_id = ?2
-            ORDER BY installation_id`,
+          `SELECT DISTINCT c.installation_id FROM installation_repo_claims c
+             JOIN github_app_installations i
+               ON i.app_id = c.app_id AND i.installation_id = c.installation_id
+            WHERE c.app_id = ?1 AND c.workspace_id = ?2 AND i.removed_at IS NULL
+            ORDER BY c.installation_id`,
         )
         .bind(appId, workspaceId)
         .all<{ installation_id: number }>();
