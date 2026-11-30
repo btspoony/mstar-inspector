@@ -133,6 +133,67 @@ describe("check-adr-anchors", () => {
     }
   });
 
+  test("a root-level extensionless anchor is read, and a broken one fails", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "Dockerfile": "FROM x\nRUN y\n",
+      "Makefile": "all:\n\techo hi\n",
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "Fine at `Makefile:2`, broken at `Dockerfile:999999` and `Makefile:999999`.",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  Dockerfile:999999`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  Makefile:999999`);
+      expect(out).not.toContain("Makefile:2 ");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a host and port or a clock time is prose, never an anchor", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "Served on localhost:8787 at 12:30, and kind: \"shared-bot\" is a value.",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(0);
+      expect(out).toBe("");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a file-like name that resolves to nothing is reported, not skipped", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "The rule lives in `GUIDELINES.md:12`, which no checkout carries.",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  GUIDELINES.md:12`);
+    } finally {
+      cleanup();
+    }
+  });
+
   test("a root file, a bare anchor and a nested span anchor are all read", () => {
     const { root, cleanup } = fixture({
       "docs/specs/feature/sample.md": SPEC,

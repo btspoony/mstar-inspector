@@ -32,12 +32,36 @@ import { join, relative, resolve, sep } from "node:path";
 
 const ADR_ROOT = join(".agents", "adr");
 
-// An inline path:line anchor anywhere on the line: a repository-relative path
-// (root files and extensionless names included) followed by one or more line
-// numbers, ranges or comma lists. A `.` in the last segment or a bare
-// `Dockerfile` is required, and a non-digit after the colon (`host:port`, a URL
-// scheme) never matches.
-const PATH_LINE = /(?<![\w./@-])([\w.@-]+(?:\/[\w.@-]+)*\.[\w-]+|[\w.@-]+(?:\/[\w.@-]+)+):(\d+(?:[-–,]\d+)*)/g;
+// Any `name:numbers` run on a line, with the character before the name kept so
+// a URL or an attribute can be excluded. Whether the name is an anchor at all is
+// decided in `anchorKind`, because shape alone cannot tell `Dockerfile:3` (a
+// root file) from `localhost:8787` (a host and a port).
+const NAME_LINE = /(?<![\w./@-])([\w.@-]+(?:\/[\w.@-]+)*):(\d+(?:[-–,]\d+)*)/g;
+
+/** A name is file-like when its last segment looks like a file name. */
+function looksLikeFile(name: string): boolean {
+  const last = name.split("/").pop() ?? name;
+  // A dotted segment is a file whatever its case; otherwise an uppercase
+  // initial (`Dockerfile`, `Makefile`, `AGENTS`) is the only file-like shape.
+  return last.includes(".") || /^[A-Z]/.test(last);
+}
+
+/**
+ * Whether a `name:numbers` run is an anchor, as one of three verdicts.
+ *
+ * - `anchor` — the name resolves to an existing file at the repository root or
+ *   anywhere below it, in which case its lines are checked;
+ * - `missing` — the name is file-like but resolves to nothing, which is a
+ *   broken anchor rather than prose (`Dockerfile:999999`, `AGENTS.md:999999`);
+ * - `prose` — anything else: `localhost:8787`, `12:30`, `kind: "shared-bot"`.
+ */
+function anchorKind(root: string, name: string): "anchor" | "missing" | "prose" {
+  if (name.includes("/") || name.includes(".")) {
+    return lineCount(root, name) === null ? "missing" : "anchor";
+  }
+  if (!looksLikeFile(name)) return "prose";
+  return lineCount(root, name) === null ? "missing" : "anchor";
+}
 const HEADING = /^(#{2,4})\s+(.*)$/;
 // The value is captured even when empty, so `Spec:` with nothing after it is a
 // failure rather than a line that never matched.
@@ -174,9 +198,15 @@ export function checkAnchors(root: string): Failure[] {
       if (fenced) return;
       const spec = SPEC.exec(text)?.[1];
       if (spec !== undefined) failures.push(...checkSpec(root, adr, line, spec));
-      for (const [, path, numbers] of text.matchAll(PATH_LINE)) {
-        if (path === undefined || numbers === undefined) continue;
-        const failure = checkPathLine(root, adr, line, path, numbers);
+      for (const [, name, numbers] of text.matchAll(NAME_LINE)) {
+        if (name === undefined || numbers === undefined) continue;
+        const kind = anchorKind(root, name);
+        if (kind === "prose") continue;
+        if (kind === "missing") {
+          failures.push({ adr: adr.path, line, anchor: `${name}:${numbers}` });
+          continue;
+        }
+        const failure = checkPathLine(root, adr, line, name, numbers);
         if (failure !== null) failures.push(failure);
       }
     });
