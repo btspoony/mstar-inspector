@@ -2869,6 +2869,11 @@ describe("repo claims (migration 0131)", () => {
       )
       .all() as ClaimRow[];
 
+  const chainRows = (db: TestD1, workspaceId: string): Array<{ position: number; bot_id: string }> =>
+    db.raw
+      .query("SELECT position, bot_id FROM app_install_bots WHERE workspace_id = ? ORDER BY position")
+      .all() as Array<{ position: number; bot_id: string }>;
+
   test("claims every candidate for the workspace, and one repo has one owner", async () => {
     const { db, store, actor } = repoClaimsWorld();
     const stamp = await store.currentTimestamp();
@@ -2970,23 +2975,45 @@ describe("repo claims (migration 0131)", () => {
     const chainFor = (): unknown =>
       db.raw.query("SELECT position, bot_id FROM app_install_bots WHERE workspace_id = ? ORDER BY position").all(OTHER);
 
-    // Two claims by the same workspace: the second one must find the state and
-    // the chain already there — one row each, neither duplicated nor replaced.
-    for (const repoId of [11, 12]) {
-      expect(
-        await store.claimInstallationRepos({
-          appId: "app-repo",
-          installationId: INSTALL,
-          workspaceId: OTHER,
-          actorUserId: otherActor,
-          repos: [ref(repoId)],
-          stamp,
-        }),
-      ).toEqual({ claimed: [ref(repoId)], skipped: [], refused: null });
-    }
-
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OTHER,
+        actorUserId: otherActor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
     expect(statesFor()).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
     expect(chainFor()).toEqual([{ position: 1, bot_id: "app-repo" }]);
+
+    // Mutate the copied chain away from the owner's shape: a second claim that
+    // re-copied or replaced it would erase this row, and a duplicated chain
+    // copy would add the owner's position 1 back beside it.
+    db.raw.query("DELETE FROM app_install_bots WHERE github_app_id = 'app-repo' AND workspace_id = ?").run(OTHER);
+    db.raw
+      .query(
+        `INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+         VALUES ('app-repo', ?, 7, 'app-repo')`,
+      )
+      .run(OTHER);
+    const chain = chainFor();
+
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OTHER,
+        actorUserId: otherActor,
+        repos: [ref(12)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [ref(12)], skipped: [], refused: null });
+
+    expect(statesFor()).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
+    expect(chainFor()).toEqual(chain);
+    expect(chainRows(db, OTHER)).toEqual([{ position: 7, bot_id: "app-repo" }]);
     expect(claimRows(db).filter((row) => row.workspace_id === OTHER)).toHaveLength(2);
 
     // The legacy binding is a different claim surface; this path never touches it.
@@ -3049,6 +3076,58 @@ describe("repo claims (migration 0131)", () => {
       }),
     ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
     expect(claimRows(bound.db)).toEqual(ownerRows);
+  });
+
+  test("a same-installation replay is a byte-identical no-op; a move rewrites the row with the new actor", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const stamp = await store.currentTimestamp();
+    const laterActor = seedWorkspaceMember(db, OWNER, "later-manager", "admin");
+    seedInstallation(db, "app-repo", INSTALL + 1);
+    const row = (): unknown =>
+      db.raw.query("SELECT * FROM installation_repo_claims WHERE app_id = 'app-repo' AND repo_id = 11").get();
+
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11)],
+      stamp,
+    });
+    const first = row();
+
+    // Same installation, another actor and another instant: nothing may change.
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: laterActor,
+        repos: [ref(11)],
+        stamp: "2027-01-01T00:00:00.000Z",
+      }),
+    ).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+    expect(row()).toEqual(first);
+
+    // The repository moves to the other installation: same row, new attributes.
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL + 1,
+        workspaceId: OWNER,
+        actorUserId: laterActor,
+        repos: [ref(11)],
+        stamp: "2027-01-01T00:00:00.000Z",
+      }),
+    ).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+    expect(row()).toMatchObject({
+      repo_id: 11,
+      installation_id: INSTALL + 1,
+      workspace_id: OWNER,
+      claimed_by: laterActor,
+      claimed_at: "2027-01-01T00:00:00.000Z",
+    });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM installation_repo_claims").get()).toEqual({ n: 1 });
   });
 
   test("a repository moved to another installation keeps one row and names it", async () => {

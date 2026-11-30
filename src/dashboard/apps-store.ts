@@ -652,10 +652,11 @@ function installChainCopy(
  * reads as unclaimed (the rule `getInstallationBinding` already applies).
  *
  * Conflict: the repository keeps its claiming workspace — `DO UPDATE` is
- * qualified by that workspace, so another workspace's row is never taken. A
- * same-workspace retry refreshes the attributes, so a repository GitHub moved to
- * another installation of this App keeps one row that names the installation it
- * is now reached through.
+ * qualified by that workspace, so another workspace's row is never taken. The
+ * update itself requires the installation to have CHANGED: a replay on the same
+ * installation is a true no-op (same row, same actor, same instant), while a
+ * repository GitHub moved to another installation of this App keeps one row that
+ * names the installation it is now reached through.
  */
 function repoClaimInsert(
   db: AppsStoreD1,
@@ -673,7 +674,8 @@ function repoClaimInsert(
          installation_id = excluded.installation_id,
          claimed_by = excluded.claimed_by,
          claimed_at = excluded.claimed_at
-       WHERE installation_repo_claims.workspace_id = excluded.workspace_id`,
+       WHERE installation_repo_claims.workspace_id = excluded.workspace_id
+         AND installation_repo_claims.installation_id <> excluded.installation_id`,
     )
     .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId, input.stamp, input.reposJson);
 }
