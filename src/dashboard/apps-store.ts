@@ -737,6 +737,18 @@ const REPO_CLAIMS_FOR_INSTALLATION_SQL = `SELECT c.repo_id AS repoId, c.repo_own
         WHERE c.app_id = ?1 AND c.installation_id = ?2
         ORDER BY c.repo_id`;
 
+/**
+ * The same rows scoped to the App instead of one installation: a repository
+ * GitHub moved to another installation of this App keeps one row naming the
+ * installation it is reached through, so only this read sees that conflict.
+ */
+const REPO_CLAIMS_FOR_APP_SQL = `SELECT c.repo_id AS repoId, c.repo_owner AS repoOwner, c.repo_name AS repoName,
+              c.workspace_id AS workspaceId, c.installation_id AS installationId, w.name AS workspaceName
+         FROM installation_repo_claims c
+         LEFT JOIN workspaces w ON w.id = c.workspace_id
+        WHERE c.app_id = ?1
+        ORDER BY c.installation_id, c.repo_id`;
+
 type RepoClaimRow = {
   repoId: number;
   repoOwner: string;
@@ -744,6 +756,9 @@ type RepoClaimRow = {
   workspaceId: string;
   workspaceName: string | null;
 };
+
+/** A claim row plus the installation it is reached through (the App-wide read). */
+export type RepoClaimAppRow = RepoClaimRow & { installationId: number };
 
 /**
  * The batch's admission verdict, as a statement inside the same transaction as
@@ -2055,6 +2070,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .prepare(REPO_CLAIMS_FOR_INSTALLATION_SQL)
         .bind(appId, installationId)
         .all<RepoClaimRow>();
+      return res.results;
+    },
+
+    /**
+     * Every claim of one App, across its installations — the result page's read.
+     * A repository moved to another installation of the App keeps its single
+     * row, so the installation-scoped read cannot report that conflict and this
+     * one can.
+     */
+    async listRepoClaimsByApp(appId: string): Promise<RepoClaimAppRow[]> {
+      const res = await db.prepare(REPO_CLAIMS_FOR_APP_SQL).bind(appId).all<RepoClaimAppRow>();
       return res.results;
     },
 

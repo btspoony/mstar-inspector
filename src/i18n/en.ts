@@ -1236,25 +1236,26 @@ export const en = {
     claimNoAdminTitle: "No repository to claim",
     claimNoAdmin:
       "This installation belongs to the GitHub account {account}, but you do not administer any of its repositories. Claiming needs the admin permission on at least one repository, so nothing was claimed.",
+    claimRepoEligibility:
+      "This installation serves several workspaces: claiming takes only the repositories you administer into the workspace you choose, and the rest stay where they are.",
     claimRepoListHeading: "Repositories you administer",
     claimRepoWillClaim: "These repositories will be claimed for the workspace you choose.",
     claimRepoNote: "Only repositories you administer can be claimed; a repository another workspace already claims is left with it.",
-    claimProbeUnavailableTitle: "Could not confirm your admin repositories",
-    claimProbeUnavailable:
-      "GitHub did not answer for the repositories of this installation in time, so nothing is shown and nothing is claimed. Reload the setup link to try again.",
-    claimProbeRetry: "Try again",
-    claimProbeTooLarge:
-      "This installation has too many repositories to check in advance, so no repository list is shown here. Claiming will take only the repositories you administer; the rest stay with their workspaces.",
+    claimProbeNoPreview:
+      "GitHub did not finish listing the repositories of this installation within the time this page allows, so no repository list is shown here. Submitting still claims only the repositories you administer; the callback decides.",
+    claimProbeRetry: "Check the repository list again",
     claimInstallationTooLargeTitle: "This installation is too large to claim here",
     claimInstallationTooLarge:
       "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
     claimResultHeading: "Repositories claimed by {workspace}",
     claimResultClaimed: "Currently claimed by {workspace}",
-    claimResultSkipped: "Some repositories in this installation are already claimed by other workspaces.",
-    claimResultNone: "{workspace} currently claims no repository of this installation.",
+    claimResultSkipped: "Some repositories of this App are already claimed by other workspaces.",
+    claimResultNone: "{workspace} currently claims no repository of this App.",
     claimFullyClaimedTitle: "Installation already claimed",
     claimFullyClaimed:
       "This installation is claimed in full by {workspace}. Its repositories belong to that workspace, so there is nothing to claim here.",
+    claimFullyClaimedOther:
+      "This installation is claimed in full by another workspace. Its repositories are not available to claim here.",
     claimCreatorSetupPending:
       "Repository claims start once the App's creator stores its OAuth client secret; until then this App is claimed installation-wide, by the account's admins.",
     claimCredentialIncompleteTitle: "Repository claims are not configured yet",

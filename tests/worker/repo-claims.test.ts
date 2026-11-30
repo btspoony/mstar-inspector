@@ -890,7 +890,11 @@ describe("AC-7: an installation already bound through the legacy path", () => {
     expect(page.headers.get("Location")).toBeNull();
     const html = await page.text();
     expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
-    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Alpha workspace" }));
+    // bob does not manage Alpha, so the notice claims nothing about who holds it.
+    expect(html).toContain(t("en", "settings.claimFullyClaimedOther"));
+    for (const leak of ["Alpha workspace", "Alpha%20workspace", WS_A]) {
+      expect(html, leak).not.toContain(leak);
+    }
     expect(html).not.toContain('name="workspace"');
     expect(setCookie(page, INTENT_COOKIE)).toBe("");
     expect(installationRow(db)).toEqual(before);

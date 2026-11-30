@@ -5581,6 +5581,34 @@ function repositoryListHtml(repository: string): string {
 }
 
 /**
+ * The fully-claimed notice for a live legacy binding (compass D9). A caller who
+ * does not manage the owning workspace is told the installation is claimed,
+ * never by whom: no other workspace's name, id or App detail reaches the page.
+ * A caller who DOES manage it keeps the old landing one click away.
+ */
+function fullyClaimedNotice(
+  app: Pick<GithubAppTenantRow, "github_app_id">,
+  boundWorkspaceId: string,
+  candidates: Array<{ id: string; name: string }>,
+  locale: Locale,
+): string {
+  const mine = candidates.find((workspace) => workspace.id === boundWorkspaceId);
+  return claimNoticePage({
+    titleKey: "settings.claimFullyClaimedTitle",
+    messageKey: mine === undefined ? "settings.claimFullyClaimedOther" : "settings.claimFullyClaimed",
+    params: mine === undefined ? undefined : { workspace: mine.name },
+    locale,
+    link:
+      mine === undefined
+        ? undefined
+        : {
+            href: `/dashboard/${encodeURIComponent(mine.id)}/apps/${app.github_app_id}`,
+            label: t(locale, "appDetail.documentPage"),
+          },
+  });
+}
+
+/**
  * A claim notice with an optional way back into the console: the legacy
  * binding's fully-claimed face links the owning workspace's App detail, which
  * is where the previous redirect landed.
@@ -5668,12 +5696,19 @@ ${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${rep
  * form each, so the workspace is an explicit choice rather than a redirect
  * parameter.
  *
- * `repositories` is the App-with-secret face's list: exactly the repositories
- * that will be claimed, because the caller administers each of them. `null`
- * covers both Apps without a stored secret (the installation-wide org-admin
- * face) and an installation too large to pre-check — `unprobed` tells those
- * apart, because the second still offers the workspace form and explains that
- * submission claims only the repositories the user administers.
+ * Two faces ride the same form:
+ *  - the LEGACY face (an App without a stored secret) claims the installation
+ *    as a whole, so its copy says one workspace owns it outright;
+ *  - the REPO face (an App with a stored secret) is an eligibility preview:
+ *    this installation is shared, and the callback claims only the repositories
+ *    the caller administers while another workspace's claims are skipped.
+ *
+ * `repositories` is the previewed list, exactly the repositories that will be
+ * claimed. `null` means no preview could be produced — either the legacy face,
+ * or an installation whose listing/probe did not finish in budget. `unprobed`
+ * tells those apart: the second still offers the workspace form and explains
+ * that submission claims only the repositories the user administers, so the
+ * callback decides instead of a retry-only dead end.
  */
 function setupConfirmPage(input: {
   user: { login: string; name?: string };
@@ -5686,13 +5721,17 @@ function setupConfirmPage(input: {
   /** Pre-select/highlight only: the POST still re-checks eligibility. */
   preselected: string | null;
   intentToken: string;
+  /** The repository-claim face; `false` is the installation-wide legacy face. */
+  repoFace: boolean;
   /**
    * The repositories this caller will claim, or `null` when none can be listed
    * (see `unprobed`).
    */
   repositories: InstallationRepository[] | null;
-  /** The installation is too large to pre-check: explain, list nothing, offer the form anyway. */
+  /** The installation is too large or too slow to pre-check: explain, list nothing, offer the form anyway. */
   unprobed: boolean;
+  /** Re-run the preview, which may answer once GitHub is responsive again. */
+  retryHref: string;
   locale: Locale;
 }): string {
   const forms = input.candidates
@@ -5709,10 +5748,16 @@ function setupConfirmPage(input: {
         </li>`;
     })
     .join("\n        ");
-  // Copy rides keys the SPA already ships in both locales: this task owns no
-  // i18n surface, and the claim vocabulary is exactly what the confirmation states.
   const title = t(input.locale, "settings.claimPendingHeading");
   const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
+  // The legacy face promises the installation as a whole; the repo face
+  // describes a shared installation and an eligibility preview instead.
+  const scope = input.repoFace
+    ? `    <p>${escapeHtml(t(input.locale, "settings.claimRepoEligibility"))}</p>`
+    : `    <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>`;
+  const conflict = input.repoFace
+    ? ""
+    : `    <p class="note">${escapeHtml(t(input.locale, "settings.claimConflict"))}</p>`;
   const repositories =
     input.repositories !== null
       ? `    <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
@@ -5721,13 +5766,14 @@ ${repositoryListHtml(
   input.repositories.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}
     <p class="note">${escapeHtml(t(input.locale, "settings.claimRepoNote"))}</p>`
       : input.unprobed
-        ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimProbeTooLarge"))}</p>`
+        ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimProbeNoPreview"))}</p>
+    <p class="note"><a href="${escapeHtml(input.retryHref)}">${escapeHtml(t(input.locale, "settings.claimProbeRetry"))}</a></p>`
         : "";
   return setupDocument(
     title,
     [
       `    <h2>${escapeHtml(title)}</h2>`,
-      `    <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>`,
+      scope,
       `    <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(
         t(input.locale, "nav.signedInAs", { name: display }),
       )}</p>`,
@@ -5744,7 +5790,7 @@ ${repositoryListHtml(
         ${forms}
     </ul>`,
       `    <p class="note">${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>`,
-      `    <p class="note">${escapeHtml(t(input.locale, "settings.claimConflict"))}</p>`,
+      conflict,
     ]
       .filter((block) => block !== "")
       .join("\n"),
@@ -5880,15 +5926,11 @@ async function installationRepoListing(
  * OAuth starts.
  *
  * `complete` is the answer's honesty flag, and it is never optimistic: `false`
- * means an `"unknown"` probe or the budget ran out, and a partial verdict is
- * NOT downgraded to "here are the admins so far" — the caller must retry rather
- * than claim a subset it cannot vouch for.
- *
- * `tooLarge` is the separate refusal for an installation above
- * `ADMIN_PROBE_MAX_REPOS`: nothing was probed because nothing can be, and the
- * caller answers an explanation face that still starts the claim (the callback
- * re-checks every repository's admin bit with the user token). It is not a
- * budget failure, so it must never read as "try again in a moment".
+ * means an `"unknown"` probe, the budget ran out, or the installation is above
+ * `ADMIN_PROBE_MAX_REPOS` (nothing was probed because nothing can be). A
+ * partial verdict is NOT downgraded to "here are the admins so far" — the
+ * caller offers the claim anyway and the callback, which re-checks every
+ * repository's admin bit with the user token, decides.
  *
  * Every request is bounded by what the deadline leaves (`AbortSignal.timeout`
  * inside `probeRepoAdmin`), which is checked before AND after each await, so a
@@ -5900,9 +5942,9 @@ export async function adminRepoProbe(
   installationToken: string,
   login: string,
   repositories: InstallationRepository[],
-): Promise<{ admin: InstallationRepository[]; complete: boolean; tooLarge: boolean }> {
+): Promise<{ admin: InstallationRepository[]; complete: boolean }> {
   if (repositories.length > ADMIN_PROBE_MAX_REPOS) {
-    return { admin: [], complete: false, tooLarge: true };
+    return { admin: [], complete: false };
   }
   const deadline = Date.now() + ADMIN_PROBE_BUDGET_MS;
   const administered = new Set<number>();
@@ -5945,7 +5987,6 @@ export async function adminRepoProbe(
       ? repositories.filter((repository) => administered.has(repository.repo_id))
       : [],
     complete,
-    tooLarge: false,
   };
 }
 
@@ -6038,27 +6079,10 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   } else if (binding.bound_workspace_id !== null) {
     // A live legacy binding owns the WHOLE installation (compass D9): the
     // repositories are its own, so this page reports that and offers nothing.
-    const mine = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
-    const owner = mine ?? (await getWorkspaceByRef(db, binding.bound_workspace_id));
+    // A caller who manages the owning workspace keeps the old landing; anyone
+    // else is told the installation is claimed without learning by whom.
     c.header("Cache-Control", "private, no-store");
-    return c.html(
-      claimNoticePage({
-        titleKey: "settings.claimFullyClaimedTitle",
-        messageKey: "settings.claimFullyClaimed",
-        params: { workspace: owner?.name ?? binding.bound_workspace_id },
-        locale,
-        // The old landing (the owning workspace's App detail) stays one click
-        // away, but only for a workspace this caller manages — otherwise the
-        // detail is a 404 for them.
-        link:
-          mine === undefined
-            ? undefined
-            : {
-                href: `/dashboard/${encodeURIComponent(mine.id)}/apps/${app.github_app_id}`,
-                label: t(locale, "appDetail.documentPage"),
-              },
-      }),
-    );
+    return c.html(fullyClaimedNotice(app, binding.bound_workspace_id, candidates, locale));
   } else {
     accountLogin = (await apps.getInstallation(app.id, installationId))?.account_login ?? null;
   }
@@ -6066,50 +6090,38 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   // The repo-claim face: the installation's repositories, then the caller's
   // per-repository admin bit. An App without a stored secret has no way to
   // authorize per repository, so it keeps the installation-wide org-admin face.
+  const repoFace = app.client_secret_enc !== null;
   let repositories: InstallationRepository[] | null = null;
-  // An installation beyond the probe cap is still claimable: the page explains
-  // that it is too large to pre-check and keeps the workspace form, so the
-  // App-user authorization starts and the callback claims the admin subset.
+  // No preview is not a dead end: a listing or probe that did not finish in
+  // budget (including the page ceiling on a very large installation) keeps the
+  // workspace form, because the callback re-checks every admin bit with the
+  // user token and decides. Only a COMPLETE "you administer nothing" refuses.
   let unprobed = false;
-  if (app.client_secret_enc !== null) {
+  if (repoFace) {
     const listing = await installationRepoListing(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
     const probed =
       listing === null
-        ? { admin: [] as InstallationRepository[], complete: false, tooLarge: false }
+        ? null
         : await adminRepoProbe(listing.token, session.login, listing.repositories);
-    if (probed.tooLarge) {
-      // Too large to pre-check, still claimable: the page explains and keeps the
-      // workspace form, so submission starts the App-user authorization.
+    if (probed === null || !probed.complete) {
+      // An unconfirmed verdict never becomes a list: showing the installation's
+      // repositories here would promise claims the callback cannot deliver.
       unprobed = true;
+    } else if (probed.admin.length === 0) {
+      c.header("Cache-Control", "private, no-store");
+      return c.html(
+        claimNoticePage({
+          titleKey: "settings.claimNoAdminTitle",
+          messageKey: "settings.claimNoAdmin",
+          params: {
+            account:
+              accountLogin ??
+              t(locale, "settings.installPendingUnknownAccount", { id: String(installationId) }),
+          },
+          locale,
+        }),
+      );
     } else {
-      if (!probed.complete) {
-        // An unconfirmed verdict never becomes a list: showing the installation's
-        // repositories here would promise claims the callback cannot deliver.
-        c.header("Cache-Control", "private, no-store");
-        return c.html(
-          claimNoticePage({
-            titleKey: "settings.claimProbeUnavailableTitle",
-            messageKey: "settings.claimProbeUnavailable",
-            locale,
-            link: { href: setupPath, label: t(locale, "settings.claimProbeRetry") },
-          }),
-        );
-      }
-      if (probed.admin.length === 0) {
-        c.header("Cache-Control", "private, no-store");
-        return c.html(
-          claimNoticePage({
-            titleKey: "settings.claimNoAdminTitle",
-            messageKey: "settings.claimNoAdmin",
-            params: {
-              account:
-                accountLogin ??
-                t(locale, "settings.installPendingUnknownAccount", { id: String(installationId) }),
-            },
-            locale,
-          }),
-        );
-      }
       // A complete probe lists exactly the repositories this caller will claim.
       repositories = probed.admin;
     }
@@ -6150,8 +6162,10 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       candidates,
       preselected: preselected ?? null,
       intentToken,
+      repoFace,
       repositories,
       unprobed,
+      retryHref: setupPath,
       locale,
     }),
   );
@@ -6226,23 +6240,7 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   } else if (binding.bound_workspace_id !== null) {
     // A live legacy binding owns the installation in full (compass D9): this
     // start has nothing to offer, whatever App secret state the App is in.
-    const mine = candidates.find((workspace) => workspace.id === binding.bound_workspace_id);
-    const owner = mine ?? (await getWorkspaceByRef(db, binding.bound_workspace_id));
-    return c.html(
-      claimNoticePage({
-        titleKey: "settings.claimFullyClaimedTitle",
-        messageKey: "settings.claimFullyClaimed",
-        params: { workspace: owner?.name ?? binding.bound_workspace_id },
-        locale,
-        link:
-          mine === undefined
-            ? undefined
-            : {
-                href: `/dashboard/${encodeURIComponent(mine.id)}/apps/${app.github_app_id}`,
-                label: t(locale, "appDetail.documentPage"),
-              },
-      }),
-    );
+    return c.html(fullyClaimedNotice(app, binding.bound_workspace_id, candidates, locale));
   }
 
   // The intent is single-use: the step-up starts and the confirmation form must
@@ -6335,12 +6333,14 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
   const chosen = candidates.find((workspace) => workspace.id === workspaceId);
   if (chosen === undefined) return c.html(forbiddenPage(session.login, locale), 403);
 
-  const claims = await apps.listRepoClaims(app.id, installationId);
+  // Every claim of THIS App: a repository moved to another installation keeps
+  // its single row, so only the App-wide read reports that conflict. Another
+  // workspace's claims stay a bare fact — their repositories, names and count
+  // are not this caller's information.
+  const claims = await apps.listRepoClaimsByApp(app.id);
   const claimed = claims
     .filter((claim) => claim.workspaceId === chosen.id)
     .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
-  // Another workspace's claims are reported as a bare fact: their repositories,
-  // names and count are not this caller's information.
   const skippedByOthers = claims.some((claim) => claim.workspaceId !== chosen.id);
 
   c.header("Cache-Control", "private, no-store");

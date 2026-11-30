@@ -380,7 +380,9 @@ describe("GET /setup/{appId}", () => {
     expect(written(db)).toBe(before);
   });
 
-  test("an installation claimed by a live workspace I do not manage answers the same notice, no write", async () => {
+  test("an installation claimed by a live workspace I do not manage never names it", async () => {
+    // A caller who does not manage the owning workspace is told the installation
+    // is claimed, and nothing more: no other tenant's name, id or detail link.
     const db = await world({ scope: "shared", boundTo: FOREIGN });
     const before = written(db);
     const res = await call(db, setupPath(), "alice");
@@ -388,14 +390,17 @@ describe("GET /setup/{appId}", () => {
     expect(res.headers.get("Location")).toBeNull();
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
-    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Foreign workspace" }));
-    // The owner is not one of alice's candidates, so no detail link is offered.
+    expect(html).toContain(t("en", "settings.claimFullyClaimedOther"));
+    // The owner's name, its URL-encoded form and its id are absent, as is any link.
+    for (const leak of ["Foreign workspace", "Foreign%20workspace", FOREIGN]) {
+      expect(html, leak).not.toContain(leak);
+    }
     expect(html).not.toContain("/apps/");
     expect(html).not.toContain('name="workspace"');
     expect(written(db)).toBe(before);
   });
 
-  test("the fully-claimed notice is answered on the POST too, no OAuth and no write", async () => {
+  test("the fully-claimed notice is answered on the POST too, naming no other workspace", async () => {
     const db = await world({ scope: "shared", second: true });
     const before = written(db);
     // A form minted before the binding landed: the POST must re-check and refuse
@@ -410,7 +415,13 @@ describe("GET /setup/{appId}", () => {
     expect(res.headers.get("Location")).toBeNull();
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
-    expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Foreign workspace" }));
+    expect(html).toContain(t("en", "settings.claimFullyClaimedOther"));
+    for (const leak of ["Foreign workspace", "Foreign%20workspace", FOREIGN]) {
+      expect(html, leak).not.toContain(leak);
+    }
+    expect(html).not.toContain("/apps/");
+    // No state cookie, no write: this start went nowhere.
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(false);
     expect(written(db)).toBe(bound);
     expect(before).not.toBe(bound);
   });
@@ -448,6 +459,11 @@ describe("GET /setup/{appId}", () => {
     expect([...html.matchAll(/name="workspace" value="([^"]+)"/g)].map((m) => m[1])).toEqual([OWNER]);
     expect(html).toMatch(/name="intent" value="[^"]+"/);
     expect(html).toContain('method="post"');
+    // The secret-less App keeps the installation-wide copy: exclusive ownership,
+    // and a refusal when another workspace got there first.
+    expect(html).toContain(t("en", "settings.claimExclusive"));
+    expect(html).toContain(t("en", "settings.claimConflict"));
+    expect(html).not.toContain(t("en", "settings.claimRepoEligibility"));
     expect(
       res.headers.getSetCookie().some((value) => value.startsWith(`${INTENT_COOKIE}=`)),
     ).toBe(true);
@@ -1227,6 +1243,11 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(html).not.toContain("acme/beta");
     // The page says what happens to a repository another workspace already holds.
     expect(html).toContain(t("en", "settings.claimRepoNote"));
+    // The repo face describes eligibility on a SHARED installation — never the
+    // legacy installation-wide exclusivity or the complete-refusal promise.
+    expect(html).toContain(t("en", "settings.claimRepoEligibility"));
+    expect(html).not.toContain(t("en", "settings.claimExclusive"));
+    expect(html).not.toContain(t("en", "settings.claimConflict"));
     // Both candidates still get their own form.
     expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
     // The listing and one probe per repository ran; the probe names the login.
@@ -1256,7 +1277,9 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(written(db)).toBe(before);
   });
 
-  test("an unknown probe answer answers the retry notice, listing nothing", async () => {
+  test("an unknown probe answer keeps the workspace form and says no preview was possible", async () => {
+    // The callback re-checks every admin bit, so an unconfirmed preview is not a
+    // refusal: the form stays, nothing is listed, and the page says so.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     const before = written(db);
     stubRepos({ admin: () => "unknown" });
@@ -1265,13 +1288,16 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     const html = await res.text();
     // Never "you administer nothing", and never a list the callback cannot honour.
     expect(html).not.toContain(t("en", "settings.claimNoAdminTitle"));
-    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
-    expect(html).toContain(t("en", "settings.claimProbeUnavailable"));
-    expect(html).toContain(t("en", "settings.claimProbeRetry"));
+    expect(html).toContain(t("en", "settings.claimProbeNoPreview"));
     expect(html).not.toContain("acme/alpha");
-    // No form, no intent cookie, no write.
-    expect(html).not.toContain('name="workspace"');
-    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+    // The workspace form survives, so the claim can still be started.
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(true);
+    // And the POST from this page really starts the App-user authorization.
+    const form = await formOf(db, "alice", SECOND);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
+    expect(new URL(started.headers.get("Location") ?? "").searchParams.get("client_id")).toBe(APP_CLIENT_ID);
     expect(written(db)).toBe(before);
   });
 
@@ -1291,10 +1317,10 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(res.status).toBe(200);
     const html = await res.text();
     // The explanation, and no repository name at all.
-    expect(html).toContain(t("en", "settings.claimProbeTooLarge"));
+    expect(html).toContain(t("en", "settings.claimProbeNoPreview"));
     expect(html).not.toContain("acme/repo-0");
     expect(html).not.toContain("acme/repo-200");
-    expect(html).not.toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    expect(html).not.toContain(t("en", "settings.claimNoAdminTitle"));
     // The workspace form is still there: one per candidate.
     expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
     // Skipped entirely: not one permission read was made.
@@ -1315,10 +1341,10 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(started.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(true);
   });
 
-  test("a probe that outlives the budget answers the retry notice, not a partial list", async () => {
+  test("a probe that outlives the budget keeps the form instead of a retry-only page", async () => {
     // The installation has more repositories than ADMIN_PROBE_CONCURRENCY, and
     // every permission read hangs until its own signal aborts. The probe must
-    // stop at the budget: no list, no form, and no request beyond the 8 in flight.
+    // stop at the budget: no list, but the workspace form and the intent stay.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     const calls: string[] = [];
     const signals: AbortSignal[] = [];
@@ -1373,9 +1399,9 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = realTimeout;
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    expect(html).toContain(t("en", "settings.claimProbeNoPreview"));
     expect(html).not.toContain("acme/repo-0");
-    expect(html).not.toContain('name="workspace"');
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
     // Every request carried a real timeout, none above the per-fetch ceiling.
     const probeTimeouts = requested.slice(-8);
     expect(probeTimeouts).toHaveLength(8);
@@ -1448,14 +1474,19 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(Math.max(...probeTimeouts)).toBeLessThanOrEqual(5_000);
   }, 20_000);
 
-  test("an unusable installation listing answers the retry notice too", async () => {
+  test("an unusable installation listing keeps the form and says no preview was possible", async () => {
+    // An unreadable listing is not "you administer nothing": the callback can
+    // still prove the admin bits, so the claim stays startable.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const before = written(db);
     stubRepos({ listing: null });
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
-    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(0);
+    expect(html).toContain(t("en", "settings.claimProbeNoPreview"));
+    expect(html).not.toContain(t("en", "settings.claimNoAdminTitle"));
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    expect(written(db)).toBe(before);
   });
 });
 
@@ -1680,7 +1711,24 @@ describe("GET /setup/{appId}/result", () => {
     }
   });
 
-  test("another installation's claims never appear on this result", async () => {
+  test("a claim on another installation of this App still reports the skipped conflict", async () => {
+    // GitHub moved the repository to another installation of the same App: the
+    // owner's row keeps the old installation id, so only the App-wide read sees
+    // the conflict. The page reports it without naming the winner.
+    const db = await world({ scope: "shared", clientSecret: true });
+    seedClaim(db, 7009, "moved", SECOND, INSTALLATION + 1);
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
+    expect(html).toContain(t("en", "settings.claimResultSkipped"));
+    expect(html).not.toContain("acme/moved");
+    expect(html).not.toContain("Second workspace");
+  });
+
+  test("the caller's claims on another installation of this App are listed", async () => {
+    // The page describes the App's current claim state for this workspace, so a
+    // repository it claimed through another installation is its own row too.
     const db = await world({ scope: "shared", clientSecret: true });
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7009, "elsewhere", OWNER, INSTALLATION + 1);
@@ -1688,7 +1736,9 @@ describe("GET /setup/{appId}/result", () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("acme/alpha");
-    expect(html).not.toContain("acme/elsewhere");
+    expect(html).toContain("acme/elsewhere");
+    // Nothing belongs to another workspace here, so no skipped line.
+    expect(html).not.toContain(t("en", "settings.claimResultSkipped"));
   });
 });
 
@@ -1732,13 +1782,12 @@ describe("adminRepoProbe", () => {
     expect(await adminRepoProbe("tok", "alice", repositories)).toEqual({
       admin: [],
       complete: false,
-      tooLarge: false,
     });
     // The walk stopped at the budget rather than the 12th repository.
     expect(Date.now() - startedAt).toBeLessThan(7_000);
   }, 20_000);
 
-  test("above the cap answers tooLarge without probing anything", async () => {
+  test("above the cap answers an incomplete verdict without probing anything", async () => {
     const calls: string[] = [];
     globalThis.fetch = (async (input: unknown) => {
       calls.push(String(input));
@@ -1752,7 +1801,6 @@ describe("adminRepoProbe", () => {
     expect(await adminRepoProbe("tok", "alice", repositories)).toEqual({
       admin: [],
       complete: false,
-      tooLarge: true,
     });
     expect(calls).toEqual([]);
   });

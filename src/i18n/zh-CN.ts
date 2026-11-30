@@ -1147,23 +1147,24 @@ export const zhCN: Dictionary = {
     claimNoAdminTitle: "没有可认领的仓库",
     claimNoAdmin:
       "此安装属于 GitHub 账号 {account}，但你不是其中任何仓库的管理员。认领需要至少一个仓库的 admin 权限，因此未写入任何认领。",
+    claimRepoEligibility:
+      "此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。",
     claimRepoListHeading: "你具有 admin 权限的仓库",
     claimRepoWillClaim: "这些仓库将认领到你选择的工作区。",
     claimRepoNote: "只有你具有 admin 权限的仓库会被认领；已被其他工作区认领的仓库仍归该工作区所有。",
-    claimProbeUnavailableTitle: "无法确认你的 admin 仓库",
-    claimProbeUnavailable: "GitHub 未能及时回答此安装的仓库信息，因此没有显示任何仓库，也没有开始认领。请重新打开 setup 链接再试。",
-    claimProbeRetry: "重试",
-    claimProbeTooLarge:
-      "此安装的仓库过多，无法提前逐个检查，因此此处不显示仓库列表。认领只会取走你具有 admin 权限的仓库，其余仍归各工作区所有。",
+    claimProbeNoPreview:
+      "GitHub 未能在本页允许的时间内列完此安装的仓库，因此此处不显示仓库列表。提交后仍只会认领你具有 admin 权限的仓库，由回调决定结果。",
+    claimProbeRetry: "重新检查仓库列表",
     claimInstallationTooLargeTitle: "此安装过大，无法在此认领",
     claimInstallationTooLarge:
       "GitHub 未能在本 Worker 允许的时间内列出安装 {id} 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。",
     claimResultHeading: "{workspace} 已认领的仓库",
     claimResultClaimed: "当前由 {workspace} 认领",
-    claimResultSkipped: "此安装中已有部分仓库被其他工作区认领。",
-    claimResultNone: "{workspace} 当前未认领此安装的任何仓库。",
+    claimResultSkipped: "此 App 中已有部分仓库被其他工作区认领。",
+    claimResultNone: "{workspace} 当前未认领此 App 的任何仓库。",
     claimFullyClaimedTitle: "此安装已被认领",
     claimFullyClaimed: "此安装已整体归属 {workspace}。其仓库都属于该工作区，此处没有可认领的内容。",
+    claimFullyClaimedOther: "此安装已被其他工作区整体认领，其仓库不可在此认领。",
     claimCreatorSetupPending:
       "需由 App 的创建者先保存其 OAuth client secret，才能进行仓库级认领；在此之前，此安装只能由账号管理员整体认领。",
     claimCredentialIncompleteTitle: "尚未配置仓库级认领",
