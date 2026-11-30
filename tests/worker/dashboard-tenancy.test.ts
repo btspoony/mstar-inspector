@@ -1110,6 +1110,8 @@ describe("the manifest chrome stays inside the workspace", () => {
         slug: "mstar-inspector-dana",
         pem: "-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----",
         webhook_secret: "not-a-real-webhook-secret",
+        client_id: "Iv1.0a1b2c3d4e5f6789",
+        client_secret: "0123456789abcdef0123456789abcdef01234567",
       },
       "dana",
       SESSION_SECRET,
@@ -1172,6 +1174,8 @@ describe("App creation is owner/admin", () => {
     slug: SLUG,
     pem: "-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----",
     webhook_secret: "not-a-real-webhook-secret",
+    client_id: "Iv1.0a1b2c3d4e5f6789",
+    client_secret: "0123456789abcdef0123456789abcdef01234567",
   };
 
   test("owner and admin may start the manifest flow and get the create form", async () => {
@@ -1544,6 +1548,8 @@ describe("a mid-flight demotion cannot finish the flow", () => {
     slug: SLUG,
     pem: "-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----",
     webhook_secret: "not-a-real-webhook-secret",
+    client_id: "Iv1.0a1b2c3d4e5f6789",
+    client_secret: "0123456789abcdef0123456789abcdef01234567",
   };
 
   function ownerThenDemote() {

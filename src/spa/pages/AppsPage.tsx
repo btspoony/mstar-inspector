@@ -389,6 +389,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
           setBindFailed(true);
           return;
         }
+        // "setup" and "authorize" have already navigated the caller.
         if (outcome === "bound") await load();
       } finally {
         // Only the owning request may clear busy: a stale one landing after a

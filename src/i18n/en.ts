@@ -377,6 +377,10 @@ export const en = {
       claimedElsewhere: "Taken by another workspace",
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
+      unclaimed:
+        "These repositories are not claimed by this workspace yet: {names}. Claim them on the App page first.",
+      notInstalled:
+        "These repositories are not granted by any installation of this App yet: {names}. Re-check after GitHub grants them.",
       platformFixed: "Repositories in this workspace are reviewed through the platform App.",
       platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
       platformUnavailable:
@@ -1201,6 +1205,14 @@ export const en = {
     appInfoSynced: "Synced {time}",
     appInfoRefresh: "Refresh from GitHub",
     appInfoRefreshDone: "Identity refreshed from GitHub.",
+    clientSecretHeading: "OAuth client credentials",
+    clientSecretLabel: "Client secret",
+    clientSecretHint:
+      "Generate a new client secret in your GitHub App settings and set the User authorization callback URL to {callback}, then paste the secret here once. If GitHub shows a redirect_uri error during setup, the callback URL is missing.",
+    clientSecretSaved: "Client secret saved.",
+    clientSecretCreatorOnly: "Only the App creator who manages this workspace can set the client secret.",
+    clientSecretNotConfigured: "Client secret not configured",
+    clientSecretConfigured: "Client secret configured",
     install: "Install",
     installCopy: "Share this link with any GitHub account to install the App.",
     installLink: "Open the installation page",
@@ -1224,6 +1236,37 @@ export const en = {
     claimCandidateGoneTitle: "Claim unavailable",
     claimCandidateGone:
       "This workspace can no longer claim this installation. Re-open the setup link and choose another workspace.",
+    claimNoAdminTitle: "No repository to claim",
+    claimNoAdmin:
+      "This installation belongs to the GitHub account {account}, but you do not administer any of its repositories. Claiming needs the admin permission on at least one repository, so nothing was claimed.",
+    claimRepoEligibility:
+      "This installation serves several workspaces: claiming takes only the repositories you administer into the workspace you choose, and the rest stay where they are.",
+    claimRepoListHeading: "Repositories you administer",
+    claimRepoWillClaim:
+      "The repositories you administer are eligible to be claimed for the workspace you choose — the callback claims exactly those GitHub still grants you.",
+    claimRepoNote: "Only repositories you administer can be claimed; a repository another workspace already claims is left with it.",
+    claimProbeNoPreview:
+      "GitHub did not finish listing the repositories of this installation within the time this page allows, so no repository list is shown here. Submitting still claims only the repositories you administer; the callback decides.",
+    claimProbeRetry: "Check the repository list again",
+    claimInstallationTooLargeTitle: "This installation is too large to claim here",
+    claimInstallationTooLarge:
+      "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
+    claimResultHeading: "Repositories claimed by {workspace}",
+    claimResultClaimed: "Currently claimed by {workspace}",
+    claimResultSkipped: "This attempt skipped repositories that other workspaces already claim.",
+    claimResultAttemptNone:
+      "This attempt claimed nothing for {workspace}: the repositories it tried are already claimed by other workspaces.",
+    claimResultNone: "{workspace} currently claims no repository of this installation.",
+    claimFullyClaimedTitle: "Installation already claimed",
+    claimFullyClaimed:
+      "This installation is claimed in full by {workspace}. Its repositories belong to that workspace, so there is nothing to claim here.",
+    claimFullyClaimedOther:
+      "This installation is claimed in full by another workspace. Its repositories are not available to claim here.",
+    claimCreatorSetupPending:
+      "Repository claims start once the App's creator stores its OAuth client secret; until then this App is claimed installation-wide, by the account's admins.",
+    claimCredentialIncompleteTitle: "Repository claims are not configured yet",
+    claimCredentialIncomplete:
+      "This App stores its OAuth client secret but not its OAuth client id, so no repository claim can start. The App's creator re-saves the client secret to store the client id as well, then the setup link works again.",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "Set the App's Setup URL in its GitHub settings to this address: GitHub then returns every fresh install here — of a shared App or an owned one — and the claim runs automatically. This Worker cannot set it for an App created before this field existed; an existing shared App is still claimed by hand from the pending list on the installations tab, and an existing owned App has no claim action and needs none to review.",
@@ -1291,6 +1334,8 @@ export const en = {
       appPlanRefuses:
         "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       dbRejected: "The App could not be stored — the dashboard database rejected the write. You can resubmit.",
+      holdCookieTooLarge:
+        "GitHub returned App credentials too large to hold in this browser session, so nothing was stored. Restart the app-creation flow; if it keeps failing, the App's private key is unexpectedly large.",
       dbUnbound: "Dashboard storage is not configured — the App could not be stored.",
       workspaceFloorUnreadable:
         "The App could not be connected — this workspace's default score floor cannot be read, so nothing was stored. Repair the setting, then resubmit.",

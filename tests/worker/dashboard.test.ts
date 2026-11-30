@@ -75,6 +75,8 @@ const CONVERSION = {
   slug: "mstar-inspector-octocat",
   pem: FAKE_PEM,
   webhook_secret: FAKE_WEBHOOK_SECRET,
+  client_id: "Iv1.0a1b2c3d4e5f6789",
+  client_secret: "0123456789abcdef0123456789abcdef01234567",
 };
 const START_APP_ID = "7f0a4d2e-1c3b-4a5f-9e8d-6c2b1a0f9e7d";
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

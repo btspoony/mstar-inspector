@@ -18,7 +18,14 @@ const GITHUB_FETCH_TIMEOUT_MS = 10_000;
  * stages, reasons, and upstream statuses are not secrets.
  */
 export function logOAuthFailure(
-  stage: "state_verify" | "callback" | "token_exchange" | "user_fetch" | "sign_in" | "installation_bind",
+  stage:
+    | "state_verify"
+    | "callback"
+    | "token_exchange"
+    | "user_fetch"
+    | "sign_in"
+    | "installation_bind"
+    | "app_user_claim",
   reason: string,
   extra: Record<string, unknown> = {},
 ): void {
@@ -40,6 +47,19 @@ export function buildAuthorizeUrl(
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("scope", scope);
+  url.searchParams.set("state", state);
+  return url.toString();
+}
+
+/**
+ * The App USER authorization URL. No `scope` (a GitHub App's granted
+ * permissions govern its user token) and no `login` hint — the signed-in user
+ * authorizes the App itself.
+ */
+export function buildAppAuthorizeUrl(clientId: string, redirectUri: string, state: string): string {
+  const url = new URL("https://github.com/login/oauth/authorize");
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("state", state);
   return url.toString();
 }
@@ -82,11 +102,18 @@ export async function exchangeCodeForToken(
     logOAuthFailure("token_exchange", "http_error", { github_status: githubStatus });
     return null;
   }
-  const data = (await res.json().catch(() => null)) as { access_token?: unknown } | null;
+  const data = (await res.json().catch(() => null)) as { access_token?: unknown; error?: unknown } | null;
   if (data && typeof data.access_token === "string" && data.access_token.length > 0) {
     return data.access_token;
   }
-  logOAuthFailure("token_exchange", "unexpected_payload");
+  // GitHub's own error code (`bad_verification_code`,
+  // `incorrect_client_credentials`, `redirect_uri_mismatch`, …) tells a rotated
+  // secret from a stale code; it is not a secret, so it may be logged.
+  logOAuthFailure(
+    "token_exchange",
+    "unexpected_payload",
+    typeof data?.error === "string" ? { github_error: data.error } : {},
+  );
   return null;
 }
 

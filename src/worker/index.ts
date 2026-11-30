@@ -54,6 +54,7 @@ import {
   dashboardMaintenanceGate,
   dashboardTenantGate,
   installationSetupConfirmRoute,
+  installationSetupResultRoute,
   installationSetupRoute,
 } from "../dashboard/index";
 import { adminApp } from "../admin/index";
@@ -401,6 +402,8 @@ app.route("/dashboard", dashboardApp);
 app.get("/setup/:appId", dashboardMaintenanceGate, installationSetupRoute);
 /** The explicit confirmation: the only half that starts the claim's OAuth. */
 app.post("/setup/:appId", dashboardMaintenanceGate, installationSetupConfirmRoute);
+/** Where the App user callback lands: the claim report for the chosen workspace. */
+app.get("/setup/:appId/result", dashboardMaintenanceGate, installationSetupResultRoute);
 app.post("/webhook/:workspaceId/:appId", async (c) => {
   const contentLength = Number(c.req.header("content-length") ?? "0");
   if (contentLength > WEBHOOK_BODY_LIMIT) {
@@ -471,10 +474,12 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     target: ReviewTargetRow | null;
     installationId: number | null;
     effective: EffectiveReviewTargetSettings | null;
+    unclaimed: boolean;
   } = {
     target: null,
     installationId: null,
     effective: null,
+    unclaimed: false,
   };
 
   let appSecret: string;
@@ -505,10 +510,34 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     async ({ installationId, repository }) => {
       delivery.installationId = installationId;
       const repo = repository!;
-      delivery.target = await targetsStore.resolveByRepo(row.id, repo);
+      // Read the candidate WITHOUT binding any identity: an unauthorized
+      // delivery must never write a repo_id onto a row — not even onto the
+      // all-null placeholder of another installation's future claimant.
+      const candidate = await targetsStore.selectByRepo(row.id, repo);
+      if (candidate === null) return null;
+      delivery.target = candidate.target;
       const target = delivery.target;
       if (target === null) return null;
-      delivery.effective = await readEffectiveTargetSettings(db, target);
+      // The delivery seam of the claim predicate: a target row alone is not
+      // admission. The target's workspace must still hold a claim fact (its
+      // repo claim, a live legacy binding of this installation, or App
+      // ownership) — otherwise the delivery is dropped exactly like an
+      // unknown repository: no identity binding, no effective read, no job,
+      // no ledger row.
+      if (!(await appsStore.canUseRepo(row.id, target.workspace_id, repo.id, delivery.installationId))) {
+        delivery.unclaimed = true;
+        delivery.target = null;
+        return null;
+      }
+      const bound = await targetsStore.bindRepoIdentity(row.id, candidate, repo, delivery.installationId);
+      if (bound === null) {
+        // The binding lost its race (another row took the identity): the
+        // delivery resolves to nothing rather than attributing it.
+        delivery.target = null;
+        return null;
+      }
+      delivery.target = bound;
+      delivery.effective = await readEffectiveTargetSettings(db, bound);
       return {
         mode: delivery.effective.triggerMode,
         appSlug,
@@ -539,11 +568,19 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
 
   const target = delivery.target;
   if (settled.kind === "ignore" && settled.reason === NO_TARGET_REASON) {
-    webhookWarn(
-      "no_target_for_repo",
-      `${webhookRef} row_id=${row.id} installation_id=${delivery.installationId ?? "unknown"}`,
-      "per-App webhook ignored with 200 — no review target resolves for this delivery (zero enqueue, no ledger row)",
-    );
+    if (delivery.unclaimed) {
+      webhookWarn(
+        "target_repo_unclaimed",
+        `${webhookRef} row_id=${row.id} installation_id=${delivery.installationId ?? "unknown"}`,
+        "per-App webhook dropped an unclaimed repository with 200 — zero enqueue, no ledger row, no model call",
+      );
+    } else {
+      webhookWarn(
+        "no_target_for_repo",
+        `${webhookRef} row_id=${row.id} installation_id=${delivery.installationId ?? "unknown"}`,
+        "per-App webhook ignored with 200 — no review target resolves for this delivery (zero enqueue, no ledger row)",
+      );
+    }
   }
   const paused =
     target !== null && (row.review_enabled === 0 || !(delivery.effective?.reviewEnabled ?? false));

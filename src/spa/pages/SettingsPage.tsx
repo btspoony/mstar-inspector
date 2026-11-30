@@ -25,7 +25,7 @@ import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { SectionCard, SectionCardTitle } from "../components/SectionCard";
-import { fetchJson, postForm, putJson } from "../api";
+import { fetchJson, postForm, postJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
 import { requestOwnership } from "../request-ownership";
@@ -224,6 +224,14 @@ export function SettingsView({
           app={payload.app}
           workspaceId={payload.workspace_id}
           canManage={false}
+          credentialsSlot={
+            <AppClientSecretRow
+              locale={locale}
+              githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
+              configured={payload.client_secret_configured === true}
+              settable={payload.client_secret_settable === true}
+            />
+          }
         />
       </div>
     </div>
@@ -455,11 +463,133 @@ export function AppInfoSection({
     </FlowSection>
   );
 }
+/** The User authorization callback URL an App needs before its secret can be used. */
+const APP_CALLBACK_PATH = "/dashboard/oauth/app-callback";
+/**
+ * The App's OAuth client secret, as this viewer may act on it. The server's
+ * `client_secret_settable` is the whole permission — the page never re-derives
+ * the creator rule. A settable viewer gets the one-time input; everyone else
+ * gets the status line and, when nothing is stored, who has to set it. The
+ * value is never read back: a save only flips the status to configured.
+ */
+export function AppClientSecretRow({
+  locale,
+  githubAppId,
+  configured,
+  settable,
+  onReload,
+}: {
+  locale: SpaBoot["locale"];
+  githubAppId: number | null;
+  configured: boolean;
+  settable: boolean;
+  onReload?: (options?: { background?: boolean }) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [notice, setNotice] = useState<OpNotice | null>(null);
+  const isConfigured = configured || saved;
+  async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy || githubAppId === null) return;
+    const secret = draft.trim();
+    if (secret.length === 0) {
+      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const { status } = await postJson(
+        `${apiBase()}/api/apps/${githubAppId}/client-secret`,
+        { client_secret: secret },
+      );
+      if (status < 200 || status >= 300) {
+        setNotice({
+          kind: "error",
+          message: t(locale, status === 403 ? "settings.clientSecretCreatorOnly" : "common.saveFailed"),
+        });
+        return;
+      }
+      setDraft("");
+      setSaved(true);
+      setNotice({ kind: "success", message: t(locale, "settings.clientSecretSaved") });
+      await onReload?.({ background: true });
+    } catch {
+      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="flex flex-col gap-1" data-slot="app-client-secret">
+      <p className="text-xs text-muted-foreground">
+        {isConfigured
+          ? t(locale, "settings.clientSecretConfigured")
+          : t(locale, "settings.clientSecretNotConfigured")}
+      </p>
+      {settable ? (
+        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
+          <div className="flex flex-col gap-1.5">
+            <label className="text-sm font-medium" htmlFor="app-client-secret">
+              {t(locale, "settings.clientSecretLabel")}
+            </label>
+            <Input
+              id="app-client-secret"
+              type="password"
+              autoComplete="off"
+              className="w-64"
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+          </div>
+          <Button type="submit" disabled={busy}>
+            {t(locale, "common.save")}
+          </Button>
+        </form>
+      ) : (
+        <p className="text-xs text-muted-foreground">{t(locale, "settings.clientSecretCreatorOnly")}</p>
+      )}
+      {/* The first-time setup instructions describe work still to do, so they
+          belong to the not-configured state only. */}
+      {settable && !isConfigured ? (
+        <p className="text-xs text-muted-foreground">
+          {t(locale, "settings.clientSecretHint", {
+            callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
+          })}
+        </p>
+      ) : null}
+      <NoticeRegion notice={notice} />
+    </div>
+  );
+}
+/**
+ * The credential block every App-detail face that is not the manager's App-info
+ * card renders: the installed face and the blocked-manager face both state
+ * whether the App's client secret is configured, and the creator still gets
+ * the input when the server says this viewer may set it.
+ */
+export function AppClientSecretSection(props: {
+  locale: SpaBoot["locale"];
+  githubAppId: number | null;
+  configured: boolean;
+  settable: boolean;
+  onReload?: (options?: { background?: boolean }) => Promise<unknown>;
+}) {
+  return (
+    <FlowSection title={t(props.locale, "settings.clientSecretHeading")}>
+      <AppClientSecretRow {...props} />
+    </FlowSection>
+  );
+}
 /**
  * THE pending-installation bind flow, shared by the Apps list and the App
  * detail's install block: POST the bind, follow GitHub's authorize redirect
- * when the route asks for the account proof, else report that the bind landed
- * and let the caller reload what it shows.
+ * when the route asks for the account proof, hand the caller to the scoped
+ * repo-claim setup when the route answers `repo_claims_available` (an App with
+ * a stored secret binds per repository, never installation-wide), else report
+ * that the bind landed and let the caller reload what it shows.
  *
  * `appGithubAppId` is the numeric GitHub App id the route parses — never the
  * local App row id — and the path carries `/api`, which is where the route is
@@ -471,7 +601,7 @@ export async function postInstallationBind(
   installationId: number,
   /** Last check before a GitHub OAuth redirect; false leaves the page where it is. */
   beforeAuthorize: () => boolean = () => true,
-): Promise<"authorize" | "bound" | "failed"> {
+): Promise<"authorize" | "bound" | "setup" | "failed"> {
   let status: number;
   let body: string;
   try {
@@ -480,6 +610,21 @@ export async function postInstallationBind(
     }));
   } catch {
     return "failed";
+  }
+  if (status === 409) {
+    // The one refusal with a supported recovery: the server names the scoped
+    // setup page. Only a same-site setup path is followed — never an
+    // off-site or relative-to-elsewhere URL.
+    try {
+      const refusal = JSON.parse(body) as { error?: unknown; setup_path?: unknown };
+      const setupPath = refusal.setup_path;
+      if (refusal.error === "repo_claims_available" && typeof setupPath === "string" && setupPath.startsWith("/setup/")) {
+        if (beforeAuthorize()) window.location.assign(setupPath);
+        return "setup";
+      }
+    } catch {
+      // A body that is not the refusal JSON falls through to the generic failure.
+    }
   }
   if (status !== 200) return "failed";
   let parsed: unknown;
@@ -547,7 +692,8 @@ export function AppInstallSection({
         setBindFailed(true);
         return;
       }
-      if (outcome === "authorize") return;
+      // "setup" and "authorize" have already navigated the caller.
+      if (outcome === "authorize" || outcome === "setup") return;
       await onReload({ background: true });
     } finally {
       if (bindOwnership.owns(request)) setBinding(null);
