@@ -2652,15 +2652,27 @@ describe("client credentials (migration 0130)", () => {
     const db = createMigratedTestD1();
     const store = createReviewBotsStore(db);
     const before = await createWithCredentials(db, "app-cred", 6005, "first-secret");
-    const enc = await createSecretbox(KEY_32).encryptSecret("hijacked", secretAad("app-cred"));
+    const authorized = await createSecretbox(KEY_32).encryptSecret("hijacked", secretAad("app-cred"));
+    const unauthorized = await createSecretbox(KEY_32).encryptSecret("mallory-secret", secretAad("app-cred"));
 
-    expect(await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: enc }, "ACME")).toBe(
-      "set",
-    );
-    expect(await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: enc }, "mallory")).toBe(
-      "not_creator",
-    );
+    expect(
+      await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: authorized }, "ACME"),
+    ).toBe("set");
+    const snapshot = await store.getAppById("app-cred");
+
+    // A refused write submits DIFFERENT values, so any write landing before the
+    // refusal shows up as a changed column rather than matching the snapshot.
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        { clientId: "Iv1.mallory-client", clientSecretEnc: unauthorized },
+        "mallory",
+      ),
+    ).toBe("not_creator");
     const row = await store.getAppById("app-cred");
+    expect(row?.client_secret_enc).toBe(snapshot!.client_secret_enc);
+    expect(row?.client_id).toBe(snapshot!.client_id);
+    expect(row?.updated_at).toBe(snapshot!.updated_at);
     expect(row?.client_secret_enc).not.toBe(before.clientSecretEnc);
     expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
       "hijacked",
@@ -2671,6 +2683,7 @@ describe("client credentials (migration 0130)", () => {
     const db = createMigratedTestD1();
     const store = createReviewBotsStore(db);
     const enc = await createSecretbox(KEY_32).encryptSecret("x", secretAad("app-gone"));
+    const unauthorized = await createSecretbox(KEY_32).encryptSecret("mallory-secret", secretAad("app-gone"));
 
     expect(await store.setAppClientCredentials("app-never", { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
       "unknown_app",
@@ -2678,9 +2691,20 @@ describe("client credentials (migration 0130)", () => {
 
     await createWithCredentials(db, "app-gone", 6006, "first-secret");
     db.raw.prepare(`UPDATE github_apps SET deleted_at = datetime('now') WHERE id = 'app-gone'`).run();
-    expect(await store.setAppClientCredentials("app-gone", { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
-      "unknown_app",
-    );
+    const snapshot = db.raw
+      .prepare(`SELECT client_id, client_secret_enc, updated_at FROM github_apps WHERE id = 'app-gone'`)
+      .get() as { client_id: string | null; client_secret_enc: string | null; updated_at: string };
+
+    expect(
+      await store.setAppClientCredentials(
+        "app-gone",
+        { clientId: "Iv1.mallory-client", clientSecretEnc: unauthorized },
+        "acme",
+      ),
+    ).toBe("unknown_app");
+    expect(
+      db.raw.prepare(`SELECT client_id, client_secret_enc, updated_at FROM github_apps WHERE id = 'app-gone'`).get(),
+    ).toEqual(snapshot);
   });
 
   test("hasAppClientSecret reflects the stored state before and after a set", async () => {
