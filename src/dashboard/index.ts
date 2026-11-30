@@ -3400,11 +3400,13 @@ const appSettingsRoute = async (c: DashboardContext) => {
       ? { client_secret_configured: false, client_secret_settable: false }
       : appClientSecretFacts(appRow, gate.session.login, gate.scope);
   // The bot face's own `github_app_id` is null by contract, so a settable view
-  // has to name the App its write targets. It is stated ONLY when settable:
-  // nobody else acts on it, and the id must never name an App that refused.
+  // has to name the App its write targets. It is the NUMERIC GitHub App id the
+  // credential route resolves (`POST /api/apps/:appId/client-secret`), never
+  // the local row id that route would not accept — and it is stated ONLY when
+  // settable: nobody else acts on it.
   const clientSecretFacts = {
     ...facts,
-    client_secret_app_id: facts.client_secret_settable ? appRow!.id : null,
+    client_secret_github_app_id: facts.client_secret_settable ? appRow!.github_app_id : null,
   };
   try {
     c.header("Cache-Control", "private, no-store");

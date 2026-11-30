@@ -476,9 +476,11 @@ describe("GET /api/review-bots/:botId/settings — the App comes from the mount"
     expect(body.client_secret_configured).toBe(true);
     expect(body.client_secret_settable).toBe(true);
     // The bot face's github_app_id is null by contract, so the write target
-    // has to be named separately — and it is the mounted App's local id.
+    // has to be named separately — and it is the NUMERIC GitHub App id the
+    // credential route resolves, never the local row id.
     expect(body.github_app_id ?? null).toBeNull();
-    expect(body.client_secret_app_id).toBe(APP_ROW);
+    expect(body.client_secret_github_app_id).toBe(GITHUB_APP_ID);
+    expect(body.client_secret_github_app_id).not.toBe(APP_ROW);
   });
 
   test("a bot with no mount states neither fact", async () => {
@@ -492,7 +494,7 @@ describe("GET /api/review-bots/:botId/settings — the App comes from the mount"
     ).json()) as Record<string, unknown>;
     expect(body.client_secret_configured).toBe(false);
     expect(body.client_secret_settable).toBe(false);
-    expect(body.client_secret_app_id).toBeNull();
+    expect(body.client_secret_github_app_id).toBeNull();
   });
 
   test("two mounts naming different Apps are ambiguous and state neither fact", async () => {
@@ -697,9 +699,11 @@ describe("GET /api/review-bots/:botId/settings — the App comes from the mount"
     expect(body.client_secret_configured).toBe(true);
     expect(body.client_secret_settable).toBe(true);
     // The bot face's github_app_id is null by contract, so the write target
-    // has to be named separately — and it is the mounted App's local id.
+    // has to be named separately — and it is the NUMERIC GitHub App id the
+    // credential route resolves, never the local row id.
     expect(body.github_app_id ?? null).toBeNull();
-    expect(body.client_secret_app_id).toBe(APP_ROW);
+    expect(body.client_secret_github_app_id).toBe(GITHUB_APP_ID);
+    expect(body.client_secret_github_app_id).not.toBe(APP_ROW);
   });
 
   test("a bot with no mount states neither fact", async () => {
@@ -713,7 +717,7 @@ describe("GET /api/review-bots/:botId/settings — the App comes from the mount"
     ).json()) as Record<string, unknown>;
     expect(body.client_secret_configured).toBe(false);
     expect(body.client_secret_settable).toBe(false);
-    expect(body.client_secret_app_id).toBeNull();
+    expect(body.client_secret_github_app_id).toBeNull();
   });
 
   test("two mounts naming different Apps are ambiguous and state neither fact", async () => {
@@ -816,7 +820,7 @@ describe("GET /api/review-bots/:botId/settings — retired App and write target"
     ).json()) as Record<string, unknown>;
     expect(body.client_secret_configured).toBe(false);
     expect(body.client_secret_settable).toBe(false);
-    expect(body.client_secret_app_id).toBeNull();
+    expect(body.client_secret_github_app_id).toBeNull();
   });
 
   test("a non-creator manager reads no app id even on a live unique mount", async () => {
@@ -825,7 +829,7 @@ describe("GET /api/review-bots/:botId/settings — retired App and write target"
       await get(db, "mallory", `/dashboard/default/api/review-bots/${APP_ROW}/settings`)
     ).json()) as Record<string, unknown>;
     expect(body.client_secret_settable).toBe(false);
-    expect(body.client_secret_app_id).toBeNull();
+    expect(body.client_secret_github_app_id).toBeNull();
   });
 
   test("the returned id is the one the credential route accepts for the owning workspace", async () => {
@@ -834,16 +838,24 @@ describe("GET /api/review-bots/:botId/settings — retired App and write target"
     const settings = (await (
       await get(db, "dana", `/dashboard/default/api/review-bots/${APP_ROW}/settings`)
     ).json()) as Record<string, unknown>;
-    const appId = settings.client_secret_app_id;
-    expect(typeof appId).toBe("string");
+    const target = settings.client_secret_github_app_id as number;
+    // The value must be the NUMERIC GitHub App id the route's path parses: a
+    // local row id here would not have a valid route to POST to at all.
+    expect(target).toBe(GITHUB_APP_ID);
 
-    // The id names an App the route resolves (by its NUMERIC GitHub id), so the
-    // write the page would send lands on the very App the payload named.
-    const res = await post(db, "dana", { client_secret: "from-payload-id" }, `/dashboard/default/api/apps/${GITHUB_APP_ID}/client-secret`);
+    const res = await post(
+      db,
+      "dana",
+      { client_secret: "from-payload-id" },
+      `/dashboard/default/api/apps/${String(target)}/client-secret`,
+    );
     expect(res.status).toBe(200);
-    const rowForId = db.raw
-      .query("SELECT client_secret_enc FROM github_apps WHERE id = ?")
-      .get(appId as string) as { client_secret_enc: string | null } | null;
-    expect(rowForId?.client_secret_enc).not.toBeNull();
+    expect(await res.json()).toEqual({ configured: true });
+    // The write landed on the App the payload named — and only that row moved.
+    const stored = (await createReviewBotsStore(db).getAppById(APP_ROW))!;
+    expect(
+      await createSecretbox(TEST_KEY).decryptSecret(stored.client_secret_enc!, SECRET_AAD),
+    ).toBe("from-payload-id");
+    expect(stored.github_app_id).toBe(target);
   });
 });

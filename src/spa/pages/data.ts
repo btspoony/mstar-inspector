@@ -909,12 +909,13 @@ export type BotSettingsPayload = {
   overview?: BotOverview;
   /**
    * The App credentials as the bot face states them. `app.github_app_id` is
-   * null by contract on this face, so `client_secret_app_id` is the only name
-   * of the App a save targets — present only while `client_secret_settable`.
+   * null by contract on this face, so `client_secret_github_app_id` is the only
+   * name of the App a save targets — the NUMERIC GitHub App id the credential
+   * route resolves, present only while `client_secret_settable`.
    */
   client_secret_configured?: boolean;
   client_secret_settable?: boolean;
-  client_secret_app_id?: string | null;
+  client_secret_github_app_id?: number | null;
 } & BotConfigSections;
 /** Provider-management data after the static catalog has loaded. */
 export type ProviderManagementPayload = BotConfigSections & {
@@ -2700,7 +2701,15 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   if (data.client_secret_settable !== undefined && typeof data.client_secret_settable !== "boolean") {
     return null;
   }
-  if (data.client_secret_app_id !== undefined && !isNullableString(data.client_secret_app_id)) return null;
+  if (
+    data.client_secret_github_app_id !== undefined &&
+    data.client_secret_github_app_id !== null &&
+    (typeof data.client_secret_github_app_id !== "number" ||
+      !Number.isSafeInteger(data.client_secret_github_app_id) ||
+      data.client_secret_github_app_id <= 0)
+  ) {
+    return null;
+  }
   return {
     ...(data as BotSettingsPayload),
     overview: data.overview == null ? undefined : parseBotOverview(data.overview) ?? undefined,
