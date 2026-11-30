@@ -378,6 +378,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
           setBindFailed(true);
           return;
         }
+        // "setup" and "authorize" have already navigated the caller.
         if (outcome === "bound") await load();
       } finally {
         setBinding(null);

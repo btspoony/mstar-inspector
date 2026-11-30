@@ -384,7 +384,15 @@ const USER_INSTALLATIONS_URL = "https://api.github.com/user/installations";
 const USER_INSTALLATIONS_PER_PAGE = 100;
 /** GitHub's setup-URL guidance tolerates a handful of pages; more is a refusal. */
 const USER_INSTALLATIONS_PAGE_CAP = 5;
-const MAX_REPOSITORY_PAGES = 5;
+/**
+ * The runaway guard for a repository listing walk. 100 pages is 10 000
+ * repositories; the real bound is {@link LISTING_BUDGET_MS}, so this only
+ * stops a pathological `Link rel="next"` chain before it burns the budget in
+ * one synchronous burst. It is NOT a size limit: an installation larger than
+ * the budget can walk must be told apart from a malformed one, so the walk
+ * reports which bound it hit.
+ */
+const LISTING_MAX_PAGES = 1000;
 
 /**
  * Mint one installation's access token — `POST
@@ -451,7 +459,7 @@ export async function fetchInstallationRepositories(
     let url: string | null = `${base}?per_page=100`;
     const deadline = Date.now() + LISTING_BUDGET_MS;
     for (let page = 0; url !== null; page++) {
-      if (page >= MAX_REPOSITORY_PAGES) return null;
+      if (page >= LISTING_MAX_PAGES) return null;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) return null;
       const res = await fetch(url, {
@@ -574,6 +582,178 @@ export async function isInstallationVisibleToUser(
 /** Mint the App JWT these installation reads share (throws on an unusable key). */
 export async function mintInstallationJwt(githubAppId: number, decryptedPem: string): Promise<string> {
   return mintAppJwt(githubAppId, decryptedPem);
+}
+
+/** One repository of a user-authorized installation, with the user's admin bit. */
+export type UserInstallationRepository = {
+  repo_id: number;
+  owner: string;
+  name: string;
+  admin: boolean;
+};
+
+const USER_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/user/installations";
+
+/** A repository identity part: non-empty, no path separator, no control character. */
+const REPO_NAME_PART_FORBIDDEN = /[\u0000-\u001f\u007f/\u0080-\u009f]/;
+
+function isRepoNamePart(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !REPO_NAME_PART_FORBIDDEN.test(value);
+}
+
+/**
+ * One installation's repositories as the USER's token sees them — `GET
+ * /user/installations/{id}/repositories?per_page=100`, walking `Link
+ * rel="next"` for as long as {@link LISTING_BUDGET_MS} allows. This is where
+ * the per-repository `permissions.admin` bit lives; the installation token's
+ * listing has none.
+ *
+ * The walk is BUDGET-bounded, not page-bounded: a 6-page installation is an
+ * ordinary answer, and {@link LISTING_MAX_PAGES} only stops a runaway chain.
+ * The two failures are told apart because the caller's answer differs:
+ * `"too_large"` means this listing's own deadlines ran out — pages still
+ * queued, a request still in flight, or a body still streaming in when the
+ * budget hit — while `"unusable"` means a page or row was malformed, a request
+ * failed or a foreign next link appeared. Neither ever returns a partial list,
+ * so a caller can never mistake a truncated answer for "you administer
+ * nothing".
+ *
+ * `admin` is `row.permissions.admin` when it is a boolean and `false` when the
+ * key is absent (fail closed — the claim eligibility is a proven admin bit,
+ * never an inferred one). Every other field is validated the same way: the id
+ * must be a positive safe integer and the owner/name non-empty strings without
+ * a path separator or control character.
+ */
+export type UserInstallationListing =
+  | { ok: true; repositories: UserInstallationRepository[] }
+  | { ok: false; reason: "unusable" | "too_large" };
+
+export async function fetchUserInstallationRepositories(
+  userToken: string,
+  installationId: number,
+  /** The whole walk's budget; overridable so tests exercise the abort paths. */
+  budgetMs: number = LISTING_BUDGET_MS,
+): Promise<UserInstallationListing> {
+  const base = `${USER_INSTALLATION_REPOSITORIES_URL}/${installationId}/repositories`;
+  const unusable = { ok: false, reason: "unusable" } as const;
+  const tooLarge = { ok: false, reason: "too_large" } as const;
+  try {
+    const headers = {
+      Authorization: `Bearer ${userToken}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "mstar-inspector",
+    };
+    const repositories: UserInstallationRepository[] = [];
+    let url: string | null = `${base}?per_page=100`;
+    const deadline = Date.now() + budgetMs;
+    for (let page = 0; url !== null; page++) {
+      // Both bounds leave a next page unread: that is "too large", not "bad".
+      if (page >= LISTING_MAX_PAGES) return tooLarge;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return tooLarge;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(FETCH_TIMEOUT_MS, remainingMs));
+      let data: unknown;
+      let linkHeader: string | null = null;
+      try {
+        // The one signal covers the request AND the body read: a page whose
+        // bytes are still arriving when the budget expires aborts right here.
+        const res = await fetch(url, { signal: controller.signal, headers });
+        if (!res.ok) {
+          await res.body?.cancel();
+          return unusable;
+        }
+        linkHeader = res.headers.get("link");
+        data = await res.json();
+      } catch (err) {
+        // The deadline aborts through OUR controller, so an `AbortError` on this
+        // fetch's signal is always this listing's own budget — a request still
+        // in flight or a body still streaming in when the budget expired —
+        // never an upstream fault.
+        if (err instanceof Error && err.name === "AbortError") return tooLarge;
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (typeof data !== "object" || data === null || !("repositories" in data)) return unusable;
+      const pageRepositories = data.repositories;
+      if (!Array.isArray(pageRepositories)) return unusable;
+      for (const entry of pageRepositories) {
+        const row = entry as
+          | { id?: unknown; name?: unknown; owner?: { login?: unknown }; permissions?: { admin?: unknown } }
+          | null;
+        const repoId = row?.id;
+        const name = row?.name;
+        const owner = row?.owner?.login;
+        // Every row is either fully usable or the whole answer is (fail closed):
+        // a bad id could collide with another repository's claim, and a bad name
+        // would land in the claim row a result page prints.
+        if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) return unusable;
+        if (!isRepoNamePart(name) || !isRepoNamePart(owner)) return unusable;
+        const admin = row?.permissions?.admin;
+        if (admin !== undefined && typeof admin !== "boolean") return unusable;
+        repositories.push({ repo_id: repoId, owner, name, admin: admin === true });
+      }
+      const next = nextListPage(linkHeader, `${base}?`);
+      if (next.kind === "unusable") return unusable;
+      url = next.kind === "next" ? next.url : null;
+    }
+    return { ok: true, repositories };
+  } catch {
+    return unusable;
+  }
+}
+
+/**
+ * Whether one login is an admin of `owner/repo` — `GET
+ * /repos/{owner}/{repo}/collaborators/{login}/permission` with the
+ * installation token.
+ *
+ * Tri-state on purpose: `"admin"` and `"other"` are ANSWERS (200 with
+ * `permission: "admin"`, and 200 with anything else or a 404 — outside the
+ * installation, hence not admin), while `"unknown"` means GitHub could not
+ * tell us. A caller may treat `"unknown"` as "ask again later"; it must never
+ * read it as `"other"`.
+ *
+ * `timeoutMs` is the caller's remaining budget: a batch probe passes what its
+ * own deadline leaves, so one slow repository cannot outlive the whole walk
+ * (and a spent budget aborts immediately rather than waiting the default).
+ */
+export async function probeRepoAdmin(
+  installationToken: string,
+  owner: string,
+  repo: string,
+  login: string,
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<"admin" | "other" | "unknown"> {
+  try {
+    const res = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`,
+      {
+        signal: AbortSignal.timeout(Math.max(1, Math.min(FETCH_TIMEOUT_MS, timeoutMs))),
+        headers: {
+          Authorization: `Bearer ${installationToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "mstar-inspector",
+        },
+      },
+    );
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return "other";
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      return "unknown";
+    }
+    const data = (await res.json().catch(() => null)) as { permission?: unknown } | null;
+    if (typeof data?.permission !== "string") return "unknown";
+    return data.permission === "admin" ? "admin" : "other";
+  } catch {
+    return "unknown";
+  }
 }
 
 /**
