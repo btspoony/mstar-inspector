@@ -614,6 +614,8 @@ export const en = {
       notVisible: "That App is not available in this workspace.",
       officialNotShared:
         "The platform App must be an App the official workspace owns and shares.",
+      officialDisabled:
+        "This App is the platform App's source but it is disabled. Enable it before choosing it as the default.",
       invalid: "Choose an App to use by default.",
       label: "Default App for new repositories.",
       saved: "Saved.",
@@ -1003,6 +1005,8 @@ export const en = {
       "This App was not deleted. It is the workspace's last App, and a workspace always keeps one. Add or install another App first.",
     deleteRefusedOfficialDefault:
       "This App is the platform App every Free workspace reviews through. Choose another default App before deleting it or turning sharing off.",
+    disableRefusedOfficialDefault:
+      "This App is the platform App every Free workspace reviews through. Choose another default App before disabling it.",
     providers: {
       title: "Providers",
       status: {

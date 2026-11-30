@@ -1248,6 +1248,21 @@ describe("the default-App write (contract § 7.2)", () => {
     expect((await resolvePlatformApp(db))?.id).toBe("app-own");
   });
 
+  test("a disabled shared App cannot become the official workspace's default", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    seedSubscription(db, "ws-other", "pro");
+    seedScopedBot(db, "app-disabled", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-disabled'").run();
+
+    expect(await setDefaultApp(db, { workspaceId: "ws-other", appId: "app-disabled", mode: "saas" })).toEqual({
+      outcome: "official_app_disabled",
+    });
+    // The existing platform App is untouched: no silent removal.
+    expect(storedDefaultApp(db, "ws-other")).toBe("app-platform");
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+  });
+
   test("refuses an App the official workspace only installs, even while it is shared", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");
@@ -1392,6 +1407,33 @@ describe("the platform App (contract § 7.2)", () => {
   });
 });
 
+describe("App status (contract § 7.2)", () => {
+  test("the official workspace's stored default cannot be disabled", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+
+    expect(await createReviewBotsStore(db).setAppStatus("app-platform", "disabled")).toEqual({
+      outcome: "official_default_app",
+    });
+    expect(db.raw.query("SELECT status FROM github_apps WHERE id = 'app-platform'").get()).toEqual({
+      status: "active",
+    });
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+  });
+
+  test("an ordinary App still disables, and an unknown one answers not_found", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-plain", { workspaceId: WS });
+    const store = createReviewBotsStore(db);
+
+    expect(await store.setAppStatus("app-plain", "disabled")).toEqual({ outcome: "ok" });
+    expect(
+      db.raw.query("SELECT status FROM github_apps WHERE id = 'app-plain'").get(),
+    ).toEqual({ status: "disabled" });
+    expect(await store.setAppStatus("no-such-app", "disabled")).toEqual({ outcome: "not_found" });
+  });
+});
+
 describe("app creation re-resolves the plan and cap at write time", () => {
   const input = () =>
     ({
@@ -1436,6 +1478,37 @@ describe("app creation re-resolves the plan and cap at write time", () => {
   test("a paid workspace under its live cap lands", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, WS, "pro");
+
+    expect((await createReviewBotsStore(db).createApp({ ...input(), mode: "saas" })).id).toBe(
+      "app-write-time",
+    );
+  });
+
+  test("a subscription with no catalogue plan row is capped at zero, never uncapped", async () => {
+    const db = createMigratedTestD1();
+    db.raw.prepare("PRAGMA foreign_keys = OFF").run();
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?1, 'ghost-plan', 'active', ?, ?)`,
+      )
+      .run(WS, NOW, NOW);
+
+    await expect(
+      createReviewBotsStore(db).createApp({ ...input(), mode: "saas" }),
+    ).rejects.toMatchObject({ name: "AppCountExceededError", limit: 0 });
+    expect(appCount(db)).toBe(0);
+  });
+
+  test("a catalogue plan with a NULL cap stays uncapped", async () => {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO plans (id, name, included_members, apps_per_workspace, created_at)
+         VALUES ('platinum', 'Platinum', 10, NULL, ?)`,
+      )
+      .run(NOW);
+    seedSubscription(db, WS, "platinum");
 
     expect((await createReviewBotsStore(db).createApp({ ...input(), mode: "saas" })).id).toBe(
       "app-write-time",

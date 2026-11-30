@@ -461,16 +461,16 @@ describe("apps-store (createReviewBotsStore)", () => {
     expect(listed.map((a) => a.id)).toEqual([newer.id, older.id]);
   });
 
-  test("setAppStatus toggles active/disabled, bumps updated_at, and reports whether a row changed", async () => {
+  test("setAppStatus toggles active/disabled, bumps updated_at, and reports its outcome", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
     rawRun(db, "UPDATE github_apps SET updated_at = '2026-01-01 00:00:00' WHERE id = ?", app.id);
-    expect(await store(db).setAppStatus(app.id, "disabled")).toBe(true);
+    expect(await store(db).setAppStatus(app.id, "disabled")).toEqual({ outcome: "ok" });
     const disabled = (await store(db).getAppById(app.id))!;
     expect(disabled.status).toBe("disabled");
     expect(disabled.updated_at).not.toBe("2026-01-01 00:00:00");
-    expect(await store(db).setAppStatus(app.id, "active")).toBe(true);
-    expect(await store(db).setAppStatus("no-such-id", "disabled")).toBe(false);
+    expect(await store(db).setAppStatus(app.id, "active")).toEqual({ outcome: "ok" });
+    expect(await store(db).setAppStatus("no-such-id", "disabled")).toEqual({ outcome: "not_found" });
   });
 
   test("setAppStatus refuses to re-activate a soft-deleted app", async () => {
@@ -478,7 +478,7 @@ describe("apps-store (createReviewBotsStore)", () => {
     const app = await seedApp(db);
     await seedApp(db, { githubAppId: 987651 });
     await store(db).softDeleteApp(app.id);
-    expect(await store(db).setAppStatus(app.id, "active")).toBe(false);
+    expect(await store(db).setAppStatus(app.id, "active")).toEqual({ outcome: "not_found" });
     const row = (await store(db).getAppById(app.id))!;
     expect(row.status).toBe("active");
     expect(row.deleted_at).not.toBeNull();

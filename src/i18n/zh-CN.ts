@@ -576,6 +576,7 @@ export const zhCN: Dictionary = {
       planFixed: "Free 方案的默认应用固定为平台应用。",
       notVisible: "该应用在此工作区不可用。",
       officialNotShared: "平台应用必须是官方工作区拥有并共享的应用。",
+      officialDisabled: "此应用是平台应用的来源，但当前已停用。请先启用，再将其设为默认应用。",
       invalid: "请选择要默认使用的应用。",
       label: "新建仓库时默认使用的应用。",
       saved: "已保存。",
@@ -938,6 +939,8 @@ export const zhCN: Dictionary = {
       "未删除此 App：它是此工作区的最后一个 App，工作区至少保留一个。请先添加或安装另一个 App。",
     deleteRefusedOfficialDefault:
       "此 App 是所有 Free 工作区使用的平台 App。请先改选另一个默认 App，再删除它或关闭共享。",
+    disableRefusedOfficialDefault:
+      "此 App 是所有 Free 工作区使用的平台 App。请先改选另一个默认 App，再停用它。",
     providers: {
       title: "模型提供方",
       status: {

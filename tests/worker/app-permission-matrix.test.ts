@@ -660,6 +660,25 @@ describe("App delete and unshare guards (route mapping)", () => {
     });
   });
 
+  test("disabling the official workspace's default App is a keyed 409 and leaves it active", async () => {
+    const { db, env } = await guardWorld(
+      [
+        { rowId: "app-platform", githubAppId: 7302, scope: "shared" },
+        { rowId: "app-second", githubAppId: 7303 },
+      ],
+      "app-platform",
+    );
+
+    const res = await postJson("/dashboard/default/apps/7302/disable", "POST", {}, env);
+    expect(res.status).toBe(409);
+    expect((await res.json()) as { key: string }).toMatchObject({
+      key: "settings.disableRefusedOfficialDefault",
+    });
+    expect(db.raw.query("SELECT status FROM github_apps WHERE id = 'app-platform'").get()).toEqual({
+      status: "active",
+    });
+  });
+
   test("a delete whose App disappears between the route's lookup and the store's update is the unknown-App 404", async () => {
     const { db, env } = await guardWorld([
       { rowId: "app-raced", githubAppId: 7306 },
@@ -890,6 +909,19 @@ describe("default App read block and PATCH write (route mapping)", () => {
     const res = await sessionFetch(WRITE_FACE, "PATCH", "octocat", env, { bot_id: "app-platform" });
     expect(res.status).toBe(409);
     expect(((await res.json()) as { key: string }).key).toBe("apps.defaultApp.officialNotShared");
+    expect(storedDefault(db)).toBe("app-platform");
+  });
+
+  test("a disabled official App answers the keyed enable refusal", async () => {
+    const { db, env } = await defaultAppWorld({
+      apps: [{ rowId: "app-platform", githubAppId: 8104, scope: "shared" }],
+      stored: "app-platform",
+    });
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-platform'").run();
+
+    const res = await sessionFetch(WRITE_FACE, "PATCH", "octocat", env, { bot_id: "app-platform" });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { key: string }).key).toBe("apps.defaultApp.officialDisabled");
     expect(storedDefault(db)).toBe("app-platform");
   });
 

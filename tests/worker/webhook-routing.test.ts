@@ -605,7 +605,7 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
   test("disabled app → 404, zero enqueue", async () => {
     const db = createMigratedTestD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
-    expect(await createReviewBotsStore(db).setAppStatus(appRow.id, "disabled")).toBe(true);
+    expect(await createReviewBotsStore(db).setAppStatus(appRow.id, "disabled")).toEqual({ outcome: "ok" });
     const { queue, sent } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);

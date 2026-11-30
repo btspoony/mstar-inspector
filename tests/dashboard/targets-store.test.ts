@@ -303,6 +303,46 @@ describe("create (one repository, one workspace)", () => {
     });
   });
 
+  test("a disabled platform App is unavailable, even when installed here", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "app-own", WS);
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, github_slug, name, private_key_enc, webhook_secret_enc,
+            created_by, status, scope, shared_at, created_at, updated_at)
+         VALUES ('app-platform-8', 78, 'platform', 'platform', 'enc', 'enc',
+                 'acme', 'active', 'shared', datetime('now'), datetime('now'), datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES ('app-platform-8', ?)")
+      .run(OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', ?, datetime('now'), 'fixture')`,
+      )
+      .run(OTHER_WS);
+    db.raw
+      .prepare("UPDATE workspaces SET default_app_id = 'app-platform-8' WHERE id = ?")
+      .run(OTHER_WS);
+    db.raw
+      .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
+      .run("app-platform-8", WS);
+    const store = createTargetsStore(db);
+    const base = { workspaceId: WS, repoId: 9800, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
+
+    expect((await store.create({ ...base, botId: "app-platform-8", mode: "saas" })).outcome).toBe("created");
+
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-platform-8'").run();
+    expect(await store.create({ ...base, repoId: 9801, botId: "app-platform-8", mode: "saas" })).toEqual({
+      outcome: "platform_app_unavailable",
+    });
+    expect(targetCount(db)).toBe(1);
+  });
+
   test("a migrated unclaimed row of the same repository is a duplicate", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-legacy");

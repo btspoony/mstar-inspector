@@ -2415,6 +2415,9 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   if (outcome.outcome === "official_app_not_shared" || outcome.outcome === "official_app_not_owned") {
     return keyed400(c, "apps.defaultApp.officialNotShared", undefined, 409);
   }
+  if (outcome.outcome === "official_app_disabled") {
+    return keyed400(c, "apps.defaultApp.officialDisabled", undefined, 409);
+  }
   if (outcome.outcome === "workspace_not_found") {
     return c.json({ error: "workspace not found" }, 404);
   }
@@ -2564,7 +2567,13 @@ async function appStatusAction(
       return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
     }
   } else {
-    await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
+    const outcome = await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
+    if (outcome.outcome === "official_default_app") {
+      return keyed400(c, "settings.disableRefusedOfficialDefault", undefined, 409);
+    }
+    if (outcome.outcome === "not_found") {
+      return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+    }
   }
   return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "ok");
 }

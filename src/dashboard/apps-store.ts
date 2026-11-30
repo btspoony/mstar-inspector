@@ -572,9 +572,10 @@ const effectivePlanIdSql = (workspaceRef: string): string => `COALESCE(
 /**
  * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` is the
  * caller's trusted integer (`getProAppLimit` — never a CAST of the stored
- * string), every other plan keeps its catalogue column. The twin of
- * `withAppCap` in `entitlement.ts`; the two spellings are one rule and must
- * change together.
+ * string), every other plan keeps its catalogue column — an existing NULL
+ * column stays uncapped while a plan id with NO catalogue row is `0`, never
+ * uncapped. The twin of `withAppCap` in `entitlement.ts`; the two spellings are
+ * one rule and must change together.
  */
 const effectiveAppCapSql = (
   workspaceRef: string,
@@ -584,8 +585,13 @@ const effectiveAppCapSql = (
              WHEN ${selfHostedRef} = 1 THEN NULL
              WHEN ${effectivePlanIdSql(workspaceRef)} = '${FREE_PLAN_ID}' THEN 0
              WHEN ${effectivePlanIdSql(workspaceRef)} = '${PRO_PLAN_ID}' THEN ${proCapRef}
-             ELSE (SELECT p.apps_per_workspace FROM plans p
-                    WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+             ELSE CASE
+               WHEN EXISTS (SELECT 1 FROM plans p
+                             WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+               THEN (SELECT p.apps_per_workspace FROM plans p
+                      WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+               ELSE 0
+             END
            END`;
 
 /**
@@ -1254,15 +1260,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row.github_visibility ?? "unknown";
     },
 
-    async setAppStatus(id: string, status: GithubAppStatus): Promise<boolean> {
-      const res = await db
-        .prepare(
-          `UPDATE github_apps SET status = ?, updated_at = datetime('now')
-           WHERE id = ? AND deleted_at IS NULL`,
-        )
-        .bind(status, id)
-        .run();
-      return res.meta.changes > 0;
+    async setAppStatus(id: string, status: GithubAppStatus): Promise<AppStatusOutcome> {
+      // Disabling the platform App's source is refused inside the mutation, like
+      // the delete/unshare guards; the trailing facts classify a zero change.
+      const guard =
+        status === "disabled" ? ` AND NOT ${officialDefaultAppConditionSql("?1")}` : "";
+      const [write, facts] = await db.batch([
+        db
+          .prepare(
+            `UPDATE github_apps SET status = ?2, updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL${guard}`,
+          )
+          .bind(id, status),
+        db.prepare(DELETE_APP_FACTS_SQL).bind(id),
+      ]);
+      if ((write?.meta.changes ?? 0) > 0) return { outcome: "ok" };
+      const row = facts?.results[0] as { live: number; official_default: number } | undefined;
+      if (row === undefined || row.live !== 1) return { outcome: "not_found" };
+      if (row.official_default === 1) return { outcome: "official_default_app" };
+      throw new Error("apps-store: the App status write changed no row although every guard held");
     },
 
     async setReviewEnabled(id: string, enabled: boolean): Promise<boolean> {
@@ -2421,11 +2437,12 @@ const appDeletableConditionSql = (appRef: string) => `EXISTS (
               AND NOT ${lastVisibleAppConditionSql(appRef)})`;
 
 /**
- * The zero-change classification, read as the batch's LAST statement: the
- * liveness and official-default facts a refusal is made of, taken inside the
- * transaction that refused, so no later write can rewrite the reason. Only the
- * facts the classifier reads are selected — the last-App veto is answered by
- * the stamp changing no row while these two are clear.
+ * The zero-change classification shared by the delete and disable guards, read
+ * as the batch's LAST statement: the liveness and official-default facts a
+ * refusal is made of, taken inside the transaction that refused, so no later
+ * write can rewrite the reason. Only the facts the classifier reads are
+ * selected — the last-App veto is answered by the stamp changing no row while
+ * these two are clear.
  */
 const DELETE_APP_FACTS_SQL = `
   SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
@@ -2440,6 +2457,17 @@ const DELETE_APP_FACTS_SQL = `
 export type AppDeleteOutcome =
   | { outcome: "deleted" }
   | { outcome: "last_app" }
+  | { outcome: "official_default_app" }
+  | { outcome: "not_found" };
+
+/**
+ * The status transition's outcome. Refusals are VALUES like the delete's: the
+ * route maps them to frozen status/body pairs. Disabling the App that is the
+ * official workspace's stored default is refused — it would silently remove
+ * the platform App every Free workspace reviews through.
+ */
+export type AppStatusOutcome =
+  | { outcome: "ok" }
   | { outcome: "official_default_app" }
   | { outcome: "not_found" };
 
@@ -2937,6 +2965,7 @@ export type DefaultAppOutcome =
   | { outcome: "app_not_visible" }
   | { outcome: "official_app_not_shared" }
   | { outcome: "official_app_not_owned" }
+  | { outcome: "official_app_disabled" }
   | { outcome: "app_row_missing_after_write" }
   | { outcome: "workspace_not_found" };
 
@@ -2998,14 +3027,17 @@ const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
 /**
  * Everything the write decides on, in one statement: workspace liveness (no
  * row = gone), the plan gate, visible-set membership, and the official
- * workspace's two requirements — the App is `shared` AND owned by that
- * workspace (an installed-only App can never become the platform App). The
- * same statement classifies a zero-change result inside the batch.
+ * workspace's requirements — the App is `shared`, owned by that workspace (an
+ * installed-only App can never become the platform App) and `active`, each a
+ * separate fact so the refusal names the one the operator must fix. The same
+ * statement classifies a zero-change result inside the batch.
  */
 const DEFAULT_APP_WRITE_FACTS_SQL = `
   SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
          EXISTS (SELECT 1 FROM github_apps a
                   WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared,
+         EXISTS (SELECT 1 FROM github_apps a
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.status = 'active') AS app_active,
          EXISTS (SELECT 1 FROM app_workspaces ao
                   WHERE ao.app_id = ?2 AND ao.workspace_id = w.id) AS app_owned,
          ${visibleAppConditionSql("?2")} AS visible,
@@ -3020,7 +3052,8 @@ const SET_DEFAULT_APP_SQL = `
      AND ${visibleAppConditionSql("?2")}
      AND (NOT ${officialWorkspaceConditionSql("?1")}
           OR (EXISTS (SELECT 1 FROM github_apps a
-                       WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared')
+                       WHERE a.id = ?2 AND a.deleted_at IS NULL
+                         AND a.scope = 'shared' AND a.status = 'active')
               AND EXISTS (SELECT 1 FROM app_workspaces ao
                            WHERE ao.app_id = ?2 AND ao.workspace_id = ?1)))`;
 
@@ -3201,7 +3234,14 @@ export async function setDefaultApp(
 ): Promise<DefaultAppOutcome> {
   const { workspaceId, appId, mode } = input;
   const selfHosted = mode === "self-hosted" ? 1 : 0;
-  type WriteFacts = { official: number; app_shared: number; app_owned: number; visible: number; plan_open: number };
+  type WriteFacts = {
+    official: number;
+    app_shared: number;
+    app_active: number;
+    app_owned: number;
+    visible: number;
+    plan_open: number;
+  };
   const factsStatement = () =>
     db.prepare(DEFAULT_APP_WRITE_FACTS_SQL).bind(workspaceId, appId, selfHosted);
 
@@ -3211,6 +3251,7 @@ export async function setDefaultApp(
   if (facts.visible !== 1) return { outcome: "app_not_visible" };
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
   if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
+  if (facts.official === 1 && facts.app_active !== 1) return { outcome: "official_app_disabled" };
 
   const [write, payload, platform, trailing] = await db.batch([
     db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
@@ -3241,6 +3282,9 @@ export async function setDefaultApp(
   }
   if (refusal.official === 1 && refusal.app_owned !== 1) {
     return { outcome: "official_app_not_owned" };
+  }
+  if (refusal.official === 1 && refusal.app_active !== 1) {
+    return { outcome: "official_app_disabled" };
   }
   // Every guard the UPDATE states held in the same transaction, so the write
   // must have landed. Reaching here means the statement and this classifier
