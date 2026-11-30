@@ -1628,6 +1628,7 @@ export const en = {
       officialCurrent: "Current:",
       officialNone: "Not specified",
       officialSelectLabel: "Workspace",
+      officialSelectPlaceholder: "Select a workspace",
       officialSelectAria: "Official workspace",
       officialSave: "Save",
       officialClear: "Clear",

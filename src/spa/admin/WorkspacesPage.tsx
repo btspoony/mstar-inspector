@@ -77,7 +77,8 @@ function OfficialWorkspaceCard({
 
   const current = state.status === "ready" ? state.data.officialWorkspaceId : null;
   const currentName = current === null ? null : (workspaces.find((row) => row.id === current)?.name ?? current);
-  const selection = draft ?? current ?? workspaces[0]?.id ?? "";
+  // No designation stays unselected; nothing is written until the operator picks.
+  const selection = draft ?? current;
 
   async function commit(workspaceId: string | null): Promise<void> {
     setBusy(true);
@@ -143,6 +144,7 @@ function OfficialWorkspaceCard({
                 className="mt-4 flex flex-wrap items-end gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
+                  if (selection === null) return;
                   void commit(selection);
                 }}
               >
@@ -150,14 +152,18 @@ function OfficialWorkspaceCard({
                   <label className="text-sm font-medium" htmlFor="official-workspace">
                     {t(locale, "admin.workspaces.officialSelectLabel")}
                   </label>
-                  <Select value={selection} disabled={busy} onValueChange={setDraft}>
+                  <Select
+                    value={selection ?? ""}
+                    disabled={busy}
+                    onValueChange={setDraft}
+                  >
                     <SelectTrigger
                       id="official-workspace"
                       size="sm"
                       className="w-64"
                       aria-label={t(locale, "admin.workspaces.officialSelectAria")}
                     >
-                      <SelectValue />
+                      <SelectValue placeholder={t(locale, "admin.workspaces.officialSelectPlaceholder")} />
                     </SelectTrigger>
                     <SelectContent>
                       {workspaces.map((row) => (
@@ -168,7 +174,7 @@ function OfficialWorkspaceCard({
                     </SelectContent>
                   </Select>
                 </div>
-                <Button type="submit" disabled={busy || selection === current}>
+                <Button type="submit" disabled={busy || draft === null || draft === current}>
                   {t(locale, "admin.workspaces.officialSave")}
                 </Button>
                 <Button

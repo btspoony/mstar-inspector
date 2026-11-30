@@ -1521,6 +1521,7 @@ export const zhCN: Dictionary = {
       officialCurrent: "当前：",
       officialNone: "未指定",
       officialSelectLabel: "工作区",
+      officialSelectPlaceholder: "选择一个工作区",
       officialSelectAria: "官方工作区",
       officialSave: "保存",
       officialClear: "清除",

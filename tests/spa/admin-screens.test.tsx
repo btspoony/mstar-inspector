@@ -1893,6 +1893,18 @@ describe("Workspaces screen — official workspace card", () => {
     await surface.close();
   });
 
+  test("no designation paints no selection and withholds Save until the selector changes", async () => {
+    const surface = await page("ok", null);
+    const trigger = surface.container.querySelector("#official-workspace");
+    expect(trigger?.hasAttribute("data-placeholder")).toBe(true);
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
+
+    await surface.openSelect(trigger);
+    await surface.pickOption("Guild");
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.close();
+  });
+
   test("no designation reads as the empty state and withholds Clear", async () => {
     const surface = await page("ok", null);
     expect(
