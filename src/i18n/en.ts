@@ -1243,9 +1243,11 @@ export const en = {
     claimProbeUnavailable:
       "GitHub did not answer for the repositories of this installation in time, so nothing is shown and nothing is claimed. Reload the setup link to try again.",
     claimProbeRetry: "Try again",
+    claimProbeTooLarge:
+      "This installation has too many repositories to check in advance, so no repository list is shown here. Claiming will take only the repositories you administer; the rest stay with their workspaces.",
     claimResultHeading: "Repositories claimed by {workspace}",
     claimResultClaimed: "Currently claimed by {workspace}",
-    claimResultSkipped: "Already claimed by another workspace",
+    claimResultSkipped: "Some repositories in this installation are already claimed by other workspaces.",
     claimResultNone: "{workspace} currently claims no repository of this installation.",
     claimFullyClaimedTitle: "Installation already claimed",
     claimFullyClaimed:

@@ -1153,9 +1153,11 @@ export const zhCN: Dictionary = {
     claimProbeUnavailableTitle: "无法确认你的 admin 仓库",
     claimProbeUnavailable: "GitHub 未能及时回答此安装的仓库信息，因此没有显示任何仓库，也没有开始认领。请重新打开 setup 链接再试。",
     claimProbeRetry: "重试",
+    claimProbeTooLarge:
+      "此安装的仓库过多，无法提前逐个检查，因此此处不显示仓库列表。认领只会取走你具有 admin 权限的仓库，其余仍归各工作区所有。",
     claimResultHeading: "{workspace} 已认领的仓库",
     claimResultClaimed: "当前由 {workspace} 认领",
-    claimResultSkipped: "已被其他工作区认领",
+    claimResultSkipped: "此安装中已有部分仓库被其他工作区认领。",
     claimResultNone: "{workspace} 当前未认领此安装的任何仓库。",
     claimFullyClaimedTitle: "此安装已被认领",
     claimFullyClaimed: "此安装已整体归属 {workspace}。其仓库都属于该工作区，此处没有可认领的内容。",

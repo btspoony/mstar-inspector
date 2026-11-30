@@ -5602,16 +5602,17 @@ ${[hint, link].filter((block) => block !== "").join("\n")}`,
 
 /**
  * The chosen workspace's CURRENT claim state for one installation — not a
- * per-visit delta. It reads what the installation now holds: the repositories
- * this workspace claims, and the ones another workspace already claims, which
- * this page names by repository only. The other workspace's name is never
- * disclosed here: a skipped row says "already claimed", nothing more.
+ * per-visit delta. It lists the repositories THIS workspace claims and, when
+ * another workspace holds some of the installation's repositories, one line
+ * saying so. Neither the other repositories' names nor their number is
+ * disclosed: another workspace's claim state is not this caller's information.
  */
 function claimResultPage(input: {
   locale: Locale;
   workspaceName: string;
   claimed: Array<{ owner: string; name: string }>;
-  skipped: Array<{ owner: string; name: string }>;
+  /** Whether any claim of this installation belongs to another workspace. */
+  skippedByOthers: boolean;
   appHref: string;
 }): string {
   const heading = t(input.locale, "settings.claimResultHeading", {
@@ -5624,13 +5625,11 @@ function claimResultPage(input: {
           t(input.locale, "settings.claimResultClaimed", { workspace: input.workspaceName }),
         )}</p>
 ${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}`;
-  const skippedBlock =
-    input.skipped.length === 0
-      ? ""
-      : `    <p class="note">${escapeHtml(t(input.locale, "settings.claimResultSkipped"))}</p>
-${repositoryListHtml(
-  input.skipped.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "),
-)}`;
+  // One sentence, no repositories and no count: which other repositories are
+  // taken, and by whom, stays with their owners.
+  const skippedBlock = input.skippedByOthers
+    ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimResultSkipped"))}</p>`
+    : "";
   const noneBlock =
     input.claimed.length === 0
       ? `    <p class="note">${escapeHtml(
@@ -5660,8 +5659,11 @@ ${repositoryListHtml(
  * parameter.
  *
  * `repositories` is the App-with-secret face's list: exactly the repositories
- * that will be claimed, because the caller administers each of them. An
- * unconfirmed probe never reaches this page — it answers its own retry notice.
+ * that will be claimed, because the caller administers each of them. `null`
+ * covers both Apps without a stored secret (the installation-wide org-admin
+ * face) and an installation too large to pre-check — `unprobed` tells those
+ * apart, because the second still offers the workspace form and explains that
+ * submission claims only the repositories the user administers.
  */
 function setupConfirmPage(input: {
   user: { login: string; name?: string };
@@ -5675,10 +5677,12 @@ function setupConfirmPage(input: {
   preselected: string | null;
   intentToken: string;
   /**
-   * The repositories this caller will claim — `null` for an App without a
-   * stored secret, whose face is installation-wide and lists nothing.
+   * The repositories this caller will claim, or `null` when none can be listed
+   * (see `unprobed`).
    */
   repositories: InstallationRepository[] | null;
+  /** The installation is too large to pre-check: explain, list nothing, offer the form anyway. */
+  unprobed: boolean;
   locale: Locale;
 }): string {
   const forms = input.candidates
@@ -5700,13 +5704,15 @@ function setupConfirmPage(input: {
   const title = t(input.locale, "settings.claimPendingHeading");
   const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
   const repositories =
-    input.repositories === null
-      ? ""
-      : `    <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
+    input.repositories !== null
+      ? `    <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
     <p class="status">${escapeHtml(t(input.locale, "settings.claimRepoWillClaim"))}</p>
 ${repositoryListHtml(
   input.repositories.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}
-    <p class="note">${escapeHtml(t(input.locale, "settings.claimRepoNote"))}</p>`;
+    <p class="note">${escapeHtml(t(input.locale, "settings.claimRepoNote"))}</p>`
+      : input.unprobed
+        ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimProbeTooLarge"))}</p>`
+        : "";
   return setupDocument(
     title,
     [
@@ -5864,9 +5870,15 @@ async function installationRepoListing(
  * OAuth starts.
  *
  * `complete` is the answer's honesty flag, and it is never optimistic: `false`
- * means the repository cap, an `"unknown"` probe, or the budget ran out. A
- * partial verdict is NOT downgraded to "here are the admins so far" — the
- * caller must retry rather than claim a subset it cannot vouch for.
+ * means an `"unknown"` probe or the budget ran out, and a partial verdict is
+ * NOT downgraded to "here are the admins so far" — the caller must retry rather
+ * than claim a subset it cannot vouch for.
+ *
+ * `tooLarge` is the separate refusal for an installation above
+ * `ADMIN_PROBE_MAX_REPOS`: nothing was probed because nothing can be, and the
+ * caller answers an explanation face that still starts the claim (the callback
+ * re-checks every repository's admin bit with the user token). It is not a
+ * budget failure, so it must never read as "try again in a moment".
  *
  * Every request is bounded by what the deadline leaves (`AbortSignal.timeout`
  * inside `probeRepoAdmin`), which is checked before AND after each await, so a
@@ -5874,12 +5886,14 @@ async function installationRepoListing(
  * `ADMIN_PROBE_CONCURRENCY` are in flight; above `ADMIN_PROBE_MAX_REPOS` the
  * walk is skipped entirely.
  */
-async function adminRepoProbe(
+export async function adminRepoProbe(
   installationToken: string,
   login: string,
   repositories: InstallationRepository[],
-): Promise<{ admin: InstallationRepository[]; complete: boolean }> {
-  if (repositories.length > ADMIN_PROBE_MAX_REPOS) return { admin: [], complete: false };
+): Promise<{ admin: InstallationRepository[]; complete: boolean; tooLarge: boolean }> {
+  if (repositories.length > ADMIN_PROBE_MAX_REPOS) {
+    return { admin: [], complete: false, tooLarge: true };
+  }
   const deadline = Date.now() + ADMIN_PROBE_BUDGET_MS;
   const administered = new Set<number>();
   let complete = true;
@@ -5921,6 +5935,7 @@ async function adminRepoProbe(
       ? repositories.filter((repository) => administered.has(repository.repo_id))
       : [],
     complete,
+    tooLarge: false,
   };
 }
 
@@ -6022,42 +6037,52 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   // per-repository admin bit. An App without a stored secret has no way to
   // authorize per repository, so it keeps the installation-wide org-admin face.
   let repositories: InstallationRepository[] | null = null;
+  // An installation beyond the probe cap is still claimable: the page explains
+  // that it is too large to pre-check and keeps the workspace form, so the
+  // App-user authorization starts and the callback claims the admin subset.
+  let unprobed = false;
   if (app.client_secret_enc !== null) {
     const listing = await installationRepoListing(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
     const probed =
       listing === null
-        ? { admin: [] as InstallationRepository[], complete: false }
+        ? { admin: [] as InstallationRepository[], complete: false, tooLarge: false }
         : await adminRepoProbe(listing.token, session.login, listing.repositories);
-    if (!probed.complete) {
-      // An unconfirmed verdict never becomes a list: showing the installation's
-      // repositories here would promise claims the callback cannot deliver.
-      c.header("Cache-Control", "private, no-store");
-      return c.html(
-        claimNoticePage({
-          titleKey: "settings.claimProbeUnavailableTitle",
-          messageKey: "settings.claimProbeUnavailable",
-          locale,
-          link: { href: setupPath, label: t(locale, "settings.claimProbeRetry") },
-        }),
-      );
+    if (probed.tooLarge) {
+      // Too large to pre-check, still claimable: the page explains and keeps the
+      // workspace form, so submission starts the App-user authorization.
+      unprobed = true;
+    } else {
+      if (!probed.complete) {
+        // An unconfirmed verdict never becomes a list: showing the installation's
+        // repositories here would promise claims the callback cannot deliver.
+        c.header("Cache-Control", "private, no-store");
+        return c.html(
+          claimNoticePage({
+            titleKey: "settings.claimProbeUnavailableTitle",
+            messageKey: "settings.claimProbeUnavailable",
+            locale,
+            link: { href: setupPath, label: t(locale, "settings.claimProbeRetry") },
+          }),
+        );
+      }
+      if (probed.admin.length === 0) {
+        c.header("Cache-Control", "private, no-store");
+        return c.html(
+          claimNoticePage({
+            titleKey: "settings.claimNoAdminTitle",
+            messageKey: "settings.claimNoAdmin",
+            params: {
+              account:
+                accountLogin ??
+                t(locale, "settings.installPendingUnknownAccount", { id: String(installationId) }),
+            },
+            locale,
+          }),
+        );
+      }
+      // A complete probe lists exactly the repositories this caller will claim.
+      repositories = probed.admin;
     }
-    if (probed.admin.length === 0) {
-      c.header("Cache-Control", "private, no-store");
-      return c.html(
-        claimNoticePage({
-          titleKey: "settings.claimNoAdminTitle",
-          messageKey: "settings.claimNoAdmin",
-          params: {
-            account:
-              accountLogin ??
-              t(locale, "settings.installPendingUnknownAccount", { id: String(installationId) }),
-          },
-          locale,
-        }),
-      );
-    }
-    // A complete probe lists exactly the repositories this caller will claim.
-    repositories = probed.admin;
   }
 
   // A second tab or a reload must not silently invalidate the first page's
@@ -6096,6 +6121,7 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
       preselected: preselected ?? null,
       intentToken,
       repositories,
+      unprobed,
       locale,
     }),
   );
@@ -6259,11 +6285,9 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
   const claimed = claims
     .filter((claim) => claim.workspaceId === chosen.id)
     .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
-  // A skipped row names the repository only: which OTHER workspace holds it is
-  // not this caller's information.
-  const skipped = claims
-    .filter((claim) => claim.workspaceId !== chosen.id)
-    .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
+  // Another workspace's claims are reported as a bare fact: their repositories,
+  // names and count are not this caller's information.
+  const skippedByOthers = claims.some((claim) => claim.workspaceId !== chosen.id);
 
   c.header("Cache-Control", "private, no-store");
   return c.html(
@@ -6271,7 +6295,7 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
       locale,
       workspaceName: chosen.name,
       claimed,
-      skipped,
+      skippedByOthers,
       appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps/${app.github_app_id}`,
     }),
   );

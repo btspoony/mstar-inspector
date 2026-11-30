@@ -24,6 +24,8 @@ import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { t } from "../../src/i18n";
 import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
+import { adminRepoProbe } from "../../src/dashboard/index";
+import { probeRepoAdmin } from "../../src/dashboard/github-app-metadata";
 import type { Env } from "../../src/worker/env";
 
 const SESSION_SECRET = ["test", "setup", "route", "session", "secret", "32"].join("-");
@@ -1273,7 +1275,10 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(written(db)).toBe(before);
   });
 
-  test("above the repository cap the probe is skipped and the retry notice answers", async () => {
+  test("above the repository cap the page explains, lists nothing, and still starts the claim", async () => {
+    // 201 repositories: beyond ADMIN_PROBE_MAX_REPOS, so nothing is probed — yet
+    // the installation stays claimable, because the callback re-checks each
+    // repository's admin bit with the user token.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     const many = Array.from({ length: 201 }, (_, index) => ({
       id: 8000 + index,
@@ -1281,20 +1286,57 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
       name: `repo-${index}`,
     }));
     const github = stubRepos({ listing: many });
+    const before = written(db);
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    // The explanation, and no repository name at all.
+    expect(html).toContain(t("en", "settings.claimProbeTooLarge"));
     expect(html).not.toContain("acme/repo-0");
+    expect(html).not.toContain("acme/repo-200");
+    expect(html).not.toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    // The workspace form is still there: one per candidate.
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
     // Skipped entirely: not one permission read was made.
     expect(github.calls.some((url) => url.includes("/permission"))).toBe(false);
+    // And a GET is still not a claim.
+    expect(written(db)).toBe(before);
+
+    // Submitting the offered form starts the App-user authorization.
+    const form = await formOf(db, "alice", SECOND);
+    expect(form.workspaces).toEqual([OWNER, SECOND]);
+    const started = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
+    const location = new URL(started.headers.get("Location") ?? "");
+    expect(location.searchParams.get("client_id")).toBe(APP_CLIENT_ID);
+    expect(location.searchParams.get("redirect_uri")).toBe(
+      "https://worker.local/dashboard/oauth/app-callback",
+    );
+    expect(started.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(true);
   });
 
   test("a probe that outlives the budget answers the retry notice, not a partial list", async () => {
-    // Every permission read hangs past the 5s budget. The page must stop waiting
-    // and report that admin repositories could not be confirmed.
+    // The installation has more repositories than ADMIN_PROBE_CONCURRENCY, and
+    // every permission read hangs until its own signal aborts. The probe must
+    // stop at the budget: no list, no form, and no request beyond the 8 in flight.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     const calls: string[] = [];
+    const signals: AbortSignal[] = [];
+    // Record what each request was told to wait for: the budget must reach
+    // `AbortSignal.timeout` as a real, bounded number.
+    const requested: number[] = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = (ms: number) => {
+      // Each entry lines up with the fetch that follows it; the setup phase's own
+      // two fetches (token mint, listing) come first and are skipped below.
+      requested.push(ms);
+      return realTimeout(ms);
+    };
+    const repositories = Array.from({ length: 12 }, (_, index) => ({
+      id: 7000 + index,
+      name: `repo-${index}`,
+      owner: "acme",
+    }));
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input);
       calls.push(url);
@@ -1302,12 +1344,20 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
         new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
       if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "installation-token" }, 201);
       if (url.startsWith("https://api.github.com/installation/repositories")) {
-        return json({ repositories: [{ id: 7001, name: "alpha", owner: { login: "acme" } }] });
+        // GitHub's own row shape: the owner is an object, the identity is `id`.
+        return json({
+          repositories: repositories.map((repo) => ({
+            id: repo.id,
+            name: repo.name,
+            owner: { login: repo.owner },
+          })),
+        });
       }
       if (url.includes("/permission")) {
-        // Hang until the caller's own AbortSignal fires, then fail: a probe that
-        // ignored the caller's budget could never be answered by this stub.
+        // Hang until the caller's own AbortSignal fires: a probe that ignored the
+        // budget would hang here forever.
         const signal = init?.signal ?? null;
+        if (signal !== null) signals.push(signal);
         await new Promise<void>((resolve) => {
           if (signal === null) return resolve();
           signal.addEventListener("abort", () => resolve());
@@ -1320,16 +1370,82 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     const startedAt = Date.now();
     const res = await call(db, setupPath(), "alice");
     const elapsed = Date.now() - startedAt;
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = realTimeout;
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
-    expect(html).not.toContain("acme/alpha");
+    expect(html).not.toContain("acme/repo-0");
     expect(html).not.toContain('name="workspace"');
-    // The budget bounded the wait: the request was made, aborted by the
-    // remaining budget, and the page answered without a list.
-    expect(calls.some((url) => url.includes("/permission"))).toBe(true);
+    // Every request carried a real timeout, none above the per-fetch ceiling.
+    const probeTimeouts = requested.slice(-8);
+    expect(probeTimeouts).toHaveLength(8);
+    for (const ms of probeTimeouts) {
+      expect(ms).toBeGreaterThan(0);
+      expect(ms).toBeLessThanOrEqual(5_000);
+    }
+    // 8 in flight, never a 9th: the budget closed before the first batch finished.
+    const probes = calls.filter((url) => url.includes("/permission"));
+    expect(probes).toHaveLength(8);
+    expect(probes.length).toBeLessThan(9);
+    // The signals the probe handed to fetch really aborted (the budget cancelled
+    // them), not merely that the page gave up waiting.
+    expect(signals.length).toBe(8);
+    expect(signals.filter((signal) => signal.aborted).length).toBeGreaterThan(0);
+    // A 5s budget, measured against a hang: well inside 7s.
     expect(elapsed).toBeGreaterThanOrEqual(4_500);
-    expect(elapsed).toBeLessThan(9_000);
+    expect(elapsed).toBeLessThan(7_000);
+  }, 20_000);
+
+  test("later probes are handed the budget's remainder, not the per-fetch ceiling", async () => {
+    // Twelve slow-but-resolving reads at concurrency 8: the second wave starts
+    // with ~2s of the 5s budget spent, so what it is handed is visibly smaller
+    // than the 5s ceiling — which only a passed-through remainder produces.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const requested: number[] = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = (ms: number) => {
+      requested.push(ms);
+      return realTimeout(ms);
+    };
+    const repositories = Array.from({ length: 12 }, (_, index) => ({
+      id: 7000 + index,
+      name: `repo-${index}`,
+      owner: "acme",
+    }));
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "installation-token" }, 201);
+      if (url.startsWith("https://api.github.com/installation/repositories")) {
+        return json({
+          repositories: repositories.map((repo) => ({
+            id: repo.id,
+            name: repo.name,
+            owner: { login: repo.owner },
+          })),
+        });
+      }
+      if (url.includes("/permission")) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        return json({ permission: "read" });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const res = await call(db, setupPath(), "alice");
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = realTimeout;
+    expect(res.status).toBe(200);
+    // Twelve reads, none admin: the no-admin notice, not a retry.
+    expect(await res.text()).toContain(t("en", "settings.claimNoAdminTitle"));
+
+    // Two fetches precede the probes (token mint, listing): the probes follow.
+    const probeTimeouts = requested.slice(2);
+    expect(probeTimeouts).toHaveLength(12);
+    expect(probeTimeouts[0]).toBeGreaterThan(4_900);
+    // A later wave sees the budget already spent down.
+    expect(Math.min(...probeTimeouts)).toBeLessThan(4_400);
+    expect(Math.max(...probeTimeouts)).toBeLessThanOrEqual(5_000);
   }, 20_000);
 
   test("an unusable installation listing answers the retry notice too", async () => {
@@ -1436,7 +1552,7 @@ describe("GET /setup/{appId}/result", () => {
       .run(APP, installationId, repoId, workspaceId, name);
   }
 
-  test("shows the workspace's current claims and names skipped repositories without their owner", async () => {
+  test("shows only the workspace's claims, plus one line that others exist", async () => {
     const db = await world({ scope: "shared", second: true, boundTo: null, clientSecret: true });
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7002, "beta", SECOND);
@@ -1451,9 +1567,13 @@ describe("GET /setup/{appId}/result", () => {
     expect(html).toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
     expect(html).toContain("acme/alpha");
     expect(html).toContain(t("en", "settings.claimResultSkipped"));
-    // A skipped row names the repository only — never the other workspace.
-    expect(html).toContain("acme/beta");
+    // Another workspace's repository is never named, and the sentence carries no
+    // count: it is the bare fact that some repositories are already claimed.
+    expect(html).not.toContain("acme/beta");
     expect(html).not.toContain("Second workspace");
+    const skippedNotice = t("en", "settings.claimResultSkipped");
+    expect(skippedNotice).not.toMatch(/\d/);
+    expect(html).toContain(skippedNotice);
     // The App detail is reachable from the page.
     expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
     // Reads only.
@@ -1476,16 +1596,17 @@ describe("GET /setup/{appId}/result", () => {
     }
   });
 
-  test("nothing claimed: says so without naming another workspace", async () => {
+  test("nothing claimed: says so without naming the repositories or the owner", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     seedClaim(db, 7001, "alpha", SECOND);
     const res = await call(db, resultPath(OWNER), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
-    expect(html).toContain("acme/alpha");
-    expect(html).toContain(t("en", "settings.claimResultSkipped"));
+    // The other workspace's repository and name stay out of the page.
+    expect(html).not.toContain("acme/alpha");
     expect(html).not.toContain("Second workspace");
+    expect(html).toContain(t("en", "settings.claimResultSkipped"));
     expect(html).not.toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
   });
 
@@ -1542,5 +1663,122 @@ describe("GET /setup/{appId}/result", () => {
     const html = await res.text();
     expect(html).toContain("acme/alpha");
     expect(html).not.toContain("acme/elsewhere");
+  });
+});
+
+/**
+ * The probe's own request bound. `adminRepoProbe` hands each fetch what the
+ * budget leaves; this checks that the remaining budget really reaches
+ * `AbortSignal.timeout` and is clamped to the module's per-fetch ceiling, so
+ * deleting the clamp (or dropping the argument) fails here rather than only
+ * showing up as a slow page.
+ */
+describe("adminRepoProbe", () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  afterEach(() => {
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = realTimeout;
+    globalThis.fetch = originalFetch;
+  });
+
+  test("an exhausted budget answers no admin list at all, never a partial one", async () => {
+    const repositories = Array.from({ length: 12 }, (_, index) => ({
+      repo_id: 9000 + index,
+      name: `repo-${index}`,
+      owner: "acme",
+    }));
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (!url.includes("/permission")) throw new Error(`unexpected fetch: ${url}`);
+      // `repo-0` answers admin at once; every other read hangs until its signal
+      // aborts. The verdict cannot vouch for the rest, so nothing may be listed.
+      if (url.includes("/repo-0/")) return json({ permission: "admin" });
+      const signal = init?.signal ?? null;
+      await new Promise<void>((resolve) => {
+        if (signal === null) return resolve();
+        signal.addEventListener("abort", () => resolve());
+      });
+      return json({ message: "timeout" }, 500);
+    }) as unknown as typeof fetch;
+
+    const startedAt = Date.now();
+    expect(await adminRepoProbe("tok", "alice", repositories)).toEqual({
+      admin: [],
+      complete: false,
+      tooLarge: false,
+    });
+    // The walk stopped at the budget rather than the 12th repository.
+    expect(Date.now() - startedAt).toBeLessThan(7_000);
+  }, 20_000);
+
+  test("above the cap answers tooLarge without probing anything", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      calls.push(String(input));
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    const repositories = Array.from({ length: 201 }, (_, index) => ({
+      repo_id: 9500 + index,
+      name: `repo-${index}`,
+      owner: "acme",
+    }));
+    expect(await adminRepoProbe("tok", "alice", repositories)).toEqual({
+      admin: [],
+      complete: false,
+      tooLarge: true,
+    });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("probeRepoAdmin's timeout", () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  afterEach(() => {
+    (AbortSignal as { timeout: typeof realTimeout }).timeout = realTimeout;
+    globalThis.fetch = originalFetch;
+  });
+
+  test("the caller's remaining budget reaches AbortSignal.timeout, clamped to the ceiling", async () => {
+    const requested: number[] = [];
+    // A 1ms timeout: the fetch below hangs, so every call returns "unknown" at
+    // once instead of waiting out the real budget.
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = (ms: number) => {
+      requested.push(ms);
+      return realTimeout(1);
+    };
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const signal = init?.signal ?? null;
+      await new Promise<void>((resolve) => {
+        if (signal === null) return resolve();
+        if (signal.aborted) return resolve();
+        signal.addEventListener("abort", () => resolve());
+      });
+      return new Response(JSON.stringify({ message: "timeout" }), { status: 500 });
+    }) as unknown as typeof fetch;
+
+    // Under the ceiling: passed through untouched.
+    expect(await probeRepoAdmin("tok", "acme", "alpha", "alice", 1_500)).toBe("unknown");
+    // Above it: clamped to the 5s per-fetch ceiling.
+    expect(await probeRepoAdmin("tok", "acme", "beta", "alice", 60_000)).toBe("unknown");
+    // No argument: the ceiling itself.
+    expect(await probeRepoAdmin("tok", "acme", "gamma", "alice")).toBe("unknown");
+
+    expect(requested).toEqual([1_500, 5_000, 5_000]);
+  });
+
+  test("a spent budget aborts immediately instead of waiting the default", async () => {
+    const requested: number[] = [];
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = (ms: number) => {
+      requested.push(ms);
+      return realTimeout(ms);
+    };
+    const startedAt = Date.now();
+    // Zero and negative budgets clamp to the smallest timeout rather than 0
+    // (which would throw) or the 5s default.
+    expect(await probeRepoAdmin("tok", "acme", "alpha", "alice", 0)).toBe("unknown");
+    expect(await probeRepoAdmin("tok", "acme", "beta", "alice", -10)).toBe("unknown");
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(requested).toEqual([1, 1]);
   });
 });
