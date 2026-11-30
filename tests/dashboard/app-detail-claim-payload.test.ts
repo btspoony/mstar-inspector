@@ -107,6 +107,81 @@ describe("F-001 — the roster names a foreign claim, the walker never touches i
   const MINE = 7201;
   const THEIRS = 7202;
 
+  test("a claim-only workspace reaches the App detail and its roster lists the installation", async () => {
+    // A workspace holding ONLY a repo claim (no binding, no ownership, no
+    // retained target) can open the App detail: the scoped read answers, and
+    // `installations[]` names the installation its claim reaches — the
+    // add-repository dialog's installation step rides this payload.
+    const db = await world();
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES ('ws-claims-only', 'ws-claims-only', 'ws-claims-only', 'x', datetime('now'))")
+      .run();
+    seedWorkspaceMember(db, "ws-claims-only", "claimant", "owner");
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES ('inst-claims-only', ?, 7301, 'acme', '2026-01-01 00:00:00.000', NULL)`,
+      )
+      .run(APP_ROW);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 7301, 61, 'ws-claims-only', 'acme', 'repo-61', ?, datetime('now'))`,
+      )
+      .run(APP_ROW, seedWorkspaceMember(db, "ws-claims-only", "claimant", "owner"));
+
+    const res = await worker.fetch(
+      new Request(`https://worker.local/dashboard/ws-claims-only/api/apps/${GITHUB_APP_ID}`, {
+        headers: {
+          Accept: "application/json",
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("claimant", null, SESSION_SECRET)}`,
+        },
+      }),
+      makeEnv(db),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { installations: Array<Record<string, unknown>> };
+    expect(body.installations.map((row) => row.installation_id)).toEqual([7301]);
+  });
+
+  test("the roster names an OAuth-first claim before any webhook row exists", async () => {
+    // The claim batch writes the claim before the App's webhook ever inserts
+    // `github_app_installations` — the roster still lists the installation
+    // (bare identity, no account/seen facts yet), so the add-repository
+    // dialog enables while the walk mints through the App JWT.
+    const db = await world();
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES ('ws-claims-early', 'ws-claims-early', 'ws-claims-early', 'x', datetime('now'))")
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 7402, 71, 'ws-claims-early', 'acme', 'repo-71', ?, datetime('now'))`,
+      )
+      .run(APP_ROW, seedWorkspaceMember(db, "ws-claims-early", "early-claimant", "owner"));
+
+    const res = await worker.fetch(
+      new Request(`https://worker.local/dashboard/ws-claims-early/api/apps/${GITHUB_APP_ID}`, {
+        headers: {
+          Accept: "application/json",
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("early-claimant", null, SESSION_SECRET)}`,
+        },
+      }),
+      makeEnv(db),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { installations: Array<Record<string, unknown>> };
+    expect(body.installations).toHaveLength(1);
+    expect(body.installations[0]).toEqual({
+      installation_id: 7402,
+      account_login: null,
+      seen_at: null,
+      bound_workspace_name: null,
+    });
+  });
+
   /** A shared App of `default`: one installation claimed here, one claimed away. */
   async function sharedWorld(origin = "https://worker.local"): Promise<TestD1> {
     const db = createMigratedTestD1();

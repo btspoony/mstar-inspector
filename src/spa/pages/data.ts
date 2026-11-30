@@ -651,7 +651,8 @@ export type BoundInstallation = {
 export type PendingInstallation = {
   installation_id: number;
   account_login: string | null;
-  seen_at: string;
+  /** Null for a claim-only roster row the App's webhook has never reported. */
+  seen_at: string | null;
 };
 /**
  * A pending installation plus the server's own answer to "may THIS caller bind
@@ -730,7 +731,9 @@ function isPendingInstallationList(value: unknown): value is PendingInstallation
         Number.isSafeInteger(row.installation_id) &&
         row.installation_id > 0 &&
         isNullableString(row.account_login) &&
-        typeof row.seen_at === "string",
+        // A claim-only roster row has never been seen by a webhook: its
+        // `seen_at` is null, and the UI renders `common.time.never` for it.
+        isNullableString(row.seen_at ?? null),
     )
   );
 }
@@ -2237,6 +2240,8 @@ export function parseTargetCreate(body: string): {
   created: CreatedTarget[];
   duplicates: InstallationRepositoryOption[];
   refused: InstallationRepositoryOption[];
+  /** Repo ids the claim gate named (`target_repo_unclaimed`'s `repo_ids`). */
+  unclaimedRepoIds: number[];
   error: string | null;
 } | null {
   let parsed: unknown;
@@ -2245,9 +2250,11 @@ export function parseTargetCreate(body: string): {
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.created)) return null;
+  if (!isRecord(parsed)) return null;
   const created: CreatedTarget[] = [];
-  for (const value of parsed.created) {
+  // A 404 claim refusal carries no `created` array at all — the body is the
+  // error plus `repo_ids`, and every other slice parses as empty.
+  for (const value of Array.isArray(parsed.created) ? parsed.created : []) {
     if (!isRecord(value)) continue;
     const { target_id, repo_id, repo_owner, repo_name } = value;
     if (
@@ -2275,9 +2282,51 @@ export function parseTargetCreate(body: string): {
     created,
     duplicates: parseRows(parsed.duplicates),
     refused: parseRows(parsed.refused),
+    unclaimedRepoIds: Array.isArray(parsed.repo_ids)
+      ? parsed.repo_ids.filter((value): value is number => typeof value === "number")
+      : [],
     error: typeof parsed.error === "string" ? parsed.error : null,
   };
 }
+
+/**
+ * The claim gate's two refusal shapes, resolved to the dialog copy they
+ * render: `target_repo_unclaimed` (a `404` carrying `repo_ids`, with or
+ * without the partial `created` settlement) and `repository_not_installed` (a
+ * `400` carrying the same `repo_ids` for repositories the App's installations
+ * do not grant). Names come from the refused rows first, then the walked
+ * repository list; unknown ids degrade to `#id`. Any other error is none of
+ * this helper's shapes.
+ */
+export function targetCreateRefusal(
+  parsed: {
+    error: string | null;
+    refused: InstallationRepositoryOption[];
+    unclaimedRepoIds: number[];
+  },
+  nameOf: (repoId: number) => string | null,
+): { key: "unclaimed" | "notInstalled"; names: string } | null {
+  const key =
+    parsed.error === "target_repo_unclaimed"
+      ? "unclaimed"
+      : parsed.error === "repository_not_installed"
+        ? "notInstalled"
+        : null;
+  if (key === null) return null;
+  const names = new Set<string>();
+  if (key === "unclaimed") {
+    // `refused` is the actual gate refusal plus the untouched tail (the
+    // request stops at the first refusal): only the head was ever rejected,
+    // so the notice names it alone and the tail stays selected for a retry.
+    const head = parsed.refused[0];
+    if (head) names.add(`${head.owner}/${head.name}`);
+    for (const repoId of parsed.unclaimedRepoIds) names.add(nameOf(repoId) ?? `#${repoId}`);
+  } else {
+    for (const repoId of parsed.unclaimedRepoIds) names.add(nameOf(repoId) ?? `#${repoId}`);
+  }
+  return { key, names: [...names].join(", ") };
+}
+
 /**
  * `POST /api/workspaces` 201 body — the new workspace's ref plus the page the
  * creator lands on (that workspace's repository overview). The landing is

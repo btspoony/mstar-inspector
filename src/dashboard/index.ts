@@ -5125,7 +5125,9 @@ async function requireTargetManagerJson(
  * reader that walks GitHub needs, so keep it the narrow read: the repository
  * walker mints installation tokens from whatever it returns. Every branch
  * returns claims only (`bound_workspace_id = workspaceId`) except the one case
- * that also owns unclaimed rows.
+ * that also owns unclaimed rows; on EVERY scope the installations holding at
+ * least one of this workspace's repo claims join the set, so a workspace that
+ * holds only repo claims still reaches the installation.
  *
  * - SHARED App → `listInstallationsBoundTo`: this workspace's own claims.
  * - Non-shared App owned by THIS workspace → `listInstallationsClaimedOrUnclaimed`:
@@ -5134,15 +5136,24 @@ async function requireTargetManagerJson(
  *   hold a retained target) → `listInstallationsBoundTo`: this workspace's own
  *   claims only, never the unclaimed rows it would then be able to take.
  */
-function installationsVisibleTo(
+async function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
   workspaceId: string,
-) {
-  if (app.scope === "shared") return apps.listInstallationsBoundTo(app.id, workspaceId);
-  return app.workspace_id === workspaceId
-    ? apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId)
-    : apps.listInstallationsBoundTo(app.id, workspaceId);
+): Promise<Array<{ installation_id: number }>> {
+  const [base, repoClaimed] = await Promise.all([
+    app.scope === "shared"
+      ? apps.listInstallationsBoundTo(app.id, workspaceId)
+      : app.workspace_id === workspaceId
+        ? apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId)
+        : apps.listInstallationsBoundTo(app.id, workspaceId),
+    apps.listRepoClaimInstallations(app.id, workspaceId),
+  ]);
+  const bound = new Set(base.map((row) => row.installation_id));
+  return [
+    ...base,
+    ...repoClaimed.filter((installationId) => !bound.has(installationId)).map((installationId) => ({ installation_id: installationId })),
+  ];
 }
 
 /**
@@ -7220,7 +7231,10 @@ async function walkInstallationRepositories(
   encryptionKey: string | undefined,
 ): Promise<{
   byRepoId: Map<number, InstallationRepository>;
-  installations: number;
+  installations: Array<{ installationId: number; legacy: boolean }>;
+  unclaimedRepoIds: Set<number>;
+  /** The installation that admitted each usable repository — the write-time claim gate's legacy branch is bound to it. */
+  admittedBy: Map<number, number>;
   failures: number;
 } | null> {
   if (!encryptionKey) return null;
@@ -7235,10 +7249,28 @@ async function walkInstallationRepositories(
     logSettingsFailure("installation_repositories_key", app.id, err);
     return null;
   }
-  const installations = await installationsVisibleTo(createReviewBotsStore(db), app, workspaceId);
+  const apps = createReviewBotsStore(db);
+  const installations = await installationsVisibleTo(apps, app, workspaceId);
+  // The App's owner admits every repository of its own App (canUseRepo's
+  // owner branch), so its walk needs no per-repository claim read. A shared
+  // App's owner judges by ownership once an installation is REACHABLE —
+  // discovery stays scoped (bindings and own claims); ownership admits what
+  // was reached.
+  const owner = app.workspace_id === workspaceId;
+  const claimIds = owner ? null : await apps.listWorkspaceRepoClaimIds(app.id, workspaceId);
   const byRepoId = new Map<number, InstallationRepository>();
+  const walked = new Set<number>();
+  const usable = new Set<number>();
+  const admittedBy = new Map<number, number>();
+  const walkedInstallations: Array<{ installationId: number; legacy: boolean }> = [];
   let failures = 0;
   for (const installation of installations) {
+    const binding = await apps.getInstallationBinding(app.id, installation.installation_id);
+    // A retired binding's workspace reads as unclaimed: getInstallationBinding
+    // LEFT JOINs the live workspace, so only a LIVE `bound_workspace_id` is
+    // this workspace's legacy full claim.
+    const legacy = binding !== null && binding.bound_workspace_id === workspaceId;
+    walkedInstallations.push({ installationId: installation.installation_id, legacy });
     const token = await mintInstallationAccessToken(installation.installation_id, jwt);
     if (token === null) {
       failures += 1;
@@ -7251,9 +7283,22 @@ async function walkInstallationRepositories(
     }
     for (const repository of repositories) {
       if (!byRepoId.has(repository.repo_id)) byRepoId.set(repository.repo_id, repository);
+      walked.add(repository.repo_id);
+      if (legacy || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
+        usable.add(repository.repo_id);
+        // Whichever installation admitted the repository last names it for the
+        // write-time gate — every admitting branch holds on its own (a claim
+        // ignores the installation; owner admits the whole App), so any of
+        // them is a sound write-time answer.
+        admittedBy.set(repository.repo_id, installation.installation_id);
+      }
     }
   }
-  return { byRepoId, installations: installations.length, failures };
+  // Usability is a property of the repository (a claim admits it wherever it
+  // lives), so a repo usable through one installation stays usable when the
+  // same id is listed again by another one.
+  const unclaimedRepoIds = new Set([...walked].filter((repoId) => !usable.has(repoId)));
+  return { byRepoId, installations: walkedInstallations, unclaimedRepoIds, admittedBy, failures };
 }
 
 const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Response> => {
@@ -7272,7 +7317,7 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
   );
-  if (walked === null || (walked.installations > 0 && walked.failures === walked.installations)) {
+  if (walked === null || (walked.installations.length > 0 && walked.failures === walked.installations.length)) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
   }
   const liveTargets = await createTargetsStore(member.db).listLiveByBot(app.id);
@@ -7285,12 +7330,16 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     }
   }
   return c.json({
-    repositories: [...walked.byRepoId.values()].map((repository) => ({
-      ...repository,
-      claimed:
-        claimedRepoIds.has(repository.repo_id) ||
-        claimedNames.has(`${repository.owner}/${repository.name}`.toLowerCase()),
-    })),
+    repositories: [...walked.byRepoId.values()]
+      // Unclaimed repositories stay invisible: the dialog never offers a
+      // repository this workspace could not create a target for.
+      .filter((repository) => !walked.unclaimedRepoIds.has(repository.repo_id))
+      .map((repository) => ({
+        ...repository,
+        claimed:
+          claimedRepoIds.has(repository.repo_id) ||
+          claimedNames.has(`${repository.owner}/${repository.name}`.toLowerCase()),
+      })),
     degraded: walked.failures > 0,
   });
 };
@@ -7356,6 +7405,15 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (repoIds.length > 0) {
     return c.json({ error: "repository_not_installed", repo_ids: [...new Set(repoIds)] }, 400);
   }
+  // The walk-level claim check, before any store.create: to a workspace
+  // without a claim fact the repository does not exist (404, like the
+  // unknown-app / unknown-target convention), and the refusal writes zero rows.
+  const unclaimedRepoIds = repositories
+    .filter((repository) => walked.unclaimedRepoIds.has(repository.repo_id))
+    .map((repository) => repository.repo_id);
+  if (unclaimedRepoIds.length > 0) {
+    return c.json({ error: "target_repo_unclaimed", repo_ids: [...new Set(unclaimedRepoIds)] }, 404);
+  }
   const botScope = (await apps.chainNeedsSharedBot(app.id, member.scope.workspaceId)) ? "shared" : "own";
   const verdict = await checkEntitlement({
     db: member.db,
@@ -7380,6 +7438,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       repoOwner: repository.owner,
       repoName: repository.name,
       createdBy: member.user.github_login,
+      installationId: walked.admittedBy.get(repository.repo_id) ?? null,
       mode,
     });
     if (outcome.outcome === "created") {
@@ -7395,6 +7454,13 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     // downgrade during the installation walk refuses here, not as a duplicate,
     // and the code says which rule failed. Rows already created stay written,
     // and every repository the request did not attempt is named as refused.
+    // `repo_unclaimed` is the claim gate's TOCTOU answer (a claim removed
+    // during the walk) and follows the same shape, but 404: without a claim
+    // the repository does not exist.
+    if (outcome.outcome === "repo_unclaimed") {
+      refused.push(...repositories.slice(index));
+      return c.json({ error: "target_repo_unclaimed", created, duplicates, refused }, 404);
+    }
     if (
       outcome.outcome === "platform_app_unavailable" ||
       outcome.outcome === "platform_app_required" ||

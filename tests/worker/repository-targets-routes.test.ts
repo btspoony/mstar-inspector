@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { Webhooks } from "@octokit/webhooks";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { SHARED_BOT_REFUSAL } from "../../src/dashboard/entitlement";
@@ -1056,3 +1057,624 @@ test("the list route never calls GitHub", async () => {
   }
 });
 
+
+/** A workspace that reaches the App only through a retained target, holding exactly `claimRepos` repo claims. */
+async function consumerWorld(claimRepos: number[] = []): Promise<World> {
+  const { db, botId } = await seededWorld({ target: false, installations: [11] });
+  const holder = seedWorkspaceMember(db, OTHER_WS, "trudy", "owner");
+  seedTarget(db, botId, { workspaceId: OTHER_WS, repoId: 777001, repoOwner: "foreign", repoName: "repo" });
+  for (const repoId of claimRepos) {
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 11, ?, ?, 'acme', 'api', ?, datetime('now'))`,
+      )
+      .run(botId, repoId, OTHER_WS, holder);
+  }
+  return { db, botId };
+}
+
+describe("POST /dashboard/:workspaceRef/api/targets — repo claims", () => {
+  const INSTALLATION = 11;
+  const grant = (repositories: Array<{ id: number; owner: string; name: string }>) =>
+    stubRepositories({ [INSTALLATION]: repositories });
+
+  test("a claimed repository is created", async () => {
+    const { db, botId } = await consumerWorld([801]);
+    grant([{ id: 801, owner: "acme", name: "api" }]);
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [{ repo_id: 801, owner: "acme", name: "api" }],
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { created: Array<{ repo_id: number }> };
+    expect(body.created.map((row) => row.repo_id)).toEqual([801]);
+    expect(
+      (db.raw
+        .query("SELECT COUNT(*) AS n FROM review_targets WHERE workspace_id = ? AND app_id = ?")
+        .get(OTHER_WS, botId) as { n: number }).n,
+    ).toBe(2); // the retained row plus the new target
+  });
+
+  test("an unclaimed repository on a claimed installation is a 404 that writes nothing", async () => {
+    const { db, botId } = await consumerWorld([801]);
+    grant([
+      { id: 801, owner: "acme", name: "api" },
+      { id: 802, owner: "acme", name: "web" },
+    ]);
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [
+        { repo_id: 801, owner: "acme", name: "api" },
+        { repo_id: 802, owner: "acme", name: "web" },
+      ],
+    });
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "target_repo_unclaimed", repo_ids: [802] });
+    expect(
+      (db.raw
+        .query("SELECT COUNT(*) AS n FROM review_targets WHERE workspace_id = ? AND app_id = ?")
+        .get(OTHER_WS, botId) as { n: number }).n,
+    ).toBe(1); // only the retained row
+  });
+
+  test("a legacy full claim admits every repository of the installation", async () => {
+    const { db, botId } = await consumerWorld();
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE installation_id = ?")
+      .run(OTHER_WS, INSTALLATION);
+    grant([
+      { id: 801, owner: "acme", name: "api" },
+      { id: 802, owner: "acme", name: "web" },
+    ]);
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [
+        { repo_id: 801, owner: "acme", name: "api" },
+        { repo_id: 802, owner: "acme", name: "web" },
+      ],
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { created: Array<{ repo_id: number }> };
+    expect(body.created.map((row) => row.repo_id).sort()).toEqual([801, 802]);
+  });
+
+  test("a legacy binding on another installation never rescues a claim removed during the walk", async () => {
+    // Installation 11 (A) is legacy-bound to the workspace; installation 12
+    // (B) holds the claim for repo 802. The claim row is deleted when B's
+    // repository listing runs — between the walk's classification and the
+    // write — so only a binding ON B could still admit 802. A's binding must
+    // not, and A's own repository 801 must still be created.
+    const { db, botId } = await consumerWorld();
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE installation_id = 11")
+      .run(OTHER_WS);
+    const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "member");
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES ('inst-b', ?, 12, 'org-12', datetime('now'), NULL)`,
+      )
+      .run(botId);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 12, 802, ?, 'acme', 'web', ?, datetime('now'))`,
+      )
+      .run(botId, OTHER_WS, holder);
+    const calls: FetchCall[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const authorization = new Headers(init?.headers).get("authorization");
+      calls.push({ url, method: init?.method ?? "GET", authorization });
+      const mint = /\/app\/installations\/(\d+)\/access_tokens$/.exec(url);
+      if (mint) {
+        return new Response(JSON.stringify({ token: `tok-${mint[1]}` }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://api.github.com/installation/repositories?")) {
+        const installationId = Number(/^tok-(\d+)$/.exec(authorization?.replace(/^Bearer /, "") ?? "")?.[1]);
+        if (installationId === 12) {
+          // The claim disappears mid-walk, after the visible set was read.
+          db.raw.prepare("DELETE FROM installation_repo_claims WHERE installation_id = 12").run();
+        }
+        const rows = installationId === 11 ? [{ id: 801, owner: "acme", name: "api" }] : [{ id: 802, owner: "acme", name: "web" }];
+        const payload = rows.map((row) => ({ id: row.id, name: row.name, owner: { login: row.owner } }));
+        return new Response(JSON.stringify({ total_count: payload.length, repositories: payload }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [
+        { repo_id: 801, owner: "acme", name: "api" },
+        { repo_id: 802, owner: "acme", name: "web" },
+      ],
+    });
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({
+      error: "target_repo_unclaimed",
+      created: [{ target_id: expect.any(String), repo_id: 801, repo_owner: "acme", repo_name: "api" }],
+      duplicates: [],
+      refused: [{ repo_id: 802, owner: "acme", name: "web" }],
+    });
+  });
+
+  test("a removed claimed installation is not walked; its live sibling still creates", async () => {
+    // Installation 12 goes LIVE, its claim goes through the real claim batch,
+    // and only then GitHub removes it — the removal tombstones the
+    // installation row and leaves the claim. The removed row must not join
+    // the walk: its token mint would fail and turn the live repository's
+    // creation into a 502.
+    const { db, botId } = await consumerWorld([801]);
+    const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES ('inst-removed', ?, 12, 'org-12', datetime('now'), NULL)`,
+      )
+      .run(botId);
+    // The claim batch rides APP_CLAIMABLE_SQL: a shared App with a live
+    // workspace association is claimable by any live workspace's manager.
+    db.raw.prepare("UPDATE github_apps SET scope = 'shared' WHERE id = ?").run(botId);
+    const apps = createReviewBotsStore(db);
+    const claim = await apps.claimInstallationRepos({
+      appId: botId,
+      installationId: 12,
+      workspaceId: OTHER_WS,
+      actorUserId: holder,
+      repos: [{ repoId: 803, owner: "acme", name: "docs" }],
+      stamp: await apps.currentTimestamp(),
+    });
+    expect(claim.refused).toBeNull();
+    expect(claim.claimed.map((row) => row.repoId)).toEqual([803]);
+    db.raw
+      .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 12")
+      .run();
+    const calls = stubRepositories({ 11: [{ id: 801, owner: "acme", name: "api" }] });
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [{ repo_id: 801, owner: "acme", name: "api" }],
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { created: Array<{ repo_id: number }> };
+    expect(body.created.map((row) => row.repo_id)).toEqual([801]);
+    expect(calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url)).toEqual([
+      "https://api.github.com/app/installations/11/access_tokens",
+    ]);
+  });
+
+  test("a claim completed before the webhook row still walks and creates", async () => {
+    // The claim batch writes `installation_repo_claims` before the App's
+    // webhook ever inserts `github_app_installations` — the walk must still
+    // reach installation 12 (minting through the App JWT) and create.
+    const { db, botId } = await consumerWorld([]);
+    const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
+    // No github_app_installations row for 12 exists; the claim names it.
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 12, 802, ?, 'acme', 'web', ?, datetime('now'))`,
+      )
+      .run(botId, OTHER_WS, holder);
+    const calls = stubRepositories({
+      12: [{ id: 802, owner: "acme", name: "web" }],
+    });
+
+    const res = await post(db, `/dashboard/${OTHER_WS}/api/targets`, "trudy", {
+      bot_id: botId,
+      repositories: [{ repo_id: 802, owner: "acme", name: "web" }],
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { created: Array<{ repo_id: number }> };
+    expect(body.created.map((row) => row.repo_id)).toEqual([802]);
+    expect(calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.url)).toEqual([
+      "https://api.github.com/app/installations/12/access_tokens",
+    ]);
+  });
+
+  test("a shared App's owner judges an installation's repositories by ownership once reached", async () => {
+    // Installation 11 is reachable ONLY through the owner's own claim on repo
+    // 801 — a shared App's owner does not walk unclaimed rows. But once
+    // reached, ownership admits the whole installation: repo 802 is listed
+    // and creatable, exactly as the store's owner branch answers.
+    const { db, botId } = await consumerWorld([]);
+    const holder = seedWorkspaceMember(db, "default", "octocat", "member");
+    db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = datetime('now') WHERE id = ?").run(botId);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 11, 801, 'default', 'acme', 'api', ?, datetime('now'))`,
+      )
+      .run(botId, holder);
+    grant([
+      { id: 801, owner: "acme", name: "api" },
+      { id: 802, owner: "acme", name: "web" },
+    ]);
+
+    const dialog = await get(db, `/dashboard/default/api/apps/${APP_ID}/installation-repositories`, "mallory");
+    expect(dialog.status).toBe(200);
+    expect(await dialog.json()).toEqual({
+      repositories: [
+        { repo_id: 801, owner: "acme", name: "api", claimed: false },
+        { repo_id: 802, owner: "acme", name: "web", claimed: false },
+      ],
+      degraded: false,
+    });
+
+    const res = await post(db, "/dashboard/default/api/targets", "mallory", {
+      bot_id: botId,
+      repositories: [
+        { repo_id: 801, owner: "acme", name: "api" },
+        { repo_id: 802, owner: "acme", name: "web" },
+      ],
+    });
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { created: Array<{ repo_id: number }> };
+    expect(body.created.map((row) => row.repo_id).sort()).toEqual([801, 802]);
+  });
+
+  test("a known-removed current installation refuses creation even for the App owner", async () => {
+    // The walk snapshots the installations, then GitHub removes installation
+    // 11 (tombstoned during 12's listing). The write naming 11 must refuse on
+    // EVERY branch — owner included — while the live sibling 12 stays
+    // admitted; a re-request against 11 is already invisible to the walk.
+    const { db, botId } = await seededWorld({ target: false, installations: [11, 12] });
+    const calls: FetchCall[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const authorization = new Headers(init?.headers).get("authorization");
+      calls.push({ url, method: init?.method ?? "GET", authorization });
+      const mint = /\/app\/installations\/(\d+)\/access_tokens$/.exec(url);
+      if (mint) {
+        return new Response(JSON.stringify({ token: `tok-${mint[1]}` }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://api.github.com/installation/repositories?")) {
+        const installationId = Number(/^tok-(\d+)$/.exec(authorization?.replace(/^Bearer /, "") ?? "")?.[1]);
+        if (installationId === 12) {
+          db.raw
+            .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 11")
+            .run();
+        }
+        const rows =
+          installationId === 11
+            ? [{ id: 801, owner: "acme", name: "api" }]
+            : [{ id: 802, owner: "acme", name: "web" }];
+        const payload = rows.map((row) => ({ id: row.id, name: row.name, owner: { login: row.owner } }));
+        return new Response(JSON.stringify({ total_count: payload.length, repositories: payload }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const res = await post(db, "/dashboard/default/api/targets", "mallory", {
+      bot_id: botId,
+      repositories: [{ repo_id: 801, owner: "acme", name: "api" }],
+    });
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({
+      error: "target_repo_unclaimed",
+      created: [],
+      duplicates: [],
+      refused: [{ repo_id: 801, owner: "acme", name: "api" }],
+    });
+
+    const live = await post(db, "/dashboard/default/api/targets", "mallory", {
+      bot_id: botId,
+      repositories: [{ repo_id: 802, owner: "acme", name: "web" }],
+    });
+    expect(live.status).toBe(201);
+  });
+});
+
+describe("GET /dashboard/:workspaceRef/api/apps/:appId/installation-repositories — claim visibility", () => {
+  test("the dialog hides an unclaimed repository and still lists the claimed one", async () => {
+    const { db } = await consumerWorld([801]);
+    stubRepositories({
+      11: [
+        { id: 801, owner: "acme", name: "api" },
+        { id: 802, owner: "acme", name: "web" },
+      ],
+    });
+
+    const res = await get(db, `/dashboard/${OTHER_WS}/api/apps/${APP_ID}/installation-repositories`, "trudy");
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      repositories: [{ repo_id: 801, owner: "acme", name: "api", claimed: false }],
+      degraded: false,
+    });
+  });
+});
+
+describe("POST /webhook/:workspaceId/:appId — claim enforcement", () => {
+  const INSTALL = 11;
+  const LEGACY_WS = "42ch-dev";
+
+  const signedDelivery = async (db: TestD1, botId: string, body: string, queue: { send: (message: unknown) => Promise<void> }): Promise<Response> => {
+    const headers = {
+      "x-hub-signature-256": await new Webhooks({ secret: "test-webhook" }).sign(body),
+      "x-github-event": "pull_request",
+      "Content-Type": "application/json",
+    };
+    return worker.fetch(new Request(`https://worker.local/webhook/default/${botId}`, { method: "POST", headers, body }), {
+      ...makeEnv(db),
+      REVIEW_QUEUE: queue,
+    } as unknown as Env);
+  };
+
+  const prPayload = (repoId: number, installationId = INSTALL) =>
+    JSON.stringify({
+      action: "opened",
+      installation: { id: installationId },
+      pull_request: { number: 42, state: "open", head: { sha: "abc123" }, user: { login: "alice" } },
+      repository: { id: repoId, name: "api", owner: { login: "acme" } },
+    });
+
+  function captureWarn(): { warn: ReturnType<typeof mock<(msg: unknown) => void>>; stop: () => void } {
+    const warn = mock((_msg: unknown) => {});
+    const origWarn = console.warn;
+    console.warn = warn;
+    return {
+      warn,
+      stop: () => {
+        console.warn = origWarn;
+      },
+    };
+  }
+
+  function makeQueue() {
+    const sent: unknown[] = [];
+    return { queue: { send: async (message: unknown) => void sent.push(message) }, sent };
+  }
+
+  /** One delivery for acme/api#42 resolving `targetWs`'s target row, with the claim facts `opts` names. */
+  async function deliveryWorld(
+    targetWs: string,
+    opts: { claim?: boolean; bind?: boolean; retire?: boolean } = {},
+  ): Promise<World> {
+    const { db, botId } = await seededWorld({ target: false, installations: [INSTALL] });
+    // The route gate defaults off (nothing enqueues); the webhook-routing
+    // fixtures turn it on the same way for every delivery under test.
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO review_runtime_settings (key, value, updated_at)
+         VALUES ('review.route.workflow', 'on', datetime('now'))`,
+      )
+      .run();
+    if (targetWs !== OTHER_WS && db.raw.query("SELECT 1 FROM workspaces WHERE id = ?").get(targetWs) === null) {
+      db.raw
+        .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES (?, ?, ?, 'fixture', datetime('now'))")
+        .run(targetWs, targetWs, targetWs);
+    }
+    const holder = seedWorkspaceMember(db, targetWs, "trudy", "owner");
+    // The delivery's relay walks the TARGET workspace's chain; the mounted bot
+    // must be usable BY that workspace, so mirror the external-shared-bot
+    // fixture shape (self-hosted selects it without quota reads). The FK
+    // requires the workspace's install-state row first — the pair install
+    // state writes for any consumer of this App.
+    const chainBot = crypto.randomUUID();
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO app_installations (github_app_id, workspace_id, created_at)
+         VALUES (?, ?, datetime('now'))`,
+      )
+      .run(botId, targetWs);
+    db.raw
+      .prepare(
+        `INSERT INTO review_bots
+           (id, workspace_id, name, scope, shared_at, sandbox_image_id, multiplier, deleted_at, created_at, updated_at)
+         VALUES (?, 'default', 'claim-chain-bot', 'shared', datetime('now'), 'omp', 1, NULL, datetime('now'), datetime('now'))`,
+      )
+      .run(chainBot);
+    db.raw
+      .prepare(
+        "INSERT OR REPLACE INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?, ?, 1, ?)",
+      )
+      .run(botId, targetWs, chainBot);
+    seedTarget(db, botId, { workspaceId: targetWs, repoId: 801, repoOwner: "acme", repoName: "api" });
+    if (opts.claim) {
+      db.raw
+        .prepare(
+          `INSERT INTO installation_repo_claims
+             (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+           VALUES (?, ?, 801, ?, 'acme', 'api', ?, datetime('now'))`,
+        )
+        .run(botId, INSTALL, targetWs, holder);
+    }
+    if (opts.bind) {
+      db.raw
+        .prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE installation_id = ?")
+        .run(targetWs, INSTALL);
+    }
+    if (opts.retire) {
+      db.raw.prepare("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?").run(targetWs);
+    }
+    return { db, botId };
+  }
+
+  const warnEvents = (warn: ReturnType<typeof mock<(msg: unknown) => void>>): string[] =>
+    warn.mock.calls.map((call) => {
+      try {
+        return (JSON.parse(String(call[0])) as { event?: string }).event ?? "";
+      } catch {
+        return String(call[0]);
+      }
+    });
+
+  test("a claimed repository's delivery is queued", async () => {
+    const { db, botId } = await deliveryWorld(OTHER_WS, { claim: true });
+    const { queue, sent } = makeQueue();
+
+    const res = await signedDelivery(db, botId, prPayload(801), queue);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("the App owner's delivery is queued without any claim row", async () => {
+    const { db, botId } = await deliveryWorld("default");
+    const { queue, sent } = makeQueue();
+
+    const res = await signedDelivery(db, botId, prPayload(801), queue);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("42ch-dev's legacy full claim keeps its delivery queued", async () => {
+    const { db, botId } = await deliveryWorld(LEGACY_WS, { bind: true });
+    const { queue, sent } = makeQueue();
+
+    const res = await signedDelivery(db, botId, prPayload(801), queue);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a stale target row whose workspace holds no claim is dropped with one structured log line", async () => {
+    const { db, botId } = await deliveryWorld(OTHER_WS);
+    const { queue, sent } = makeQueue();
+    const { warn, stop } = captureWarn();
+
+    const res = await signedDelivery(db, botId, prPayload(801), queue).finally(stop);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ignored");
+    expect(sent).toHaveLength(0);
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM pull_requests").get() as { n: number }).n,
+    ).toBe(0);
+    expect(warnEvents(warn)).toEqual(["target_repo_unclaimed"]);
+  });
+
+  test("a retired workspace's legacy row no longer admits its delivery", async () => {
+    const { db, botId } = await deliveryWorld(OTHER_WS, { bind: true, retire: true });
+    const { queue, sent } = makeQueue();
+    const { warn, stop } = captureWarn();
+
+    const res = await signedDelivery(db, botId, prPayload(801), queue).finally(stop);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ignored");
+    expect(sent).toHaveLength(0);
+    expect(warnEvents(warn)).toEqual(["target_repo_unclaimed"]);
+  });
+
+  test("an unauthorized delivery binds no identity; the legal claimant still binds", async () => {
+    // The bot's single all-null placeholder row belongs to another workspace.
+    // A delivery installation B has no claim fact for resolves the candidate —
+    // and must leave it BYTE-IDENTICAL: no repo_id, no names, no write at all.
+    const { db, botId } = await deliveryWorld(OTHER_WS, { bind: true });
+    // Installation 12 with NO binding for OTHER_WS, and no claim for 801.
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES ('inst-b', ?, 12, 'org-12', datetime('now'), NULL)`,
+      )
+      .run(botId);
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = NULL WHERE installation_id = 11")
+      .run();
+    db.raw.prepare("DELETE FROM installation_repo_claims").run();
+    // Replace the acme/api row with the bot's one all-null placeholder of the
+    // LEGACY workspace (the delivery must not attribute itself onto it).
+    db.raw.prepare("DELETE FROM review_targets").run();
+    db.raw
+      .prepare(
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
+            check_min_score, created_by, created_at, updated_at)
+         VALUES ('placeholder', ?, ?, 'placeholder', NULL, NULL, NULL, 80, 'fixture', datetime('now'), datetime('now'))`,
+      )
+      .run(OTHER_WS, botId);
+    const { queue, sent } = makeQueue();
+
+    const refused = await signedDelivery(db, botId, prPayload(801, 12), queue);
+
+    expect(refused.status).toBe(200);
+    expect(await refused.text()).toBe("ignored");
+    expect(sent).toHaveLength(0);
+    const placeholder = db.raw.query("SELECT * FROM review_targets WHERE id = 'placeholder'").get() as Record<
+      string,
+      unknown
+    >;
+    expect(placeholder.repo_id).toBeNull();
+    expect(placeholder.repo_owner).toBeNull();
+    expect(placeholder.repo_name).toBeNull();
+
+    // The legal claimant of installation 12 claims the repository: the same
+    // delivery now admits, binds the placeholder's identity, and enqueues.
+    const holder = seedWorkspaceMember(db, OTHER_WS, "carl", "admin");
+    db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = datetime('now') WHERE id = ?").run(botId);
+    const claim = await createReviewBotsStore(db).claimInstallationRepos({
+      appId: botId,
+      installationId: 12,
+      workspaceId: OTHER_WS,
+      actorUserId: holder,
+      repos: [{ repoId: 801, owner: "acme", name: "api" }],
+      stamp: await createReviewBotsStore(db).currentTimestamp(),
+    });
+    expect(claim.refused).toBeNull();
+
+    const admitted = await signedDelivery(db, botId, prPayload(801, 12), queue);
+
+    expect(admitted.status).toBe(200);
+    expect(await admitted.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    expect(
+      (db.raw.query("SELECT repo_id, repo_owner, repo_name FROM review_targets WHERE id = 'placeholder'").get() as {
+        repo_id: number;
+        repo_owner: string;
+        repo_name: string;
+      }),
+    ).toEqual({ repo_id: 801, repo_owner: "acme", repo_name: "api" });
+  });
+
+  test("a delivery naming a KNOWN-REMOVED installation is ignored even for the App owner", async () => {
+    // Owner + target exist, but the delivery's installation was removed: no
+    // branch may act through a tombstoned installation. A live installation
+    // (or an unseen id) keeps admitting — covered by the tests above.
+    const { db, botId } = await deliveryWorld("default");
+    db.raw.prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE installation_id = 11").run();
+    const { queue, sent } = makeQueue();
+    const { warn, stop } = captureWarn();
+
+    const res = await signedDelivery(db, botId, prPayload(801), queue).finally(stop);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ignored");
+    expect(sent).toHaveLength(0);
+    expect(warnEvents(warn)).toEqual(["target_repo_unclaimed"]);
+  });
+});

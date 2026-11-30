@@ -378,6 +378,10 @@ export const en = {
       claimedElsewhere: "Taken by another workspace",
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
+      unclaimed:
+        "These repositories are not claimed by this workspace yet: {names}. Claim them on the App page first.",
+      notInstalled:
+        "These repositories are not granted by any installation of this App yet: {names}. Re-check after GitHub grants them.",
       platformFixed: "Repositories in this workspace are reviewed through the platform App.",
       platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
       platformUnavailable:

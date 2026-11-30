@@ -1863,7 +1863,9 @@ and the settings model faces write and read.
    App's **setup URL** to `{origin}/setup/{app_id}` — one URL per App, since
    every consumer installing a shared App arrives at it — so a fresh install
    returns to mstar and offers the claim for one of the installer's managed
-   workspaces (§ 2c). Confirm the requested
+   workspaces (§ 2c), and the App's **User authorization callback URL** to
+   `{origin}/dashboard/oauth/app-callback` — the redirect the per-repository
+   claim authorizes through (§ 2d). Confirm the requested
    permissions on GitHub — `contents: write`, `metadata: read`,
    `pull_requests: write`, `issues: write`, `checks: write` (rationale, the
    Worker-only `contents: write` boundary and the advisory Check semantics:
@@ -1871,12 +1873,17 @@ and the settings model faces write and read.
 3. **Manifest commit** — GitHub redirects back to
    `/dashboard/manifest/callback`; the dashboard exchanges the code, parks
    the credentials in the single-use hold cookie, and shows the confirm
-   page (App id / name / slug / webhook URL — never the PEM or webhook
-   secret). Submit the confirm form (`/dashboard/manifest/commit`): the PEM
-   and webhook secret are encrypted with `DASHBOARD_ENCRYPTION_KEY` (AAD
+   page (App id / name / slug / webhook URL — never the PEM, the webhook
+   secret or the OAuth client secret). Submit the confirm form
+   (`/dashboard/manifest/commit`): the PEM, the webhook secret and the App's
+   OAuth **client secret** are encrypted with `DASHBOARD_ENCRYPTION_KEY` (AAD
    rowKey = the row PK, which IS the app id minted at start and carried in
-   the manifest's webhook URL) and ONE `github_apps` row is written. Missing key → 500 fail-closed, hold kept
-   (fix the env, then resubmit).
+   the manifest's webhook URL) — `github_apps.client_id` in plaintext, the
+   secret as `github_apps.client_secret_enc` — and ONE `github_apps` row is
+   written. Missing key → 500 fail-closed, hold kept
+   (fix the env, then resubmit). The new App's **应用设置** tab shows
+   **Client secret configured** at once — per-repository claims need no
+   manual step on a manifest-created App (§ 2d is for existing Apps only).
 4. **Confirm the row + delivery health** — the success page shows the slug
    and webhook URL. Verify in D1 (grab the `id` — the R1 pin below needs
    it):
@@ -1942,18 +1949,74 @@ cannot write it: GitHub's REST API exposes `GET /app` and no `PATCH /app`.
    installation's GitHub account, where the signed-in manager picks one of
    their claimable workspaces (one form per candidate, even a single one),
    confirms, and finishes the GitHub authorize step-up. Nothing is backfilled
-   for installations that already exist.
+   for installations that already exist. (An App that already stores a client
+   secret shows its repository list on that page instead — § 2d.)
 
 What an App without the setting keeps, and what it does not:
 
-- A **shared** App keeps the manual path: the 已安装 face (and the settings
-  install block) lists the unbound installations with the claim action, backed
-  by `POST /api/apps/:appId/bind-installation`. That route stays shared-only and
-  unchanged.
+- A **shared** App **without** a stored client secret keeps the manual path:
+  the 已安装 face (and the settings install block) lists the unbound
+  installations with the claim action, backed by
+  `POST /api/apps/:appId/bind-installation` — the installation-wide org-admin
+  claim. That route is shared-only.
+- A **shared** App **with** a stored client secret has no manual path: the
+  bind route answers `409 repo_claims_available` (an installation-wide bind
+  would overlap the per-repository claims), so the setup URL is the only
+  claim route — set it here before the creator sets the secret (§ 2d).
 - An **owned** App has no claim action and needs none to review. App creation
-  already writes the owner's install state, so its installations review; only
-  the installation-account record (`bound_workspace_id`) is missing until a
+  already writes the owner's install state, and the App owner is admitted on
+  every repository of its own App, so its installations review; only the
+  installation-account record (`bound_workspace_id`) is missing until a
   claim happens — automatic claim is a convenience there, not a prerequisite.
+
+### 2d. Existing App: set the Redirect URI + client secret once
+
+Per-repository claims — a repository admin claims the repositories they
+administer, without organization-admin rights — authorize through the App's
+own OAuth client. GitHub needs the App's **User authorization callback URL** to
+point at the dashboard, and mstar needs the App's **client secret** to exchange
+the code. A manifest-created App carries both from creation (§ 2 steps 2–3).
+An App registered through an older dashboard or by hand has neither, and
+GitHub returns a client secret only when it is generated, so the App's
+**creator** completes this once:
+
+1. In the GitHub App settings (`https://github.com/settings/apps/<app-name>`),
+   under **Identifying and authorizing users**, set **Callback URL** to
+   `https://<worker-host>/dashboard/oauth/app-callback` and save.
+2. On the same page, under **Client secrets**, generate a new client secret and
+   copy it — GitHub shows it only once.
+3. In mstar, open the App's **应用设置** tab as the App creator who is a
+   workspace manager of the workspace that **owns** the App. The **Client
+   secret** input is rendered only for that viewer; paste the secret and save.
+   The first save also reads the App's Client ID from GitHub (`GET /app`) — it
+   is never typed and never overwritten afterwards — and the page then shows
+   **Client secret configured**. The value is stored encrypted
+   (`DASHBOARD_ENCRYPTION_KEY`) and is never shown again.
+
+What to expect:
+
+- Any other viewer — another manager of the owning workspace, or the creator
+  on a workspace that does not own the App — sees the status line and a hint
+  naming the App creator. The API answers `403 not_app_creator` for a
+  non-creator in the owning workspace, and `403 forbidden` for a manager of a
+  workspace that only installs the App (the creator included).
+- Until the secret is stored the App keeps the installation-wide org-admin
+  claim (§ 2c). A repository admin who is not an org admin sees the org-admin
+  notice with a hint that the App creator must complete this step.
+- The symptom of a missing Callback URL is GitHub refusing the authorization
+  with a `redirect_uri` error **before** any callback — nothing is claimed. A
+  secret rotated on GitHub but not re-saved here fails the exchange with
+  `incorrect_client_credentials` (a 502 error page, zero claims,
+  `github_error` in the `dashboard_oauth` log); paste the new secret the same
+  way.
+- An installation already claimed the org-admin way keeps reviewing every
+  repository; its setup page reports it as fully claimed and offers no
+  repository claim.
+- Enforcement is mstar's, not GitHub's: the App's installation token still
+  reaches every repository the installation selects. mstar limits target
+  creation, the add-repository listing and webhook delivery to the claimed
+  repositories; an organization that needs a hard boundary between workspaces
+  installs separate GitHub Apps.
 
 ### 3. Repoint the webhook + R2 checklist
 
