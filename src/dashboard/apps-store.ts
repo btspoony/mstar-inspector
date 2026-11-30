@@ -1357,15 +1357,18 @@ export function createReviewBotsStore(db: AppsStoreD1) {
 
     /**
      * The App a bot is MOUNTED from in one workspace — `app_install_bots` is
-     * the only record of that, so a same-id guess never stands in for it.
-     * `null` = no mount, or several mounts naming different Apps: either way
-     * the caller cannot know whose credentials it would be reading.
+     * the only record of that, so a same-id guess never stands in for it. A
+     * retired App is no answer: its credential is not a surface anyone may act
+     * on. `null` = no mount, several mounts naming different live Apps, or a
+     * mount whose App is gone: either way the caller cannot know whose
+     * credentials it would be reading.
      */
     async getMountedAppIdForBot(botId: string, workspaceId: string): Promise<string | null> {
       const res = await db
         .prepare(
-          `SELECT DISTINCT github_app_id FROM app_install_bots
-            WHERE bot_id = ?1 AND workspace_id = ?2`,
+          `SELECT DISTINCT ib.github_app_id FROM app_install_bots ib
+             JOIN github_apps g ON g.id = ib.github_app_id AND g.deleted_at IS NULL
+            WHERE ib.bot_id = ?1 AND ib.workspace_id = ?2`,
         )
         .bind(botId, workspaceId)
         .all<{ github_app_id: string }>();

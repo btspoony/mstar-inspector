@@ -3395,10 +3395,17 @@ const appSettingsRoute = async (c: DashboardContext) => {
   // it would be stating, so it states none.
   const mountedAppId = await apps.getMountedAppIdForBot(app.id, gate.scope.workspaceId);
   const appRow = mountedAppId === null ? null : await apps.getAppById(mountedAppId);
-  const clientSecretFacts =
+  const facts =
     appRow === null
       ? { client_secret_configured: false, client_secret_settable: false }
       : appClientSecretFacts(appRow, gate.session.login, gate.scope);
+  // The bot face's own `github_app_id` is null by contract, so a settable view
+  // has to name the App its write targets. It is stated ONLY when settable:
+  // nobody else acts on it, and the id must never name an App that refused.
+  const clientSecretFacts = {
+    ...facts,
+    client_secret_app_id: facts.client_secret_settable ? appRow!.id : null,
+  };
   try {
     c.header("Cache-Control", "private, no-store");
     const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
@@ -5760,9 +5767,10 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   return c.redirect(authorizeUrl, 302);
 }
 
-/** The wire form of the client secret: 1–256 characters, no control characters. */
+/** The wire form of the client secret: 1–256 characters once trimmed, no control characters. */
 const CLIENT_SECRET_MAX_LENGTH = 256;
-const CLIENT_SECRET_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/** C0 (U+0000–U+001F), DEL (U+007F) and C1 (U+0080–U+009F): anywhere in the submitted value. */
+const CLIENT_SECRET_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
 
 /**
  * The App credential facts both detail payloads carry — never the secret and
@@ -5772,7 +5780,7 @@ const CLIENT_SECRET_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
  * creator's own login — may not set the credential.
  */
 function appClientSecretFacts(
-  app: Pick<GithubAppRow, "created_by" | "client_secret_enc" | "workspace_id">,
+  app: Pick<GithubAppRow, "id" | "created_by" | "client_secret_enc" | "workspace_id">,
   login: string,
   scope: WorkspaceScope,
 ): { client_secret_configured: boolean; client_secret_settable: boolean } {
@@ -5811,19 +5819,16 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   }
   const body = (await c.req.json().catch(() => null)) as { client_secret?: unknown } | null;
   const raw = typeof body?.client_secret === "string" ? body.client_secret : "";
-  // Validate the SHAPE on the value as submitted: a control character anywhere
-  // — a leading or trailing one included, where trimming would hide it — is
-  // refused. Only the documented surrounding whitespace is then stripped for
-  // the value actually stored.
-  if (
-    raw.length === 0 ||
-    raw.length > CLIENT_SECRET_MAX_LENGTH ||
-    CLIENT_SECRET_CONTROL_CHARS.test(raw)
-  ) {
+  // Two independent rules, on the two different values they belong to:
+  //  - the CONTROL-CHARACTER rule reads the RAW submission, so a leading tab or
+  //    trailing newline is refused instead of being trimmed away;
+  //  - the 1–256 LENGTH rule reads the TRIMMED value, because ordinary
+  //    surrounding whitespace is documented and never part of the secret.
+  if (CLIENT_SECRET_CONTROL_CHARS.test(raw)) return c.json({ error: "invalid client secret" }, 400);
+  const clientSecret = raw.trim();
+  if (clientSecret.length === 0 || clientSecret.length > CLIENT_SECRET_MAX_LENGTH) {
     return c.json({ error: "invalid client secret" }, 400);
   }
-  const clientSecret = raw.trim();
-  if (clientSecret.length === 0) return c.json({ error: "invalid client secret" }, 400);
   const encryptionKey = c.env.DASHBOARD_ENCRYPTION_KEY;
   if (!encryptionKey) {
     return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
