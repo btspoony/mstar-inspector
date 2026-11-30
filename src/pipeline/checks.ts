@@ -966,13 +966,15 @@ export type CheckExecutor = {
   botName: string | null;
 };
 
+const EXECUTOR_SENTENCE_LEAD = ` Executed by review bot "`;
+
 function executorLine(executor: CheckExecutor | null): string {
   // `null` is the one documented omission: the attempt has no recorded executor
   // row, so there is no id to name.
   if (executor === null) return "";
   const bot = boundedText(executor.botName ?? "", executor.botId ?? "unknown");
   const app = boundedText(executor.appName ?? "", executor.appId);
-  return ` Executed by review bot "${bot}"; published as GitHub App "${app}".`;
+  return `${EXECUTOR_SENTENCE_LEAD}${bot}"; published as GitHub App "${app}".`;
 }
 
 
@@ -1173,7 +1175,9 @@ export function decideConclusion(input: {
    * Required, never optional: a new caller must state which attempt it is
    * describing. `null` is the ONE documented absence — the attempt has no
    * recorded executor row (written before 0126; the column is nullable), so
-   * there is no id to name and the sentence is omitted.
+   * there is no id to name and the sentence is omitted. A recorded id always
+   * produces the sentence, on every verdict-bearing branch, including an
+   * inherited one.
    */
   executor: CheckExecutor | null;
 }): CheckConclusion {
@@ -1257,7 +1261,12 @@ function boundedText(text: string, fallback: string): string {
 }
 
 function withSeatCoverage(summary: string, seatLine: string): string {
-  return seatLine === "" ? summary : `${summary} ${seatLine}`;
+  // The executor sentence is composed INSIDE the frozen template and must stay
+  // final; partial coverage therefore rides before it, never after.
+  if (seatLine === "") return summary;
+  const at = summary.lastIndexOf(EXECUTOR_SENTENCE_LEAD);
+  if (at < 0) return `${summary} ${seatLine}`;
+  return `${summary.slice(0, at).trimEnd()} ${seatLine}${summary.slice(at)}`;
 }
 
 /**
@@ -1815,8 +1824,11 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
               gate,
               review,
               inherited: { headSha: input.headSha, reviewedHeadSha: input.headSha },
-              // An attach-only row never ran, so it has no recorded executor.
-              executor: null,
+              // An inherited verdict is settled by the Bot the attach recorded.
+              executor:
+                claimed.attempt.executorBotId === null
+                  ? null
+                  : await readCheckExecutor(deps.db, input.scope, claimed.attempt.executorBotId),
             })
           : input.paused === true
             ?
@@ -1929,11 +1941,14 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         input.inheritedHeadSha === undefined
           ? undefined
           : { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha };
-      // `null`, not "omit": a verdict this attempt never produced (the inherited
-      // branch) has no executor of its own to name, and the required key makes
-      // that stated rather than implied.
+      // The attempt's own recorded executor, read only where a verdict can carry
+      // the sentence. `null` — the documented omission — for a row with no
+      // recorded id, and for the cause-bearing branches.
+      const executorBotId = handle.executorBotId ?? null;
       const executor =
-        proof === null ? null : await readCheckExecutor(deps.db, handle.scope, handle.executorBotId ?? null);
+        (proof !== null || inherited !== undefined) && executorBotId !== null
+          ? await readCheckExecutor(deps.db, handle.scope, executorBotId)
+          : null;
       const conclusion = decideConclusion({
         proof,
         outcome: input.outcome,
@@ -2003,9 +2018,15 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
                 ? {}
                 : { inherited: { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha } }),
               headSha: handle.headSha,
-              // The give-up path has no proof-derived verdict of its own; the
-              // frozen fallback never carries the executor sentence.
-              executor: null,
+              // Same rule as `terminalize`, and only where it can matter: the
+              // inherited verdict is the one branch here that prints the
+              // sentence, so the give-up path stays read-free for the rest.
+              executor:
+                input.inheritedHeadSha === undefined ||
+                handle.executorBotId === undefined ||
+                handle.executorBotId === ""
+                  ? null
+                  : await readCheckExecutor(deps.db, handle.scope, handle.executorBotId),
               ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
               ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
             });

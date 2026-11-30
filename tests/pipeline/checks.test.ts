@@ -27,6 +27,7 @@ import {
 } from "../../src/store/review-checks";
 import { readCheckIdentity } from "../../src/store/review-checks";
 import { boundedCheckDetail } from "../../src/pipeline/redact";
+import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import {
   CHECK_SUMMARIES,
   TERMINAL_FAILURE_TEXT,
@@ -4197,6 +4198,188 @@ describe("decideConclusion's executor key is required (§7.9 sentence contract)"
     // @ts-expect-error — `executor` is a required key; a new caller must state it.
     decideConclusion({ proof: null, outcome: "skipped", gate: null, review: null });
   void omittingExecutorMustNotCompile;
+});
+
+describe("the settlement path names the row's recorded executor", () => {
+  const BASE_SHA = "fedcba9876543210fedcba9876543210fedcba98";
+  const BASE7 = BASE_SHA.slice(0, 7);
+
+  function seedBaseline(db: TestD1, verdict: string, scorePct: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, app_id, envelope)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        SCOPE.installationId,
+        SCOPE.owner,
+        SCOPE.repo,
+        SCOPE.prNumber,
+        BASE_SHA,
+        verdict,
+        SCOPE.appId,
+        JSON.stringify({ verdict, tally: { scorePct } }),
+      );
+    syncReviewBotColumn(db);
+  }
+
+  test("an inherited verdict settled by the row's recorded Bot ends with the executor sentence", async () => {
+    const db = await seededDb();
+    seedBaseline(db, "ship it", 92);
+    db.raw.prepare(`UPDATE review_bots SET name = 'infra-review' WHERE id = ?`).run(APP_ID);
+    db.raw.prepare(`UPDATE github_apps SET github_name = 'acme-bot' WHERE id = ?`).run(APP_ID);
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    expect(await setCheckExecutorBot(db, attempt.identity.attemptId, lease, APP_ID, T0)).toBe(APP_ID);
+    const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "success" }) });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+
+    // An empty increment: no proof of its own, a readable baseline, and a
+    // recorded executor on the attach row.
+    await lifecycle.terminalize({
+      handle: {
+        attemptId: attempt.identity.attemptId,
+        scope: SCOPE,
+        githubAppId: GITHUB_APP_ID,
+        headSha: SHA,
+        lease,
+        executorBotId: APP_ID,
+      },
+      publicationId: null,
+      outcome: "skipped",
+      inheritedHeadSha: BASE_SHA,
+    });
+
+    expect(fake.updates).toHaveLength(1);
+    const sent = (fake.updates[0]!.params as ChecksUpdateParams).output.summary;
+    expect(sent).toBe(
+      `${CHECK_SUMMARIES.inheritedGateMet(SHA.slice(0, 7), BASE7, "ship it", 92, GATE, null)}` +
+        ` Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
+    );
+    expect(sent.endsWith('Executed by review bot "infra-review"; published as GitHub App "acme-bot".')).toBe(true);
+    expect((await rowOf(db, attempt)).desired_summary).toBe(sent);
+  });
+
+  test("the same inherited verdict on a row with NO recorded Bot omits the sentence", async () => {
+    const db = await seededDb();
+    seedBaseline(db, "ship it", 92);
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "success" }) });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+
+    await lifecycle.terminalize({
+      handle: {
+        attemptId: attempt.identity.attemptId,
+        scope: SCOPE,
+        githubAppId: GITHUB_APP_ID,
+        headSha: SHA,
+        lease,
+        executorBotId: null,
+      },
+      publicationId: null,
+      outcome: "skipped",
+      inheritedHeadSha: BASE_SHA,
+    });
+
+    const sent = (fake.updates[0]!.params as ChecksUpdateParams).output.summary;
+    expect(sent).toBe(CHECK_SUMMARIES.inheritedGateMet(SHA.slice(0, 7), BASE7, "ship it", 92, GATE, null));
+    expect(sent).not.toContain("Executed by");
+  });
+});
+
+describe("partial seat coverage rides before the executor sentence", () => {
+  const gate: ReviewGate = { minScore: 80, passVerdicts: ["ship it"] };
+  const executor = { appId: APP_ID, appName: "acme-bot", botId: "bot-a", botName: "infra-review" };
+  const sentence = ` Executed by review bot "infra-review"; published as GitHub App "acme-bot".`;
+  const coverage = {
+    seatsTotal: 2,
+    seatsCompleted: 1,
+    stoppedReason: "cap" as const,
+    unreviewed: [{ seat: "correctness", scope: ["src/a.ts"], reason: "cap" }],
+  };
+  const seatLine = partialSeatCoverageLine(coverage);
+  const proof: PublicationProof = {
+    publicationId: crypto.randomUUID(),
+    scope: SCOPE,
+    headSha: SHA,
+    kind: "review",
+    round: 2,
+    commentId: 9001,
+    bodySha256: "e".repeat(64),
+    confirmedMs: T0,
+  };
+  const sha7 = SHA.slice(0, 7);
+  const base = "fedcba9876543210fedcba9876543210fedcba98";
+  const base7 = base.slice(0, 7);
+
+  test("the coverage text is preserved AND the sentence is final — ordinary verdicts", () => {
+    for (const [review, format] of [
+      [{ verdict: "ship it", scorePct: 93, seatCoverage: coverage }, () => CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null)],
+      [{ verdict: "needs fixes", scorePct: 40, seatCoverage: coverage }, () => CHECK_SUMMARIES.gateMissed(sha7, "needs fixes", 40, gate, null)],
+    ] as const) {
+      const decided = decideConclusion({ proof, outcome: "expired", gate, review, executor });
+      expect(decided.summary).toBe(`${format()} ${seatLine}${sentence}`);
+      expect(decided.summary.endsWith(sentence)).toBe(true);
+      expect(decided.summary).toContain(seatLine);
+    }
+  });
+
+  test("the coverage text is preserved AND the sentence is final — inherited verdicts", () => {
+    for (const [review, format] of [
+      [
+        { verdict: "ship it", scorePct: 92, seatCoverage: coverage },
+        () => CHECK_SUMMARIES.inheritedGateMet(sha7, base7, "ship it", 92, gate, null),
+      ],
+      [
+        { verdict: "needs fixes", scorePct: 40, seatCoverage: coverage },
+        () => CHECK_SUMMARIES.inheritedGateMissed(sha7, base7, "needs fixes", 40, gate, null),
+      ],
+      [
+        { verdict: "ship it", scorePct: 92, seatCoverage: coverage },
+        () => CHECK_SUMMARIES.sameHeadInheritedGateMet(sha7, "ship it", 92, gate, null),
+      ],
+      [
+        { verdict: "needs fixes", scorePct: 40, seatCoverage: coverage },
+        () => CHECK_SUMMARIES.sameHeadInheritedGateMissed(sha7, "needs fixes", 40, gate, null),
+      ],
+    ] as const) {
+      const sameHead = format().includes("since the reviewed head");
+      const decided = decideConclusion({
+        proof: null,
+        outcome: "skipped",
+        gate,
+        review,
+        inherited: { headSha: SHA, reviewedHeadSha: sameHead ? SHA : base },
+        executor,
+      });
+      expect(decided.summary).toBe(`${format()} ${seatLine}${sentence}`);
+      expect(decided.summary.endsWith(sentence)).toBe(true);
+      expect(decided.summary).toContain(seatLine);
+    }
+  });
+
+  test("with no executor the coverage text still renders and nothing follows it", () => {
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate,
+      review: { verdict: "ship it", scorePct: 93, seatCoverage: coverage },
+      executor: null,
+    });
+    expect(decided.summary).toBe(`${CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null)} ${seatLine}`);
+  });
 });
 
 describe("begin stamps the executing Bot (migration 0126)", () => {

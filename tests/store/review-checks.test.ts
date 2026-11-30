@@ -55,7 +55,7 @@ import {
   suspendCheckRecovery,
   suspensionCredentialOf,
 } from "../../src/store/review-checks";
-import { CHECK_SUMMARIES, readCheckExecutor } from "../../src/pipeline/checks";
+import { CHECK_SUMMARIES } from "../../src/pipeline/checks";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "./helpers";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
@@ -2083,12 +2083,13 @@ describe("executor_bot_id — the Bot a Check ran under (migration 0126)", () =>
     const ownership = await getCheckOwnership(db, id, lease, T0);
     expect(ownership).toMatchObject({ executorBotId: null });
 
-    // The one consumer of that NULL: the recovery lane reads the id back off the
-    // row and the summary names the Bot as "unknown" instead of failing.
-    const executor = await readCheckExecutor(db, SCOPE, ownership?.executorBotId ?? null);
-    expect(executor).toMatchObject({ appId: APP_ID, botId: null, botName: null });
+    // The column stays null, which is the documented `executor: null`: a row
+    // with no recorded id names nobody, so the sentence is absent rather than
+    // inventing "unknown". A name that fails to RESOLVE still prints its id and
+    // is covered by the store test above.
+    expect(ownership?.executorBotId ?? null).toBeNull();
     expect(
-      CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, executor),
-    ).toContain('Executed by review bot "unknown"');
+      CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, null),
+    ).not.toContain("Executed by");
   });
 });
