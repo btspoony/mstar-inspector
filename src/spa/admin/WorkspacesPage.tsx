@@ -152,11 +152,7 @@ function OfficialWorkspaceCard({
                   <label className="text-sm font-medium" htmlFor="official-workspace">
                     {t(locale, "admin.workspaces.officialSelectLabel")}
                   </label>
-                  <Select
-                    value={selection ?? ""}
-                    disabled={busy}
-                    onValueChange={setDraft}
-                  >
+                  <Select value={selection ?? ""} disabled={busy} onValueChange={setDraft}>
                     <SelectTrigger
                       id="official-workspace"
                       size="sm"
