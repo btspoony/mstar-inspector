@@ -9,8 +9,9 @@
 -- `begin` is the one writer: once it holds the lease, it records the id with
 -- `AND executor_bot_id IS NULL`, so a later invocation can never reassign an
 -- attempt to a different Bot. Nullable and unindexed: the column is read by
--- primary key, and a row written before this migration names the Bot as its id
--- (or "unknown" when there is no id either).
+-- primary key. A row written before this migration holds NULL, which readers
+-- treat as "no recorded executor" and omit the executor sentence from the
+-- summary — the column is never defaulted to a placeholder Bot.
 --
 -- Requires 0115's post-split shape, not merely its tables' names: the foreign
 -- key must target the NEW `review_bots` 0115 creates, never the pre-split one it
