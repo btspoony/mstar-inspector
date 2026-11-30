@@ -187,8 +187,12 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
   ONCE, before the enqueue, from the TARGET's workspace (the bot's workspace is
   another fact). `handleReviewJob` then takes no KV claim and writes no comment
   claim, still attaches the Check, and the route chains that Check's `neutral`
-  settlement onto the attach (the webhook may have stopped waiting for it),
-  records one terminal `entitlement` failure row, and sends nothing.
+  settlement onto the attach (the webhook may have stopped waiting for it):
+  the delivery freezes the `neutral` intent and releases the claim, and the
+  minute reconciler performs the single remote update, because the refusal lane
+  owns no adapter. The delivery records one terminal `entitlement` failure row
+  and sends nothing; a queued run is never read as concluded on the strength of
+  the persisted intent.
 
 The gate reads the bot's scope first: only a bot the platform SHARES consults
 the plan. A workspace's own bot never does — a Free workspace keeps reviewing
