@@ -48,7 +48,7 @@
 -- with the 0032/0038 recipe (staging copy under the final name's FK target)
 -- pointing at the new `review_bots`, preserving every row.
 --
--- Must apply AFTER 0114 (the tail of the pre-split schema).
+-- Requires 0114 (the tail of the pre-split schema).
 
 PRAGMA foreign_keys = OFF;
 PRAGMA defer_foreign_keys = true;

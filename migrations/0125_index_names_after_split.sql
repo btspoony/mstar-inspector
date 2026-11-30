@@ -1,6 +1,7 @@
 -- 0125_index_names_after_split.sql — the indexes the App/Bot split left behind.
 --
--- 0115 renamed `bot_id` to `app_id` on five tables and `bot_installations` to
+-- 0115 renamed `bot_id` to `app_id` on thirteen tables (its own `RENAME COLUMN
+-- bot_id TO app_id` statements) and `bot_installations` to
 -- `github_app_installations`. It renamed no index, so twelve index names
 -- describe a schema that no longer exists. One of them actively misleads: after
 -- the split `reviews` carries both `app_id` (the publishing App) and `bot_id`
@@ -20,8 +21,8 @@
 -- `idx_webhook_deliveries_app_created` existed once before (0011), renamed by
 -- 0056; the leading `DROP INDEX IF EXISTS` covers that name.
 --
--- Forward-only. Must apply AFTER 0115, whose column names it creates, and 0113,
--- whose `CASE` it copies.
+-- Forward-only. Requires 0115, whose column names it creates, and 0113, whose
+-- `CASE` it copies.
 
 -- `reviews` now holds a real `bot_id`, so this index must not claim it.
 DROP INDEX IF EXISTS idx_reviews_app_id;
