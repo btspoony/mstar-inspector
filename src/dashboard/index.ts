@@ -3383,6 +3383,14 @@ const appSettingsRoute = async (c: DashboardContext) => {
   const app = gate.app;
   const blockedReason = blockedReasonFor(app, gate.scope.workspaceId);
   const target = gate.target;
+  // The bot face carries no App row, so the credential facts come from the App
+  // the bot resolves to. An unmapped legacy bot has none: not configured, and
+  // no control for anyone.
+  const appRow = await apps.getAppById(app.id);
+  const clientSecretFacts =
+    appRow === null
+      ? { client_secret_configured: false, client_secret_settable: false }
+      : appClientSecretFacts(appRow, gate.session.login, gate.scope);
   try {
     c.header("Cache-Control", "private, no-store");
     const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
@@ -3396,6 +3404,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
         can_edit_chain: false,
         workspace_id: gate.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         ...(target === null ? {} : { target_id: target.id }),
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
@@ -3432,6 +3441,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
         blocked_reason: blockedReason,
         workspace_id: gate.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         targets_many: gate.targets_many,
         target_id: target === null ? null : target.id,
         ...(target === null
@@ -3491,6 +3501,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
     const base = {
       workspace_id: gate.scope.workspaceId,
       viewer_relation: viewerRelation,
+      ...clientSecretFacts,
       can_edit_chain: false,
       targets_many: gate.targets_many,
       app: {
@@ -5816,11 +5827,14 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   }
   const outcome = await apps.setAppClientCredentials(
     app.id,
+    member.scope.workspaceId,
     { clientId, clientSecretEnc },
     member.session.login,
   );
   if (outcome === "unknown_app") return c.json({ error: "unknown app" }, 404);
   if (outcome === "not_creator") return c.json({ error: "not_app_creator" }, 403);
+  // The manager role was revoked while this request waited on decrypt/GitHub.
+  if (outcome === "not_manager") return c.json({ error: "forbidden" }, 403);
   return c.json({ configured: true });
 };
 

@@ -1117,6 +1117,7 @@ export const zhCN: Dictionary = {
     appInfoSynced: "同步于 {time}",
     appInfoRefresh: "从 GitHub 刷新",
     appInfoRefreshDone: "已从 GitHub 刷新身份。",
+    clientSecretHeading: "OAuth 客户端凭据",
     clientSecretLabel: "Client secret",
     clientSecretHint:
       "在 GitHub App 设置中生成新的 client secret，并把 User authorization callback URL 设为 {callback}，然后在此粘贴一次该 secret。若设置时 GitHub 报 redirect_uri 错误，说明回调 URL 尚未配置。",

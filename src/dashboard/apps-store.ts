@@ -50,11 +50,13 @@ export type GithubAppRow = {
 export type GithubAppStatus = "active" | "disabled";
 
 /**
- * The guarded credential write's three answers: `set` wrote the row,
- * `not_creator` found a live App owned by another login, and `unknown_app`
- * found none (absent or retired). The two refusals write nothing.
+ * The guarded credential write's four answers: `set` wrote the row,
+ * `not_creator` found a live App owned by another login, `not_manager` found
+ * the creator no longer holding a live owner/admin membership of the App's
+ * workspace, and `unknown_app` found none (absent or retired). The three
+ * refusals write nothing.
  */
-export type AppClientCredentialsOutcome = "set" | "not_creator" | "unknown_app";
+export type AppClientCredentialsOutcome = "set" | "not_creator" | "not_manager" | "unknown_app";
 
 /**
  * An execution-facing App row: the two resolutions INNER JOIN `app_workspaces`,
@@ -1300,24 +1302,32 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * The creator-only credential write. The creator rule lives in the
-     * statement's WHERE, so a role change between the route's check and this
-     * write cannot land it; `COALESCE` keeps a stored Client ID immutable.
-     * A zero-change write is classified by a follow-up read, never guessed.
+     * The creator-only credential write. Both authorization rules live in the
+     * statement's WHERE — the App's `created_by` and the actor's CURRENT live
+     * workspace membership (owner/admin) — so neither a role change nor a
+     * demotion between the route's check and this write can land it.
+     * `COALESCE` keeps a stored Client ID immutable. A zero-change write is
+     * classified by a follow-up read, never guessed.
      */
     async setAppClientCredentials(
       appId: string,
+      workspaceId: string,
       input: { clientId: string | null; clientSecretEnc: string },
       actorLogin: string,
     ): Promise<AppClientCredentialsOutcome> {
       const res = await db
         .prepare(
           `UPDATE github_apps
-              SET client_id = COALESCE(client_id, ?2), client_secret_enc = ?3,
+              SET client_id = COALESCE(client_id, ?1), client_secret_enc = ?2,
                   updated_at = datetime('now')
-            WHERE id = ?1 AND deleted_at IS NULL AND created_by = ?4 COLLATE NOCASE`,
+            WHERE id = ?3 AND deleted_at IS NULL AND created_by = ?4 COLLATE NOCASE
+              AND EXISTS (SELECT 1 FROM workspace_members m
+                            JOIN users u ON u.id = m.user_id
+                           WHERE m.workspace_id = ?5
+                             AND u.github_login = ?4 COLLATE NOCASE
+                             AND m.role IN ('owner', 'admin'))`,
         )
-        .bind(appId, input.clientId, input.clientSecretEnc, actorLogin)
+        .bind(input.clientId, input.clientSecretEnc, appId, actorLogin, workspaceId)
         .run();
       if (res.meta.changes > 0) return "set";
       const row = await db
@@ -1325,7 +1335,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(appId)
         .first<{ created_by: string; deleted_at: string | null }>();
       if (row === null || row.deleted_at !== null) return "unknown_app";
-      return "not_creator";
+      if (row.created_by.toLowerCase() !== actorLogin.toLowerCase()) return "not_creator";
+      return "not_manager";
     },
 
     async hasAppClientSecret(appId: string): Promise<boolean> {

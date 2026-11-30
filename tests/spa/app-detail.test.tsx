@@ -1440,3 +1440,78 @@ describe("client secret control (v130)", () => {
     }
   });
 });
+
+/**
+ * F-003: the credential status is an App fact, so the installed face and the
+ * blocked-manager face state it too — and the creator's input appears on them
+ * whenever the server says `client_secret_settable`.
+ */
+describe("client secret on the installed and blocked faces (v130)", () => {
+  const installedPayload = (overrides: Record<string, unknown>): SettingsPayload =>
+    ({
+      ...managePayload,
+      ...overrides,
+      viewer_relation: "installed",
+      target_id: undefined,
+      check_gate: undefined,
+      app: { ...managePayload.app },
+    }) as unknown as SettingsPayload;
+
+  const blockedPayload = (overrides: Record<string, unknown>): SettingsPayload =>
+    ({
+      ...managePayload,
+      ...overrides,
+      blocked: true,
+      blocked_reason: "bot_not_shared",
+      installation: null,
+      claim_setup_url: null,
+      app: { ...managePayload.app, scope: "owned" },
+    }) as unknown as SettingsPayload;
+
+  const secretSlot = async (markup: string) =>
+    withMarkup(markup, (container) => {
+      const slot = container.querySelector('[data-slot="app-client-secret"]');
+      return {
+        field: slot?.querySelector('input[type="password"]') !== null,
+        configured: slot?.textContent?.includes(t("en", "settings.clientSecretConfigured")) ?? false,
+        notConfigured: slot?.textContent?.includes(t("en", "settings.clientSecretNotConfigured")) ?? false,
+      };
+    });
+
+  test("the installed face states configured / not configured", async () => {
+    expect(await secretSlot(renderDetail(installedPayload({ client_secret_configured: true, client_secret_settable: false })))).toEqual({
+      field: false,
+      configured: true,
+      notConfigured: false,
+    });
+    expect(await secretSlot(renderDetail(installedPayload({ client_secret_configured: false, client_secret_settable: false })))).toEqual({
+      field: false,
+      configured: false,
+      notConfigured: true,
+    });
+  });
+
+  test("the installed face renders the creator's input when settable", async () => {
+    expect(await secretSlot(renderDetail(installedPayload({ client_secret_configured: false, client_secret_settable: true })))).toEqual({
+      field: true,
+      configured: false,
+      notConfigured: true,
+    });
+  });
+
+  test("the blocked manager face states the status and never offers the control to a non-creator", async () => {
+    expect(await secretSlot(renderDetail(blockedPayload({ client_secret_configured: false, client_secret_settable: false })))).toEqual({
+      field: false,
+      configured: false,
+      notConfigured: true,
+    });
+  });
+
+  test("the blocked face of the App's own creator keeps the input", async () => {
+    expect(await secretSlot(renderDetail(blockedPayload({ client_secret_configured: true, client_secret_settable: true })))).toEqual({
+      field: true,
+      configured: true,
+      notConfigured: false,
+    });
+  });
+});

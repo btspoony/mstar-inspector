@@ -13,7 +13,7 @@ import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
-import { createMigratedTestD1, seedDefaultMemberships, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, seedDefaultMemberships, seedTarget, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { Env } from "../../src/worker/env";
@@ -247,6 +247,130 @@ describe("GET /api/apps/:appId — client secret payload flags", () => {
     db.raw.prepare(`UPDATE workspace_members SET role = 'member'
                      WHERE user_id = (SELECT id FROM users WHERE github_login = 'dana')`).run();
     const body = (await (await get(db, "dana")).json()) as Record<string, unknown>;
+    expect(body.client_secret_settable).toBe(false);
+  });
+});
+
+/**
+ * F-001: the route's first check is not the last word. The guarded store
+ * UPDATE re-reads the actor's live owner/admin membership inside the same
+ * statement, so a demotion that lands while the request waits on the GitHub
+ * read writes nothing.
+ */
+describe("POST /api/apps/:appId/client-secret — the manager role is re-checked at the write", () => {
+  test("a demotion between the route's check and the guarded write answers 403 and stores nothing", async () => {
+    const db = await world();
+    let demoted = false;
+    // The GitHub read is the route's own await window: drop the membership
+    // while it is in flight, i.e. after the route's canManageApp check.
+    globalThis.fetch = (async () => {
+      if (!demoted) {
+        demoted = true;
+        db.raw
+          .prepare(
+            `UPDATE workspace_members SET role = 'member'
+              WHERE workspace_id = 'default'
+                AND user_id = (SELECT id FROM users WHERE github_login = 'dana')`,
+          )
+          .run();
+      }
+      return Response.json({ client_id: "Iv1.late" });
+    }) as unknown as typeof fetch;
+
+    const res = await post(db, "dana", { client_secret: "late-secret" });
+    expect(demoted).toBe(true);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "forbidden" });
+    expect(row(db)).toEqual({ client_id: null, client_secret_enc: null });
+  });
+
+  test("a membership removed outright before the write is refused the same way", async () => {
+    const db = await world();
+    let removed = false;
+    globalThis.fetch = (async () => {
+      if (!removed) {
+        removed = true;
+        db.raw
+          .prepare(
+            `DELETE FROM workspace_members
+              WHERE workspace_id = 'default'
+                AND user_id = (SELECT id FROM users WHERE github_login = 'dana')`,
+          )
+          .run();
+      }
+      return Response.json({ client_id: "Iv1.late" });
+    }) as unknown as typeof fetch;
+
+    const res = await post(db, "dana", { client_secret: "late-secret" });
+    expect(removed).toBe(true);
+    expect(res.status).toBe(403);
+    expect(row(db)).toEqual({ client_id: null, client_secret_enc: null });
+  });
+});
+
+/**
+ * F-002: every branch of the bot settings read carries the two credential
+ * facts, so the bot page's viewer can state the App's credential status.
+ */
+describe("GET /api/review-bots/:botId/settings — client secret payload flags", () => {
+  const SETTINGS_PATH = `/dashboard/default/api/review-bots/${APP_ROW}/settings`;
+
+  test("the creator-manager reads settable, and configured once a secret is stored", async () => {
+    const db = await world();
+    const before = (await (await get(db, "dana", SETTINGS_PATH)).json()) as Record<string, unknown>;
+    expect(before.can_manage).toBe(true);
+    expect(before.client_secret_configured).toBe(false);
+    expect(before.client_secret_settable).toBe(true);
+
+    stubGithub({ client_id: "Iv1.first" });
+    expect((await post(db, "dana", { client_secret: "creator-secret" })).status).toBe(200);
+
+    const after = (await (await get(db, "dana", SETTINGS_PATH)).json()) as Record<string, unknown>;
+    expect(after.client_secret_configured).toBe(true);
+    expect(after.client_secret_settable).toBe(true);
+  });
+
+  test("another manager reads the status and settable false", async () => {
+    const db = await world();
+    const body = (await (await get(db, "mallory", SETTINGS_PATH)).json()) as Record<string, unknown>;
+    expect(body.client_secret_configured).toBe(false);
+    expect(body.client_secret_settable).toBe(false);
+  });
+
+  test("a plain member reads both facts on the non-manager face", async () => {
+    const db = await world();
+    stubGithub({ client_id: "Iv1.first" });
+    await post(db, "dana", { client_secret: "creator-secret" });
+
+    const body = (await (await get(db, "ada", SETTINGS_PATH)).json()) as Record<string, unknown>;
+    expect(body.can_manage).toBe(false);
+    expect(body.client_secret_configured).toBe(true);
+    expect(body.client_secret_settable).toBe(false);
+  });
+
+  test("a blocked manager reads both facts, and only the creator may set it", async () => {
+    const db = await world();
+    // The App turns owned-but-installed-elsewhere: another workspace's manager
+    // sees the blocked face, with no control over the owning App's credentials.
+    db.raw.prepare(`UPDATE github_apps SET scope = 'owned' WHERE id = '${APP_ROW}'`).run();
+    db.raw
+      .prepare(`INSERT OR IGNORE INTO workspaces (id, slug, name, created_at) VALUES ('ws-tenant', 'ws-tenant', 'Tenant', '2026-01-01T00:00:00.000Z')`)
+      .run();
+    // The tenant's own target is what makes the bot blocked-but-visible there.
+    seedTarget(db, APP_ROW, { workspaceId: "ws-tenant", id: "target-tenant" });
+    await createUser(db, { login: "carol", role: "member" });
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT 'ws-tenant', id, 'admin', '2026-01-01T00:00:00.000Z' FROM users WHERE github_login = 'carol'`,
+      )
+      .run();
+
+    const body = (await (
+      await get(db, "carol", `/dashboard/ws-tenant/api/review-bots/${APP_ROW}/settings`)
+    ).json()) as Record<string, unknown>;
+    expect(body.blocked).toBe(true);
+    expect(body.client_secret_configured).toBe(false);
     expect(body.client_secret_settable).toBe(false);
   });
 });

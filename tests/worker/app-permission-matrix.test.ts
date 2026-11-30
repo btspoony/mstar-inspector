@@ -344,6 +344,8 @@ describe("App detail read-face permission matrix (settings JSON)", () => {
       "blocked_reason",
       "can_edit_chain",
       "can_manage",
+      "client_secret_configured",
+      "client_secret_settable",
       "target_id",
       "viewer_relation",
       "workspace_id",

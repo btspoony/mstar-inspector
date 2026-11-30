@@ -1202,6 +1202,7 @@ export const en = {
     appInfoSynced: "Synced {time}",
     appInfoRefresh: "Refresh from GitHub",
     appInfoRefreshDone: "Identity refreshed from GitHub.",
+    clientSecretHeading: "OAuth client credentials",
     clientSecretLabel: "Client secret",
     clientSecretHint:
       "Generate a new client secret in your GitHub App settings and set the User authorization callback URL to {callback}, then paste the secret here once. If GitHub shows a redirect_uri error during setup, the callback URL is missing.",

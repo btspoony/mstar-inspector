@@ -553,6 +553,30 @@ export function AppClientSecretRow({
   );
 }
 /**
+ * The credential block every App-detail face that is not the manager's App-info
+ * card renders: the installed face and the blocked-manager face both state
+ * whether the App's client secret is configured, and the creator still gets
+ * the input when the server says this viewer may set it.
+ */
+export function AppClientSecretSection(props: {
+  locale: SpaBoot["locale"];
+  githubAppId: number | null;
+  configured: boolean;
+  settable: boolean;
+  onReload?: (options?: { background?: boolean }) => Promise<unknown>;
+}) {
+  return (
+    <FlowSection
+      title={t(props.locale, "settings.clientSecretHeading")}
+      subtitle={t(props.locale, "settings.clientSecretHint", {
+        callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
+      })}
+    >
+      <AppClientSecretRow {...props} />
+    </FlowSection>
+  );
+}
+/**
  * THE pending-installation bind flow, shared by the Apps list and the App
  * detail's install block: POST the bind, follow GitHub's authorize redirect
  * when the route asks for the account proof, else report that the bind landed
