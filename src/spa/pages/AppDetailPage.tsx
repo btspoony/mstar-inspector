@@ -517,8 +517,9 @@ export function InstalledChainSection({
  * creation. Read-only identity header (name, creator, GitHub App ID — each
  * once), the mount metric band, the install/bind block and the workspace's
  * chain with ONE control surface. No credentials, no share, no delete, no
- * metadata refresh, no delivery, no tab bar. A member gets the same rows with
- * every control absent.
+ * metadata refresh, no delivery, no tab bar, and no installation roster — the
+ * table and its cross-workspace count stay on the creator face. A member gets
+ * the same rows with every control absent.
  */
 export function InstalledAppFace({
   locale,
@@ -544,7 +545,6 @@ export function InstalledAppFace({
       : formatCredits(monthSpendRp, payload.rp_per_credit);
   const metrics: Metric[] = [
     { key: t(locale, "appDetail.installed.metricMounted"), value: chain.length },
-    { key: t(locale, "appDetail.installed.metricInstallations"), value: (payload.installations ?? []).length },
     {
       key: t(locale, "appDetail.installed.metricSpend"),
       value: monthValue,
@@ -591,7 +591,6 @@ export function InstalledAppFace({
           onReload={onReload}
         />
       ) : null}
-      <AppInstallationsSection locale={locale} installations={payload.installations ?? []} />
       {chain.length === 0 && (payload.pending_installations ?? []).length > 0 ? (
         <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.pendingBind")}</p>
       ) : (

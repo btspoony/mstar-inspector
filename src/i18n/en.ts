@@ -253,7 +253,6 @@ export const en = {
 
     installed: {
       metricMounted: "Mounted bots",
-      metricInstallations: "Installations",
       metricSpend: "Used this month",
       chainTitle: "Mounted bots",
       addBot: "Add bot",

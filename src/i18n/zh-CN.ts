@@ -225,7 +225,6 @@ export const zhCN: Dictionary = {
     documentPage: "应用",
     installed: {
       metricMounted: "已挂载的机器人",
-      metricInstallations: "安装",
       metricSpend: "本月已用",
       chainTitle: "挂载的机器人",
       addBot: "添加机器人",
