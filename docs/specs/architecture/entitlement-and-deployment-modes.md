@@ -186,13 +186,17 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
 - enqueueing a review for a target on a shared bot: the webhook route decides
   ONCE, before the enqueue, from the TARGET's workspace (the bot's workspace is
   another fact). `handleReviewJob` then takes no KV claim and writes no comment
-  claim, still attaches the Check, and the route chains that Check's `neutral`
-  settlement onto the attach (the webhook may have stopped waiting for it):
-  the delivery freezes the `neutral` intent and releases the claim, and the
-  minute reconciler performs the single remote update, because the refusal lane
-  owns no adapter. The delivery records one terminal `entitlement` failure row
-  and sends nothing; a queued run is never read as concluded on the strength of
-  the persisted intent.
+  claim, records one terminal `entitlement` failure row and sends nothing. The
+  Check rides the same delivery best-effort: the attach and its settlement are
+  each caught, and neither can change the 2xx GitHub is owed. On a fresh head
+  with no prior evidence the settlement freezes the `neutral` skip intent and
+  releases the claim, and the minute reconciler performs the single remote
+  update, because the refusal lane owns no adapter and a queued run is never
+  read as concluded on the strength of the persisted intent. That is the
+  success path only: an unreadable publication proof or gate settles nothing
+  and leaves the row to the recovery lane, a degraded proof freezes a terminal
+  failure, and a publication or inherited review that already exists decides
+  the conclusion instead of the skip sentence.
 
 The gate reads the bot's scope first: only a bot the platform SHARES consults
 the plan. A workspace's own bot never does — a Free workspace keeps reviewing
