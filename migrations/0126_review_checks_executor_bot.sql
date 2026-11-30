@@ -12,9 +12,10 @@
 -- primary key, and a row written before this migration names the Bot as its id
 -- (or "unknown" when there is no id either).
 --
--- Requires 0115's post-split schema: `review_checks` and `review_bots` both
--- exist only after it, and the foreign key names the table it creates. It reads
--- nothing 0125 touches; both land in the same release, and the ledger applies
--- files in filename order, so 0126 still follows 0125 without depending on it.
+-- Requires 0115's post-split shape, not merely its tables' names: the foreign
+-- key must target the NEW `review_bots` 0115 creates, never the pre-split one it
+-- renames to `github_apps`. It reads nothing 0125 touches; both land in the same
+-- release, and the ledger applies files in filename order, so 0126 still follows
+-- 0125 without depending on it.
 
 ALTER TABLE review_checks ADD COLUMN executor_bot_id TEXT REFERENCES review_bots(id);
