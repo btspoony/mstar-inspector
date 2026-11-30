@@ -21,9 +21,9 @@ tags:
 
 ## Problem
 
-Four separate rounds in one iteration produced the same defect shape, each from
-a different author, each approved by a different reviewer until a later seat
-caught it:
+Five separate rounds in one iteration produced the same defect shape, each from
+a different author, each caught by a reviewer rather than by CI — three of them
+only after an earlier approval:
 
 1. A row-height contract: three source comments said the vocabulary was asserted
    in `surface-idioms.test.ts`. The file rendered cards and never imported the
@@ -44,10 +44,10 @@ caught it:
    so a fourth figure with a different label rendered green. The assertion
    claimed the set of figures and examined a subset of it.
 
-Every one passed review because the guard *looked* complete: it had a test, an
-assertion, sometimes a comment explaining why it mattered. The defect is not
-weakness in the check — it is the gap between what the check covers and what its
-name and its documentation claim.
+Every one looked complete: it had a test, an assertion, sometimes a comment
+explaining why it mattered. The defect is not weakness in the check — it is the
+gap between what the check covers and what its name and its documentation
+claim.
 
 ## Rule
 
@@ -116,7 +116,7 @@ the fixture's own green run — which is the reason the rule exists.
 
 ## Why this matters more than it looks
 
-The four instances in the Problem section were found by *review*, not by CI, and
+The five instances in the Problem section were found by *review*, not by CI, and
 three of them had already been approved once. A guard's value is not that it
 exists; it is that its failure mode is louder than the defect. Where that is not
 true, the guard has converted a visible bug into an invisible one — and a

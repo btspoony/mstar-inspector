@@ -11,7 +11,7 @@
  *   4. one chain control the installed chain has exactly one move/remove/add surface
  *   5. Credits           every amount is `N.NN Credits`, and no rendered string says RP
  *   6. archived          listed as 已归档, unavailable in an App chain, banner to the consumer
- *   7. bots list         two sections, create in the owned header only for a manager
+ *   7. bots list         one table with two group bands, create in the page header only for a manager
  *
  * Fixtures are built locally and minimally on purpose: importing another test's
  * fixture would let one file's shape silently redefine this contract.

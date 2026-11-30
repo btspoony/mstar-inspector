@@ -1,8 +1,8 @@
 /**
- * Task 9 — the /bots list (prototype screen 5): TWO sections instead of a
- * filter, the create action in the owned section only and only for a manager,
- * a dialog that POSTs the create route, the muted archived row with its pill,
- * and Credits at the payload's own rate.
+ * Task 9 — the /bots list (prototype screen 5): one table with two group bands
+ * instead of a filter, the create action in the page header and only for a
+ * manager, a dialog that POSTs the create route, the muted archived row with
+ * its pill, and Credits at the payload's own rate.
  */
 import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
