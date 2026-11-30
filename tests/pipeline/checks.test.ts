@@ -38,6 +38,7 @@ import {
   createCheckBeginLatch,
   createCheckLifecycle,
   decideConclusion,
+  readCheckExecutor,
   remoteBelongsTo,
   toCheckRemote,
   type CheckRunPayload,
@@ -4036,22 +4037,27 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     expect(unreadable.summary).toContain(`published as GitHub App "${APP_ID}"`);
   });
 
-  test("a stored \"unknown\" Bot name is data; only a missing RECORD omits the sentence", () => {
-    // The distinction the contract draws: `executor: null` (no recorded row)
-    // omits the sentence, while a recorded row whose name lookup failed still
-    // names what it has — the id, which `readCheckExecutor` sets to the row's
-    // id and whose template fallback is the literal "unknown".
-    const recordedButNameless = decideConclusion({
-      proof,
-      outcome: "expired",
-      gate,
-      review,
-      executor: { appId: APP_ID, appName: null, botId: null, botName: "unknown" },
-    });
-    expect(recordedButNameless.summary).toContain('Executed by review bot "unknown"');
-    expect(recordedButNameless.summary).not.toBe(
-      CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null),
-    );
+  test("through the REAL read path: a nameless recorded id prints it, a missing record omits the sentence", async () => {
+    const db = await seededDb();
+    // A recorded id (`0126` wrote it) whose Bot row names it — then the Bot is
+    // deleted, which is the shape that yields a null name for a live id.
+    db.raw.prepare(`UPDATE review_bots SET name = 'infra-review' WHERE id = ?`).run(APP_ID);
+    db.raw.prepare(`UPDATE review_bots SET deleted_at = datetime('now') WHERE id = ?`).run(APP_ID);
+
+    const named = await readCheckExecutor(db, SCOPE, APP_ID);
+    expect(named).toMatchObject({ botId: APP_ID, botName: null });
+    expect(named).not.toBeNull();
+    // A recorded id with no readable name falls back to the ID it holds.
+    const recorded = decideConclusion({ proof, outcome: "expired", gate, review, executor: named });
+    expect(recorded.summary).toContain(`Executed by review bot "${APP_ID}"`);
+    expect(recorded.summary).toMatch(/published as GitHub App "checks-test"\.$/);
+
+    // A missing record: the read answers null and the sentence is absent.
+    const absent = await readCheckExecutor(db, SCOPE, null);
+    expect(absent).toBeNull();
+    const bare = decideConclusion({ proof, outcome: "expired", gate, review, executor: absent });
+    expect(bare.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null));
+    expect(bare.summary).not.toContain("Executed by");
   });
 
   test("a caller with no recorded executor states executor: null and every summary stays byte-identical", () => {
