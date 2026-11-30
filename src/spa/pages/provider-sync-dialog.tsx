@@ -51,7 +51,7 @@ function OpenProviderSyncDialog({
       );
       const body = await res.text();
       if (!res.ok) {
-        setNotice({ kind: "error", message: settingsErrorMessage(locale, body) });
+        setNotice({ kind: "error", message: settingsErrorMessage(locale, body, "common.loadFailed") });
         return;
       }
       setPreview(JSON.parse(body) as Preview);

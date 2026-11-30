@@ -89,10 +89,12 @@ describe("the provider model sync dialog (I-000644)", () => {
       expect(view.byText(t("en", "settings.providers.sync.confirm"))?.disabled).toBe(true);
       await view.click(view.byText(t("en", "settings.providers.sync.action")));
       expect(view.byText(t("en", "settings.providers.sync.confirm"))?.disabled).toBe(true);
-      expect(view.container.ownerDocument.body.textContent).toContain("Provider unavailable");
+      // The read's own fallback, never the response body.
+      expect(view.container.ownerDocument.body.textContent).toContain(t("en", "common.loadFailed"));
+      expect(view.container.ownerDocument.body.textContent).not.toContain("Provider unavailable");
       await view.setOpen(false);
       await view.setOpen(true);
-      expect(view.container.ownerDocument.body.textContent).not.toContain("Provider unavailable");
+      expect(view.container.ownerDocument.body.textContent).not.toContain(t("en", "common.loadFailed"));
       await view.click(view.byText(t("en", "settings.providers.sync.action")));
       expect(view.byText(t("en", "settings.providers.sync.confirm"))?.disabled).toBe(false);
       expect(fetches).toBe(3);
@@ -147,9 +149,9 @@ describe("the provider model sync dialog (I-000644)", () => {
         if (failure === "refusal") resolve(new Response("Sync refused", { status: 503 }));
         else reject(new Error("offline"));
       });
-      expect(view.container.ownerDocument.body.textContent).toContain(
-        failure === "refusal" ? "Sync refused" : t("en", "common.saveFailed"),
-      );
+      // Both a refusal and a network failure render this write's own copy.
+      expect(view.container.ownerDocument.body.textContent).toContain(t("en", "common.saveFailed"));
+      expect(view.container.ownerDocument.body.textContent).not.toContain("Sync refused");
       expect(view.outcomes).toEqual([]);
       expect(view.reloads).toEqual([]);
       expect(view.byText(t("en", "common.cancel"))?.disabled).toBe(false);
@@ -207,6 +209,25 @@ describe("the provider model sync dialog (I-000644)", () => {
         t("en", "settings.error.providerModelsKeyRequired", { provider: "deepseek" }),
       );
       expect(view.byText(t("en", "settings.providers.sync.confirm"))?.disabled).toBe(true);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a preview refusal the SPA cannot map renders the READ fallback, never a save failure", async () => {
+    const view = await mount(
+      async () =>
+        new Response(JSON.stringify({ error: "preview unavailable" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    try {
+      await view.click(view.byText(t("en", "settings.providers.sync.action")));
+      const document = view.container.ownerDocument;
+      expect(document.body.textContent).toContain(t("en", "common.loadFailed"));
+      expect(document.body.textContent).not.toContain(t("en", "common.saveFailed"));
+      expect(document.body.textContent).not.toContain("preview unavailable");
     } finally {
       await view.cleanup();
     }

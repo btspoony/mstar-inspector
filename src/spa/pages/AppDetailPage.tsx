@@ -27,6 +27,7 @@ import {
   SettingsView,
   pendingConfirmCopy,
   postPinnedOutcome,
+  settingsErrorMessage,
 } from "./SettingsPage";
 import { AppDeliveryTab } from "./AppDeliveryTab";
 import { fetchJson, patchJson } from "../api";
@@ -900,12 +901,15 @@ export function AppShareSection({
   async function submitScope(scope: "owned" | "shared"): Promise<void> {
     setBusy(true);
     try {
-      const { status } = await patchJson(
+      const { status, body } = await patchJson(
         `${apiBase()}/api/apps/${encodeURIComponent(appId)}/scope`,
         { scope, ...(scope === "owned" ? { confirm: true } : {}) },
       );
       if (status < 200 || status >= 300) {
-        setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+        // This route's 404/409 refusals still carry English prose and no key,
+        // so the resolver's write fallback is the only copy they can render
+        // (the resilience spec's § Known limitations records it).
+        setNotice({ kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") });
         return;
       }
       const saved = t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved");

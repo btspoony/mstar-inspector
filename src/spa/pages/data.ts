@@ -2215,6 +2215,12 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
 /**
  * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
+ *
+ * A refusal arrives in one of two shapes: the plan/platform rule as a bare
+ * `error` token the dialog compares, or the shared-bot capability refusal as a
+ * keyed body. The keyed body carries no `created` list and still parses (empty),
+ * so the dialog hands it to the refusal resolver instead of treating it as an
+ * unreadable answer.
  */
 export function parseTargetCreate(body: string): {
   created: CreatedTarget[];
@@ -2228,9 +2234,11 @@ export function parseTargetCreate(body: string): {
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.created)) return null;
+  if (!isRecord(parsed)) return null;
+  const written = Array.isArray(parsed.created) ? parsed.created : typeof parsed.key === "string" ? [] : null;
+  if (written === null) return null;
   const created: CreatedTarget[] = [];
-  for (const value of parsed.created) {
+  for (const value of written) {
     if (!isRecord(value)) continue;
     const { target_id, repo_id, repo_owner, repo_name } = value;
     if (

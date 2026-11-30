@@ -180,7 +180,9 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
   install chain to decide `botScope` — a chain that mounts a bot the workspace
   owns is admitted on ownership, exactly as the relay admits it, so the plan is
   read only for a chain that can execute solely through a shared bot. A refusal
-  answers the plan-named `400` body and writes nothing: no target, no audit row;
+  answers a keyed `400` body naming the key
+  `targets.addDialog.sharedBotNotInPlan` and carrying the resolved plan in its
+  `params`, and writes nothing: no target, no audit row;
 - enqueueing a review for a target on a shared bot: the webhook route decides
   ONCE, before the enqueue, from the TARGET's workspace (the bot's workspace is
   another fact). `handleReviewJob` then takes no KV claim and writes no comment

@@ -8,17 +8,17 @@ const settingsPage = readFileSync(join(import.meta.dir, "../../src/spa/pages/Set
 
 describe("settings operation status", () => {
   test.each([0, 199, 302, 400, 500])("status %i never reports success, including an empty opaque response", (status) => {
-    expect(settingsOpOutcome("en", status, "")).toEqual({ kind: "error", message: t("en", "common.loadFailed") });
+    expect(settingsOpOutcome("en", status, "")).toEqual({ kind: "error", message: t("en", "common.saveFailed") });
   });
 
   test.each([200, 201, 204, 299])("status %i reports a successful save", (status) => {
     expect(settingsOpOutcome("en", status, "")).toEqual({ kind: "success", message: t("en", "settings.changesSaved") });
   });
 
-  test("2xx no-change stays a warning and 4xx retains its refusal message", () => {
+  test("2xx no-change stays a warning and a prose 4xx renders the write fallback, never the prose", () => {
     expect(settingsOpOutcome("en", 200, JSON.stringify({ changed: false })).kind).toBe("warn");
     expect(settingsOpOutcome("en", 403, JSON.stringify({ message: "Not allowed" })))
-      .toEqual({ kind: "error", message: "Not allowed" });
+      .toEqual({ kind: "error", message: t("en", "common.saveFailed") });
   });
 });
 
@@ -77,14 +77,13 @@ describe("SPA 400-body resolution contract", () => {
 describe("malformed refusal params (both readers)", () => {
   const malformed: unknown[] = [{ provider: { id: "acme" } }, ["acme"]];
 
-  test("settingsErrorMessage: an object/array param refuses the keyed face (site 1)", () => {
+  test("settingsErrorMessage: an object/array param renders the calling surface's fallback", () => {
     for (const params of malformed) {
-      const face = settingsErrorMessage(
-        "en",
-        JSON.stringify({ key: "settings.error.providerUnknown", params }),
-      );
-      expect(face).toBe(t("en", "common.loadFailed"));
-      expect(face).not.toContain("[object Object]");
+      const body = JSON.stringify({ key: "settings.error.providerUnknown", params });
+      const write = settingsErrorMessage("en", body, "common.saveFailed");
+      expect(write).toBe(t("en", "common.saveFailed"));
+      expect(write).not.toContain("[object Object]");
+      expect(settingsErrorMessage("en", body, "common.loadFailed")).toBe(t("en", "common.loadFailed"));
     }
   });
 
@@ -106,8 +105,40 @@ describe("malformed refusal params (both readers)", () => {
 
   test("a well-formed params map still interpolates at both sites", () => {
     const body = JSON.stringify({ key: "settings.error.providerUnknown", params: { provider: "acme" } });
-    expect(settingsErrorMessage("en", body)).toBe(t("en", "settings.error.providerUnknown", { provider: "acme" }));
+    expect(settingsErrorMessage("en", body, "common.saveFailed")).toBe(
+      t("en", "settings.error.providerUnknown", { provider: "acme" }),
+    );
     expect(verifyRefusalMessage("en", 400, body)).toBe(t("en", "settings.error.providerUnknown", { provider: "acme" }));
+  });
+});
+
+describe("the resolver renders only dictionary copy", () => {
+  test("an unknown key, a keyless body and a raw body each render the call site's fallback", () => {
+    const bodies = [
+      JSON.stringify({ key: "settings.error.from_a_newer_server", message: "Server prose" }),
+      JSON.stringify({ message: "Server prose" }),
+      JSON.stringify({ error: "app is outside the official workspace" }),
+      "not json at all",
+      "",
+    ];
+    for (const body of bodies) {
+      expect(settingsErrorMessage("en", body, "common.saveFailed")).toBe(t("en", "common.saveFailed"));
+      expect(settingsErrorMessage("en", body, "common.loadFailed")).toBe(t("en", "common.loadFailed"));
+    }
+  });
+
+  test("a keyed refusal carries its own copy, never the server message beside it", () => {
+    expect(
+      settingsErrorMessage(
+        "en",
+        JSON.stringify({
+          key: "targets.addDialog.sharedBotNotInPlan",
+          params: { plan: "free" },
+          message: "This target was not created on the shared bot.",
+        }),
+        "common.saveFailed",
+      ),
+    ).toBe(t("en", "targets.addDialog.sharedBotNotInPlan", { plan: "free" }));
   });
 });
 
