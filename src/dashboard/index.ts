@@ -5603,7 +5603,9 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   }
 
   // A second tab or a reload must not silently invalidate the first page's
-  // forms: a still-valid intent for THIS login and installation is reused as-is.
+  // forms, so a live intent for THIS login and installation is reused — but only
+  // while at least SETUP_INTENT_REUSE_MIN_REMAINING_SEC remains, so the reader is
+  // never handed a form that expires while being filled in.
   const existingIntent = getCookie(c, SETUP_INTENT_COOKIE);
   const reusableIntent =
     existingIntent !== undefined &&
@@ -5680,16 +5682,14 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   // and a role removed after it rendered must not authorize anything.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   const chosen = candidates.find((workspace) => workspace.id === workspaceId);
-  // A role removed after the page rendered: the same bind-denied face its
-  // siblings use, still with no write and no OAuth.
   if (chosen === undefined) {
-    // A valid session whose role changed: never the sign-in-failed face.
+    // The page's list is a suggestion. With NO candidate left, this is the same
+    // refusal the GET guard answers; with others still available, the caller has
+    // a real next step, so it gets the claim-unavailable notice. Either way:
+    // never the sign-in-failed face, no write, no OAuth.
+    if (candidates.length === 0) return c.html(forbiddenPage(session.login, locale), 403);
     return c.html(
-      noticePage(
-        "settings.claimCandidateGoneTitle",
-        "settings.claimCandidateGone",
-        locale,
-      ),
+      noticePage("settings.claimCandidateGoneTitle", "settings.claimCandidateGone", locale),
       403,
     );
   }

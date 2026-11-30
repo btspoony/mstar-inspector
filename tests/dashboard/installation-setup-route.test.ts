@@ -627,6 +627,22 @@ describe("GET /setup/{appId}", () => {
     expect(otherIntent).not.toBe(firstIntent);
   });
 
+  test("a POST left with NO candidate answers the plain guard refusal, not the chooser notice", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const before = written(db);
+    const form = await formOf(db, "alice", SECOND);
+    // Both candidates lose the caller: nothing is left to choose.
+    db.raw.run("DELETE FROM workspace_members WHERE workspace_id IN (?, ?)", [OWNER, SECOND]);
+    const res = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(res.status).toBe(403);
+    const html = await res.text();
+    // The GET guard's face: this is not "pick another workspace".
+    expect(html).toContain(t("en", "common.error.forbiddenTitle"));
+    expect(html).not.toContain(t("en", "settings.claimCandidateGone"));
+    expect(res.headers.get("Location")).toBeNull();
+    expect(written(db)).toBe(before);
+  });
+
   test("a nearly-dead intent is not reused: the GET mints a fresh one and sets its cookie", async () => {
     const db = await world({ scope: "shared", second: true });
     const session = `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}`;
@@ -691,7 +707,9 @@ describe("GET /setup/{appId}", () => {
     expect(html).toContain(t("en", "settings.claimCandidateGoneTitle"));
     expect(html).toContain(t("en", "settings.claimCandidateGone"));
     expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
-    expect(html).not.toContain(t("en", "common.error.signInErrorBody", { message: "" }).split("{message}")[0]!.trim());
+    // `errorPage` links back to /dashboard/login; this notice must not, because
+    // the session is fine and re-signing-in is not the fix.
+    expect(html).not.toContain('href="/dashboard/login"');
     expect(res.headers.get("Location")).toBeNull();
     expect(written(db)).toBe(before);
   });
