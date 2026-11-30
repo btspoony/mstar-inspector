@@ -133,6 +133,68 @@ describe("check-adr-anchors", () => {
     }
   });
 
+  test("a root file, a bare anchor and a nested span anchor are all read", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "AGENTS.md": SOURCE,
+      "src/thing.ts": SOURCE,
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "The duty lives at `AGENTS.md:999999`, bare `src/thing.ts:999999` in prose,",
+        "and inside a longer span `see src/thing.ts:999999 for the claim`.",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  AGENTS.md:999999`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:999999`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:6  src/thing.ts:999999`);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("every line and range endpoint must be positive, not only the maximum", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "src/thing.ts": SOURCE,
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "A list at `src/thing.ts:0,1` and a range at `src/thing.ts:0–1`.",
+        "A positive list and range stay clean: `src/thing.ts:1,2–3`.",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:0,1`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:0–1`);
+      expect(out).not.toContain("src/thing.ts:1,2–3");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("an empty or whitespace-only Spec: value fails", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      ...record([...HEADER, "Spec:", "", "Spec:   "]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  Spec:`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  Spec:`);
+    } finally {
+      cleanup();
+    }
+  });
+
   test("a missing ADR tree fails closed and names the path", () => {
     const { root, cleanup } = fixture({});
     try {

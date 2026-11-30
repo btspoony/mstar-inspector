@@ -32,13 +32,16 @@ import { join, relative, resolve, sep } from "node:path";
 
 const ADR_ROOT = join(".agents", "adr");
 
-// A code span holding exactly one path:line anchor. The path must carry a slash
-// (both real trees and extensionless files live below the repository root) and
-// the numbers are positive integers in ranges or comma lists.
-const ANCHOR_SPAN = /^([\w.@-]+(?:\/[\w.@-]+)+):(\d+(?:[-–,]\d+)*)$/;
-const CODE_SPAN = /`([^`\n]+)`/g;
+// An inline path:line anchor anywhere on the line: a repository-relative path
+// (root files and extensionless names included) followed by one or more line
+// numbers, ranges or comma lists. A `.` in the last segment or a bare
+// `Dockerfile` is required, and a non-digit after the colon (`host:port`, a URL
+// scheme) never matches.
+const PATH_LINE = /(?<![\w./@-])([\w.@-]+(?:\/[\w.@-]+)*\.[\w-]+|[\w.@-]+(?:\/[\w.@-]+)+):(\d+(?:[-–,]\d+)*)/g;
 const HEADING = /^(#{2,4})\s+(.*)$/;
-const SPEC = /^Spec:\s*(.+)$/;
+// The value is captured even when empty, so `Spec:` with nothing after it is a
+// failure rather than a line that never matched.
+const SPEC = /^Spec:(.*)$/;
 
 // A heading may itself carry a comma (`7.7 Publication journal, complete
 // payload …`), so only a comma followed by a spec path starts a new entry.
@@ -120,6 +123,7 @@ function lineCount(root: string, path: string): number | null {
 
 function checkSpec(root: string, adr: AdrFile, line: number, value: string): Failure[] {
   const failures: Failure[] = [];
+  if (value.trim() === "") return [{ adr: adr.path, line, anchor: "Spec:" }];
   for (const part of value.split(SPEC_SEPARATOR).map((item) => item.trim()).filter(Boolean)) {
     const [pathPart, ...headingParts] = part.split("§");
     const path = (pathPart ?? "").trim();
@@ -140,11 +144,14 @@ function checkSpec(root: string, adr: AdrFile, line: number, value: string): Fai
 
 function checkPathLine(root: string, adr: AdrFile, line: number, path: string, numbers: string): Failure | null {
   const anchor = `${path}:${numbers}`;
-  const highest = Math.max(...numbers.split(/[-–,]/).map(Number));
-  // Line 0 addresses no source line, so it can never resolve.
-  if (!Number.isFinite(highest) || highest < 1) return { adr: adr.path, line, anchor };
+  // Every number and both endpoints of every range must address a real line:
+  // `0,1` and `0–1` name line 0 even though 1 exists.
+  const cited = numbers.split(/[-–,]/).map(Number);
+  if (cited.some((n) => !Number.isInteger(n) || n < 1)) return { adr: adr.path, line, anchor };
   const count = lineCount(root, path);
-  return count !== null && count >= highest ? null : { adr: adr.path, line, anchor };
+  if (count === null) return { adr: adr.path, line, anchor };
+  const highest = Math.max(...cited);
+  return count >= highest ? null : { adr: adr.path, line, anchor };
 }
 
 export function checkAnchors(root: string): Failure[] {
@@ -167,10 +174,9 @@ export function checkAnchors(root: string): Failure[] {
       if (fenced) return;
       const spec = SPEC.exec(text)?.[1];
       if (spec !== undefined) failures.push(...checkSpec(root, adr, line, spec));
-      for (const span of text.matchAll(CODE_SPAN)) {
-        const anchor = ANCHOR_SPAN.exec((span[1] ?? "").trim());
-        if (anchor === null) continue;
-        const failure = checkPathLine(root, adr, line, anchor[1] ?? "", anchor[2] ?? "");
+      for (const [, path, numbers] of text.matchAll(PATH_LINE)) {
+        if (path === undefined || numbers === undefined) continue;
+        const failure = checkPathLine(root, adr, line, path, numbers);
         if (failure !== null) failures.push(failure);
       }
     });
