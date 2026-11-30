@@ -1,7 +1,7 @@
 # ADR: A workspace's stored default App, and the platform App as the official workspace's default
 
 Status: implemented — shipped with the platform-App iteration (`2026-11-30`)
-Spec: docs/specs/architecture/entitlement-and-deployment-modes.md, docs/specs/feature/bot-scope-and-claiming.md, docs/specs/feature/repository-surface.md
+Spec: docs/specs/feature/repository-surface.md § Add repository, docs/specs/feature/bot-scope-and-claiming.md § Official workspace, docs/specs/architecture/entitlement-and-deployment-modes.md § 1. Plan catalogue
 
 ## Problem
 

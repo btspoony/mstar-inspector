@@ -6714,7 +6714,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     const row = checkRowFor(db, SHA);
     expect(row.desired).toBe("success");
     expect(row.desired_summary).toBe(
-      `No new changes since the reviewed head ${SHA.slice(0, 7)}; its own gate result is inherited: verdict "ship it", score 85 (floor ${GATE.minScore}; allowed: ship it).`,
+      `No new changes since the reviewed head ${SHA.slice(0, 7)}; its own gate result is inherited: verdict "ship it", score 85 (floor ${GATE.minScore}; allowed: ship it). Executed by review bot "consumer-test-app"; published as GitHub App "consumer-test-app".`,
     );
     expect(row.recovery_state).toBe("remote-unconfirmed");
     expect(row.holder).toBeNull();
@@ -10264,6 +10264,9 @@ describe("partial seat coverage — a delivered review passes and says what it c
   // The ONE sentence both faces share (coverage-wire.ts): the Check summary and
   // the published body must carry it verbatim.
   const SEAT_LINE = "Reviewed 1/2 seats; stopped by cap — not reviewed: correctness (src/a.ts)";
+  // The required executor sentence stays FINAL: coverage rides before it.
+  const EXECUTOR_SENTENCE =
+    ` Executed by review bot "consumer-test-app"; published as GitHub App "consumer-test-app".`;
 
   async function consumerFor(db: TestD1) {
     return createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
@@ -10289,8 +10292,9 @@ describe("partial seat coverage — a delivered review passes and says what it c
     expect(terminal.status).toBe("completed");
     expect(terminal.conclusion).toBe("success");
     expect(terminal.output.summary).toBe(
-      `${CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 85, GATE, EXECUTOR)} ${SEAT_LINE}`,
+      `${CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 85, GATE, null)} ${SEAT_LINE}${EXECUTOR_SENTENCE}`,
     );
+    expect(terminal.output.summary.endsWith(EXECUTOR_SENTENCE)).toBe(true);
     expect(checkRowFor(db, SHA).desired).toBe("success");
     expect(failureRows(db)).toHaveLength(0);
   });
@@ -10431,7 +10435,7 @@ describe("partial seat coverage — a delivered review passes and says what it c
     expect(body).toContain(normalizedLine);
     // And the exact sentence — not a close variant — is what both carry:
     const summaryLine = terminal.output.summary.slice(terminal.output.summary.indexOf("Reviewed "));
-    expect(summaryLine).toBe(normalizedLine);
+    expect(summaryLine).toBe(`${normalizedLine}${EXECUTOR_SENTENCE}`);
     expect(terminal.output.summary).not.toContain("mstar-inspector:");
     expect(body).not.toContain("round=99");
   });
@@ -10551,7 +10555,7 @@ describe("partial seat coverage — a delivered review passes and says what it c
     // No live formatting: the unescaped metacharacters never appear as pairs
     // or bare table/heading syntax in either surface's coverage sentence.
     const summaryTail = terminal.output.summary.slice(terminal.output.summary.indexOf("Reviewed "));
-    expect(summaryTail).toBe(expectedLine);
+    expect(summaryTail).toBe(`${expectedLine}${EXECUTOR_SENTENCE}`);
   });
 
   test("a mixed round renders the dominant headline plus only the reasons that add information", async () => {
@@ -10576,7 +10580,7 @@ describe("partial seat coverage — a delivered review passes and says what it c
     const terminal = checkRequests.at(-1)!.params as unknown as ChecksUpdateParams;
     expect(terminal.conclusion).toBe("success");
     expect(terminal.output.summary).toContain(line);
-    expect(terminal.output.summary.slice(terminal.output.summary.indexOf("Reviewed "))).toBe(line);
+    expect(terminal.output.summary.slice(terminal.output.summary.indexOf("Reviewed "))).toBe(`${line}${EXECUTOR_SENTENCE}`);
     expect(body).toContain(line);
   });
 
@@ -10594,7 +10598,7 @@ describe("partial seat coverage — a delivered review passes and says what it c
     const line = "Reviewed 1/2 seats; stopped by a seat failure — not reviewed: correctness (src/a.ts)";
     const terminal = checkRequests.at(-1)!.params as unknown as ChecksUpdateParams;
     expect(terminal.conclusion).toBe("success");
-    expect(terminal.output.summary.slice(terminal.output.summary.indexOf("Reviewed "))).toBe(line);
+    expect(terminal.output.summary.slice(terminal.output.summary.indexOf("Reviewed "))).toBe(`${line}${EXECUTOR_SENTENCE}`);
     expect(publishedBody()).toContain(line);
   });
 

@@ -2355,7 +2355,7 @@ async function freezeKnownStop(
       deps.env.DB,
       attemptId,
       lease,
-      decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion }),
+      decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion, executor: null }),
       null,
       now,
     );

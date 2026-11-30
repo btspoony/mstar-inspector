@@ -1,8 +1,7 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { splitIntegrity } from "../../src/admin/data-upgrades/split-integrity";
-import { orphanInstallStateSql } from "../../src/dashboard/apps-store";
+import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { orphanLedgerAttributionBot } from "../../src/admin/data-upgrades/usage-bot-attribution";
 const TS = "2026-01-01T00:00:00.000Z";
 
@@ -210,20 +209,40 @@ describe("split-integrity — verify-only shape", () => {
     }
   });
 
-  test("the report and the sweep share one predicate", () => {
-    const predicate = orphanInstallStateSql("s");
-    // Both readers reference the one exported function; the sweep builds its
-    // EXISTS around it and the report builds its count statement from it.
-    const storeSrc = readFileSync(
-      new URL("../../src/dashboard/apps-store.ts", import.meta.url).pathname,
-      "utf8",
-    );
-    const reportSrc = readFileSync(
-      new URL("../../src/admin/data-upgrades/split-integrity.ts", import.meta.url).pathname,
-      "utf8",
-    );
-    expect(storeSrc).toContain('orphanInstallStateSql("s")');
-    expect(reportSrc).toContain('orphanInstallStateSql("s")');
-    expect(typeof predicate).toBe("string");
+  test("the sweep and the report agree on which install states are orphans", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, "app-owner");
+    seedState(db, "app-owner", "default"); // owner state, zero installations — LEGAL
+
+    seedWorkspace(db, "ws-consumer");
+    seedApp(db, "app-bound");
+    seedInstallation(db, { appId: "app-bound", installationId: 501, bound: "ws-consumer" });
+    db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-bound'").run();
+    seedState(db, "app-bound", "ws-consumer"); // live bind — LEGAL
+
+    seedApp(db, "app-orphan");
+    seedState(db, "app-orphan", "default");
+    db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-orphan'").run();
+    seedInstallation(db, { appId: "app-orphan", installationId: 502, bound: "default", removed: true });
+
+    expect((await splitIntegrity.preflight(db)).install_states_orphaned).toBe(1);
+
+    const store = createReviewBotsStore(db);
+    const observedAt = await store.currentTimestamp();
+    await store.reconcileInstallations("app-owner", [], observedAt);
+    await store.reconcileInstallations("app-bound", [501], observedAt);
+    await store.reconcileInstallations("app-orphan", [], observedAt);
+
+    // Both readers reached "orphan" about the same row: the sweep deleted it and
+    // the report's count dropped with it. A forked predicate shows up here as a
+    // legal state deleted, or as an orphan the report still counts.
+    expect((await splitIntegrity.verify(db, { runStartedAt: null })).install_states_orphaned).toBe(0);
+    const states = db.raw
+      .query("SELECT github_app_id, workspace_id FROM app_installations ORDER BY github_app_id")
+      .all() as Array<{ github_app_id: string; workspace_id: string }>;
+    expect(states).toEqual([
+      { github_app_id: "app-bound", workspace_id: "ws-consumer" },
+      { github_app_id: "app-owner", workspace_id: "default" },
+    ]);
   });
 });

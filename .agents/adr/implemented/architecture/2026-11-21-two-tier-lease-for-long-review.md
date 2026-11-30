@@ -31,6 +31,6 @@ A successor must have evidence that the old executor cannot act: the current fen
 
 ## Risks
 
-The two leases expire independently. Reconciliation may delay capacity reuse or settlement while proof is missing, and local fencing cannot undo a request already accepted by GitHub (`docs/specs/feature/review-lifecycle.md:35,399–407`).
+The two leases expire independently. Reconciliation may delay capacity reuse or settlement while proof is missing, and local fencing cannot undo a request already accepted by GitHub (`docs/specs/feature/review-lifecycle.md` § Invariants RL-12).
 
 The PR author may see the Check stay in progress materially longer than the old round clock. Only the [operator's end-to-end cap](2026-11-21-review-duration-owned-by-operator.md) bounds that wait, not the publication lease. While the attempt is live the author sees an in-progress Check with no failure text; the [failure-status decision](2026-11-21-review-failure-user-facing-status.md) owns terminal wording.

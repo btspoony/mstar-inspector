@@ -2,11 +2,11 @@
 
 Status: implemented — the paging lane shipped in `807f9499` and the maintenance lane in
 `a2563f3f`; both replaced an earlier single-row latch that never converged under review.
-Spec: docs/deploy.md § Cron failure sweep
+Spec: docs/specs/architecture/operator-admin-surface.md § 4. Platform audit
 
 ## Problem
 
-The 15-minute sweep posts a webhook when the trailing-window failure count crosses a threshold.
+The 15-minute sweep posts a webhook when the trailing-window failure count crosses a threshold (runbook: `docs/deploy.md` § Cron failure sweep (architect verdict AL-6)).
 A breach that persists must not re-post on every sweep, which needs some cross-sweep state.
 The first shape used `review_runtime_settings['platform.alert.failure_paging']` as a latch:
 read it, post on the crossing, write it after a 2xx, delete it on a healthy window.
