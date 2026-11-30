@@ -284,32 +284,46 @@ describe("creator face — the share block is one framed section", () => {
     });
   });
 
-  test("the switch is the non-destructive variant in both states", async () => {
-    for (const [scope, label] of [
-      ["owned", "apps.shareAppSwitch"],
-      ["shared", "apps.shareAppStop"],
-    ] as const) {
-      const markup = renderToStaticMarkup(
-        createElement(AppShareSection, {
-          locale: "en" as const,
-          appId: "1",
-          app: { scope },
-          onReload: async () => true,
-        }),
+  test("the switch keeps one setting name while aria-checked carries the state", async () => {
+    const read = async (scope: "owned" | "shared") =>
+      withMarkup(
+        renderToStaticMarkup(
+          createElement(AppShareSection, {
+            locale: "en" as const,
+            appId: "1",
+            app: { scope },
+            onReload: async () => true,
+          }),
+        ),
+        (container) => {
+          const control = container.querySelector('[role="switch"]');
+          const all = [...container.querySelectorAll("[class]")];
+          return {
+            name: control?.textContent ?? null,
+            checked: control?.getAttribute("aria-checked") ?? null,
+            // A destructive variant paints its own background/text; the shared
+            // Button base's `aria-invalid:*destructive*` classes carry neither.
+            destructive: all.filter(
+              (node) =>
+                node.className.includes("bg-destructive") &&
+                node.className.includes("text-destructive-foreground"),
+            ).length,
+            secondary: control?.className.includes("bg-secondary") ?? false,
+          };
+        },
       );
-      const found = await withMarkup(markup, (container) => {
-        const control = container.querySelector('[role="switch"]');
-        const all = [...container.querySelectorAll("[class]")];
-        return {
-          label: control?.textContent ?? null,
-          destructive: all.filter((node) =>
-            /\b(?:bg-destructive|text-destructive)\b/.test(node.className),
-          ).length,
-          secondary: control?.className.includes("bg-secondary") ?? false,
-        };
-      });
-      expect(found).toEqual({ label: t("en", label), destructive: 0, secondary: true });
-    }
+    expect(await read("owned")).toEqual({
+      name: t("en", "apps.shareAppSwitch"),
+      checked: "false",
+      destructive: 0,
+      secondary: true,
+    });
+    expect(await read("shared")).toEqual({
+      name: t("en", "apps.shareAppSwitch"),
+      checked: "true",
+      destructive: 0,
+      secondary: true,
+    });
   });
 
   test("turning sharing on writes at once — no dialog, no confirm flag", async () => {
@@ -335,8 +349,10 @@ describe("creator face — the share block is one framed section", () => {
       expect(view.dialog()?.textContent).toContain(t("en", "apps.shareAppConfirmOff"));
 
       const confirm = view.buttonIn(view.dialog(), t("en", "apps.shareAppStop"));
-      // The one destructive-variant control in the section is this dialog action.
-      expect(confirm?.className.includes("destructive")).toBe(true);
+      // The one destructive-variant control in the section is this dialog action:
+      // its variant paints both halves the shared base does not.
+      expect(confirm?.className.includes("bg-destructive")).toBe(true);
+      expect(confirm?.className.includes("text-destructive-foreground")).toBe(true);
       await view.click(confirm);
 
       expect(view.scopeCalls()).toEqual([

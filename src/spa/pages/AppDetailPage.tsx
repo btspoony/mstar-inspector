@@ -940,7 +940,7 @@ export function AppShareSection({
               else void submitScope("shared");
             }}
           >
-            {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
+            {t(locale, "apps.shareAppSwitch")}
           </Button>
         </div>
         <NoticeRegion notice={notice} />
