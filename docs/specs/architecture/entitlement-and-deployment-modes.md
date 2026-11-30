@@ -192,12 +192,12 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
   with no prior evidence the settlement freezes the `neutral` skip intent and
   releases the claim, and the minute reconciler performs the single remote
   update, because the refusal lane owns no adapter and a queued run is never
-  read as concluded on the strength of the persisted intent. That is the
-  success path only: any failure while reading the evidence or
-  attaching/settling leaves the fresh-head skip path, and the delivery then
-  follows whichever branch its own evidence selects — the recovery lane, a
-  terminal failure, or an existing publication/inherited review. A publication
-  or inherited review that already exists decides the conclusion instead.
+  read as concluded on the strength of the persisted intent. Unreadable
+  evidence that has no fallback path is settled by the recovery lane, and
+  evidence that already exists — a publication or an inherited review — decides
+  the conclusion; a parse failure of the persisted evidence is caught and may
+  still settle the `neutral` skip intent, so the persisted intent is never read
+  as a remote conclusion.
 
 The gate reads the bot's scope first: only a bot the platform SHARES consults
 the plan. A workspace's own bot never does — a Free workspace keeps reviewing
