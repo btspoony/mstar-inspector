@@ -891,12 +891,20 @@ export function AppShareSection({
 }) {
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [stale, setStale] = useState(false);
+  // The warn a landed write leaves behind until a read has seen it. It is the
+  // lock as well as the copy: while it is set the switch keeps its pre-write
+  // direction and refuses to act on it.
+  const [stale, setStale] = useState<OpNotice | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  // A re-read that published a fresh scope is the only thing that clears the
-  // stale lock; until then the switch keeps its pre-write direction and must
-  // not act on it (see `submitScope`).
-  useEffect(() => setStale(false), [app.scope]);
+  // A landing — a re-read that replaced the payload — is what releases the
+  // switch, and it releases it even when the landed scope reads the same,
+  // because the lock means "no read has seen this write yet", not "the scope
+  // changed". `appRef` is the same identity check at await time: the page's
+  // reload answers false both when it failed and when a newer reload superseded
+  // it, and only the landing tells those apart.
+  const appRef = useRef(app);
+  appRef.current = app;
+  useEffect(() => setStale(null), [app]);
   async function submitScope(scope: "owned" | "shared"): Promise<void> {
     setBusy(true);
     try {
@@ -909,13 +917,18 @@ export function AppShareSection({
         return;
       }
       const saved = t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved");
+      const writtenAgainst = app;
       // The write landed, so the rendered state must come from a re-read: the
       // old scope is now a lie in both directions, and acting on it would send
       // the wrong transition (a second share-on instead of the revoke).
       if (!(await onReload({ background: true }))) {
-        setStale(true);
-        setNotice({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
-        return;
+        // A superseded reload answers false while a newer read has already
+        // landed; that read is the server's post-write truth, so it releases the
+        // switch instead of latching a lock no later landing would clear.
+        if (appRef.current === writtenAgainst) {
+          setStale({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
+          return;
+        }
       }
       setNotice({ kind: "success", message: saved });
     } catch {
@@ -943,9 +956,9 @@ export function AppShareSection({
             role="switch"
             aria-checked={sharing}
             variant="secondary"
-            disabled={busy || stale}
+            disabled={busy || stale !== null}
             onClick={() => {
-              if (busy || stale) return;
+              if (busy || stale !== null) return;
               if (sharing) setPending(true);
               else void submitScope("shared");
             }}
@@ -953,7 +966,7 @@ export function AppShareSection({
             {t(locale, "apps.shareAppSwitch")}
           </Button>
         </div>
-        <NoticeRegion notice={notice} />
+        <NoticeRegion notice={stale ?? notice} />
       </div>
       {pending ? (
         <Dialog open onOpenChange={(open) => { if (!open) setPending(false); }}>

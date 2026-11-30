@@ -185,7 +185,12 @@ async function mountShare(
   status = 200,
   body = "{}",
   gate?: Promise<void>,
-  reloadOk = true,
+  /** What the page's reload does when the section asks for one. Defaults to the
+   * successful landing: paint the post-write scope and answer true. */
+  reload: (next: "owned" | "shared") => Promise<boolean> = async (next) => {
+    await paint(next === "owned" ? "shared" : "owned");
+    return true;
+  },
 ) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/1");
   const container = win.document.createElement("div");
@@ -205,28 +210,37 @@ async function mountShare(
   }) as typeof fetch;
   // Painting with a new scope is exactly what the page's reload does: the same
   // element reconciles in place, so the section's own state survives the landing
-  // and a stale lock can be observed clearing itself.
+  // and a stale lock can be observed clearing itself. One `app` identity per
+  // scope, like the payload the page passes — a re-render for any other reason
+  // must not read as a landing.
+  const apps = { owned: { scope: "owned" }, shared: { scope: "shared" } } as const;
   async function paint(next: "owned" | "shared"): Promise<void> {
     await act(async () => {
       root.render(
         createElement(AppShareSection, {
           locale: "en" as const,
           appId: "1",
-          app: { scope: next },
-          onReload: async () => {
+          app: apps[next],
+          onReload: () => {
             reloads.push(1);
-            if (reloadOk) await paint(next === "owned" ? "shared" : "owned");
-            return reloadOk;
+            return reload(next);
           },
         }),
       );
     });
   }
+  // A setup failure must leave nothing behind: the mounted root and the installed
+  // window would both leak into the next test otherwise.
   try {
     await paint(scope);
     await act(async () => {});
   } catch (err) {
     globalThis.fetch = originalFetch;
+    try {
+      await act(async () => root.unmount());
+    } finally {
+      cleanup();
+    }
     throw err;
   }
   const switchControl = () => container.querySelector('[role="switch"]') as unknown as HTMLButtonElement | null;
@@ -396,7 +410,7 @@ describe("creator face — the share block is one framed section", () => {
   });
 
   test("a successful write whose re-read fails withholds the switch and never re-sends the share", async () => {
-    const view = await mountShare("owned", 200, "{}", undefined, false);
+    const view = await mountShare("owned", 200, "{}", undefined, async () => false);
     try {
       await view.click(view.switchControl());
 
@@ -421,7 +435,7 @@ describe("creator face — the share block is one framed section", () => {
   });
 
   test("the next successful read lands the fresh scope and releases the switch", async () => {
-    const view = await mountShare("owned", 200, "{}", undefined, false);
+    const view = await mountShare("owned", 200, "{}", undefined, async () => false);
     try {
       await view.click(view.switchControl());
       expect(view.switchControl()?.disabled).toBe(true);
@@ -435,6 +449,29 @@ describe("creator face — the share block is one framed section", () => {
       expect(view.dialog()?.textContent).toContain(t("en", "apps.shareAppConfirmOff"));
       expect(view.scopeCalls()).toHaveLength(1);
     } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a write whose own reload was superseded releases the switch onto the read that landed", async () => {
+    const { promise: held, resolve: landWrite } = Promise.withResolvers<void>();
+    // The section's own reload answers false because a newer read won the
+    // sequence — not because the read failed. The landed payload is the truth.
+    const view = await mountShare("owned", 200, "{}", held, async () => false);
+    try {
+      await view.click(view.switchControl());
+      expect(view.switchControl()?.disabled).toBe(true);
+
+      await view.land("shared");
+      landWrite();
+      await act(async () => {});
+
+      expect(view.switchControl()?.getAttribute("aria-checked")).toBe("true");
+      expect(view.switchControl()?.disabled).toBe(false);
+      expect(view.container.textContent).toContain(t("en", "apps.shareAppSaved"));
+      expect(view.container.textContent).not.toContain(t("en", "bots.staleAfterSave"));
+    } finally {
+      landWrite();
       await view.cleanup();
     }
   });
