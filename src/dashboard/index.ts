@@ -5391,6 +5391,13 @@ export async function readAppUserState(
  * result page is signed IN, so the callback has nothing to recompute; the
  * cookie expires the moment the callback answers (one-time use rides the
  * cookie and GitHub's single-use `code`, not a nonce store).
+ *
+ * The authorize URL carries the APP's own OAuth `client_id`, never the
+ * dashboard's: step 7 of the callback exchanges the code with that App's
+ * `client_id`/`client_secret`, and GitHub refuses a code minted for another
+ * client. `null` means the App stores no client id, so no authorization can
+ * start — the caller refuses (409 `credentials_incomplete`) rather than
+ * falling back to the global id.
  */
 export async function mintAppUserState(
   c: DashboardContext,
@@ -5398,11 +5405,12 @@ export async function mintAppUserState(
   input: {
     login: string;
     workspaceId: string;
-    app: Pick<GithubAppTenantRow, "id" | "github_app_id">;
+    app: Pick<GithubAppTenantRow, "id" | "github_app_id" | "client_id">;
     installationId: number;
     returnTo: string;
   },
-): Promise<{ authorizeUrl: string }> {
+): Promise<{ authorizeUrl: string } | null> {
+  if (input.app.client_id === null) return null;
   const payload: AppUserStatePayload = {
     kind: APP_USER_STATE_KIND,
     nonce: randomToken(),
@@ -5417,7 +5425,7 @@ export async function mintAppUserState(
   const state = await signValue(JSON.stringify(payload), secrets.sessionSecret);
   c.header("Set-Cookie", serializeCookie(APP_USER_STATE_COOKIE, state, APP_USER_STATE_MAX_AGE_SEC));
   const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/app-callback`;
-  return { authorizeUrl: buildAppAuthorizeUrl(secrets.clientId, callbackUri, state) };
+  return { authorizeUrl: buildAppAuthorizeUrl(input.app.client_id, callbackUri, state) };
 }
 
 const appChainRoute = async (c: DashboardContext): Promise<Response> => {

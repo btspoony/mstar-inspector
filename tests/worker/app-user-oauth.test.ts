@@ -37,7 +37,10 @@ const GITHUB_APP_ID = 9811;
 const INSTALLATION = 6161;
 const OWNER_WS = "ws-provider";
 const CALLER_WS = "default";
-const CLIENT_ID = "app-client-id";
+/** The APP's stored OAuth client id (migration 0130) — what the callback exchanges with. */
+const APP_CLIENT_ID = "app-store-client-id";
+/** The DASHBOARD's own OAuth app id — a different app; using it is the F-001 bug. */
+const GLOBAL_OAUTH_CLIENT_ID = "oauth-client-id";
 const ACCOUNT = "acme-org";
 const RETURN_TO = `/setup/${APP_ROW}/result?installation_id=${INSTALLATION}&workspace=${CALLER_WS}`;
 
@@ -45,7 +48,7 @@ function makeEnv(db: TestD1): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
-    GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+    GITHUB_OAUTH_CLIENT_ID: GLOBAL_OAUTH_CLIENT_ID,
     GITHUB_OAUTH_CLIENT_SECRET: OAUTH_CLIENT_SECRET,
     DEPLOYMENT_MODE: "saas",
     DASHBOARD_SESSION_SECRET: SESSION_SECRET,
@@ -54,7 +57,11 @@ function makeEnv(db: TestD1): Env {
   } as unknown as Env;
 }
 
-const secrets = { clientId: CLIENT_ID, clientSecret: "app-client-secret", sessionSecret: SESSION_SECRET };
+const secrets = {
+  clientId: GLOBAL_OAUTH_CLIENT_ID,
+  clientSecret: "app-client-secret",
+  sessionSecret: SESSION_SECRET,
+};
 
 async function sessionCookie(login: string): Promise<string> {
   return `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
@@ -97,7 +104,7 @@ async function world(
       APP_ROW,
       GITHUB_APP_ID,
       await box.encryptSecret(await testAppPem(), `github_apps.private_key_enc:${APP_ROW}`),
-      options.clientId === undefined ? CLIENT_ID : options.clientId,
+      options.clientId === undefined ? APP_CLIENT_ID : options.clientId,
       clientSecretEnc,
     );
   db.raw.prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES (?, ?)").run(APP_ROW, OWNER_WS);
@@ -163,23 +170,43 @@ const boundTo = (db: TestD1): string | null =>
 
 type Minted = { state: string; cookie: string };
 
-async function mint(overrides: Partial<{ login: string; workspaceId: string; returnTo: string; installationId: number }> = {}): Promise<Minted> {
-  let setCookie = "";
-  const c = {
-    req: { url: "https://worker.local/dashboard/oauth/app-callback" },
-    header: (_name: string, value: string) => {
-      setCookie = value;
+type MintOverrides = Partial<{
+  login: string;
+  workspaceId: string;
+  returnTo: string;
+  installationId: number;
+  clientId: string | null;
+}>;
+
+const mintContext = () => {
+  const headers: string[] = [];
+  return {
+    headers,
+    c: {
+      req: { url: "https://worker.local/dashboard/oauth/app-callback" },
+      header: (_name: string, value: string) => {
+        headers.push(value);
+      },
     },
   };
-  const { authorizeUrl } = await mintAppUserState(c as never, secrets, {
+};
+
+async function mint(overrides: MintOverrides = {}): Promise<Minted> {
+  const { c, headers } = mintContext();
+  const minted = await mintAppUserState(c as never, secrets, {
     login: overrides.login ?? "alice",
     workspaceId: overrides.workspaceId ?? CALLER_WS,
-    app: { id: APP_ROW, github_app_id: GITHUB_APP_ID },
+    app: {
+      id: APP_ROW,
+      github_app_id: GITHUB_APP_ID,
+      client_id: overrides.clientId === undefined ? APP_CLIENT_ID : overrides.clientId,
+    },
     installationId: overrides.installationId ?? INSTALLATION,
     returnTo: overrides.returnTo ?? RETURN_TO,
   });
-  const state = new URL(authorizeUrl).searchParams.get("state") ?? "";
-  const pair = setCookie.split(";")[0] ?? "";
+  if (minted === null) throw new Error("mint refused: no App client id");
+  const state = new URL(minted.authorizeUrl).searchParams.get("state") ?? "";
+  const pair = headers[0]?.split(";")[0] ?? "";
   return { state, cookie: pair.slice(pair.indexOf("=") + 1) };
 }
 
@@ -210,6 +237,7 @@ function stubGithub(
     repos?: RepoRow[] | null;
     page?: unknown;
     onRepos?: () => void;
+    onExchange?: (body: { client_id?: unknown; client_secret?: unknown; redirect_uri?: unknown }) => void;
   } = {},
 ): void {
   const user = options.user ?? "alice";
@@ -219,7 +247,13 @@ function stubGithub(
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (url === "https://github.com/login/oauth/access_token") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { code?: string };
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        code?: string;
+        client_id?: unknown;
+        client_secret?: unknown;
+        redirect_uri?: unknown;
+      };
+      options.onExchange?.(body);
       const code = body.code ?? "";
       const replay = usedCodes.has(code);
       usedCodes.add(code);
@@ -269,37 +303,50 @@ const withState = (minted: Minted, code = "code-1"): { query: string; cookie: st
 });
 
 describe("the app-callback state", () => {
-  test("mints a __Host- signed state whose authorize URL carries no scope and no login hint", async () => {
-    const minted = await mint();
-    expect(minted.cookie.length).toBeGreaterThan(0);
-    const url = new URL(
-      `https://github.com/login/oauth/authorize?client_id=${CLIENT_ID}&state=${encodeURIComponent(minted.state)}`,
-    );
-    expect(url.searchParams.get("scope")).toBeNull();
-    expect(url.searchParams.get("login")).toBeNull();
-
-    let setCookie = "";
-    const c = {
-      req: { url: "https://worker.local/dashboard/oauth/app-callback" },
-      header: (_name: string, value: string) => {
-        setCookie = value;
-      },
-    };
-    const { authorizeUrl } = await mintAppUserState(c as never, secrets, {
+  test("mints a __Host- signed state whose authorize URL carries the App's client id, no scope and no login hint", async () => {
+    const { c, headers } = mintContext();
+    const minted = await mintAppUserState(c as never, secrets, {
       login: "alice",
       workspaceId: CALLER_WS,
-      app: { id: APP_ROW, github_app_id: GITHUB_APP_ID },
+      app: { id: APP_ROW, github_app_id: GITHUB_APP_ID, client_id: APP_CLIENT_ID },
       installationId: INSTALLATION,
       returnTo: RETURN_TO,
     });
-    expect(authorizeUrl.startsWith("https://github.com/login/oauth/authorize?")).toBe(true);
-    expect(authorizeUrl).toContain(`redirect_uri=${encodeURIComponent("https://worker.local/dashboard/oauth/app-callback")}`);
+    expect(minted).not.toBeNull();
+    const url = new URL(minted!.authorizeUrl);
+    // F-001: the URL must name the APP's client id — the one the callback
+    // exchanges with — never the dashboard's own OAuth app.
+    expect(url.searchParams.get("client_id")).toBe(APP_CLIENT_ID);
+    expect(url.searchParams.get("client_id")).not.toBe(GLOBAL_OAUTH_CLIENT_ID);
+    expect(url.searchParams.get("client_id")).not.toBe(secrets.clientId);
+    expect(url.searchParams.get("scope")).toBeNull();
+    expect(url.searchParams.get("login")).toBeNull();
+    expect(url.origin + url.pathname).toBe("https://github.com/login/oauth/authorize");
+    expect(url.searchParams.get("redirect_uri")).toBe(
+      "https://worker.local/dashboard/oauth/app-callback",
+    );
+    expect(url.searchParams.get("state")).not.toBeNull();
+
+    const setCookie = headers.at(-1) ?? "";
     expect(setCookie).toContain(`${STATE_COOKIE}=`);
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
     expect(setCookie).toContain("SameSite=Lax");
     expect(setCookie).toContain("Path=/");
     expect(setCookie).toContain("Max-Age=600");
+  });
+
+  test("an App with no stored client id mints nothing and sets no cookie", async () => {
+    const { c, headers } = mintContext();
+    const minted = await mintAppUserState(c as never, secrets, {
+      login: "alice",
+      workspaceId: CALLER_WS,
+      app: { id: APP_ROW, github_app_id: GITHUB_APP_ID, client_id: null },
+      installationId: INSTALLATION,
+      returnTo: RETURN_TO,
+    });
+    expect(minted).toBeNull();
+    expect(headers).toEqual([]);
   });
 
   test("a callback with no state cookie answers the state error and writes nothing", async () => {
@@ -663,7 +710,11 @@ describe("the app-callback workspace and installation checks", () => {
 describe("the app-callback success path", () => {
   test("claims exactly the admin repositories, once, and never writes bound_workspace_id", async () => {
     const db = await world();
-    stubGithub({ repos: [repo(11, true), repo(12, false), repo(13, true)] });
+    const exchanged: Array<{ client_id?: unknown; client_secret?: unknown; redirect_uri?: unknown }> = [];
+    stubGithub({
+      repos: [repo(11, true), repo(12, false), repo(13, true)],
+      onExchange: (body) => exchanged.push(body),
+    });
     const minted = await mint();
     const res = await callback(
       db,
@@ -672,6 +723,14 @@ describe("the app-callback success path", () => {
     );
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe(RETURN_TO);
+    // F-001's other half: the code is exchanged with the SAME App the
+    // authorize URL named — its stored client id and secret, not the
+    // dashboard's OAuth app.
+    expect(exchanged).toHaveLength(1);
+    expect(exchanged[0]!.client_id).toBe(APP_CLIENT_ID);
+    expect(exchanged[0]!.client_id).not.toBe(GLOBAL_OAUTH_CLIENT_ID);
+    expect(exchanged[0]!.client_secret).toBe(secrets.clientSecret);
+    expect(exchanged[0]!.redirect_uri).toBe("https://worker.local/dashboard/oauth/app-callback");
     expect(claimRows(db)).toEqual([
       { repo_id: 11, workspace_id: CALLER_WS },
       { repo_id: 13, workspace_id: CALLER_WS },
@@ -738,14 +797,84 @@ describe("the app-callback success path", () => {
 });
 
 describe("the GitHub helpers fail closed", () => {
-  test("a user installation listing without an admin bit is never admin", async () => {
-    stubGithub({ repos: [repo(21, "yes"), repo(22, "absent")] });
+  test("a boolean admin bit is carried; a false or absent one is never admin", async () => {
+    stubGithub({ repos: [repo(21, true), repo(22, false), repo(23, "absent")] });
     const rows = await fetchUserInstallationRepositories("user-token", INSTALLATION);
     expect(rows).not.toBeNull();
     expect(rows!.map((row) => [row.repo_id, row.admin])).toEqual([
-      [21, false],
+      [21, true],
       [22, false],
+      [23, false],
     ]);
+  });
+
+  test("a non-boolean admin value is a null answer, not a false one", async () => {
+    stubGithub({ repos: [repo(21, "yes")] });
+    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toBeNull();
+  });
+
+  test("a non-integer, negative or zero repository id is a null answer", async () => {
+    for (const id of [91.5, -91, 0, "91", null, undefined]) {
+      stubGithub({ page: { repositories: [{ id, name: "repo-91", owner: { login: ACCOUNT } }] } });
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION), `id=${String(id)}`).toBeNull();
+    }
+  });
+
+  test("an empty or missing repository name or owner is a null answer", async () => {
+    const malformed: unknown[] = [
+      { id: 92, name: "", owner: { login: ACCOUNT } },
+      { id: 92, owner: { login: ACCOUNT } },
+      { id: 92, name: "repo-92" },
+      { id: 92, name: "repo-92", owner: { login: "" } },
+      { id: 92, name: "repo-92", owner: {} },
+    ];
+    for (const row of malformed) {
+      stubGithub({ page: { repositories: [row] } });
+      expect(
+        await fetchUserInstallationRepositories("user-token", INSTALLATION),
+        JSON.stringify(row),
+      ).toBeNull();
+    }
+  });
+
+  test("a name or owner carrying a path separator or a control character is a null answer", async () => {
+    const malformed: unknown[] = [
+      { id: 93, name: "acme/repo-93", owner: { login: ACCOUNT } },
+      { id: 93, name: "repo-93", owner: { login: "acme/other" } },
+      { id: 93, name: "repo\n93", owner: { login: ACCOUNT } },
+      { id: 93, name: "repo-93", owner: { login: "acme\u0000" } },
+    ];
+    for (const row of malformed) {
+      stubGithub({ page: { repositories: [row] } });
+      expect(
+        await fetchUserInstallationRepositories("user-token", INSTALLATION),
+        JSON.stringify(row),
+      ).toBeNull();
+    }
+  });
+
+  test("a malformed row on a later page fails the whole answer, never a partial list", async () => {
+    // Page 1 is fine, page 2 carries a bad row: the walk must not return page 1.
+    const pages: unknown[] = [
+      new Response(
+        JSON.stringify({ repositories: [repo(94)] }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            link: `<https://api.github.com/user/installations/${INSTALLATION}/repositories?per_page=100&page=2>; rel="next"`,
+          },
+        },
+      ),
+      new Response(JSON.stringify({ repositories: [{ id: 95, name: "", owner: { login: ACCOUNT } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ];
+    let call = 0;
+    globalThis.fetch = (async () => pages[call++] ?? new Response("{}", { status: 500 })) as unknown as typeof fetch;
+    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toBeNull();
+    expect(call).toBe(2);
   });
 
   test("a listing page that is not a repository array is a null answer", async () => {

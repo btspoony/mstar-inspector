@@ -586,18 +586,27 @@ export type UserInstallationRepository = {
 
 const USER_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/user/installations";
 
+/** A repository identity part: non-empty, no path separator, no control character. */
+const REPO_NAME_PART_FORBIDDEN = /[\u0000-\u001f\u007f/\u0080-\u009f]/;
+
+function isRepoNamePart(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !REPO_NAME_PART_FORBIDDEN.test(value);
+}
+
 /**
  * One installation's repositories as the USER's token sees them — `GET
  * /user/installations/{id}/repositories?per_page=100`, walking `Link
  * rel="next"` within this module's budgets. This is where the per-repository
  * `permissions.admin` bit lives; the installation token's listing has none.
  *
- * `admin` is `row.permissions?.admin === true` only: a missing, non-boolean or
- * otherwise odd value is `false` (fail closed — the claim eligibility is a
- * proven admin bit, never an inferred one). `null` means the answer was
- * unusable (non-2xx, network failure, a malformed row or page, a foreign next
- * link, the page cap): never a partial list, so a caller can never mistake a
- * truncated answer for "you administer nothing".
+ * `admin` is `row.permissions.admin` when it is a boolean and `false` when the
+ * key is absent (fail closed — the claim eligibility is a proven admin bit,
+ * never an inferred one). Every other field is validated the same way: the id
+ * must be a positive safe integer and the owner/name non-empty strings without
+ * a path separator or control character. `null` means the answer was unusable
+ * (non-2xx, network failure, a malformed row or page, a foreign next link, the
+ * page cap): never a partial list, so a caller can never mistake a truncated
+ * answer for "you administer nothing".
  */
 export async function fetchUserInstallationRepositories(
   userToken: string,
@@ -637,8 +646,14 @@ export async function fetchUserInstallationRepositories(
         const repoId = row?.id;
         const name = row?.name;
         const owner = row?.owner?.login;
-        if (typeof repoId !== "number" || typeof name !== "string" || typeof owner !== "string") return null;
-        repositories.push({ repo_id: repoId, owner, name, admin: row?.permissions?.admin === true });
+        // Every row is either fully usable or the whole answer is (fail closed):
+        // a bad id could collide with another repository's claim, and a bad name
+        // would land in the claim row a result page prints.
+        if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) return null;
+        if (!isRepoNamePart(name) || !isRepoNamePart(owner)) return null;
+        const admin = row?.permissions?.admin;
+        if (admin !== undefined && typeof admin !== "boolean") return null;
+        repositories.push({ repo_id: repoId, owner, name, admin: admin === true });
       }
       const next = nextListPage(res.headers.get("link"), `${base}?`);
       if (next.kind === "unusable") return null;
