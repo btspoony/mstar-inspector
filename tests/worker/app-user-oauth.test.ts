@@ -211,8 +211,10 @@ async function mint(overrides: MintOverrides = {}): Promise<Minted> {
 }
 
 const origFetch = globalThis.fetch;
+const origNow = Date.now;
 afterEach(() => {
   globalThis.fetch = origFetch;
+  Date.now = origNow;
 });
 
 type RepoRow = { id: number; name: string; owner: { login: string }; permissions?: { admin?: unknown } };
@@ -236,16 +238,40 @@ function stubGithub(
     exchange?: "ok" | "reject";
     repos?: RepoRow[] | null;
     page?: unknown;
+    /**
+     * A paginated user listing: one entry per page, each `Link`-chained to the
+     * next. `burnBudget` marks a page whose answer exhausts the listing budget,
+     * so the walk stops with a page still queued.
+     */
+    paged?: { pages: RepoRow[][]; burnBudgetOn?: number };
     onRepos?: () => void;
     onExchange?: (body: { client_id?: unknown; client_secret?: unknown; redirect_uri?: unknown }) => void;
   } = {},
-): void {
+): { calls: string[] } {
+  const calls: string[] = [];
+  const realNow = Date.now;
+  let clock = realNow();
+  let pageIndex = 0;
   const user = options.user ?? "alice";
   const usedCodes = new Set<string>();
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
+    calls.push(url);
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    const page = (body: unknown, hasNext: boolean, headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          ...(hasNext
+            ? {
+                link: `<https://api.github.com/user/installations/${INSTALLATION}/repositories?per_page=100&page=${pageIndex + 1}>; rel="next"`,
+              }
+            : {}),
+          ...headers,
+        },
+      });
     if (url === "https://github.com/login/oauth/access_token") {
       const body = JSON.parse(String(init?.body ?? "{}")) as {
         code?: string;
@@ -271,6 +297,13 @@ function stubGithub(
     }
     if (new RegExp(`^https://api\\.github\\.com/user/installations/${INSTALLATION}/repositories\\?`).test(url)) {
       options.onRepos?.();
+      if (options.paged !== undefined) {
+        const rows = options.paged.pages[pageIndex] ?? [];
+        const hasNext = pageIndex + 1 < options.paged.pages.length;
+        pageIndex += 1;
+        if (options.paged.burnBudgetOn === pageIndex) clock += 6_000;
+        return page({ repositories: rows }, hasNext);
+      }
       if (options.page !== undefined) return json(options.page);
       if (options.repos === null) return json({ message: "nope" }, 500);
       return json({ repositories: options.repos ?? [] });
@@ -280,6 +313,11 @@ function stubGithub(
     }
     throw new Error(`unexpected fetch: ${url}`);
   }) as unknown as typeof fetch;
+  // The paginated fixture controls the clock so a budget exhaustion is
+  // deterministic; every other stub keeps the real clock. The file-level
+  // `afterEach` restores it.
+  if (options.paged !== undefined) Date.now = () => clock;
+  return { calls };
 }
 
 const callback = async (
@@ -796,31 +834,123 @@ describe("the app-callback success path", () => {
   });
 });
 
+describe("a large installation is listed, not capped", () => {
+  /** `pages` pages of 100 admin repositories each, the first id derived from the page. */
+  const pagedRepos = (pages: number): RepoRow[][] =>
+    Array.from({ length: pages }, (_, page) =>
+      Array.from({ length: 100 }, (_, index) => repo(page * 100 + index + 1)),
+    );
+
+  test("a 6-page installation (>500 repositories) lists fully and claims every admin repository", async () => {
+    const db = await world();
+    const pages = pagedRepos(6);
+    const github = stubGithub({ paged: { pages } });
+    const minted = await mint();
+    const res = await callback(
+      db,
+      withState(minted).query,
+      `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
+    );
+    expect(res.status).toBe(302);
+    // All six pages were read: the old 5-page ceiling would have refused here.
+    expect(github.calls.filter((url) => url.includes("/user/installations/"))).toHaveLength(6);
+    const rows = claimRows(db);
+    expect(rows).toHaveLength(600);
+    expect(rows.every((row) => row.workspace_id === CALLER_WS)).toBe(true);
+    expect(rows.at(-1)!.repo_id).toBe(600);
+    // The install state and the chain are still created exactly once.
+    expect(installStateRows(db, CALLER_WS)).toBe(1);
+    expect(chainRows(db, CALLER_WS)).toEqual([{ position: 1, bot_id: APP_ROW }]);
+    expect(boundTo(db)).toBeNull();
+  });
+
+  test("the result page reads the 600 claims back for the claiming workspace", async () => {
+    const db = await world();
+    stubGithub({ paged: { pages: pagedRepos(6) } });
+    const minted = await mint();
+    const claimed = await callback(
+      db,
+      withState(minted).query,
+      `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
+    );
+    expect(claimed.status).toBe(302);
+    const result = await worker.fetch(
+      new Request(`https://worker.local${RETURN_TO}`, {
+        method: "GET",
+        headers: { Cookie: await sessionCookie("alice") },
+        redirect: "manual",
+      }),
+      makeEnv(db),
+    );
+    expect(result.status).toBe(200);
+    const html = await result.text();
+    expect(html).toContain(t("en", "settings.claimResultHeading", { workspace: "Default" }));
+    // The page reports the workspace's own claims; spot-check the first and last.
+    expect(html).toContain("acme-org/repo-1\n");
+    expect(html).toContain("acme-org/repo-600\n");
+    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Default" }));
+  });
+
+  test("an installation whose listing outruns the budget answers an actionable notice, not a retry loop", async () => {
+    const db = await world();
+    const github = stubGithub({ paged: { pages: pagedRepos(3), burnBudgetOn: 1 } });
+    const minted = await mint();
+    const res = await callback(
+      db,
+      withState(minted).query,
+      `${await sessionCookie("alice")}; ${STATE_COOKIE}=${minted.cookie}`,
+    );
+    expect(res.status).toBe(413);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimInstallationTooLargeTitle"));
+    // The face is HTML-escaped; the copy itself must reach the reader intact.
+    expect(html.replaceAll("&#39;", "'")).toContain(
+      t("en", "settings.claimInstallationTooLarge", { id: String(INSTALLATION) }),
+    );
+    // Actionable: it names the split-installation remedy, and is not the
+    // sign-in-failed page with its retry-only copy.
+    expect(html).toContain("split the installation");
+    expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
+    expect(html).not.toContain(t("en", "settings.claimProbeRetry"));
+    expect(claimCount(db)).toBe(0);
+    expect(installStateRows(db, CALLER_WS)).toBe(0);
+    // One page was read; the budget refusal happens before the next fetch.
+    expect(github.calls.filter((url) => url.includes("/user/installations/"))).toHaveLength(1);
+  });
+});
+
 describe("the GitHub helpers fail closed", () => {
   test("a boolean admin bit is carried; a false or absent one is never admin", async () => {
     stubGithub({ repos: [repo(21, true), repo(22, false), repo(23, "absent")] });
-    const rows = await fetchUserInstallationRepositories("user-token", INSTALLATION);
-    expect(rows).not.toBeNull();
-    expect(rows!.map((row) => [row.repo_id, row.admin])).toEqual([
+    const listing = await fetchUserInstallationRepositories("user-token", INSTALLATION);
+    expect(listing.ok).toBe(true);
+    if (!listing.ok) return;
+    expect(listing.repositories.map((row) => [row.repo_id, row.admin])).toEqual([
       [21, true],
       [22, false],
       [23, false],
     ]);
   });
 
-  test("a non-boolean admin value is a null answer, not a false one", async () => {
+  test("a non-boolean admin value is an unusable answer, not a false one", async () => {
     stubGithub({ repos: [repo(21, "yes")] });
-    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toBeNull();
+    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toEqual({
+      ok: false,
+      reason: "unusable",
+    });
   });
 
-  test("a non-integer, negative or zero repository id is a null answer", async () => {
+  test("a non-integer, negative or zero repository id is an unusable answer", async () => {
     for (const id of [91.5, -91, 0, "91", null, undefined]) {
       stubGithub({ page: { repositories: [{ id, name: "repo-91", owner: { login: ACCOUNT } }] } });
-      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION), `id=${String(id)}`).toBeNull();
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION), `id=${String(id)}`).toEqual({
+        ok: false,
+        reason: "unusable",
+      });
     }
   });
 
-  test("an empty or missing repository name or owner is a null answer", async () => {
+  test("an empty or missing repository name or owner is an unusable answer", async () => {
     const malformed: unknown[] = [
       { id: 92, name: "", owner: { login: ACCOUNT } },
       { id: 92, owner: { login: ACCOUNT } },
@@ -830,14 +960,14 @@ describe("the GitHub helpers fail closed", () => {
     ];
     for (const row of malformed) {
       stubGithub({ page: { repositories: [row] } });
-      expect(
-        await fetchUserInstallationRepositories("user-token", INSTALLATION),
-        JSON.stringify(row),
-      ).toBeNull();
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION), JSON.stringify(row)).toEqual({
+        ok: false,
+        reason: "unusable",
+      });
     }
   });
 
-  test("a name or owner carrying a path separator or a control character is a null answer", async () => {
+  test("a name or owner carrying a path separator or a control character is an unusable answer", async () => {
     const malformed: unknown[] = [
       { id: 93, name: "acme/repo-93", owner: { login: ACCOUNT } },
       { id: 93, name: "repo-93", owner: { login: "acme/other" } },
@@ -846,26 +976,23 @@ describe("the GitHub helpers fail closed", () => {
     ];
     for (const row of malformed) {
       stubGithub({ page: { repositories: [row] } });
-      expect(
-        await fetchUserInstallationRepositories("user-token", INSTALLATION),
-        JSON.stringify(row),
-      ).toBeNull();
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION), JSON.stringify(row)).toEqual({
+        ok: false,
+        reason: "unusable",
+      });
     }
   });
 
   test("a malformed row on a later page fails the whole answer, never a partial list", async () => {
     // Page 1 is fine, page 2 carries a bad row: the walk must not return page 1.
     const pages: unknown[] = [
-      new Response(
-        JSON.stringify({ repositories: [repo(94)] }),
-        {
-          status: 200,
-          headers: {
-            "content-type": "application/json",
-            link: `<https://api.github.com/user/installations/${INSTALLATION}/repositories?per_page=100&page=2>; rel="next"`,
-          },
+      new Response(JSON.stringify({ repositories: [repo(94)] }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          link: `<https://api.github.com/user/installations/${INSTALLATION}/repositories?per_page=100&page=2>; rel="next"`,
         },
-      ),
+      }),
       new Response(JSON.stringify({ repositories: [{ id: 95, name: "", owner: { login: ACCOUNT } }] }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -873,18 +1000,57 @@ describe("the GitHub helpers fail closed", () => {
     ];
     let call = 0;
     globalThis.fetch = (async () => pages[call++] ?? new Response("{}", { status: 500 })) as unknown as typeof fetch;
-    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toBeNull();
+    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toEqual({
+      ok: false,
+      reason: "unusable",
+    });
     expect(call).toBe(2);
   });
 
-  test("a listing page that is not a repository array is a null answer", async () => {
+  test("a listing page that is not a repository array is an unusable answer", async () => {
     stubGithub({ page: { repositories: "nope" } });
-    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toBeNull();
+    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toEqual({
+      ok: false,
+      reason: "unusable",
+    });
   });
 
-  test("a listing HTTP failure is a null answer", async () => {
+  test("a listing HTTP failure is an unusable answer", async () => {
     stubGithub({ repos: null });
-    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toBeNull();
+    expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toEqual({
+      ok: false,
+      reason: "unusable",
+    });
+  });
+
+  test("a walk that outruns the budget with pages still queued is too_large, never a partial list", async () => {
+    // The first page answers and consumes the WHOLE budget; the `next` link is
+    // still queued, so page 1 alone is not this installation's answer.
+    const realNow = Date.now;
+    let clock = realNow();
+    let calls = 0;
+    Date.now = () => clock;
+    try {
+      globalThis.fetch = (async () => {
+        calls += 1;
+        clock += 6_000;
+        return new Response(JSON.stringify({ repositories: [repo(96)] }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            link: `<https://api.github.com/user/installations/${INSTALLATION}/repositories?per_page=100&page=2>; rel="next"`,
+          },
+        });
+      }) as unknown as typeof fetch;
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION)).toEqual({
+        ok: false,
+        reason: "too_large",
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    // Exactly one page was read: the budget refusal happens BEFORE the next fetch.
+    expect(calls).toBe(1);
   });
 
   test("probeRepoAdmin answers admin, other, other on 404, and unknown otherwise", async () => {
@@ -898,7 +1064,8 @@ describe("the GitHub helpers fail closed", () => {
     ];
     let call = 0;
     globalThis.fetch = (async () => {
-      const next = responses[call++];
+      const next = responses[call];
+      call += 1;
       if (next instanceof Error) throw next;
       return next;
     }) as unknown as typeof fetch;

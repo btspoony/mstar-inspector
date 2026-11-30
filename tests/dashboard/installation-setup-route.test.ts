@@ -1514,18 +1514,44 @@ describe("POST /setup/{appId}, App with a stored secret: the App user start", ()
     );
   });
 
-  test("a secret with a NULL client id answers 409 and starts no authorization", async () => {
+  test("a secret with a NULL client id answers the incomplete notice on the GET, with no GitHub call", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true, clientId: null });
     const before = written(db);
-    stubRepos();
+    const github = stubRepos();
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(409);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimCredentialIncompleteTitle"));
+    // The notice face HTML-escapes its copy; it must reach the reader intact.
+    expect(html.replaceAll("&#39;", "'")).toContain(t("en", "settings.claimCredentialIncomplete"));
+    // Nothing to submit: no form and no intent cookie, so no claim can start.
+    expect(html).not.toContain('name="workspace"');
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+    // The preflight answers before any GitHub call — not even the App JWT probe.
+    expect(github.calls).toEqual([]);
+    expect(written(db)).toBe(before);
+  });
+
+  test("a secret with a NULL client id answers 409 on the POST and starts no authorization", async () => {
+    // The form is minted while the credential is still complete; the client id
+    // is cleared afterwards, which is the App's own degraded state.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const github = stubRepos();
     const form = await formOf(db, "alice", SECOND);
+    expect(form.intent).not.toBe("");
+    db.raw.prepare("UPDATE github_apps SET client_id = NULL WHERE id = ?").run(APP);
+    const before = written(db);
+    // Only the calls the POST itself makes are asserted: the GET that minted
+    // the form legitimately probed the installation.
+    const callsBeforePost = github.calls.length;
     const res = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(res.status).toBe(409);
     expect(res.headers.get("Location")).toBeNull();
     const html = await res.text();
-    expect(html).toContain(t("en", "common.oauth.bindUnavailable"));
-    // No authorization was started and nothing was written.
+    expect(html).toContain(t("en", "settings.claimCredentialIncompleteTitle"));
+    // No authorization was started, no GitHub call was made and nothing was written.
     expect(res.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(false);
+    expect(github.calls.slice(callsBeforePost)).toEqual([]);
     expect(written(db)).toBe(before);
   });
 });

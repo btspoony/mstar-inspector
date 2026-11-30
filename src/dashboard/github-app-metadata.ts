@@ -384,7 +384,15 @@ const USER_INSTALLATIONS_URL = "https://api.github.com/user/installations";
 const USER_INSTALLATIONS_PER_PAGE = 100;
 /** GitHub's setup-URL guidance tolerates a handful of pages; more is a refusal. */
 const USER_INSTALLATIONS_PAGE_CAP = 5;
-const MAX_REPOSITORY_PAGES = 5;
+/**
+ * The runaway guard for a repository listing walk. 100 pages is 10 000
+ * repositories; the real bound is {@link LISTING_BUDGET_MS}, so this only
+ * stops a pathological `Link rel="next"` chain before it burns the budget in
+ * one synchronous burst. It is NOT a size limit: an installation larger than
+ * the budget can walk must be told apart from a malformed one, so the walk
+ * reports which bound it hit.
+ */
+const LISTING_MAX_PAGES = 1000;
 
 /**
  * Mint one installation's access token — `POST
@@ -451,7 +459,7 @@ export async function fetchInstallationRepositories(
     let url: string | null = `${base}?per_page=100`;
     const deadline = Date.now() + LISTING_BUDGET_MS;
     for (let page = 0; url !== null; page++) {
-      if (page >= MAX_REPOSITORY_PAGES) return null;
+      if (page >= LISTING_MAX_PAGES) return null;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) return null;
       const res = await fetch(url, {
@@ -596,23 +604,36 @@ function isRepoNamePart(value: unknown): value is string {
 /**
  * One installation's repositories as the USER's token sees them — `GET
  * /user/installations/{id}/repositories?per_page=100`, walking `Link
- * rel="next"` within this module's budgets. This is where the per-repository
- * `permissions.admin` bit lives; the installation token's listing has none.
+ * rel="next"` for as long as {@link LISTING_BUDGET_MS} allows. This is where
+ * the per-repository `permissions.admin` bit lives; the installation token's
+ * listing has none.
+ *
+ * The walk is BUDGET-bounded, not page-bounded: a 6-page installation is an
+ * ordinary answer, and {@link LISTING_MAX_PAGES} only stops a runaway chain.
+ * The two failures are told apart because the caller's answer differs:
+ * `"too_large"` means the deadlines ran out with pages still queued (the
+ * installation cannot be listed here), while `"unusable"` means a page or row
+ * was malformed, a request failed or a foreign next link appeared. Neither
+ * ever returns a partial list, so a caller can never mistake a truncated
+ * answer for "you administer nothing".
  *
  * `admin` is `row.permissions.admin` when it is a boolean and `false` when the
  * key is absent (fail closed — the claim eligibility is a proven admin bit,
  * never an inferred one). Every other field is validated the same way: the id
  * must be a positive safe integer and the owner/name non-empty strings without
- * a path separator or control character. `null` means the answer was unusable
- * (non-2xx, network failure, a malformed row or page, a foreign next link, the
- * page cap): never a partial list, so a caller can never mistake a truncated
- * answer for "you administer nothing".
+ * a path separator or control character.
  */
+export type UserInstallationListing =
+  | { ok: true; repositories: UserInstallationRepository[] }
+  | { ok: false; reason: "unusable" | "too_large" };
+
 export async function fetchUserInstallationRepositories(
   userToken: string,
   installationId: number,
-): Promise<UserInstallationRepository[] | null> {
+): Promise<UserInstallationListing> {
   const base = `${USER_INSTALLATION_REPOSITORIES_URL}/${installationId}/repositories`;
+  const unusable = { ok: false, reason: "unusable" } as const;
+  const tooLarge = { ok: false, reason: "too_large" } as const;
   try {
     const headers = {
       Authorization: `Bearer ${userToken}`,
@@ -624,21 +645,22 @@ export async function fetchUserInstallationRepositories(
     let url: string | null = `${base}?per_page=100`;
     const deadline = Date.now() + LISTING_BUDGET_MS;
     for (let page = 0; url !== null; page++) {
-      if (page >= MAX_REPOSITORY_PAGES) return null;
+      // Both bounds leave a next page unread: that is "too large", not "bad".
+      if (page >= LISTING_MAX_PAGES) return tooLarge;
       const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) return null;
+      if (remainingMs <= 0) return tooLarge;
       const res = await fetch(url, {
         signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remainingMs)),
         headers,
       });
       if (!res.ok) {
         await res.body?.cancel();
-        return null;
+        return unusable;
       }
       const data = (await res.json().catch(() => null)) as unknown;
-      if (typeof data !== "object" || data === null || !("repositories" in data)) return null;
+      if (typeof data !== "object" || data === null || !("repositories" in data)) return unusable;
       const pageRepositories = data.repositories;
-      if (!Array.isArray(pageRepositories)) return null;
+      if (!Array.isArray(pageRepositories)) return unusable;
       for (const entry of pageRepositories) {
         const row = entry as
           | { id?: unknown; name?: unknown; owner?: { login?: unknown }; permissions?: { admin?: unknown } }
@@ -649,19 +671,19 @@ export async function fetchUserInstallationRepositories(
         // Every row is either fully usable or the whole answer is (fail closed):
         // a bad id could collide with another repository's claim, and a bad name
         // would land in the claim row a result page prints.
-        if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) return null;
-        if (!isRepoNamePart(name) || !isRepoNamePart(owner)) return null;
+        if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) return unusable;
+        if (!isRepoNamePart(name) || !isRepoNamePart(owner)) return unusable;
         const admin = row?.permissions?.admin;
-        if (admin !== undefined && typeof admin !== "boolean") return null;
+        if (admin !== undefined && typeof admin !== "boolean") return unusable;
         repositories.push({ repo_id: repoId, owner, name, admin: admin === true });
       }
       const next = nextListPage(res.headers.get("link"), `${base}?`);
-      if (next.kind === "unusable") return null;
+      if (next.kind === "unusable") return unusable;
       url = next.kind === "next" ? next.url : null;
     }
-    return repositories;
+    return { ok: true, repositories };
   } catch {
-    return null;
+    return unusable;
   }
 }
 

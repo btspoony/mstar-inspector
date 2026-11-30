@@ -1155,6 +1155,9 @@ export const zhCN: Dictionary = {
     claimProbeRetry: "重试",
     claimProbeTooLarge:
       "此安装的仓库过多，无法提前逐个检查，因此此处不显示仓库列表。认领只会取走你具有 admin 权限的仓库，其余仍归各工作区所有。",
+    claimInstallationTooLargeTitle: "此安装过大，无法在此认领",
+    claimInstallationTooLarge:
+      "GitHub 未能在本 Worker 允许的时间内列出安装 {id} 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。",
     claimResultHeading: "{workspace} 已认领的仓库",
     claimResultClaimed: "当前由 {workspace} 认领",
     claimResultSkipped: "此安装中已有部分仓库被其他工作区认领。",
@@ -1163,6 +1166,9 @@ export const zhCN: Dictionary = {
     claimFullyClaimed: "此安装已整体归属 {workspace}。其仓库都属于该工作区，此处没有可认领的内容。",
     claimCreatorSetupPending:
       "需由 App 的创建者先保存其 OAuth client secret，才能进行仓库级认领；在此之前，此安装只能由账号管理员整体认领。",
+    claimCredentialIncompleteTitle: "尚未配置仓库级认领",
+    claimCredentialIncomplete:
+      "此 App 已保存 OAuth client secret，但还没有 client id，因此无法开始仓库级认领。请由 App 的创建者重新保存一次 client secret，以同时写入 client id，之后 setup 链接即可恢复正常。",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "把该 App 的 GitHub 设置里的 Setup URL 填成此地址：此后无论是共享 App 还是自有 App，新安装都会自动回到本页完成认领。本 Worker 无法为早于此字段创建的 App 补写该值；已有的共享 App 仍可在「已安装」标签页的待认领列表里手动认领，已有的自有 App 没有认领操作，也不需要认领即可评审。",

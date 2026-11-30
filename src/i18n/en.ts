@@ -1245,6 +1245,9 @@ export const en = {
     claimProbeRetry: "Try again",
     claimProbeTooLarge:
       "This installation has too many repositories to check in advance, so no repository list is shown here. Claiming will take only the repositories you administer; the rest stay with their workspaces.",
+    claimInstallationTooLargeTitle: "This installation is too large to claim here",
+    claimInstallationTooLarge:
+      "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
     claimResultHeading: "Repositories claimed by {workspace}",
     claimResultClaimed: "Currently claimed by {workspace}",
     claimResultSkipped: "Some repositories in this installation are already claimed by other workspaces.",
@@ -1254,6 +1257,9 @@ export const en = {
       "This installation is claimed in full by {workspace}. Its repositories belong to that workspace, so there is nothing to claim here.",
     claimCreatorSetupPending:
       "Repository claims start once the App's creator stores its OAuth client secret; until then this App is claimed installation-wide, by the account's admins.",
+    claimCredentialIncompleteTitle: "Repository claims are not configured yet",
+    claimCredentialIncomplete:
+      "This App stores its OAuth client secret but not its OAuth client id, so no repository claim can start. The App's creator re-saves the client secret to store the client id as well, then the setup link works again.",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "Set the App's Setup URL in its GitHub settings to this address: GitHub then returns every fresh install here — of a shared App or an owned one — and the claim runs automatically. This Worker cannot set it for an App created before this field existed; an existing shared App is still claimed by hand from the pending list on the installations tab, and an existing owned App has no claim action and needs none to review.",

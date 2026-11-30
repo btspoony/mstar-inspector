@@ -5964,6 +5964,10 @@ export async function adminRepoProbe(
  *  - an App without a stored secret keeps the installation-wide org-admin step;
  *  - an App with a stored secret shows the repositories this caller
  *    administers — the repo-claim face — because only those can be claimed.
+ *
+ * A secret with a NULL `client_id` is an INCOMPLETE credential (the App-user
+ * authorization has no client to start with), so it answers its own notice
+ * before any GitHub call.
  */
 export async function installationSetupRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -5997,6 +6001,22 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const preselected = c.req.query("workspace");
   if (preselected !== undefined && !candidates.some((workspace) => workspace.id === preselected)) {
     return c.html(forbiddenPage(session.login, locale), 403);
+  }
+
+  // A stored secret with a NULL client id is an INCOMPLETE credential: the
+  // App-user authorization can never start (the authorize URL needs the App's
+  // client id, and the callback exchanges with it), so this face is answered
+  // before any GitHub call and offers nothing to submit.
+  if (app.client_secret_enc !== null && app.client_id === null) {
+    c.header("Cache-Control", "private, no-store");
+    return c.html(
+      claimNoticePage({
+        titleKey: "settings.claimCredentialIncompleteTitle",
+        messageKey: "settings.claimCredentialIncomplete",
+        locale,
+      }),
+      409,
+    );
   }
 
   // The browser can beat GitHub's `installation` webhook here. A missing row is
@@ -6241,7 +6261,21 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   }
 
   // A stored secret without a client id is an incomplete credential, not a
-  // legacy App (those store neither): no authorization can start.
+  // legacy App (those store neither): no authorization can start, so the POST
+  // refuses before minting anything — the GET already explains it.
+  if (app.client_secret_enc !== null && app.client_id === null) {
+    logOAuthFailure("app_user_claim", "credentials_incomplete");
+    c.header("Cache-Control", "private, no-store");
+    return c.html(
+      claimNoticePage({
+        titleKey: "settings.claimCredentialIncompleteTitle",
+        messageKey: "settings.claimCredentialIncomplete",
+        locale,
+      }),
+      409,
+    );
+  }
+
   const started = await mintAppUserState(c, secrets, {
     login: session.login,
     workspaceId: chosen.id,
@@ -6249,9 +6283,19 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
     installationId,
     returnTo: `/setup/${encodeURIComponent(appPath)}/result?installation_id=${installationId}&workspace=${encodeURIComponent(chosen.id)}`,
   });
+  // The preflight above makes this unreachable; a null here is still a refusal,
+  // never a fallback to another client id.
   if (started === null) {
     logOAuthFailure("app_user_claim", "credentials_incomplete");
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 409);
+    c.header("Cache-Control", "private, no-store");
+    return c.html(
+      claimNoticePage({
+        titleKey: "settings.claimCredentialIncompleteTitle",
+        messageKey: "settings.claimCredentialIncomplete",
+        locale,
+      }),
+      409,
+    );
   }
   c.header("Set-Cookie", expireCookie(SETUP_INTENT_COOKIE), { append: true });
   return c.redirect(started.authorizeUrl, 302);
@@ -6718,12 +6762,27 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
   }
 
   // 11. The user's own listing of this installation's repositories, filtered
-  // to the ADMIN ones. `null` is "no usable answer" (never "none"); an empty
-  // answer after the filter means this user administers nothing here, so the
-  // claim never starts.
-  const repositories = await fetchUserInstallationRepositories(token, state.installationId);
-  if (repositories === null) return fail("common.oauth.bindUnavailable", 502, "installation_fetch");
-  const admin = repositories.filter((repo) => repo.admin);
+  // to the ADMIN ones. A malformed page is "unusable" (502 — a retry can work);
+  // an installation whose listing outran the budget is a different answer, and
+  // the reader is told to have it split rather than sent into a retry loop. An
+  // empty answer after the filter means this user administers nothing here, so
+  // the claim never starts.
+  const listing = await fetchUserInstallationRepositories(token, state.installationId);
+  if (!listing.ok) {
+    if (listing.reason === "too_large") {
+      return c.html(
+        claimNoticePage({
+          titleKey: "settings.claimInstallationTooLargeTitle",
+          messageKey: "settings.claimInstallationTooLarge",
+          params: { id: String(state.installationId) },
+          locale,
+        }),
+        413,
+      );
+    }
+    return fail("common.oauth.bindUnavailable", 502, "installation_fetch");
+  }
+  const admin = listing.repositories.filter((repo) => repo.admin);
   if (admin.length === 0) {
     return c.html(
       noticePage("settings.claimNoAdminTitle", "settings.claimNoAdmin", locale, {
