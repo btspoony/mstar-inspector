@@ -849,7 +849,10 @@ export function AddRepositoryDialog({
         refusalKey === null
           ? settingsErrorMessage(locale, body, "common.saveFailed")
           : t(locale, refusalKey);
-      if (status >= 400) {
+      // A refusal is a refusal whatever status carried it: a body with no
+      // `created` list and a token or key names a rule that stopped the write,
+      // so a 2xx on such a body must never read as an empty success.
+      if (status >= 400 || parsed.refusal) {
         // Rows committed before the refusal stay written. Lock them locally
         // under the App they were submitted as, so a failed refresh never
         // leaves a committed repository selectable again; duplicates are

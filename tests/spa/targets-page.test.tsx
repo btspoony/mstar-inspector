@@ -1321,6 +1321,7 @@ describe("target create parser", () => {
     expect(parsed).not.toBeNull();
     expect(parsed?.created).toEqual([]);
     expect(parsed?.error).toBeNull();
+    expect(parsed?.refusal).toBe(true);
   });
 
   test("an early platform token refusal (no created list, no key) is readable and keeps its token", () => {
@@ -1331,7 +1332,21 @@ describe("target create parser", () => {
       expect(parsed?.created).toEqual([]);
       expect(parsed?.duplicates).toEqual([]);
       expect(parsed?.refused).toEqual([]);
+      expect(parsed?.refusal).toBe(true);
     }
+  });
+
+  test("a partial-outcome body is not a refusal, whatever it carries beside `created`", () => {
+    const parsed = parseTargetCreate(
+      JSON.stringify({
+        error: "platform_app_required",
+        created: [{ target_id: "t-9", repo_id: 901, repo_owner: "acme", repo_name: "new" }],
+        refused: [{ repo_id: 502, owner: "acme", name: "web" }],
+      }),
+    );
+    expect(parsed?.refusal).toBe(false);
+    expect(parsed?.created).toHaveLength(1);
+    expect(parsed?.refused).toHaveLength(1);
   });
 
   test("a body that is neither a partial outcome nor a structured refusal stays unreadable", () => {
@@ -1956,6 +1971,28 @@ describe("target creation refusal copy (I-000779)", () => {
       expect(text).not.toContain(t("en", "common.saveFailed"));
     },
   );
+
+  test("a 2xx whose body is a refusal shape never reads as an empty successful creation", async () => {
+    // A proxy or intermediary can turn the refusal's status into a 2xx while the
+    // body stays a refusal. `submitOnce` returns the dialog's text (`""` once it
+    // has closed), so an empty string is exactly the bug: the dialog closed as
+    // if the rows were created.
+    const cases = [
+      { body: { error: "platform_app_required" }, copy: "targets.addDialog.platformFixed" },
+      {
+        body: { key: "targets.addDialog.sharedBotNotInPlan", params: { plan: "free" }, message: SHARED_BOT_PROSE },
+        copy: "targets.addDialog.sharedBotNotInPlan",
+      },
+    ] as const;
+    for (const { body, copy } of cases) {
+      const text = await submitOnce(() => wireJson(body, 200));
+      expect(text, JSON.stringify(body)).not.toBe("");
+      expect(text).toContain(copy === "targets.addDialog.sharedBotNotInPlan"
+        ? t("en", copy, { plan: "free" })
+        : t("en", copy));
+      expect(text).not.toContain(t("en", "common.saveFailed"));
+    }
+  });
 });
 
 describe("partial target creation (F-002/F-005)", () => {
