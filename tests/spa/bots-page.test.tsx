@@ -12,7 +12,7 @@ import { t } from "../../src/i18n";
 import { BotsView, CreateBotDialog, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { formatCredits, type UsableBotsPayload } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
-import { installDom } from "./dom";
+import { installDom, withMarkup } from "./dom";
 
 const OWNED = {
   id: "bot-owned",
@@ -25,6 +25,21 @@ const OWNED = {
   scope: "owned" as const,
   multiplier: 1,
   month_used_rp: 1240,
+  effective_ceiling: null,
+  archived: false,
+};
+
+const OWNED_BOT = {
+  id: "bot-other-owned",
+  name: "Nightly Linter",
+  description: "Runs once a day",
+  workspace_id: "acme",
+  workspace_name: "Acme",
+  owned: true,
+  can_manage: true,
+  scope: "owned" as const,
+  multiplier: 2,
+  month_used_rp: 30,
   effective_ceiling: null,
   archived: false,
 };
@@ -122,11 +137,11 @@ describe("the metric band", () => {
     );
 
   test("three figures: every bot, mine, shared — and only when loaded", () => {
-    expect(metricsOf(render(payload()))).toEqual({
-      [t("en", "bots.list.metricBots")]: "2",
-      [t("en", "bots.list.metricOwned")]: "1",
-      [t("en", "bots.list.metricShared")]: "1",
-    });
+    // Unequal counts (2 owned + 1 shared) so a swapped owned/shared label fails.
+    const metrics = metricsOf(render(payload([OWNED, OWNED_BOT, SHARED])));
+    expect(metrics[t("en", "bots.list.metricBots")]).toBe("3");
+    expect(metrics[t("en", "bots.list.metricOwned")]).toBe("2");
+    expect(metrics[t("en", "bots.list.metricShared")]).toBe("1");
     const loading = withLocation("/dashboard/acme/bots", () =>
       renderToStaticMarkup(
         createElement(BotsView, {
@@ -182,6 +197,23 @@ describe("row facts", () => {
     const html = render(payload([]));
     expect(html).toContain(t("en", "apps.bots.emptyMineTitle"));
     expect(html).toContain(t("en", "apps.bots.emptySharedTitle"));
+  });
+
+  test("an empty group is one full-width row inside the one table, not a card", async () => {
+    // Only an owned bot: the shared group has to render its own empty face.
+    const html = render(payload([OWNED]));
+    expect(html.split('data-slot="table"').length - 1).toBe(1);
+    await withMarkup(html, (container) => {
+      const table = container.querySelector('[data-slot="table"]');
+      const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find(
+        (cell) => cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
+      );
+      expect(emptyCell).toBeTruthy();
+      expect(emptyCell?.textContent).toContain(t("en", "apps.bots.emptySharedDescription"));
+      // One row only: title and description share the spanning cell.
+      expect(emptyCell?.querySelectorAll("p")).toHaveLength(2);
+      expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
+    });
   });
 });
 

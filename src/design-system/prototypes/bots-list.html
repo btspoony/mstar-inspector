@@ -20,7 +20,9 @@
 
   Copy is the shipped `bots.*` / `apps.bots.*` / `credits.*` vocabulary from
   `src/i18n/zh-CN.ts`; change one, change both. Illustrative only: the bot row,
-  figures and the empty shared group.
+  figures and the empty shared group. The two band hints here ("可编辑 · 配置在详情页",
+  "只读 · 由其他工作区提供") are prototype shorthand — the shipped band renders the
+  longer `bots.list.ownedHint` / `bots.list.sharedHint` strings.
 -->
 <title>机器人列表原型 — mstar-inspector</title>
 <style>
@@ -206,7 +208,7 @@
 
   <div class="footnote">
     <p><b>原型说明</b>：内容列 1200px（与 Repos 一致）；「创建机器人」升级为页头主按钮（variant default，与「添加仓库」同款）。</p>
-    <p>下半部只有一个 panel：两张 GroupCard 合成一张表，分组用表内 band 行表达；空分组是同一 panel 内的一行安静文案，不再套 EmptyState 卡片。指标带（机器人 / 我创建的 / 共享给我的）沿用 Repos 的 MetricBand，可去掉。</p>
+    <p>下半部只有一个 panel：两张 GroupCard 合成一张表，分组用表内 band 行表达；空分组是同一 panel 内的一行安静文案，不再套 EmptyState 卡片。指标带（机器人 / 我创建的 / 共享给我的）沿用 Repos 的 MetricBand，是页头的固定组成部分。</p>
   </div>
 
 </div>

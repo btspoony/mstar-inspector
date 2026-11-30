@@ -100,12 +100,7 @@ export function BotsView({
         <ErrorState locale={locale} message={state.message} onRetry={onRetry} />
       ) : null}
       {state.kind === "ok" ? (
-        <BotsSections
-          locale={locale}
-          base={base}
-          payload={state.payload}
-          onCreated={onCreated}
-        />
+        <BotsSections locale={locale} base={base} payload={state.payload} />
       ) : null}
     </div>
   );
@@ -123,12 +118,10 @@ function BotsSections({
   locale,
   base,
   payload,
-  onCreated,
 }: {
   locale: SpaBoot["locale"];
   base: string;
   payload: UsableBotsPayload;
-  onCreated: () => void;
 }) {
   const columns = botColumns(locale, base, payload);
   const groups = [
@@ -172,12 +165,12 @@ function BotsSections({
               <TableRow className="hover:bg-inherit">
                 <TableCell
                   colSpan={columns.length}
-                  className="border-b border-(--border-subtle) bg-(--surface-shell)"
+                  className="border-b border-(--border-subtle) bg-(--surface-shell) whitespace-normal"
                 >
-                  <div className="flex items-baseline gap-(--spacing-2)">
+                  <div className="flex flex-wrap items-baseline gap-x-(--spacing-2) gap-y-0.5">
                     <span className="text-xs font-semibold text-(--text-secondary)">{group.title}</span>
-                    <span className="text-xs text-(--text-faint)">{group.hint}</span>
-                    <span className="ml-auto text-xs tabular-nums text-(--text-faint)">
+                    <span className="text-xs text-(--text-muted)">{group.hint}</span>
+                    <span className="ml-auto text-xs tabular-nums text-(--text-muted)">
                       {group.rows.length}
                     </span>
                   </div>

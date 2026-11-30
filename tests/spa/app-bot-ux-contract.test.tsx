@@ -836,6 +836,30 @@ describe("7. the bots list", () => {
     });
   });
 
+  test("an empty group stays a row inside the same table, never a card", async () => {
+    // Owned only: the shared group renders its empty face in place.
+    const owned = botsPayload();
+    const markup = renderToStaticMarkup(
+      createElement(BotsView, {
+        locale: "en",
+        base: "/dashboard/acme",
+        state: { kind: "ok", payload: { ...owned, bots: owned.bots.filter((bot) => bot.owned) } },
+        canCreate: true,
+        onCreated: () => {},
+      }),
+    );
+    await withMarkup(markup, (container) => {
+      expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
+      const table = container.querySelector('[data-slot="table"]');
+      expect(container.querySelectorAll('[data-slot="table"]').length).toBe(1);
+      const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find((cell) =>
+        cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
+      );
+      expect(emptyCell?.textContent).toContain(t("en", "apps.bots.emptySharedDescription"));
+      expect(emptyCell?.querySelectorAll("p")).toHaveLength(2);
+    });
+  });
+
   test("the create action is the page header's primary button", async () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
