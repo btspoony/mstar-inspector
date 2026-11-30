@@ -9,40 +9,45 @@
  * Usage:
  *   bun scripts/check-adr-anchors.ts [--root <dir>]   (default: cwd)
  *
- * Scope is the resolvable half of the anchor grammar
- * (`mstar-inspector/.mstar/iterations/*` — see AGENTS.md § ADR anchors):
+ * Scope is the resolvable half of the anchor grammar (AGENTS.md § ADR anchors):
  *
- * - every `Spec:` line names an existing file and, when it carries `§ <heading>`,
- *   a `##`/`###`/`####` heading in that file;
- * - every inline `path:line` (ranges and comma lists included) names an existing
- *   file with at least that many lines.
+ * - every `Spec:` line names an existing spec file AND the `##`/`###`/`####`
+ *   heading after `§`; a `Spec:` with no heading names no section and fails;
+ * - every inline code span of the form `path:line` — one repository-relative
+ *   path carrying at least one slash, followed by positive line numbers, ranges
+ *   (`392–403`) or comma lists (`35,399–407`) — names an existing file with at
+ *   least that many lines. Any extension, and none (`sandbox-image/Dockerfile`),
+ *   counts: the grammar restricts neither.
  *
  * Symbol anchors are deliberately not parsed: prose has no delimiter grammar,
  * and `rg <old-name> .agents/adr` already answers that question — the rename
  * duty in AGENTS.md owns it.
  *
- * Read-only, Bun built-ins only. Exits 0 when every anchor resolves; exits 1
- * printing `<adr-path>:<md-line>  <anchor>` per failure, sorted by adr and line.
+ * Read-only, Bun built-ins only. Fails closed: a missing or unreadable ADR tree
+ * or record is a failure naming the path, never a silent pass. Exits 0 when
+ * every anchor resolves; exits 1 printing one line per failure, sorted.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 
 const ADR_ROOT = join(".agents", "adr");
-const EXTENSIONS = ["ts", "tsx", "js", "jsx", "mts", "cts", "sql", "md", "yml", "yaml", "json", "jsonc", "css", "html", "sh", "toml", "txt"];
 
-// A repository-relative path (at least one slash, or a root file such as
-// AGENTS.md) followed by one or more line numbers, hyphen or en-dash ranges and
-// comma lists: `src/a.ts:392–403`, `src/a.ts:35,399–407`, `ci.yml:87`.
-const PATH_LINE = new RegExp(
-  `(?<![\\w./-])([\\w@.-]+(?:/[\\w@.-]+)*\\.(?:${EXTENSIONS.join("|")})):(\\d+(?:[-–,]\\d+)*)`,
-  "g",
-);
+// A code span holding exactly one path:line anchor. The path must carry a slash
+// (both real trees and extensionless files live below the repository root) and
+// the numbers are positive integers in ranges or comma lists.
+const ANCHOR_SPAN = /^([\w.@-]+(?:\/[\w.@-]+)+):(\d+(?:[-–,]\d+)*)$/;
+const CODE_SPAN = /`([^`\n]+)`/g;
 const HEADING = /^(#{2,4})\s+(.*)$/;
 const SPEC = /^Spec:\s*(.+)$/;
 
+// A heading may itself carry a comma (`7.7 Publication journal, complete
+// payload …`), so only a comma followed by a spec path starts a new entry.
+const SPEC_SEPARATOR = /,\s*(?=[\w./@-]+\.md\b)/;
+
 interface Failure {
   adr: string;
-  line: number;
+  /** Markdown line of the ADR; absent for a whole-file or whole-tree failure. */
+  line?: number;
   anchor: string;
 }
 
@@ -51,22 +56,40 @@ interface AdrFile {
   lines: string[];
 }
 
-function walkAdrs(root: string): string[] {
+function reasonOf(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error !== null && typeof error === "object" && "code" in error && typeof error.code === "string") {
+    return `${error.code}: ${message}`;
+  }
+  return `unknown error: ${message}`;
+}
+
+function walkAdrs(root: string, failures: Failure[]): string[] {
   const found: string[] = [];
-  const visit = (dir: string): void => {
-    let entries;
+  const dir = join(root, ADR_ROOT);
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    failures.push({ adr: ADR_ROOT.split(sep).join("/"), anchor: `unreadable ADR directory (${reasonOf(error)})` });
+    return found;
+  }
+  const visit = (current: string): void => {
+    let children;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
+      children = readdirSync(current, { withFileTypes: true });
+    } catch (error) {
+      const label = relative(root, current).split(sep).join("/");
+      failures.push({ adr: label, anchor: `unreadable ADR directory (${reasonOf(error)})` });
       return;
     }
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
+    for (const entry of children) {
+      const full = join(current, entry.name);
       if (entry.isDirectory()) visit(full);
       else if (entry.isFile() && entry.name.endsWith(".md")) found.push(full);
     }
   };
-  visit(join(root, ADR_ROOT));
+  visit(dir);
   return found.sort();
 }
 
@@ -95,36 +118,44 @@ function lineCount(root: string, path: string): number | null {
   return lines === null ? null : lines.length;
 }
 
-// A heading may itself carry a comma (`7.7 Publication journal, complete
-// payload …`), so only a comma followed by a spec path starts a new entry.
-const SPEC_SEPARATOR = /,\s*(?=[\w./@-]+\.md\b)/;
-
-function checkSpec(root: string, adr: AdrFile, line: number, value: string): Failure | null {
+function checkSpec(root: string, adr: AdrFile, line: number, value: string): Failure[] {
+  const failures: Failure[] = [];
   for (const part of value.split(SPEC_SEPARATOR).map((item) => item.trim()).filter(Boolean)) {
     const [pathPart, ...headingParts] = part.split("§");
     const path = (pathPart ?? "").trim();
     const heading = headingParts.join("§").trim();
+    // Both halves are required: a `Spec:` that names no section names no
+    // resolvable anchor, and an empty trailing `§` is the same omission.
+    if (path === "" || heading === "") {
+      failures.push({ adr: adr.path, line, anchor: part });
+      continue;
+    }
     const specLines = readLines(join(root, path));
-    const anchor = part;
-    if (specLines === null) return { adr: adr.path, line, anchor };
-    if (heading && !headings(specLines).includes(heading)) return { adr: adr.path, line, anchor };
+    if (specLines === null || !headings(specLines).includes(heading)) {
+      failures.push({ adr: adr.path, line, anchor: part });
+    }
   }
-  return null;
+  return failures;
 }
 
 function checkPathLine(root: string, adr: AdrFile, line: number, path: string, numbers: string): Failure | null {
-  const count = lineCount(root, path);
-  if (count === null) return { adr: adr.path, line, anchor: `${path}:${numbers}` };
+  const anchor = `${path}:${numbers}`;
   const highest = Math.max(...numbers.split(/[-–,]/).map(Number));
-  return count >= highest ? null : { adr: adr.path, line, anchor: `${path}:${numbers}` };
+  // Line 0 addresses no source line, so it can never resolve.
+  if (!Number.isFinite(highest) || highest < 1) return { adr: adr.path, line, anchor };
+  const count = lineCount(root, path);
+  return count !== null && count >= highest ? null : { adr: adr.path, line, anchor };
 }
 
 export function checkAnchors(root: string): Failure[] {
   const failures: Failure[] = [];
-  for (const file of walkAdrs(root)) {
+  for (const file of walkAdrs(root, failures)) {
     const adrPath = relative(root, file).split(sep).join("/");
     const lines = readLines(file);
-    if (lines === null) continue;
+    if (lines === null) {
+      failures.push({ adr: adrPath, anchor: "unreadable ADR file" });
+      continue;
+    }
     const adr: AdrFile = { path: adrPath, lines };
     let fenced = false;
     lines.forEach((text, index) => {
@@ -135,27 +166,29 @@ export function checkAnchors(root: string): Failure[] {
       }
       if (fenced) return;
       const spec = SPEC.exec(text)?.[1];
-      if (spec !== undefined) {
-        const failure = checkSpec(root, adr, line, spec);
-        if (failure) failures.push(failure);
-      }
-      for (const [, path, numbers] of text.matchAll(PATH_LINE)) {
-        if (path === undefined || numbers === undefined) continue;
-        const failure = checkPathLine(root, adr, line, path, numbers);
-        if (failure) failures.push(failure);
+      if (spec !== undefined) failures.push(...checkSpec(root, adr, line, spec));
+      for (const span of text.matchAll(CODE_SPAN)) {
+        const anchor = ANCHOR_SPAN.exec((span[1] ?? "").trim());
+        if (anchor === null) continue;
+        const failure = checkPathLine(root, adr, line, anchor[1] ?? "", anchor[2] ?? "");
+        if (failure !== null) failures.push(failure);
       }
     });
   }
   return failures;
 }
 
+function format(failure: Failure): string {
+  return failure.line === undefined
+    ? `${failure.adr}  ${failure.anchor}`
+    : `${failure.adr}:${failure.line}  ${failure.anchor}`;
+}
+
 function main(argv: string[]): number {
   const flag = argv.indexOf("--root");
   const root = resolve(flag === -1 ? "." : (argv[flag + 1] ?? "."));
   const failures = checkAnchors(root);
-  for (const failure of failures) {
-    console.log(`${failure.adr}:${failure.line}  ${failure.anchor}`);
-  }
+  for (const failure of failures) console.log(format(failure));
   return failures.length === 0 ? 0 : 1;
 }
 

@@ -34,25 +34,24 @@ function run(root: string): { code: number; out: string } {
   return { code: proc.exitCode!, out: proc.stdout.toString() + proc.stderr.toString() };
 }
 
+function record(lines: string[]): Record<string, string> {
+  return { [`${ADR}2026-01-01-record.md`]: lines.join("\n") + "\n" };
+}
+
+const HEADER = ["# ADR: record", "Status: implemented"];
+
 describe("check-adr-anchors", () => {
   test("a broken path:line and a missing Spec: heading each fail, named by adr and markdown line", () => {
     const { root, cleanup } = fixture({
       "docs/specs/feature/sample.md": SPEC,
       "src/thing.ts": SOURCE,
-      [`${ADR}2026-01-01-broken.md`]: [
-        "# ADR: broken",
-        "Status: implemented",
-        "Spec: docs/specs/feature/sample.md § Missing heading",
-        "",
-        "The claim lives at `src/thing.ts:99`.",
-        "",
-      ].join("\n"),
+      ...record([...HEADER, "Spec: docs/specs/feature/sample.md § Missing heading", "", "The claim lives at `src/thing.ts:99`."]),
     });
     try {
       const { code, out } = run(root);
       expect(code).toBe(1);
-      expect(out).toContain(`${ADR}2026-01-01-broken.md:3  docs/specs/feature/sample.md § Missing heading`);
-      expect(out).toContain(`${ADR}2026-01-01-broken.md:5  src/thing.ts:99`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md § Missing heading`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:99`);
     } finally {
       cleanup();
     }
@@ -62,23 +61,84 @@ describe("check-adr-anchors", () => {
     const { root, cleanup } = fixture({
       "docs/specs/feature/sample.md": SPEC,
       "src/thing.ts": SOURCE,
-      [`${ADR}2026-01-02-clean.md`]: [
-        "# ADR: clean",
-        "Status: implemented",
+      ...record([
+        ...HEADER,
         "Spec: docs/specs/feature/sample.md § Real heading",
         "",
-        "The claim lives at `src/thing.ts:2`.",
+        "The claim lives at `src/thing.ts:2` and `src/thing.ts:1–3`.",
         "",
         "```markdown",
         "Spec: <path> § <section heading>",
+        "`src/absent.ts:4`",
         "```",
-        "",
-      ].join("\n"),
+      ]),
     });
     try {
       const { code, out } = run(root);
       expect(code).toBe(0);
       expect(out).toBe("");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("an extensionless file is covered, and a line past its end fails", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "sandbox-image/Dockerfile": "FROM x\nRUN y\n",
+      ...record([...HEADER, "Spec: docs/specs/feature/sample.md § Real heading", "", "Pinned at `sandbox-image/Dockerfile:2`, broken at `sandbox-image/Dockerfile:999999`."]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  sandbox-image/Dockerfile:999999`);
+      expect(out).not.toContain("sandbox-image/Dockerfile:2 ");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("line 0 fails even when the file exists", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "src/thing.ts": SOURCE,
+      ...record([...HEADER, "Spec: docs/specs/feature/sample.md § Real heading", "", "See `src/thing.ts:0`."]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  src/thing.ts:0`);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a Spec: with no heading, or an empty trailing heading, fails", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md",
+        "",
+        "Spec: docs/specs/feature/sample.md §",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  docs/specs/feature/sample.md §`);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a missing ADR tree fails closed and names the path", () => {
+    const { root, cleanup } = fixture({});
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(".agents/adr  unreadable ADR directory");
     } finally {
       cleanup();
     }

@@ -11,7 +11,7 @@ The retired [Queue invocation clock](../../../../docs/specs/architecture/review-
 
 The platform operator owns one hard end-to-end cap on the Workflow route. The narrowest surface for this platform-wide number is one system row in the existing operator admin runtime settings (`review_runtime_settings`, `/api/runtime`; `AGENTS.md` § Configuration surfaces (hard rule)), read as `REVIEW_ATTEMPT_CAP_KEY = "review.attempt.duration_cap_ms"` (`src/dashboard/runtime-config-store.ts`).
 
-Before setting the number, the operator reads a duration analysis report in operator admin. It shows the distribution of observed review durations and separates queue wait, execution, and publication or recovery time so the operator can judge what the cap would cut off. `readReviewDurationReport` (`src/admin/duration-report.ts`) serves it at `GET /api/runtime/duration-report` (`src/admin/index.ts`), and every percentile is nearest-rank — an observed duration, never an average. This record sets neither the value nor the clock origin; the absent-row default is the documented 20 minutes.
+Before setting the number, the operator reads a duration analysis report in operator admin. It shows the distribution of observed review durations and separates queue wait, execution, and publication or recovery time so the operator can judge what the cap would cut off. `readReviewDurationReport` (`src/admin/duration-report.ts`) serves it at `GET /api/runtime/duration-report` (`src/admin/index.ts:1119`), and every percentile is nearest-rank — an observed duration, never an average. This record sets neither the value nor the clock origin; the absent-row default is the documented 20 minutes.
 
 ## Alternatives considered
 
@@ -20,7 +20,7 @@ Before setting the number, the operator reads a duration analysis report in oper
 
 ## Consequences
 
-- The operator can point to the admin duration analysis report as evidence for the chosen value and set it in the single system runtime setting, with no workspace or App overrides — `readReviewDurationReport` (`src/admin/duration-report.ts`) at `GET /api/runtime/duration-report` (`src/admin/index.ts`), answering nearest-rank percentiles per phase.
+- The operator can point to the admin duration analysis report as evidence for the chosen value and set it in the single system runtime setting, with no workspace or App overrides — `readReviewDurationReport` (`src/admin/duration-report.ts`) at `GET /api/runtime/duration-report` (`src/admin/index.ts:1119`), answering nearest-rank percentiles per phase.
 - One system runtime setting carries the cap, with no workspace or App override — `REVIEW_ATTEMPT_CAP_KEY` (`src/dashboard/runtime-config-store.ts`).
 - Enforcement ships with the configuration surface and documents the absent-row default — `tests/pipeline/hard-stop.test.ts`, "an absent row answers the documented 20-minute default without a warn".
 - The Workflow route enforces the cap end to end — `hard-stop.test.ts`, "the exec bound is taken after the claim, so the claim's round trip is charged" and "a claim that spends the whole window refuses the exec and records a confirmed stop".
