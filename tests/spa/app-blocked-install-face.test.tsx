@@ -109,6 +109,8 @@ describe("F2-8 — the zero-target blocked face renders the mount it still holds
       expect(container.querySelector('[data-slot="installed-chain"]')).not.toBeNull();
       // The creator's installation table is a creator-side fact: absent here.
       expect(container.querySelector("table")).toBeNull();
+      // The OAuth client secret lives in the creator's own App configuration.
+      expect(container.querySelector('[data-slot="app-client-secret"]')).toBeNull();
     });
     // No creator surface on a mount: the ADR's two-origins rule.
     expect(markup).not.toContain(t("en", "settings.providers.title"));

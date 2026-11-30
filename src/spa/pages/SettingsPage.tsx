@@ -224,14 +224,6 @@ export function SettingsView({
           app={payload.app}
           workspaceId={payload.workspace_id}
           canManage={false}
-          credentialsSlot={
-            <AppClientSecretRow
-              locale={locale}
-              githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
-              configured={payload.client_secret_configured === true}
-              settable={payload.client_secret_settable === true}
-            />
-          }
         />
       </div>
     </div>
@@ -562,25 +554,6 @@ export function AppClientSecretRow({
       ) : null}
       <NoticeRegion notice={notice} />
     </div>
-  );
-}
-/**
- * The credential block every App-detail face that is not the manager's App-info
- * card renders: the installed face and the blocked-manager face both state
- * whether the App's client secret is configured, and the creator still gets
- * the input when the server says this viewer may set it.
- */
-export function AppClientSecretSection(props: {
-  locale: SpaBoot["locale"];
-  githubAppId: number | null;
-  configured: boolean;
-  settable: boolean;
-  onReload?: (options?: { background?: boolean }) => Promise<unknown>;
-}) {
-  return (
-    <FlowSection title={t(props.locale, "settings.clientSecretHeading")}>
-      <AppClientSecretRow {...props} />
-    </FlowSection>
   );
 }
 /**

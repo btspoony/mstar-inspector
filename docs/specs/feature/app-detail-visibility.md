@@ -33,7 +33,7 @@ Dashboard App detail routing, the App detail's two faces (installed mount / crea
 | `GET …/api/targets/:targetId/insights/summary` | 403 | 200 |
 | `GET …/api/insights/summary` (workspace scope) | 403 | 200 |
 | Mutations (disable/enable/delete, pause/resume, settings writes, key/delete) | 403 (unchanged) | allowed (unchanged) |
-| `client_secret_configured` / `client_secret_settable` — whether the App stores an OAuth client secret, and whether THIS viewer (the App creator who manages the App's **owning** workspace) may set it; the setup URL `claim_setup_url` beside them; never the secret, never the ciphertext | `configured` visible as a status line; `settable: false`, no input control | `configured` visible; `settable: true` only on the owning workspace's manager branch when the viewer's login is `created_by` |
+| `client_secret_configured` / `client_secret_settable` — whether the App stores an OAuth client secret, and whether THIS viewer (the App creator who manages the App's **owning** workspace) may set it; the setup URL `claim_setup_url` beside them; never the secret, never the ciphertext | no credential block (an installed App's face renders none) | `configured` visible; `settable: true` only on the owning workspace's manager branch when the viewer's login is `created_by` |
 | `POST …/api/apps/:appId/client-secret` (`{ client_secret }` → `200 { configured: true }`) | 403 | 403 `forbidden` for a manager of a workspace that does not own the App (a consumer workspace's manager, the creator included); 403 `not_app_creator` for a non-creator in the owning workspace; `200` for the creator; the value is encrypted and never echoed |
 | Global insights page | **removed for everyone** | removed |
 

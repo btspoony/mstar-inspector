@@ -503,6 +503,10 @@ describe("3. absence — the installed face carries none of the creator machiner
       }
       // The share block has its own slot; its absence is structural, not copy.
       expect(container.querySelector('[data-slot="app-share"]')).toBeNull();
+      // The OAuth client secret is the creator's own App configuration; this
+      // face must never render it, regardless of what the payload states.
+      expect(container.querySelector('[data-slot="app-client-secret"]')).toBeNull();
+      expect(text).not.toContain(t("en", "settings.clientSecretHeading"));
       expect(text).not.toContain("24h");
     });
   });

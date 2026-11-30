@@ -21,7 +21,6 @@ import {
 } from "@design-system";
 import {
   AppClientSecretRow,
-  AppClientSecretSection,
   AppInfoSection,
   AppInstallationsSection,
   AppInstallSection,
@@ -594,16 +593,6 @@ export function InstalledAppFace({
           onReload={onReload}
         />
       ) : null}
-      {/* The credential status is an App fact, not a manager control, so the
-          installed face states it too — the creator's input included when the
-          server says this viewer may set it. */}
-      <AppClientSecretSection
-        locale={locale}
-        githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
-        configured={payload.client_secret_configured === true}
-        settable={payload.client_secret_settable === true}
-        onReload={onReload}
-      />
       {chain.length === 0 && (payload.pending_installations ?? []).length > 0 ? (
         <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.pendingBind")}</p>
       ) : (
@@ -817,15 +806,7 @@ export function AppDetailView({
         </TabsList>
         <TabsContent value="settings" forceMount>
           <div className="flex flex-col">
-            {payload.blocked ? (
-              <AppClientSecretSection
-                locale={locale}
-                githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
-                configured={payload.client_secret_configured === true}
-                settable={payload.client_secret_settable === true}
-                onReload={onReload}
-              />
-            ) : (
+            {payload.blocked ? null : (
               <AppInfoSection
                 locale={locale}
                 app={payload.app}
