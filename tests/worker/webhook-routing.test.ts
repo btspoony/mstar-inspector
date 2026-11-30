@@ -24,6 +24,7 @@ import type { ReviewTargetRow } from "../../src/dashboard/targets-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { testAppPem } from "../helpers/rsa-key";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -315,6 +316,129 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(failures[0]!.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
     expect(failures[0]!.target_id).toBe(appRow.targetId);
     expect(failures[0]!.error).toBe(CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON));
+  });
+
+  test("saas: a plan downgraded AFTER the target was created enqueues nothing — the enqueue gate is the durable verdict", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
+    // The target row a create request writes while the plan still includes the
+    // shared bot — `POST /api/targets` under `pro` is pinned in
+    // repository-targets-routes.test.ts. This case starts AFTER that commit,
+    // which nothing rolls back.
+    const box = createSecretbox(TEST_KEY);
+    db.raw
+      .prepare("UPDATE github_apps SET private_key_enc = ? WHERE id = ?")
+      .run(
+        await box.encryptSecret(await testAppPem(), `github_apps.private_key_enc:${appRow.id}`),
+        appRow.id,
+      );
+    await mountExternalSharedBot(db, appRow.id, "default");
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`,
+      )
+      .run();
+    // The downgrade: the plan the workspace resolves loses the capability. The
+    // delivery re-decides, and that re-read is the authoritative one.
+    db.raw.prepare("UPDATE plans SET shared_bot_allowed = 0 WHERE id = 'pro'").run();
+    const appRowForId = db.raw
+      .query("SELECT github_app_id FROM github_apps WHERE id = ?")
+      .get(appRow.id);
+    if (appRowForId === null || typeof appRowForId !== "object" || !("github_app_id" in appRowForId)) {
+      throw new Error("fixture: the seeded App row is missing its github_app_id");
+    }
+    const ghAppId = Number(appRowForId.github_app_id);
+
+    // A faithful Checks surface: the App credential mints, and the create run
+    // echoes the identity the request carried, so ownership matches.
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/access_tokens")) {
+        return new Response(
+          JSON.stringify({
+            token: "ghs_downgrade",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write", checks: "write" },
+            repository_selection: "selected",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      const sent = JSON.parse(String(init?.body ?? "{}")) as {
+        name?: string;
+        head_sha?: string;
+        external_id?: string;
+      };
+      return new Response(
+        JSON.stringify({
+          id: 4242,
+          name: sent.name,
+          head_sha: sent.head_sha,
+          external_id: sent.external_id,
+          status: "queued",
+          conclusion: null,
+          app: { id: ghAppId },
+        }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const { kv, store } = makeKv();
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, {
+      REVIEW_QUEUE: queue as never,
+      IDEMPOTENCY_KV: kv as never,
+      DEPLOYMENT_MODE: "saas",
+    });
+    const body = JSON.stringify(PR_PAYLOAD);
+    // The route hands the refusal's Check settlement to the invocation context;
+    // awaiting what it hands over is what the runtime guarantees.
+    const handed: Promise<unknown>[] = [];
+    let res: Response;
+    try {
+      res = await worker.fetch(
+        new Request("https://worker.local/webhook/default/app-x", {
+          method: "POST",
+          headers: {
+            "x-hub-signature-256": await signatureFor("secret-x", body),
+            "x-github-event": "pull_request",
+          },
+          body,
+        }),
+        env,
+        { waitUntil: (promise: Promise<unknown>) => void handed.push(promise) } as never,
+      );
+      await Promise.all(handed);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    // No job, and the idempotency surface a refusal never reaches.
+    expect(sent).toHaveLength(0);
+    expect(store.size).toBe(0);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM comment_trigger_claims").get()).toEqual({ n: 0 });
+
+    const failures = db.raw
+      .query("SELECT stage, target_id, error FROM review_failures ORDER BY rowid")
+      .all() as Array<{ stage: string; target_id: string; error: string }>;
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
+    expect(failures[0]!.target_id).toBe(appRow.targetId);
+    expect(failures[0]!.error).toBe(CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON));
+
+    // The Check is attached and settled neutral by the delivery itself.
+    const check = db.raw
+      .query("SELECT check_run_id, desired, desired_summary FROM review_checks")
+      .get() as { check_run_id: number | null; desired: string; desired_summary: string | null };
+    expect(check.check_run_id).toBe(4242);
+    expect(check.desired).toBe("neutral");
+    expect(check.desired_summary).toBe(
+      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON),
+    );
   });
 
   test("saas: an UNREADABLE gate is a recorded skip, not a 500 — the failure names the cause", async () => {
