@@ -258,7 +258,6 @@ export const en = {
 
     installed: {
       metricMounted: "Mounted bots",
-      metricInstallations: "Installations",
       metricSpend: "Used this month",
       chainTitle: "Mounted bots",
       addBot: "Add bot",
@@ -386,6 +385,8 @@ export const en = {
       platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
       platformUnavailable:
         "The platform App is not available yet. Please try again later or contact the operator.",
+      sharedBotNotInPlan:
+        "This target was not created on the shared bot. The shared bot is not included in this workspace's plan ({plan}). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.",
       confirm: "Add",
     },
     filterEmptyAvailable: "No repository is available yet.",
@@ -601,7 +602,6 @@ export const en = {
     shareAppStateOff: "Not shared",
     shareAppStop: "Stop sharing",
     shareAppSwitch: "Share this app",
-    shareAppConfirm: "Share this app with every workspace? Anyone may install it.",
     shareAppConfirmOff: "Stop sharing this app? Every other workspace loses it.",
     shareAppSaved: "This app is now shared with every workspace.",
     unshareAppSaved: "This app is no longer shared.",
@@ -629,7 +629,6 @@ export const en = {
       invalid: "Choose an App to use by default.",
       label: "Default App for new repositories.",
       saved: "Saved.",
-      saveFailed: "Could not save the default App. Try again.",
     },
     appId: "App id {id}",
     by: "by {login}",
@@ -1680,6 +1679,7 @@ export const en = {
       officialCurrent: "Current:",
       officialNone: "Not specified",
       officialSelectLabel: "Workspace",
+      officialSelectPlaceholder: "Select a workspace",
       officialSelectAria: "Official workspace",
       officialSave: "Save",
       officialClear: "Clear",

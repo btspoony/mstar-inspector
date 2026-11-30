@@ -5118,7 +5118,7 @@ describe("the Check names the executing Bot from the row (migration 0126)", () =
     expect((await rawRow(db, id)).desired_summary).toBe(sent.summary);
   });
 
-  test("a row with no executor id still settles, naming the Bot as \"unknown\"", async () => {
+  test("a row with no executor id still settles, and the sentence is omitted instead of inventing \"unknown\"", async () => {
     const db = seededDb();
     const { attempt, id } = await abandonedAttempt(db);
     const proof = proofFor(attempt.identity);
@@ -5133,6 +5133,9 @@ describe("the Check names the executing Bot from the row (migration 0126)", () =
     } finally {
       stub.restore();
     }
-    expect(sent.summary).toContain('Executed by review bot "unknown"');
+    // `executor: null` is the documented absence: no id to name, no sentence.
+    expect(sent.summary).toContain("Review gate met");
+    expect(sent.summary).not.toContain("Executed by");
+    expect((await rawRow(db, id)).desired_summary).toBe(sent.summary);
   });
 });

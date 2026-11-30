@@ -130,21 +130,22 @@ describe("the approved wording set (compass D9)", () => {
 });
 
 describe("every terminal path persists a category (or deliberately none)", () => {
-  const verdictMissed = decideConclusion({ proof: publication(), outcome: "expired", gate: GATE, review: review("needs fixes", 40) });
-  const verdictMet = decideConclusion({ proof: publication(), outcome: "expired", gate: GATE, review: review("ship it", 90) });
+  const verdictMissed = decideConclusion({ executor: null, proof: publication(), outcome: "expired", gate: GATE, review: review("needs fixes", 40) });
+  const verdictMet = decideConclusion({ executor: null, proof: publication(), outcome: "expired", gate: GATE, review: review("ship it", 90) });
 
   const paths: ReadonlyArray<{ path: string; decided: CheckConclusion; status: CheckFailureStatus | null }> = [
-    { path: "pre-publication-failure", decided: decideConclusion({ proof: null, outcome: "pre-publication-failure", gate: GATE, review: null }), status: "unknown-failure" },
-    { path: "degraded-not-posted", decided: decideConclusion({ proof: null, outcome: "degraded-not-posted", gate: GATE, review: null }), status: "unknown-failure" },
-    { path: "publication-unknown", decided: decideConclusion({ proof: null, outcome: "publication-unknown", gate: GATE, review: null }), status: "unknown-failure" },
-    { path: "expired-without-proof", decided: decideConclusion({ proof: null, outcome: "expired", gate: GATE, review: null }), status: "unknown-failure" },
-    { path: "local-error", decided: decideConclusion({ proof: null, outcome: "local-error", gate: GATE, review: null }), status: "unknown-failure" },
-    { path: "degraded-publication", decided: decideConclusion({ proof: publication({ kind: "degraded" }), outcome: "expired", gate: GATE, review: null }), status: "unknown-failure" },
-    { path: "unreadable-gate", decided: decideConclusion({ proof: publication(), outcome: "expired", gate: null, review: review("ship it", 90) }), status: "unknown-failure" },
-    { path: "unreadable-tally", decided: decideConclusion({ proof: publication(), outcome: "expired", gate: GATE, review: review("ship it", null) }), status: "unknown-failure" },
+    { path: "pre-publication-failure", decided: decideConclusion({ executor: null, proof: null, outcome: "pre-publication-failure", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "degraded-not-posted", decided: decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "publication-unknown", decided: decideConclusion({ executor: null, proof: null, outcome: "publication-unknown", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "expired-without-proof", decided: decideConclusion({ executor: null, proof: null, outcome: "expired", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "local-error", decided: decideConclusion({ executor: null, proof: null, outcome: "local-error", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "degraded-publication", decided: decideConclusion({ executor: null, proof: publication({ kind: "degraded" }), outcome: "expired", gate: GATE, review: null }), status: "unknown-failure" },
+    { path: "unreadable-gate", decided: decideConclusion({ executor: null, proof: publication(), outcome: "expired", gate: null, review: review("ship it", 90) }), status: "unknown-failure" },
+    { path: "unreadable-tally", decided: decideConclusion({ executor: null, proof: publication(), outcome: "expired", gate: GATE, review: review("ship it", null) }), status: "unknown-failure" },
     {
       path: "inherited-unreadable-baseline",
       decided: decideConclusion({
+        executor: null,
         proof: null,
         outcome: "skipped",
         gate: GATE,
@@ -155,22 +156,23 @@ describe("every terminal path persists a category (or deliberately none)", () =>
     },
     {
       path: "budget-stop: runner window, runner-deadline",
-      decided: decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion: { ...BUDGET_RECORD, cause: "runner-deadline" } }),
+      decided: decideConclusion({ executor: null, proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion: { ...BUDGET_RECORD, cause: "runner-deadline" } }),
       status: "budget-stop",
     },
     {
       path: "budget-stop: runner window, sandbox-kill",
-      decided: decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion: { ...BUDGET_RECORD, cause: "sandbox-kill" } }),
+      decided: decideConclusion({ executor: null, proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion: { ...BUDGET_RECORD, cause: "sandbox-kill" } }),
       status: "budget-stop",
     },
     {
       path: "budget-stop: runner window, consumer-deadline",
-      decided: decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion: { ...BUDGET_RECORD, cause: "consumer-deadline" } }),
+      decided: decideConclusion({ executor: null, proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion: { ...BUDGET_RECORD, cause: "consumer-deadline" } }),
       status: "budget-stop",
     },
     {
       path: "cap-stop: preparation window",
       decided: decideConclusion({
+        executor: null,
         proof: null,
         outcome: "budget-exhausted",
         gate: null,
@@ -181,8 +183,8 @@ describe("every terminal path persists a category (or deliberately none)", () =>
     },
     { path: "gate-missed verdict", decided: verdictMissed, status: null },
     { path: "gate-met", decided: verdictMet, status: null },
-    { path: "superseded", decided: decideConclusion({ proof: null, outcome: "superseded", gate: GATE, review: null, headSha: SHA }), status: null },
-    { path: "skipped-neutral", decided: decideConclusion({ proof: null, outcome: "skipped", gate: GATE, review: null }), status: null },
+    { path: "superseded", decided: decideConclusion({ executor: null, proof: null, outcome: "superseded", gate: GATE, review: null, headSha: SHA }), status: null },
+    { path: "skipped-neutral", decided: decideConclusion({ executor: null, proof: null, outcome: "skipped", gate: GATE, review: null }), status: null },
   ];
 
   test("each terminal path carries the approved category, or none by design", () => {
@@ -214,6 +216,7 @@ describe("every terminal path persists a category (or deliberately none)", () =>
   test("one spent instant maps to one category, whoever observed it", () => {
     const sameInstant = (["runner-deadline", "sandbox-kill", "consumer-deadline"] as const).map((cause) =>
       decideConclusion({
+        executor: null,
         proof: null,
         outcome: "budget-exhausted",
         gate: null,
@@ -227,6 +230,7 @@ describe("every terminal path persists a category (or deliberately none)", () =>
     }
     for (const cause of ["consumer-deadline", "sandbox-kill"] as const) {
       const decided = decideConclusion({
+        executor: null,
         proof: null,
         outcome: "budget-exhausted",
         gate: null,

@@ -1,0 +1,308 @@
+#!/usr/bin/env bun
+/**
+ * why: check-adr-anchors.ts — refuse an ADR anchor that no longer resolves.
+ *
+ * An ADR is a present-tense claim about the code, so its pointer must still
+ * land. `mstar lint --type adr` checks structure only; a broken `path:line` or
+ * `Spec:` heading stays invisible until a reader follows it.
+ *
+ * Usage:
+ *   bun scripts/check-adr-anchors.ts [--root <dir>]   (default: cwd)
+ *
+ * Scope is the resolvable half of the anchor grammar (AGENTS.md § ADR anchors):
+ *
+ * - every `Spec:` line names a file under `docs/specs/` AND the non-empty
+ *   `##`/`###`/`####` heading after `§`, which must be a real heading of that
+ *   file — a heading-shaped line inside a fenced example is not one;
+ * - every `name:numbers` occurrence — inside a code span, inside a longer code
+ *   span, or bare in prose — is an anchor when the name resolves to an existing
+ *   file inside this checkout: a root file (`AGENTS.md`, `Dockerfile`,
+ *   `Makefile`), a nested path, or a dotted name. A file-like name that resolves
+ *   to nothing is a broken anchor; a non-file-like name (`localhost:8787`,
+ *   `12:30`, `kind: "shared-bot"`) is prose. Any extension, and none
+ *   (`sandbox-image/Dockerfile`), counts. Every cited line and both endpoints of
+ *   every range must be positive (`0`, `0,1` and `0–1` fail; `1,2–3` passes) and
+ *   within the file. A path that escapes the checkout (`..`, an absolute path)
+ *   is refused rather than read.
+ *
+ * Symbol anchors are deliberately not parsed: prose has no delimiter grammar,
+ * and `rg <old-name> .agents/adr` already answers that question — the rename
+ * duty in AGENTS.md owns it.
+ *
+ * Read-only, Bun built-ins only. Fails closed: a missing or unreadable ADR tree
+ * or record is a failure naming the path, never a silent pass. Exits 0 when
+ * every anchor resolves; exits 1 printing one line per failure, sorted.
+ */
+import { readdirSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+
+const ADR_ROOT = join(".agents", "adr");
+
+// Any `name:numbers` run on a line, with the character before the name kept so
+// a URL or an attribute can be excluded. Whether the name is an anchor at all is
+// decided in `anchorKind`, because shape alone cannot tell `Dockerfile:3` (a
+// root file) from `localhost:8787` (a host and a port).
+const NAME_LINE = /(?<![\w./@-])([\w.@-]+(?:[./][\w.@-]+)*):(\d+(?:[-–,]\d+)*)/g;
+
+/** A name is file-like when its last segment looks like a file name. */
+function looksLikeFile(name: string): boolean {
+  const last = name.split("/").pop() ?? name;
+  // A dotted segment is a file whatever its case; otherwise an uppercase
+  // initial (`Dockerfile`, `Makefile`, `AGENTS`) is the only file-like shape.
+  return last.includes(".") || /^[A-Z]/.test(last);
+}
+
+/**
+ * A cited path's absolute target, or `null` when it is not a relative path that
+ * stays inside `root`. An absolute path or any `..` segment is refused before
+ * resolution, so a spelling such as `docs/specs/../deploy.md` cannot normalize
+ * its way out of the tree it claims to live in.
+ */
+function resolveInTree(root: string, path: string): string | null {
+  if (isAbsolute(path)) return null;
+  if (path.split(/[\\/]/).includes("..")) return null;
+  const target = resolve(root, path);
+  const rel = relative(root, target);
+  return rel === "" || rel.startsWith("..") || isAbsolute(rel) ? null : target;
+}
+
+/** Whether a cited path stays inside the checkout it is resolved against. */
+function escapesCheckout(root: string, path: string): boolean {
+  return resolveInTree(root, path) === null;
+}
+
+/**
+ * Whether a `Spec:` path is a file under `docs/specs/`. The prefix is compared
+ * on the canonical target, never on the raw string.
+ */
+function insideSpecTree(root: string, path: string): boolean {
+  const target = resolveInTree(root, path);
+  if (target === null) return false;
+  const rel = relative(resolve(root, SPEC_PREFIX), target);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Whether a `name:numbers` run is an anchor, as one of three verdicts.
+ *
+ * - `anchor` — the name resolves to an existing file inside the checkout, at
+ *   its root or below it, in which case its lines are checked;
+ * - `missing` — the name is file-like but resolves to nothing (or escapes the
+ *   checkout), which is a broken anchor rather than prose (`Dockerfile:999999`,
+ *   `AGENTS.md:999999`, `../../x:1`);
+ * - `prose` — anything else: `localhost:8787`, `12:30`, `kind: "shared-bot"`.
+ */
+function anchorKind(root: string, name: string): "anchor" | "missing" | "prose" {
+  const fileLike = looksLikeFile(name);
+  if (!fileLike && !name.includes("\"") && !name.includes("/")) return "prose";
+  if (escapesCheckout(root, name)) return "missing";
+  return lineCount(root, name) === null ? "missing" : "anchor";
+}
+const HEADING = /^(#{2,4})\s+(.*)$/;
+// A CommonMark fence opener: up to three spaces, then a run of at least three
+// backticks or tildes, then any info string. The closer is the same character,
+// at least as long, and carries nothing but spaces — so a shorter delimiter
+// inside a longer fence is example text, not the end of the block.
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+interface FenceState {
+  char: string;
+  length: number;
+}
+
+/**
+ * Advance a fence state over one line and say whether that line is a fence
+ * delimiter (and therefore never content). A fence opens on any opener and
+ * closes only on a matching, at-least-as-long run with no info string.
+ */
+function fenceStep(state: { open: FenceState | null }, line: string): boolean {
+  const match = FENCE_OPEN.exec(line);
+  if (state.open === null) {
+    const run = match?.[1];
+    if (run === undefined) return false;
+    state.open = { char: run[0] ?? "`", length: run.length };
+    return true;
+  }
+  const run = match?.[1];
+  if (run === undefined) return false;
+  const info = (match?.[2] ?? "").trim();
+  if ((run[0] ?? "`") !== state.open.char || run.length < state.open.length || info !== "") return false;
+  state.open = null;
+  return true;
+}
+// The value is captured even when empty, so `Spec:` with nothing after it is a
+// failure rather than a line that never matched.
+const SPEC = /^Spec:(.*)$/;
+
+// A heading may itself carry a comma (`7.7 Publication journal, complete
+// payload …`), so only a comma followed by a spec path starts a new entry.
+const SPEC_SEPARATOR = /,\s*(?=[\w./@-]+\.md\b)/;
+
+/** The one directory a `Spec:` line may cite (`.agents/adr/README.md` § Header). */
+const SPEC_PREFIX = "docs/specs/";
+
+interface Failure {
+  adr: string;
+  /** Markdown line of the ADR; absent for a whole-file or whole-tree failure. */
+  line?: number;
+  anchor: string;
+}
+
+interface AdrFile {
+  path: string;
+  lines: string[];
+}
+
+function reasonOf(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error !== null && typeof error === "object" && "code" in error && typeof error.code === "string") {
+    return `${error.code}: ${message}`;
+  }
+  return `unknown error: ${message}`;
+}
+
+function walkAdrs(root: string, failures: Failure[]): string[] {
+  const found: string[] = [];
+  const dir = join(root, ADR_ROOT);
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    failures.push({ adr: ADR_ROOT.split(sep).join("/"), anchor: `unreadable ADR directory (${reasonOf(error)})` });
+    return found;
+  }
+  const visit = (current: string): void => {
+    let children;
+    try {
+      children = readdirSync(current, { withFileTypes: true });
+    } catch (error) {
+      const label = relative(root, current).split(sep).join("/");
+      failures.push({ adr: label, anchor: `unreadable ADR directory (${reasonOf(error)})` });
+      return;
+    }
+    for (const entry of children) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) visit(full);
+      else if (entry.isFile() && entry.name.endsWith(".md")) found.push(full);
+    }
+  };
+  visit(dir);
+  return found.sort();
+}
+
+function readLines(path: string): string[] | null {
+  try {
+    const lines = readFileSync(path, "utf8").split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    return lines;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `##`–`####` headings a reader can see: a fence opener (```` ` or `~~~`)
+ * toggles the block, and a heading-shaped line inside one is an example, not a
+ * section. One scan serves both the ADR body and the spec being cited.
+ */
+function headings(lines: string[]): string[] {
+  const found: string[] = [];
+  const fence: { open: FenceState | null } = { open: null };
+  for (const line of lines) {
+    if (fenceStep(fence, line)) continue;
+    if (fence.open !== null) continue;
+    const label = HEADING.exec(line)?.[2];
+    if (label !== undefined) found.push(label.trim());
+  }
+  return found;
+}
+
+/** Line count of a referenced file, or `null` when it does not exist. */
+function lineCount(root: string, path: string): number | null {
+  const lines = readLines(join(root, path));
+  return lines === null ? null : lines.length;
+}
+
+function checkSpec(root: string, adr: AdrFile, line: number, value: string): Failure[] {
+  const failures: Failure[] = [];
+  if (value.trim() === "") return [{ adr: adr.path, line, anchor: "Spec:" }];
+  for (const part of value.split(SPEC_SEPARATOR).map((item) => item.trim()).filter(Boolean)) {
+    const [pathPart, ...headingParts] = part.split("§");
+    const path = (pathPart ?? "").trim();
+    const heading = headingParts.join("§").trim();
+    // Both halves are required: a `Spec:` that names no section names no
+    // resolvable anchor, and an empty trailing `§` is the same omission.
+    if (path === "" || heading === "") {
+      failures.push({ adr: adr.path, line, anchor: part });
+      continue;
+    }
+    // `.agents/adr/README.md` § Header fixes the form: a spec section, under
+    // docs/specs. A runbook section is a different document class.
+    const specLines = insideSpecTree(root, path) ? readLines(join(root, path)) : null;
+    if (specLines === null || !headings(specLines).includes(heading)) {
+      failures.push({ adr: adr.path, line, anchor: part });
+    }
+  }
+  return failures;
+}
+
+function checkPathLine(root: string, adr: AdrFile, line: number, path: string, numbers: string): Failure | null {
+  const anchor = `${path}:${numbers}`;
+  // Every number and both endpoints of every range must address a real line:
+  // `0,1` and `0–1` name line 0 even though 1 exists.
+  const cited = numbers.split(/[-–,]/).map(Number);
+  if (cited.some((n) => !Number.isInteger(n) || n < 1)) return { adr: adr.path, line, anchor };
+  const count = lineCount(root, path);
+  if (count === null) return { adr: adr.path, line, anchor };
+  const highest = Math.max(...cited);
+  return count >= highest ? null : { adr: adr.path, line, anchor };
+}
+
+export function checkAnchors(root: string): Failure[] {
+  const failures: Failure[] = [];
+  for (const file of walkAdrs(root, failures)) {
+    const adrPath = relative(root, file).split(sep).join("/");
+    const lines = readLines(file);
+    if (lines === null) {
+      failures.push({ adr: adrPath, anchor: "unreadable ADR file" });
+      continue;
+    }
+    const adr: AdrFile = { path: adrPath, lines };
+    const fence: { open: FenceState | null } = { open: null };
+    lines.forEach((text, index) => {
+      const line = index + 1;
+      if (fenceStep(fence, text)) return;
+      if (fence.open !== null) return;
+      const spec = SPEC.exec(text)?.[1];
+      if (spec !== undefined) failures.push(...checkSpec(root, adr, line, spec));
+      for (const [, name, numbers] of text.matchAll(NAME_LINE)) {
+        if (name === undefined || numbers === undefined) continue;
+        const kind = anchorKind(root, name);
+        if (kind === "prose") continue;
+        if (kind === "missing") {
+          failures.push({ adr: adr.path, line, anchor: `${name}:${numbers}` });
+          continue;
+        }
+        const failure = checkPathLine(root, adr, line, name, numbers);
+        if (failure !== null) failures.push(failure);
+      }
+    });
+  }
+  return failures;
+}
+
+function format(failure: Failure): string {
+  return failure.line === undefined
+    ? `${failure.adr}  ${failure.anchor}`
+    : `${failure.adr}:${failure.line}  ${failure.anchor}`;
+}
+
+function main(argv: string[]): number {
+  const flag = argv.indexOf("--root");
+  const root = resolve(flag === -1 ? "." : (argv[flag + 1] ?? "."));
+  const failures = checkAnchors(root);
+  for (const failure of failures) console.log(format(failure));
+  return failures.length === 0 ? 0 : 1;
+}
+
+if (import.meta.main) process.exit(main(process.argv.slice(2)));

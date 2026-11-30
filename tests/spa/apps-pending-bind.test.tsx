@@ -14,6 +14,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
+import { AppInstallSection } from "../../src/spa/pages/SettingsPage";
 import type { AppsPayload, PendingBindRow } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
@@ -155,6 +156,169 @@ describe("F2-10 — only a row the server says may bind offers the action", () =
       expect(page.text()).toContain(t("en", "settings.installBindFailed"));
     } finally {
       await page.cleanup();
+    }
+  });
+});
+
+/**
+ * I-000801: the bind busy row belongs to the request that owns it. The page
+ * clears busy/error on every addressed-workspace change, so after A→B→A the
+ * reader can start a second bind on the same base while the first one is still
+ * airborne; the first one's `finally` used to re-enable every bind button.
+ */
+describe("bind busy ownership across an A→B→A switch", () => {
+  const bootBoth: SpaBoot = {
+    ...BOOT,
+    memberships: [
+      { id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+      { id: "ws_b", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+    ],
+  };
+
+  test("a stale first request's finally cannot clear the newer bind's busy state", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=installed");
+    const realFetch = globalThis.fetch;
+    const pendingBinds: Array<(value: Response) => void> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "POST") {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        pendingBinds.push(resolve);
+        return await promise;
+      }
+      const body = String(input).includes("/dashboard/beta/")
+        ? payload({ pending_installations: [pendingRow({ installation_id: 88002, account_login: "beta-org" })] })
+        : payload({ pending_installations: [pendingRow()] });
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const bindButton = () =>
+      [...win.document.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "settings.claimAction"),
+      );
+    const clickBind = async (): Promise<void> => {
+      await act(async () => {
+        bindButton()?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await settle();
+    };
+    const visit = async (pathname: string): Promise<void> => {
+      win.history.pushState(null, "", pathname);
+      await act(async () => root.render(createElement(AppsPage, { boot: bootBoth })));
+      await settle();
+    };
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: bootBoth })));
+      await settle();
+
+      // First A bind; its answer is held.
+      await clickBind();
+      expect(bindButton()?.hasAttribute("disabled")).toBe(true);
+
+      await visit("/dashboard/beta/apps");
+      await visit("/dashboard/acme/apps");
+      expect(bindButton()?.hasAttribute("disabled")).toBe(false);
+
+      // Second A bind, still in flight when the first one settles.
+      await clickBind();
+      expect(pendingBinds).toHaveLength(2);
+      expect(bindButton()?.hasAttribute("disabled")).toBe(true);
+
+      pendingBinds[0]?.(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
+      await settle();
+
+      // The first request is stale by id: it cannot re-enable the row the
+      // second request still owns.
+      expect(bindButton()?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+});
+
+/**
+ * The App install block's reachable seam: ONE bind, its answer landing. The
+ * block renders one action per pending row and is re-created on a workspace
+ * switch, so two of ITS binds are never concurrent in the product — the
+ * request-id predicate both call sites delegate to is pinned as an internal
+ * unit in `request-ownership.test.ts`, and its product-visible race is pinned
+ * on the Apps list above. Here the block must at least settle its own busy row
+ * through that predicate after a real answer.
+ */
+describe("the App install block settles its own bind", () => {
+  test("one claim in flight disables the row and releases it when the answer lands", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/app-1/settings");
+    const realFetch = globalThis.fetch;
+    const pendingBinds: Array<(value: Response) => void> = [];
+    let reloads = 0;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "POST") {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        pendingBinds.push(resolve);
+        return await promise;
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const bindButton = () =>
+      [...win.document.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "settings.claimAction"),
+      );
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallSection, {
+            locale: "en",
+            appId: "app-1",
+            app: {
+              id: "app-1",
+              github_app_id: 4242,
+              github_name: "Shared App",
+              github_slug: "shared-app",
+              github_avatar_url: null,
+              scope: "shared",
+            },
+            installation: null,
+            pendingInstallations: [
+              { installation_id: 88001, account_login: "acme-org", seen_at: "2026-11-27T08:14:00Z", can_bind: true },
+            ],
+            blocked: false,
+            onReload: async () => {
+              reloads += 1;
+              return true;
+            },
+          }),
+        ),
+      );
+      await settle();
+      expect(bindButton()?.hasAttribute("disabled")).toBe(false);
+
+      await act(async () => {
+        bindButton()?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await settle();
+      expect(pendingBinds).toHaveLength(1);
+      expect(bindButton()?.hasAttribute("disabled")).toBe(true);
+
+      pendingBinds[0]?.(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
+      await settle();
+      expect(bindButton()?.hasAttribute("disabled")).toBe(false);
+      expect(reloads).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
     }
   });
 });

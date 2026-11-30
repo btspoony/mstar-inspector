@@ -29,6 +29,7 @@ import {
   SettingsView,
   pendingConfirmCopy,
   postPinnedOutcome,
+  settingsErrorMessage,
 } from "./SettingsPage";
 import { AppDeliveryTab } from "./AppDeliveryTab";
 import { fetchJson, patchJson } from "../api";
@@ -519,8 +520,9 @@ export function InstalledChainSection({
  * creation. Read-only identity header (name, creator, GitHub App ID — each
  * once), the mount metric band, the install/bind block and the workspace's
  * chain with ONE control surface. No credentials, no share, no delete, no
- * metadata refresh, no delivery, no tab bar. A member gets the same rows with
- * every control absent.
+ * metadata refresh, no delivery, no tab bar, and no installation roster — the
+ * table and its cross-workspace count stay on the creator face. A member gets
+ * the same rows with every control absent.
  */
 export function InstalledAppFace({
   locale,
@@ -546,7 +548,6 @@ export function InstalledAppFace({
       : formatCredits(monthSpendRp, payload.rp_per_credit);
   const metrics: Metric[] = [
     { key: t(locale, "appDetail.installed.metricMounted"), value: chain.length },
-    { key: t(locale, "appDetail.installed.metricInstallations"), value: (payload.installations ?? []).length },
     {
       key: t(locale, "appDetail.installed.metricSpend"),
       value: monthValue,
@@ -899,10 +900,14 @@ export function AppDetailView({
 }
 /**
  * "Share this app" (Task 5's second block): the one App-owned mutating
- * control the detail keeps, PATCHing `/api/apps/:appId/scope` behind the
- * same confirm-then-write shape the bot's share switch uses. Sharing is an
+ * control the detail keeps, PATCHing `/api/apps/:appId/scope`. Sharing is an
  * App property — a shared App is installable by any workspace — never a bot
  * property, so the control lives here and nowhere on the bot page.
+ *
+ * The control is a switch and is non-destructive in both states: turning
+ * sharing on only adds installability, so it writes at once, while turning it
+ * off revokes every other workspace's installability and confirms first. The
+ * one destructive-variant button in the section is that dialog's action.
  */
 export function AppShareSection({
   locale,
@@ -913,27 +918,58 @@ export function AppShareSection({
   locale: SpaBoot["locale"];
   appId: string;
   app: { scope: "owned" | "shared" };
-  onReload: (options?: { background?: boolean }) => Promise<unknown>;
+  onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
+  // The warn a landed write leaves behind until a read has seen it. It is the
+  // lock as well as the copy: while it is set the switch keeps its pre-write
+  // direction and refuses to act on it.
+  const [stale, setStale] = useState<OpNotice | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(null);
+  // A landing — a re-read that replaced the payload — is what releases the
+  // switch, and it releases it even when the landed scope reads the same,
+  // because the lock means "no read has seen this write yet", not "the scope
+  // changed". `appRef` is the identity read at await time: the page's reload
+  // answers false both when it failed and when a newer reload superseded it, so
+  // only a landing that arrives after this section's own reload started can
+  // stand in for the read it did not get.
+  const appRef = useRef(app);
+  appRef.current = app;
+  useEffect(() => setStale(null), [app]);
   async function submitScope(scope: "owned" | "shared"): Promise<void> {
     setBusy(true);
     try {
-      const { status } = await patchJson(
+      const { status, body } = await patchJson(
         `${apiBase()}/api/apps/${encodeURIComponent(appId)}/scope`,
         { scope, ...(scope === "owned" ? { confirm: true } : {}) },
       );
       if (status < 200 || status >= 300) {
-        setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
-      } else {
-        await onReload({ background: true });
-        setNotice({
-          kind: "success",
-          message: t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved"),
-        });
+        // This route's 404/409 refusals still carry English prose and no key,
+        // so the resolver's write fallback is the only copy they can render —
+        // recorded in docs/specs/feature/bot-scope-and-claiming.md § Known
+        // limitations.
+        setNotice({ kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") });
+        return;
       }
+      const saved = t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved");
+      // The write landed, so the rendered state must come from a re-read: the
+      // old scope is now a lie in both directions, and acting on it would send
+      // the wrong transition (a second share-on instead of the revoke). The
+      // baseline is taken here, after the PATCH and before this section's own
+      // reload: a read that landed during the write predates it and cannot
+      // vouch for it, while one that lands from here on supersedes the reload
+      // and carries the post-write truth.
+      const beforeRead = appRef.current;
+      if (!(await onReload({ background: true }))) {
+        // No landing since this read started: the reload genuinely failed, so
+        // the switch keeps its pre-write direction and stays locked.
+        if (appRef.current === beforeRead) {
+          setStale({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
+          return;
+        }
+      }
+      setNotice({ kind: "success", message: saved });
     } catch {
       setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
     } finally {
@@ -943,33 +979,40 @@ export function AppShareSection({
   }
   const sharing = app.scope === "shared";
   return (
-    <div className="flex flex-col gap-2 py-3" data-slot="app-share">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <StatusBadge tone={sharing ? "accent" : "neutral"}>
-            {t(locale, sharing ? "apps.shareAppStateOn" : "apps.shareAppStateOff")}
-          </StatusBadge>
-          <span className="text-sm text-muted-foreground">
-            {t(locale, sharing ? "apps.shareAppOnBody" : "apps.shareAppOffBody")}
-          </span>
+    <FlowSection title={t(locale, "bots.fieldSharing")}>
+      <div className="flex flex-col gap-2" data-slot="app-share">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <StatusBadge tone={sharing ? "accent" : "neutral"}>
+              {t(locale, sharing ? "apps.shareAppStateOn" : "apps.shareAppStateOff")}
+            </StatusBadge>
+            <span className="text-sm text-muted-foreground">
+              {t(locale, sharing ? "apps.shareAppOnBody" : "apps.shareAppOffBody")}
+            </span>
+          </div>
+          <Button
+            type="button"
+            role="switch"
+            aria-checked={sharing}
+            variant="secondary"
+            disabled={busy || stale !== null}
+            onClick={() => {
+              if (busy || stale !== null) return;
+              if (sharing) setPending(true);
+              else void submitScope("shared");
+            }}
+          >
+            {t(locale, "apps.shareAppSwitch")}
+          </Button>
         </div>
-        <Button
-          type="button"
-          variant={sharing ? "destructive-outline" : "secondary"}
-          onClick={() => setPending(true)}
-        >
-          {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
-        </Button>
+        <NoticeRegion notice={stale ?? notice} />
       </div>
-      <NoticeRegion notice={notice} />
       {pending ? (
         <Dialog open onOpenChange={(open) => { if (!open) setPending(false); }}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>{t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}</DialogTitle>
-              <DialogDescription>
-                {t(locale, sharing ? "apps.shareAppConfirmOff" : "apps.shareAppConfirm")}
-              </DialogDescription>
+              <DialogTitle>{t(locale, "apps.shareAppStop")}</DialogTitle>
+              <DialogDescription>{t(locale, "apps.shareAppConfirmOff")}</DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <DialogClose asChild>
@@ -979,16 +1022,16 @@ export function AppShareSection({
               </DialogClose>
               <Button
                 type="button"
-                variant={sharing ? "destructive" : "default"}
+                variant="destructive"
                 disabled={busy}
-                onClick={() => void submitScope(sharing ? "owned" : "shared")}
+                onClick={() => void submitScope("owned")}
               >
-                {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
+                {t(locale, "apps.shareAppStop")}
               </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
       ) : null}
-    </div>
+    </FlowSection>
   );
 }

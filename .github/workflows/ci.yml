@@ -86,6 +86,12 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      # An ADR is a present-tense claim, so its `Spec:` heading and `path:line`
+      # anchors must still resolve at HEAD. `mstar lint --type adr` checks
+      # structure only; this is the step that fails a build instead of a reader.
+      - name: ADR anchors
+        run: bun scripts/check-adr-anchors.ts
+
       # One entry point for the whole design-system chain: the stylesheet, the
       # fixture, DESIGN.md's frontmatter and the preview page are each compared
       # against the token source. `mstar design-md validate .` is local only —

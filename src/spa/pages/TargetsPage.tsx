@@ -40,6 +40,7 @@ import { effectiveMembership } from "../workspace-memberships";
 import { AppInsightsTab } from "./AppInsightsTab";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
+import { settingsErrorMessage } from "./SettingsPage";
 import {
   TargetSettingsTab,
   parseTargetPolicyPayload,
@@ -834,7 +835,9 @@ export function AddRepositoryDialog({
         return;
       }
       // The plan/platform refusal is the rule the dialog already states; the
-      // plain server code is never rendered as prose.
+      // plain server code is never rendered as prose. Anything else the dialog
+      // cannot map — including the keyed shared-bot capability refusal — goes
+      // through the one resolver with this write's fallback.
       const refusalKey =
         parsed.error === "platform_app_unavailable"
           ? "targets.addDialog.platformUnavailable"
@@ -843,7 +846,14 @@ export function AddRepositoryDialog({
             : parsed.error === "platform_app_required"
               ? "targets.addDialog.platformFixed"
               : null;
-      if (status >= 400) {
+      const refusalMessage =
+        refusalKey === null
+          ? settingsErrorMessage(locale, body, "common.saveFailed")
+          : t(locale, refusalKey);
+      // A refusal is a refusal whatever status carried it: a body with no
+      // `created` list and a token or key names a rule that stopped the write,
+      // so a 2xx on such a body must never read as an empty success.
+      if (status >= 400 || parsed.refusal) {
         // Rows committed before the refusal stay written. Lock them locally
         // under the App they were submitted as, so a failed refresh never
         // leaves a committed repository selectable again; duplicates are
@@ -891,10 +901,10 @@ export function AddRepositoryDialog({
         }
         if (parsed.created.length > 0) {
           onAdded();
-          setNotice({ kind: "warn", message: t(locale, refusalKey ?? "common.saveFailed") });
+          setNotice({ kind: "warn", message: refusalMessage });
           return;
         }
-        setNotice({ kind: "error", message: t(locale, refusalKey ?? "common.saveFailed") });
+        setNotice({ kind: "error", message: refusalMessage });
         return;
       }
       setSelected(new Set(parsed.duplicates.map((repository) => repository.repo_id)));

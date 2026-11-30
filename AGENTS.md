@@ -11,6 +11,23 @@ Morning Star harness SSOT lives in [`.mstar/AGENTS.md`](.mstar/AGENTS.md) — pa
 3. `.mstar/AGENTS.md`
 4. `mstar-*` skills
 
+## ADR anchors
+
+An ADR is a present-tense claim about the code, so its pointer must still land.
+A record should name a **symbol** (an exported identifier, a table or column, a
+migration filename, an i18n key, a spec section heading) and reserve an inline
+`path:line` for a claim no symbol names.
+
+`bun scripts/check-adr-anchors.ts` runs in CI and validates the half a machine
+can read: every inline `path:line` must name an existing file with that many
+lines, and every `Spec: docs/specs/<class>/<file>.md § <heading>` must name that
+file and a real `##`–`####` heading in it. A broken anchor fails the build.
+
+**It does not parse symbol names** — prose has no delimiter grammar — so
+renaming or deleting a symbol, table, column, migration, i18n key or spec
+section heading that an ADR cites obliges the same change to update every ADR
+that cites it. Find them with `rg <old-name> .agents/adr`.
+
 ## No dependency pins in tests
 
 A test MUST NOT assert a concrete external version, commit SHA, image digest, or

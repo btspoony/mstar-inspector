@@ -368,12 +368,15 @@ describe("workspace name card end to end", () => {
   test("a refused save keeps the button's error face and the persistent role=alert notice", async () => {
     jest.useFakeTimers();
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
+    // The name route's real refusal is a keyed 400; the card renders the key's
+    // copy, never the `message` the server sends beside it.
+    const refusalCopy = t("en", "workspace.nameTooLong", { max: 80 });
     const realFetch = stubWorkspaceSettingsFetch(
       () =>
-        new Response(JSON.stringify({ message: "name taken" }), {
-          status: 409,
-          headers: { "Content-Type": "application/json" },
-        }),
+        new Response(
+          JSON.stringify({ key: "workspace.nameTooLong", params: { max: 80 }, message: "name taken" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        ),
     );
     try {
       const { container, root } = mount(win);
@@ -385,7 +388,8 @@ describe("workspace name card end to end", () => {
       const alerts = [...container.querySelectorAll("p[role=\"alert\"]")].map((node) =>
         node.textContent ?? "",
       );
-      expect(alerts.some((text) => text.includes("name taken"))).toBe(true);
+      expect(alerts.some((text) => text.includes(refusalCopy))).toBe(true);
+      expect(alerts.some((text) => text.includes("name taken"))).toBe(false);
 
       await act(async () => {
         jest.advanceTimersByTime(10_000);
@@ -394,7 +398,7 @@ describe("workspace name card end to end", () => {
       const later = [...container.querySelectorAll("p[role=\"alert\"]")].map(
         (node) => node.textContent ?? "",
       );
-      expect(later.some((text) => text.includes("name taken"))).toBe(true);
+      expect(later.some((text) => text.includes(refusalCopy))).toBe(true);
 
       await act(async () => root.unmount());
     } finally {
@@ -409,18 +413,22 @@ describe("stale error replacement", () => {
   test("a failed save followed by a successful retry clears the stale error and leaves a sibling cluster's notice untouched", async () => {
     jest.useFakeTimers();
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
+    // Both refusing routes answer keyed 400s: the score floor's own key, and the
+    // name's length key. Neither sends a `message` the SPA may render.
+    const floorCopy = t("en", "settings.error.checkScoreInvalid", { min: 0, max: 100 });
+    const nameCopy = t("en", "workspace.nameTooLong", { max: 80 });
     let refuseName = true;
     const realFetch = stubWorkspaceSettingsFetch((body) =>
       body.includes("min_score")
-        ? new Response(JSON.stringify({ message: "floor too high" }), {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          })
+        ? new Response(
+            JSON.stringify({ key: "settings.error.checkScoreInvalid", params: { min: 0, max: 100 } }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          )
         : refuseName
-          ? new Response(JSON.stringify({ message: "name taken" }), {
-              status: 409,
-              headers: { "Content-Type": "application/json" },
-            })
+          ? new Response(
+              JSON.stringify({ key: "workspace.nameTooLong", params: { max: 80 } }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            )
           : new Response(JSON.stringify({ name: "Acme Labs" }), {
               status: 200,
               headers: { "Content-Type": "application/json" },
@@ -443,15 +451,15 @@ describe("stale error replacement", () => {
           .closest("form")
           ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
       });
-      expect(container.textContent).toContain("floor too high");
+      expect(container.textContent).toContain(floorCopy);
 
       await submitName(win, container as unknown as Element, "Taken Name");
-      expect(container.textContent).toContain("name taken");
+      expect(container.textContent).toContain(nameCopy);
       expect(container.querySelectorAll("p[role=\"alert\"]")).toHaveLength(2);
 
       refuseName = false;
       await submitName(win, container as unknown as Element, "Acme Labs");
-      expect(container.textContent).not.toContain("name taken");
+      expect(container.textContent).not.toContain(nameCopy);
       expect(container.textContent).toContain(t("en", "workspace.nameSaved"));
       const retried = container.querySelector("form button[type=\"submit\"]") as unknown as HTMLButtonElement;
       expect(retried.getAttribute("data-status")).toBe("success");
@@ -460,7 +468,7 @@ describe("stale error replacement", () => {
         (node) => node.textContent ?? "",
       );
       expect(alerts).toHaveLength(1);
-      expect(alerts[0]).toContain("floor too high");
+      expect(alerts[0]).toContain(floorCopy);
 
       await act(async () => root.unmount());
     } finally {
@@ -686,17 +694,19 @@ describe("in-flight save announcement", () => {
       expect(resolveConcurrencyPut).not.toBeNull();
       expect(savingRegions(container as unknown as Element, savingCopy)).toHaveLength(1);
 
+      const refusalCopy = t("en", "settings.error.concurrencyInvalid", { min: 1, max: 32 });
       await act(async () => {
         resolveConcurrencyPut?.(
-          new Response(JSON.stringify({ message: "outside the accepted range" }), {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          }),
+          new Response(
+            JSON.stringify({ key: "settings.error.concurrencyInvalid", params: { min: 1, max: 32 } }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          ),
         );
       });
       expect(savingRegions(container as unknown as Element, savingCopy)).toHaveLength(0);
       const alerts = [...container.querySelectorAll('p[role="alert"]')].map((node) => node.textContent ?? "");
-      expect(alerts.some((text) => text.includes("outside the accepted range"))).toBe(true);
+      expect(alerts.some((text) => text.includes(refusalCopy))).toBe(true);
+      expect(alerts.some((text) => text.includes("outside the accepted range"))).toBe(false);
       expect(container.textContent).not.toContain(t("en", "workspace.concurrencySaved"));
 
       await act(async () => root.unmount());

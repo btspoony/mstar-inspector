@@ -180,13 +180,26 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
   install chain to decide `botScope` — a chain that mounts a bot the workspace
   owns is admitted on ownership, exactly as the relay admits it, so the plan is
   read only for a chain that can execute solely through a shared bot. A refusal
-  answers the plan-named `400` body and writes nothing: no target, no audit row;
+  answers a keyed `400` body naming the key
+  `targets.addDialog.sharedBotNotInPlan` and carrying the resolved plan in its
+  `params`, and writes nothing: no target, no audit row;
 - enqueueing a review for a target on a shared bot: the webhook route decides
   ONCE, before the enqueue, from the TARGET's workspace (the bot's workspace is
   another fact). `handleReviewJob` then takes no KV claim and writes no comment
-  claim, still attaches the Check, and the route chains that Check's `neutral`
-  settlement onto the attach (the webhook may have stopped waiting for it),
-  records one terminal `entitlement` failure row, and sends nothing.
+  claim, records one terminal `entitlement` failure row and sends nothing. The
+  Check rides the same delivery best-effort: the attach and its settlement are
+  each caught, and neither can change the 2xx GitHub is owed. On a fresh
+  head with no prior evidence the settlement freezes the `neutral` skip
+  intent and releases the claim, and the minute reconciler performs the
+  single remote update when the Check is attached, a usable credential is
+  available and the request succeeds — because the refusal lane owns no
+  adapter, and a queued run is never read as concluded on the strength of
+  the persisted intent. Unreadable evidence that has no fallback path is left
+  to the recovery lane (the delivery does not assert its completion), and
+  evidence that already exists — a publication or an inherited review —
+  decides the conclusion; a parse failure of the persisted evidence is caught
+  and may still settle the `neutral` skip intent, so the persisted intent is
+  never read as a remote conclusion.
 
 The gate reads the bot's scope first: only a bot the platform SHARES consults
 the plan. A workspace's own bot never does — a Free workspace keeps reviewing
@@ -337,14 +350,16 @@ ordinal, its charge and its bot can never disagree.
   pays.
 - **The refusal.** A delivery whose chain yields no admissible bot is refused
   AT ENQUEUE, in the shared-bot gate's shape: the Check is still attached and
-  settles `neutral`, one terminal failure row is recorded — under the `quota`
-  stage for either ceiling (`QUOTA_STAGE`, in `PAGING_EXCLUDED_STAGES` but not
-  `ATTRIBUTION_EXCLUDED_STAGES`: visible on the dashboard, excluded from
-  infrastructure paging), the `entitlement` stage for a capability refusal or an
-  empty chain — and nothing is sent, claimed or started. Both ceilings compare
-  `used + cost > limit`, so a review whose cost exactly fills the remaining
-  headroom is admitted and everything above it is refused — and a month already
-  AT its ceiling refuses every review, because the cheapest one costs 1 RP.
+  settles `neutral` on that gate's skip success path (the same one, and the same
+  conditional boundary, § 5 above), one terminal failure row is recorded — under
+  the `quota` stage for either ceiling (`QUOTA_STAGE`, in
+  `PAGING_EXCLUDED_STAGES` but not `ATTRIBUTION_EXCLUDED_STAGES`: visible on the
+  dashboard, excluded from infrastructure paging), the `entitlement` stage for a
+  capability refusal or an empty chain — and nothing is sent, claimed or
+  started. Both ceilings compare `used + cost > limit`, so a review whose cost
+  exactly fills the remaining headroom is admitted and everything above it is
+  refused — and a month already AT its ceiling refuses every review, because the
+  cheapest one costs 1 RP.
 - **One refusal per delivery, plan before bot before capability.**
   `selectReviewBot` walks the install's chain in position order, takes the first
   bot that passes, and remembers why the rest did not: `quota-plan` outranks

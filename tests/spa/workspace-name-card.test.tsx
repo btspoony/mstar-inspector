@@ -106,17 +106,24 @@ describe("workspace name card", () => {
     }
   });
 
-  test("a 409 refusal leaves the switcher at the stored name and writes no history entry", async () => {
+  test("a refused rename leaves the switcher at the stored name and writes no history entry", async () => {
     const { win, cleanup } = installDom(`http://localhost${PATH}`);
     const replaces: unknown[][] = [];
     const pushes: unknown[][] = [];
     const realFetch = globalThis.fetch;
+    // The route has no "name taken" refusal — a slug is the unique column, and the
+    // name is free to repeat. Its real refusals are the keyed 400s it validates
+    // with; a body the SPA cannot map would render the write fallback instead.
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       if ((init?.method ?? "GET") === "PUT") {
-        return new Response(JSON.stringify({ message: "name taken" }), {
-          status: 409,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            key: "workspace.nameTooLong",
+            params: { max: 80 },
+            message: t("en", "workspace.nameTooLong", { max: 80 }),
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
       }
       return new Response(JSON.stringify({ grants: [] }), {
         status: 200,
@@ -157,7 +164,8 @@ describe("workspace name card", () => {
 
       expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme");
       expect(container.textContent).not.toContain("Taken Name");
-      expect(container.textContent).toContain("name taken");
+      // The reader sees the dictionary's copy for the key, never the server prose.
+      expect(container.textContent).toContain(t("en", "workspace.nameTooLong", { max: 80 }));
       expect(win.location.pathname).toBe(PATH);
       expect(replaces).toEqual([]);
       expect(pushes).toEqual([]);

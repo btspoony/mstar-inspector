@@ -522,6 +522,7 @@ async function reopenTerminalCheck(
     outcome: "expired",
     gate: gateRead.value,
     review: reviewRead.value,
+    executor: await readCheckExecutor(db, scope, row.executorBotId),
   });
   if (!(await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now()))) return;
   log.info(
@@ -663,7 +664,10 @@ async function reconcileCheckAttempt(
   }
   const gate = gateRead.kind === "read" ? gateRead.value : null;
   const review = reviewRead.kind === "read" ? reviewRead.value : null;
-  const executor = proof === null ? undefined : await readCheckExecutor(db, scope, owned.executorBotId);
+  // A row with no recorded executor has no id to name: `readCheckExecutor`
+  // answers `null` for it — the documented omission — so the sentence stays out
+  // instead of printing "unknown".
+  const executor = await readCheckExecutor(db, scope, owned.executorBotId);
   const conclusion = terminalConclusion(owned, proof, gate, review, executor);
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
@@ -1192,11 +1196,11 @@ function terminalConclusion(
   proof: PublicationProof | null,
   gate: ReviewGate | null,
   review: PublishedReview | null,
-  executor: CheckExecutor | undefined,
+  executor: CheckExecutor | null,
 ): CheckConclusion {
-  if (proof !== null) return decideConclusion({ proof, outcome: "expired", gate, review, ...(executor === undefined ? {} : { executor }) });
+  if (proof !== null) return decideConclusion({ proof, outcome: "expired", gate, review, executor });
   if (owned.desired === "in_progress") {
-    return decideConclusion({ proof: null, outcome: "expired", gate, review });
+    return decideConclusion({ proof: null, outcome: "expired", gate, review, executor });
   }
   return {
     desired: owned.desired,

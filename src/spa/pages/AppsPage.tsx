@@ -25,6 +25,7 @@ import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { fetchJson, saveDefaultApp } from "../api";
+import { settingsErrorMessage } from "./SettingsPage";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
@@ -54,6 +55,7 @@ import { usageCeilingCell } from "./credits";
 import { GitHubMark } from "./LoginPage";
 import { postInstallationBind } from "./SettingsPage";
 import { legacyBotsTabRedirect } from "../routes";
+import { requestOwnership } from "../request-ownership";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
 /**
@@ -193,7 +195,8 @@ export type DefaultAppWrite = {
   planFixed: boolean;
   saving: boolean;
   saved: boolean;
-  failed: boolean;
+  /** The refusal's resolved copy; `settingsErrorMessage` owns what it says. */
+  failure: string | null;
   onChoose: (botId: string) => void;
 };
 /**
@@ -254,8 +257,8 @@ export function DefaultAppSelector({
           ))}
         </SelectContent>
       </Select>
-      {write.failed ? (
-        <p className="text-sm text-(--tone-warn-fg)">{t(locale, "apps.defaultApp.saveFailed")}</p>
+      {write.failure !== null ? (
+        <p className="text-sm text-(--tone-warn-fg)">{write.failure}</p>
       ) : write.saved ? (
         <p className="text-sm text-muted-foreground">{t(locale, "apps.defaultApp.saved")}</p>
       ) : null}
@@ -308,7 +311,11 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   useEffect(() => {
     void load();
   }, [load]);
-  const [defaultWrite, setDefaultWrite] = useState({ saving: false, saved: false, failed: false });
+  const [defaultWrite, setDefaultWrite] = useState<{ saving: boolean; saved: boolean; failure: string | null }>({
+    saving: false,
+    saved: false,
+    failure: null,
+  });
   // Monotonic request id: only the LATEST default-App write may render. A base
   // comparison alone cannot reject an A→B→A response that lands after a newer
   // A write (both were addressed to A).
@@ -317,19 +324,23 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   // this workspace's state, and any answer already in flight is stale.
   useEffect(() => {
     defaultAppRequestRef.current += 1;
-    setDefaultWrite({ saving: false, saved: false, failed: false });
+    setDefaultWrite({ saving: false, saved: false, failure: null });
   }, [base]);
   const chooseDefaultApp = useCallback(
     async (botId: string): Promise<void> => {
       const request = ++defaultAppRequestRef.current;
-      setDefaultWrite({ saving: true, saved: false, failed: false });
+      setDefaultWrite({ saving: true, saved: false, failure: null });
       const current = (): boolean => defaultAppRequestRef.current === request && apiBase() === base;
       try {
         const answer = await saveDefaultApp(base, botId);
         if (!current()) return;
         const resolvedDefault = answer.status === 200 ? readDefaultAppAnswer(answer.body) : null;
         if (resolvedDefault === null) {
-          setDefaultWrite({ saving: false, saved: false, failed: true });
+          setDefaultWrite({
+            saving: false,
+            saved: false,
+            failure: settingsErrorMessage(locale, answer.body, "common.saveFailed"),
+          });
           return;
         }
         // The write answers the RE-RESOLVED block, fallback included: render it
@@ -339,29 +350,29 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
             ? { kind: "ok", payload: { ...current.payload, default_app: resolvedDefault } }
             : current,
         );
-        setDefaultWrite({ saving: false, saved: true, failed: false });
+        setDefaultWrite({ saving: false, saved: true, failure: null });
       } catch {
         if (!current()) return;
-        setDefaultWrite({ saving: false, saved: false, failed: true });
+        setDefaultWrite({ saving: false, saved: false, failure: t(locale, "common.saveFailed") });
       }
     },
-    [base],
+    [base, locale],
   );
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
   // Monotonic bind request id, like the default-App write: an A→B→A switch
   // leaves the first A bind stale even though its base matches again.
-  const bindRequestRef = useRef(0);
+  const [bindOwnership] = useState(requestOwnership);
   useEffect(() => {
-    bindRequestRef.current += 1;
+    bindOwnership.retire();
     setBinding(null);
     setBindFailed(false);
-  }, [base]);
+  }, [base, bindOwnership]);
   const bindPendingInstallation = useCallback(
     async (row: PendingBindRow): Promise<void> => {
-      const request = ++bindRequestRef.current;
+      const request = bindOwnership.begin();
       const addressed = base;
-      const isCurrent = (): boolean => bindRequestRef.current === request && apiBase() === addressed;
+      const isCurrent = (): boolean => bindOwnership.owns(request) && apiBase() === addressed;
       setBinding(row.installation_id);
       setBindFailed(false);
       try {
@@ -381,10 +392,12 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         // "setup" and "authorize" have already navigated the caller.
         if (outcome === "bound") await load();
       } finally {
-        setBinding(null);
+        // Only the owning request may clear busy: a stale one landing after a
+        // newer bind started would re-enable the row the newer one owns.
+        if (isCurrent()) setBinding(null);
       }
     },
-    [base, load],
+    [base, load, bindOwnership],
   );
   const defaultTab: AppsTab = "installed";
   useEffect(() => {
@@ -440,7 +453,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
           planFixed: defaultAppPlanFixed,
           saving: defaultWrite.saving,
           saved: defaultWrite.saved,
-          failed: defaultWrite.failed,
+          failure: defaultWrite.failure,
           onChoose: (botId) => void chooseDefaultApp(botId),
         };
   return (
