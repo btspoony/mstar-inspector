@@ -208,19 +208,16 @@ async function mountShare(
     if ((init?.method ?? "GET") === "PATCH") await gate;
     return new Response(body, { status, headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
-  // Painting with a new scope is exactly what the page's reload does: the same
-  // element reconciles in place, so the section's own state survives the landing
-  // and a stale lock can be observed clearing itself. One `app` identity per
-  // scope, like the payload the page passes — a re-render for any other reason
-  // must not read as a landing.
-  const apps = { owned: { scope: "owned" }, shared: { scope: "shared" } } as const;
+  // Painting is exactly what the page's reload does: a fresh payload object (so
+  // the section sees a new `app` identity, same scope included) reconciled in
+  // place, which keeps the section's own state across the landing.
   async function paint(next: "owned" | "shared"): Promise<void> {
     await act(async () => {
       root.render(
         createElement(AppShareSection, {
           locale: "en" as const,
           appId: "1",
-          app: apps[next],
+          app: { scope: next },
           onReload: () => {
             reloads.push(1);
             return reload(next);
@@ -453,17 +450,57 @@ describe("creator face — the share block is one framed section", () => {
     }
   });
 
-  test("a write whose own reload was superseded releases the switch onto the read that landed", async () => {
-    const { promise: held, resolve: landWrite } = Promise.withResolvers<void>();
-    // The section's own reload answers false because a newer read won the
-    // sequence — not because the read failed. The landed payload is the truth.
-    const view = await mountShare("owned", 200, "{}", held, async () => false);
+  test("a landing during the write cannot vouch for it — the failed read still locks", async () => {
+    const { promise: patchGate, resolve: landPatch } = Promise.withResolvers<void>();
+    const { promise: readSettled, resolve: readDone } = Promise.withResolvers<void>();
+    // The page's own read lands the old scope *while the PATCH is still pending*,
+    // then the write succeeds and the section's reload genuinely fails.
+    const view = await mountShare("owned", 200, "{}", patchGate, async () => {
+      readDone();
+      return false;
+    });
     try {
       await view.click(view.switchControl());
       expect(view.switchControl()?.disabled).toBe(true);
 
+      await view.land("owned"); // a read that predates the write: same scope, new identity
+      landPatch();
+      await readSettled;
+      await act(async () => {});
+
+      // No read has seen the write, so the switch keeps its pre-write direction
+      // and stays locked rather than re-sending the share.
+      expect(view.container.textContent).toContain(t("en", "bots.staleAfterSave"));
+      expect(view.switchControl()?.getAttribute("aria-checked")).toBe("false");
+      expect(view.switchControl()?.disabled).toBe(true);
+      await view.click(view.switchControl());
+      expect(view.scopeCalls()).toHaveLength(1);
+      expect(view.dialog()).toBeNull();
+    } finally {
+      landPatch();
+      await act(async () => {});
+      await view.cleanup();
+    }
+  });
+
+  test("a newer read that supersedes the section's reload releases the switch onto it", async () => {
+    const { promise: reloadStarted, resolve: reloadBegan } = Promise.withResolvers<void>();
+    const { promise: newerRead, resolve: landNewer } = Promise.withResolvers<void>();
+    // The PATCH resolves at once, the section starts its reload, and only then a
+    // newer read wins the sequence — so this reload answers false while the
+    // landed payload really is the post-write truth.
+    const view = await mountShare("owned", 200, "{}", undefined, async () => {
+      reloadBegan();
+      await newerRead;
+      return false;
+    });
+    try {
+      await view.click(view.switchControl());
+      await reloadStarted;
+      expect(view.switchControl()?.disabled).toBe(true);
+
       await view.land("shared");
-      landWrite();
+      landNewer();
       await act(async () => {});
 
       expect(view.switchControl()?.getAttribute("aria-checked")).toBe("true");
@@ -471,7 +508,35 @@ describe("creator face — the share block is one framed section", () => {
       expect(view.container.textContent).toContain(t("en", "apps.shareAppSaved"));
       expect(view.container.textContent).not.toContain(t("en", "bots.staleAfterSave"));
     } finally {
-      landWrite();
+      landNewer();
+      await act(async () => {});
+      await view.cleanup();
+    }
+  });
+
+  test("a same-scope landing after the reload started also releases the lock", async () => {
+    const { promise: reloadStarted, resolve: reloadBegan } = Promise.withResolvers<void>();
+    const { promise: landing, resolve: landLanding } = Promise.withResolvers<void>();
+    const view = await mountShare("owned", 200, "{}", undefined, async () => {
+      reloadBegan();
+      await landing;
+      return false;
+    });
+    try {
+      await view.click(view.switchControl());
+      await reloadStarted;
+
+      // The server still reads `owned`: the lock means "no read has seen this
+      // write", not "the scope changed", so this landing releases it too.
+      await view.land("owned");
+      landLanding();
+      await act(async () => {});
+
+      expect(view.container.textContent).not.toContain(t("en", "bots.staleAfterSave"));
+      expect(view.switchControl()?.disabled).toBe(false);
+    } finally {
+      landLanding();
+      await act(async () => {});
       await view.cleanup();
     }
   });

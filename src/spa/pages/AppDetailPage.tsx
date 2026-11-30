@@ -899,9 +899,10 @@ export function AppShareSection({
   // A landing — a re-read that replaced the payload — is what releases the
   // switch, and it releases it even when the landed scope reads the same,
   // because the lock means "no read has seen this write yet", not "the scope
-  // changed". `appRef` is the same identity check at await time: the page's
-  // reload answers false both when it failed and when a newer reload superseded
-  // it, and only the landing tells those apart.
+  // changed". `appRef` is the identity read at await time: the page's reload
+  // answers false both when it failed and when a newer reload superseded it, so
+  // only a landing that arrives after this section's own reload started can
+  // stand in for the read it did not get.
   const appRef = useRef(app);
   appRef.current = app;
   useEffect(() => setStale(null), [app]);
@@ -917,15 +918,18 @@ export function AppShareSection({
         return;
       }
       const saved = t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved");
-      const writtenAgainst = app;
       // The write landed, so the rendered state must come from a re-read: the
       // old scope is now a lie in both directions, and acting on it would send
-      // the wrong transition (a second share-on instead of the revoke).
+      // the wrong transition (a second share-on instead of the revoke). The
+      // baseline is taken here, after the PATCH and before this section's own
+      // reload: a read that landed during the write predates it and cannot
+      // vouch for it, while one that lands from here on supersedes the reload
+      // and carries the post-write truth.
+      const beforeRead = appRef.current;
       if (!(await onReload({ background: true }))) {
-        // A superseded reload answers false while a newer read has already
-        // landed; that read is the server's post-write truth, so it releases the
-        // switch instead of latching a lock no later landing would clear.
-        if (appRef.current === writtenAgainst) {
+        // No landing since this read started: the reload genuinely failed, so
+        // the switch keeps its pre-write direction and stays locked.
+        if (appRef.current === beforeRead) {
           setStale({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
           return;
         }
