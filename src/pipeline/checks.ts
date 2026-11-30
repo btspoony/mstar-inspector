@@ -1345,15 +1345,25 @@ function boundedText(text: string, fallback: string): string {
 
 /**
  * The executor's two names for one attempt, read through the store that owns
- * the `review_bots` face. Every failure — a missing App row, a deleted Bot, a
- * database that cannot answer — collapses to `null` names: the templates then
- * print the id the caller already holds, so resolving a name is never an error
- * and never costs the Check.
+ * the `review_bots` face. Every name failure — a missing App row, a deleted
+ * Bot, a database that cannot answer — collapses to `null` names: the templates
+ * then print the id the caller already holds, so resolving a name is never an
+ * error and never costs the Check.
+ *
+ * A `null`/blank id IS the documented "no recorded executor" case and answers
+ * `null` — the one value `decideConclusion` omits the sentence for. This is the
+ * ONLY place that translation happens, so every lane (attach, execution,
+ * recovery, settlement, give-up) agrees by construction.
  *
  * Shared by both settlement paths: the foreground holds the id on its handle,
  * the recovery lane reads it back off the row.
  */
-export async function readCheckExecutor(db: D1Like, scope: Scope, botId: string | null): Promise<CheckExecutor> {
+export async function readCheckExecutor(
+  db: D1Like,
+  scope: Scope,
+  botId: string | null | undefined,
+): Promise<CheckExecutor | null> {
+  if (botId === undefined || botId === null || botId === "") return null;
   try {
     const names = await createReviewBotsStore(db).readExecutorNames(scope.appId, botId);
     return { appId: scope.appId, appName: names?.appName ?? null, botId, botName: names?.botName ?? null };
@@ -1899,10 +1909,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
               review,
               inherited: { headSha: input.headSha, reviewedHeadSha: input.headSha },
               // An inherited verdict is settled by the Bot the attach recorded.
-              executor:
-                claimed.attempt.executorBotId === null
-                  ? null
-                  : await readCheckExecutor(deps.db, input.scope, claimed.attempt.executorBotId),
+              executor: await readCheckExecutor(deps.db, input.scope, claimed.attempt.executorBotId),
             })
           : input.paused === true
             ?
@@ -2016,12 +2023,11 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
           ? undefined
           : { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha };
       // The attempt's own recorded executor, read only where a verdict can carry
-      // the sentence. `null` — the documented omission — for a row with no
-      // recorded id, and for the cause-bearing branches.
-      const executorBotId = handle.executorBotId ?? null;
+      // the sentence: a row with no recorded id resolves to `null` (the
+      // documented omission), and the cause-bearing branches never read one.
       const executor =
-        (proof !== null || inherited !== undefined) && executorBotId !== null
-          ? await readCheckExecutor(deps.db, handle.scope, executorBotId)
+        proof !== null || inherited !== undefined
+          ? await readCheckExecutor(deps.db, handle.scope, handle.executorBotId)
           : null;
       const conclusion = decideConclusion({
         proof,
@@ -2095,12 +2101,10 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
               // Same rule as `terminalize`, and only where it can matter: the
               // inherited verdict is the one branch here that prints the
               // sentence, so the give-up path stays read-free for the rest.
-              // `null`, `undefined` and `""` are ONE case — no recorded id.
+              // `null`, `undefined` and `""` are ONE case — no recorded id —
+              // and that translation lives in `readCheckExecutor`.
               executor:
-                input.inheritedHeadSha === undefined ||
-                handle.executorBotId === undefined ||
-                handle.executorBotId === null ||
-                handle.executorBotId === ""
+                input.inheritedHeadSha === undefined
                   ? null
                   : await readCheckExecutor(deps.db, handle.scope, handle.executorBotId),
               ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),

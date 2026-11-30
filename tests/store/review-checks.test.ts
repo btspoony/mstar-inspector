@@ -55,7 +55,7 @@ import {
   suspendCheckRecovery,
   suspensionCredentialOf,
 } from "../../src/store/review-checks";
-import { CHECK_SUMMARIES } from "../../src/pipeline/checks";
+import { CHECK_SUMMARIES, readCheckExecutor } from "../../src/pipeline/checks";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "./helpers";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
@@ -2082,14 +2082,40 @@ describe("executor_bot_id — the Bot a Check ran under (migration 0126)", () =>
     expect(await setCheckExecutorBot(db, id, stale, APP_ID, T0)).toBeNull();
     const ownership = await getCheckOwnership(db, id, lease, T0);
     expect(ownership).toMatchObject({ executorBotId: null });
+  });
 
-    // The column stays null, which is the documented `executor: null`: a row
-    // with no recorded id names nobody, so the sentence is absent rather than
-    // inventing "unknown". A name that fails to RESOLVE still prints its id and
-    // is covered by the store test above.
-    expect(ownership?.executorBotId ?? null).toBeNull();
+  test("a row the fence left NULL reads as `null` and renders no sentence", async () => {
+    // Drive the REAL read path off the persisted row, never a hand-built value:
+    // the fence below leaves `executor_bot_id` NULL, and that NULL must reach
+    // the verdict as the documented omission — not as an "unknown" label.
+    const db = seededDb();
+    const { attempt, lease } = await claim(db);
+    const id = attempt.identity.attemptId;
+    const stale: Lease = { ...lease, epoch: lease.epoch + 1 };
+    expect(await setCheckExecutorBot(db, id, stale, APP_ID, T0)).toBeNull();
+
+    const ownership = await getCheckOwnership(db, id, lease, T0);
+    expect(ownership?.executorBotId).toBeNull();
+
+    const executor = await readCheckExecutor(db, SCOPE, ownership?.executorBotId ?? null);
+    expect(executor).toBeNull();
+    // The formatter the settlement calls, fed what the READ returned.
     expect(
-      CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, null),
+      CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, executor),
     ).not.toContain("Executed by");
+  });
+
+  test("a recorded id still resolves through the same read path", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db);
+    const id = attempt.identity.attemptId;
+    expect(await setCheckExecutorBot(db, id, lease, APP_ID, T0)).toBe(APP_ID);
+
+    const ownership = await getCheckOwnership(db, id, lease, T0);
+    const executor = await readCheckExecutor(db, SCOPE, ownership?.executorBotId ?? null);
+    expect(executor).not.toBeNull();
+    expect(
+      CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, executor),
+    ).toContain("Executed by review bot");
   });
 });
