@@ -2,10 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import {
   MANIFEST_HOLD_COOKIE,
+  buildHoldPayload,
   buildManifest,
   createHoldValue,
+  encryptHoldValue,
   exchangeManifestCode,
   readHoldValue,
+  type ManifestHoldPayload,
 } from "../../src/dashboard/manifest";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createSecretbox } from "../../src/dashboard/secretbox";
@@ -101,7 +104,7 @@ describe("the manifest hold cookie", () => {
 });
 
 describe("committing a manifest hold", () => {
-  async function commit(db: TestD1): Promise<{ res: Response; warns: string[] }> {
+  async function commit(db: TestD1, hold: string): Promise<{ res: Response; warns: string[] }> {
     const warns: string[] = [];
     const origWarn = console.warn;
     console.warn = (message: unknown) => {
@@ -109,7 +112,6 @@ describe("committing a manifest hold", () => {
     };
     try {
       const session = await createSessionValue("octocat", null, SESSION_SECRET);
-      const hold = await createHoldValue(CONVERSION, "octocat", SESSION_SECRET, APP_ID, "default");
       const env = {
         REVIEW_QUEUE: { send: async () => {} },
         IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
@@ -139,7 +141,8 @@ describe("committing a manifest hold", () => {
     const db = createMigratedTestD1();
     seedWorkspaceMember(db, "default", "octocat", "owner");
 
-    const { res, warns } = await commit(db);
+    const hold = await createHoldValue(CONVERSION, "octocat", SESSION_SECRET, APP_ID, "default");
+    const { res, warns } = await commit(db, hold);
     expect(res.status).toBe(302);
 
     const store = createReviewBotsStore(db);
@@ -154,5 +157,25 @@ describe("committing a manifest hold", () => {
     // The secret reaches neither the operator log nor the response body.
     for (const line of warns) expect(line).not.toContain(CONVERSION.client_secret);
     expect(await res.text()).not.toContain(CONVERSION.client_secret);
+  });
+
+  test("a hold minted before the credential fields existed is refused, not half-committed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspaceMember(db, "default", "octocat", "owner");
+
+    // The pre-change hold shape: same payload, same key, no credentials.
+    const { client_id: _clientId, client_secret: _clientSecret, ...legacy } = buildHoldPayload(
+      CONVERSION,
+      "octocat",
+      APP_ID,
+      "default",
+    );
+    const legacyHold = await encryptHoldValue(legacy as ManifestHoldPayload, SESSION_SECRET);
+
+    const { res, warns } = await commit(db, legacyHold);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("/dashboard");
+    expect(warns.map((line) => JSON.parse(line).reason)).toEqual(["hold_missing_or_expired"]);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 0 });
   });
 });
