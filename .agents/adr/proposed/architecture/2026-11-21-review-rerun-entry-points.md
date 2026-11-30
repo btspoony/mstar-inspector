@@ -4,7 +4,7 @@ Spec: docs/specs/feature/review-trigger-policy.md § 3. Bot-mention comment trig
 
 ## Problem
 
-Today the only user-facing on-demand entry is a bare bot mention in a PR comment, available only to the PR author or repository owner (review trigger policy [§ 2.1](../../../../docs/specs/feature/review-trigger-policy.md#21-auto-trigger-classification-matrix) and [§ 3](../../../../docs/specs/feature/review-trigger-policy.md#3-bot-mention-comment-trigger-normative)). A user on the internal PR detail page cannot rerun from there, and the GitHub review comment has no rerun link (`docs/specs/feature/review-lifecycle.md` § Invariants RL-11). The bare mention cannot express “this head, this attempt, right now.”
+Today the only user-facing on-demand entry is a bare bot mention in a PR comment, available only to the PR author or repository owner (review trigger policy [§ 2.1](../../../../docs/specs/feature/review-trigger-policy.md#21-auto-trigger-classification-matrix) and [§ 3](../../../../docs/specs/feature/review-trigger-policy.md#3-bot-mention-comment-trigger-normative)). A user on the internal PR detail page cannot rerun from there, and the GitHub review comment has no rerun link (`docs/specs/feature/review-lifecycle.md` § Invariants, item RL-11). The bare mention cannot express “this head, this attempt, right now.”
 
 ## Proposal
 
