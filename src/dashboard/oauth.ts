@@ -149,11 +149,3 @@ export async function orgAdminStatus(accessToken: string, org: string): Promise<
     return "unknown";
   }
 }
-
-/**
- * Whether the token's user is an active admin of the GitHub organization.
- * Keeps its boolean meaning for other callers: only a PROVEN admin is true.
- */
-export async function isGitHubOrgAdmin(accessToken: string, org: string): Promise<boolean> {
-  return (await orgAdminStatus(accessToken, org)) === "admin";
-}
