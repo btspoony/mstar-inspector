@@ -927,6 +927,14 @@ type AppDetailViewerFacts = {
   viewer_relation: ViewerRelation;
   rp_per_credit?: number;
   can_edit_chain: boolean;
+  /**
+   * The App's OAuth client secret as the server states it: whether one is
+   * stored, and whether THIS viewer may set it (the App creator who manages
+   * the workspace). Optional because a payload that omits them degrades to
+   * "not configured, no control" — never to an input the server would refuse.
+   */
+  client_secret_configured?: boolean;
+  client_secret_settable?: boolean;
 };
 /** (spec §2): a non-manager gets the identity-only face (no ops stores). */
 export type SettingsReadOnlyPayload = AppDetailViewerFacts & {
@@ -2530,6 +2538,12 @@ export function parseSettings(data: unknown): SettingsPayload | null {
   if (data.blocked_reason !== null && !isBlockedReason(data.blocked_reason)) return null;
   if (data.blocked !== (data.blocked_reason !== null)) return null;
   if (data.targets_many !== undefined && typeof data.targets_many !== "boolean") return null;
+  if (data.client_secret_configured !== undefined && typeof data.client_secret_configured !== "boolean") {
+    return null;
+  }
+  if (data.client_secret_settable !== undefined && typeof data.client_secret_settable !== "boolean") {
+    return null;
+  }
   if (
     data.chain !== undefined &&
     (!Array.isArray(data.chain) || !data.chain.every(isAppChainEntry))

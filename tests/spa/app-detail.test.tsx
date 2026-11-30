@@ -1344,3 +1344,99 @@ describe("the mount chooser never offers an archived bot (mounted behaviour)", (
     }
   });
 });
+
+/**
+ * v130 Task 3 / AC-5: the client-secret control follows the server's
+ * `client_secret_settable` alone, and a save shows `configured` — the page
+ * never displays the value it was given.
+ */
+describe("client secret control (v130)", () => {
+  const secretRow = async (markup: string): Promise<{ field: boolean; configured: string | null }> =>
+    withMarkup(markup, (container) => {
+      const slot = container.querySelector('[data-slot="app-client-secret"]');
+      return {
+        field: slot?.querySelector('input[type="password"]') !== null,
+        configured:
+          slot?.textContent?.includes(t("en", "settings.clientSecretConfigured")) ?? null
+            ? t("en", "settings.clientSecretConfigured")
+            : slot?.textContent?.includes(t("en", "settings.clientSecretNotConfigured"))
+              ? t("en", "settings.clientSecretNotConfigured")
+              : null,
+      };
+    });
+
+  test("the settable creator sees the input and the not-configured status", async () => {
+    const markup = renderDetail({ ...managePayload, client_secret_settable: true, client_secret_configured: false });
+    expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "settings.clientSecretNotConfigured") });
+    expect(markup).toContain(t("en", "settings.clientSecretHint", { callback: "/dashboard/oauth/app-callback" }));
+  });
+
+  test("a manager who may not set it gets the status and the creator-only line, never the input", async () => {
+    const markup = renderDetail({ ...managePayload, client_secret_settable: false, client_secret_configured: false });
+    expect(await secretRow(markup)).toEqual({ field: false, configured: t("en", "settings.clientSecretNotConfigured") });
+    expect(markup).toContain(t("en", "settings.clientSecretCreatorOnly"));
+    expect(markup).not.toContain('input[type="password"');
+  });
+
+  test("a configured App reads configured and still never renders the value", async () => {
+    const markup = renderDetail({ ...managePayload, client_secret_settable: true, client_secret_configured: true });
+    expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "settings.clientSecretConfigured") });
+  });
+
+  test("the identity face states the status but carries no control", async () => {
+    const markup = renderDetail({ ...identityPayload, client_secret_settable: false, client_secret_configured: true });
+    expect(await secretRow(markup)).toEqual({
+      field: false,
+      configured: t("en", "settings.clientSecretConfigured"),
+    });
+    expect(markup).toContain(t("en", "settings.clientSecretCreatorOnly"));
+  });
+
+  test("a save posts the value and flips the status without echoing it (mounted)", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/1");
+    const realFetch = globalThis.fetch;
+    const posted: string[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/models")) return Response.json({ groups: [] });
+      if (url.endsWith("/client-secret")) {
+        posted.push(String(init?.body ?? ""));
+        return Response.json({ configured: true });
+      }
+      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      return Response.json({ ...managePayload, client_secret_settable: true, client_secret_configured: false });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "1" })));
+      const slot = (): HTMLElement | null =>
+        container.querySelector('[data-slot="app-client-secret"]') as unknown as HTMLElement | null;
+      expect(slot()?.querySelector('input[type="password"]')).not.toBeNull();
+
+      const field = slot()?.querySelector('input[type="password"]') as HTMLInputElement;
+      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(field, "one-time-secret");
+        field.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await act(async () => {
+        slot()
+          ?.querySelector("form")
+          ?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      await act(async () => {});
+
+      expect(posted).toHaveLength(1);
+      expect(JSON.parse(posted[0]!)).toEqual({ client_secret: "one-time-secret" });
+      expect(slot()?.textContent).toContain(t("en", "settings.clientSecretConfigured"));
+      expect(slot()?.textContent).toContain(t("en", "settings.clientSecretSaved"));
+      expect(container.textContent).not.toContain("one-time-secret");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});

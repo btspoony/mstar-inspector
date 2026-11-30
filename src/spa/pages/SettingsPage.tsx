@@ -25,7 +25,7 @@ import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { SectionCard, SectionCardTitle } from "../components/SectionCard";
-import { fetchJson, postForm, putJson } from "../api";
+import { fetchJson, postForm, postJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
 import { apiBase, currentOrigin } from "../workspace-base";
@@ -214,6 +214,14 @@ export function SettingsView({
           app={payload.app}
           workspaceId={payload.workspace_id}
           canManage={false}
+          credentialsSlot={
+            <AppClientSecretRow
+              locale={locale}
+              githubAppId={payload.app.github_app_id}
+              configured={payload.client_secret_configured === true}
+              settable={payload.client_secret_settable === true}
+            />
+          }
         />
       </div>
     </div>
@@ -443,6 +451,105 @@ export function AppInfoSection({
         </div>
       ) : null}
     </FlowSection>
+  );
+}
+/** The User authorization callback URL an App needs before its secret can be used. */
+const APP_CALLBACK_PATH = "/dashboard/oauth/app-callback";
+/**
+ * The App's OAuth client secret, as this viewer may act on it. The server's
+ * `client_secret_settable` is the whole permission — the page never re-derives
+ * the creator rule. A settable viewer gets the one-time input; everyone else
+ * gets the status line and, when nothing is stored, who has to set it. The
+ * value is never read back: a save only flips the status to configured.
+ */
+export function AppClientSecretRow({
+  locale,
+  githubAppId,
+  configured,
+  settable,
+  onReload,
+}: {
+  locale: SpaBoot["locale"];
+  githubAppId: number | null;
+  configured: boolean;
+  settable: boolean;
+  onReload?: (options?: { background?: boolean }) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [notice, setNotice] = useState<OpNotice | null>(null);
+  const isConfigured = configured || saved;
+  async function onSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (busy || githubAppId === null) return;
+    const secret = draft.trim();
+    if (secret.length === 0) {
+      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const { status } = await postJson(
+        `${apiBase()}/api/apps/${githubAppId}/client-secret`,
+        { client_secret: secret },
+      );
+      if (status < 200 || status >= 300) {
+        setNotice({
+          kind: "error",
+          message: t(locale, status === 403 ? "settings.clientSecretCreatorOnly" : "common.saveFailed"),
+        });
+        return;
+      }
+      setDraft("");
+      setSaved(true);
+      setNotice({ kind: "success", message: t(locale, "settings.clientSecretSaved") });
+      await onReload?.({ background: true });
+    } catch {
+      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="flex flex-col gap-1" data-slot="app-client-secret">
+      <p className="text-xs text-muted-foreground">
+        {isConfigured
+          ? t(locale, "settings.clientSecretConfigured")
+          : t(locale, "settings.clientSecretNotConfigured")}
+      </p>
+      {settable ? (
+        <>
+          <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-medium" htmlFor="app-client-secret">
+                {t(locale, "settings.clientSecretLabel")}
+              </label>
+              <Input
+                id="app-client-secret"
+                type="password"
+                autoComplete="off"
+                className="w-64"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+              />
+            </div>
+            <Button type="submit" disabled={busy}>
+              {t(locale, "common.save")}
+            </Button>
+          </form>
+          <p className="text-xs text-muted-foreground">
+            {t(locale, "settings.clientSecretHint", {
+              callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
+            })}
+          </p>
+        </>
+      ) : (
+        <p className="text-xs text-muted-foreground">{t(locale, "settings.clientSecretCreatorOnly")}</p>
+      )}
+      <NoticeRegion notice={notice} />
+    </div>
   );
 }
 /**

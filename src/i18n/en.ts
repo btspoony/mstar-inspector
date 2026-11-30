@@ -1202,6 +1202,13 @@ export const en = {
     appInfoSynced: "Synced {time}",
     appInfoRefresh: "Refresh from GitHub",
     appInfoRefreshDone: "Identity refreshed from GitHub.",
+    clientSecretLabel: "Client secret",
+    clientSecretHint:
+      "Generate a new client secret in your GitHub App settings and set the User authorization callback URL to {callback}, then paste the secret here once. If GitHub shows a redirect_uri error during setup, the callback URL is missing.",
+    clientSecretSaved: "Client secret saved.",
+    clientSecretCreatorOnly: "Only the App creator who manages this workspace can set the client secret.",
+    clientSecretNotConfigured: "Client secret not configured",
+    clientSecretConfigured: "Client secret configured",
     install: "Install",
     installCopy: "Share this link with any GitHub account to install the App.",
     installLink: "Open the installation page",

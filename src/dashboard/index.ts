@@ -140,6 +140,7 @@ import {
   revokeInvite,
 } from "./invite-store";
 import {
+  fetchAppClientId,
   fetchAppInstallations,
   fetchAppMetadata,
   fetchAppVisibility,
@@ -2714,6 +2715,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
   const blockedReason = blockedReasonFor(appRow, member.scope.workspaceId);
   const owned = appRow.workspace_id === member.scope.workspaceId;
   const manages = canManageApp(member.scope);
+  const clientSecretFacts = appClientSecretFacts(appRow, member.session.login, member.scope);
   try {
     c.header("Cache-Control", "private, no-store");
     const defaults = await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId);
@@ -2733,6 +2735,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         workspace_id: member.scope.workspaceId,
         viewer_relation: viewerRelation,
         ...chainCapability,
+        ...clientSecretFacts,
         ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
         ...(target === null ? {} : { target_id: target.id }),
         blocked: blockedReason !== null,
@@ -2779,6 +2782,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         blocked_reason: blockedReason,
         workspace_id: member.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
         targets_many: targetsMany,
         target_id: target === null ? null : target.id,
@@ -2880,6 +2884,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       ...chainCapability,
       workspace_id: member.scope.workspaceId,
       viewer_relation: viewerRelation,
+      ...clientSecretFacts,
       ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
       targets_many: targetsMany,
       ...targetOwned.top,
@@ -5736,6 +5741,89 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   return c.redirect(authorizeUrl, 302);
 }
 
+/** The wire form of the client secret: 1–256 characters, no control characters. */
+const CLIENT_SECRET_MAX_LENGTH = 256;
+const CLIENT_SECRET_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * The App credential facts both detail payloads carry — never the secret and
+ * never the ciphertext. `settable` is the whole creator rule as the page reads
+ * it: this viewer manages the workspace AND created this App.
+ */
+function appClientSecretFacts(
+  app: Pick<GithubAppRow, "created_by" | "client_secret_enc">,
+  login: string,
+  scope: WorkspaceScope,
+): { client_secret_configured: boolean; client_secret_settable: boolean } {
+  return {
+    client_secret_configured: app.client_secret_enc !== null,
+    client_secret_settable: canManageApp(scope) && app.created_by.toLowerCase() === login.toLowerCase(),
+  };
+}
+
+/**
+ * The creator-only client-secret write (v130). Two `created_by` gates: this one
+ * answers 403 before any GitHub call, and the guarded store UPDATE repeats it
+ * in its WHERE, so a role change between the two cannot land the write. The
+ * Client ID is read once from `GET /app` while it is still NULL, is never
+ * overwritten afterwards, and a failed read writes neither value. The secret
+ * is encrypted under this App's AAD and is never echoed, logged or carried in
+ * an error.
+ */
+const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const apps = createReviewBotsStore(member.db);
+  const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
+  if (!app) return c.json({ error: "unknown app" }, 404);
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  if (app.created_by.toLowerCase() !== member.session.login.toLowerCase()) {
+    return c.json({ error: "not_app_creator" }, 403);
+  }
+  const body = (await c.req.json().catch(() => null)) as { client_secret?: unknown } | null;
+  const clientSecret = typeof body?.client_secret === "string" ? body.client_secret.trim() : "";
+  if (
+    clientSecret.length === 0 ||
+    clientSecret.length > CLIENT_SECRET_MAX_LENGTH ||
+    CLIENT_SECRET_CONTROL_CHARS.test(clientSecret)
+  ) {
+    return c.json({ error: "invalid client secret" }, 400);
+  }
+  const encryptionKey = c.env.DASHBOARD_ENCRYPTION_KEY;
+  if (!encryptionKey) {
+    return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
+  const box = createSecretbox(encryptionKey);
+  let clientId: string | null = null;
+  if (app.client_id === null) {
+    let pem: string;
+    try {
+      pem = await box.decryptSecret(app.private_key_enc, `github_apps.private_key_enc:${app.id}`);
+    } catch (err) {
+      // A decrypt failure is a storage/key fault, not an unreachable App.
+      logSettingsFailure("app_client_secret_private_key", app.id, err);
+      return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
+    }
+    clientId = await fetchAppClientId(app.github_app_id, pem);
+    if (clientId === null) return c.json({ error: "app_unreachable" }, 502);
+  }
+  let clientSecretEnc: string;
+  try {
+    clientSecretEnc = await box.encryptSecret(clientSecret, `github_apps.client_secret_enc:${app.id}`);
+  } catch (err) {
+    logSettingsFailure("app_client_secret_encrypt", app.id, err);
+    return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
+  const outcome = await apps.setAppClientCredentials(
+    app.id,
+    { clientId, clientSecretEnc },
+    member.session.login,
+  );
+  if (outcome === "unknown_app") return c.json({ error: "unknown app" }, 404);
+  if (outcome === "not_creator") return c.json({ error: "not_app_creator" }, 403);
+  return c.json({ configured: true });
+};
+
 const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -6700,6 +6788,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   },
   { method: "post", path: "/api/apps/:appId/refresh-metadata", handler: appRefreshMetadataRoute, access: "write" },
   { method: "post", path: "/api/apps/:appId/bind-installation", handler: appBindInstallationRoute, access: "write" },
+  { method: "post", path: "/api/apps/:appId/client-secret", handler: appClientSecretRoute, access: "write" },
   { method: "patch", path: "/api/apps/:appId/chain", handler: appChainRoute, access: "write" },
   { method: "post", path: "/api/review-bots/:botId/keys/verify", handler: appKeyVerifyRoute, access: "write" },
   { method: "post", path: "/api/review-bots/:botId/keys/usage", handler: appKeyUsageRoute, access: "write" },
