@@ -243,16 +243,20 @@ describe("bind busy ownership across an A→B→A switch", () => {
 });
 
 /**
- * The other bind call site — the App settings install block — owns its busy
- * row the same way. Its instance-level guard is only observable when two
- * activations start before either settles; the block renders one action per
- * pending row, so two rows clicked in one commit reach exactly that state.
+ * The App install block's reachable seam: ONE bind, its answer landing. The
+ * block renders one action per pending row and is re-created on a workspace
+ * switch, so two of ITS binds are never concurrent in the product — the
+ * request-id predicate both call sites delegate to is pinned as an internal
+ * unit in `request-ownership.test.ts`, and its product-visible race is pinned
+ * on the Apps list above. Here the block must at least settle its own busy row
+ * through that predicate after a real answer.
  */
-describe("bind busy ownership in the App install block", () => {
-  test("a stale first request's finally cannot clear the second bind's busy state", async () => {
+describe("the App install block settles its own bind", () => {
+  test("one claim in flight disables the row and releases it when the answer lands", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/app-1/settings");
     const realFetch = globalThis.fetch;
     const pendingBinds: Array<(value: Response) => void> = [];
+    let reloads = 0;
     globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
       if ((init?.method ?? "GET") === "POST") {
         const { promise, resolve } = Promise.withResolvers<Response>();
@@ -267,8 +271,8 @@ describe("bind busy ownership in the App install block", () => {
     const settle = async (): Promise<void> => {
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
     };
-    const bindButtons = () =>
-      [...win.document.querySelectorAll("button")].filter(
+    const bindButton = () =>
+      [...win.document.querySelectorAll("button")].find(
         (node) => node.textContent === t("en", "settings.claimAction"),
       );
     try {
@@ -288,34 +292,29 @@ describe("bind busy ownership in the App install block", () => {
             installation: null,
             pendingInstallations: [
               { installation_id: 88001, account_login: "acme-org", seen_at: "2026-11-27T08:14:00Z", can_bind: true },
-              { installation_id: 88002, account_login: "acme-labs", seen_at: "2026-11-27T08:14:00Z", can_bind: true },
             ],
             blocked: false,
-            onReload: async () => true,
+            onReload: async () => {
+              reloads += 1;
+              return true;
+            },
           }),
         ),
       );
       await settle();
-      const buttons = bindButtons();
-      expect(buttons).toHaveLength(2);
+      expect(bindButton()?.hasAttribute("disabled")).toBe(false);
 
-      // Both activations start in one commit, so neither sees the other's
-      // busy state yet: two POSTs are airborne, the second one owns the row.
       await act(async () => {
-        for (const button of buttons) {
-          button.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-        }
+        bindButton()?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       });
       await settle();
-      expect(pendingBinds).toHaveLength(2);
-      expect(bindButtons().every((button) => button.hasAttribute("disabled"))).toBe(true);
+      expect(pendingBinds).toHaveLength(1);
+      expect(bindButton()?.hasAttribute("disabled")).toBe(true);
 
       pendingBinds[0]?.(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
       await settle();
-
-      // The first request is stale by id: it cannot re-enable the rows the
-      // second request still holds.
-      expect(bindButtons().every((button) => button.hasAttribute("disabled"))).toBe(true);
+      expect(bindButton()?.hasAttribute("disabled")).toBe(false);
+      expect(reloads).toBe(1);
     } finally {
       globalThis.fetch = realFetch;
       await act(async () => root.unmount());

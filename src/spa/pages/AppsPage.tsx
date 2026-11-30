@@ -55,6 +55,7 @@ import { usageCeilingCell } from "./credits";
 import { GitHubMark } from "./LoginPage";
 import { postInstallationBind } from "./SettingsPage";
 import { legacyBotsTabRedirect } from "../routes";
+import { requestOwnership } from "../request-ownership";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
 /**
@@ -361,17 +362,17 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const [bindFailed, setBindFailed] = useState(false);
   // Monotonic bind request id, like the default-App write: an A→B→A switch
   // leaves the first A bind stale even though its base matches again.
-  const bindRequestRef = useRef(0);
+  const [bindOwnership] = useState(requestOwnership);
   useEffect(() => {
-    bindRequestRef.current += 1;
+    bindOwnership.retire();
     setBinding(null);
     setBindFailed(false);
-  }, [base]);
+  }, [base, bindOwnership]);
   const bindPendingInstallation = useCallback(
     async (row: PendingBindRow): Promise<void> => {
-      const request = ++bindRequestRef.current;
+      const request = bindOwnership.begin();
       const addressed = base;
-      const isCurrent = (): boolean => bindRequestRef.current === request && apiBase() === addressed;
+      const isCurrent = (): boolean => bindOwnership.owns(request) && apiBase() === addressed;
       setBinding(row.installation_id);
       setBindFailed(false);
       try {
@@ -395,7 +396,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         if (isCurrent()) setBinding(null);
       }
     },
-    [base, load],
+    [base, load, bindOwnership],
   );
   const defaultTab: AppsTab = "installed";
   useEffect(() => {
