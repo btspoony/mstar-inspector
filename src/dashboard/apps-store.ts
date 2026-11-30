@@ -650,8 +650,12 @@ function installChainCopy(
  * last one is compass D9: a live `bound_workspace_id` owns the whole
  * installation and admits no repo claim, while a retired binding's workspace
  * reads as unclaimed (the rule `getInstallationBinding` already applies).
- * `ON CONFLICT` keeps an already-owned repository with its owner; the read-back
- * reports who that is.
+ *
+ * Conflict: the repository keeps its claiming workspace — `DO UPDATE` is
+ * qualified by that workspace, so another workspace's row is never taken. A
+ * same-workspace retry refreshes the attributes, so a repository GitHub moved to
+ * another installation of this App keeps one row that names the installation it
+ * is now reached through.
  */
 function repoClaimInsert(
   db: AppsStoreD1,
@@ -664,16 +668,44 @@ function repoClaimInsert(
        SELECT ?1, ?2, json_extract(j.value, '$.repo_id'), ?3,
               json_extract(j.value, '$.owner'), json_extract(j.value, '$.name'), ?4, ?5
          FROM json_each(?6) AS j
-        WHERE EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND g.deleted_at IS NULL)
+        WHERE ${REPO_CLAIM_GUARD_SQL}
+       ON CONFLICT (app_id, repo_id) DO UPDATE SET
+         installation_id = excluded.installation_id,
+         claimed_by = excluded.claimed_by,
+         claimed_at = excluded.claimed_at
+       WHERE installation_repo_claims.workspace_id = excluded.workspace_id`,
+    )
+    .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId, input.stamp, input.reposJson);
+}
+
+/**
+ * The claim batch's admission test over `?1` App, `?2` installation, `?3`
+ * workspace and `?4` actor. The INSERT and the guard probe share this one text,
+ * so the verdict the caller is told can never drift from the guard the write
+ * applied: a workspace retired, a manager demoted, or a live legacy binding that
+ * owns the whole installation (compass D9 — a retired binding's workspace reads
+ * as unclaimed) admits nothing.
+ */
+const REPO_CLAIM_GUARD_SQL = `EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND g.deleted_at IS NULL)
           AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?3 AND ws.deleted_at IS NULL)
           AND EXISTS (SELECT 1 FROM workspace_members wm
                        WHERE wm.workspace_id = ?3 AND wm.user_id = ?4 AND wm.role IN ('owner','admin'))
           AND NOT EXISTS (SELECT 1 FROM github_app_installations i
                            JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
-                          WHERE i.app_id = ?1 AND i.installation_id = ?2)
-       ON CONFLICT (app_id, repo_id) DO NOTHING`,
-    )
-    .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId, input.stamp, input.reposJson);
+                          WHERE i.app_id = ?1 AND i.installation_id = ?2)`;
+
+/**
+ * The batch's admission verdict, as a statement inside the same transaction as
+ * the INSERT: `0` means the guards refused every candidate row, so a row the
+ * read-back finds is a claim that already existed — never one this batch made.
+ */
+function repoClaimGuardProbe(
+  db: AppsStoreD1,
+  input: { appId: string; installationId: number; workspaceId: string; actorUserId: string },
+): AppsStoreStatement {
+  return db
+    .prepare(`SELECT (${REPO_CLAIM_GUARD_SQL}) AS admitted`)
+    .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId);
 }
 
 /**
@@ -1890,16 +1922,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     /**
      * Claim every candidate repository of one installation for `workspaceId` in
      * ONE batch: the guarded insert, the install state and the owner's chain
-     * (each keyed off the previous statement's `changes() > 0`), then the
-     * read-back that decides `claimed` versus `skipped`. Nothing here writes
+     * (each keyed off the previous statement's `changes() > 0`), the read-back
+     * that decides `claimed` versus `skipped`, and the guard probe that says
+     * whether the insert was admitted at all. Nothing here writes
      * `bound_workspace_id` — the legacy binding is a different claim surface and
      * only ever consulted.
      *
-     * `refused` is the batch's empty-write answer: the insert's guards admit
-     * nothing while candidates were offered, so the workspace is retired or the
-     * actor is no longer its manager (or a live legacy binding owns the whole
-     * installation). The callback's earlier checks already told those apart; this
-     * is the same verdict they answer at the write.
+     * `refused` is the guard's answer, not the read-back's: when the probe says
+     * the guards admitted nothing (workspace retired, actor demoted, or a live
+     * legacy binding owning the whole installation), every candidate is reported
+     * as refused and `claimed` stays empty — a claim row that already exists for
+     * this workspace is not evidence that this batch made it.
      */
     async claimInstallationRepos(input: {
       appId: string;
@@ -1919,7 +1952,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         installStateInsert(db, input.appId, input.workspaceId, WROTE_GUARD),
         installChainCopy(db, input.appId, input.workspaceId),
         repoClaimReadBack(db, input.appId, repoIdsJson),
+        repoClaimGuardProbe(db, input),
       ]);
+
+      const [admitted] = results[4]!.results as Array<{ admitted: number }>;
+      if (admitted?.admitted !== 1) return { claimed: [], skipped: [], refused: "workspace_gone" };
 
       const holders = new Map(
         (results[3]!.results as Array<{ repo_id: number; workspace_id: string; workspace_name: string | null }>).map(
@@ -1937,8 +1974,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           skipped.push({ ...repo, workspaceId: holder.workspace_id, workspaceName: holder.workspace_name });
         }
       }
-      const refused = claimed.length === 0 && skipped.length === 0 ? "workspace_gone" : null;
-      return { claimed, skipped, refused };
+      return { claimed, skipped, refused: null };
     },
 
     /**

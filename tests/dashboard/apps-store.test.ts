@@ -2959,31 +2959,128 @@ describe("repo claims (migration 0131)", () => {
     expect(claimRows(db)).toEqual(rows);
   });
 
-  test("the install state and the owner's chain are created once, and bound_workspace_id is never written", async () => {
+  test("two claims create the install state and the owner's chain once, and bound_workspace_id is never written", async () => {
     const { db, store, actor } = repoClaimsWorld();
     const stamp = await store.currentTimestamp();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
     const bindings = (): unknown =>
       db.raw.query("SELECT installation_id, bound_workspace_id FROM github_app_installations").all();
+    const statesFor = (): unknown =>
+      db.raw.query("SELECT github_app_id, workspace_id FROM app_installations WHERE workspace_id = ?").all(OTHER);
+    const chainFor = (): unknown =>
+      db.raw.query("SELECT position, bot_id FROM app_install_bots WHERE workspace_id = ? ORDER BY position").all(OTHER);
 
-    await store.claimInstallationRepos({
-      appId: "app-repo",
-      installationId: INSTALL,
-      workspaceId: OTHER,
-      actorUserId: seedWorkspaceMember(db, OTHER, "other-manager", "admin"),
-      repos: [ref(11)],
-      stamp,
-    });
+    // Two claims by the same workspace: the second one must find the state and
+    // the chain already there — one row each, neither duplicated nor replaced.
+    for (const repoId of [11, 12]) {
+      expect(
+        await store.claimInstallationRepos({
+          appId: "app-repo",
+          installationId: INSTALL,
+          workspaceId: OTHER,
+          actorUserId: otherActor,
+          repos: [ref(repoId)],
+          stamp,
+        }),
+      ).toEqual({ claimed: [ref(repoId)], skipped: [], refused: null });
+    }
 
-    expect(
-      db.raw.query("SELECT github_app_id, workspace_id FROM app_installations WHERE workspace_id = ?").all(OTHER),
-    ).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
-    expect(
-      db.raw.query("SELECT position, bot_id FROM app_install_bots WHERE workspace_id = ?").all(OTHER),
-    ).toEqual([{ position: 1, bot_id: "app-repo" }]);
+    expect(statesFor()).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
+    expect(chainFor()).toEqual([{ position: 1, bot_id: "app-repo" }]);
+    expect(claimRows(db).filter((row) => row.workspace_id === OTHER)).toHaveLength(2);
 
     // The legacy binding is a different claim surface; this path never touches it.
     expect(bindings()).toEqual([{ installation_id: INSTALL, bound_workspace_id: null }]);
     expect(actor).not.toBeNull();
+  });
+
+  test("a guard refusal never reports a pre-existing claim as claimed", async () => {
+    // Demotion between the callback's check and the batch: the insert's guard
+    // admits nothing, so the row already on file is not this batch's result.
+    const demoted = repoClaimsWorld();
+    const stamp = await demoted.store.currentTimestamp();
+    await demoted.store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: demoted.actor,
+      repos: [ref(11)],
+      stamp,
+    });
+    const before = claimRows(demoted.db);
+    demoted.db.raw.run("UPDATE workspace_members SET role = 'member' WHERE workspace_id = ?", [OWNER]);
+
+    expect(
+      await demoted.store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: demoted.actor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(demoted.db)).toEqual(before);
+
+    // A live legacy binding landing between POST and callback: same verdict, and
+    // the pre-existing claim still reads back untouched.
+    const bound = repoClaimsWorld();
+    const boundStamp = await bound.store.currentTimestamp();
+    const otherActor = seedWorkspaceMember(bound.db, OTHER, "other-manager", "admin");
+    await bound.store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: otherActor,
+      repos: [ref(21)],
+      stamp: boundStamp,
+    });
+    const ownerRows = claimRows(bound.db);
+    claimRow(bound.db, "app-repo", INSTALL, OWNER);
+
+    expect(
+      await bound.store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OTHER,
+        actorUserId: otherActor,
+        repos: [ref(21)],
+        stamp: boundStamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(bound.db)).toEqual(ownerRows);
+  });
+
+  test("a repository moved to another installation keeps one row and names it", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const stamp = await store.currentTimestamp();
+    seedInstallation(db, "app-repo", INSTALL + 1);
+
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11)],
+      stamp,
+    });
+    const moved = await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL + 1,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11)],
+      stamp,
+    });
+
+    expect(moved).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+    expect(db.raw.query("SELECT repo_id, installation_id, workspace_id FROM installation_repo_claims").all()).toEqual([
+      { repo_id: 11, installation_id: INSTALL + 1, workspace_id: OWNER },
+    ]);
+    // Re-pointing the same workspace's row never takes another workspace's row:
+    // that case is the conflict path above, which leaves the owner untouched.
+    expect(await store.listRepoClaims("app-repo", INSTALL)).toEqual([]);
+    expect(await store.listRepoClaims("app-repo", INSTALL + 1)).toHaveLength(1);
   });
 
   test("a live legacy-bound installation refuses repo claims; a retired one does not", async () => {
