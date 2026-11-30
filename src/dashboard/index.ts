@@ -5467,6 +5467,11 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
  * is the caller's lookup: the POST route reads a shared App, the setup route
  * and the callback read a claimable one (owner or shared), so what is left
  * here is whether THIS installation may still be claimed.
+ *
+ * `repo_claimed` is the mutual exclusion: an installation whose repositories are
+ * already claimed through the setup flow is owned repo-scoped, and the
+ * installation-wide bind is refused (compass D9 — the two claim surfaces never
+ * overlap). It outranks `pending` but not a live legacy binding.
  */
 async function bindAdmission(
   apps: ReturnType<typeof createReviewBotsStore>,
@@ -5474,12 +5479,17 @@ async function bindAdmission(
   installationId: number,
   workspaceId: string,
 ): Promise<
-  { kind: "bound" } | { kind: "bound_elsewhere" } | { kind: "unknown_installation" } | { kind: "pending" }
+  | { kind: "bound" }
+  | { kind: "bound_elsewhere" }
+  | { kind: "unknown_installation" }
+  | { kind: "repo_claimed" }
+  | { kind: "pending" }
 > {
   const binding = await apps.getInstallationBinding(app.id, installationId);
   if (binding === null || binding.removed_at !== null) return { kind: "unknown_installation" };
   if (binding.bound_workspace_id === workspaceId) return { kind: "bound" };
   if (binding.bound_workspace_id !== null) return { kind: "bound_elsewhere" };
+  if ((await apps.listRepoClaims(app.id, installationId)).length > 0) return { kind: "repo_claimed" };
   return { kind: "pending" };
 }
 
@@ -6416,9 +6426,19 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
   const app = githubAppId === null ? null : await apps.getBindableAppByGithubId(githubAppId);
   if (app === null) return c.json({ error: "unknown app" }, 404);
+  // An App with a stored client secret claims per repository through the setup
+  // flow; its installation-wide bind would overlap that claim surface (compass
+  // D9). The refusal names the one supported recovery. The secret-less App keeps
+  // the org-admin bind this route has always served.
+  if (app.client_secret_enc !== null) {
+    return c.json({ error: "repo_claims_available" }, 409);
+  }
   const admission = await bindAdmission(apps, app, installationId, member.scope.workspaceId);
   if (admission.kind === "bound") {
     return c.json({ botId: app.id, installationId, bound: true });
+  }
+  if (admission.kind === "repo_claimed") {
+    return c.json({ error: "repo_claimed" }, 409);
   }
   if (admission.kind !== "pending") return c.json({ error: "unknown app" }, 404);
   const secrets = dashboardSecrets(c.env);
@@ -6480,6 +6500,7 @@ async function completeInstallationBind(
   if ((await apps.getInstallationBinding(app.id, state.installationId)) !== null) {
     const admission = await bindAdmission(apps, app, state.installationId, state.workspaceId);
     if (admission.kind === "bound_elsewhere") return fail("common.oauth.bindConflict", 409, "bound_elsewhere");
+    if (admission.kind === "repo_claimed") return fail("common.oauth.bindConflict", 409, "repo_claimed");
     if (admission.kind !== "pending") {
       return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
     }

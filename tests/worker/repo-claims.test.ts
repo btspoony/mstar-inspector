@@ -807,7 +807,15 @@ describe("AC-6: an App without a stored secret keeps the org-admin path", () => 
   }
 
   test("the setup page keeps the org-admin confirmation and its POST starts the dashboard step-up", async () => {
-    const db = await legacyWorld("admin");
+    const db = await world();
+    await seedApp(db, {
+      id: LEGACY_APP,
+      githubAppId: LEGACY_GITHUB_APP_ID,
+      secret: false,
+      installationId: LEGACY_INSTALLATION,
+    });
+    stubGithub({ orgRole: "admin", visibleInstallations: [LEGACY_INSTALLATION] });
+    gh.answers.set("abc123", { login: "alice", repos: [] });
     const page = await getPath(db, setupPath(LEGACY_APP, LEGACY_INSTALLATION), "alice");
     expect(page.status).toBe(200);
     const html = await page.text();
@@ -1211,6 +1219,83 @@ describe("concurrency: a legacy bind lands between the POST and the callback", (
     expect(claimRows(db)).toEqual([]);
     expect(installationRow(db)).toEqual(bound);
     expect(boundTo(db)).toBe(WS_A);
+  });
+
+  test("a shared App turning owned mid-flow writes nothing in all three tables", async () => {
+    // Step 4 read the App as shared; the owner unshares before the batch. The
+    // canonical claimability predicate rides the write, so the batch refuses.
+    const db = await world();
+    stubGithub();
+    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
+    const res = await finish(db, "bob", flow, {
+      repos: [repo(11)],
+      onListing: () => {
+        db.raw.prepare("UPDATE github_apps SET scope = 'owned' WHERE id = ?").run(APP);
+        db.raw.prepare("UPDATE review_bots SET scope = 'owned', shared_at = NULL WHERE id = ?").run(APP);
+      },
+    });
+    expect(res.status).toBe(403);
+    expect(claimRows(db)).toEqual([]);
+    expect(installStates(db, WS_B)).toEqual([]);
+    expect(chain(db, WS_B)).toEqual([]);
+    expect(boundTo(db)).toBeNull();
+  });
+
+  test("a removal tombstone written after step 10 refuses the claim", async () => {
+    const db = await world();
+    stubGithub();
+    const flow = await startFlow(db, "bob", { workspaceId: WS_B });
+    const res = await finish(db, "bob", flow, {
+      repos: [repo(11)],
+      onListing: () => {
+        db.raw
+          .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = ? AND installation_id = ?")
+          .run(APP, INSTALLATION);
+      },
+    });
+    expect(res.status).toBe(403);
+    expect(claimRows(db)).toEqual([]);
+    expect(installStates(db, WS_B)).toEqual([]);
+    expect(chain(db, WS_B)).toEqual([]);
+  });
+
+  test("a repo claim landing before the legacy step-up answers 409 bindConflict, not 403", async () => {
+    // The org-admin bind's step-up started on a secret-less App; the same
+    // installation's repositories were claimed meanwhile. The bind is refused by
+    // the mutual exclusion — a CONFLICT, so the reader is not told they lack a
+    // permission they hold.
+    const db = await world();
+    await seedApp(db, {
+      id: LEGACY_APP,
+      githubAppId: LEGACY_GITHUB_APP_ID,
+      secret: false,
+      installationId: LEGACY_INSTALLATION,
+    });
+    stubGithub({ orgRole: "admin", visibleInstallations: [LEGACY_INSTALLATION] });
+    gh.answers.set("abc123", { login: "alice", repos: [] });
+    const page = await getPath(db, setupPath(LEGACY_APP, LEGACY_INSTALLATION), "alice");
+    const form = formOf(page, await page.text());
+    const started = await confirm(db, "alice", form, WS_A, LEGACY_APP);
+    const authorize = new URL(started.headers.get("Location") ?? "");
+    const state = authorize.searchParams.get("state") ?? "";
+    const bindCookie = setCookie(started, BIND_COOKIE);
+
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, ?, 11, ?, ?, 'repo-11', ?, datetime('now'))`,
+      )
+      .run(LEGACY_APP, LEGACY_INSTALLATION, WS_B, ACCOUNT, seedWorkspaceMember(db, WS_B, "bob", "owner"));
+
+    const res = await request(
+      db,
+      `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: `${await sessionCookie("alice")}; ${BIND_COOKIE}=${bindCookie}` } },
+    );
+    expect(res.status).toBe(409);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindConflict"));
+    expect(boundTo(db, LEGACY_APP, LEGACY_INSTALLATION)).toBeNull();
   });
 
   test("the insert's live-binding guard writes nothing when the bind slips past step 10", async () => {

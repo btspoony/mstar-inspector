@@ -2872,7 +2872,7 @@ describe("repo claims (migration 0131)", () => {
   const chainRows = (db: TestD1, workspaceId: string): Array<{ position: number; bot_id: string }> =>
     db.raw
       .query("SELECT position, bot_id FROM app_install_bots WHERE workspace_id = ? ORDER BY position")
-      .all() as Array<{ position: number; bot_id: string }>;
+      .all(workspaceId) as Array<{ position: number; bot_id: string }>;
 
   test("claims every candidate for the workspace, and one repo has one owner", async () => {
     const { db, store, actor } = repoClaimsWorld();
@@ -3239,6 +3239,134 @@ describe("repo claims (migration 0131)", () => {
     expect(claimRows(db)).toEqual([]);
     // The fixture's owner state is the only one; an empty batch creates nothing.
     expect(db.raw.query("SELECT workspace_id FROM app_installations").all()).toEqual([{ workspace_id: OWNER }]);
+  });
+
+  test("a repo-only claim survives reconcile after the installation disappears from GitHub", async () => {
+    // The claim batch creates the consumer's install state and chain; a later
+    // reconcile that no longer sees the installation must not sweep them away.
+    const { db, store } = repoClaimsWorld();
+    const consumer = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    const stamp = await store.currentTimestamp();
+    // OTHER owns nothing here: its install state and chain exist only because
+    // the claim batch created them (no App ownership, no bound installation).
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OTHER,
+      actorUserId: consumer,
+      repos: [ref(11)],
+      stamp,
+    });
+    expect(chainRows(db, OTHER)).toEqual([{ position: 1, bot_id: "app-repo" }]);
+
+    await store.reconcileInstallations("app-repo", [], stamp);
+
+    expect(
+      db.raw.query("SELECT github_app_id, workspace_id FROM app_installations WHERE workspace_id = ?").all(OTHER),
+    ).toEqual([{ github_app_id: "app-repo", workspace_id: OTHER }]);
+    expect(chainRows(db, OTHER)).toEqual([{ position: 1, bot_id: "app-repo" }]);
+    expect(claimRows(db)).toHaveLength(1);
+
+    // Retiring the claiming workspace ends the survival reason: the state and
+    // its chain are orphans now.
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OTHER]);
+    await store.reconcileInstallations("app-repo", [], stamp);
+    expect(
+      db.raw.query("SELECT 1 AS present FROM app_installations WHERE workspace_id = ?").all(OTHER),
+    ).toEqual([]);
+    expect(chainRows(db, OTHER)).toEqual([]);
+  });
+
+  test("a shared App turning owned mid-flow refuses the claim and writes nothing", async () => {
+    // Step 10 read a shared App; the owner unshares before the batch. The
+    // canonical claimability predicate is in the write, so it lands nothing.
+    const { db, store, actor } = repoClaimsWorld();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    const stamp = await store.currentTimestamp();
+    db.raw.run("UPDATE github_apps SET scope = 'owned' WHERE id = 'app-repo'");
+    db.raw.run("UPDATE review_bots SET scope = 'owned', shared_at = NULL WHERE id = 'app-repo'");
+
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OTHER,
+        actorUserId: otherActor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(db)).toEqual([]);
+    expect(db.raw.query("SELECT workspace_id FROM app_installations").all()).toEqual([{ workspace_id: OWNER }]);
+    expect(chainRows(db, OWNER)).toEqual([{ position: 1, bot_id: "app-repo" }]);
+    expect(chainRows(db, OTHER)).toEqual([]);
+
+    // The App's own workspace keeps the claimability the predicate grants it.
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: actor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+  });
+
+  test("a removal tombstone written after step 10 refuses the claim; an absent row still admits it", async () => {
+    const tombstoned = repoClaimsWorld();
+    const stamp = await tombstoned.store.currentTimestamp();
+    tombstoned.db.raw.run(
+      "UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = 'app-repo' AND installation_id = ?",
+      [INSTALL],
+    );
+    expect(
+      await tombstoned.store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: tombstoned.actor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(claimRows(tombstoned.db)).toEqual([]);
+
+    // The install race: no installation row at all is admitted, because the
+    // caller already proved the installation through the App JWT.
+    const absent = repoClaimsWorld();
+    const absentStamp = await absent.store.currentTimestamp();
+    absent.db.raw.run("DELETE FROM github_app_installations WHERE app_id = 'app-repo'");
+    expect(
+      await absent.store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OWNER,
+        actorUserId: absent.actor,
+        repos: [ref(11)],
+        stamp: absentStamp,
+      }),
+    ).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
+  });
+
+  test("a manual bind is refused while the installation holds a repo claim", async () => {
+    const { db, store, actor } = repoClaimsWorld();
+    const stamp = await store.currentTimestamp();
+    await store.claimInstallationRepos({
+      appId: "app-repo",
+      installationId: INSTALL,
+      workspaceId: OWNER,
+      actorUserId: actor,
+      repos: [ref(11)],
+      stamp,
+    });
+
+    expect(await store.bindInstallation("app-repo", INSTALL, OWNER, actor)).toBe("repo_claimed");
+    expect(
+      db.raw.query("SELECT bound_workspace_id FROM github_app_installations").all(),
+    ).toEqual([{ bound_workspace_id: null }]);
+    expect(claimRows(db)).toHaveLength(1);
   });
 
   test("the reads name an installation's claims, a workspace's installations and its repo ids", async () => {

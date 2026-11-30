@@ -468,6 +468,69 @@ describe("F2-6 — a first bind FINISHES", () => {
   });
 });
 
+/**
+ * The manual bind route and the repo-claim path must not overlap on one
+ * installation (compass D9). `orphanWorld` seeds a SHARED, credential-less App
+ * with a pending installation — the shape this route has always served.
+ */
+describe("mutual exclusion — the manual bind is not a repo claim's sibling", () => {
+  const postBind = async (db: TestD1, githubAppId: number = GITHUB_APP_ID): Promise<Response> =>
+    await call(db, `/dashboard/${CALLER_WS}/api/apps/${githubAppId}/bind-installation`, {
+      method: "POST",
+      headers: { ...(await headers("alice")), "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ installationId: String(INSTALLATION) }).toString(),
+    });
+
+  const claimRow = (db: TestD1, workspaceId: string): void => {
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, ?, 11, ?, 'acme-org', 'repo-11', ?, datetime('now'))`,
+      )
+      .run(APP_ROW, INSTALLATION, workspaceId, ALICE_ID(db));
+  };
+
+  test("repo-claim-first: the manual bind is refused and writes no binding", async () => {
+    const db = await orphanWorld();
+    claimRow(db, CALLER_WS);
+    const before = boundTo(db);
+
+    const res = await postBind(db);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "repo_claimed" });
+    expect(boundTo(db)).toEqual(before);
+    // The consumer's install state was NOT created by the refused route.
+    expect(
+      db.raw
+        .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = ? AND workspace_id = ?")
+        .get(APP_ROW, CALLER_WS),
+    ).toBeNull();
+  });
+
+  test("a credentialed App refuses the manual bind and points at the setup path", async () => {
+    const db = await orphanWorld();
+    db.raw
+      .prepare("UPDATE github_apps SET client_id = 'Iv1.app', client_secret_enc = 'sealed' WHERE id = ?")
+      .run(APP_ROW);
+
+    const res = await postBind(db);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "repo_claims_available" });
+    expect(boundTo(db)).toBeNull();
+  });
+
+  test("a secret-less App keeps the manual bind unchanged", async () => {
+    const db = await orphanWorld();
+    stubGithub();
+    const res = await postBind(db);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.bound).toBe(false);
+    expect(typeof body.authorize_url).toBe("string");
+  });
+});
+
 describe("F2-8 — an installation-only manager reads the blocked zero-target face", () => {
   /** A bound installation, no target of its own, and the owner now unshared. */
   async function installerOnlyWorld(): Promise<TestD1> {
