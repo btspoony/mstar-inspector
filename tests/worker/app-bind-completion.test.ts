@@ -117,6 +117,8 @@ function stubGithub(
     adminOf?: string[];
     user?: string;
     membershipStatus?: 200 | 403 | 404;
+    /** A PROVEN role answer: `member` must never be treated as unknown. */
+    membershipRole?: "admin" | "member";
     userInstallationIds?: number[];
     accountType?: "Organization" | "User";
   } = {},
@@ -144,7 +146,10 @@ function stubGithub(
     if (membership) {
       if (membershipStatus !== 200) return json({ message: "nope" }, membershipStatus);
       const target = decodeURIComponent(membership[1]!);
-      return json({ state: "active", role: adminOf.includes(target) ? "admin" : "member" });
+      return json({
+        state: "active",
+        role: options.membershipRole ?? (adminOf.includes(target) ? "admin" : "member"),
+      });
     }
     throw new Error(`unexpected fetch: ${url}`);
   }) as unknown as typeof fetch;
@@ -351,6 +356,27 @@ describe("F2-6 — a first bind FINISHES", () => {
     // installation.
     const db = await orphanWorld();
     stubGithub({ membershipStatus: 403, userInstallationIds: [INSTALLATION] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
+  });
+
+  test("a PROVEN non-admin answer is still refused even when /user/installations lists the id", async () => {
+    // The fallback compensates for an UNREADABLE read only. A real "member"
+    // answer from GitHub is not something the association check may override.
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 200, membershipRole: "member", userInstallationIds: [INSTALLATION] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(403);
+    expect(boundTo(db)).toBeNull();
+    const html = await callback.text();
+    expect(html).toContain("acme-org");
+    expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
+  });
+
+  test("a proven admin still binds without consulting /user/installations", async () => {
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 200, membershipRole: "admin", userInstallationIds: [] });
     const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
     expect(callback.status).toBe(302);
     expect(boundTo(db)).toBe(CALLER_WS);

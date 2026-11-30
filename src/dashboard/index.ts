@@ -9,7 +9,7 @@ import {
   buildAuthorizeUrl,
   exchangeCodeForToken,
   fetchGitHubUser,
-  isGitHubOrgAdmin,
+  orgAdminStatus,
   logOAuthFailure,
 } from "./oauth";
 import {
@@ -5831,16 +5831,20 @@ async function completeInstallationBind(
   // installation still proves by login match only.
   const userLoginMatch =
     account.type === "User" && account.login.toLowerCase() === user.login.toLowerCase();
-  const orgAdmin =
-    account.type === "Organization" && (await isGitHubOrgAdmin(token, account.login));
+  // Tri-state: a PROVEN "member"/"pending" answer is a refusal, never something
+  // the association check may override. Only an UNREADABLE read falls back.
+  const orgStatus =
+    account.type === "Organization" ? await orgAdminStatus(token, account.login) : "unknown";
   const seenByUser =
     account.type === "Organization" &&
-    !orgAdmin &&
+    orgStatus === "unknown" &&
     (await isInstallationVisibleToUser(token, state.installationId));
-  if (!userLoginMatch && !orgAdmin && !seenByUser) {
+  const administers = userLoginMatch || orgStatus === "admin" || seenByUser;
+  if (!administers) {
     logOAuthFailure("installation_bind", "not_account_admin", {
       account_type: account.type,
       account_login: account.login,
+      org_status: orgStatus,
       login: user.login,
       installation_id: state.installationId,
     });
@@ -5857,14 +5861,19 @@ async function completeInstallationBind(
     );
   }
   if (seenByUser) {
-    // Which branch passed, without any token: the fallback is the interesting one.
-    logOAuthFailure("installation_bind", "account_admin_fallback", {
-      account_type: account.type,
-      account_login: account.login,
-      login: user.login,
-      installation_id: state.installationId,
-      branch: "user_installations",
-    });
+    // A SUCCESS is not an OAuth failure: its own event, and no token anywhere.
+    console.info(
+      JSON.stringify({
+        event: "dashboard_oauth_bind_fallback",
+        stage: "installation_bind",
+        branch: "user_installations",
+        account_type: account.type,
+        account_login: account.login,
+        org_status: orgStatus,
+        login: user.login,
+        installation_id: state.installationId,
+      }),
+    );
   }
   const maintenance = await getMaintenanceMode(db);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);

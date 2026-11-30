@@ -498,11 +498,16 @@ export async function isInstallationVisibleToUser(
   installationId: number,
 ): Promise<boolean> {
   let url: string | null = `${USER_INSTALLATIONS_URL}?per_page=${USER_INSTALLATIONS_PER_PAGE}`;
+  // Same overall budget as the sibling paginated listings: no more than
+  // LISTING_BUDGET_MS for the whole walk, whatever the page count.
+  const deadline = Date.now() + LISTING_BUDGET_MS;
   for (let page = 0; page < USER_INSTALLATIONS_PAGE_CAP && url !== null; page += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return false;
     let res: Response;
     try {
       res = await fetch(url, {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remainingMs)),
         headers: {
           Authorization: `Bearer ${accessToken}`,
           Accept: "application/vnd.github+json",

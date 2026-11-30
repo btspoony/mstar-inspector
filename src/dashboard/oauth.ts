@@ -122,11 +122,17 @@ export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser |
 }
 
 /**
- * Whether the token's user is an active admin of the GitHub organization —
- * `GET /user/memberships/orgs/{org}` with the user's own token (needs
- * `read:org`). Any failure, a pending membership or a non-admin role is false.
+ * The token's user's relationship to `org` — `GET /user/memberships/orgs/{org}`
+ * with the user's own token (needs `read:org`).
+ *
+ * Tri-state on purpose: `"admin"` and `"member"` are ANSWERS, while `"unknown"`
+ * means GitHub could not tell us (non-2xx, a payload without a role/state, a
+ * timeout). A caller may compensate for `"unknown"`; it must never treat a
+ * proven `"member"` as one.
  */
-export async function isGitHubOrgAdmin(accessToken: string, org: string): Promise<boolean> {
+export type OrgAdminStatus = "admin" | "member" | "unknown";
+
+export async function orgAdminStatus(accessToken: string, org: string): Promise<OrgAdminStatus> {
   try {
     const res = await fetch(`https://api.github.com/user/memberships/orgs/${encodeURIComponent(org)}`, {
       signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
@@ -134,11 +140,20 @@ export async function isGitHubOrgAdmin(accessToken: string, org: string): Promis
     });
     if (!res.ok) {
       await res.body?.cancel();
-      return false;
+      return "unknown";
     }
     const data = (await res.json().catch(() => null)) as { state?: unknown; role?: unknown } | null;
-    return data?.state === "active" && data.role === "admin";
+    if (typeof data?.state !== "string" || typeof data.role !== "string") return "unknown";
+    return data.state === "active" && data.role === "admin" ? "admin" : "member";
   } catch {
-    return false;
+    return "unknown";
   }
+}
+
+/**
+ * Whether the token's user is an active admin of the GitHub organization.
+ * Keeps its boolean meaning for other callers: only a PROVEN admin is true.
+ */
+export async function isGitHubOrgAdmin(accessToken: string, org: string): Promise<boolean> {
+  return (await orgAdminStatus(accessToken, org)) === "admin";
 }
