@@ -475,16 +475,27 @@ describe("create (one repository, one workspace)", () => {
   });
 });
 
-describe("resolveByRepo (webhook resolution)", () => {
+describe("delivery resolution (select, then bind)", () => {
+  /** The worker's sequence with the admission between the halves elided: select read-only, then bind. */
+  async function resolveVia(
+    store: ReturnType<typeof createTargetsStore>,
+    botId: string,
+    repo: { id: number | null; owner: string; name: string },
+  ) {
+    const candidate = await store.selectByRepo(botId, repo);
+    if (candidate === null) return null;
+    return store.bindRepoIdentity(botId, candidate, repo);
+  }
+
   test("a delivery resolves by repository id and answers null for an unknown one", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-resolve");
     const targetId = seedTarget(db, { id: "t-resolve", botId: "bot-resolve", repoId: 9600, repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
 
-    expect((await store.resolveByRepo("bot-resolve", { id: 9600, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
-    expect(await store.resolveByRepo("bot-resolve", { id: 9999, owner: "acme", name: "widgets" })).toBeNull();
-    expect(await store.resolveByRepo("bot-absent", { id: 9600, owner: "acme", name: "widgets" })).toBeNull();
+    expect((await resolveVia(store, "bot-resolve", { id: 9600, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
+    expect(await resolveVia(store, "bot-resolve", { id: 9999, owner: "acme", name: "widgets" })).toBeNull();
+    expect(await resolveVia(store, "bot-absent", { id: 9600, owner: "acme", name: "widgets" })).toBeNull();
   });
 
   test("a rename refreshes the caches and keeps the identity", async () => {
@@ -493,7 +504,7 @@ describe("resolveByRepo (webhook resolution)", () => {
     const targetId = seedTarget(db, { id: "t-rename", botId: "bot-rename", repoId: 9700, repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
 
-    const resolved = await store.resolveByRepo("bot-rename", { id: 9700, owner: "acme", name: "gadgets" });
+    const resolved = await resolveVia(store, "bot-rename", { id: 9700, owner: "acme", name: "gadgets" });
     expect(resolved?.id).toBe(targetId);
     expect(targetRow(db, targetId)).toMatchObject({ repo_id: 9700, repo_owner: "acme", repo_name: "gadgets" });
   });
@@ -504,12 +515,12 @@ describe("resolveByRepo (webhook resolution)", () => {
     const targetId = seedTarget(db, { id: "t-claim", botId: "bot-claim", repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
 
-    const resolved = await store.resolveByRepo("bot-claim", { id: 9800, owner: "acme", name: "widgets" });
+    const resolved = await resolveVia(store, "bot-claim", { id: 9800, owner: "acme", name: "widgets" });
     expect(resolved?.id).toBe(targetId);
     expect(resolved?.repo_id).toBe(9800);
     expect(targetRow(db, targetId)).toMatchObject({ repo_id: 9800, repo_owner: "acme", repo_name: "widgets" });
 
-    expect((await store.resolveByRepo("bot-claim", { id: 9800, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
+    expect((await resolveVia(store, "bot-claim", { id: 9800, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
   });
 
   test("a delivery without an id resolves the legacy row and claims nothing", async () => {
@@ -518,7 +529,7 @@ describe("resolveByRepo (webhook resolution)", () => {
     const targetId = seedTarget(db, { id: "t-noid", botId: "bot-noid", repoOwner: "acme", repoName: "widgets" });
     const store = createTargetsStore(db);
 
-    expect((await store.resolveByRepo("bot-noid", { id: null, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
+    expect((await resolveVia(store, "bot-noid", { id: null, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
     expect(targetRow(db, targetId).repo_id).toBeNull();
   });
 
@@ -528,14 +539,14 @@ describe("resolveByRepo (webhook resolution)", () => {
     const targetId = seedTarget(db, { id: "t-first", botId: "bot-first" });
     const store = createTargetsStore(db);
 
-    const resolved = await store.resolveByRepo("bot-first", { id: 9810, owner: "acme", name: "widgets" });
+    const resolved = await resolveVia(store, "bot-first", { id: 9810, owner: "acme", name: "widgets" });
     expect(resolved?.id).toBe(targetId);
     expect(targetRow(db, targetId)).toMatchObject({
       repo_id: 9810,
       repo_owner: "acme",
       repo_name: "widgets",
     });
-    expect((await store.resolveByRepo("bot-first", { id: 9810, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
+    expect((await resolveVia(store, "bot-first", { id: 9810, owner: "acme", name: "widgets" }))?.id).toBe(targetId);
   });
 
   test("two all-NULL rows name no repository, so neither is claimed", async () => {
@@ -545,7 +556,7 @@ describe("resolveByRepo (webhook resolution)", () => {
     seedTarget(db, { id: "t-null-b", botId: "bot-two-null" });
     const store = createTargetsStore(db);
 
-    expect(await store.resolveByRepo("bot-two-null", { id: 9820, owner: "acme", name: "widgets" })).toBeNull();
+    expect(await resolveVia(store, "bot-two-null", { id: 9820, owner: "acme", name: "widgets" })).toBeNull();
     expect(targetRow(db, "t-null-a").repo_id).toBeNull();
     expect(targetRow(db, "t-null-b").repo_id).toBeNull();
   });
@@ -556,7 +567,7 @@ describe("resolveByRepo (webhook resolution)", () => {
     const targetId = seedTarget(db, { id: "t-case", botId: "bot-case", repoOwner: "Acme", repoName: "Widgets" });
     const store = createTargetsStore(db);
 
-    const resolved = await store.resolveByRepo("bot-case", { id: 9830, owner: "acme", name: "widgets" });
+    const resolved = await resolveVia(store, "bot-case", { id: 9830, owner: "acme", name: "widgets" });
     expect(resolved?.id).toBe(targetId);
     expect(targetRow(db, targetId)).toMatchObject({ repo_id: 9830, repo_owner: "acme", repo_name: "widgets" });
 
@@ -584,7 +595,7 @@ describe("resolveByRepo (webhook resolution)", () => {
     seedTarget(db, { id: "t-legacy", botId: "bot-clash", repoOwner: "acme", repoName: "widgets-legacy" });
     const store = createTargetsStore(db);
 
-    expect((await store.resolveByRepo("bot-clash", { id: 9900, owner: "acme", name: "widgets" }))?.id).toBe(
+    expect((await resolveVia(store, "bot-clash", { id: 9900, owner: "acme", name: "widgets" }))?.id).toBe(
       "t-claimed",
     );
     expect(targetRow(db, "t-legacy").repo_id).toBeNull();
@@ -595,11 +606,11 @@ describe("resolveByRepo (webhook resolution)", () => {
     seedBot(db, "bot-amb");
     seedTarget(db, { id: "t-gone", botId: "bot-amb", repoId: 9950, repoOwner: "acme", repoName: "gone", deleted: true });
     const store = createTargetsStore(db);
-    expect(await store.resolveByRepo("bot-amb", { id: 9950, owner: "acme", name: "gone" })).toBeNull();
+    expect(await resolveVia(store, "bot-amb", { id: 9950, owner: "acme", name: "gone" })).toBeNull();
 
     seedTarget(db, { id: "t-dup-a", botId: "bot-amb", repoOwner: "acme", repoName: "two" });
     seedTarget(db, { id: "t-dup-b", botId: "bot-amb", repoOwner: "acme", repoName: "two" });
-    expect(await store.resolveByRepo("bot-amb", { id: null, owner: "acme", name: "two" })).toBeNull();
+    expect(await resolveVia(store, "bot-amb", { id: null, owner: "acme", name: "two" })).toBeNull();
     expect(targetRow(db, "t-dup-a").repo_id).toBeNull();
     expect(targetRow(db, "t-dup-b").repo_id).toBeNull();
   });
@@ -1140,6 +1151,51 @@ describe("create (claim gate)", () => {
     expect((await store.create({ ...claimInput("bot-two-installations", 9712), installationId: 71 })).outcome).toBe(
       "created",
     );
+    expect(targetCount(db)).toBe(2);
+  });
+
+  test("a known-removed current installation refuses claim and owner; live or absent admits", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // A foreign-owned App: only the claim and legacy branches could admit, so
+    // the owner-branch refusal is covered by the route's owner test.
+    seedBot(db, "bot-removed-current", OTHER_WS);
+    const holder = seedUser(db, "octocat");
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES ('inst-live', 'bot-removed-current', 81, 'acme', datetime('now'), NULL),
+                ('inst-gone', 'bot-removed-current', 82, 'acme', datetime('now'), datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-removed-current', 82, 9720, ?, 'acme', 'widgets', ?, datetime('now')),
+                ('bot-removed-current', 81, 9721, ?, 'acme', 'widgets', ?, datetime('now')),
+                ('bot-removed-current', 83, 9722, ?, 'acme', 'widgets', ?, datetime('now'))`,
+      )
+      .run(WS, holder, WS, holder, WS, holder);
+    const store = createTargetsStore(db);
+
+    // The claim points at 9720, but the delivery/installation naming it is
+    // the REMOVED one: refused.
+    expect(await store.create(claimInput("bot-removed-current", 9720, 82))).toEqual({
+      outcome: "repo_unclaimed",
+    });
+    // The live installation's claim keeps admitting…
+    expect((await store.create(claimInput("bot-removed-current", 9721, 81))).outcome).toBe("created");
+    // …and a not-yet-seen installation (pre-webhook, null id) keeps the moved
+    // claim working: the claim branch ignores the installation.
+    expect((await store.create({ ...claimInput("bot-removed-current", 9722), installationId: null })).outcome).toBe(
+      "created",
+    );
+    // 9722 has no claim row — repo_unclaimed proves the null-installation
+    // create still evaluates the gate rather than skipping it.
+    expect(await store.create({ ...claimInput("bot-removed-current", 9723), installationId: null })).toEqual({
+      outcome: "repo_unclaimed",
+    });
     expect(targetCount(db)).toBe(2);
   });
 });

@@ -1102,6 +1102,33 @@ describe("installation claim", () => {
     });
   });
 
+  test("a claim-only workspace sees the installation its own claims reach", async () => {
+    const db = claimWorld();
+    // A third workspace holds ONLY a repo claim on the unbound installation —
+    // no binding, no App ownership. The roster must list that installation for
+    // it (the add-repository dialog reads this), and nothing else.
+    db.raw.run("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES ('ws-claims-only', 'ws-claims-only', 'ws-claims-only', 'x', datetime('now'))");
+    seedInstallation(db, "app-claim", 703);
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-claim', 703, 61, 'ws-claims-only', 'acme', 'repo-61', ?, datetime('now'))`,
+      )
+      .run(seedWorkspaceMember(db, "ws-claims-only", "claimant", "owner"));
+    const store = createReviewBotsStore(db);
+
+    expect(
+      (await store.listInstallationsWithClaim("app-claim", "ws-claims-only")).map((row) => row.installation_id),
+    ).toEqual([703]);
+    // The scoped App read answers for the claim-only workspace too — the App
+    // detail page and the dialog's installation step both ride it.
+    const githubAppId = (
+      db.raw.query("SELECT github_app_id AS id FROM github_apps WHERE id = 'app-claim'").get() as { id: number }
+    ).id;
+    expect(await store.getScopedAppByGithubId(githubAppId, "ws-claims-only")).not.toBeNull();
+  });
+
   test("getBoundInstallationForWorkspace answers the claimed row, and null when nothing is claimed", async () => {
     const db = claimWorld();
     claimRow(db, "app-claim", 701, FOREIGN);
@@ -3464,5 +3491,16 @@ describe("repo claims (migration 0131)", () => {
       .run(INSTALL + 2);
     expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL]);
     expect(await store.listWorkspaceRepoClaimIds("app-repo", OWNER)).toEqual(new Set([11, 12, 31]));
+    // A claim completed BEFORE the App's webhook row exists (installation 33
+    // was never seen) still names the installation: the walk mints through
+    // the App JWT until a KNOWN removal says otherwise.
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-repo', ?, 41, ?, 'acme', 'repo-41', ?, datetime('now'))`,
+      )
+      .run(INSTALL + 3, OWNER, actor);
+    expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL, INSTALL + 3]);
   });
 });

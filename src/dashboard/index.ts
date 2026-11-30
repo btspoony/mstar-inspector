@@ -7252,8 +7252,11 @@ async function walkInstallationRepositories(
   const apps = createReviewBotsStore(db);
   const installations = await installationsVisibleTo(apps, app, workspaceId);
   // The App's owner admits every repository of its own App (canUseRepo's
-  // owner branch), so its walk needs no per-repository claim read.
-  const owner = app.scope !== "shared" && app.workspace_id === workspaceId;
+  // owner branch), so its walk needs no per-repository claim read. A shared
+  // App's owner judges by ownership once an installation is REACHABLE —
+  // discovery stays scoped (bindings and own claims); ownership admits what
+  // was reached.
+  const owner = app.workspace_id === workspaceId;
   const claimIds = owner ? null : await apps.listWorkspaceRepoClaimIds(app.id, workspaceId);
   const byRepoId = new Map<number, InstallationRepository>();
   const walked = new Set<number>();

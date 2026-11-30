@@ -249,13 +249,18 @@ const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
  * `?4` repo, `?9` installation — CREATE_TARGET_SQL's numbering): App ownership,
  * a live legacy binding OF THE REPOSITORY'S OWN INSTALLATION, or this
  * workspace's own repo claim; a retired workspace admits nothing on any
- * branch. The route has already refused unclaimed repositories after its
- * GitHub walk, so this gate is the TOCTOU backstop: a claim removed during the
- * walk finds the gate already false at the write itself — and a binding of a
- * DIFFERENT installation never rescues it.
+ * branch. A KNOWN-REMOVED current installation refuses the claim and owner
+ * branches too (its repository list is gone; a live or not-yet-seen
+ * installation keeps admitting, so a moved repo claim keeps working). The
+ * route has already refused unclaimed repositories after its GitHub walk, so
+ * this gate is the TOCTOU backstop: a claim removed during the walk finds the
+ * gate already false at the write itself — and a binding of a DIFFERENT
+ * installation never rescues it.
  */
 function targetClaimGate(workspace: string, app: string, repo: string, installation: string): string {
-  return `(EXISTS (SELECT 1 FROM app_workspaces aw
+  // One parenthesized unit: callers splice it after AND / NOT, and the
+  // multi-line body must never leak its internal AND NOT beyond the NOT.
+  return `((EXISTS (SELECT 1 FROM app_workspaces aw
              JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
             WHERE aw.app_id = ${app} AND aw.workspace_id = ${workspace})
  OR (${installation} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
@@ -264,7 +269,10 @@ function targetClaimGate(workspace: string, app: string, repo: string, installat
               AND i.bound_workspace_id = ${workspace} AND i.removed_at IS NULL))
  OR EXISTS (SELECT 1 FROM installation_repo_claims c
              JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
-            WHERE c.app_id = ${app} AND c.repo_id = ${repo} AND c.workspace_id = ${workspace}))`;
+            WHERE c.app_id = ${app} AND c.repo_id = ${repo} AND c.workspace_id = ${workspace}))
+ AND NOT (${installation} IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations ri
+             WHERE ri.app_id = ${app} AND ri.installation_id = ${installation}
+               AND ri.removed_at IS NOT NULL)))`;
 }
 
 const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4", "?9");
@@ -725,10 +733,23 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.results;
     },
 
-    async resolveByRepo(
+    /**
+     * The READ half of delivery resolution: pick the candidate target for
+     * `repo` and say what identity binding it still needs, writing NOTHING.
+     * The webhook resolver runs the claim admission (`canUseRepo`) between
+     * this read and `bindRepoIdentity`, so an unauthorized delivery can never
+     * write an identity onto a row — not even the all-null placeholder's.
+     * Candidates: the live row holding `repo.id` (binding "none" when the
+     * names already match, "rename" to refresh them), else the one live row
+     * matching owner/name with `repo_id IS NULL` ("claim"; two candidates
+     * refuse), else — with an id only — the bot's single all-null row
+     * ("claim"). A null-id payload resolves a null-identity candidate only and
+     * never claims (R2).
+     */
+    async selectByRepo(
       botId: string,
       repo: { id: number | null; owner: string; name: string },
-    ): Promise<ReviewTargetRow | null> {
+    ): Promise<{ target: ReviewTargetRow; binding: "none" | "rename" | "claim" } | null> {
       if (repo.id !== null) {
         const hit = await db
           .prepare(
@@ -739,15 +760,10 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
           .bind(botId, repo.id)
           .first<ReviewTargetRow>();
         if (hit) {
-          if (hit.repo_owner === repo.owner && hit.repo_name === repo.name) return hit;
-          await db
-            .prepare(
-              `UPDATE review_targets SET repo_owner = ?, repo_name = ?, updated_at = datetime('now')
-               WHERE id = ? AND deleted_at IS NULL`,
-            )
-            .bind(repo.owner, repo.name, hit.id)
-            .run();
-          return { ...hit, repo_owner: repo.owner, repo_name: repo.name };
+          return {
+            target: hit,
+            binding: hit.repo_owner === repo.owner && hit.repo_name === repo.name ? "none" : "rename",
+          };
         }
       }
       const unclaimed = await db
@@ -761,52 +777,82 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         .bind(botId, repo.owner, repo.name)
         .all<ReviewTargetRow>();
       if (unclaimed.results.length > 1) return null;
-      const legacy = unclaimed.results[0];
-      if (legacy) {
-        if (repo.id === null) return legacy;
-        const claimed = await db
-          .prepare(
-            `UPDATE review_targets
-                SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = datetime('now')
-              WHERE id = ? AND repo_id IS NULL AND deleted_at IS NULL
-                AND NOT EXISTS (SELECT 1 FROM review_targets x
-                                 WHERE x.app_id = review_targets.app_id
-                                   AND x.repo_id = ? AND x.deleted_at IS NULL)`,
-          )
-          .bind(repo.id, repo.owner, repo.name, legacy.id, repo.id)
-          .run();
-        if (claimed.meta.changes === 0) return null;
-        return db
-          .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
-          .bind(legacy.id)
-          .first<ReviewTargetRow>();
-      }
+      if (unclaimed.results[0]) return { target: unclaimed.results[0], binding: repo.id === null ? "none" : "claim" };
       if (repo.id === null) return null;
-      const firstDelivery = await db
+      const placeholders = await db
         .prepare(
-          `UPDATE review_targets
-              SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+          `SELECT * FROM review_targets
             WHERE app_id = ?
               AND repo_id IS NULL AND repo_owner IS NULL AND repo_name IS NULL
               AND deleted_at IS NULL
-              AND (SELECT COUNT(*) FROM review_targets x
-                    WHERE x.app_id = ? AND x.repo_id IS NULL
-                      AND x.repo_owner IS NULL AND x.repo_name IS NULL
-                      AND x.deleted_at IS NULL) = 1
-              AND NOT EXISTS (SELECT 1 FROM review_targets y
-                               WHERE y.app_id = review_targets.app_id
-                                 AND y.repo_id = ? AND y.deleted_at IS NULL)`,
+            ORDER BY created_at, id`,
         )
-        .bind(repo.id, repo.owner, repo.name, botId, botId, repo.id)
-        .run();
-      if (firstDelivery.meta.changes === 0) return null;
+        .bind(botId)
+        .all<ReviewTargetRow>();
+      if (placeholders.results.length !== 1) return null;
+      return { target: placeholders.results[0]!, binding: "claim" };
+    },
+
+    /**
+     * The WRITE half of delivery resolution, run only after the resolver's
+     * claim admission passed: apply the binding `selectByRepo` named, under
+     * the same uniqueness checks the one-shot resolver used. The rename and
+     * the identity claim are separate guarded updates; a lost race (zero
+     * changes) answers null so the caller drops the delivery like a miss
+     * instead of attributing it.
+     */
+    async bindRepoIdentity(
+      botId: string,
+      candidate: { target: ReviewTargetRow; binding: "none" | "rename" | "claim" },
+      repo: { id: number | null; owner: string; name: string },
+    ): Promise<ReviewTargetRow | null> {
+      const { target, binding } = candidate;
+      if (binding === "none") return target;
+      if (binding === "rename") {
+        const renamed = await db
+          .prepare(
+            `UPDATE review_targets SET repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+             WHERE id = ? AND deleted_at IS NULL`,
+          )
+          .bind(repo.owner, repo.name, target.id)
+          .run();
+        if (renamed.meta.changes === 0) return null;
+        return { ...target, repo_owner: repo.owner, repo_name: repo.name };
+      }
+      const claimed =
+        target.repo_owner === null
+          ? await db
+              .prepare(
+                `UPDATE review_targets
+                    SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+                  WHERE app_id = ?
+                    AND id = ? AND repo_id IS NULL AND repo_owner IS NULL AND repo_name IS NULL
+                    AND deleted_at IS NULL
+                    AND (SELECT COUNT(*) FROM review_targets x
+                          WHERE x.app_id = ? AND x.repo_id IS NULL
+                            AND x.repo_owner IS NULL AND x.repo_name IS NULL
+                            AND x.deleted_at IS NULL) = 1
+                    AND NOT EXISTS (SELECT 1 FROM review_targets y
+                                     WHERE y.app_id = review_targets.app_id
+                                       AND y.repo_id = ? AND y.deleted_at IS NULL)`,
+              )
+              .bind(repo.id, repo.owner, repo.name, botId, target.id, botId, repo.id)
+              .run()
+          : await db
+              .prepare(
+                `UPDATE review_targets
+                    SET repo_id = ?, repo_owner = ?, repo_name = ?, updated_at = datetime('now')
+                  WHERE id = ? AND repo_id IS NULL AND deleted_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM review_targets x
+                                     WHERE x.app_id = review_targets.app_id
+                                       AND x.repo_id = ? AND x.deleted_at IS NULL)`,
+              )
+              .bind(repo.id, repo.owner, repo.name, target.id, repo.id)
+              .run();
+      if (claimed.meta.changes === 0) return null;
       return db
-        .prepare(
-          `SELECT * FROM review_targets
-            WHERE app_id = ? AND repo_id = ? AND deleted_at IS NULL
-            ORDER BY created_at, id LIMIT 1`,
-        )
-        .bind(botId, repo.id)
+        .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
+        .bind(target.id)
         .first<ReviewTargetRow>();
     },
 

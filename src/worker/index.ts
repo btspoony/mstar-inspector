@@ -510,20 +510,34 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     async ({ installationId, repository }) => {
       delivery.installationId = installationId;
       const repo = repository!;
-      delivery.target = await targetsStore.resolveByRepo(row.id, repo);
+      // Read the candidate WITHOUT binding any identity: an unauthorized
+      // delivery must never write a repo_id onto a row — not even onto the
+      // all-null placeholder of another installation's future claimant.
+      const candidate = await targetsStore.selectByRepo(row.id, repo);
+      if (candidate === null) return null;
+      delivery.target = candidate.target;
       const target = delivery.target;
       if (target === null) return null;
       // The delivery seam of the claim predicate: a target row alone is not
       // admission. The target's workspace must still hold a claim fact (its
       // repo claim, a live legacy binding of this installation, or App
       // ownership) — otherwise the delivery is dropped exactly like an
-      // unknown repository: no effective read, no job, no ledger row.
+      // unknown repository: no identity binding, no effective read, no job,
+      // no ledger row.
       if (!(await appsStore.canUseRepo(row.id, target.workspace_id, repo.id, delivery.installationId))) {
         delivery.unclaimed = true;
         delivery.target = null;
         return null;
       }
-      delivery.effective = await readEffectiveTargetSettings(db, target);
+      const bound = await targetsStore.bindRepoIdentity(row.id, candidate, repo);
+      if (bound === null) {
+        // The binding lost its race (another row took the identity): the
+        // delivery resolves to nothing rather than attributing it.
+        delivery.target = null;
+        return null;
+      }
+      delivery.target = bound;
+      delivery.effective = await readEffectiveTargetSettings(db, bound);
       return {
         mode: delivery.effective.triggerMode,
         appSlug,

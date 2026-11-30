@@ -971,7 +971,7 @@ export const APP_READ_SQL = {
   listApps: `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id WHERE g.deleted_at IS NULL ORDER BY g.created_at DESC, g.id`,
 } as const;
 
-const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL WHERE g.github_app_id = ?1 AND g.deleted_at IS NULL AND (w.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = g.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?2)) ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id LIMIT 1`;
+const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL WHERE g.github_app_id = ?1 AND g.deleted_at IS NULL AND (w.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = g.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?2) OR EXISTS (SELECT 1 FROM installation_repo_claims c JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL WHERE c.app_id = g.id AND c.workspace_id = ?2)) ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id LIMIT 1`;
 
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
@@ -1954,7 +1954,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * workspace that claimed it. The App's owner sees every row — that is how
      * it learns an installation is taken by another workspace; anyone else sees
      * the rows it claimed. A removed row keeps its claim, and `removed_at` says
-     * the installation is gone.
+     * the installation is gone. A workspace holding repo claims on an
+     * installation sees that installation too (restricted to ITS claims), so a
+     * claim-only workspace reaches the add-repository dialog.
      */
     async listInstallationsWithClaim(
       appId: string,
@@ -1978,7 +1980,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
               AND (w.id = ?2
                    OR EXISTS (SELECT 1 FROM app_workspaces ow
                                 JOIN workspaces ows ON ows.id = ow.workspace_id AND ows.deleted_at IS NULL
-                               WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2))
+                               WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2)
+                   OR EXISTS (SELECT 1 FROM installation_repo_claims c
+                                JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+                               WHERE c.app_id = i.app_id AND c.installation_id = i.installation_id
+                                 AND c.workspace_id = ?2))
             ORDER BY i.seen_at DESC, i.installation_id`,
         )
         .bind(appId, workspaceId)
@@ -2098,12 +2104,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    /** The installations this workspace holds at least one claim on, for one App. */
+    /**
+     * The installations this workspace holds at least one claim on, for one
+     * App. LEFT JOIN: a claim completed before the App's webhook row exists
+     * still walks (it mints through the App JWT); only a KNOWN removal
+     * (`removed_at IS NOT NULL`) is excluded.
+     */
     async listRepoClaimInstallations(appId: string, workspaceId: string): Promise<number[]> {
       const res = await db
         .prepare(
           `SELECT DISTINCT c.installation_id FROM installation_repo_claims c
-             JOIN github_app_installations i
+             LEFT JOIN github_app_installations i
                ON i.app_id = c.app_id AND i.installation_id = c.installation_id
             WHERE c.app_id = ?1 AND c.workspace_id = ?2 AND i.removed_at IS NULL
             ORDER BY c.installation_id`,
@@ -2133,7 +2144,10 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * workspace to be LIVE, so a retired workspace's own rows — its claims, its
      * legacy binding, its ownership — admit nothing. `repoId === null` (a
      * delivery without a repository id) cannot match the claim branch; only
-     * legacy and ownership admit.
+     * legacy and ownership admit. A KNOWN-REMOVED current installation refuses
+     * every branch: its repository list is gone, so neither a claim pointing
+     * at it nor App ownership may act through it — a live or not-yet-seen
+     * installation keeps admitting.
      */
     async canUseRepo(
       appId: string,
@@ -2145,6 +2159,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .prepare(
           `SELECT EXISTS (
              SELECT 1 FROM workspaces w WHERE w.id = ?4 AND w.deleted_at IS NULL
+           ) AND NOT (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+                                                  WHERE i.app_id = ?1 AND i.installation_id = ?3
+                                                    AND i.removed_at IS NOT NULL)
            ) AND (
              EXISTS (SELECT 1 FROM installation_repo_claims c
                       WHERE c.app_id = ?1 AND c.repo_id = ?2 AND c.workspace_id = ?4)

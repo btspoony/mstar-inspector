@@ -2237,6 +2237,8 @@ export function parseTargetCreate(body: string): {
   created: CreatedTarget[];
   duplicates: InstallationRepositoryOption[];
   refused: InstallationRepositoryOption[];
+  /** Repo ids the claim gate named (`target_repo_unclaimed`'s `repo_ids`). */
+  unclaimedRepoIds: number[];
   error: string | null;
 } | null {
   let parsed: unknown;
@@ -2245,9 +2247,11 @@ export function parseTargetCreate(body: string): {
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.created)) return null;
+  if (!isRecord(parsed)) return null;
   const created: CreatedTarget[] = [];
-  for (const value of parsed.created) {
+  // A 404 claim refusal carries no `created` array at all — the body is the
+  // error plus `repo_ids`, and every other slice parses as empty.
+  for (const value of Array.isArray(parsed.created) ? parsed.created : []) {
     if (!isRecord(value)) continue;
     const { target_id, repo_id, repo_owner, repo_name } = value;
     if (
@@ -2275,6 +2279,9 @@ export function parseTargetCreate(body: string): {
     created,
     duplicates: parseRows(parsed.duplicates),
     refused: parseRows(parsed.refused),
+    unclaimedRepoIds: Array.isArray(parsed.repo_ids)
+      ? parsed.repo_ids.filter((value): value is number => typeof value === "number")
+      : [],
     error: typeof parsed.error === "string" ? parsed.error : null,
   };
 }

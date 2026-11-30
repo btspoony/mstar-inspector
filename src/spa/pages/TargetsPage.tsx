@@ -860,6 +860,28 @@ export function AddRepositoryDialog({
           const settled = new Set(settledIds);
           setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
         }
+        if (parsed.unclaimedRepoIds.length > 0) {
+          // The claim refusal names repositories the workspace has not
+          // claimed; render their names from the walked list (the ids alone
+          // are noise), and keep confirm usable for the claimed rest.
+          const names = parsed.unclaimedRepoIds.map((repoId) => {
+            const row = repositories.state === "ok" && repositories.repositories.find((r) => r.repo_id === repoId);
+            return row ? `${row.owner}/${row.name}` : `#${repoId}`;
+          });
+          if (parsed.created.length > 0) {
+            onAdded();
+            setNotice({
+              kind: "warn",
+              message: t(locale, "targets.addDialog.unclaimed", { names: names.join(", ") }),
+            });
+            return;
+          }
+          setNotice({
+            kind: "error",
+            message: t(locale, "targets.addDialog.unclaimed", { names: names.join(", ") }),
+          });
+          return;
+        }
         if (parsed.created.length > 0) {
           onAdded();
           setNotice({ kind: "warn", message: t(locale, refusalKey ?? "common.saveFailed") });

@@ -528,6 +528,47 @@ describe("add-repository dialog (static SSR)", () => {
     expect(confirmDisabled(markup)).toBe(false);
   });
 
+  test("an unclaimed refusal parses the 404 shape and names the repositories", () => {
+    // The claim refusal's body has no `created` array at all — the parser
+    // answers empty slices plus the named repo ids instead of rejecting the
+    // whole body (which used to degrade to `common.saveFailed`).
+    expect(
+      parseTargetCreate(JSON.stringify({ error: "target_repo_unclaimed", repo_ids: [802] })),
+    ).toEqual({
+      created: [],
+      duplicates: [],
+      refused: [],
+      unclaimedRepoIds: [802],
+      error: "target_repo_unclaimed",
+    });
+    // A refusal with committed rows keeps every slice.
+    expect(
+      parseTargetCreate(
+        JSON.stringify({
+          error: "target_repo_unclaimed",
+          created: [{ target_id: "t-9", repo_id: 801, repo_owner: "acme", repo_name: "api" }],
+          duplicates: [],
+          refused: [{ repo_id: 802, owner: "acme", name: "web" }],
+        }),
+      ),
+    ).toMatchObject({ created: [{ repo_id: 801 }], refused: [{ repo_id: 802 }], unclaimedRepoIds: [] });
+
+    const names = "acme/web";
+    const markup = renderBody({
+      apps: [app()],
+      selected: [502],
+      notice: {
+        kind: "error",
+        message: t("en", "targets.addDialog.unclaimed", { names }),
+      },
+    });
+    expect(markup).toContain(
+      t("en", "targets.addDialog.unclaimed").replace("{names}", names),
+    );
+    expect(markup).toContain(names);
+    expect(confirmDisabled(markup)).toBe(false);
+  });
+
   test("a degraded answer says the list may be incomplete", () => {
     const markup = renderBody({
       apps: [app()],
