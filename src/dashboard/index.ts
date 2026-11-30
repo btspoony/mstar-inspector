@@ -120,7 +120,6 @@ import {
   UNLIMITED_PLAN_ID,
   resolveWorkspacePlan,
   resolveWorkspacePlans,
-  SHARED_BOT_REFUSAL,
   sharedBotAvailability,
   type PlanLimits,
 } from "./entitlement";
@@ -6252,7 +6251,9 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     botScope,
   });
   if (!verdict.ok && verdict.refusal.kind === "shared-bot") {
-    return c.json({ error: SHARED_BOT_REFUSAL(verdict.refusal.planId) }, 400);
+    // Copy comes from the dictionary, so the refusal carries its key and the
+    // resolved plan; `message` is that key rendered in `en` for logs/support.
+    return keyed400(c, "targets.addDialog.sharedBotNotInPlan", { plan: verdict.refusal.planId });
   }
   const store = createTargetsStore(member.db);
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);

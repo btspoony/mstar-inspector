@@ -40,7 +40,7 @@ import { ProvidersSection } from "./settings-providers";
 function shareRefusalMessage(locale: SpaBoot["locale"], status: number, body: string): string {
   if (status === 409) return t(locale, "botSettings.shareOutsideOfficial");
   if (status === 403) return t(locale, "botSettings.shareForbidden");
-  return settingsErrorMessage(locale, body);
+  return settingsErrorMessage(locale, body, "common.saveFailed");
 }
 function parseCreditsInput(value: string, rate: number): number | null | "invalid" {
   const trimmed = value.trim();

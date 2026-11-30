@@ -2,7 +2,6 @@ import { describe, expect, spyOn, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createInsightsStore } from "../../src/dashboard/insights-store";
-import { SHARED_BOT_REFUSAL } from "../../src/dashboard/entitlement";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedTarget, syncSplitPair, type TestD1 } from "../store/helpers";

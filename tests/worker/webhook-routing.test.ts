@@ -19,14 +19,22 @@ import {
   createChecksAdapter,
   type ChecksCreateParams,
   type ChecksOctokit,
+  type ChecksUpdateParams,
 } from "../../src/pipeline/checks";
+import { CHECK_ATTACH_GRACE_MS, CHECK_NAME } from "../../src/store/review-checks";
+import { reconcileReviewChecks } from "../../src/worker/check-reconcile";
 import type { ReviewTargetRow } from "../../src/dashboard/targets-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
-import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { createUser } from "../../src/dashboard/users";
+import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { seedDefaultMemberships, syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { testAppPem } from "../helpers/rsa-key";
+import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
+const SESSION_SECRET = ["test", "webhook", "session", "secret", "32-by"].join("-");
 
 type TargetSeed = {
   repoId?: number | null;
@@ -315,6 +323,278 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(failures[0]!.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
     expect(failures[0]!.target_id).toBe(appRow.targetId);
     expect(failures[0]!.error).toBe(CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON));
+  });
+
+  test("saas: a plan downgraded AFTER the target was created enqueues nothing and settles the Check neutral", async () => {
+    const db = createMigratedTestD1();
+    // The App is a shared one this workspace's chain mounts an EXTERNAL shared
+    // bot on, so `pro` is the only thing that admits creation.
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
+    const box = createSecretbox(TEST_KEY);
+    db.raw
+      .prepare("UPDATE github_apps SET private_key_enc = ? WHERE id = ?")
+      .run(
+        await box.encryptSecret(await testAppPem(), `github_apps.private_key_enc:${appRow.id}`),
+        appRow.id,
+      );
+    const appIdentity = db.raw.query("SELECT github_app_id FROM github_apps WHERE id = ?").get(appRow.id);
+    if (appIdentity === null || typeof appIdentity !== "object" || !("github_app_id" in appIdentity)) {
+      throw new Error("fixture: the seeded App row is missing its github_app_id");
+    }
+    const ghAppId = Number(appIdentity.github_app_id);
+    await mountExternalSharedBot(db, appRow.id, "default");
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`,
+      )
+      .run();
+    await createUser(db, { login: "mallory", role: "member" });
+    seedDefaultMemberships(db, { mallory: "owner" });
+    // A shared App's walk reads the installation through its workspace binding,
+    // so the row is written first and bound after.
+    await createReviewBotsStore(db).upsertInstallation({
+      appId: appRow.id,
+      installationId: 123,
+      accountLogin: "org-acme",
+      authoritative: true,
+    });
+    db.raw
+      .prepare("UPDATE github_app_installations SET bound_workspace_id = 'default' WHERE app_id = ?")
+      .run(appRow.id);
+
+    // The target is CREATED THROUGH THE ROUTE while the workspace is entitled,
+    // so a regression that blocks an entitled shared-bot creation fails here.
+    const TARGET_REPO = { repo_id: 555001, owner: "acme", name: "api" };
+    const origFetch = globalThis.fetch;
+    let created: Response;
+    try {
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/access_tokens")) {
+          return new Response(JSON.stringify({ token: "ghs_walk" }), {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            total_count: 1,
+            repositories: [
+              { id: TARGET_REPO.repo_id, name: TARGET_REPO.name, owner: { login: TARGET_REPO.owner } },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+      created = await worker.fetch(
+        new Request("https://worker.local/dashboard/default/api/targets", {
+          method: "POST",
+          headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue("mallory", null, SESSION_SECRET)}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ bot_id: appRow.id, repositories: [TARGET_REPO] }),
+        }),
+        makeEnv(db, {
+          DEPLOYMENT_MODE: "saas",
+          GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+          GITHUB_OAUTH_CLIENT_SECRET: OAUTH_CLIENT_SECRET,
+          DASHBOARD_SESSION_SECRET: SESSION_SECRET,
+        }),
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    const createdText = await created.text();
+    expect(created.status).toBe(201);
+    const createdBody = JSON.parse(createdText) as {
+      created: Array<{ target_id: string; repo_id: number }>;
+      duplicates: unknown[];
+    };
+    expect(createdBody.created.map((row) => row.repo_id)).toEqual([TARGET_REPO.repo_id]);
+    expect(createdBody.duplicates).toEqual([]);
+    const targetId = createdBody.created[0]!.target_id;
+
+    // The downgrade: the plan the workspace resolves loses the capability. The
+    // delivery re-decides, and that re-read is the authoritative one.
+    db.raw.prepare("UPDATE plans SET shared_bot_allowed = 0 WHERE id = 'pro'").run();
+
+    // A Checks surface the delivery can actually attach through: the credential
+    // mints and the create run echoes the identity the request carried.
+    const checksRun = { id: 4242 };
+    let delivered: Response;
+    const handed: Promise<unknown>[] = [];
+    try {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/access_tokens")) {
+          return new Response(
+            JSON.stringify({
+              token: "ghs_deliver",
+              expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+              permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write", checks: "write" },
+              repository_selection: "selected",
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        const sent = JSON.parse(String(init?.body ?? "{}")) as { name?: string; head_sha?: string; external_id?: string };
+        return new Response(
+          JSON.stringify({
+            id: checksRun.id,
+            name: sent.name,
+            head_sha: sent.head_sha,
+            external_id: sent.external_id,
+            status: "queued",
+            conclusion: null,
+            app: { id: ghAppId },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+      const body = JSON.stringify({
+        ...PR_PAYLOAD,
+        pull_request: {
+          ...PR_PAYLOAD.pull_request,
+          head: { sha: PR_PAYLOAD.pull_request.head.sha },
+        },
+        repository: { name: TARGET_REPO.name, id: TARGET_REPO.repo_id, owner: { login: TARGET_REPO.owner } },
+      });
+      const { kv, store } = makeKv();
+      const { queue, sent } = makeQueue();
+      delivered = await worker.fetch(
+        new Request("https://worker.local/webhook/default/app-x", {
+          method: "POST",
+          headers: {
+            "x-hub-signature-256": await signatureFor("secret-x", body),
+            "x-github-event": "pull_request",
+          },
+          body,
+        }),
+        makeEnv(db, { REVIEW_QUEUE: queue as never, IDEMPOTENCY_KV: kv as never, DEPLOYMENT_MODE: "saas" }),
+        { waitUntil: (promise: Promise<unknown>) => void handed.push(promise) } as never,
+      );
+      await Promise.all(handed);
+      // No job, and the idempotency surface a refusal never reaches.
+      expect(sent).toHaveLength(0);
+      expect(store.size).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    expect(delivered.status).toBe(200);
+    expect(await delivered.text()).toBe("accepted");
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM comment_trigger_claims").get()).toEqual({ n: 0 });
+
+    const failures = db.raw
+      .query("SELECT stage, target_id, error FROM review_failures ORDER BY rowid")
+      .all() as Array<{ stage: string; target_id: string; error: string }>;
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
+    expect(failures[0]!.target_id).toBe(targetId);
+    expect(failures[0]!.error).toBe(CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON));
+
+    // The delivery attached the run and froze the neutral intent; the refusal
+    // lane owns no adapter, so the settlement itself is the reconciler's.
+    const attached = db.raw
+      .query("SELECT id, head_sha, external_id, check_run_id, desired, desired_summary FROM review_checks")
+      .get() as {
+      id: string;
+      head_sha: string;
+      external_id: string;
+      check_run_id: number | null;
+      desired: string;
+      desired_summary: string | null;
+    };
+    expect(attached.check_run_id).toBe(checksRun.id);
+    expect(attached.desired).toBe("neutral");
+    expect(attached.desired_summary).toBe(
+      CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON),
+    );
+
+    // Settle it through the reconciler on the REAL adapter, stubbing only the
+    // Octokit transport: a neutral intent is not a remote conclusion until the
+    // completed update lands and the row records the observation.
+    const updates: Array<{ conclusion?: string | null; summary?: string | null }> = [];
+    const octokit: ChecksOctokit = {
+      rest: {
+        checks: {
+          create: async () => {
+            throw new Error("the settlement lane must never create a second run");
+          },
+          get: async () => ({
+            data: {
+              id: checksRun.id,
+              name: CHECK_NAME,
+              head_sha: attached.head_sha,
+              external_id: attached.external_id,
+              status: "in_progress",
+              conclusion: null,
+              app: { id: ghAppId },
+            },
+          }),
+          update: async (params) => {
+            if (!("status" in params) || params.status !== "completed") {
+              throw new Error("the settlement lane must only send a terminal update");
+            }
+            // Guarded above: a terminal update is the only shape this lane sends,
+            // and the union carries no common `conclusion` member to narrow by.
+            const terminal = params as ChecksUpdateParams;
+            updates.push({ conclusion: terminal.conclusion, summary: terminal.output?.summary ?? null });
+            return {
+              data: {
+                id: checksRun.id,
+                name: CHECK_NAME,
+                head_sha: attached.head_sha,
+                external_id: attached.external_id,
+                status: "completed",
+                conclusion: terminal.conclusion,
+                output: { title: terminal.output?.title ?? null, summary: terminal.output?.summary ?? null },
+                app: { id: ghAppId },
+              },
+            };
+          },
+          listForRef: async () => {
+            throw new Error("the settlement lane must never list runs");
+          },
+        },
+      },
+    };
+    const reconcileAt = Date.now() + CHECK_ATTACH_GRACE_MS + 60_000;
+    const summary = await reconcileReviewChecks(
+      { DB: db as never, REVIEW_QUEUE: { send: async () => {} } as never },
+      {
+        now: () => reconcileAt,
+        log: { warn: () => {}, info: () => {} },
+        credentials: async ({ db: credentialDb }) => ({
+          kind: "ok",
+          paused: false,
+          adapter: createChecksAdapter({
+            db: credentialDb,
+            nowMs: () => reconcileAt,
+            getOctokit: async () => octokit,
+          }),
+        }),
+      },
+    );
+    expect(summary.completed).toBe(1);
+    expect(updates).toEqual([
+      {
+        conclusion: "neutral",
+        summary: CHECK_SUMMARIES.skippedByDelivery(SHARED_BOT_ENTITLEMENT_SKIP_REASON),
+      },
+    ]);
+
+    const settled = db.raw
+      .query("SELECT desired, observed, terminal_ms, check_run_id FROM review_checks WHERE id = ?")
+      .get(attached.id) as {
+      desired: string;
+      observed: string;
+      terminal_ms: number | null;
+      check_run_id: number | null;
+    };
+    expect(settled.desired).toBe("neutral");
+    expect(settled.observed).toBe("neutral");
+    expect(settled.terminal_ms).not.toBeNull();
+    expect(settled.check_run_id).toBe(checksRun.id);
   });
 
   test("saas: an UNREADABLE gate is a recorded skip, not a 500 — the failure names the cause", async () => {

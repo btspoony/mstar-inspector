@@ -376,6 +376,8 @@ export const en = {
       platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
       platformUnavailable:
         "The platform App is not available yet. Please try again later or contact the operator.",
+      sharedBotNotInPlan:
+        "This target was not created on the shared bot. The shared bot is not included in this workspace's plan ({plan}). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.",
       confirm: "Add",
     },
     filterEmptyAvailable: "No repository is available yet.",
@@ -618,7 +620,6 @@ export const en = {
       invalid: "Choose an App to use by default.",
       label: "Default App for new repositories.",
       saved: "Saved.",
-      saveFailed: "Could not save the default App. Try again.",
     },
     appId: "App id {id}",
     by: "by {login}",

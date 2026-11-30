@@ -342,6 +342,8 @@ export const zhCN: Dictionary = {
       platformFixed: "此工作区的仓库通过平台应用进行评审。",
       platformInstallRequired: "此工作区通过平台应用进行评审，请先安装平台应用后继续。",
       platformUnavailable: "平台应用尚未就绪，请稍后重试或联系运营方。",
+      sharedBotNotInPlan:
+        "未能在此共享机器人上创建该仓库目标。本工作区的方案（{plan}）不包含共享机器人。请使用本工作区拥有的 GitHub App，或将工作区升级到包含共享机器人的方案。",
       confirm: "添加",
     },
     filterEmptyAvailable: "还没有可审查的仓库。",
@@ -579,7 +581,6 @@ export const zhCN: Dictionary = {
       invalid: "请选择要默认使用的应用。",
       label: "新建仓库时默认使用的应用。",
       saved: "已保存。",
-      saveFailed: "无法保存默认应用，请重试。",
     },
     appId: "App id {id}",
     by: "创建者 {login}",

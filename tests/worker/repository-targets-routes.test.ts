@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
-import { SHARED_BOT_REFUSAL } from "../../src/dashboard/entitlement";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
@@ -689,7 +688,12 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     });
 
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: SHARED_BOT_REFUSAL("free") });
+    expect(await res.json()).toEqual({
+      key: "targets.addDialog.sharedBotNotInPlan",
+      params: { plan: "free" },
+      message:
+        "This target was not created on the shared bot. The shared bot is not included in this workspace's plan (free). Use a GitHub App this workspace owns, or move the workspace to a plan that includes the shared bot.",
+    });
     expect(defaultTargets(db)).toBe(0);
   });
 
