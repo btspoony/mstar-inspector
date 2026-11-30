@@ -343,6 +343,10 @@ export type InstallationRepository = { repo_id: number; owner: string; name: str
 export type FetchInstallationRepositoriesResult = InstallationRepository[] | null;
 
 const GITHUB_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/installation/repositories";
+const USER_INSTALLATIONS_URL = "https://api.github.com/user/installations";
+const USER_INSTALLATIONS_PER_PAGE = 100;
+/** GitHub's setup-URL guidance tolerates a handful of pages; more is a refusal. */
+const USER_INSTALLATIONS_PAGE_CAP = 5;
 const MAX_REPOSITORY_PAGES = 5;
 
 /**
@@ -478,6 +482,56 @@ export async function fetchInstallationAccount(
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the USER can see an installation on `GET /user/installations`.
+ *
+ * GitHub's own answer to "is this installation associated with this user" — the
+ * check it recommends for a setup URL, and the fallback when the org-membership
+ * read cannot prove admin (a token without `read:org`, or an org that restricts
+ * OAuth apps). Paginated, capped at {@link USER_INSTALLATIONS_PAGE_CAP} pages;
+ * anything that fails to answer is `false` (fail closed).
+ */
+export async function isInstallationVisibleToUser(
+  accessToken: string,
+  installationId: number,
+): Promise<boolean> {
+  let url: string | null = `${USER_INSTALLATIONS_URL}?per_page=${USER_INSTALLATIONS_PER_PAGE}`;
+  // Same overall budget as the sibling paginated listings: no more than
+  // LISTING_BUDGET_MS for the whole walk, whatever the page count.
+  const deadline = Date.now() + LISTING_BUDGET_MS;
+  for (let page = 0; page < USER_INSTALLATIONS_PAGE_CAP && url !== null; page += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return false;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remainingMs)),
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "mstar-inspector",
+        },
+      });
+    } catch {
+      return false;
+    }
+    if (!res.ok) {
+      await res.body?.cancel();
+      return false;
+    }
+    const data = (await res.json().catch(() => null)) as
+      | { installations?: Array<{ id?: unknown } | null> }
+      | null;
+    const rows = Array.isArray(data?.installations) ? data.installations : [];
+    if (rows.some((row) => row !== null && row.id === installationId)) return true;
+    const next = nextListPage(res.headers.get("link"), `${USER_INSTALLATIONS_URL}?`);
+    if (next.kind === "unusable") return false;
+    url = next.kind === "next" ? next.url : null;
+  }
+  return false;
 }
 
 /** Mint the App JWT these installation reads share (throws on an unusable key). */

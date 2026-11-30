@@ -23,6 +23,7 @@ import { parseAppDetailFrom, parseSettings, type SettingsPayload } from "../../s
 import { createMigratedTestD1, seedDefaultMemberships, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
+import { t } from "../../src/i18n";
 import type { Env } from "../../src/worker/env";
 
 const SESSION_SECRET = ["test", "f2", "bind", "session", "secret", "32b"].join("-");
@@ -104,11 +105,30 @@ afterEach(() => {
   globalThis.fetch = origFetch;
 });
 
-/** GitHub answering the callback: org installation, alice an active org admin. */
-function stubGithub(options: { org?: string; adminOf?: string[]; user?: string } = {}): void {
+/**
+ * GitHub answering the callback. `adminOf` drives the org-membership read;
+ * `membershipStatus` lets a case model a token WITHOUT `read:org` (403) or an
+ * org that hides the membership (404); `userInstallationIds` is the answer to
+ * `GET /user/installations`, GitHub's own "associated with this user" proof.
+ */
+function stubGithub(
+  options: {
+    org?: string;
+    adminOf?: string[];
+    user?: string;
+    membershipStatus?: 200 | 403 | 404;
+    /** A PROVEN role answer: `member` must never be treated as unknown. */
+    membershipRole?: "admin" | "member";
+    userInstallationIds?: number[];
+    accountType?: "Organization" | "User";
+  } = {},
+): void {
   const org = options.org ?? "acme-org";
   const adminOf = options.adminOf ?? [org];
   const user = options.user ?? "alice";
+  const membershipStatus = options.membershipStatus ?? 200;
+  const accountType = options.accountType ?? "Organization";
+  const userInstallationIds = options.userInstallationIds ?? [];
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input);
     const json = (body: unknown, status = 200) =>
@@ -116,11 +136,20 @@ function stubGithub(options: { org?: string; adminOf?: string[]; user?: string }
     if (url === "https://github.com/login/oauth/access_token") return json({ access_token: "user-token" });
     if (url === "https://api.github.com/user") return json({ login: user, name: null, avatar_url: null, id: 1 });
     if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "tok" }, 201);
-    if (/\/app\/installations\/\d+$/.test(url)) return json({ id: INSTALLATION, account: { login: org, type: "Organization" } });
+    if (/\/app\/installations\/\d+$/.test(url)) {
+      return json({ id: INSTALLATION, account: { login: org, type: accountType } });
+    }
+    if (/^https:\/\/api\.github\.com\/user\/installations(\?|$)/.test(url)) {
+      return json({ installations: userInstallationIds.map((id) => ({ id })) });
+    }
     const membership = /^https:\/\/api\.github\.com\/user\/memberships\/orgs\/([^/]+)$/.exec(url);
     if (membership) {
+      if (membershipStatus !== 200) return json({ message: "nope" }, membershipStatus);
       const target = decodeURIComponent(membership[1]!);
-      return json({ state: "active", role: adminOf.includes(target) ? "admin" : "member" });
+      return json({
+        state: "active",
+        role: options.membershipRole ?? (adminOf.includes(target) ? "admin" : "member"),
+      });
     }
     throw new Error(`unexpected fetch: ${url}`);
   }) as unknown as typeof fetch;
@@ -319,6 +348,67 @@ describe("F2-6 — a first bind FINISHES", () => {
     const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
     expect(callback.status).toBe(403);
     expect(boundTo(db)).toBeNull();
+  });
+
+  test("an org installation whose membership read is forbidden still binds when /user/installations lists it", async () => {
+    // The production shape: the token cannot prove org admin (no `read:org`, or
+    // the org restricts OAuth apps), but GitHub itself says the caller sees the
+    // installation.
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 403, userInstallationIds: [INSTALLATION] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
+  });
+
+  test("a PROVEN non-admin answer is still refused even when /user/installations lists the id", async () => {
+    // The fallback compensates for an UNREADABLE read only. A real "member"
+    // answer from GitHub is not something the association check may override.
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 200, membershipRole: "member", userInstallationIds: [INSTALLATION] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(403);
+    expect(boundTo(db)).toBeNull();
+    const html = await callback.text();
+    expect(html).toContain("acme-org");
+    expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
+  });
+
+  test("a proven admin still binds without consulting /user/installations", async () => {
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 200, membershipRole: "admin", userInstallationIds: [] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
+  });
+
+  test("the same fallback works when the membership read 404s", async () => {
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 404, userInstallationIds: [INSTALLATION] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
+  });
+
+  test("an installation /user/installations does NOT list is refused with the account-admin copy", async () => {
+    const db = await orphanWorld();
+    stubGithub({ membershipStatus: 403, userInstallationIds: [999] });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(403);
+    expect(boundTo(db)).toBeNull();
+    const html = await callback.text();
+    // It names the installation's account, and is NOT the sign-in-failed page.
+    expect(html).toContain("acme-org");
+    expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
+  });
+
+  test("a User installation still proves by login match alone, with no org read", async () => {
+    const db = await orphanWorld();
+    // Account is the user's own account: `alice` administers it by definition.
+    stubGithub({ accountType: "User", org: "alice" });
+    const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
   });
 
   test("a state whose installation left the caller's pending list is refused", async () => {

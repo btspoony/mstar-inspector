@@ -88,6 +88,8 @@ export const en = {
       bindDenied: "You must be an admin of the GitHub account this installation is on to bind it here.",
       bindConflict: "This installation is already bound to another workspace.",
       bindUnavailable: "The installation could not be verified with GitHub. Reload the App page and try again.",
+      accountAdminRequired:
+        "This installation belongs to the GitHub account {account}. Sign in with an account that can manage that installation, then claim it again.",
     },
     loading: "Loading…",
     loadFailed: "Could not load this page.",

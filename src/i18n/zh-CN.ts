@@ -67,6 +67,8 @@ export const zhCN: Dictionary = {
       bindDenied: "只有该安装所属 GitHub 账号的管理员才能将其绑定到这里。",
       bindConflict: "该安装已绑定到其他工作区。",
       bindUnavailable: "无法通过 GitHub 验证该安装。请重新加载应用页面后重试。",
+      accountAdminRequired:
+        "该安装属于 GitHub 账号 {account}。请使用能够管理该安装的账号登录，然后重新认领。",
     },
     loading: "加载中…",
     loadFailed: "无法加载此页面。",

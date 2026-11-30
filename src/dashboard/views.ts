@@ -597,8 +597,9 @@ export function noticePage(
   titleKey: Parameters<typeof t>[1],
   messageKey: Parameters<typeof t>[1],
   locale: Locale = "en",
+  params: Record<string, string> = {},
 ): string {
-  return authFace(t(locale, titleKey), escapeHtml(t(locale, messageKey)), locale);
+  return authFace(t(locale, titleKey), escapeHtml(t(locale, messageKey, params)), locale);
 }
 
 /** OAuth failure surface: red-700 banner + what-to-do-next (DESIGN.md § State legibility). */

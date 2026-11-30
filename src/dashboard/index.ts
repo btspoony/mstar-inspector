@@ -9,7 +9,7 @@ import {
   buildAuthorizeUrl,
   exchangeCodeForToken,
   fetchGitHubUser,
-  isGitHubOrgAdmin,
+  orgAdminStatus,
   logOAuthFailure,
 } from "./oauth";
 import {
@@ -146,6 +146,7 @@ import {
   fetchInstallationRepositories,
   isGithubMetadataStale,
   fetchInstallationAccount,
+  isInstallationVisibleToUser,
   mintInstallationAccessToken,
   mintInstallationJwt,
   type InstallationAccount,
@@ -5823,11 +5824,57 @@ async function completeInstallationBind(
     account = null;
   }
   if (account === null) return fail("common.oauth.bindUnavailable", 502, "installation_fetch");
-  const administers =
-    account.type === "User"
-      ? account.login.toLowerCase() === user.login.toLowerCase()
-      : account.type === "Organization" && (await isGitHubOrgAdmin(token, account.login));
-  if (!administers) return fail("common.oauth.bindDenied", 403, "not_account_admin");
+  // Strict proof first; for an ORGANIZATION, GitHub's own `/user/installations`
+  // answer is the fallback. The membership read can be unable to prove admin —
+  // a token minted before `read:org` was requested, or an org that restricts
+  // OAuth apps — while the caller plainly sees the installation. A User
+  // installation still proves by login match only.
+  const userLoginMatch =
+    account.type === "User" && account.login.toLowerCase() === user.login.toLowerCase();
+  // Tri-state: a PROVEN "member"/"pending" answer is a refusal, never something
+  // the association check may override. Only an UNREADABLE read falls back.
+  const orgStatus =
+    account.type === "Organization" ? await orgAdminStatus(token, account.login) : "unknown";
+  const seenByUser =
+    account.type === "Organization" &&
+    orgStatus === "unknown" &&
+    (await isInstallationVisibleToUser(token, state.installationId));
+  const administers = userLoginMatch || orgStatus === "admin" || seenByUser;
+  if (!administers) {
+    logOAuthFailure("installation_bind", "not_account_admin", {
+      account_type: account.type,
+      account_login: account.login,
+      org_status: orgStatus,
+      login: user.login,
+      installation_id: state.installationId,
+    });
+    // A permission refusal, not a sign-in failure: the account is named and the
+    // reader is told which account can manage it.
+    return c.html(
+      noticePage(
+        "common.error.forbiddenTitle",
+        "common.oauth.accountAdminRequired",
+        locale,
+        { account: account.login },
+      ),
+      403,
+    );
+  }
+  if (seenByUser) {
+    // A SUCCESS is not an OAuth failure: its own event, and no token anywhere.
+    console.info(
+      JSON.stringify({
+        event: "dashboard_oauth_bind_fallback",
+        stage: "installation_bind",
+        branch: "user_installations",
+        account_type: account.type,
+        account_login: account.login,
+        org_status: orgStatus,
+        login: user.login,
+        installation_id: state.installationId,
+      }),
+    );
+  }
   const maintenance = await getMaintenanceMode(db);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
   const actorUserId = await manager();
