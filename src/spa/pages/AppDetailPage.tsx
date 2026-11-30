@@ -907,8 +907,9 @@ export function AppShareSection({
       );
       if (status < 200 || status >= 300) {
         // This route's 404/409 refusals still carry English prose and no key,
-        // so the resolver's write fallback is the only copy they can render
-        // (the resilience spec's § Known limitations records it).
+        // so the resolver's write fallback is the only copy they can render —
+        // recorded in docs/specs/feature/bot-scope-and-claiming.md § Known
+        // limitations.
         setNotice({ kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") });
         return;
       }
