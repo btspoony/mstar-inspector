@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-11-30
+
+### Changed
+
+- **CI 与 executor 镜像统一到 Bun 1.4.5**：所有 GitHub Actions job 的 `bun-version` 从 `1.4.0` 升到 `1.4.5`，沙箱镜像改为复制 `docker.io/oven/bun:1.4.5-debian`（digest 已重新解析），镜像内 `bun --version` 构建断言同步更新。CI 现在验证的是部署 runner 实际执行的运行时，而不再只是旧版本。
+
+### Added
+
+- **通过 GitHub setup URL 完成安装认领**：App manifest 现在注册 App 级 `setup_url`（`{origin}/setup/{appId}`）——一个 GitHub App 只有一个 setup URL，共享 App 的每个安装者都会被送到同一地址。安装完成后 GitHub 把安装者带回零 JS 确认页，页面展示安装所属 GitHub 账号，并为每个可认领工作区渲染一个表单；提交表单（签名的一次性 intent token）才启动既有 OAuth step-up，仍由安装账号管理员证明后才写入绑定。只有一个候选工作区时同样需要显式确认，单纯打开链接无法发起认领。已有共享 App 的手动绑定不变；已有自有 App 无需认领即可评审。
+- **App 详情展示认领状态与文案**：App 详情显示当前工作区已认领的安装，仅在认领方是其他工作区时标出其名称，并向管理员提供可复制的 setup URL。安装提示与运维说明区分自动返回与手动认领，并写明早于该 manifest 字段创建的 App 需要在 GitHub App 设置里更新 **Setup URL**。
+
 ## [1.2.0] - 2026-11-29
 
 ### Added
