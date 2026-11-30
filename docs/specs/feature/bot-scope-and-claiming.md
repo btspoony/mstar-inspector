@@ -217,8 +217,9 @@ official workspace, and `409` for the official workspace's own default App
 (`src/dashboard/index.ts`). The SPA resolves copy only from a `key`, so
 `AppShareSection` renders the generic write fallback (`common.saveFailed`): the
 reader learns the write failed but not which of the three refusals caused it.
-Keyed bodies for this route are deferred, not cancelled; wiring them means
-`settingsErrorMessage` keeps its signature and the section keeps its call.
+Keyed bodies for this route are deferred, not cancelled; wiring them leaves
+`settingsErrorMessage` with its current three-argument shape — the call site
+keeps passing the write fallback — and the section keeps its call.
 
 ## Where it lives
 
