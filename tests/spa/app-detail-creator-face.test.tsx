@@ -180,7 +180,13 @@ describe("creator face — one merged GitHub App section", () => {
  * one captured PATCH, one reload counter, and an optional gate so a test can
  * hold the write in flight.
  */
-async function mountShare(scope: "owned" | "shared", status = 200, body = "{}", gate?: Promise<void>) {
+async function mountShare(
+  scope: "owned" | "shared",
+  status = 200,
+  body = "{}",
+  gate?: Promise<void>,
+  reloadOk = true,
+) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/1");
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -197,20 +203,27 @@ async function mountShare(scope: "owned" | "shared", status = 200, body = "{}", 
     if ((init?.method ?? "GET") === "PATCH") await gate;
     return new Response(body, { status, headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
-  try {
+  // Painting with a new scope is exactly what the page's reload does: the same
+  // element reconciles in place, so the section's own state survives the landing
+  // and a stale lock can be observed clearing itself.
+  async function paint(next: "owned" | "shared"): Promise<void> {
     await act(async () => {
       root.render(
         createElement(AppShareSection, {
           locale: "en" as const,
           appId: "1",
-          app: { scope },
+          app: { scope: next },
           onReload: async () => {
             reloads.push(1);
-            return true;
+            if (reloadOk) await paint(next === "owned" ? "shared" : "owned");
+            return reloadOk;
           },
         }),
       );
     });
+  }
+  try {
+    await paint(scope);
     await act(async () => {});
   } catch (err) {
     globalThis.fetch = originalFetch;
@@ -237,6 +250,8 @@ async function mountShare(scope: "owned" | "shared", status = 200, body = "{}", 
     dialog,
     buttonIn,
     click,
+    /** Re-render with the server's truth, mimicking the page's next successful read. */
+    land: (next: "owned" | "shared") => paint(next),
     scopeCalls: () => sent.filter((row) => row.path.endsWith("/scope")),
     cleanup: async () => {
       await act(async () => root.unmount());
@@ -365,15 +380,60 @@ describe("creator face — the share block is one framed section", () => {
   });
 
   test("a write in flight disables the switch, so a second toggle cannot fire", async () => {
-    let land!: () => void;
-    const gate = new Promise<void>((resolve) => (land = resolve));
+    const { promise: gate, resolve: land } = Promise.withResolvers<void>();
     const view = await mountShare("owned", 200, "{}", gate);
     try {
       await view.click(view.switchControl());
       expect(view.switchControl()?.disabled).toBe(true);
+      // The second activation is attempted while the first write is held.
+      await view.click(view.switchControl());
       expect(view.scopeCalls()).toHaveLength(1);
+    } finally {
       land();
       await act(async () => {});
+      await view.cleanup();
+    }
+  });
+
+  test("a successful write whose re-read fails withholds the switch and never re-sends the share", async () => {
+    const view = await mountShare("owned", 200, "{}", undefined, false);
+    try {
+      await view.click(view.switchControl());
+
+      // The write landed (one PATCH, one reload attempt) but the read did not,
+      // so the section says both things and refuses to act on the old scope.
+      expect(view.scopeCalls()).toEqual([
+        { path: registeredAppScopePath("1"), method: "PATCH", body: { scope: "shared" } },
+      ]);
+      expect(view.reloads).toHaveLength(1);
+      expect(view.container.textContent).toContain(t("en", "apps.shareAppSaved"));
+      expect(view.container.textContent).toContain(t("en", "bots.staleAfterSave"));
+      expect(view.container.textContent).toContain(t("en", "apps.shareAppStateOff"));
+      expect(view.switchControl()?.getAttribute("aria-checked")).toBe("false");
+      expect(view.switchControl()?.disabled).toBe(true);
+
+      await view.click(view.switchControl());
+      expect(view.scopeCalls()).toHaveLength(1);
+      expect(view.dialog()).toBeNull();
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("the next successful read lands the fresh scope and releases the switch", async () => {
+    const view = await mountShare("owned", 200, "{}", undefined, false);
+    try {
+      await view.click(view.switchControl());
+      expect(view.switchControl()?.disabled).toBe(true);
+
+      await view.land("shared");
+
+      expect(view.switchControl()?.getAttribute("aria-checked")).toBe("true");
+      expect(view.switchControl()?.disabled).toBe(false);
+      // The landed state is the server's: the next activation is the revoke path.
+      await view.click(view.switchControl());
+      expect(view.dialog()?.textContent).toContain(t("en", "apps.shareAppConfirmOff"));
+      expect(view.scopeCalls()).toHaveLength(1);
     } finally {
       await view.cleanup();
     }

@@ -891,7 +891,12 @@ export function AppShareSection({
 }) {
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
+  // A re-read that published a fresh scope is the only thing that clears the
+  // stale lock; until then the switch keeps its pre-write direction and must
+  // not act on it (see `submitScope`).
+  useEffect(() => setStale(false), [app.scope]);
   async function submitScope(scope: "owned" | "shared"): Promise<void> {
     setBusy(true);
     try {
@@ -901,13 +906,18 @@ export function AppShareSection({
       );
       if (status < 200 || status >= 300) {
         setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
-      } else {
-        await onReload({ background: true });
-        setNotice({
-          kind: "success",
-          message: t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved"),
-        });
+        return;
       }
+      const saved = t(locale, scope === "shared" ? "apps.shareAppSaved" : "apps.unshareAppSaved");
+      // The write landed, so the rendered state must come from a re-read: the
+      // old scope is now a lie in both directions, and acting on it would send
+      // the wrong transition (a second share-on instead of the revoke).
+      if (!(await onReload({ background: true }))) {
+        setStale(true);
+        setNotice({ kind: "warn", message: `${saved} ${t(locale, "bots.staleAfterSave")}` });
+        return;
+      }
+      setNotice({ kind: "success", message: saved });
     } catch {
       setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
     } finally {
@@ -933,9 +943,9 @@ export function AppShareSection({
             role="switch"
             aria-checked={sharing}
             variant="secondary"
-            disabled={busy}
+            disabled={busy || stale}
             onClick={() => {
-              if (busy) return;
+              if (busy || stale) return;
               if (sharing) setPending(true);
               else void submitScope("shared");
             }}
