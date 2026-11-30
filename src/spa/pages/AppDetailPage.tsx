@@ -604,7 +604,6 @@ export function InstalledAppFace({
         settable={payload.client_secret_settable === true}
         onReload={onReload}
       />
-      <AppInstallationsSection locale={locale} installations={payload.installations ?? []} />
       {chain.length === 0 && (payload.pending_installations ?? []).length > 0 ? (
         <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.pendingBind")}</p>
       ) : (
