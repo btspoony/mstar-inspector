@@ -272,6 +272,8 @@ const repo = (id: number, admin: unknown = true): Repo => ({ id, name: `repo-${i
 type CallbackAnswer = {
   login: string;
   repos: Repo[] | null;
+  /** User-listing page size; below `repos.length` it makes the walk follow `Link` pages. */
+  pageSize?: number;
   /** Holds the request at the repository listing, before any batch writes. */
   hold?: Promise<void>;
   onListing?: () => void;
@@ -330,14 +332,27 @@ function stubGithub(init: Partial<GhState> = {}): GhState {
       answer.onListing?.();
       if (answer.hold !== undefined) await answer.hold;
       if (answer.repos === null) return json({ message: "boom" }, 500);
-      return json({
-        repositories: answer.repos.map((row) => ({
-          id: row.id,
-          name: row.name,
-          owner: { login: ACCOUNT },
-          ...(row.admin === "absent" ? {} : { permissions: { admin: row.admin ?? false } }),
-        })),
-      });
+      // A `pageSize` below the repository count makes this a real paginated
+      // listing: GitHub's own `Link: <…>; rel="next"` chain, which the walk follows.
+      const listing = new URL(url);
+      const pageSize = answer.pageSize ?? answer.repos.length;
+      const page = Number(listing.searchParams.get("page") ?? "1");
+      const pageRows = answer.repos.slice((page - 1) * pageSize, page * pageSize);
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (page * pageSize < answer.repos.length) {
+        headers.link = `<${listing.origin}${listing.pathname}?per_page=${pageSize}&page=${page + 1}>; rel="next"`;
+      }
+      return new Response(
+        JSON.stringify({
+          repositories: pageRows.map((row) => ({
+            id: row.id,
+            name: row.name,
+            owner: { login: ACCOUNT },
+            ...(row.admin === "absent" ? {} : { permissions: { admin: row.admin ?? false } }),
+          })),
+        }),
+        { status: 200, headers },
+      );
     }
     if (/^https:\/\/api\.github\.com\/user\/installations\?/.test(url)) {
       return json({ installations: gh.visibleInstallations.map((id) => ({ id })) });
@@ -386,7 +401,7 @@ async function finish(
   db: TestD1,
   login: string,
   flow: Flow,
-  answer: { repos: Repo[] | null; hold?: Promise<void>; onListing?: () => void },
+  answer: Omit<CallbackAnswer, "login">,
   code = "code-1",
 ): Promise<Response> {
   gh.answers.set(code, { login, ...answer });
@@ -428,6 +443,18 @@ const chain = (db: TestD1, workspaceId: string, appId = APP): Array<{ position: 
   db.raw
     .query("SELECT position, bot_id FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ? ORDER BY position")
     .all(appId, workspaceId) as Array<{ position: number; bot_id: string }>;
+
+/**
+ * The three tables a refused claim must leave untouched — every claim row of
+ * the App, plus the workspace's install state and chain — so "writes nothing"
+ * is compared against the real prior state, not against emptiness.
+ */
+const claimSurfaces = (db: TestD1, workspaceId: string, appId = APP): string =>
+  JSON.stringify({
+    claims: claimRows(db, appId),
+    states: installStates(db, workspaceId, appId),
+    chain: chain(db, workspaceId, appId),
+  });
 
 type InstallationRow = {
   id: string;
@@ -983,6 +1010,71 @@ describe("the claim chain", () => {
     expect(installStates(db, WS_A)).toHaveLength(1);
     expect(chain(db, WS_A)).toEqual(moved);
   });
+
+  test("a repository GitHub moved to another installation keeps its owner and reports the conflict", async () => {
+    // GitHub moved repo 11 from installation 4201 to a second installation of
+    // the same App. Alpha's row still names 4201 (the DDL has no FK), so beta's
+    // claim on the new installation collides at the App-and-repository
+    // identity and must leave alpha's row byte-identical.
+    const db = await world();
+    stubGithub();
+    const moved = INSTALLATION + 1;
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
+         VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(crypto.randomUUID(), APP, moved, ACCOUNT);
+
+    const alpha = await startFlow(db, "alice", { workspaceId: WS_A });
+    expect((await finish(db, "alice", alpha, { repos: [repo(11), repo(12)] })).status).toBe(302);
+    const alphaRows = ownedBy(db, WS_A);
+    expect(alphaRows.map((row) => row.installation_id)).toEqual([INSTALLATION, INSTALLATION]);
+
+    const beta = await startFlow(db, "bob", { workspaceId: WS_B, installationId: moved });
+    expect((await finish(db, "bob", beta, { repos: [repo(11)] }, "code-2")).status).toBe(302);
+    // The move writes nothing: alpha keeps both rows and their old installation.
+    expect(ownedBy(db, WS_A)).toEqual(alphaRows);
+    expect(ownedIds(db, WS_B)).toEqual([]);
+    expect(installStates(db, WS_B)).toEqual([]);
+    expect(chain(db, WS_B)).toEqual([]);
+
+    // Beta's result on the NEW installation reports the App-wide conflict
+    // anonymously: the installation-scoped read cannot see it, the App-wide one
+    // does, and neither name nor repository of the winner reaches the page.
+    const page = await (await getPath(db, resultPath(WS_B, APP, moved), "bob")).text();
+    expect(page).toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
+    expect(page).toContain(t("en", "settings.claimResultSkipped"));
+    for (const leak of ["Alpha workspace", encodeURIComponent("Alpha workspace"), WS_A, `${ACCOUNT}/repo-11`]) {
+      expect(page, leak).not.toContain(leak);
+    }
+  });
+
+  test("a 520-repository installation claims through paginated listing, callback and result", async () => {
+    // Six pages of 100: the walk is budget-bounded, so this is an ordinary
+    // answer for it — and the claim must land in full, not stop at a preview.
+    const db = await world();
+    stubGithub();
+    const repos = Array.from({ length: 520 }, (_, index) => repo(20_000 + index));
+    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
+    const done = await finish(db, "alice", flow, { repos, pageSize: 100 });
+    expect(done.status).toBe(302);
+    expect(done.headers.get("Location")).toBe(resultPath(WS_A));
+
+    expect(ownedIds(db, WS_A)).toHaveLength(520);
+    expect(ownedIds(db, WS_A)).toContain(20_000);
+    expect(ownedIds(db, WS_A)).toContain(20_519);
+    expect(installStates(db, WS_A)).toHaveLength(1);
+    expect(chain(db, WS_A)).toEqual([{ position: 1, bot_id: APP }]);
+    // Six listing pages really were walked (the last one is the 20-row tail).
+    const pages = gh.calls.filter((url) => url.includes("/user/installations/4201/repositories?"));
+    expect(pages).toHaveLength(6);
+    expect(pages[5]).toContain("page=6");
+
+    const resultHtml = await (await getPath(db, resultPath(WS_A), "alice")).text();
+    expect(resultHtml).toContain(`${ACCOUNT}/repo-20000`);
+    expect(resultHtml).toContain(`${ACCOUNT}/repo-20519`);
+  });
 });
 
 /** One request's parking spot: `release` is awaited by the stub, `open` frees it. */
@@ -1017,31 +1109,33 @@ describe("concurrency: two overlapping callbacks on one repository", () => {
 
     alphaGate.open();
     expect((await alphaHeld).status).toBe(302);
+    // Alpha is released first, so D1 committed its batch before beta's was
+    // admitted: the collision already belongs to alpha. Snapshot its rows here,
+    // so "the first writer's row survives" is row-for-row, not just an id.
+    const alphaRows = ownedBy(db, WS_A);
+    expect(alphaRows.map((row) => row.repo_id)).toEqual([11, 12]);
     betaGate.open();
     const betaRes = await betaHeld;
     expect(betaRes.status).toBe(302);
-    // Exactly one workspace owns the collision, and the rows are consistent:
-    // each repository once, the non-overlapping ones with their own claimant.
+    // The first writer keeps the collision: beta's DO UPDATE is qualified by
+    // the claiming workspace, so it never takes alpha's row.
     const rows = claimRows(db);
     expect(rows.map((row) => row.repo_id).sort()).toEqual([11, 12, 13]);
     expect(rows.find((row) => row.repo_id === 11)!.workspace_id).toBe(WS_A);
+    expect(rows.find((row) => row.repo_id === 12)!.workspace_id).toBe(WS_A);
     expect(rows.find((row) => row.repo_id === 13)!.workspace_id).toBe(WS_B);
-    const owner = rows.find((row) => row.repo_id === 12)!.workspace_id;
-    expect([WS_A, WS_B]).toContain(owner);
-    // The losing callback reports the collision without naming the winner: the
-    // winner's workspace name must not appear anywhere on that page, next to
-    // the collision repository it already withholds.
-    const loser = owner === WS_A ? WS_B : WS_A;
-    const names: Record<string, string> = { [WS_A]: "Alpha workspace", [WS_B]: "Beta workspace" };
-    const winnerName = names[owner]!;
-    const loserPage = await (await getPath(db, resultPath(loser), loser === WS_A ? "alice" : "bob")).text();
+    expect(ownedIds(db, WS_A)).toEqual([11, 12]);
+    expect(ownedIds(db, WS_B)).toEqual([13]);
+    expect(ownedBy(db, WS_A)).toEqual(alphaRows);
+    // Beta's page reports the collision without naming the winner: not its
+    // name, not the same name URL-encoded inside a link, not its workspace id.
+    const loserPage = await (await getPath(db, resultPath(WS_B), "bob")).text();
     expect(loserPage).toContain(t("en", "settings.claimResultSkipped"));
-    expect(loserPage).toContain(names[loser]!);
-    // Nothing identifying the winner travels: not its name, not the same name
-    // URL-encoded inside a link, and not its workspace id.
-    expect(loserPage).not.toContain(winnerName);
-    expect(loserPage).not.toContain(encodeURIComponent(winnerName));
-    expect(loserPage).not.toContain(owner);
+    expect(loserPage).toContain("Beta workspace");
+    for (const leak of ["Alpha workspace", encodeURIComponent("Alpha workspace"), WS_A]) {
+      expect(loserPage, leak).not.toContain(leak);
+    }
+    expect(loserPage).not.toContain("/dashboard/ws-claims-alpha");
     expect(loserPage).not.toContain(`${ACCOUNT}/repo-12`);
   });
 });
@@ -1230,16 +1324,23 @@ describe("concurrency: a legacy bind lands between the POST and the callback", (
     // canonical claimability predicate rides the write, so the batch refuses.
     const db = await world();
     stubGithub();
+    // A live claim exists first, so "unchanged" is asserted over real rows: an
+    // unguarded batch would add beta's unclaimed candidate beside them.
+    const seed = await startFlow(db, "alice", { workspaceId: WS_A });
+    expect((await finish(db, "alice", seed, { repos: [repo(11)] })).status).toBe(302);
     const flow = await startFlow(db, "bob", { workspaceId: WS_B });
+    const before = claimSurfaces(db, WS_B);
     const res = await finish(db, "bob", flow, {
-      repos: [repo(11)],
+      repos: [repo(11), repo(12)],
       onListing: () => {
         db.raw.prepare("UPDATE github_apps SET scope = 'owned' WHERE id = ?").run(APP);
         db.raw.prepare("UPDATE review_bots SET scope = 'owned', shared_at = NULL WHERE id = ?").run(APP);
       },
     });
     expect(res.status).toBe(403);
-    expect(claimRows(db)).toEqual([]);
+    expect(claimSurfaces(db, WS_B)).toBe(before);
+    expect(ownedIds(db, WS_A)).toEqual([11]);
+    expect(ownedIds(db, WS_B)).toEqual([]);
     expect(installStates(db, WS_B)).toEqual([]);
     expect(chain(db, WS_B)).toEqual([]);
     expect(boundTo(db)).toBeNull();
@@ -1248,9 +1349,12 @@ describe("concurrency: a legacy bind lands between the POST and the callback", (
   test("a removal tombstone written after step 10 refuses the claim", async () => {
     const db = await world();
     stubGithub();
+    const seed = await startFlow(db, "alice", { workspaceId: WS_A });
+    expect((await finish(db, "alice", seed, { repos: [repo(11)] })).status).toBe(302);
     const flow = await startFlow(db, "bob", { workspaceId: WS_B });
+    const before = claimSurfaces(db, WS_B);
     const res = await finish(db, "bob", flow, {
-      repos: [repo(11)],
+      repos: [repo(12)],
       onListing: () => {
         db.raw
           .prepare("UPDATE github_app_installations SET removed_at = datetime('now') WHERE app_id = ? AND installation_id = ?")
@@ -1258,7 +1362,8 @@ describe("concurrency: a legacy bind lands between the POST and the callback", (
       },
     });
     expect(res.status).toBe(403);
-    expect(claimRows(db)).toEqual([]);
+    expect(claimSurfaces(db, WS_B)).toBe(before);
+    expect(ownedIds(db, WS_B)).toEqual([]);
     expect(installStates(db, WS_B)).toEqual([]);
     expect(chain(db, WS_B)).toEqual([]);
   });

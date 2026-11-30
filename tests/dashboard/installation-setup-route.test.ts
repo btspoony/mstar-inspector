@@ -396,6 +396,8 @@ describe("GET /setup/{appId}", () => {
       expect(html, leak).not.toContain(leak);
     }
     expect(html).not.toContain("/apps/");
+    // No console path of any kind: the notice cannot point at the holder's data.
+    expect(html).not.toContain("/dashboard/");
     expect(html).not.toContain('name="workspace"');
     expect(written(db)).toBe(before);
   });
@@ -420,6 +422,7 @@ describe("GET /setup/{appId}", () => {
       expect(html, leak).not.toContain(leak);
     }
     expect(html).not.toContain("/apps/");
+    expect(html).not.toContain("/dashboard/");
     // No state cookie, no write: this start went nowhere.
     expect(res.headers.getSetCookie().some((v) => v.startsWith(`${APP_STATE_COOKIE}=`))).toBe(false);
     expect(written(db)).toBe(bound);
