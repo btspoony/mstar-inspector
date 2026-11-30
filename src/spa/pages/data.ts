@@ -651,7 +651,8 @@ export type BoundInstallation = {
 export type PendingInstallation = {
   installation_id: number;
   account_login: string | null;
-  seen_at: string;
+  /** Null for a claim-only roster row the App's webhook has never reported. */
+  seen_at: string | null;
 };
 /**
  * A pending installation plus the server's own answer to "may THIS caller bind
@@ -730,7 +731,9 @@ function isPendingInstallationList(value: unknown): value is PendingInstallation
         Number.isSafeInteger(row.installation_id) &&
         row.installation_id > 0 &&
         isNullableString(row.account_login) &&
-        typeof row.seen_at === "string",
+        // A claim-only roster row has never been seen by a webhook: its
+        // `seen_at` is null, and the UI renders `common.time.never` for it.
+        isNullableString(row.seen_at ?? null),
     )
   );
 }
@@ -2311,8 +2314,16 @@ export function targetCreateRefusal(
         : null;
   if (key === null) return null;
   const names = new Set<string>();
-  for (const row of parsed.refused) names.add(`${row.owner}/${row.name}`);
-  for (const repoId of parsed.unclaimedRepoIds) names.add(nameOf(repoId) ?? `#${repoId}`);
+  if (key === "unclaimed") {
+    // `refused` is the actual gate refusal plus the untouched tail (the
+    // request stops at the first refusal): only the head was ever rejected,
+    // so the notice names it alone and the tail stays selected for a retry.
+    const head = parsed.refused[0];
+    if (head) names.add(`${head.owner}/${head.name}`);
+    for (const repoId of parsed.unclaimedRepoIds) names.add(nameOf(repoId) ?? `#${repoId}`);
+  } else {
+    for (const repoId of parsed.unclaimedRepoIds) names.add(nameOf(repoId) ?? `#${repoId}`);
+  }
   return { key, names: [...names].join(", ") };
 }
 

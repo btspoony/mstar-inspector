@@ -1129,6 +1129,30 @@ describe("installation claim", () => {
     expect(await store.getScopedAppByGithubId(githubAppId, "ws-claims-only")).not.toBeNull();
   });
 
+  test("a KNOWN-REMOVED installation with a surviving claim is never resurrected by the roster", async () => {
+    const db = claimWorld();
+    db.raw.run("INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES ('ws-claims-only', 'ws-claims-only', 'ws-claims-only', 'x', datetime('now'))");
+    seedWorkspaceMember(db, "ws-claims-only", "claimant", "owner");
+    // The claim survives installation 12's removal — live row AND tombstone
+    // are both gone from the walk; the bare branch must not fabricate a row.
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-claim', 705, 62, 'ws-claims-only', 'acme', 'repo-62', ?, datetime('now'))`,
+      )
+      .run(seedWorkspaceMember(db, "ws-claims-only", "claimant", "owner"));
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+         VALUES ('inst-removed-705', 'app-claim', 705, 'acme', '2026-01-01T00:00:00.000Z', datetime('now'))`,
+      )
+      .run();
+    const store = createReviewBotsStore(db);
+
+    expect(await store.listInstallationsWithClaim("app-claim", "ws-claims-only")).toEqual([]);
+  });
+
   test("getBoundInstallationForWorkspace answers the claimed row, and null when nothing is claimed", async () => {
     const db = claimWorld();
     claimRow(db, "app-claim", 701, FOREIGN);

@@ -1984,18 +1984,18 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                    OR EXISTS (SELECT 1 FROM app_workspaces ow
                                 JOIN workspaces ows ON ows.id = ow.workspace_id AND ows.deleted_at IS NULL
                                WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2)
-                   OR EXISTS (SELECT 1 FROM installation_repo_claims c
-                                JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
-                               WHERE c.app_id = i.app_id AND c.installation_id = i.installation_id
-                                 AND c.workspace_id = ?2))
+                   OR (i.removed_at IS NULL
+                       AND EXISTS (SELECT 1 FROM installation_repo_claims c
+                                    JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+                                    WHERE c.app_id = i.app_id AND c.installation_id = i.installation_id
+                                      AND c.workspace_id = ?2)))
             UNION
             SELECT DISTINCT c.installation_id, NULL, NULL, NULL, NULL, NULL
               FROM installation_repo_claims c
               JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
              WHERE c.app_id = ?1 AND c.workspace_id = ?2
                AND NOT EXISTS (SELECT 1 FROM github_app_installations i
-                                WHERE i.app_id = c.app_id AND i.installation_id = c.installation_id
-                                  AND i.removed_at IS NULL)
+                                WHERE i.app_id = c.app_id AND i.installation_id = c.installation_id)
             ORDER BY seen_at DESC, installation_id`,
         )
         .bind(appId, workspaceId)

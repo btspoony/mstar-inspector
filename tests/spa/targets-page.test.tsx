@@ -17,7 +17,7 @@ import {
   targetStatusPill,
 } from "../../src/spa/pages/TargetsPage";
 import type { InstallationsState, RepositoryOptionsState } from "../../src/spa/pages/TargetsPage";
-import { parseTargetCreate, parseTargetDetailTab, targetCreateRefusal, targetDetailTabQuery } from "../../src/spa/pages/data";
+import { parseAppInstallations, parseTargetCreate, parseTargetDetailTab, targetCreateRefusal, targetDetailTabQuery } from "../../src/spa/pages/data";
 import { TargetSettingsTab } from "../../src/spa/pages/TargetSettingsTab";
 import type {
   InstallationRepository,
@@ -579,10 +579,21 @@ describe("add-repository dialog (static SSR)", () => {
         nameOf,
       ),
     ).toEqual({ key: "unclaimed", names: "acme/web" });
-    // The store-level partial 404 names the refused rows instead.
+    // The store-level partial 404's `refused` is the actual gate refusal PLUS
+    // the untouched tail (the request stops at the first refusal): the
+    // unclaimed notice names the head alone — the tail is never reported as
+    // unclaimed — and stays selected for a retry.
     expect(
       targetCreateRefusal(
-        { error: "target_repo_unclaimed", refused: [{ repo_id: 802, owner: "acme", name: "web" }], unclaimedRepoIds: [] },
+        {
+          error: "target_repo_unclaimed",
+          refused: [
+            { repo_id: 802, owner: "acme", name: "web" },
+            { repo_id: 803, owner: "acme", name: "docs" },
+            { repo_id: 804, owner: "acme", name: "site" },
+          ],
+          unclaimedRepoIds: [],
+        },
         nameOf,
       ),
     ).toEqual({ key: "unclaimed", names: "acme/web" });
@@ -610,6 +621,28 @@ describe("add-repository dialog (static SSR)", () => {
       t("en", "targets.addDialog.notInstalled").replace("{names}", names),
     );
     expect(markup).not.toContain(t("en", "targets.addDialog.unclaimed").replace("{names}", names));
+  });
+
+  test("a claim-only roster row with a null seen_at parses and renders", () => {
+    // The bare UNION branch of the roster carries no webhook facts: the
+    // parser accepts the null `seen_at` instead of rejecting the whole list,
+    // and the dialog renders `common.time.never` for it.
+    const parsed = parseAppInstallations({
+      installations: [{ installation_id: 7402, account_login: null, seen_at: null }],
+    });
+    expect(parsed).toEqual([{ installation_id: 7402, account_login: null, seen_at: null }]);
+    const markup = renderBody({
+      apps: [app()],
+      selected: [502],
+      installs: { state: "ok", installations: parsed! },
+      repos: {
+        state: "ok",
+        repositories: [{ repo_id: 502, owner: "acme", name: "api", claimed: false }],
+        degraded: false,
+      },
+    });
+    expect(markup).toContain(t("en", "common.time.never"));
+    expect(confirmDisabled(markup)).toBe(false);
   });
 
   test("a degraded answer says the list may be incomplete", () => {
