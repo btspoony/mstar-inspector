@@ -4,6 +4,7 @@ import {
   isCheckMinScoreValue,
 } from "../contracts/review-gate";
 import type { DashboardD1 } from "./users";
+import type { DeploymentMode } from "../worker/env";
 import { SWEEP_FIELDS, type SweepField, type SweepLimits, type SweepValues } from "../contracts/sweep-settings";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { RECONCILE_FIELDS, RECONCILE_RULES, RECONCILE_DEFAULTS, invalidReconcileRelations, type ReconcileField, type ReconcileValues } from "../contracts/reconcile-settings";
@@ -188,11 +189,44 @@ function resolveRow(
     : { concurrency: parsed, degraded: false };
 }
 
-/** Why a write was refused: a value outside the level's accepted range, or a
- * workspace target that does not exist. A workspace write is never refused for
- * the system quota's sake — that comparison would disclose the platform number.
+/** Why an official-workspace SET was refused: the target is on Free, holds no
+ * live stored default App, holds one it only installs, holds a disabled one, or
+ * changed under the write (the pre-read admitted it, the batch's guard no longer
+ * did). */
+export type OfficialWorkspaceRefusal =
+  | "official_workspace_requires_paid_plan"
+  | "official_workspace_requires_default_app"
+  | "official_workspace_default_app_not_owned"
+  | "official_workspace_default_app_disabled"
+  | "official_workspace_changed";
+
+/**
+ * The operator-facing sentence of each refusal. ONE source: the error carries
+ * it to the route, which answers it with the code beside it.
  */
-export type RuntimeConfigRefusal = "invalid_value" | "unknown_workspace";
+const OFFICIAL_WORKSPACE_REFUSAL_COPY: Record<OfficialWorkspaceRefusal, string> = {
+  official_workspace_requires_paid_plan:
+    "the Free plan reviews through the platform App, so it cannot be the official workspace — move it to a paid plan first",
+  official_workspace_requires_default_app:
+    "the workspace has no default App — choose one before designating it",
+  official_workspace_default_app_not_owned:
+    "the workspace installs its default App but does not own it, so it cannot be shared",
+  official_workspace_default_app_disabled:
+    "the workspace's default App is disabled — enable it before designating the workspace",
+  official_workspace_changed:
+    "the workspace's plan, default App or liveness changed while it was being designated — check it and try again",
+};
+
+/** Why a write was refused: a value outside the level's accepted range, a
+ * workspace target that does not exist, or an official-workspace target whose
+ * stored default App cannot become the platform App. A workspace write is never
+ * refused for the system quota's sake — that comparison would disclose the
+ * platform number.
+ */
+export type RuntimeConfigRefusal =
+  | "invalid_value"
+  | "unknown_workspace"
+  | OfficialWorkspaceRefusal;
 
 /** A refused write. The route maps `reason` to its keyed 400/404. */
 export class RuntimeConfigError extends Error {
@@ -472,6 +506,18 @@ export class UnknownWorkspaceError extends RuntimeConfigError {
   constructor(workspaceId: string) {
     super("unknown_workspace", `no workspace ${workspaceId}`);
     this.name = "UnknownWorkspaceError";
+  }
+}
+
+/**
+ * A refused official-workspace SET: the target cannot supply the platform App.
+ * `reason` is the code the admin route answers with a keyed 409; `message` is
+ * the operator sentence beside it.
+ */
+export class OfficialWorkspaceRefusalError extends RuntimeConfigError {
+  constructor(reason: OfficialWorkspaceRefusal) {
+    super(reason, OFFICIAL_WORKSPACE_REFUSAL_COPY[reason]);
+    this.name = "OfficialWorkspaceRefusalError";
   }
 }
 
@@ -1401,6 +1447,90 @@ export async function setSweepSettings(
   return values;
 }
 
+/** PK of the operator Pro App cap: how many Apps a Pro workspace may own. */
+export const PRO_APP_LIMIT_KEY = "platform.pro_app_limit";
+/** Absent row: a Pro workspace owns five Apps. */
+export const PRO_APP_LIMIT_DEFAULT = 5;
+/** Range of a stored cap. */
+export const PRO_APP_LIMIT_MIN = 1;
+export const PRO_APP_LIMIT_MAX = 100;
+
+/** The Pro App cap and whether the stored row could be trusted. */
+export type ProAppLimitRead = { value: number; degraded: boolean; reason?: DegradedReason };
+
+/**
+ * The one statement a platform setting read needs — `prepare().bind().first()`.
+ * Narrower than `DashboardD1` on purpose: the entitlement resolver's workspace
+ * store face satisfies it, so the cap is read there without a cast.
+ */
+type SettingReadD1 = {
+  prepare(query: string): {
+    bind(...values: unknown[]): {
+      first<T = Record<string, unknown>>(): Promise<T | null>;
+    };
+  };
+};
+
+/**
+ * The Pro App cap on its own. Only an absent row is the default; an untrusted
+ * stored value or a read failure answers the default with `degraded: true` and
+ * never throws — an entitlement comparison must still run.
+ */
+export async function getProAppLimit(db: SettingReadD1): Promise<ProAppLimitRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(PRO_APP_LIMIT_KEY)
+      .first<RuntimeSettingRow>();
+    if (row === null) return { value: PRO_APP_LIMIT_DEFAULT, degraded: false };
+    if (row.value === undefined) {
+      return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "malformed" };
+    }
+    const parsed = parseInRange(row.value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX);
+    if (parsed === undefined || Number.isNaN(parsed)) {
+      // A present row that is not a stored integer — NULL, empty text, out of range — is not the absent default.
+      return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "untrusted" };
+    }
+    return { value: parsed, degraded: false };
+  } catch {
+    return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+}
+
+const PRO_APP_LIMIT_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.pro_app_limit.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the Pro App cap. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setProAppLimit(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `pro_app_limit must be an integer in ${PRO_APP_LIMIT_MIN}..${PRO_APP_LIMIT_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(PRO_APP_LIMIT_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, PRO_APP_LIMIT_KEY, value, PRO_APP_LIMIT_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(PRO_APP_LIMIT_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
 /**
  * The platform's official workspace: the one tenant whose bots may be offered
  * platform-wide. It is a global parameter, not a switch and not a tenant
@@ -1447,6 +1577,92 @@ export async function readOfficialWorkspaceId(db: DashboardD1): Promise<string |
   return row?.id ?? null;
 }
 
+/**
+ * The plan gate: `saas` admits only a workspace with an ACTIVE subscription on a
+ * non-Free plan (an absent active row is Free); `self-hosted` is unlimited, so
+ * `?4 = 1` admits everything. This is the SAME rule as `paidPlanConditionSql`
+ * in `apps-store.ts` (`?3 = 1 OR <active non-free subscription>`) — that module
+ * imports this one, so the fragment cannot be shared; the two spellings are one
+ * rule and must change together.
+ *
+ * It is not redundant with the stored-default guard: a Free workspace that held
+ * a default App while paid keeps it through the downgrade (resolution ignores
+ * it), so without this gate a Free workspace could become the official one.
+ */
+const officialPaidPlanSql = (workspaceRef: string, selfHostedRef: string) => `(${selfHostedRef} = 1 OR EXISTS (
+           SELECT 1 FROM workspace_subscriptions s
+            WHERE s.workspace_id = ${workspaceRef} AND s.status = 'active'
+              AND s.plan_id <> 'free'))`;
+
+/**
+ * The one condition a SET needs: the workspace is live, on a plan that may hold
+ * a default App, and stores a live default App it OWNS. An installed-only App
+ * can never be shared, so it can never become the platform App. Stated once and
+ * carried by every statement of the batch, so a refused set writes no audit row
+ * and the share cannot land on a workspace the settings upsert then rejects.
+ */
+const officialDefaultAppSql = (workspaceRef: string, selfHostedRef: string) => `(EXISTS (
+           SELECT 1 FROM workspaces w
+             JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                                AND a.status = 'active'
+             JOIN app_workspaces aw ON aw.app_id = a.id AND aw.workspace_id = w.id
+            WHERE w.id = ${workspaceRef} AND w.deleted_at IS NULL)
+       AND ${officialPaidPlanSql(workspaceRef, selfHostedRef)})`;
+
+/**
+ * The pre-batch classification of a refused SET, read BEFORE the batch so a
+ * concurrent gain of a default App cannot rewrite the reason after the fact.
+ * Zero changes are then explained by these facts, never by a later read.
+ *
+ * Precedence: liveness, the plan gate, then the stored App (present? owned?
+ * active?).
+ */
+const OFFICIAL_WORKSPACE_FACTS_SQL = `
+  SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
+         ${officialPaidPlanSql("?1", "?2")} AS plan_open,
+         EXISTS (SELECT 1 FROM workspaces w
+                   JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS has_app,
+         EXISTS (SELECT 1 FROM workspaces w
+                   JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                   JOIN app_workspaces aw ON aw.app_id = a.id AND aw.workspace_id = w.id
+                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS owned,
+         EXISTS (SELECT 1 FROM workspaces w
+                   JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                                      AND a.status = 'active'
+                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS active`;
+
+/** Liveness alone, for the post-batch read: it decides only `unknown_workspace`. */
+const OFFICIAL_WORKSPACE_LIVE_SQL = `
+  SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live`;
+
+/**
+ * Publishing the stored default in the same batch: App sharing is gated to the
+ * official workspace's own Apps, so requiring an already-shared App would be
+ * unsatisfiable on a fresh deployment. This row is the same audit action the
+ * App share switch writes — one vocabulary for one transition.
+ *
+ * `?2` is the workspace id, `?3`/`?4` the share and audit stamps, `?5` the actor
+ * and `?6` the `self-hosted` flag.
+ */
+const OFFICIAL_WORKSPACE_SHARE_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  SELECT ?1, ?5, 'runtime.app_scope.set', 'app', a.id,
+         json_object('before', json_object('scope', a.scope, 'shared_at', a.shared_at),
+                     'after', json_object('scope', 'shared', 'shared_at', ?3)),
+         ?4
+    FROM github_apps a
+   WHERE a.id = (SELECT default_app_id FROM workspaces WHERE id = ?2 AND deleted_at IS NULL)
+     AND a.deleted_at IS NULL AND a.scope <> 'shared'
+     AND ${officialDefaultAppSql("?2", "?6")}`;
+
+const OFFICIAL_WORKSPACE_SHARE_SQL = `
+  UPDATE github_apps SET scope = 'shared', shared_at = ?2
+   WHERE id = (SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL)
+     AND deleted_at IS NULL AND scope <> 'shared'
+     AND ${officialDefaultAppSql("?1", "?3")}`;
+
 const OFFICIAL_WORKSPACE_SET_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
@@ -1456,12 +1672,12 @@ const OFFICIAL_WORKSPACE_SET_AUDIT_SQL = `
                                  WHERE key = '${OFFICIAL_WORKSPACE_KEY}'),
                      'after', ?3),
          ?4
-   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?3 AND deleted_at IS NULL)`;
+   WHERE ${officialDefaultAppSql("?3", "?5")}`;
 
 const OFFICIAL_WORKSPACE_SET_SQL = `
   INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
   SELECT ?1, ?2, ?3, ?4
-   WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?2 AND deleted_at IS NULL)
+   WHERE ${officialDefaultAppSql("?2", "?5")}
   ON CONFLICT (key) DO UPDATE SET
     value = excluded.value,
     updated_at = excluded.updated_at,
@@ -1482,15 +1698,27 @@ const OFFICIAL_WORKSPACE_CLEAR_AUDIT_SQL = `
 const OFFICIAL_WORKSPACE_CLEAR_SQL = `DELETE FROM review_runtime_settings WHERE key = ?1`;
 
 /**
- * Set or clear the official workspace. An id must name a live workspace —
- * anything else is `unknown_workspace` with zero rows and zero audit rows — and
- * `null` clears the row. Returns the resulting id.
+ * Set or clear the official workspace. `null` clears the designation — always,
+ * including when the stored default App is already broken: clearing is the
+ * operator's escape hatch and never unshares anything.
+ *
+ * An id must name a live workspace on a paid plan (on `saas`; `self-hosted` is
+ * unlimited) whose stored default App is live and OWNED by it. That App is
+ * flipped to `shared` with its own audit row in the same batch, so one action
+ * reaches the state the platform App resolver needs.
+ *
+ * A refusal is classified from the facts read BEFORE the batch — the same
+ * moment the guard decides — so a default App gained concurrently cannot relabel
+ * the answer; the post-batch read only detects a workspace that went away.
+ *
+ * `mode` is optional: omitting it applies the `saas` rule, the stricter of the
+ * two, so a caller that forgets it is refused rather than wrongly admitted.
  */
 export async function setOfficialWorkspace(
   db: DashboardD1,
-  input: { workspaceId: string | null; actor: string; now: string },
+  input: { workspaceId: string | null; actor: string; now: string; mode?: DeploymentMode },
 ): Promise<string | null> {
-  const { workspaceId, actor, now } = input;
+  const { workspaceId, actor, now, mode } = input;
 
   if (workspaceId === null) {
     await db.batch([
@@ -1502,12 +1730,41 @@ export async function setOfficialWorkspace(
 
   const id = workspaceId.trim();
   if (!OFFICIAL_WORKSPACE_ID_PATTERN.test(id)) throw new UnknownWorkspaceError(workspaceId);
-  const [, upsert] = await db.batch([
-    db.prepare(OFFICIAL_WORKSPACE_SET_AUDIT_SQL).bind(crypto.randomUUID(), actor, id, now),
-    db.prepare(OFFICIAL_WORKSPACE_SET_SQL).bind(OFFICIAL_WORKSPACE_KEY, id, now, actor),
+  const selfHosted = mode === "self-hosted" ? 1 : 0;
+  const facts = await db
+    .prepare(OFFICIAL_WORKSPACE_FACTS_SQL)
+    .bind(id, selfHosted)
+    .first<{ live: number; plan_open: number; has_app: number; owned: number; active: number }>();
+  let refusal: OfficialWorkspaceRefusal | null = null;
+  if (facts !== null && facts.live === 1) {
+    if (facts.plan_open !== 1) refusal = "official_workspace_requires_paid_plan";
+    else if (facts.has_app !== 1) refusal = "official_workspace_requires_default_app";
+    else if (facts.owned !== 1) refusal = "official_workspace_default_app_not_owned";
+    else if (facts.active !== 1) refusal = "official_workspace_default_app_disabled";
+  }
+  // Refuse before the batch: the reason is the state read above, and a state
+  // that improves in between must not rewrite it (nor write anything).
+  if (refusal !== null) throw new OfficialWorkspaceRefusalError(refusal);
+
+  const [,,, upsert] = await db.batch([
+    db.prepare(OFFICIAL_WORKSPACE_SET_AUDIT_SQL).bind(crypto.randomUUID(), actor, id, now, selfHosted),
+    db
+      .prepare(OFFICIAL_WORKSPACE_SHARE_AUDIT_SQL)
+      .bind(crypto.randomUUID(), id, now, now, actor, selfHosted),
+    db.prepare(OFFICIAL_WORKSPACE_SHARE_SQL).bind(id, now, selfHosted),
+    db.prepare(OFFICIAL_WORKSPACE_SET_SQL).bind(OFFICIAL_WORKSPACE_KEY, id, now, actor, selfHosted),
   ]);
-  if ((upsert?.meta.changes ?? 0) === 0) throw new UnknownWorkspaceError(workspaceId);
-  return id;
+  if ((upsert?.meta.changes ?? 0) > 0) return id;
+
+  // The pre-read admitted this write and the batch's own guard then refused it:
+  // the workspace went away or lost one of its facts under the write. Only
+  // liveness is re-read; the plan and App conditions are not re-judged.
+  const persisted = await db
+    .prepare(OFFICIAL_WORKSPACE_LIVE_SQL)
+    .bind(id)
+    .first<{ live: number }>();
+  if (persisted === null || persisted.live !== 1) throw new UnknownWorkspaceError(workspaceId);
+  throw new OfficialWorkspaceRefusalError("official_workspace_changed");
 }
 
 /** The maintenance toggle: `'1'` while the platform is closed, `'0'` otherwise. */

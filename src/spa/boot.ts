@@ -16,7 +16,10 @@ export type SpaBoot = {
     slug: string;
     name: string;
     role: "owner" | "admin" | "member";
+    /** The plan's display name — the switcher chip's text. */
     plan: string;
+    /** The resolved plan id (`free`, `pro`, `unlimited`) — the tier rule itself. */
+    planId: string;
   }>;
   pendingInvites?: Array<{
     workspaceRef: string;

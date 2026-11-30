@@ -36,6 +36,7 @@ const payload = (apps: AppsPayload["apps"], extra: Partial<AppsPayload> = {}): A
   viewer: { login: "mallory", role: "admin" },
   apps,
   shared_bots: [],
+  default_app: null,
   ...extra,
 });
 

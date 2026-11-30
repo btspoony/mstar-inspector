@@ -22,7 +22,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
-import { canCreateAppFor, loadUsableBots } from "./AppsPage";
+import { canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMultiplier, usageCeilingCell } from "./credits";
 import type { UsableBotRow, UsableBotsPayload } from "./data";
 import { PageNotice } from "./PageNotice";
@@ -34,7 +34,8 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
   const { locale } = boot;
   const base = apiBase();
   const [state, setState] = useState<BotsReadState>({ kind: "loading" });
-  const canCreate = canCreateAppFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
+  // Bot creation is role-gated: Free managers may create one to mount.
+  const canCreate = canManageWorkspaceFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
   const load = useCallback(async (): Promise<void> => {
     setState({ kind: "loading" });
     try {

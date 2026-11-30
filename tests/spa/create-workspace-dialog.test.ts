@@ -15,7 +15,7 @@ const boot: SpaBoot = {
   deploymentMode: "saas",
   canCreateWorkspace: true,
   createWorkspaceBlockedReason: null,
-  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
 type Post = { url: string; method: string; body: string };

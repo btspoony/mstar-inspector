@@ -318,6 +318,7 @@ export const zhCN: Dictionary = {
       appLabel: "应用",
       sharedScopeComing: "跨应用共享仓库范围已在计划中；目前每个应用各自命名自己的仓库。",
       noApps: "本工作区还没有应用",
+      workspaceUnknown: "此页面无法确定工作区的方案。请从工作区切换器进入该工作区后重试。",
       goToApps: "跳转到应用页面",
       loadingInstallations: "正在检查安装…",
       loadInstallationsFailed: "无法读取该应用的安装信息。",
@@ -339,6 +340,9 @@ export const zhCN: Dictionary = {
       claimedElsewhere: "已被其他工作区占用",
       degraded: "部分安装无法读取 — 此列表可能不完整。",
       duplicates: "以下仓库已存在：{names}",
+      platformFixed: "此工作区的仓库通过平台应用进行评审。",
+      platformInstallRequired: "此工作区通过平台应用进行评审，请先安装平台应用后继续。",
+      platformUnavailable: "平台应用尚未就绪，请稍后重试或联系运营方。",
       confirm: "添加",
     },
     filterEmptyAvailable: "还没有可审查的仓库。",
@@ -562,11 +566,22 @@ export const zhCN: Dictionary = {
     metricReviewOff: "审查关闭",
     metricRejected24h: "24h 拒收",
     createUnavailable: {
+      plan: "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       role: "只有工作区所有者或管理员可以在此创建 App。",
       workspace: "请先进入某个工作区 — 此部署有多个工作区，App 需要归属其中一个。",
     },
     emptyTitle: "还没有 App",
     emptyDescription: "使用「创建 GitHub App」连接第一个。",
+    defaultApp: {
+      planFixed: "Free 方案的默认应用固定为平台应用。",
+      notVisible: "该应用在此工作区不可用。",
+      officialNotShared: "平台应用必须是官方工作区拥有并共享的应用。",
+      officialDisabled: "此应用是平台应用的来源，但当前已停用。请先启用，再将其设为默认应用。",
+      invalid: "请选择要默认使用的应用。",
+      label: "新建仓库时默认使用的应用。",
+      saved: "已保存。",
+      saveFailed: "无法保存默认应用，请重试。",
+    },
     appId: "App id {id}",
     by: "创建者 {login}",
     status: {
@@ -920,6 +935,12 @@ export const zhCN: Dictionary = {
     confirmDeleteBody: "这是软删除。App 从列表消失；审查失败关闭。",
     confirmDeleteButton: "删除应用",
     deleteSuccess: "App 已删除，已从应用列表中移除。",
+    deleteRefusedLastApp:
+      "未删除此 App：它是此工作区的最后一个 App，工作区至少保留一个。请先添加或安装另一个 App。",
+    deleteRefusedOfficialDefault:
+      "此 App 是所有 Free 工作区使用的平台 App。请先改选另一个默认 App，再删除它或关闭共享。",
+    disableRefusedOfficialDefault:
+      "此 App 是所有 Free 工作区使用的平台 App。请先改选另一个默认 App，再停用它。",
     providers: {
       title: "模型提供方",
       status: {
@@ -1157,7 +1178,9 @@ export const zhCN: Dictionary = {
         "此部署没有有效的 DASHBOARD_ENCRYPTION_KEY 来存储 App 凭据 — 请让运维配置后再提交。",
       alreadyConnected: "此 GitHub App 已在此部署上连接 — 未做任何更改。",
       appCapReached:
-        "无法连接该 App — 此工作区已有 {limit} 个 App，达到其套餐上限，因此没有存储任何内容。请先移除一个 App，或将工作区迁移到额度更高的套餐，然后重新开始。",
+        "此工作区的应用数量已达上限（{limit} 个），请删除一个应用或联系运营方调整上限。",
+      appPlanRefuses:
+        "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       dbRejected: "无法存储该 App — 控制台数据库拒绝了写入。你可以重新提交。",
       dbUnbound: "控制台存储未配置 — 无法存储该 App。",
       workspaceFloorUnreadable:
@@ -1228,6 +1251,16 @@ export const zhCN: Dictionary = {
       concurrencyCurrent: "下一次审查生效值：{value}。",
       concurrencyUnreadable:
         "无法读取已存储的系统并发数，因此每个工作区都在逐个运行审查。输入范围内的值可保存为新的并发数，重新读取会重新检查该行。",
+      proAppLimitTitle: "Pro 套餐 App 上限",
+      proAppLimitDescription: "Pro 套餐的工作区最多可以拥有多少个 App。修改保存在此处，无需部署即可生效。",
+      proAppLimitLabel: "Pro 套餐 App 数",
+      proAppLimitRange: "允许范围：{min}–{max} 个 App。超出范围的值会被拒绝。",
+      proAppLimitSave: "保存",
+      proAppLimitSaved: "已保存。",
+      proAppLimitFailed: "修改 Pro 套餐 App 上限失败。",
+      proAppLimitCurrent: "对新 App 生效的上限：{value}。",
+      proAppLimitUnreadable:
+        "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       checkTitle: "检查预算",
       checkDescription:
         "审查等待其 GitHub Check 的时长：terminalize hook 与唯一一次终态 update。审查不会被这两个上限阻塞。",

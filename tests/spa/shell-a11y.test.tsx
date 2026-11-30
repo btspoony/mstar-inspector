@@ -12,7 +12,7 @@ const boot: SpaBoot = {
   name: "Dana",
   workspaceRef: "ws_acme",
   deploymentMode: "self-hosted",
-  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
 const shell = (pathname: string) =>

@@ -107,6 +107,7 @@ export type AppsPayload = {
   }>;
   shared_bots?: SharedBotRow[];
   shared_apps?: SharedAppCard[];
+  default_app: ResolvedDefaultAppPayload | null;
   pending_installations?: PendingBindRow[];
   month_plan_rp?: number | null;
   quota_error?: boolean;
@@ -2023,6 +2024,10 @@ export function parseApps(data: unknown): AppsPayload | null {
     return null;
   }
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
+  // An explicit `null` is the accepted "no resolved default" value; an absent
+  // or malformed block is a payload this face cannot read.
+  const defaultApp = parseDefaultApp(data.default_app);
+  if (defaultApp === undefined) return null;
   if (data.month_plan_rp === undefined && data.quota_error !== true) return null;
   for (const app of data.apps) {
     if (!isRecord(app)) return null;
@@ -2037,6 +2042,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     : [];
   return {
     ...(data as AppsPayload),
+    default_app: defaultApp,
     shared_bots: parseSharedBots(data.shared_bots),
     shared_apps: Array.isArray(data.shared_apps) ? data.shared_apps.filter(isSharedAppCard) : [],
     pending_installations: pending,
@@ -2063,6 +2069,41 @@ export type RepositoryAppOption = {
   name: string;
   slug: string | null;
 };
+/**
+ * The resolved default App and the platform App beside it — the one
+ * `default_app` block both Apps routes answer. `platform_app` is NULL exactly
+ * when no platform App is resolvable for this deployment; `installed` means
+ * the workspace can use it.
+ */
+export type ResolvedDefaultAppPayload = {
+  bot_id: string | null;
+  github_app_id: number | null;
+  platform_app: { slug: string | null; installed: boolean } | null;
+};
+/**
+ * The `default_app` block, all-or-nothing like every other payload field:
+ * `null` is the accepted "nothing resolved" value, `undefined` means the value
+ * is present but unreadable. One parser for the read payload and the write's
+ * re-resolved answer.
+ */
+export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | null | undefined {
+  if (value === null) return null;
+  if (!isRecord(value)) return undefined;
+  if (value.bot_id !== null && typeof value.bot_id !== "string") return undefined;
+  if (value.github_app_id !== null && typeof value.github_app_id !== "number") return undefined;
+  const platform = value.platform_app;
+  if (platform === null) {
+    return { bot_id: value.bot_id, github_app_id: value.github_app_id, platform_app: null };
+  }
+  if (!isRecord(platform)) return undefined;
+  if (platform.slug !== null && typeof platform.slug !== "string") return undefined;
+  if (typeof platform.installed !== "boolean") return undefined;
+  return {
+    bot_id: value.bot_id,
+    github_app_id: value.github_app_id,
+    platform_app: { slug: platform.slug, installed: platform.installed },
+  };
+}
 /** One repository an installation grants — the dialog's multi-select option. */
 export type InstallationRepositoryOption = { repo_id: number; owner: string; name: string };
 /**
@@ -2153,9 +2194,12 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
  * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
  */
-export function parseTargetCreate(
-  body: string,
-): { created: CreatedTarget[]; duplicates: InstallationRepositoryOption[] } | null {
+export function parseTargetCreate(body: string): {
+  created: CreatedTarget[];
+  duplicates: InstallationRepositoryOption[];
+  refused: InstallationRepositoryOption[];
+  error: string | null;
+} | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
@@ -2177,16 +2221,23 @@ export function parseTargetCreate(
     }
     created.push({ target_id, repo_id, repo_owner, repo_name });
   }
-  const duplicates: InstallationRepositoryOption[] = [];
-  if (Array.isArray(parsed.duplicates)) {
-    for (const value of parsed.duplicates) {
-      if (!isRecord(value)) continue;
-      const { repo_id, owner, name } = value;
+  const parseRows = (value: unknown): InstallationRepositoryOption[] => {
+    const rows: InstallationRepositoryOption[] = [];
+    if (!Array.isArray(value)) return rows;
+    for (const entry of value) {
+      if (!isRecord(entry)) continue;
+      const { repo_id, owner, name } = entry;
       if (typeof repo_id !== "number" || typeof owner !== "string" || typeof name !== "string") continue;
-      duplicates.push({ repo_id, owner, name });
+      rows.push({ repo_id, owner, name });
     }
-  }
-  return { created, duplicates };
+    return rows;
+  };
+  return {
+    created,
+    duplicates: parseRows(parsed.duplicates),
+    refused: parseRows(parsed.refused),
+    error: typeof parsed.error === "string" ? parsed.error : null,
+  };
 }
 /**
  * `POST /api/workspaces` 201 body — the new workspace's ref plus the page the

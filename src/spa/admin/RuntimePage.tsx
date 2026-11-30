@@ -28,6 +28,7 @@ import {
   setCommentClaimSettings,
   setLostReplySettleMs,
   setMaintenance,
+  setProAppLimit,
   setRecheckAssignmentMaxBytes,
   setSeatSettings,
   setSystemConcurrency,
@@ -39,6 +40,7 @@ import {
   type DurationPercentiles,
   type LostReplySettleConfig,
   type MaintenanceConfig,
+  type ProAppLimitConfig,
   type QueueBacklog,
   type RecheckAssignmentConfig,
   type ReviewsRunningAnswer,
@@ -382,6 +384,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [seatLinesDraft, setSeatLinesDraft] = useState<string | null>(null);
   const [seatSeatsDraft, setSeatSeatsDraft] = useState<string | null>(null);
   const [lostReplyDraft, setLostReplyDraft] = useState<string | null>(null);
+  const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
   const [attemptCapConfirming, setAttemptCapConfirming] = useState(false);
   const [attemptCapSaveUnknown, setAttemptCapSaveUnknown] = useState(false);
@@ -398,6 +401,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const recheckAssignmentSignal = useSaveSignal();
   const seatSettingsSignal = useSaveSignal();
   const lostReplySignal = useSaveSignal();
+  const proLimitSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
   const maintenanceSignal = useSaveSignal();
   const [notice, setNotice] = useState<{
@@ -412,6 +416,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "recheckAssignment"
       | "seatSettings"
       | "lostReplySettle"
+      | "proAppLimit"
       | "attemptCap"
       | "maintenance";
   } | null>(null);
@@ -717,6 +722,42 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveProAppLimit(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: ProAppLimitConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, proLimitDraft)) return;
+    const value = Number((proLimitDraft ?? String(stored.value)).trim());
+    setBusy(true);
+    setNotice(null);
+    proLimitSignal.start();
+    try {
+      const saved = await setProAppLimit(value);
+      update((data) => ({ ...data, proAppLimit: { ...stored, value: saved, degraded: false } }));
+      setProLimitDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.proAppLimitSaved"),
+        source: "proAppLimit",
+      });
+      proLimitSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.proAppLimitFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "proAppLimit",
+      });
+      proLimitSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function confirmAttemptCap(echo: number | null): Promise<boolean> {
     const fresh = await readRuntime().catch(() => null);
     if (!fresh?.attemptCap) return false;
@@ -841,6 +882,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const seatSettings = data.seatSettings;
           const attemptCap = data.attemptCap;
           const lostReplySettle = data.lostReplySettle;
+          const proAppLimit = data.proAppLimit;
           const routeWorkflow = data.routeWorkflow;
           const drops = data.admissionDrops24h;
           const queue = data.queue;
@@ -1006,6 +1048,71 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 )}
               </CardContent>
             </SectionCard>
+            {proAppLimit === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.proAppLimitTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.proAppLimitDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-pro-app-limit="range">
+                  {t(locale, "admin.runtime.proAppLimitRange", {
+                    min: proAppLimit.min,
+                    max: proAppLimit.max,
+                  })}
+                </p>
+                {notice?.source === "proAppLimit" ? (
+                  <CardOutcome notice={notice} status={proLimitSignal.status} />
+                ) : null}
+                {proAppLimit.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.proAppLimitUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveProAppLimit(event, proAppLimit)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="pro-app-limit">
+                      {t(locale, "admin.runtime.proAppLimitLabel")}
+                    </label>
+                    <Input
+                      id="pro-app-limit"
+                      type="number"
+                      min={proAppLimit.min}
+                      max={proAppLimit.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      value={proLimitDraft ?? (proAppLimit.degraded ? "" : String(proAppLimit.value))}
+                      onChange={(event) => setProLimitDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={proLimitSignal.status === "idle" ? undefined : proLimitSignal.status}
+                  >
+                    {t(locale, "admin.runtime.proAppLimitSave")}
+                  </Button>
+                  <SaveInFlight show={proLimitSignal.status === "loading"} locale={locale} />
+                  {proAppLimit.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {proAppLimit.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-pro-app-limit="current">
+                    {t(locale, "admin.runtime.proAppLimitCurrent", { value: proAppLimit.value })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
             {attemptCap === null ? null : (
             <SectionCard tier="secondary">
               <CardHeader>

@@ -16,7 +16,7 @@ const boot: SpaBoot = {
   name: "Dana",
   workspaceRef: "ws_acme",
   deploymentMode: "self-hosted",
-  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
 const PATH = "/dashboard/ws_acme/settings";
@@ -382,7 +382,7 @@ describe("workspace name card", () => {
       ...boot,
       memberships: [
         ...(boot.memberships ?? []),
-        { id: "ws_beta", slug: "beta", name: "Beta", role: "owner", plan: "Free" },
+        { id: "ws_beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
       ],
     };
     try {

@@ -350,6 +350,8 @@ export const en = {
       sharedScopeComing:
         "A repository scope shared across several Apps is planned; today each App names its own repositories.",
       noApps: "This workspace has no application yet.",
+      workspaceUnknown:
+        "This page cannot determine the workspace's plan. Open the workspace from the switcher, then add the repository again.",
       goToApps: "Go to the applications page",
       loadingInstallations: "Checking installations…",
       loadInstallationsFailed: "Could not read this App's installations.",
@@ -371,6 +373,10 @@ export const en = {
       claimedElsewhere: "Taken by another workspace",
       degraded: "Some installations could not be read — this list may be incomplete.",
       duplicates: "Already added: {names}",
+      platformFixed: "Repositories in this workspace are reviewed through the platform App.",
+      platformInstallRequired: "This workspace reviews through the platform App. Install it to continue.",
+      platformUnavailable:
+        "The platform App is not available yet. Please try again later or contact the operator.",
       confirm: "Add",
     },
     filterEmptyAvailable: "No repository is available yet.",
@@ -597,11 +603,24 @@ export const en = {
     metricReviewOff: "Review off",
     metricRejected24h: "24h rejected",
     createUnavailable: {
+      plan: "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       role: "Only a workspace owner or admin can create an App here.",
       workspace: "Open a workspace first — this deployment has more than one, so an App needs to know which it belongs to.",
     },
     emptyTitle: "No Apps yet",
     emptyDescription: "Create GitHub App connects your first one.",
+    defaultApp: {
+      planFixed: "On the Free plan the default App is always the platform App.",
+      notVisible: "That App is not available in this workspace.",
+      officialNotShared:
+        "The platform App must be an App the official workspace owns and shares.",
+      officialDisabled:
+        "This App is the platform App's source but it is disabled. Enable it before choosing it as the default.",
+      invalid: "Choose an App to use by default.",
+      label: "Default App for new repositories.",
+      saved: "Saved.",
+      saveFailed: "Could not save the default App. Try again.",
+    },
     appId: "App id {id}",
     by: "by {login}",
     status: {
@@ -982,6 +1001,12 @@ export const en = {
     confirmDeleteBody: "This is a soft-delete. The App disappears from the list; reviews fail closed.",
     confirmDeleteButton: "Delete App",
     deleteSuccess: "App deleted. It has been removed from the Apps list.",
+    deleteRefusedLastApp:
+      "This App was not deleted. It is the workspace's last App, and a workspace always keeps one. Add or install another App first.",
+    deleteRefusedOfficialDefault:
+      "This App is the platform App every Free workspace reviews through. Choose another default App before deleting it or turning sharing off.",
+    disableRefusedOfficialDefault:
+      "This App is the platform App every Free workspace reviews through. Choose another default App before disabling it.",
     providers: {
       title: "Providers",
       status: {
@@ -1244,7 +1269,9 @@ export const en = {
         "This deployment has no valid DASHBOARD_ENCRYPTION_KEY to store App credentials with — ask the operator to configure it, then resubmit.",
       alreadyConnected: "This GitHub App is already connected on this deployment — no changes were made.",
       appCapReached:
-        "This App was not connected — this workspace already owns {limit} Apps, which is its plan's limit, so nothing was stored. Remove an App, or move the workspace to a plan with a higher allowance, then start again.",
+        "This workspace has reached its App limit ({limit}). Delete an App or ask the operator to raise the limit.",
+      appPlanRefuses:
+        "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       dbRejected: "The App could not be stored — the dashboard database rejected the write. You can resubmit.",
       dbUnbound: "Dashboard storage is not configured — the App could not be stored.",
       workspaceFloorUnreadable:
@@ -1320,6 +1347,17 @@ export const en = {
       concurrencyCurrent: "Effective on the next review: {value}.",
       concurrencyUnreadable:
         "The stored system concurrency could not be read, so every workspace is running one review at a time. Entering a value in range saves a new one, and retrying the read re-checks the stored row.",
+      proAppLimitTitle: "Pro App cap",
+      proAppLimitDescription:
+        "How many Apps a workspace on the Pro plan may own. A change is stored here and applies without a deploy.",
+      proAppLimitLabel: "Apps on Pro",
+      proAppLimitRange: "Accepted range: {min}–{max} Apps. A value outside it is refused.",
+      proAppLimitSave: "Save",
+      proAppLimitSaved: "Saved.",
+      proAppLimitFailed: "Could not change the Pro App cap.",
+      proAppLimitCurrent: "Effective for new Apps: {value}.",
+      proAppLimitUnreadable:
+        "The stored Pro App cap could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       checkTitle: "Check budgets",
       checkDescription:
         "How long the review waits on its GitHub Check: the terminalize hook and the single terminal update. The review is never blocked past these bounds.",

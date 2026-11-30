@@ -195,6 +195,7 @@ describe("create (one repository, one workspace)", () => {
       repoOwner: "acme",
       repoName: "widgets",
       createdBy: "octocat",
+      mode: "self-hosted",
     });
     expect(result.outcome).toBe("created");
     if (result.outcome !== "created") throw new Error("unreachable");
@@ -221,10 +222,124 @@ describe("create (one repository, one workspace)", () => {
       repoOwner: "acme",
       repoName: "widgets",
       createdBy: "octocat",
+      mode: "self-hosted" as const,
     };
 
     expect((await store.create(input)).outcome).toBe("created");
     expect(await store.create(input)).toEqual({ outcome: "duplicate" });
+    expect(targetCount(db)).toBe(1);
+  });
+
+  test("a free plan with no platform App refuses as unavailable, and a duplicate stays a duplicate", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-refuse");
+    const store = createTargetsStore(db);
+    const input = {
+      workspaceId: WS,
+      botId: "bot-refuse",
+      repoId: 9600,
+      repoOwner: "acme",
+      repoName: "widgets",
+      createdBy: "octocat",
+    };
+
+    expect(await store.create({ ...input, mode: "saas" })).toEqual({ outcome: "platform_app_unavailable" });
+    expect(targetCount(db)).toBe(0);
+
+    expect((await store.create({ ...input, mode: "self-hosted" })).outcome).toBe("created");
+    // The gate fails again here, but the row already exists: the classifier
+    // reports the duplicate, not the plan refusal.
+    expect(await store.create({ ...input, mode: "saas" })).toEqual({ outcome: "duplicate" });
+  });
+
+  test("a free request must be the platform App AND still visible here", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // Raw rows, not seedBot: the split-pair helper maps every unowned App to
+    // the default workspace, which would make this one visible here.
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, github_slug, name, private_key_enc, webhook_secret_enc,
+            created_by, status, scope, shared_at, created_at, updated_at)
+         VALUES ('app-platform-7', 77, 'platform', 'platform', 'enc', 'enc',
+                 'acme', 'active', 'shared', datetime('now'), datetime('now'), datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES ('app-platform-7', ?)")
+      .run(OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', ?, datetime('now'), 'fixture')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(OTHER_WS);
+    db.raw
+      .prepare("UPDATE workspaces SET default_app_id = 'app-platform-7' WHERE id = ?")
+      .run(OTHER_WS);
+    seedBot(db, "app-own", WS);
+    const store = createTargetsStore(db);
+    const base = { workspaceId: WS, repoId: 9700, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
+
+    expect(await store.create({ ...base, botId: "app-platform-7", mode: "saas" })).toEqual({
+      outcome: "platform_app_not_installed",
+    });
+    // Same precedence as the pre-check: an unusable platform App names that,
+    // before the "wrong App" answer.
+    expect(await store.create({ ...base, repoId: 9702, botId: "app-own", mode: "saas" })).toEqual({
+      outcome: "platform_app_not_installed",
+    });
+    expect(targetCount(db)).toBe(0);
+
+    db.raw
+      .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
+      .run("app-platform-7", WS);
+    expect((await store.create({ ...base, botId: "app-platform-7", mode: "saas" })).outcome).toBe("created");
+
+    expect(await store.create({ ...base, repoId: 9701, botId: "app-own", mode: "saas" })).toEqual({
+      outcome: "platform_app_required",
+    });
+  });
+
+  test("a disabled platform App is unavailable, even when installed here", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "app-own", WS);
+    db.raw
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, github_slug, name, private_key_enc, webhook_secret_enc,
+            created_by, status, scope, shared_at, created_at, updated_at)
+         VALUES ('app-platform-8', 78, 'platform', 'platform', 'enc', 'enc',
+                 'acme', 'active', 'shared', datetime('now'), datetime('now'), datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES ('app-platform-8', ?)")
+      .run(OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', ?, datetime('now'), 'fixture')`,
+      )
+      .run(OTHER_WS);
+    db.raw
+      .prepare("UPDATE workspaces SET default_app_id = 'app-platform-8' WHERE id = ?")
+      .run(OTHER_WS);
+    db.raw
+      .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
+      .run("app-platform-8", WS);
+    const store = createTargetsStore(db);
+    const base = { workspaceId: WS, repoId: 9800, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
+
+    expect((await store.create({ ...base, botId: "app-platform-8", mode: "saas" })).outcome).toBe("created");
+
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-platform-8'").run();
+    expect(await store.create({ ...base, repoId: 9801, botId: "app-platform-8", mode: "saas" })).toEqual({
+      outcome: "platform_app_unavailable",
+    });
     expect(targetCount(db)).toBe(1);
   });
 
@@ -242,6 +357,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).toEqual({ outcome: "duplicate" });
     expect(targetCount(db)).toBe(1);
@@ -277,6 +393,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).toEqual({ outcome: "duplicate" });
     expect(
@@ -287,6 +404,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "old",
         createdBy: "octocat",
+        mode: "self-hosted",
       })).outcome,
     ).toBe("created");
   });
@@ -296,7 +414,7 @@ describe("create (one repository, one workspace)", () => {
     seedBot(db, "bot-1");
     seedBot(db, "bot-2");
     const store = createTargetsStore(db);
-    const input = { workspaceId: WS, repoId: 9410, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
+    const input = { workspaceId: WS, repoId: 9410, repoOwner: "acme", repoName: "widgets", createdBy: "octocat", mode: "self-hosted" as const };
 
     expect((await store.create({ ...input, botId: "bot-1" })).outcome).toBe("created");
     expect((await store.create({ ...input, botId: "bot-2" })).outcome).toBe("created");
@@ -316,6 +434,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: "acme",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).rejects.toThrow(/repo id/);
     await expect(
@@ -326,6 +445,7 @@ describe("create (one repository, one workspace)", () => {
         repoOwner: " ",
         repoName: "widgets",
         createdBy: "octocat",
+        mode: "self-hosted",
       }),
     ).rejects.toThrow(/owner and name/);
     expect(targetCount(db)).toBe(0);
@@ -428,6 +548,7 @@ describe("resolveByRepo (webhook resolution)", () => {
           repoOwner: "ACME",
           repoName: "WIDGETS",
           createdBy: "octocat",
+          mode: "self-hosted",
         })
       ).outcome,
     ).toBe("duplicate");

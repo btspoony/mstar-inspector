@@ -145,6 +145,16 @@ export type LostReplySettleConfig = {
   degraded: boolean;
 };
 /**
+ * The Pro plan's App cap as the operator API reports it: how many Apps a
+ * workspace on Pro may own.
+ */
+export type ProAppLimitConfig = {
+  value: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
+/**
  * The small-diff seat rule as the operator API reports it: a diff at or under
  * `smallDiffMaxLines` changed lines fans out to `smallDiffSeats` seats instead
  * of the level's own count.
@@ -219,6 +229,7 @@ export type RuntimeConfig = {
   min: number;
   max: number;
   degraded: boolean;
+  proAppLimit: ProAppLimitConfig | null;
   checkBudgets: CheckBudgetConfig | null;
   commentClaim: CommentClaimConfig | null;
   sweep: SweepConfig | null;
@@ -266,6 +277,17 @@ function parseSweep(row: Json): SweepConfig | null {
     throw new Error("admin API: runtime sweep invalid is not a list of sweep fields");
   }
   return { values, limits, degraded: bool(group, "degraded"), invalid: invalid as SweepField[] };
+}
+function parseProAppLimit(row: Json): ProAppLimitConfig | null {
+  const raw = row.proAppLimit;
+  if (raw === undefined) return null;
+  const limit = map(raw, "runtime proAppLimit");
+  return {
+    value: num(limit, "value"),
+    min: num(limit, "min"),
+    max: num(limit, "max"),
+    degraded: bool(limit, "degraded"),
+  };
 }
 function parseCheckBudgets(row: Json): CheckBudgetConfig | null {
   const raw = row.checkBudgets;
@@ -448,6 +470,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     min: num(body, "min"),
     max: num(body, "max"),
     degraded: bool(body, "degraded"),
+    proAppLimit: parseProAppLimit(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
     sweep: parseSweep(body),
@@ -578,6 +601,18 @@ function storedConcurrency(answer: unknown): number | null {
  */
 export async function setSystemConcurrency(concurrency: number): Promise<number> {
   return storedConcurrency(await write("PATCH", "/runtime", { concurrency })) ?? concurrency;
+}
+/**
+ * Save the Pro App cap, answering the value the server stored. A 2xx whose body
+ * is unreadable still landed the write, so the accepted request value stands in
+ * for the missing echo — the same rule as `setSystemConcurrency`.
+ */
+export async function setProAppLimit(value: number): Promise<number> {
+  const answer = await write("PATCH", "/runtime", { proAppLimit: value });
+  if (typeof answer === "object" && answer !== null && "proAppLimit" in answer) {
+    return typeof answer.proAppLimit === "number" ? answer.proAppLimit : value;
+  }
+  return value;
 }
 /**
  * Save both Check budgets, answering the pair the server stored. The range

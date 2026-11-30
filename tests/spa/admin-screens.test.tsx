@@ -682,6 +682,47 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
+  const PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
+
+  test("the Pro App cap field shows the stored value and one save fires exactly one PATCH", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH" ? json({ proAppLimit: 8 }) : json({ ...RUNTIME, proAppLimit: PRO_APP_LIMIT }),
+    );
+    const input = surface.container.querySelector("#pro-app-limit") as unknown as HTMLInputElement;
+    expect(input.value).toBe("5");
+    expect(surface.text()).toContain("Effective for new Apps: 5.");
+
+    await surface.type("#pro-app-limit", "8");
+    await surface.click(
+      surface.container.querySelector("#pro-app-limit")!.closest("form")!.querySelector('button[type="submit"]'),
+    );
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      { url: "/_internal_admin/api/runtime", method: "PATCH", body: { proAppLimit: 8 } },
+    ]);
+    expect(surface.text()).toContain("Saved.");
+    expect(surface.text()).toContain("Effective for new Apps: 8.");
+    await surface.close();
+  });
+
+  test("a refused Pro App cap shows the server's detail and keeps the stored value", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ error: "pro_app_limit must be an integer in 1..100" }, 400)
+        : json({ ...RUNTIME, proAppLimit: PRO_APP_LIMIT }),
+    );
+    await surface.type("#pro-app-limit", "101");
+    const form = surface.container.querySelector("#pro-app-limit")!.closest("form")!;
+    await act(async () => {
+      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(surface.text()).toContain("Could not change the Pro App cap.");
+    expect(surface.text()).toContain("pro_app_limit must be an integer in 1..100");
+    expect(surface.text()).toContain("Effective for new Apps: 5.");
+    await surface.close();
+  });
+
   test("the runtime page carries no review-depth control", async () => {
     const surface = await runtimeScreen(() =>
       json({

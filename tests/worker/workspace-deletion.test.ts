@@ -235,6 +235,26 @@ describe("POST /dashboard/<ref>/api/workspace/delete", () => {
     expect(inviteStatuses(db)).toEqual([{ status: "pending" }]);
   });
 
+  test("the official workspace is refused with a named 409 and nothing changes", async () => {
+    const { db } = deletionFixture();
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('platform.official_workspace_id', 'default', ?)",
+      new Date().toISOString(),
+    );
+
+    const res = await request(db, DELETE_PATH, "dana", { method: "POST" });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "official_workspace" });
+    expect(deletedAtOf(db)).toBeNull();
+    expect(
+      count(db, "SELECT COUNT(*) AS n FROM workspace_members WHERE workspace_id = 'default'"),
+    ).toBe(3);
+    expect(inviteStatuses(db)).toEqual([{ status: "pending" }]);
+    expect(subscriptionStatuses(db)).toEqual([]);
+  });
+
   test("a store-level replay is a no-op that reports it changed nothing", async () => {
     const { db } = deletionFixture();
     expect((await request(db, DELETE_PATH, "dana", { method: "POST" })).status).toBe(200);
@@ -242,7 +262,7 @@ describe("POST /dashboard/<ref>/api/workspace/delete", () => {
 
     const replayed = await deleteWorkspace(db, "default", new Date(Date.now() + 60_000).toISOString());
 
-    expect(replayed).toBe(false);
+    expect(replayed).toBe("not_found");
     expect(deletedAtOf(db)).toBe(stampedAt);
     expect(count(db, "SELECT COUNT(*) AS n FROM workspace_members")).toBe(0);
     expect(inviteStatuses(db)).toEqual([{ status: "revoked" }]);

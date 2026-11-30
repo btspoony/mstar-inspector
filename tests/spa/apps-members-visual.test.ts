@@ -43,7 +43,11 @@ const renderAppsPage = (): string =>
         createElement(AppsView, {
           locale: "en",
           state: "ok",
-          payload: { viewer: { login: "mallory", role: "admin" }, apps: [appRow({ installed: true })] },
+          payload: {
+            viewer: { login: "mallory", role: "admin" },
+            default_app: null,
+            apps: [appRow({ installed: true })],
+          },
           canCreate: true,
           unavailableReason: "",
           onRetry: () => {},
@@ -58,7 +62,7 @@ const renderList = (apps: AppsPayload["apps"], pathname = "/dashboard/apps"): st
       renderToStaticMarkup(
         createElement(AppsList, {
           locale: "en",
-          payload: { viewer: { login: "mallory", role: "admin" }, apps },
+          payload: { viewer: { login: "mallory", role: "admin" }, default_app: null, apps },
         }),
       ),
     ),
@@ -368,7 +372,7 @@ describe("empty-state copy (A6)", () => {
       createElement(AppsView, {
         locale: "en",
         state: "ok",
-        payload: { viewer: { login: "mallory", role: "member" }, apps: [] },
+        payload: { viewer: { login: "mallory", role: "member" }, default_app: null, apps: [] },
         canCreate: true,
         unavailableReason: "",
         onRetry: () => {},
@@ -442,7 +446,7 @@ describe("Create action is a boot capability (I-000082)", () => {
       createElement(AppsView, {
         locale: "en",
         state: "ok",
-        payload: { viewer: { login: "mallory", role: "member" }, apps: APPS.slice(0, apps) },
+        payload: { viewer: { login: "mallory", role: "member" }, default_app: null, apps: APPS.slice(0, apps) },
         canCreate,
         unavailableReason,
         onRetry: () => {},
@@ -480,7 +484,11 @@ describe("Apps list → App detail wayfinding (rendered)", () => {
     created_by: "mallory",
     health: { latest: null, rejected24h: 0 },
   };
-  const PAYLOAD = { viewer: { login: "mallory", role: "admin" as const }, apps: [ROW] };
+  const PAYLOAD = {
+    viewer: { login: "mallory", role: "admin" as const },
+    default_app: null,
+    apps: [ROW],
+  };
 
   function renderList(pathname: string): string {
     return withLocation(pathname, () =>
@@ -586,7 +594,9 @@ describe("Apps list metric band (payload-proved facts only)", () => {
             locale: "en",
             state,
             payload:
-              state === "ok" ? { viewer: { login: "mallory", role: "admin" }, apps } : null,
+              state === "ok"
+                ? { viewer: { login: "mallory", role: "admin" }, default_app: null, apps }
+                : null,
             canCreate: true,
             unavailableReason: "",
             onRetry: () => {},
