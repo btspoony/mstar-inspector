@@ -138,7 +138,7 @@ function managerPayload(): SettingsManagePayload {
   };
 }
 
-/** The member installed face: the read-only payload serves the chain and the roster, nothing else. */
+/** The member installed face: the read-only payload serves the chain; `installations` rides it unrendered. */
 function memberPayload(): SettingsReadOnlyPayload {
   return {
     can_manage: false,
@@ -270,7 +270,9 @@ describe("face selection — the served relation is the authority", () => {
       expect(container.querySelector('[data-slot="installed-chain"]')).toBeNull();
     });
     expect(html).toContain("Stored credentials");
-    expect(html).toContain(t("en", "apps.shareAppStop"));
+    // The share block marks the creator face; its control is one stable switch
+    // name in both states — "Stop sharing" is the revoke dialog's action only.
+    expect(html).toContain(t("en", "apps.shareAppSwitch"));
   });
 });
 
@@ -295,10 +297,19 @@ describe("installed face — manager", () => {
     expect(markup).toContain("4803300");
   });
 
-  test("the metric band is 挂载的机器人 / 安装 / 本月已用, spend as a bare figure", () => {
+  test("the metric band is the mounted-bot count and this month's spend — no installation count", async () => {
+    const keys = await withMarkup(markup, (container) =>
+      [...container.querySelectorAll('[data-slot="metric-key"]')].map((node) => node.textContent),
+    );
+    // The payload's one installation belongs to THIS workspace, but the count
+    // it fed totalled every workspace's installs — another face's fact.
+    expect(keys).toEqual([
+      t("en", "appDetail.installed.metricMounted"),
+      t("en", "appDetail.installed.metricSpend"),
+    ]);
     expect(markup).toContain("Mounted bots");
-    expect(markup).toContain("Installations");
     expect(markup).toContain("Used this month");
+    expect(markup).not.toContain(t("en", "settings.installations"));
     // 620 + 45 + 5 RP at 500 RP/Credit: the archived row's past spend is still
     // this month's spend (archiving stops selection, not accounting).
     expect(markup).toContain("1.34 Credits");
@@ -348,22 +359,31 @@ describe("installed face — manager", () => {
     expect(removed).toContain(t("en", "settings.installRemoved"));
   });
 
-  test("the roster says which workspace took an installation; an unclaimed one stays live", async () => {
-    const shared = renderFace({
+  test("no installation table renders, even when an installation names another workspace's claim", async () => {
+    // The removed table's rows named each installation's account, last sync and
+    // the OTHER workspace that claimed it — facts this mount does not own. The
+    // creator face keeps the same table on its Installed tab.
+    const foreignClaim = renderFace({
       ...managerPayload(),
       installations: [
         { installation_id: 88123456, account_login: "btspoony", seen_at: "2026-11-27 08:14", bound_workspace_name: "Acme" },
         { installation_id: 88123457, account_login: "other-org", seen_at: "2026-11-27 08:15", bound_workspace_name: null },
       ],
     });
-    const rows = await withMarkup(shared, (container) =>
-      [...container.querySelectorAll("tbody tr")].map((row) => (row.textContent ?? "").trim()),
-    );
-    expect(rows.some((row) => row.includes(t("en", "settings.claimBoundTo", { workspace: "Acme" })))).toBe(true);
-    // The claimer is named, so a workspace name the owner does not recognise is
-    // the "taken by another workspace" fact.
-    expect(t("en", "settings.claimBoundTo", { workspace: "Acme" })).toContain("Acme");
-    expect(rows.some((row) => row.includes(t("en", "settings.installationsLive")))).toBe(true);
+    await withMarkup(foreignClaim, (container) => {
+      expect(container.querySelector("table")).toBeNull();
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(0);
+      for (const absent of [
+        t("en", "settings.installations"),
+        t("en", "settings.installationsAccount"),
+        t("en", "settings.claimBoundTo", { workspace: "Acme" }),
+        t("en", "settings.installationsLive"),
+      ]) {
+        expect(container.textContent?.includes(absent), absent).toBe(false);
+      }
+      // The bind block still carries the claim state that matters here.
+      expect(container.textContent).toContain(t("en", "settings.installBoundAccount", { account: "btspoony" }));
+    });
   });
 
   test("a manager gets the copyable setup URL; every other face does not", () => {
@@ -660,8 +680,12 @@ describe("installed face — member", () => {
     });
   });
 
-  test("the member still reads the bound installation roster", () => {
-    expect(markup).toContain("btspoony");
+  test("the member reads the same chain rows and no installation roster", async () => {
+    expect(markup).toContain("Studio Reviewer");
+    await withMarkup(markup, (container) => {
+      expect(container.querySelector("table")).toBeNull();
+      expect(container.querySelector('[data-slot="installed-chain"]')).not.toBeNull();
+    });
   });
 
   test("an empty chain with mountable bots available still gives the member no add affordance", async () => {

@@ -225,7 +225,6 @@ export const zhCN: Dictionary = {
     documentPage: "应用",
     installed: {
       metricMounted: "已挂载的机器人",
-      metricInstallations: "安装",
       metricSpend: "本月已用",
       chainTitle: "挂载的机器人",
       addBot: "添加机器人",
@@ -555,7 +554,6 @@ export const zhCN: Dictionary = {
     shareAppStateOff: "未共享",
     shareAppStop: "停止共享",
     shareAppSwitch: "共享此应用",
-    shareAppConfirm: "将此应用共享给所有工作区？任何工作区都可以安装它。",
     shareAppConfirmOff: "停止共享此应用？所有其他工作区都将无法使用它。",
     shareAppSaved: "此应用现已共享给所有工作区。",
     unshareAppSaved: "此应用已停止共享。",
@@ -1523,6 +1521,7 @@ export const zhCN: Dictionary = {
       officialCurrent: "当前：",
       officialNone: "未指定",
       officialSelectLabel: "工作区",
+      officialSelectPlaceholder: "选择一个工作区",
       officialSelectAria: "官方工作区",
       officialSave: "保存",
       officialClear: "清除",
