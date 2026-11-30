@@ -2965,6 +2965,7 @@ export type DefaultAppOutcome =
   | { outcome: "app_not_visible" }
   | { outcome: "official_app_not_shared" }
   | { outcome: "official_app_not_owned" }
+  | { outcome: "official_app_disabled" }
   | { outcome: "app_row_missing_after_write" }
   | { outcome: "workspace_not_found" };
 
@@ -3026,15 +3027,17 @@ const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
 /**
  * Everything the write decides on, in one statement: workspace liveness (no
  * row = gone), the plan gate, visible-set membership, and the official
- * workspace's two requirements — the App is `shared` AND owned by that
- * workspace (an installed-only App can never become the platform App). The
- * same statement classifies a zero-change result inside the batch.
+ * workspace's requirements — the App is `shared`, owned by that workspace (an
+ * installed-only App can never become the platform App) and `active`, each a
+ * separate fact so the refusal names the one the operator must fix. The same
+ * statement classifies a zero-change result inside the batch.
  */
 const DEFAULT_APP_WRITE_FACTS_SQL = `
   SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
          EXISTS (SELECT 1 FROM github_apps a
-                  WHERE a.id = ?2 AND a.deleted_at IS NULL
-                    AND a.scope = 'shared' AND a.status = 'active') AS app_shared,
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared,
+         EXISTS (SELECT 1 FROM github_apps a
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.status = 'active') AS app_active,
          EXISTS (SELECT 1 FROM app_workspaces ao
                   WHERE ao.app_id = ?2 AND ao.workspace_id = w.id) AS app_owned,
          ${visibleAppConditionSql("?2")} AS visible,
@@ -3231,7 +3234,14 @@ export async function setDefaultApp(
 ): Promise<DefaultAppOutcome> {
   const { workspaceId, appId, mode } = input;
   const selfHosted = mode === "self-hosted" ? 1 : 0;
-  type WriteFacts = { official: number; app_shared: number; app_owned: number; visible: number; plan_open: number };
+  type WriteFacts = {
+    official: number;
+    app_shared: number;
+    app_active: number;
+    app_owned: number;
+    visible: number;
+    plan_open: number;
+  };
   const factsStatement = () =>
     db.prepare(DEFAULT_APP_WRITE_FACTS_SQL).bind(workspaceId, appId, selfHosted);
 
@@ -3241,6 +3251,7 @@ export async function setDefaultApp(
   if (facts.visible !== 1) return { outcome: "app_not_visible" };
   if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
   if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
+  if (facts.official === 1 && facts.app_active !== 1) return { outcome: "official_app_disabled" };
 
   const [write, payload, platform, trailing] = await db.batch([
     db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
@@ -3271,6 +3282,9 @@ export async function setDefaultApp(
   }
   if (refusal.official === 1 && refusal.app_owned !== 1) {
     return { outcome: "official_app_not_owned" };
+  }
+  if (refusal.official === 1 && refusal.app_active !== 1) {
+    return { outcome: "official_app_disabled" };
   }
   // Every guard the UPDATE states held in the same transaction, so the write
   // must have landed. Reaching here means the statement and this classifier

@@ -1256,7 +1256,7 @@ describe("the default-App write (contract § 7.2)", () => {
     db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-disabled'").run();
 
     expect(await setDefaultApp(db, { workspaceId: "ws-other", appId: "app-disabled", mode: "saas" })).toEqual({
-      outcome: "official_app_not_shared",
+      outcome: "official_app_disabled",
     });
     // The existing platform App is untouched: no silent removal.
     expect(storedDefaultApp(db, "ws-other")).toBe("app-platform");

@@ -614,6 +614,8 @@ export const en = {
       notVisible: "That App is not available in this workspace.",
       officialNotShared:
         "The platform App must be an App the official workspace owns and shares.",
+      officialDisabled:
+        "This App is the platform App's source but it is disabled. Enable it before choosing it as the default.",
       invalid: "Choose an App to use by default.",
       label: "Default App for new repositories.",
       saved: "Saved.",

@@ -314,11 +314,11 @@ describe("official workspace write (contract § 7.2.2)", () => {
     setStoredDefault(db, "acme", "app-acme");
     db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-acme'").run();
 
-    // The pre-read names the App; the batch's official-default guard (which now
-    // requires an active App) then refuses the designation.
+    // The pre-read names the App's state so the refusal tells the operator to
+    // enable it, rather than reporting a generic change under the write.
     await expect(
       setOfficialWorkspace(db, { workspaceId: "acme", actor: "operator", now: NOW }),
-    ).rejects.toMatchObject({ reason: "official_workspace_changed" });
+    ).rejects.toMatchObject({ reason: "official_workspace_default_app_disabled" });
     expect(storedValue(db)).toBeNull();
     expect(scopeOf(db, "app-acme")).toEqual({ scope: "owned", shared_at: null });
     expect(audits(db)).toEqual([]);

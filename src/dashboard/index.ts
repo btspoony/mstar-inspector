@@ -2415,6 +2415,9 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   if (outcome.outcome === "official_app_not_shared" || outcome.outcome === "official_app_not_owned") {
     return keyed400(c, "apps.defaultApp.officialNotShared", undefined, 409);
   }
+  if (outcome.outcome === "official_app_disabled") {
+    return keyed400(c, "apps.defaultApp.officialDisabled", undefined, 409);
+  }
   if (outcome.outcome === "workspace_not_found") {
     return c.json({ error: "workspace not found" }, 404);
   }

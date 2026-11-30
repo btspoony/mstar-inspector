@@ -190,12 +190,14 @@ function resolveRow(
 }
 
 /** Why an official-workspace SET was refused: the target is on Free, holds no
- * live stored default App, holds one it only installs, or changed under the
- * write (the pre-read admitted it, the batch's guard no longer did). */
+ * live stored default App, holds one it only installs, holds a disabled one, or
+ * changed under the write (the pre-read admitted it, the batch's guard no longer
+ * did). */
 export type OfficialWorkspaceRefusal =
   | "official_workspace_requires_paid_plan"
   | "official_workspace_requires_default_app"
   | "official_workspace_default_app_not_owned"
+  | "official_workspace_default_app_disabled"
   | "official_workspace_changed";
 
 /**
@@ -209,6 +211,8 @@ const OFFICIAL_WORKSPACE_REFUSAL_COPY: Record<OfficialWorkspaceRefusal, string> 
     "the workspace has no default App — choose one before designating it",
   official_workspace_default_app_not_owned:
     "the workspace installs its default App but does not own it, so it cannot be shared",
+  official_workspace_default_app_disabled:
+    "the workspace's default App is disabled — enable it before designating the workspace",
   official_workspace_changed:
     "the workspace's plan, default App or liveness changed while it was being designated — check it and try again",
 };
@@ -1610,7 +1614,8 @@ const officialDefaultAppSql = (workspaceRef: string, selfHostedRef: string) => `
  * concurrent gain of a default App cannot rewrite the reason after the fact.
  * Zero changes are then explained by these facts, never by a later read.
  *
- * Precedence: liveness, the plan gate, then the stored App (present? owned?).
+ * Precedence: liveness, the plan gate, then the stored App (present? owned?
+ * active?).
  */
 const OFFICIAL_WORKSPACE_FACTS_SQL = `
   SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
@@ -1621,7 +1626,11 @@ const OFFICIAL_WORKSPACE_FACTS_SQL = `
          EXISTS (SELECT 1 FROM workspaces w
                    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
                    JOIN app_workspaces aw ON aw.app_id = a.id AND aw.workspace_id = w.id
-                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS owned`;
+                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS owned,
+         EXISTS (SELECT 1 FROM workspaces w
+                   JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                                      AND a.status = 'active'
+                  WHERE w.id = ?1 AND w.deleted_at IS NULL) AS active`;
 
 /** Liveness alone, for the post-batch read: it decides only `unknown_workspace`. */
 const OFFICIAL_WORKSPACE_LIVE_SQL = `
@@ -1725,12 +1734,13 @@ export async function setOfficialWorkspace(
   const facts = await db
     .prepare(OFFICIAL_WORKSPACE_FACTS_SQL)
     .bind(id, selfHosted)
-    .first<{ live: number; plan_open: number; has_app: number; owned: number }>();
+    .first<{ live: number; plan_open: number; has_app: number; owned: number; active: number }>();
   let refusal: OfficialWorkspaceRefusal | null = null;
   if (facts !== null && facts.live === 1) {
     if (facts.plan_open !== 1) refusal = "official_workspace_requires_paid_plan";
     else if (facts.has_app !== 1) refusal = "official_workspace_requires_default_app";
     else if (facts.owned !== 1) refusal = "official_workspace_default_app_not_owned";
+    else if (facts.active !== 1) refusal = "official_workspace_default_app_disabled";
   }
   // Refuse before the batch: the reason is the state read above, and a state
   // that improves in between must not rewrite it (nor write anything).
