@@ -8,6 +8,17 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-11-30
+
+### Changed
+
+- **Bun 1.4.5 across CI and the executor image**: every GitHub Actions job moves `bun-version` from `1.4.0` to `1.4.5`, and the sandbox image copies `docker.io/oven/bun:1.4.5-debian` with its digest re-resolved and the in-build `bun --version` assertion moved to match. CI now exercises the runtime the deployed runner actually executes instead of only the previous one.
+
+### Added
+
+- **Installation claim from the GitHub setup URL**: the App manifest now registers `setup_url` at `{origin}/setup/{appId}`, an App-level URL because one GitHub App has one setup URL and every consumer of a shared App is redirected to it. After installing, GitHub returns the installer to a zero-JS confirmation page that names the installation's GitHub account and renders one form per eligible workspace; submitting the form (a signed, single-use intent token) starts the existing OAuth step-up, which still proves the signed-in manager administers the installation account before any binding is written. A single eligible workspace also confirms explicitly, so a navigation link alone can never start a claim. The manual bind for existing shared Apps is unchanged, and an existing owned App needs no claim to review.
+- **App-level claim state and copy**: the App detail reports the installation this workspace claimed, names a claiming workspace only when it is another one, and offers a manager the copyable setup URL. The install hint and the operator note distinguish automatic return from manual claim and state that an App created before the manifest field needs its GitHub App **Setup URL** updated.
+
 ## [1.2.0] - 2026-11-29
 
 ### Added
