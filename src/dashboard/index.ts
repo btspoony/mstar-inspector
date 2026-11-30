@@ -2749,6 +2749,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         can_manage: false,
         workspace_id: member.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         ...chainCapability,
         ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
         ...(target === null ? {} : { target_id: target.id }),
@@ -2796,6 +2797,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         blocked_reason: blockedReason,
         workspace_id: member.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
         targets_many: targetsMany,
         target_id: target === null ? null : target.id,
@@ -2897,6 +2899,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       ...chainCapability,
       workspace_id: member.scope.workspaceId,
       viewer_relation: viewerRelation,
+      ...clientSecretFacts,
       ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
       targets_many: targetsMany,
       ...targetOwned.top,
@@ -3399,6 +3402,25 @@ const appSettingsRoute = async (c: DashboardContext) => {
   // (`app_install_bots`), never from a same-id guess. No mount, or several
   // mounts naming different Apps, means this read cannot know whose credential
   // it would be stating, so it states none.
+  const mountedAppId = await apps.getMountedAppIdForBot(app.id, gate.scope.workspaceId);
+  const appRow = mountedAppId === null ? null : await apps.getAppById(mountedAppId);
+  const facts =
+    appRow === null
+      ? { client_secret_configured: false, client_secret_settable: false }
+      : appClientSecretFacts(appRow, gate.session.login, gate.scope);
+  // The bot face's own `github_app_id` is null by contract, so a settable view
+  // has to name the App its write targets. It is the NUMERIC GitHub App id the
+  // credential route resolves (`POST /api/apps/:appId/client-secret`), never
+  // the local row id that route would not accept — and it is stated ONLY when
+  // settable: nobody else acts on it.
+  const clientSecretFacts = {
+    ...facts,
+    client_secret_github_app_id: facts.client_secret_settable ? appRow!.github_app_id : null,
+  };
+  // The bot face carries no App row: the App comes from the mount record
+  // (`app_install_bots`), never from a same-id guess. No mount, or several
+  // mounts naming different Apps, means this read cannot know whose credential
+  // it would be stating, so it states none.
   try {
     c.header("Cache-Control", "private, no-store");
     const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
@@ -3412,6 +3434,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
         can_edit_chain: false,
         workspace_id: gate.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         ...(target === null ? {} : { target_id: target.id }),
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
@@ -3448,6 +3471,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
         blocked_reason: blockedReason,
         workspace_id: gate.scope.workspaceId,
         viewer_relation: viewerRelation,
+        ...clientSecretFacts,
         targets_many: gate.targets_many,
         target_id: target === null ? null : target.id,
         ...(target === null
@@ -3507,6 +3531,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
     const base = {
       workspace_id: gate.scope.workspaceId,
       viewer_relation: viewerRelation,
+      ...clientSecretFacts,
       can_edit_chain: false,
       targets_many: gate.targets_many,
       app: {

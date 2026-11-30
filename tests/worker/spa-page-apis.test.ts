@@ -279,6 +279,9 @@ describe("GET /dashboard/default/api/apps/:appId/settings", () => {
       "blocked_reason",
       "can_edit_chain",
       "can_manage",
+      "client_secret_configured",
+      "client_secret_github_app_id",
+      "client_secret_settable",
       "viewer_relation",
       "workspace_id",
     ]);
