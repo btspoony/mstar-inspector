@@ -1859,7 +1859,11 @@ and the settings model faces write and read.
    row id (`crypto.randomUUID()`, no DB lookup) and POSTs the App manifest to
    `https://github.com/settings/apps/new` — the manifest's webhook URL is the
    App's OWN route `{origin}/webhook/{workspace_id}/{app_id}`
-   (`src/dashboard/manifest.ts` `buildManifest`). Confirm the requested
+   (`src/dashboard/manifest.ts` `buildManifest`); the same manifest sets the
+   App's **setup URL** to `{origin}/setup/{app_id}` — one URL per App, since
+   every consumer installing a shared App arrives at it — so a fresh install
+   returns to mstar and offers the claim for one of the installer's managed
+   workspaces (§ 2c). Confirm the requested
    permissions on GitHub — `contents: write`, `metadata: read`,
    `pull_requests: write`, `issues: write`, `checks: write` (rationale, the
    Worker-only `contents: write` boundary and the advisory Check semantics:
@@ -1918,6 +1922,38 @@ gh api /apps/<app-name> --jq '.permissions'
 
 A mismatch with the § GitHub App permissions table is the cause; a match means
 the install approval in step 2 is still pending.
+
+### 2c. Existing App: set the setup URL so a fresh install claims itself
+
+An App claims automatically only when its GitHub App settings carry the setup
+URL GitHub redirects to after installation. The manifest sets it for a new App;
+an App registered through an older dashboard or by hand has none, and the Worker
+cannot write it: GitHub's REST API exposes `GET /app` and no `PATCH /app`.
+
+1. Open the App (`/dashboard/{workspace_id}/apps/{github_app_id}?from=installed`)
+   as a workspace manager and copy **GitHub setup URL**. It reads
+   `{origin}/setup/{app_id}` — the App only, because one GitHub App has one
+   setup URL and every consumer installing a shared App arrives at it; the
+   segment is the App's row id, never a GitHub slug or the numeric App id.
+2. In the GitHub App settings (`https://github.com/settings/apps/<app-name>`),
+   under **Post installation**, set **Setup URL** to that value and save. Leave
+   **Redirect on update** off — only a fresh install redirects.
+3. Verify: a new installation returns to a confirmation page showing the
+   installation's GitHub account, where the signed-in manager picks one of
+   their claimable workspaces (one form per candidate, even a single one),
+   confirms, and finishes the GitHub authorize step-up. Nothing is backfilled
+   for installations that already exist.
+
+What an App without the setting keeps, and what it does not:
+
+- A **shared** App keeps the manual path: the 已安装 face (and the settings
+  install block) lists the unbound installations with the claim action, backed
+  by `POST /api/apps/:appId/bind-installation`. That route stays shared-only and
+  unchanged.
+- An **owned** App has no claim action and needs none to review. App creation
+  already writes the owner's install state, so its installations review; only
+  the installation-account record (`bound_workspace_id`) is missing until a
+  claim happens — automatic claim is a convenience there, not a prerequisite.
 
 ### 3. Repoint the webhook + R2 checklist
 

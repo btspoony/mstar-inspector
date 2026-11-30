@@ -1752,7 +1752,7 @@ describe("installation event path", () => {
     ]);
   });
 
-  test("installation.deleted for an installation we never stored → 200 accepted, no row invented", async () => {
+  test("installation.deleted for an installation we never stored → 200 accepted, a tombstone row", async () => {
     const db = createMigratedTestD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
     const { queue, sent } = makeQueue();
@@ -1769,7 +1769,56 @@ describe("installation event path", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(0);
-    expect(installationRows(db)).toHaveLength(0);
+    // The marker is what stops a later claim from binding an installation
+    // GitHub no longer has: no account, and the removal stamp in both places.
+    const rows = db.raw
+      .query("SELECT account_login, seen_at, removed_at, bound_workspace_id FROM github_app_installations")
+      .all() as Array<{
+      account_login: string | null;
+      seen_at: string;
+      removed_at: string | null;
+      bound_workspace_id: string | null;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.account_login).toBeNull();
+    expect(rows[0]!.bound_workspace_id).toBeNull();
+    expect(rows[0]!.removed_at).toBe(rows[0]!.seen_at);
+    expect(rows[0]!.removed_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{3})?$/);
+    // The tombstone does not make the installation visible to any panel.
+    expect(await createReviewBotsStore(db).listInstallations(appRow.id)).toHaveLength(0);
+  });
+
+  test("a delayed installation.created does not revive a tombstoned id", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const post = async (action: string): Promise<Response> => {
+      const body = JSON.stringify({ ...INSTALL_PAYLOAD, action });
+      return postWebhook(
+        "/webhook/default/app-x",
+        body,
+        await sigHeaders("secret-x", body, "installation"),
+        env,
+      );
+    };
+
+    // The removal webhook lands first, then the (delayed) created event.
+    expect((await post("deleted")).status).toBe(200);
+    const beforeCreated = db.raw
+      .query("SELECT removed_at FROM github_app_installations WHERE installation_id = 555")
+      .get() as { removed_at: string | null };
+    expect(beforeCreated.removed_at).not.toBeNull();
+    expect((await post("created")).status).toBe(200);
+
+    const row = db.raw
+      .query("SELECT account_login, removed_at, bound_workspace_id FROM github_app_installations WHERE installation_id = 555")
+      .get() as { account_login: string | null; removed_at: string | null; bound_workspace_id: string | null };
+    // The account login fills in, the removal stamp stands, nothing is bound.
+    expect(row.account_login).toBe("octo-org");
+    expect(row.removed_at).toBe(beforeCreated.removed_at);
+    expect(row.bound_workspace_id).toBeNull();
+    expect(await createReviewBotsStore(db).listInstallations(appRow.id)).toHaveLength(0);
   });
 
   test.each(["suspended", "unsuspended", "added", "removed"])(

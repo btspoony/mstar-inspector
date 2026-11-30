@@ -209,6 +209,62 @@ describe("signed session cookie (session.ts)", () => {
     const session = await readSessionValue(value, SESSION_SECRET);
     expect(session?.login).toBe("octocat");
     expect(session?.name).toBe("The Octocat");
+    expect(session?.kind).toBe("session");
+  });
+
+  test("a LEGACY session (signed before `kind`) is still accepted for its remaining lifetime", async () => {
+    // The cookie already in a browser keeps working instead of forcing a re-login.
+    const now = Math.floor(Date.now() / 1000);
+    const legacy = await signValue(
+      JSON.stringify({ login: "octocat", iat: now - 60, exp: now + 3600 }),
+      SESSION_SECRET,
+    );
+    const session = await readSessionValue(legacy, SESSION_SECRET);
+    expect(session?.login).toBe("octocat");
+    expect(session?.kind).toBeUndefined();
+
+    const withName = await signValue(
+      JSON.stringify({ login: "octocat", name: "The Octocat", iat: now - 60, exp: now + 3600 }),
+      SESSION_SECRET,
+    );
+    expect((await readSessionValue(withName, SESSION_SECRET))?.name).toBe("The Octocat");
+  });
+
+  test("a legacy-shaped token with an extra key, a bad span or a foreign kind is not a session", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const sign = (payload: Record<string, unknown>): Promise<string> =>
+      signValue(JSON.stringify(payload), SESSION_SECRET);
+
+    // An extra field is not the old issuer's shape: a setup intent, bind state or
+    // manifest state all carry keys outside {login, name, iat, exp}.
+    expect(
+      await readSessionValue(
+        await sign({ login: "octocat", iat: now, exp: now + 600, installationId: 1 }),
+        SESSION_SECRET,
+      ),
+    ).toBeNull();
+    expect(
+      await readSessionValue(
+        await sign({ login: "octocat", iat: now, exp: now + 600, kind: "installation-setup-intent" }),
+        SESSION_SECRET,
+      ),
+    ).toBeNull();
+    // A span longer than the cookie's own lifetime is not a session the old
+    // issuer could have minted.
+    expect(
+      await readSessionValue(
+        await sign({ login: "octocat", iat: now - 1, exp: now + 60 * 60 * 24 * 30 }),
+        SESSION_SECRET,
+      ),
+    ).toBeNull();
+    // Missing iat cannot prove a bounded span.
+    expect(await readSessionValue(await sign({ login: "octocat", exp: now + 600 }), SESSION_SECRET)).toBeNull();
+  });
+
+  test("a tagged session is still the only shape a new cookie uses", async () => {
+    const value = await createSessionValue("octocat", null, SESSION_SECRET);
+    const session = await readSessionValue(value, SESSION_SECRET);
+    expect(session?.kind).toBe("session");
   });
 });
 
@@ -3682,7 +3738,10 @@ describe("/dashboard/oauth/callback sign-in", () => {
     const value = cookie.split(";")[0]?.slice(SESSION_COOKIE.length + 1) ?? "";
     const payload = await readSessionValue(value, SESSION_SECRET);
     expect(payload?.login).toBe("octocat");
-    expect(Object.keys(payload ?? {}).sort()).toEqual(["exp", "iat", "login"]);
+    // `kind` is the namespace marker that keeps one cookie type from standing in
+    // for another; the rest of the payload is unchanged.
+    expect(Object.keys(payload ?? {}).sort()).toEqual(["exp", "iat", "kind", "login"]);
+    expect(payload?.kind).toBe("session");
   });
 
   test("missing D1 binding on the post-identity path → 500 fail-closed, no session cookie", async () => {
@@ -4173,7 +4232,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
       string,
       unknown
     >;
-    expect(Object.keys(payload).sort()).toEqual(["exp", "iat", "login"]);
+    expect(Object.keys(payload).sort()).toEqual(["exp", "iat", "kind", "login"]);
     expect(payload.login).toBe("octocat");
   });
 

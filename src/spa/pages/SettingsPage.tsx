@@ -504,6 +504,7 @@ export function AppInstallSection({
   app,
   installation,
   pendingInstallations,
+  claimSetupUrl = null,
   blocked,
   showIdentity = true,
   onReload,
@@ -513,6 +514,7 @@ export function AppInstallSection({
   app: AppInstallApp;
   installation: SettingsManagePayload["installation"];
   pendingInstallations: SettingsManagePayload["pending_installations"];
+  claimSetupUrl?: string | null;
   blocked: boolean;
   showIdentity?: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
@@ -556,44 +558,62 @@ export function AppInstallSection({
       )}
       {blocked ? null : href === null ? (
         <p className="text-sm text-muted-foreground">{t(locale, "settings.installNoSlug")}</p>
-      ) : app.scope === "shared" && installation === null ? (
-        <>
-          {pendingInstallations.length === 0 ? null : (
-            <div className="flex flex-col gap-2">
-              <p className="text-sm font-medium">{t(locale, "settings.installPending")}</p>
-              <ul className="flex flex-col gap-2">
-                {pendingInstallations.map((row) => (
-                  <li key={row.installation_id} className="flex items-center gap-2 text-sm">
-                    <span>
-                      {row.account_login === null
-                        ? t(locale, "settings.installPendingUnknownAccount", {
-                            id: String(row.installation_id),
-                          })
-                        : row.account_login}
-                    </span>
-                    {row.can_bind ? (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        className="w-fit"
-                        disabled={binding !== null}
-                        onClick={() => void bindInstallation(row.installation_id)}
-                      >
-                        {t(locale, "settings.installPendingBind")}
-                      </Button>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-              {bindFailed ? (
-                <p role="status" className="text-sm text-(--tone-warn-fg)">
-                  {t(locale, "settings.installBindFailed")}
-                </p>
-              ) : null}
-            </div>
-          )}
-        </>
-      ) : null}
+      ) : app.scope !== "shared" || pendingInstallations.length === 0 ? null : (
+        // The pending list is its own block: an installation this workspace
+        // already claimed (or a claim GitHub has since removed) must not hide a
+        // DIFFERENT installation it could still claim. The scope test stays
+        // because only a shared App is claimable at all — an owned App's
+        // install state is written at creation.
+        <div className="flex flex-col gap-2">
+          <p className="text-sm font-medium">{t(locale, "settings.claimPendingHeading")}</p>
+          {/* The exclusivity and the irreversibility are the claim's own facts, not a warning. */}
+          <p className="text-sm text-muted-foreground">{t(locale, "settings.claimExclusive")}</p>
+          <p className="text-sm text-muted-foreground">{t(locale, "settings.claimConflict")}</p>
+          <p className="text-sm text-muted-foreground">{t(locale, "settings.claimIrreversible")}</p>
+          <p className="text-xs text-muted-foreground">{t(locale, "apps.installReturnHint")}</p>
+          <ul className="flex flex-col gap-2">
+            {pendingInstallations.map((row) => (
+              <li key={row.installation_id} className="flex items-center gap-2 text-sm">
+                <span>
+                  {row.account_login === null
+                    ? t(locale, "settings.installPendingUnknownAccount", {
+                        id: String(row.installation_id),
+                      })
+                    : row.account_login}
+                </span>
+                <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
+                {row.can_bind ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    className="w-fit"
+                    disabled={binding !== null}
+                    onClick={() => void bindInstallation(row.installation_id)}
+                  >
+                    {t(locale, "settings.claimAction")}
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+          {bindFailed ? (
+            <p role="status" className="text-sm text-(--tone-warn-fg)">
+              {t(locale, "settings.installBindFailed")}
+            </p>
+          ) : null}
+        </div>
+      )}
+      {blocked || claimSetupUrl === null ? null : (
+        <div className="flex flex-col gap-1" data-slot="claim-setup-url">
+          <p className="text-xs text-muted-foreground">
+            {t(locale, "settings.setupUrlLabel")}{" "}
+            <code className="select-all rounded bg-muted px-1 py-0.5 font-mono text-foreground">
+              {claimSetupUrl}
+            </code>
+          </p>
+          <p className="text-xs text-muted-foreground">{t(locale, "settings.setupUrlHint")}</p>
+        </div>
+      )}
       {installation === null ? null : (
         <p className="text-sm text-muted-foreground">
           {installation.account_login === null
@@ -662,7 +682,16 @@ export function AppInstallationsSection({
     },
     {
       header: t(locale, "settings.installationsState"),
-      cell: () => <StatusBadge tone="success">{t(locale, "settings.installationsLive")}</StatusBadge>,
+      cell: (row) =>
+        row.bound_workspace_name == null ? (
+          <StatusBadge tone="success">{t(locale, "settings.installationsLive")}</StatusBadge>
+        ) : (
+          // A claim by any workspace reads as a warn: the owner identifies a
+          // foreign claimer by the name it does not recognise.
+          <span className="text-(--tone-warn-fg)">
+            {t(locale, "settings.claimBoundTo", { workspace: row.bound_workspace_name })}
+          </span>
+        ),
     },
   ];
   return (

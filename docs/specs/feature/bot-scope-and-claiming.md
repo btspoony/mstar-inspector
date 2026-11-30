@@ -117,7 +117,7 @@ mounts.
 
 | Table | Holds | Written by |
 |---|---|---|
-| `github_app_installations` (pre-split `bot_installations`, renamed and re-pointed in `0115`) | one row per GitHub installation of one App — `installation_id`, `account_login`, `seen_at`, `removed_at`, and `bound_workspace_id` (migration `0104`) — keyed `(app_id, installation_id)`; the id changes on reinstall | the `installation.created` / `deleted` webhooks (`upsertInstallation`), and the bind for `bound_workspace_id` only |
+| `github_app_installations` (pre-split `bot_installations`, renamed and re-pointed in `0115`) | one row per GitHub installation of one App — `installation_id`, `account_login`, `seen_at`, `removed_at`, and `bound_workspace_id` (migration `0104`) — keyed `(app_id, installation_id)`; the id changes on reinstall | the `installation.created` webhook (`upsertInstallation`), the `installation.deleted` webhook (`markInstallationRemoved`, which inserts a tombstone when the id has no row), the bind for `bound_workspace_id`, the completed claim's insert-only record for a row the webhook has not written yet (`recordIfMissing`, compensated when the bind does not land), and reconciliation from a fresh GitHub installation listing (`reconcileInstallations`, which stamps vanished ids and clears the stamp on ids the listing reports) |
 | `app_installations (github_app_id, workspace_id)` | one workspace's install of one App — never the physical row; both columns are its key | `createApp` (the owner's own state, with zero physical installations) and `bindInstallation` (a workspace's first installation of the App), each in the batch that carries its authority; backfilled by `0118`; removed with its chain when a non-owned App loses its last installation |
 | `app_install_bots (github_app_id, workspace_id, position, bot_id)` | the ordered chain under one install state; key `(github_app_id, workspace_id, position)`, composite foreign key to `app_installations`; a position is a stored order, never a rank to renumber | `createApp`, `bindInstallation` and the chain rewrite `PATCH /api/apps/:appId/chain`; nothing else |
 
@@ -130,15 +130,19 @@ mounts.
   the bot the App created. A bind by a workspace that already holds the state
   writes no chain row, a target creation never writes one, and a chain rewrite
   keeps the requested order rather than renumbering.
-- **The revival path identifies its own rows.** Only the authoritative upsert
-  clears `removed_at`, so only it can revive a swept install state. A restore
-  reads the installation rows inside the batch rather than from an earlier read,
-  inserts one state per `(app, workspace)` with `SELECT DISTINCT` because several
-  installations of one App may bind to one workspace, and stamps the states it
-  created with a single clock reading taken once per call; its chain copy matches
-  that stamp, because `changes()` cannot say which rows a statement added. The
-  first-bind chain copy is the exception and reads `changes()` directly: one
-  workspace per call makes it unambiguous there.
+- **The revival path identifies its own rows.** Only `reconcileInstallations`
+  revives a swept install state: a delayed `installation.created` webhook never
+  clears `removed_at` (GitHub mints a new installation id on reinstall, so such
+  an event is out-of-order delivery), while a fresh GitHub installation listing
+  is current evidence and restores the id it still reports when the removal
+  stamp predates the listing's observation time (`removed_at < observedAt`).
+  A restore reads the installation rows inside the batch rather than from an
+  earlier read, inserts one state per `(app, workspace)` with `SELECT DISTINCT`
+  because several installations of one App may bind to one workspace, and stamps
+  the states it created with a single clock reading taken once per call; its
+  chain copy matches that stamp, because `changes()` cannot say which rows a
+  statement added. The first-bind chain copy is the exception and reads
+  `changes()` directly: one workspace per call makes it unambiguous there.
 - A chain row is mountable while its bot is `shared` or owned by the chain's
   workspace, checked inside the writing batch. A bot its owner later stops
   sharing stays in the chain as a skipped row, and only a newly added bot must
@@ -148,9 +152,11 @@ mounts.
   workspace, and is empty unless the App is `shared` or mapped to the addressed
   workspace. The bind writes `bound_workspace_id` only after the signed-in
   manager's own GitHub user token shows they administer the installation's
-  account; the webhook never writes it. There is no pre-install intent table and
-  no callback route: the app-creation manifest sets no `setup_url`, so GitHub
-  never redirects to one.
+  account; the webhook never writes it. There is no pre-install intent table:
+  the app-creation manifest points GitHub's post-install redirect at
+  `{origin}/setup/{appId}` — one URL per GitHub App, shared by every consumer —
+  and that route resolves the claiming workspace and claims the installation it
+  is handed (§ Claiming from the setup URL).
 - **Membership of `/api/apps` is the install state.** A row appears because the
   workspace owns the App or holds its `app_installations` row; a live target and
   a physical installation decide nothing — they can neither resurrect an App
@@ -207,7 +213,8 @@ refuses `no-review-bot`.
 - `migrations/0115_app_bot_split.sql` (the two entities, `github_app_installations`, `app_installations`, `app_install_bots`), `migrations/0116_github_apps_sandbox_image_drop.sql`, `migrations/0118_app_install_state_backfill.sql` (the install-state backfill), `migrations/0124_app_install_chain_guard.sql` (the chain rewrite's all-or-nothing guard)
 - `migrations/0128_workspace_default_app.sql` (`workspaces.default_app_id` — the platform App's source), `migrations/0129_app_visibility_indexes.sql` (workspace-keyed visible-App and last-App probes)
 - `migrations/0062_review_usage_indexes.sql` (the usage read's composite indexes)
-- `src/dashboard/runtime-config-store.ts` (key + domain registry), `src/dashboard/apps-store.ts` (`setAppScope`, `setReviewBotScope`, `resolveDefaultApp`, `resolvePlatformApp`, `readStoredDefaultApp`, `setDefaultApp`, `softDeleteApp`, `getInstallation`, `bindInstallation`, `listPendingInstallations`, `listInstalledBotIds`, `listInstallChainBots`, `replaceInstallChain`)
+- `src/dashboard/runtime-config-store.ts` (key + domain registry), `src/dashboard/apps-store.ts` (`setAppScope`, `setReviewBotScope`, `resolveDefaultApp`, `resolvePlatformApp`, `readStoredDefaultApp`, `setDefaultApp`, `softDeleteApp`, `getInstallation`, `bindInstallation`, `getClaimableAppById`, `listClaimableWorkspacesForUser`, `getBoundInstallationForWorkspace`, `listInstallationsWithClaim`, `listPendingInstallations`, `listInstalledBotIds`, `listInstallChainBots`, `replaceInstallChain`)
+- `src/dashboard/manifest.ts` (`buildManifest` — `setup_url`), `src/dashboard/session.ts` (`safeReturnPath`), `src/dashboard/index.ts` (`installationSetupRoute`, `installationSetupConfirmRoute`, `setupConfirmPage`, `mintSetupIntent`, `readSetupIntent`, `mintBindState`, `completeInstallationBind`, `bindAdmission`), `src/worker/index.ts` (the `/setup/:appId` GET and POST mounts)
 - `src/dashboard/targets-store.ts` (`resolveByRepo`), `src/admin/index.ts` (`GET /api/usage`)
 - `src/dashboard/review-usage-store.ts` (`readReviewUsage`, `reviewUsageMonth`), `src/dashboard/index.ts` (`GET /dashboard/<ref>/api/settings/review-usage`)
 - `src/spa/pages/ReviewUsageCard.tsx`, `src/spa/admin/UsagePage.tsx`
@@ -225,11 +232,29 @@ A workspace may read a target when it holds that live target: the repository cla
 
 `GET`-side payload field `pending_installations` lists live `github_app_installations` of that App that are bound to no live workspace (`removed_at` excluded; a deleted workspace's binding counts as unbound), and is empty unless the App is `shared` or mapped to the addressed workspace.
 
-One App-level predicate decides bindability — live, `shared`, at least one live associated workspace — and the bind write plus both pending lists reuse it, so a row never offers an action the route refuses. The workspace-wide pending list binds no workspace parameter at all: the App belongs to its owner, not to the reader, and D1 rejects surplus parameters outright.
+One shared-App predicate decides bindability — live, `shared`, at least one live associated workspace — and the POST bind route plus both pending lists reuse it, so a row never offers an action the route refuses. The setup route instead resolves the signed-in user's claimable workspaces — live workspaces where they hold owner/admin and the App is either shared with a live association or mapped to that workspace — and the OAuth callback re-checks the chosen workspace against the same wider claim predicate: that shared shape, or an App this workspace owns (`app_workspaces` maps it), with the addressed workspace itself live. The workspace-wide pending list binds no workspace parameter at all: the App belongs to its owner, not to the reader, and D1 rejects surplus parameters outright.
 
-`POST /api/apps/:appId/bind-installation` (manager, `access: write`) writes nothing itself. Guard order: unknown or foreign app → 404; non-manager → 403; App not `shared` → 404 `bot is not shared`; malformed id → 400; already bound here → `200 { bound: true }`; id absent from the pending read (including one bound to another workspace) → 404 `unknown installation`. Otherwise it sets a signed, short-lived bind-state cookie and answers `200 { bound: false, authorize_url }`, a GitHub OAuth step-up with `read:user read:org`. The state carries the numeric GitHub App id it was minted for, and the callback compares it against the row it resolves, so a state minted for one App cannot bind an installation of another. Both halves resolve the App through the relation-free shared-App reader: a first bind is what creates the caller's relation, so a scoped lookup would answer `unknown app` for exactly the case the start route admitted.
+`POST /api/apps/:appId/bind-installation` (manager, `access: write`) keeps the shared-only bar and writes nothing itself. Guard order: malformed id → 400; non-manager → 403; unknown or non-shared App → 404 `unknown app` (one opaque answer, so an owned App is indistinguishable from a missing one); already bound here → `200 { bound: true, botId, installationId }` at once, with no second OAuth round; an installation that is not live or is bound to another live workspace → 404 `unknown app`. Otherwise it sets a signed, short-lived bind-state cookie and answers `200 { bound: false, authorize_url }`, a GitHub OAuth step-up with `read:user read:org`. The state carries the numeric GitHub App id it was minted for, and the callback compares it against the row it resolves, so a state minted for one App cannot bind an installation of another. Both halves resolve the App through the relation-free shared-App reader: a first bind is what creates the caller's relation, so a scoped lookup would answer `unknown app` for exactly the case the start route admitted. An App this workspace owns without sharing it is claimed through the setup route, not this one.
 
-The OAuth callback recognises that state and binds only when every check holds, else it renders an error page and binds nothing: the state matches this browser's cookie and is unexpired; the GitHub user is the signed-in user and still manages the workspace (re-checked immediately before the write); no maintenance window is closed (503); the installation is live and not bound elsewhere (409); and the installation's account (`GET /app/installations/{id}`, App JWT) is either that same user or an organization where `GET /user/memberships/orgs/{org}` with the user's token is `active` + `admin` (else 403). The write is `UPDATE … SET bound_workspace_id` guarded by `bound_workspace_id IS NULL OR = caller OR` the bound workspace is deleted. The start route and the callback answer one shared admission (`bindAdmission`): the installation must still be live, unbound or bound to this workspace, and in this workspace's pending list — so every fact the start route proved is re-proved after the round trip. The user token is used for these reads only and is never stored.
+The OAuth callback recognises that state and binds only when every check holds, else it renders an error page and binds nothing: the state matches this browser's cookie and is unexpired; the GitHub user is the signed-in user and still manages the workspace (re-checked immediately before the write); no maintenance window is closed (503); the installation is live and not bound elsewhere (409); and the installation's account (`GET /app/installations/{id}`, App JWT) is either that same user or an organization where `GET /user/memberships/orgs/{org}` with the user's token is `active` + `admin` (else 403). The write is `UPDATE … SET bound_workspace_id` guarded by `bound_workspace_id IS NULL OR = caller OR` the bound workspace is deleted. The start route and the callback answer one shared admission (`bindAdmission`): the installation must still be live, and unbound or bound to this workspace — so every fact the start route proved is re-proved after the round trip. The callback resolves the App through the claim predicate (owner or shared), which is what lets a setup-URL claim land. The user token is used for these reads only and is never stored.
+
+### Claiming from the setup URL
+
+`GET /setup/:appId?installation_id=N[&workspace=<id>]` is the manifest's post-install redirect. The path names the App only, because one GitHub App has one setup URL and every consumer installing a shared App is redirected to it; the `{appId}` segment is the App row id minted before GitHub created the App, never GitHub's numeric id. The route is mounted outside `/dashboard/*`, so it reads its own session; the maintenance window still answers 503. Neither the GET nor its confirmation POST writes anything: `completeInstallationBind` stays the only writer, so every refusal leaves `github_app_installations` untouched. The `installation_id` is untrusted input.
+
+Admission starts from the claimable workspaces of the signed-in user: live workspaces where they hold the owner/admin role and the App is either `shared` with a live association or mapped to that workspace (`app_workspaces`). GET decision order: malformed id → 400; unknown or retired App → 404; signed out → 302 to `/dashboard/login?return_to=<full setup path and query>`; no claimable workspace, or a `?workspace=` naming a non-candidate → 403; the installation already claimed by one of the user's candidates → 302 to that workspace's App detail; claimed by another live workspace → 409; an installation GitHub no longer reports → 404 (a missing local row is probed with the App JWT first, because the browser can beat the `installation` webhook); otherwise 200 with the confirmation page and a ten-minute signed intent cookie. Every eligible caller gets that page — a single candidate included; no GET starts OAuth — and `?workspace=` only pre-selects a candidate. The same URL is therefore idempotent for the claimant (302 back to the claim) and answers 403, not 409, to a user with no candidate.
+
+`POST /setup/:appId` is the explicit confirmation and the only half that can start the claim. It requires the intent cookie to equal the form's hidden token, a valid unexpired signature naming the same login and installation, and a chosen workspace that is a CURRENT candidate — the page's list is a suggestion, so a role removed after it rendered authorizes nothing. It then re-checks the same binding states (unknown → 404, removed → 404, claimed by a candidate → 302, claimed elsewhere → 409) and, otherwise, drops the single-use intent cookie, mints the same signed bind-state cookie the POST bind route mints and 302s to the GitHub authorize URL. A tampered, missing, expired or mismatched intent answers 403 with no write and no OAuth.
+
+The confirmation page is zero-script HTML. It names the installation's GitHub account (organization or user) beside the App, so the manager can verify what is being claimed before submitting, and renders one form per candidate — a single candidate still renders one form and needs that explicit submit. Each form carries the installation id and the signed intent as hidden fields and the claim action as its button; the page states the claim's exclusivity and irreversibility, writes nothing and starts no OAuth. Only a submitted form starts the step-up: the GET never does, even with a single candidate.
+
+The claim itself is first-binder-wins and the installation-account check is unchanged: the OAuth callback still proves, with the signed-in manager's own GitHub user token, that they administer the installation's account — the user themselves, or an organization where they are an `active` admin — before the guarded `UPDATE … SET bound_workspace_id` runs. The completed claim also records the installation when GitHub's `installation` webhook has not landed yet: one insert-only row (`recordIfMissing`) rides the bind's batch and is deleted again when the bind does not land, so a refusal leaves no row and a webhook-written or elsewhere-claimed row is never touched. A live claim held by a workspace outside the caller's claimable candidates answers 409; when the claimer is one of those candidates the route redirects to that workspace's App detail instead. No route unbinds or transfers a live claim.
+
+The login leg accepts exactly one return path — same origin, under `/setup/`, at most 512 characters, no `//`, backslash or dot segment — and otherwise lands on the default signed-in page. A successful claim still lands on the App detail with `?from=installed`, not the raw setup URL.
+
+`setup_url` is manifest-only. GitHub REST exposes `GET /app` and no `PATCH /app`, so the Worker cannot backfill it; an existing App claims automatically only after the operator sets its GitHub App settings **Setup URL** to `{origin}/setup/{appId}` (deploy note), and only a fresh install redirects — `setup_on_update` stays off. Without that setting an existing **shared** App keeps the manual path: `POST /api/apps/:appId/bind-installation` plus its pending list, unchanged and shared-only. An existing **owned** App has no manual claim action and needs none to review: creation already writes its install state, so its installations review, and only the installation-account record (`bound_workspace_id`) is missing until a claim happens.
+
+The App detail payload states the claim: `installation` is the installation this workspace claimed (id, account login, removed flag) or null, `installations[]` names a claiming workspace only when it is another one, and `claim_setup_url` is the App-level setup URL a manager can copy.
 
 ### Derived Blocked state
 

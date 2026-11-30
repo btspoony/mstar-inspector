@@ -482,13 +482,51 @@ function bindUpdate(
           AND (bound_workspace_id IS NULL OR bound_workspace_id = ?3
                OR NOT EXISTS (SELECT 1 FROM workspaces w
                                WHERE w.id = github_app_installations.bound_workspace_id AND w.deleted_at IS NULL))
-          AND EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${APP_BINDABLE_SQL})
+          AND EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${APP_CLAIMABLE_SQL})
           AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?3 AND ws.deleted_at IS NULL)
           AND EXISTS (SELECT 1 FROM workspace_members wm
                        WHERE wm.workspace_id = ?3 AND wm.user_id = ?4
                          AND wm.role IN ('owner', 'admin'))`,
     )
     .bind(appId, installationId, workspaceId, actorUserId);
+}
+
+/**
+ * The claim's INSERT for an installation the `installation` webhook has not
+ * written yet. The caller mints the row id, so the compensating DELETE can name
+ * exactly this row by PRIMARY KEY — never by a timestamp a webhook row could
+ * share. Stamped with the caller's single clock read and deliberately unbound.
+ */
+function installRecordIfMissing(
+  db: AppsStoreD1,
+  id: string,
+  appId: string,
+  installationId: number,
+  accountLogin: string | null,
+  stamp: string,
+): AppsStoreStatement {
+  return db
+    .prepare(
+      `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id)
+       VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+       ON CONFLICT (app_id, installation_id) DO NOTHING`,
+    )
+    .bind(id, appId, installationId, accountLogin, stamp);
+}
+
+/**
+ * Undo the row `installRecordIfMissing` inserted when the bind did not land.
+ * The PRIMARY KEY names this call's insert alone, so a webhook row written in
+ * the same millisecond, a row claimed elsewhere, and a row removed in the
+ * meantime can never match; a conflicted (no-op) insert leaves nothing to match.
+ */
+function installRecordCompensate(db: AppsStoreD1, id: string): AppsStoreStatement {
+  return db
+    .prepare(
+      `DELETE FROM github_app_installations
+        WHERE id = ?1 AND bound_workspace_id IS NULL AND removed_at IS NULL`,
+    )
+    .bind(id);
 }
 
 function installStateInsert(
@@ -705,16 +743,44 @@ const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
                         JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
                        WHERE aw.app_id = g.id)`;
 
+/**
+ * Claim admission (AC-4): an App this workspace owns, or a shared App it may
+ * reach, and only ever for a LIVE requesting workspace. `?3` is the claiming
+ * workspace: a retired or unknown id admits nothing, so an App it cannot
+ * reach answers 404 instead of sending the caller through a login redirect.
+ * The shared branch keeps every requirement of `APP_BINDABLE_SQL` (including a
+ * live association), and `g.deleted_at IS NULL` applies to both branches.
+ */
+const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
+          OR EXISTS (SELECT 1 FROM app_workspaces aw
+                       JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
+                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))
+          AND EXISTS (SELECT 1 FROM workspaces rws
+                       WHERE rws.id = ?3 AND rws.deleted_at IS NULL)`;
+
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
 
+/**
+ * The `installation` webhook's writes. `authoritative` is a created/confirmed
+ * event. It deliberately does NOT clear `removed_at`: GitHub mints a new
+ * installation id on reinstall, so a created event for an id the removal webhook
+ * already tombstoned is OUT-OF-ORDER delivery — reviving it would let a claim
+ * bind an installation GitHub no longer has. `seen_at` still advances, the
+ * account login still fills in, and a live row stays live.
+ *
+ * The invariant is about DELAYED EVENTS only. `reconcileInstallations` may still
+ * clear `removed_at`, because a fresh GitHub installation listing is current
+ * evidence rather than a message that may have overtaken the removal.
+ * `inferred` records a claim-time sighting without claiming authority over
+ * either timestamp.
+ */
 const UPSERT_INSTALLATION_SQL = {
   authoritative: `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
     VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))
     ON CONFLICT (app_id, installation_id) DO UPDATE SET
       account_login = COALESCE(excluded.account_login, account_login),
-      seen_at = strftime('%Y-%m-%d %H:%M:%f','now'),
-      removed_at = NULL`,
+      seen_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
   inferred: `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
     VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))
     ON CONFLICT (app_id, installation_id) DO UPDATE SET
@@ -1449,6 +1515,32 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
+    /**
+     * The App's live installations that `workspaceId` may act on when the App is
+     * NOT shared: its own claim plus the rows nobody live has claimed. A row
+     * claimed by another LIVE workspace is excluded — after an unshare the owner
+     * must not mint an installation token for a consumer's claim. A claim by a
+     * retired workspace reads as unclaimed, the same rule every other read uses.
+     */
+    async listInstallationsClaimedOrUnclaimed(
+      appId: string,
+      workspaceId: string,
+    ): Promise<AppInstallationRow[]> {
+      const res = await db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at FROM github_app_installations i
+            WHERE i.app_id = ?1 AND i.removed_at IS NULL
+              AND (i.bound_workspace_id IS NULL
+                   OR i.bound_workspace_id = ?2
+                   OR NOT EXISTS (SELECT 1 FROM workspaces w
+                                   WHERE w.id = i.bound_workspace_id AND w.deleted_at IS NULL))
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        )
+        .bind(appId, workspaceId)
+        .all<AppInstallationRow>();
+      return res.results;
+    },
+
     async getInstallationBinding(
       appId: string,
       installationId: number,
@@ -1463,18 +1555,42 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ bound_workspace_id: string | null; removed_at: string | null }>();
     },
 
+    /**
+     * Bind ONE installation to `workspaceId`. `recordIfMissing` makes the claim
+     * atomic: a row with the caller's `id` is inserted in the SAME batch,
+     * immediately before the bind, and a compensating DELETE removes that id when
+     * the bind did not land. Without it, nothing is inserted and no row is deleted.
+     */
     async bindInstallation(
       appId: string,
       installationId: number,
       workspaceId: string,
       actorUserId: string,
+      recordIfMissing?: { id: string; accountLogin: string | null; stamp: string },
     ): Promise<BindInstallationOutcome> {
-      const [res] = await db.batch([
-        bindUpdate(db, appId, installationId, workspaceId, actorUserId),
+      const record = recordIfMissing;
+      const bind = bindUpdate(db, appId, installationId, workspaceId, actorUserId);
+      const results = await db.batch([
+        ...(record === undefined
+          ? []
+          : [
+              installRecordIfMissing(
+                db,
+                record.id,
+                appId,
+                installationId,
+                record.accountLogin,
+                record.stamp,
+              ),
+            ]),
+        bind,
         installStateInsert(db, appId, workspaceId, BIND_WROTE_GUARD),
         installChainCopy(db, appId, workspaceId),
+        ...(record === undefined ? [] : [installRecordCompensate(db, record.id)]),
       ]);
-      if (res!.meta.changes > 0) return "bound";
+      // The bind's own statement result: the record (when supplied) precedes it.
+      const bindResult = results[record === undefined ? 0 : 1]!;
+      if (bindResult.meta.changes > 0) return "bound";
       if (!(await isWorkspaceManager(db, workspaceId, actorUserId))) return "not_manager";
       const binding = await db
         .prepare(
@@ -1488,6 +1604,114 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return binding.bound_workspace_id !== null && binding.bound_workspace_id !== workspaceId
         ? "bound_elsewhere"
         : "app_unavailable";
+    },
+
+    async getClaimableAppById(
+      appId: string,
+      githubAppId: number,
+      workspaceId: string,
+    ): Promise<GithubAppTenantRow | null> {
+      return db
+        .prepare(
+          `SELECT g.*, w.workspace_id FROM github_apps g
+             INNER JOIN app_workspaces w ON w.app_id = g.id
+             INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL
+            WHERE g.id = ?1 AND g.github_app_id = ?2 AND ${APP_CLAIMABLE_SQL}
+            LIMIT 1`,
+        )
+        .bind(appId, githubAppId, workspaceId)
+        .first<GithubAppTenantRow>();
+    },
+
+    /**
+     * The workspaces this login could claim `appId`'s installations for: live
+     * workspaces where the login is owner/admin AND the App is `shared` or owned
+     * by that workspace. The setup URL names no workspace (one GitHub App has
+     * one setup URL), so this read is what decides which one the caller may
+     * claim into — and it is the only source of truth for an offered choice.
+     */
+    async listClaimableWorkspacesForUser(
+      appId: string,
+      login: string,
+    ): Promise<Array<{ id: string; name: string }>> {
+      const res = await db
+        .prepare(
+          `SELECT w.id, w.name FROM workspaces w
+             JOIN workspace_members wm ON wm.workspace_id = w.id
+             JOIN users u ON u.id = wm.user_id
+             JOIN github_apps g ON g.id = ?1
+            WHERE u.github_login = ?2 COLLATE NOCASE
+              AND wm.role IN ('owner', 'admin')
+              AND w.deleted_at IS NULL
+              AND g.deleted_at IS NULL
+              AND (${APP_BINDABLE_SQL}
+                   OR EXISTS (SELECT 1 FROM app_workspaces aw
+                               WHERE aw.app_id = g.id AND aw.workspace_id = w.id))
+            ORDER BY w.name COLLATE NOCASE, w.id`,
+        )
+        .bind(appId, login)
+        .all<{ id: string; name: string }>();
+      return res.results;
+    },
+
+    /**
+     * The App's installations as `workspaceId` may see them, each with the live
+     * workspace that claimed it. The App's owner sees every row — that is how
+     * it learns an installation is taken by another workspace; anyone else sees
+     * the rows it claimed. A removed row keeps its claim, and `removed_at` says
+     * the installation is gone.
+     */
+    async listInstallationsWithClaim(
+      appId: string,
+      workspaceId: string,
+    ): Promise<
+      Array<
+        AppInstallationRow & {
+          bound_workspace_id: string | null;
+          bound_workspace_name: string | null;
+          removed_at: string | null;
+        }
+      >
+    > {
+      const res = await db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at, i.removed_at,
+                  w.id AS bound_workspace_id, w.name AS bound_workspace_name
+             FROM github_app_installations i
+             LEFT JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
+            WHERE i.app_id = ?1
+              AND (w.id = ?2
+                   OR EXISTS (SELECT 1 FROM app_workspaces ow
+                                JOIN workspaces ows ON ows.id = ow.workspace_id AND ows.deleted_at IS NULL
+                               WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2))
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        )
+        .bind(appId, workspaceId)
+        .all<
+          AppInstallationRow & {
+            bound_workspace_id: string | null;
+            bound_workspace_name: string | null;
+            removed_at: string | null;
+          }
+        >();
+      return res.results;
+    },
+
+    async getBoundInstallationForWorkspace(
+      appId: string,
+      workspaceId: string,
+    ): Promise<{ installation_id: number; account_login: string | null; removed_at: string | null } | null> {
+      return db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.removed_at
+             FROM github_app_installations i
+             JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
+            WHERE i.app_id = ?1 AND i.bound_workspace_id = ?2
+            ORDER BY i.removed_at IS NULL DESC, i.seen_at DESC, i.installation_id
+            LIMIT 1`,
+        )
+        .bind(appId, workspaceId)
+        .first<{ installation_id: number; account_login: string | null; removed_at: string | null }>();
     },
 
     async listPendingInstallations(
@@ -1839,14 +2063,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return readClock(db);
     },
 
+    /**
+     * Stamp one installation removed. An UPSERT: a removal webhook that arrives
+     * before any `installation.created` row exists must still leave a MARKER, or
+     * a later claim's probe would find "no row" and bind an installation GitHub
+     * no longer has. The tombstone carries `account_login` NULL and the removal
+     * stamp in both `seen_at` and `removed_at`; `bindUpdate` requires
+     * `removed_at IS NULL`, so a later claim conflicts on the insert (DO NOTHING)
+     * and the bind fails closed as `unknown`.
+     */
     async markInstallationRemoved(appId: string, installationId: number): Promise<void> {
       await db.batch([
         db
           .prepare(
-            `UPDATE github_app_installations SET removed_at = strftime('%Y-%m-%d %H:%M:%f','now')
-           WHERE app_id = ? AND installation_id = ?`,
+            `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, removed_at)
+             VALUES (?1, ?2, ?3, NULL, strftime('%Y-%m-%d %H:%M:%f','now'), strftime('%Y-%m-%d %H:%M:%f','now'))
+             ON CONFLICT (app_id, installation_id) DO UPDATE SET
+               removed_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
           )
-          .bind(appId, installationId),
+          .bind(crypto.randomUUID(), appId, installationId),
         ...installStateSweep(db, appId),
       ]);
     },

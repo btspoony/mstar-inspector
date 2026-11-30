@@ -889,7 +889,7 @@ describe("installation bind across a workspace switch (QC3-F-007)", () => {
       await act(async () => root.render(createElement(AppsPage, { boot })));
       await settle();
       const bind = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.installPendingBind"),
+        (button) => button.textContent === t("en", "settings.claimAction"),
       );
       await act(async () => {
         bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
@@ -967,7 +967,7 @@ describe("installation bind OAuth redirect across a workspace switch (QC3-F-007)
       await act(async () => root.render(createElement(AppsPage, { boot })));
       await settle();
       const bind = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.installPendingBind"),
+        (button) => button.textContent === t("en", "settings.claimAction"),
       );
       await act(async () => {
         bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
@@ -1044,7 +1044,7 @@ describe("stale bind OAuth redirect after A→B→A (QC3-F-007)", () => {
     };
     const clickBind = async (): Promise<void> => {
       const bind = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.installPendingBind"),
+        (button) => button.textContent === t("en", "settings.claimAction"),
       );
       await act(async () => {
         bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));

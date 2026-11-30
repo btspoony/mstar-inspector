@@ -557,7 +557,8 @@ export const en = {
     },
     cardOwner: "by {workspace}",
     cardInstall: "Install",
-    installReturnHint: "After installing on GitHub, come back and bind the installation.",
+    installReturnHint:
+      "After installing on GitHub, finish claiming here. When a setup URL is configured, GitHub returns you automatically; if you land anywhere else, come back to this page and claim it.",
     chain: {
       empty: "This App mounts no bot yet.",
       pendingBind: "The bot chain appears once the installation is bound to this workspace.",
@@ -1206,10 +1207,23 @@ export const en = {
     installBoundNoAccount: "Bound to installation {id}; GitHub has not reported its account yet.",
     installRemoved:
       "GitHub no longer has this installation, so reviews are paused. Installing it again resumes them on this target.",
-    installPending: "Waiting to be bound",
+    installPending: "Available to claim",
     installPendingUnknownAccount: "Installation {id} (account not reported yet)",
-    installPendingBind: "Bind to this target",
-    installBindFailed: "The installation could not be bound. Reload this page and try again.",
+    claimPendingHeading: "This installation is available to claim",
+    claimExclusive:
+      "One installation belongs to one workspace: claiming it takes it for this workspace alone.",
+    claimIrreversible: "A claim cannot be undone here — this page offers no unbind and no transfer.",
+    claimAction: "Claim for this workspace",
+    claimConflict: "If another workspace claims it first, this action is refused.",
+    claimBoundTo: "Taken by {workspace}",
+    claimConfirmAccount: "GitHub account: {account} · installation {id}",
+    claimCandidateGoneTitle: "Claim unavailable",
+    claimCandidateGone:
+      "This workspace can no longer claim this installation. Re-open the setup link and choose another workspace.",
+    setupUrlLabel: "GitHub setup URL",
+    setupUrlHint:
+      "Set the App's Setup URL in its GitHub settings to this address: GitHub then returns every fresh install here — of a shared App or an owned one — and the claim runs automatically. This Worker cannot set it for an App created before this field existed; an existing shared App is still claimed by hand from the pending list on the installations tab, and an existing owned App has no claim action and needs none to review.",
+    installBindFailed: "The installation could not be claimed. Reload this page and try again.",
     reviewGate: "Review gate",
     reviewGateCopy: "The Check passes only when the verdict is one of these and the score meets the floor.",
     reviewGateScore: "Minimum score (0–100)",

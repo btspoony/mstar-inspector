@@ -572,7 +572,7 @@ describe("apps-store (createReviewBotsStore)", () => {
     expect(await s.listInstallations(app.id)).toHaveLength(1);
   });
 
-  test("markInstallationRemoved: the row survives, leaves listInstallations, and only an AUTHORITATIVE upsert restores it", async () => {
+  test("markInstallationRemoved: the row survives, leaves listInstallations, and only a fresh reconcile restores it", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
     const s = store(db);
@@ -587,9 +587,22 @@ describe("apps-store (createReviewBotsStore)", () => {
     expect(rows[0]!.account_login).toBe("old-org");
     expect(rows[0]!.removed_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{3})?$/);
 
+    // Neither an inferred sighting nor an authoritative created event revives it:
+    // GitHub mints a NEW id on reinstall, so a created event for this id is
+    // out-of-order delivery, not a reinstall.
     await s.upsertInstallation({ appId: app.id, installationId: 9, accountLogin: "inferred-owner" });
     expect(await s.listInstallations(app.id)).toHaveLength(0);
     await s.upsertInstallation({ appId: app.id, installationId: 9, accountLogin: "new-org", authoritative: true });
+    expect(await s.listInstallations(app.id)).toHaveLength(0);
+    expect(
+      (db.raw.query("SELECT removed_at FROM github_app_installations").get() as { removed_at: string | null })
+        .removed_at,
+    ).not.toBeNull();
+
+    // Only a FRESH GitHub listing — reconciliation — is current enough to restore it.
+    await Bun.sleep(2);
+    const observedAt = await s.currentTimestamp();
+    await s.reconcileInstallations(app.id, [9], observedAt);
     expect(await s.listInstallations(app.id)).toEqual([
       expect.objectContaining({ installation_id: 9, account_login: "new-org" }),
     ]);

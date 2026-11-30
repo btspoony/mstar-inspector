@@ -585,6 +585,7 @@ export function InstalledAppFace({
           app={payload.app}
           installation={payload.installation}
           pendingInstallations={payload.pending_installations ?? []}
+          claimSetupUrl={payload.claim_setup_url ?? null}
           blocked={payload.blocked}
           showIdentity={false}
           onReload={onReload}
@@ -853,6 +854,7 @@ export function AppDetailView({
               app={payload.app}
               installation={payload.installation}
               pendingInstallations={payload.blocked ? [] : payload.pending_installations}
+              claimSetupUrl={payload.claim_setup_url ?? null}
               blocked={payload.blocked}
               showIdentity={false}
               onReload={onReload}

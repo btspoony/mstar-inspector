@@ -316,12 +316,76 @@ describe("installed face — manager", () => {
     expect(markup).toContain("Bound installation account: btspoony");
   });
 
-  test("with nothing bound yet, the pending installation carries its bind action", () => {
-    // The reused AppInstallSection offers the bind list only while the App is
+  test("with nothing bound yet, the pending installation carries its claim action and the claim's terms", () => {
+    // The reused AppInstallSection offers the claim list only while the App is
     // unbound; once bound, the bound row is the state.
     const unbound = renderFace({ ...managerPayload(), installation: null });
     expect(unbound).toContain("Installation 99231774 (account not reported yet)");
-    expect(unbound).toContain("Bind to this target");
+    expect(unbound).toContain(t("en", "settings.claimAction"));
+    // AC-6: the pending row states the claim's terms, not an unexplained bind.
+    expect(unbound).toContain(t("en", "settings.claimPendingHeading"));
+    expect(unbound).toContain(t("en", "settings.claimExclusive"));
+    expect(unbound).toContain(t("en", "settings.claimIrreversible"));
+    expect(unbound).toContain(t("en", "settings.claimConflict"));
+    expect(t("en", "settings.claimExclusive").toLowerCase()).toContain("one workspace");
+    expect(t("en", "settings.claimIrreversible").toLowerCase()).toContain("cannot be undone");
+    // The install hint turns on whether GitHub returned the reader, not on the
+    // App's age: a configured setup URL returns an old App as well.
+    expect(unbound).toContain(t("en", "apps.installReturnHint"));
+    expect(unbound).toContain("When a setup URL is configured, GitHub returns you automatically");
+    expect(unbound).toContain("if you land anywhere else, come back to this page and claim it");
+  });
+
+  test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {
+    // `installation` is now the workspace's own claim, never hard-coded null.
+    const claimed = renderFace(managerPayload());
+    expect(claimed).toContain(t("en", "settings.installBoundAccount", { account: "btspoony" }));
+    expect(claimed).not.toContain(t("en", "settings.installRemoved"));
+    const removed = renderFace({
+      ...managerPayload(),
+      installation: { id: 88123456, account_login: "btspoony", removed: true },
+    });
+    expect(removed).toContain(t("en", "settings.installRemoved"));
+  });
+
+  test("the roster says which workspace took an installation; an unclaimed one stays live", async () => {
+    const shared = renderFace({
+      ...managerPayload(),
+      installations: [
+        { installation_id: 88123456, account_login: "btspoony", seen_at: "2026-11-27 08:14", bound_workspace_name: "Acme" },
+        { installation_id: 88123457, account_login: "other-org", seen_at: "2026-11-27 08:15", bound_workspace_name: null },
+      ],
+    });
+    const rows = await withMarkup(shared, (container) =>
+      [...container.querySelectorAll("tbody tr")].map((row) => (row.textContent ?? "").trim()),
+    );
+    expect(rows.some((row) => row.includes(t("en", "settings.claimBoundTo", { workspace: "Acme" })))).toBe(true);
+    // The claimer is named, so a workspace name the owner does not recognise is
+    // the "taken by another workspace" fact.
+    expect(t("en", "settings.claimBoundTo", { workspace: "Acme" })).toContain("Acme");
+    expect(rows.some((row) => row.includes(t("en", "settings.installationsLive")))).toBe(true);
+  });
+
+  test("a manager gets the copyable setup URL; every other face does not", () => {
+    // The block renders the served string verbatim; the URL's own shape is the
+    // server's to guarantee (tests/dashboard/app-detail-claim-payload.test.ts),
+    // so no assertion here restates a fixture constant.
+    const url = "https://inspector.example/setup/app-demo";
+    const withUrl = renderFace({ ...managerPayload(), claim_setup_url: url }, "installed");
+    expect(withUrl).toContain(t("en", "settings.setupUrlLabel"));
+    expect(withUrl).toContain(url);
+    // The hint states the three operator facts: the Setup URL turns on the
+    // automatic claim for either kind of App, an existing shared App keeps the
+    // manual pending-list path, and an existing owned App needs no claim at all.
+    expect(withUrl).toContain("returns every fresh install here");
+    expect(withUrl).toContain("an existing shared App is still claimed by hand from the pending list");
+    expect(withUrl).toContain("an existing owned App has no claim action and needs none to review");
+    // The creator face reuses the same install block and gets it too; a member
+    // payload carries no field at all, and the block is absent for members.
+    expect(renderFace({ ...managerPayload(), claim_setup_url: null }, "installed")).not.toContain(
+      t("en", "settings.setupUrlLabel"),
+    );
+    expect(renderFace(memberPayload(), "installed")).not.toContain(t("en", "settings.setupUrlLabel"));
   });
 
   test("a manager WITHOUT the install row (target-only) reads the rows with the controls absent", async () => {

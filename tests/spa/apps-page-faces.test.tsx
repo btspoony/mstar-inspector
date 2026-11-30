@@ -230,7 +230,7 @@ describe("pending installations attach to their App's row", () => {
     await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
     await act(async () => {});
     const button = [...win.document.querySelectorAll("button")].find(
-      (node) => node.textContent === t("en", "settings.installPendingBind"),
+      (node) => node.textContent === t("en", "settings.claimAction"),
     );
     return {
       win,
@@ -260,7 +260,7 @@ describe("pending installations attach to their App's row", () => {
       expect(appRow).toBeDefined();
       expect(appRow?.textContent).toContain("acme-org");
       expect(appRow?.textContent).toContain(t("en", "settings.installPending"));
-      expect(appRow?.textContent).toContain(t("en", "settings.installPendingBind"));
+      expect(appRow?.textContent).toContain(t("en", "settings.claimAction"));
       // Never a detached list under the table.
       expect(container.querySelector('[data-slot="pending-installations"]')).toBeNull();
     });
@@ -275,7 +275,7 @@ describe("pending installations attach to their App's row", () => {
       const table = container.querySelector("table");
       expect(table?.textContent).toContain("Shared Pending App");
       expect(table?.textContent).toContain("acme-org");
-      expect(table?.textContent).toContain(t("en", "settings.installPendingBind"));
+      expect(table?.textContent).toContain(t("en", "settings.claimAction"));
     });
   });
 

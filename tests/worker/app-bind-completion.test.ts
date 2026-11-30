@@ -17,7 +17,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
-import { SESSION_COOKIE, createSessionValue, verifyValue } from "../../src/dashboard/session";
+import { SESSION_COOKIE, createSessionValue, signValue, verifyValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
 import { parseAppDetailFrom, parseSettings, type SettingsPayload } from "../../src/spa/pages/data";
 import { createMigratedTestD1, seedDefaultMemberships, seedWorkspaceMember, type TestD1 } from "../store/helpers";
@@ -233,6 +233,83 @@ describe("F2-6 — a first bind FINISHES", () => {
     expect(detail.status).toBe(200);
     const body = (await detail.json()) as Record<string, unknown>;
     expect(body.viewer_relation).toBe("installed");
+  });
+
+  test("a consumer's claim started while shared is refused when the owner unshares first", async () => {
+    // Devin's stale-bind question: the step-up started against a SHARED App, and
+    // the owner unshares between the start and the callback. `completeInstallationBind`
+    // re-reads claimability with `getClaimableAppById`, so the consumer's bind is
+    // refused — a manual claim cannot finish after an unshare.
+    const db = await orphanWorld();
+    stubGithub();
+    const started = await call(db, `/dashboard/${CALLER_WS}/api/apps/${GITHUB_APP_ID}/bind-installation`, {
+      method: "POST",
+      headers: { ...(await headers("alice")), "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ installationId: String(INSTALLATION) }).toString(),
+    });
+    expect(started.status).toBe(200);
+    const state = new URL(((await started.json()) as { authorize_url: string }).authorize_url).searchParams.get(
+      "state",
+    )!;
+
+    // The owner unshares during the OAuth round trip.
+    db.raw.prepare("UPDATE review_bots SET scope = 'owned' WHERE id = ?").run(APP_ROW);
+    db.raw.prepare("UPDATE github_apps SET scope = 'owned' WHERE id = ?").run(APP_ROW);
+
+    const callback = await call(
+      db,
+      `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+      { method: "GET", headers: await headers("alice", `${BIND_COOKIE}=${state}`), redirect: "manual" },
+    );
+    expect(callback.status).toBe(404);
+    expect(boundTo(db)).toBeNull();
+    expect(
+      db.raw
+        .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = ? AND workspace_id = ?")
+        .get(APP_ROW, CALLER_WS),
+    ).toBeNull();
+  });
+
+  test("the OWNER's claim still lands when the App is not shared (ownership, not the switch)", async () => {
+    // The counterpart: an owner claims its own App regardless of the shared
+    // switch, so the same re-check must NOT block it.
+    const db = await orphanWorld();
+    stubGithub();
+    // The caller's workspace OWNS the App from the start (not shared, association
+    // in CALLER_WS), so the post route's `getBindableAppByGithubId` would refuse —
+    // this test drives the step-up the setup route mints instead.
+    db.raw.prepare("UPDATE app_workspaces SET workspace_id = ? WHERE app_id = ?").run(CALLER_WS, APP_ROW);
+    db.raw.prepare("UPDATE review_bots SET workspace_id = ? WHERE id = ?").run(CALLER_WS, APP_ROW);
+    db.raw.prepare("UPDATE review_bots SET scope = 'owned' WHERE id = ?").run(APP_ROW);
+    db.raw.prepare("UPDATE github_apps SET scope = 'owned' WHERE id = ?").run(APP_ROW);
+    db.raw.prepare("UPDATE github_app_installations SET bound_workspace_id = NULL WHERE app_id = ?").run(APP_ROW);
+
+    // Mint the step-up directly: the POST bind route only admits a SHARED App,
+    // and this App is owned — the setup route is the owner's path.
+    const apps = createReviewBotsStore(db);
+    const state = await signValue(
+      JSON.stringify({
+        kind: "installation-bind",
+        nonce: "owner-claim",
+        login: "alice",
+        workspaceId: CALLER_WS,
+        botId: APP_ROW,
+        githubAppId: GITHUB_APP_ID,
+        installationId: INSTALLATION,
+        returnTo: `/dashboard/${CALLER_WS}/apps/${GITHUB_APP_ID}?from=installed`,
+        exp: Math.floor(Date.now() / 1000) + 600,
+      }),
+      SESSION_SECRET,
+    );
+    expect(await apps.getClaimableAppById(APP_ROW, GITHUB_APP_ID, CALLER_WS)).not.toBeNull();
+
+    const callback = await call(db, `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`, {
+      method: "GET",
+      headers: await headers("alice", `${BIND_COOKIE}=${state}`),
+      redirect: "manual",
+    });
+    expect(callback.status).toBe(302);
+    expect(boundTo(db)).toBe(CALLER_WS);
   });
 
   test("a mismatched GitHub account is refused and binds nothing", async () => {

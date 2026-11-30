@@ -49,7 +49,13 @@ import {
 import { attachCheckAtAcceptance, createCheckLifecycle } from "../pipeline/checks";
 import { createReviewCommenter } from "../pipeline/comment";
 import { createSecretbox } from "../dashboard/secretbox";
-import { dashboardApp, dashboardMaintenanceGate, dashboardTenantGate } from "../dashboard/index";
+import {
+  dashboardApp,
+  dashboardMaintenanceGate,
+  dashboardTenantGate,
+  installationSetupConfirmRoute,
+  installationSetupRoute,
+} from "../dashboard/index";
 import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
@@ -384,6 +390,17 @@ export async function settleRefusedAfterAttach(input: {
 
 app.get("/healthz", (c) => c.json({ ok: true, version: `v${APP_VERSION}` }));
 app.route("/dashboard", dashboardApp);
+/**
+ * The manifest's `setup_url` target: GitHub returns a fresh installation here
+ * with `installation_id`. One GitHub App has ONE setup URL, so this path names
+ * the App only — every consumer installing the shared App arrives here, and the
+ * route resolves the claiming workspace from the signed-in manager. It sits
+ * OUTSIDE `/dashboard/*` on purpose (no workspace segment to classify), and
+ * the maintenance window still closes it, exactly as it closes the dashboard.
+ */
+app.get("/setup/:appId", dashboardMaintenanceGate, installationSetupRoute);
+/** The explicit confirmation: the only half that starts the claim's OAuth. */
+app.post("/setup/:appId", dashboardMaintenanceGate, installationSetupConfirmRoute);
 app.post("/webhook/:workspaceId/:appId", async (c) => {
   const contentLength = Number(c.req.header("content-length") ?? "0");
   if (contentLength > WEBHOOK_BODY_LIMIT) {

@@ -17,12 +17,23 @@ export const FIRST_INSTANCE_COOKIE = "__Host-mstar-first-instance";
 export const FIRST_INSTANCE_MAX_AGE_SEC = 120;
 const FIRST_INSTANCE_KIND = "first-instance";
 
+/**
+ * The session cookie's payload. `kind` is the namespace marker: the same secret
+ * signs every other cookie (OAuth state, first-instance marker, the setup
+ * intent), so a verifier that accepts any well-shaped payload would let one
+ * token stand in for another. `readSessionValue` accepts `"session"` or the
+ * strict legacy key set `{login, name?, iat, exp}` (span-bounded).
+ */
 export type SessionPayload = {
+  /** Absent only on a legacy cookie minted before the marker existed. */
+  kind?: "session";
   login: string;
   name?: string;
   iat: number;
   exp: number;
 };
+
+const SESSION_KIND = "session";
 
 
 export function base64urlEncode(bytes: Uint8Array): string {
@@ -94,6 +105,7 @@ export async function createSessionValue(
 ): Promise<string> {
   const nowSec = Math.floor(nowMs / 1000);
   const payload: SessionPayload = {
+    kind: SESSION_KIND,
     login,
     ...(name ? { name } : {}),
     iat: nowSec,
@@ -102,7 +114,30 @@ export async function createSessionValue(
   return signValue(JSON.stringify(payload), secret);
 }
 
-/** Valid signature + shape + not expired → payload; anything else → null. */
+/**
+ * The keys a pre-`kind` session could carry. A legacy token must use ONLY these:
+ * every other same-secret payload (setup intent, bind state, manifest state,
+ * first-instance marker) has different keys or its own `kind`, so this shape
+ * check cannot widen into accepting one of them.
+ */
+const LEGACY_SESSION_KEYS: Record<string, true> = {
+  login: true,
+  name: true,
+  iat: true,
+  exp: true,
+};
+
+/**
+ * Valid signature + shape + not expired → payload; anything else → null.
+ *
+ * Two accepted shapes, both strict:
+ * - `kind: "session"` (what this release mints);
+ * - a LEGACY session, signed before `kind` existed: no `kind` key at all, keys a
+ *   subset of `{login, name, iat, exp}`, and a span no longer than the cookie's
+ *   own lifetime. It exists so a cookie already in a browser keeps working for
+ *   its remaining seven days instead of forcing a re-login. Any other `kind`,
+ *   or a legacy-shaped token carrying an extra key, is refused.
+ */
 export async function readSessionValue(
   value: string | undefined,
   secret: string,
@@ -111,16 +146,27 @@ export async function readSessionValue(
   if (!value) return null;
   const raw = await verifyValue(value, secret);
   if (!raw) return null;
-  let payload: SessionPayload;
+  let payload: Partial<SessionPayload> & Record<string, unknown>;
   try {
-    payload = JSON.parse(raw) as SessionPayload;
+    payload = JSON.parse(raw) as Partial<SessionPayload> & Record<string, unknown>;
   } catch {
     return null;
   }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
   if (typeof payload.login !== "string" || payload.login.length === 0) return null;
   if (typeof payload.exp !== "number") return null;
-  if (payload.exp <= Math.floor(nowMs / 1000)) return null;
-  return payload;
+  const nowSec = Math.floor(nowMs / 1000);
+  if (payload.exp <= nowSec) return null;
+
+  if (payload.kind === SESSION_KIND) return payload as SessionPayload;
+  if ("kind" in payload) return null;
+
+  // Legacy shape: the previous issuer wrote exactly these keys and nothing else.
+  const keys = Object.keys(payload);
+  if (!keys.every((key) => LEGACY_SESSION_KEYS[key] === true)) return null;
+  if (typeof payload.iat !== "number") return null;
+  if (payload.exp - payload.iat > SESSION_MAX_AGE_SEC) return null;
+  return payload as SessionPayload;
 }
 
 
@@ -169,23 +215,82 @@ export function randomToken(byteLength = 16): string {
   return base64urlEncode(bytes);
 }
 
+const RETURN_PATH_BASE = "https://placeholder.invalid";
+
 /**
- * OAuth CSRF state: HMAC-signed random token. The signed value doubles as
- * both the state cookie value and the `state` authorize param.
+ * The one return path the login leg will honour: this origin's setup route.
+ * The raw string is only a candidate — it is resolved against a placeholder
+ * origin and accepted only when EVERY part of the normalization is a no-op:
+ * the same origin, the same pathname, still under `/setup/`, no `//`, no
+ * backslash. That refuses an explicit scheme or authority, and any `.`/`..`
+ * segment in raw or percent-encoded form (normalization would shorten the
+ * path, so the pathname would no longer match). 512 chars keeps the signed
+ * cookie under a header budget.
  */
-export async function createStateValue(secret: string): Promise<string> {
-  return signValue(randomToken(), secret);
+export function safeReturnPath(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length === 0 || value.length > 512) return null;
+  if (!value.startsWith("/setup/")) return null;
+  if (value.includes("//") || value.includes("\\")) return null;
+  const queryAt = value.indexOf("?");
+  const rawPath = queryAt === -1 ? value : value.slice(0, queryAt);
+  let url: URL;
+  try {
+    url = new URL(value, RETURN_PATH_BASE);
+  } catch {
+    return null;
+  }
+  if (url.origin !== RETURN_PATH_BASE) return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.pathname !== rawPath) return null;
+  if (!url.pathname.startsWith("/setup/")) return null;
+  if (url.pathname.includes("//") || url.pathname.includes("\\")) return null;
+  return `${url.pathname}${url.search}`;
 }
 
-/** Callback check: state param must equal the cookie value AND verify. */
+/**
+ * OAuth CSRF state: HMAC-signed random token, its own expiry, and the optional
+ * post-sign-in return path (filtered here, so the callback never trusts it
+ * again). The signed value doubles as both the state cookie value and the
+ * `state` authorize param.
+ */
+export async function createStateValue(
+  secret: string,
+  returnTo?: string | null,
+  nowMs = Date.now(),
+): Promise<string> {
+  return signValue(
+    JSON.stringify({
+      nonce: randomToken(),
+      returnTo: safeReturnPath(returnTo),
+      exp: Math.floor(nowMs / 1000) + OAUTH_STATE_MAX_AGE_SEC,
+    }),
+    secret,
+  );
+}
+
+/**
+ * Callback check: state param must equal the cookie value AND verify AND be
+ * unexpired. Answers the carried return path (`null` when the flow asked for
+ * none) or null when the state itself is unacceptable.
+ */
 export async function verifyStateValue(
   cookieValue: string | undefined,
   stateParam: string | null | undefined,
   secret: string,
-): Promise<boolean> {
-  if (!cookieValue || !stateParam) return false;
-  if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(stateParam))) return false;
-  return (await verifyValue(cookieValue, secret)) !== null;
+  nowMs = Date.now(),
+): Promise<{ returnTo: string | null } | null> {
+  if (!cookieValue || !stateParam) return null;
+  if (!timingSafeEqual(enc.encode(cookieValue), enc.encode(stateParam))) return null;
+  const raw = await verifyValue(cookieValue, secret);
+  if (raw === null) return null;
+  try {
+    const payload = JSON.parse(raw) as { returnTo?: unknown; exp?: unknown };
+    if (typeof payload.exp !== "number" || payload.exp <= Math.floor(nowMs / 1000)) return null;
+    return { returnTo: safeReturnPath(typeof payload.returnTo === "string" ? payload.returnTo : null) };
+  } catch {
+    return null;
+  }
 }
 
 

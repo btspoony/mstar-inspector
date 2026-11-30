@@ -959,7 +959,7 @@ describe("Blocked and pending installations (static SSR)", () => {
     const installed = renderDetail(blockedPayload(), "installations");
     expect(installed).not.toContain(t("en", "settings.installLink"));
     expect(installed).not.toContain('href="https://github.com/apps/demo/installations/new"');
-    expect(installed).not.toContain(t("en", "settings.installPendingBind"));
+    expect(installed).not.toContain(t("en", "settings.claimAction"));
 
     expect(installed).not.toContain(t("en", "settings.appInfoDeliveryUrl"));
     expect(installed).not.toContain(t("en", "settings.appInfoRefresh"));
@@ -981,15 +981,35 @@ describe("Blocked and pending installations (static SSR)", () => {
       ],
     };
     const markup = renderDetail(pending, "installations");
-    expect(markup.match(new RegExp(t("en", "settings.installPendingBind"), "g"))).toHaveLength(2);
+    expect(markup.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
     expect(markup).toContain("acme");
     expect(markup).toContain(t("en", "settings.installPendingUnknownAccount", { id: "501" }));
 
-    const bound = renderDetail(
-      { ...pending, installation: { id: 4242, account_login: "acme", removed: false } },
+    // F-003: a claim must not swallow a DIFFERENT pending installation. The
+    // row above is already claimed here, and a second installation is still
+    // free — the manual action belongs to that second one, in its own block,
+    // beside the claim's account row.
+    const claimed: SettingsManagePayload = {
+      ...pending,
+      installation: { id: 4242, account_login: "acme", removed: false },
+      pending_installations: [
+        { installation_id: 500, account_login: "acme", seen_at: "2026-01-01 00:00:00", can_bind: true },
+        { installation_id: 501, account_login: null, seen_at: "2026-01-01 00:00:00", can_bind: true },
+      ],
+    };
+    const bound = renderDetail(claimed, "installations");
+    expect(bound.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
+    expect(bound).toContain(t("en", "settings.installBoundAccount", { account: "acme" }));
+    expect(bound).toContain(t("en", "settings.claimPendingHeading"));
+
+    // A claim GitHub has since removed is still a claim: the same pending row
+    // stays claimable, and the removal notice states the pause.
+    const removed = renderDetail(
+      { ...claimed, installation: { id: 4242, account_login: "acme", removed: true } },
       "installations",
     );
-    expect(bound).not.toContain(t("en", "settings.installPendingBind"));
+    expect(removed.match(new RegExp(t("en", "settings.claimAction"), "g"))).toHaveLength(2);
+    expect(removed).toContain(t("en", "settings.installRemoved"));
   });
 
   test("an owned target offers no bind action — the route refuses a non-shared bot", () => {
@@ -1001,7 +1021,7 @@ describe("Blocked and pending installations (static SSR)", () => {
       ],
     };
     const markup = renderDetail(ownedPending, "installations");
-    expect(markup).not.toContain(t("en", "settings.installPendingBind"));
+    expect(markup).not.toContain(t("en", "settings.claimAction"));
     expect(markup).toContain('href="https://github.com/apps/demo/installations/new"');
   });
 
