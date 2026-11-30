@@ -1,0 +1,25 @@
+-- 0128_workspace_default_app.sql — the App a workspace starts with.
+--
+-- One nullable column, not a second table: a workspace has at most one default
+-- App, and absence is a legal state. Resolution covers it — a workspace with no
+-- stored id (or one that has since been deleted, uninstalled or is no longer
+-- visible to it) falls back to its oldest visible App, and zero visible Apps
+-- resolves to "none". That is why NO backfill runs here: writing a default for
+-- every existing workspace would freeze today's oldest App into a column that
+-- is meant to record a choice, and the fallback answers the same thing until
+-- someone chooses.
+--
+-- When the workspace is the official one, this column is also the source of the
+-- platform App: the platform resolver reads the official workspace's stored id
+-- and accepts it only while the App is live and shared. The column stays a
+-- plain reference — the plan of the workspace, not a second configuration row,
+-- decides whether it is honoured.
+--
+-- Unindexed: it is read by primary key (the official workspace's row) or
+-- alongside the workspace's own App set. The one value scan is the delete
+-- cascade (`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id =
+-- ?`), bounded by the workspace-table row count.
+--
+-- Must apply AFTER 0127.
+
+ALTER TABLE workspaces ADD COLUMN default_app_id TEXT REFERENCES github_apps(id);

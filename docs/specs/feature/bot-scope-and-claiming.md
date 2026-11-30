@@ -62,6 +62,51 @@ configuration.
 - Write: trimmed, pattern-checked, and verified against a live workspace inside the batch. The value and its `platform_audit_events` row commit together; a refused write appends nothing.
 - Audit action `runtime.official_workspace.set`, target `runtime`, detail `{before, after}`.
 
+**The platform App is the official workspace's stored default.**
+`workspaces.default_app_id` (migration `0128_workspace_default_app.sql`) is the
+reference. Choosing it on the official workspace requires an App that workspace
+owns and shares — `setDefaultApp` refuses the write otherwise — and the
+read-time resolution accepts the stored id only while the App is live and
+`shared`:
+
+- **One query, shared.** `PLATFORM_APP_SQL` joins the setting, the live official
+  workspace and the App, so the answer cannot be half-true; `platformAppRow` is
+  its (internal) query and `resolvePlatformApp` is its public face, while
+  `resolveDefaultApp` calls the same query and the delete/unshare guards inspect
+  the same stored reference (`officialDefaultAppConditionSql`) instead of
+  deriving a second answer.
+- **Ownership is a write-time requirement, not a read-time check.** The read
+  does not join `app_workspaces`: an App stored while owned stays the platform
+  App on the strength of being live and `shared`, and the surfaces never
+  re-litigate the owner at read time.
+- **The oldest-visible fallback never stands in.** An id that has since been
+  deleted or unshared resolves to "no platform App" — a state the surfaces
+  report (the add-repository blocked copy, the default-App control) rather than
+  a value anything re-derives. Every other workspace treats the column as an
+  ordinary default-App choice.
+
+- **Deleting it is refused.** `softDeleteApp` answers `official_default_app`,
+  mapped to a `409` (`settings.deleteRefusedOfficialDefault`), and the guard
+  rides inside the delete's own batch. Deleting a different App clears
+  `workspaces.default_app_id` for the workspaces that named it, and the
+  last-App veto (`last_app`) still refuses a delete that would leave a live
+  workspace with no visible App.
+- **Unsharing it is refused.** `setAppScope` answers the same
+  `official_default_app` (`409`, "choose another default first"), checked in
+  the batch that would write `scope = 'owned'`. The repair in both cases is the
+  same: choose another default App on the official workspace first.
+- **The column is unindexed, not never-matched.** The read takes it by primary
+  key (the official workspace's live row) or beside the workspace's own App set;
+  `softDeleteApp`'s cascade also filters on it by value
+  (`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?` plus
+  the App-deletable condition) to clear the reference in the workspaces that
+  named a deleted App. That statement carries no `workspaces.deleted_at`
+  predicate, so the scan is bounded by the workspace table's total row count —
+  live workspaces and soft-deleted ones alike — not by a live count.
+  `0129_app_visibility_indexes.sql` adds the workspace-keyed probes the
+  visible-App reads and the last-App veto needed; the default-App reads add
+  none.
+
 The store is not renamed: `review_runtime_settings` is the platform parameter store, and keys group by domain prefix (`review.*`, `platform.*`). A future rename is its own mechanical migration.
 
 ### Installation binding
@@ -160,13 +205,15 @@ refuses `no-review-bot`.
 - A wrong installation is repaired at the installation level; no per-target binding column exists to clear. No route unbinds an installation bound to a live workspace. Deleting the wrongly bound workspace is the full repair: its binding then counts as unbound and the same batch retires its targets. Uninstalling and reinstalling the App gives a new installation id that arrives unbound, but the wrongly bound workspace's live targets keep their repository claims (delivery resolution reads targets, not bindings) until they are removed in that workspace.
 - The webhook writes installations and deliveries; it claims a null repository identity on its target and writes no installation binding.
 - A delivery whose repository matches no live target, and one matching two unclaimed rows, resolves to nothing; silently falling back would re-attribute a review.
+- The platform App is one stored reference — the official workspace's `default_app_id`, accepted while that App is live, `shared` and `active` — and every reader of the accepted value goes through the same query (`PLATFORM_APP_SQL`, behind `platformAppRow`/`resolvePlatformApp` and called by `resolveDefaultApp`). The delete/unshare/disable guards ask a narrower question about the same reference: `officialDefaultAppConditionSql` is an EXISTS naming the stored id that does not re-check the App's live/shared/active state. No fallback App ever stands in for it.
 
 ## Where it lives
 
 - `migrations/0058_review_bot_scope.sql`, `migrations/0067_repo_target_identity.sql`, `migrations/0081_drop_install_claims.sql`, `migrations/0104_bot_installation_binding.sql`
 - `migrations/0115_app_bot_split.sql` (the two entities, `github_app_installations`, `app_installations`, `app_install_bots`), `migrations/0116_github_apps_sandbox_image_drop.sql`, `migrations/0118_app_install_state_backfill.sql` (the install-state backfill), `migrations/0124_app_install_chain_guard.sql` (the chain rewrite's all-or-nothing guard)
+- `migrations/0128_workspace_default_app.sql` (`workspaces.default_app_id` — the platform App's source), `migrations/0129_app_visibility_indexes.sql` (workspace-keyed visible-App and last-App probes)
 - `migrations/0062_review_usage_indexes.sql` (the usage read's composite indexes)
-- `src/dashboard/runtime-config-store.ts` (key + domain registry), `src/dashboard/apps-store.ts` (`setAppScope`, `setReviewBotScope`, `getInstallation`, `bindInstallation`, `getClaimableAppById`, `listClaimableWorkspacesForUser`, `getBoundInstallationForWorkspace`, `listInstallationsWithClaim`, `listPendingInstallations`, `listInstalledBotIds`, `listInstallChainBots`, `replaceInstallChain`)
+- `src/dashboard/runtime-config-store.ts` (key + domain registry), `src/dashboard/apps-store.ts` (`setAppScope`, `setReviewBotScope`, `resolveDefaultApp`, `resolvePlatformApp`, `readStoredDefaultApp`, `setDefaultApp`, `softDeleteApp`, `getInstallation`, `bindInstallation`, `getClaimableAppById`, `listClaimableWorkspacesForUser`, `getBoundInstallationForWorkspace`, `listInstallationsWithClaim`, `listPendingInstallations`, `listInstalledBotIds`, `listInstallChainBots`, `replaceInstallChain`)
 - `src/dashboard/manifest.ts` (`buildManifest` — `setup_url`), `src/dashboard/session.ts` (`safeReturnPath`), `src/dashboard/index.ts` (`installationSetupRoute`, `installationSetupConfirmRoute`, `setupConfirmPage`, `mintSetupIntent`, `readSetupIntent`, `mintBindState`, `completeInstallationBind`, `bindAdmission`), `src/worker/index.ts` (the `/setup/:appId` GET and POST mounts)
 - `src/dashboard/targets-store.ts` (`resolveByRepo`), `src/admin/index.ts` (`GET /api/usage`)
 - `src/dashboard/review-usage-store.ts` (`readReviewUsage`, `reviewUsageMonth`), `src/dashboard/index.ts` (`GET /dashboard/<ref>/api/settings/review-usage`)

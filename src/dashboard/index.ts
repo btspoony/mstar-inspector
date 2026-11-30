@@ -52,6 +52,7 @@ import {
 import { GITHUB_CODE_SHAPE } from "./github-code-shape";
 import {
   AppCountExceededError,
+  AppPlanRefusedError,
   createReviewBotsStore,
   type DeliveryFilters,
   type DeliverySummary,
@@ -59,11 +60,15 @@ import {
   type GithubAppTenantRow,
   type LedgerScope,
   type PullRequestReviewing,
+  type ResolvedDefaultApp,
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
+  resolveAddRepositoryApp,
+  resolveDefaultApp,
   setAppScope,
   setBotArchived,
+  setDefaultApp,
   setReviewBotScope,
   updateBotPricing,
   updateBotProfile,
@@ -111,11 +116,13 @@ import {
   MemberCapError,
   WORKSPACE_CREATION_CLOSED_REFUSAL,
   checkEntitlement,
+  isFreeTierPlan,
   UNLIMITED_PLAN_ID,
   resolveWorkspacePlan,
   resolveWorkspacePlans,
   SHARED_BOT_REFUSAL,
   sharedBotAvailability,
+  type PlanLimits,
 } from "./entitlement";
 import { readReviewUsage, reviewUsageMonth } from "./review-usage-store";
 import { readWorkspaceQuota } from "./quota-faces";
@@ -410,12 +417,14 @@ export async function workspaceBoot(
  *
  * The plans are resolved for the whole list at once ({@link resolveWorkspacePlans}),
  * so the switcher costs one subscription read however many workspaces it names;
- * resolving row by row would repeat that read per row.
+ * resolving row by row would repeat that read per row. `plan` is the chip's
+ * display name; `planId` is the resolved tier id the SPA gates creation with,
+ * so a client-side rule never has to match on a display string.
  */
 export async function workspaceMembershipsWithPlans(
   env: Env,
   rows: WorkspaceMembershipOption[],
-): Promise<Array<WorkspaceMembershipOption & { plan: string }>> {
+): Promise<Array<WorkspaceMembershipOption & { plan: string; planId: string }>> {
   const db = dashboardD1(env);
   if (db === null) return [];
   const mode = deploymentModeOf(env.DEPLOYMENT_MODE);
@@ -424,7 +433,10 @@ export async function workspaceMembershipsWithPlans(
     rows.map((row) => row.id),
     mode,
   );
-  return rows.map((row) => ({ ...row, plan: plans.get(row.id)!.name }));
+  return rows.map((row) => {
+    const plan = plans.get(row.id)!;
+    return { ...row, plan: plan.name, planId: plan.id };
+  });
 }
 
 /**
@@ -1140,6 +1152,29 @@ async function manifestStartRoute(c: DashboardContext, workspaceRef: string | un
   const target = await resolveCreationTarget(c.env, session.login, workspaceRef);
   if (target.kind === "db_unbound") return c.text("dashboard storage is not configured", 500);
   if (target.kind !== "ok") return creationRefusal(c, session.login, target);
+  const locale = requestLocale(c);
+  const db = dashboardD1(c.env);
+  if (db === null) return c.text("dashboard storage is not configured", 500);
+  // The SAME plan + App-cap answer the commit uses, BEFORE minting a state or
+  // rendering the GitHub form: a workspace that would be refused at commit is
+  // never sent to GitHub to create an App.
+  const gate = await appCreationGate({
+    db,
+    mode: deploymentModeOf(c.env.DEPLOYMENT_MODE),
+    workspaceId: target.workspaceId,
+    apps: createReviewBotsStore(db),
+  });
+  if (gate.kind === "plan_refuses_app") {
+    logManifestFailure("start", "plan_refuses_app", { plan_id: gate.plan.id });
+    return c.html(manifestErrorPage(t(locale, "manifest.error.appPlanRefuses"), false, locale), 403);
+  }
+  if (gate.kind === "app_cap_reached") {
+    logManifestFailure("start", "app_cap_reached", { apps_per_workspace: gate.limit });
+    return c.html(
+      manifestErrorPage(t(locale, "manifest.error.appCapReached", { limit: gate.limit }), false, locale),
+      409,
+    );
+  }
   const appId = crypto.randomUUID();
   const state = await createManifestStateValue(secrets.sessionSecret, appId, target.workspaceId);
   c.header("Set-Cookie", serializeCookie(MANIFEST_STATE_COOKIE, state, MANIFEST_STATE_MAX_AGE_SEC));
@@ -1155,7 +1190,7 @@ async function manifestStartRoute(c: DashboardContext, workspaceRef: string | un
       manifest.name,
       JSON.stringify(manifest),
       buildManifestCreateUrl(state),
-      requestLocale(c),
+      locale,
       target.workspaceRef,
     ),
   );
@@ -1250,6 +1285,9 @@ dashboardApp.get("/manifest/callback", async (c) => {
         manifestErrorPage(t(locale, "manifest.error.appCapReached", { limit: outcome.limit }), false, locale),
         409,
       );
+    case "plan_refuses_app":
+      c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE), { append: true });
+      return c.html(manifestErrorPage(t(locale, "manifest.error.appPlanRefuses"), false, locale), 403);
     case "workspace_gate_unreadable":
       parkHold();
       return c.html(workspaceFloorUnreadablePage(locale, outcome.reason, target), 500);
@@ -1311,6 +1349,9 @@ dashboardApp.post("/manifest/commit", async (c) => {
         manifestErrorPage(t(locale, "manifest.error.appCapReached", { limit: outcome.limit }), false, locale),
         409,
       );
+    case "plan_refuses_app":
+      c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE));
+      return c.html(manifestErrorPage(t(locale, "manifest.error.appPlanRefuses"), false, locale), 403);
     case "workspace_gate_unreadable":
       return c.html(workspaceFloorUnreadablePage(locale, outcome.reason, target), 500);
     case "db_rejected":
@@ -1327,7 +1368,48 @@ type ManifestCommitOutcome =
   | { kind: "already_connected" }
   | { kind: "workspace_gate_unreadable"; reason?: DegradedReason }
   | { kind: "app_cap_reached"; limit: number }
+  /**
+   * Free owns no App at all (the cap is the product constant 0), so its refusal
+   * is a plan rule with no number in it — never `app_cap_reached` with a 0.
+   */
+  | { kind: "plan_refuses_app" }
   | { kind: "db_rejected" };
+
+/**
+ * The ONE plan + App-cap answer an App-creation attempt needs, taken before
+ * any creation-specific work: Free is refused without counting a single App
+ * (its zero cap refuses every count), and a plan at its configured cap is
+ * refused with that cap. Both the manifest start and the commit call it, so a
+ * user is never sent to GitHub for an App that would be refused, and the
+ * commit keeps its own guarded insert as the write-time backstop.
+ */
+async function appCreationGate(args: {
+  db: DashboardDb;
+  mode: DeploymentMode;
+  workspaceId: string;
+  apps: { countLiveApps(workspaceId: string): Promise<number> };
+}): Promise<
+  | { kind: "ok"; plan: PlanLimits }
+  | { kind: "plan_refuses_app"; plan: PlanLimits }
+  | { kind: "app_cap_reached"; plan: PlanLimits; limit: number }
+> {
+  const verdict = await checkEntitlement({
+    db: args.db,
+    mode: args.mode,
+    workspaceId: args.workspaceId,
+    kind: "app-count",
+    liveAppCount: () => args.apps.countLiveApps(args.workspaceId),
+  });
+  if (verdict.ok) return { kind: "ok", plan: verdict.plan };
+  if (verdict.refusal.kind !== "app-count") {
+    // checkEntitlement answers THIS question only with app-count refusals.
+    throw new Error(`app-count entitlement answered a ${verdict.refusal.kind} refusal`);
+  }
+  if (isFreeTierPlan(verdict.plan.id)) {
+    return { kind: "plan_refuses_app", plan: verdict.plan };
+  }
+  return { kind: "app_cap_reached", plan: verdict.plan, limit: verdict.refusal.limit };
+}
 
 async function commitManifestApp(args: {
   db: DashboardDb | null;
@@ -1343,6 +1425,19 @@ async function commitManifestApp(args: {
     return { kind: "login_mismatch" };
   }
   if (!db || workspaceId === null) return { kind: "db_unbound" };
+  const apps = createReviewBotsStore(db);
+  // Plan + App cap BEFORE any creation-specific work: a Free workspace is
+  // refused without counting, sealing credentials or reading its floor, and a
+  // capped one before the GitHub round trip's secrets are touched.
+  const gate = await appCreationGate({ db, mode, workspaceId, apps });
+  if (gate.kind === "plan_refuses_app") {
+    logManifestFailure("commit", "plan_refuses_app", { plan_id: gate.plan.id });
+    return { kind: "plan_refuses_app" };
+  }
+  if (gate.kind === "app_cap_reached") {
+    logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: gate.limit });
+    return { kind: "app_cap_reached", limit: gate.limit };
+  }
   let privateKeyEnc: string;
   let webhookSecretEnc: string;
   try {
@@ -1362,22 +1457,10 @@ async function commitManifestApp(args: {
     });
     return { kind: "encrypt_failed" };
   }
-  const apps = createReviewBotsStore(db);
   const workspaceFloor = await getWorkspaceCheckMinScore(db, workspaceId);
   if (workspaceFloor.degraded) {
     logManifestFailure("commit", "db_error", { error_type: "workspace_gate_unreadable" });
     return { kind: "workspace_gate_unreadable", reason: workspaceFloor.reason };
-  }
-  const verdict = await checkEntitlement({
-    db,
-    mode,
-    workspaceId,
-    kind: "app-count",
-    liveAppCount: () => apps.countLiveApps(workspaceId),
-  });
-  if (!verdict.ok && verdict.refusal.kind === "app-count") {
-    logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: verdict.refusal.limit });
-    return { kind: "app_cap_reached", limit: verdict.refusal.limit };
   }
   try {
     const row = await apps.createApp({
@@ -1389,10 +1472,17 @@ async function commitManifestApp(args: {
       webhookSecretEnc,
       createdBy: login,
       workspaceId,
-      maxApps: verdict.plan.appsPerWorkspace,
+      // `mode` is the authority: the insert re-resolves the plan and cap in its
+      // own transaction. This snapshot is only the fallback if it is lost.
+      maxApps: gate.plan.appsPerWorkspace,
+      mode,
     });
     return { kind: "success", row, workspaceId };
   } catch (err) {
+    if (err instanceof AppPlanRefusedError) {
+      logManifestFailure("commit", "plan_refuses_app");
+      return { kind: "plan_refuses_app" };
+    }
     if (err instanceof AppCountExceededError) {
       logManifestFailure("commit", "app_cap_reached", { apps_per_workspace: err.limit });
       return { kind: "app_cap_reached", limit: err.limit };
@@ -1733,7 +1823,13 @@ const workspaceDeleteRoute = async (c: DashboardContext) => {
   if (gate.scope.role !== "owner") {
     return c.text("Only the workspace owner can delete it.", 403);
   }
-  await deleteWorkspace(gate.db, gate.scope.workspaceId, new Date().toISOString());
+  const outcome = await deleteWorkspace(gate.db, gate.scope.workspaceId, new Date().toISOString());
+  if (outcome === "official_workspace") {
+    // The platform App is this workspace's stored default: retiring it would
+    // leave every Free workspace without one. The operator designates another
+    // workspace first (or clears the designation).
+    return c.json({ error: "official_workspace" }, 409);
+  }
   return c.json({ deleted: true, next: "/dashboard" }, 200);
 };
 
@@ -2216,6 +2312,12 @@ const appListRoute = async (c: DashboardContext) => {
       ),
     );
   }
+  // shortcut: the visible set is read twice per Apps list; upgrade: hand the resolved list in once the App count outgrows one statement.
+  const defaultApp = await resolveDefaultApp(
+    gate.db,
+    gate.scope.workspaceId,
+    deploymentModeOf(c.env.DEPLOYMENT_MODE),
+  );
   return c.json({
     viewer: { login: gate.user.github_login, role: gate.scope.role },
     ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
@@ -2274,11 +2376,83 @@ const appListRoute = async (c: DashboardContext) => {
         },
       };
     }),
+    default_app: defaultAppPayload(defaultApp),
     shared_apps: await apps.listSharedApps(gate.scope.workspaceId),
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
       canManageApp(gate.scope),
     ),
+  });
+};
+
+/**
+ * The `default_app` block both Apps routes answer, built from ONE resolver
+ * result: `app` is the resolved default (Free's fixed platform App included)
+ * and `platform_app` is NULL exactly when no platform App is resolvable.
+ * `installed` is the resolver's visibility fact, never re-derived here.
+ */
+function defaultAppPayload(resolved: ResolvedDefaultApp) {
+  return {
+    bot_id: resolved.app?.id ?? null,
+    github_app_id: resolved.app?.github_app_id ?? null,
+    platform_app:
+      resolved.platform === null
+        ? null
+        : { slug: resolved.platform.app.slug, installed: resolved.platform.visible },
+  };
+}
+
+/**
+ * The only default-App mutation. The store decides every refusal from one
+ * facts row inside the write's transaction, and answers the App plus the
+ * platform face it read in that same batch — the route never resolves again
+ * after the commit, so a write that landed cannot surface as a failure.
+ */
+const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
+  const gate = await requireMember(c);
+  if (!gate.ok) return gate.response;
+  if (!canManageApp(gate.scope)) return c.json({ error: "forbidden" }, 403);
+  let botId: unknown;
+  try {
+    botId = ((await c.req.json()) as { bot_id?: unknown } | null)?.bot_id;
+  } catch {
+    botId = undefined;
+  }
+  if (typeof botId !== "string" || botId.length === 0) {
+    return keyed400(c, "apps.defaultApp.invalid");
+  }
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const outcome = await setDefaultApp(gate.db, {
+    workspaceId: gate.scope.workspaceId,
+    appId: botId,
+    mode,
+  });
+  if (outcome.outcome === "plan_default_app_fixed") {
+    return keyed400(c, "apps.defaultApp.planFixed", undefined, 409);
+  }
+  if (outcome.outcome === "app_not_visible") {
+    return keyed400(c, "apps.defaultApp.notVisible", undefined, 404);
+  }
+  // An App the official workspace only installs can never be its default: the
+  // same refusal as an unshared one, so no copy is invented for the second face.
+  if (outcome.outcome === "official_app_not_shared" || outcome.outcome === "official_app_not_owned") {
+    return keyed400(c, "apps.defaultApp.officialNotShared", undefined, 409);
+  }
+  if (outcome.outcome === "official_app_disabled") {
+    return keyed400(c, "apps.defaultApp.officialDisabled", undefined, 409);
+  }
+  if (outcome.outcome === "workspace_not_found") {
+    return c.json({ error: "workspace not found" }, 404);
+  }
+  if (outcome.outcome === "app_row_missing_after_write") {
+    return c.json({ error: "default App write landed without its row" }, 500);
+  }
+  return c.json({
+    default_app: {
+      bot_id: outcome.app.id,
+      github_app_id: outcome.app.github_app_id,
+      platform_app: outcome.platform,
+    },
   });
 };
 
@@ -2407,9 +2581,22 @@ async function appStatusAction(
   if (!canManageApp(gate.scope)) return c.html(forbiddenPage(gate.session.login, requestLocale(c)), 403);
   if (!canWriteBotScope(app, gate.scope)) return botReadOnlyResponse(c);
   if (action === "delete") {
-    await apps.softDeleteApp(app.id);
+    const outcome = await apps.softDeleteApp(app.id);
+    if (outcome.outcome === "last_app") return keyed400(c, "settings.deleteRefusedLastApp", undefined, 409);
+    if (outcome.outcome === "official_default_app") {
+      return keyed400(c, "settings.deleteRefusedOfficialDefault", undefined, 409);
+    }
+    if (outcome.outcome === "not_found") {
+      return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+    }
   } else {
-    await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
+    const outcome = await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
+    if (outcome.outcome === "official_default_app") {
+      return keyed400(c, "settings.disableRefusedOfficialDefault", undefined, 409);
+    }
+    if (outcome.outcome === "not_found") {
+      return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+    }
   }
   return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "ok");
 }
@@ -2950,8 +3137,9 @@ function keyed400(
   c: DashboardContext,
   key: DictionaryKey,
   params?: Record<string, string | number>,
+  status: 400 | 404 | 409 = 400,
 ): Response {
-  return c.json({ key, message: t("en", key, params), ...(params ? { params } : {}) }, 400);
+  return c.json({ key, message: t("en", key, params), ...(params ? { params } : {}) }, status);
 }
 
 function settingsKeyLimitResponse(
@@ -3447,10 +3635,18 @@ type ScopeSwitchKind = "app" | "bot";
 
 const SCOPE_SWITCH_COPY: Record<
   ScopeSwitchKind,
-  { notFound: string; outsideOfficial: string }
+  { notFound: string; outsideOfficial: string; officialDefault: string }
 > = {
-  app: { notFound: "app not found", outsideOfficial: "app is outside the official workspace" },
-  bot: { notFound: "bot not found", outsideOfficial: "bot is outside the official workspace" },
+  app: {
+    notFound: "app not found",
+    outsideOfficial: "app is outside the official workspace",
+    officialDefault: "app is the official workspace's default App — choose another default first",
+  },
+  bot: {
+    notFound: "bot not found",
+    outsideOfficial: "bot is outside the official workspace",
+    officialDefault: "bot is the official workspace's default App — choose another default first",
+  },
 };
 
 function scopeSwitchRoute(kind: ScopeSwitchKind) {
@@ -3504,6 +3700,9 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
     if (outcome.outcome === "archived") return botArchivedResponse(c);
     if (outcome.outcome === "outside_official_workspace") {
       return c.json({ error: copy.outsideOfficial }, 409);
+    }
+    if (outcome.outcome === "official_default_app") {
+      return c.json({ error: copy.officialDefault }, 409);
     }
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "confirm required" }, 409);
@@ -5973,6 +6172,17 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
   if (botId === "" || repositories.length === 0) {
     return c.json({ error: "no repositories selected" }, 400);
   }
+  // The Free block runs before any App lookup: it answers from the workspace's
+  // own plan/default state and the requested id alone, so naming an App the
+  // workspace cannot see still gets the platform verdict, and a crafted
+  // request never reaches GitHub. Pro/Unlimited pass straight through.
+  const platformVerdict = await resolveAddRepositoryApp(
+    member.db,
+    member.scope.workspaceId,
+    deploymentModeOf(c.env.DEPLOYMENT_MODE),
+    botId,
+  );
+  if (!platformVerdict.ok) return c.json({ error: platformVerdict.reason }, 409);
   const apps = createReviewBotsStore(member.db);
   const named = await apps.getAppById(botId);
   if (!named || named.deleted_at !== null) return c.json({ error: "unknown app" }, 404);
@@ -6003,9 +6213,11 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     return c.json({ error: SHARED_BOT_REFUSAL(verdict.refusal.planId) }, 400);
   }
   const store = createTargetsStore(member.db);
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const created: Array<{ target_id: string; repo_id: number; repo_owner: string; repo_name: string }> = [];
   const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
-  for (const repository of repositories) {
+  const refused: Array<{ repo_id: number; owner: string; name: string }> = [];
+  for (const [index, repository] of repositories.entries()) {
     const outcome = await store.create({
       workspaceId: member.scope.workspaceId,
       botId: app.id,
@@ -6013,6 +6225,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
       repoOwner: repository.owner,
       repoName: repository.name,
       createdBy: member.user.github_login,
+      mode,
     });
     if (outcome.outcome === "created") {
       created.push({
@@ -6021,9 +6234,21 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
         repo_owner: repository.owner,
         repo_name: repository.name,
       });
-    } else {
-      duplicates.push(repository);
+      continue;
     }
+    // The write re-checked the plan/platform rule inside its own batch: a
+    // downgrade during the installation walk refuses here, not as a duplicate,
+    // and the code says which rule failed. Rows already created stay written,
+    // and every repository the request did not attempt is named as refused.
+    if (
+      outcome.outcome === "platform_app_unavailable" ||
+      outcome.outcome === "platform_app_required" ||
+      outcome.outcome === "platform_app_not_installed"
+    ) {
+      refused.push(...repositories.slice(index));
+      return c.json({ error: outcome.outcome, created, duplicates, refused }, 409);
+    }
+    duplicates.push(repository);
   }
   return c.json({ created, duplicates }, 201);
 };
@@ -6337,6 +6562,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/provider-catalog", handler: providerCatalogRoute, access: "read" },
   { method: "get", path: "/apps/:appId/onboarding", handler: appOnboardingRoute, access: "write" },
   { method: "get", path: "/api/apps", handler: appListRoute, access: "write" },
+  { method: "patch", path: "/api/default-app", handler: defaultAppWriteRoute, access: "write" },
   { method: "post", path: "/apps/:appId/disable", handler: (c) => appStatusAction(c, "disable"), access: "write" },
   { method: "post", path: "/apps/:appId/enable", handler: (c) => appStatusAction(c, "enable"), access: "write" },
   { method: "post", path: "/apps/:appId/delete", handler: (c) => appStatusAction(c, "delete"), access: "write" },

@@ -29,7 +29,7 @@ const boot: SpaBoot = {
   name: "Dana",
   workspaceRef: "ws_acme",
   deploymentMode: "saas",
-  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
 function stubPageFetch(): typeof fetch {
@@ -175,7 +175,7 @@ describe("workspace settings tabs", () => {
               ...boot,
               memberships: [
                 ...(boot.memberships ?? []),
-                { id: "ws_beta", slug: "beta", name: "Beta", role: "owner", plan: "Free" },
+                { id: "ws_beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
               ],
             },
           }),

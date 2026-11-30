@@ -605,7 +605,7 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
   test("disabled app → 404, zero enqueue", async () => {
     const db = createMigratedTestD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
-    expect(await createReviewBotsStore(db).setAppStatus(appRow.id, "disabled")).toBe(true);
+    expect(await createReviewBotsStore(db).setAppStatus(appRow.id, "disabled")).toEqual({ outcome: "ok" });
     const { queue, sent } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);
@@ -624,7 +624,9 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
   test("soft-deleted app → 404, zero enqueue", async () => {
     const db = createMigratedTestD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
-    await createReviewBotsStore(db).softDeleteApp(appRow.id);
+    // A workspace keeps at least one visible App; the keeper makes app-x deletable.
+    await seedApp(db, { slug: "app-keep", secret: "secret-keep" });
+    expect(await createReviewBotsStore(db).softDeleteApp(appRow.id)).toEqual({ outcome: "deleted" });
     const { queue, sent } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);
@@ -2185,7 +2187,8 @@ describe("per-App pause gate + last_webhook_at (spec 语义锁 B3 / L5)", () => 
     expect(await store.setReviewEnabled(appRow.id, true)).toBe(true);
     expect(appOps(db, appRow.id).review_enabled).toBe(1);
 
-    await store.softDeleteApp(appRow.id);
+    await seedApp(db, { slug: "app-keep", secret: "secret-keep" });
+    expect(await store.softDeleteApp(appRow.id)).toEqual({ outcome: "deleted" });
     expect(await store.setReviewEnabled(appRow.id, false)).toBe(false);
     expect(appOps(db, appRow.id).review_enabled).toBe(1);
 

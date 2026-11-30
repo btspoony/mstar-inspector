@@ -397,6 +397,8 @@ describe("apps-store (createReviewBotsStore)", () => {
   test("getAppForWebhook / getAppById still resolve soft-deleted rows (callers filter)", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
+    // A workspace keeps at least one visible App; the keeper makes this one deletable.
+    await seedApp(db, { githubAppId: 987650 });
     await store(db).softDeleteApp(app.id);
     const byPair = await store(db).getAppForWebhook(APP_INPUT.workspaceId, app.id);
     expect(byPair?.deleted_at).not.toBeNull();
@@ -416,6 +418,7 @@ describe("apps-store (createReviewBotsStore)", () => {
   test("getBindableAppByGithubId answers null for a soft-deleted App and a soft-deleted workspace", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db, { githubAppId: 987655 });
+    await seedApp(db, { githubAppId: 987657 });
     rawRun(db, "UPDATE github_apps SET scope = 'shared' WHERE id = ?", app.id);
     await store(db).softDeleteApp(app.id);
     // Retired and missing are the SAME answer: a bind cannot probe existence.
@@ -451,28 +454,31 @@ describe("apps-store (createReviewBotsStore)", () => {
     const deleted = await seedApp(db, { githubAppId: 3 });
     rawRun(db, "UPDATE github_apps SET created_at = '2026-01-01 00:00:00' WHERE id = ?", older.id);
     rawRun(db, "UPDATE github_apps SET created_at = '2026-02-01 00:00:00' WHERE id = ?", newer.id);
-    await store(db).softDeleteApp(deleted.id);
+    // Stamped directly: `softDeleteApp` refuses the workspace's last visible App,
+    // and this case is about which rows the page lists.
+    rawRun(db, "UPDATE github_apps SET deleted_at = datetime('now') WHERE id = ?", deleted.id);
     const listed = await store(db).listApps();
     expect(listed.map((a) => a.id)).toEqual([newer.id, older.id]);
   });
 
-  test("setAppStatus toggles active/disabled, bumps updated_at, and reports whether a row changed", async () => {
+  test("setAppStatus toggles active/disabled, bumps updated_at, and reports its outcome", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
     rawRun(db, "UPDATE github_apps SET updated_at = '2026-01-01 00:00:00' WHERE id = ?", app.id);
-    expect(await store(db).setAppStatus(app.id, "disabled")).toBe(true);
+    expect(await store(db).setAppStatus(app.id, "disabled")).toEqual({ outcome: "ok" });
     const disabled = (await store(db).getAppById(app.id))!;
     expect(disabled.status).toBe("disabled");
     expect(disabled.updated_at).not.toBe("2026-01-01 00:00:00");
-    expect(await store(db).setAppStatus(app.id, "active")).toBe(true);
-    expect(await store(db).setAppStatus("no-such-id", "disabled")).toBe(false);
+    expect(await store(db).setAppStatus(app.id, "active")).toEqual({ outcome: "ok" });
+    expect(await store(db).setAppStatus("no-such-id", "disabled")).toEqual({ outcome: "not_found" });
   });
 
   test("setAppStatus refuses to re-activate a soft-deleted app", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
+    await seedApp(db, { githubAppId: 987651 });
     await store(db).softDeleteApp(app.id);
-    expect(await store(db).setAppStatus(app.id, "active")).toBe(false);
+    expect(await store(db).setAppStatus(app.id, "active")).toEqual({ outcome: "not_found" });
     const row = (await store(db).getAppById(app.id))!;
     expect(row.status).toBe("active");
     expect(row.deleted_at).not.toBeNull();
@@ -481,14 +487,15 @@ describe("apps-store (createReviewBotsStore)", () => {
   test("softDeleteApp stamps deleted_at once (idempotent) and reports the first delete", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
-    expect(await store(db).softDeleteApp(app.id)).toBe(true);
+    await seedApp(db, { githubAppId: 987652 });
+    expect(await store(db).softDeleteApp(app.id)).toEqual({ outcome: "deleted" });
     const deleted = (await store(db).getAppById(app.id))!;
     expect(deleted.deleted_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     rawRun(db, "UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = ?", app.id);
-    expect(await store(db).softDeleteApp(app.id)).toBe(false);
+    expect(await store(db).softDeleteApp(app.id)).toEqual({ outcome: "not_found" });
     const row = (await store(db).getAppById(app.id))!;
     expect(row.deleted_at).toBe("2026-01-01 00:00:00");
-    expect(await store(db).softDeleteApp("no-such-id")).toBe(false);
+    expect(await store(db).softDeleteApp("no-such-id")).toEqual({ outcome: "not_found" });
   });
 
   test("upsertInstallation inserts, then refreshes seen_at and account_login on the same pair", async () => {
@@ -1097,6 +1104,7 @@ describe("apps-store sandbox image selection (migration 0018)", () => {
   test("setSandboxImage refuses soft-deleted apps (a deleted app is never mutated)", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
+    await seedApp(db, { githubAppId: 987653 });
     await store(db).softDeleteApp(app.id);
     const deleted = (await store(db).getAppById(app.id))!;
     expect(await store(db).setSandboxImage(app.id, "omp")).toBe(false);
@@ -1475,7 +1483,8 @@ describe("saveGithubMetadata (migrations 0019/0036)", () => {
   test("refuses soft-deleted rows exactly like setAppStatus (false, zero columns written)", async () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db);
-    expect(await store(db).softDeleteApp(app.id)).toBe(true);
+    await seedApp(db, { githubAppId: 987658 });
+    expect(await store(db).softDeleteApp(app.id)).toEqual({ outcome: "deleted" });
     expect(await store(db).saveGithubMetadata(app.id, METADATA)).toBe(false);
     const row = await store(db).getAppById(app.id);
     expect(row!.github_name).toBeNull();
@@ -1508,7 +1517,8 @@ describe("touchGithubMetadataAttempt (migration 0037)", () => {
   test("an unknown or soft-deleted id is a silent no-op", async () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db);
-    expect(await store(db).softDeleteApp(app.id)).toBe(true);
+    await seedApp(db, { githubAppId: 987659 });
+    expect(await store(db).softDeleteApp(app.id)).toEqual({ outcome: "deleted" });
 
     await store(db).touchGithubMetadataAttempt(app.id);
     await store(db).touchGithubMetadataAttempt(crypto.randomUUID());

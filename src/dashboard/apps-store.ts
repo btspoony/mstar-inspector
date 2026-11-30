@@ -3,7 +3,18 @@ import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FINDING_SEVERITIES, MUST_FIX_SEVERITY } from "../contracts/finding-severity";
 import { CHAIN_MULTIPLIER_MAX, isBotMultiplier, isRpCeiling, RP_CEILING_MAX } from "../contracts/rp-limits";
 import { getSandboxImage } from "../contracts/sandbox-images";
-import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
+import {
+  FREE_PLAN_ID,
+  PRO_PLAN_ID,
+  isFreeTierPlan,
+  resolveWorkspacePlan,
+  type PlanLimits,
+} from "./entitlement";
+import {
+  OFFICIAL_WORKSPACE_KEY,
+  getProAppLimit,
+} from "./runtime-config-store";
+import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
 /** A row of `github_apps` (D1 column names, snake_case; migrations 0004/0036). */
@@ -83,7 +94,17 @@ export type CreateAppInput = {
   webhookSecretEnc: string;
   createdBy: string;
   workspaceId: string;
+  /**
+   * The cap the caller resolved before this call; null means no cap. Ignored
+   * when `mode` is set: the guarded insert then resolves the live plan and cap
+   * itself, inside its transaction.
+   */
   maxApps: number | null;
+  /**
+   * The deployment mode for a write-time plan + App-cap resolution. Set by the
+   * manifest commit, whose start-time verdict may be stale by commit time.
+   */
+  mode?: DeploymentMode;
 };
 
 /**
@@ -99,6 +120,18 @@ export class AppCountExceededError extends Error {
     super(`apps-store: createApp refused — the workspace already owns ${limit} live Apps`);
     this.name = "AppCountExceededError";
     this.limit = limit;
+  }
+}
+
+/**
+ * Thrown by {@link createApp} when its write-time plan resolution found the
+ * workspace on the Free tier. Free owns no App at all, so this is the plan rule
+ * with no cap number — never an App-count refusal with a `0`.
+ */
+export class AppPlanRefusedError extends Error {
+  constructor() {
+    super("apps-store: createApp refused — the Free plan owns no App");
+    this.name = "AppPlanRefusedError";
   }
 }
 
@@ -564,6 +597,49 @@ async function readClock(db: AppsStoreD1): Promise<string> {
   return row.now;
 }
 
+/**
+ * The workspace's effective plan id, stated as SQL so the App insert can read
+ * it in its own transaction. THE resolution lives in `resolveWorkspacePlans`;
+ * this is that rule's one SQL spelling (`self-hosted` is applied beside it).
+ */
+const effectivePlanIdSql = (workspaceRef: string): string => `COALESCE(
+             (SELECT s.plan_id FROM workspace_subscriptions s
+               WHERE s.workspace_id = ${workspaceRef} AND s.status = 'active'),
+             '${FREE_PLAN_ID}')`;
+
+/**
+ * The live App cap as SQL: NULL is uncapped, `free` is `0`, `pro` is the
+ * caller's trusted integer (`getProAppLimit` — never a CAST of the stored
+ * string), every other plan keeps its catalogue column — an existing NULL
+ * column stays uncapped while a plan id with NO catalogue row is `0`, never
+ * uncapped. The twin of `withAppCap` in `entitlement.ts`; the two spellings are
+ * one rule and must change together.
+ */
+const effectiveAppCapSql = (
+  workspaceRef: string,
+  selfHostedRef: string,
+  proCapRef: string,
+): string => `CASE
+             WHEN ${selfHostedRef} = 1 THEN NULL
+             WHEN ${effectivePlanIdSql(workspaceRef)} = '${FREE_PLAN_ID}' THEN 0
+             WHEN ${effectivePlanIdSql(workspaceRef)} = '${PRO_PLAN_ID}' THEN ${proCapRef}
+             ELSE CASE
+               WHEN EXISTS (SELECT 1 FROM plans p
+                             WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+               THEN (SELECT p.apps_per_workspace FROM plans p
+                      WHERE p.id = ${effectivePlanIdSql(workspaceRef)})
+               ELSE 0
+             END
+           END`;
+
+/**
+ * Classifies a zero-change App insert from the batch's OWN final statement, so
+ * the reason is the plan/cap snapshot the insert tested — never a later read.
+ */
+const APP_WRITE_FACTS_SQL = `
+  SELECT ${effectiveAppCapSql("?1", "?2", "?3")} AS app_cap,
+         ${effectivePlanIdSql("?1")} AS plan_id`;
+
 function installStateFromInstallations(
   db: AppsStoreD1,
   appId: string,
@@ -937,14 +1013,36 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       if (!liveWorkspace) {
         throw new Error("apps-store: createApp target workspace is not live");
       }
+      const selfHosted = input.mode === "self-hosted" ? 1 : 0;
+      // With `mode`, the guard reads the LIVE plan inside the batch, while the
+      // Pro cap comes from its ONE trusted parser (a bound integer, never a
+      // CAST of the stored string). The caller's start-time verdict cannot hold
+      // across the GitHub round trip; without `mode`, `maxApps` is the guard.
+      // Read→insert window: a cap change landing here applies to the next request; the count check stays atomic.
+      const proCap =
+        input.mode === undefined || selfHosted === 1 ? null : (await getProAppLimit(db)).value;
       const capGuard =
-        input.maxApps === null
-          ? ""
-          : `
+        input.mode !== undefined
+          ? `
+              AND (${effectiveAppCapSql("?8", "?9", "?10")} IS NULL
+                   OR (SELECT COUNT(*)
+                         FROM app_workspaces w
+                         JOIN github_apps b ON b.id = w.app_id
+                        WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL)
+                      < ${effectiveAppCapSql("?8", "?9", "?10")})`
+          : input.maxApps === null
+            ? ""
+            : `
               AND (SELECT COUNT(*)
                      FROM app_workspaces w
                      JOIN github_apps b ON b.id = w.app_id
                     WHERE w.workspace_id = ?8 AND b.deleted_at IS NULL) < ?9`;
+      const capBind =
+        input.mode !== undefined
+          ? [selfHosted, proCap]
+          : input.maxApps === null
+            ? []
+            : [input.maxApps];
       const results = await db.batch([
         db
           .prepare(
@@ -963,7 +1061,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             input.webhookSecretEnc,
             input.createdBy,
             input.workspaceId,
-            ...(input.maxApps === null ? [] : [input.maxApps]),
+            ...capBind,
           ),
         db
           .prepare(
@@ -998,6 +1096,9 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                                    AND ib.workspace_id = a.workspace_id)`,
           )
           .bind(id, input.workspaceId),
+        ...(input.mode === undefined
+          ? []
+          : [db.prepare(APP_WRITE_FACTS_SQL).bind(input.workspaceId, selfHosted, proCap)]),
       ]);
       if (results[0]!.meta.changes === 0) {
         const stillLive = await db
@@ -1006,6 +1107,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .first<{ id: string }>();
         if (!stillLive) {
           throw new Error("apps-store: createApp target workspace is not live");
+        }
+        // The batch's own trailing facts row: the insert's refusal reason.
+        const facts = results[5]?.results[0] as
+          | { app_cap: number | null; plan_id: string }
+          | undefined;
+        if (facts !== undefined) {
+          if (isFreeTierPlan(facts.plan_id)) throw new AppPlanRefusedError();
+          if (facts.app_cap !== null) throw new AppCountExceededError(facts.app_cap);
         }
         if (input.maxApps === null) {
           throw new Error("apps-store: createApp row vanished on read-back");
@@ -1217,15 +1326,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row.github_visibility ?? "unknown";
     },
 
-    async setAppStatus(id: string, status: GithubAppStatus): Promise<boolean> {
-      const res = await db
-        .prepare(
-          `UPDATE github_apps SET status = ?, updated_at = datetime('now')
-           WHERE id = ? AND deleted_at IS NULL`,
-        )
-        .bind(status, id)
-        .run();
-      return res.meta.changes > 0;
+    async setAppStatus(id: string, status: GithubAppStatus): Promise<AppStatusOutcome> {
+      // Disabling the platform App's source is refused inside the mutation, like
+      // the delete/unshare guards; the trailing facts classify a zero change.
+      const guard =
+        status === "disabled" ? ` AND NOT ${officialDefaultAppConditionSql("?1")}` : "";
+      const [write, facts] = await db.batch([
+        db
+          .prepare(
+            `UPDATE github_apps SET status = ?2, updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL${guard}`,
+          )
+          .bind(id, status),
+        db.prepare(DELETE_APP_FACTS_SQL).bind(id),
+      ]);
+      if ((write?.meta.changes ?? 0) > 0) return { outcome: "ok" };
+      const row = facts?.results[0] as { live: number; official_default: number } | undefined;
+      if (row === undefined || row.live !== 1) return { outcome: "not_found" };
+      if (row.official_default === 1) return { outcome: "official_default_app" };
+      throw new Error("apps-store: the App status write changed no row although every guard held");
     },
 
     async setReviewEnabled(id: string, enabled: boolean): Promise<boolean> {
@@ -1267,28 +1386,55 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.meta.changes > 0;
     },
 
-    async softDeleteApp(id: string): Promise<boolean> {
-      const [botResult] = await db.batch([
-        db
-          .prepare(
-            `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ? AND deleted_at IS NULL`,
-          )
-          .bind(id),
+    async softDeleteApp(id: string): Promise<AppDeleteOutcome> {
+      // ONE atomic batch: D1 runs it in one transaction, so there is no
+      // interrupted-delete window and this code cannot leave orphans. The
+      // cascade statements run FIRST, each carrying the whole delete decision
+      // as a condition, so they write only when this call really deletes the
+      // App — a refusal (last App, official default) and a repeat delete of an
+      // App an earlier request already stamped both leave every bot, target
+      // and stored default untouched. The App's own stamp then states the same
+      // decision again; nothing can change between them in one transaction.
+      const deletable = appDeletableConditionSql("?1");
+      const results = await db.batch([
         db
           .prepare(
             `UPDATE review_bots SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ? AND deleted_at IS NULL`,
+             WHERE id = ?1 AND deleted_at IS NULL AND ${deletable}`,
           )
           .bind(id),
         db
           .prepare(
             `UPDATE review_targets SET deleted_at = datetime('now'), updated_at = datetime('now')
-             WHERE app_id = ? AND deleted_at IS NULL`,
+             WHERE app_id = ?1 AND deleted_at IS NULL AND ${deletable}`,
           )
           .bind(id),
+        db
+          .prepare(`UPDATE workspaces SET default_app_id = NULL WHERE default_app_id = ?1 AND ${deletable}`)
+          .bind(id),
+        db
+          .prepare(
+            `UPDATE github_apps SET deleted_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND NOT ${officialDefaultAppConditionSql("?1")}
+               AND NOT ${lastVisibleAppConditionSql("?1")}`,
+          )
+          .bind(id),
+        db.prepare(DELETE_APP_FACTS_SQL).bind(id),
       ]);
-      return (botResult?.meta.changes ?? 0) > 0;
+      if ((results[3]?.meta.changes ?? 0) > 0) return { outcome: "deleted" };
+
+      // Zero changes: the trailing statement names the reason in refusal
+      // precedence order. Its facts came from inside the refusing batch, so a
+      // later write cannot turn a live App into `not_found`.
+      const facts = results[4]?.results[0] as
+        | { live: number; official_default: number }
+        | undefined;
+      if (facts === undefined || facts.live !== 1) return { outcome: "not_found" };
+      if (facts.official_default === 1) return { outcome: "official_default_app" };
+      // Live, unguarded by the official default, and still not stamped: the
+      // last-App veto is the only guard the stamp could have hit.
+      return { outcome: "last_app" };
     },
 
     async touchLastWebhook(id: string): Promise<void> {
@@ -2469,6 +2615,98 @@ export function isAllDigitsId(id: string): boolean {
 export type BotScope = "owned" | "shared";
 
 /**
+ * The App named by the OFFICIAL workspace's stored default — the platform
+ * App's source. Spelled once and reused by every guard that must keep that
+ * reference alive (delete, unshare, unshare audit) and by the zero-change
+ * classification. `w` is local to the subquery, so it nests anywhere.
+ */
+const officialDefaultAppConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM workspaces w
+             JOIN review_runtime_settings s
+               ON s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = w.id
+            WHERE w.default_app_id = ${appRef} AND w.deleted_at IS NULL)`;
+
+/**
+ * The delete refusal: a live workspace that holds the App (owns or installs
+ * it) and holds nothing else would be left with zero visible Apps. Stated over
+ * the App being deleted so the guard rides INSIDE the same statement as the
+ * mutation — a pre-read could not close the race it would guard.
+ *
+ * The holders come from the App's own keys — its `app_workspaces` owner row and
+ * its `app_installations` rows — and each holder is then asked (by narrow-key
+ * lookups on its own relations) whether it has a second, live visible App. The
+ * driving set is the App's holders, never every workspace crossed with every
+ * App.
+ */
+const lastVisibleAppConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1
+             FROM (SELECT aw.workspace_id AS id
+                     FROM app_workspaces aw
+                    WHERE aw.app_id = ${appRef}
+                    UNION
+                   SELECT ai.workspace_id
+                     FROM app_installations ai
+                    WHERE ai.github_app_id = ${appRef}) holder
+             JOIN workspaces w ON w.id = holder.id
+            WHERE w.deleted_at IS NULL
+              AND NOT EXISTS (SELECT 1
+                                FROM app_workspaces aw
+                                JOIN github_apps g ON g.id = aw.app_id AND g.deleted_at IS NULL
+                               WHERE aw.workspace_id = w.id AND aw.app_id <> ${appRef})
+              AND NOT EXISTS (SELECT 1
+                                FROM app_installations ai
+                                JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
+                               WHERE ai.workspace_id = w.id AND ai.github_app_id <> ${appRef}))`;
+
+/**
+ * "This delete may proceed": the App is live and neither refusal holds. The
+ * cascade statements carry it, because they run BEFORE the App row is stamped
+ * — that ordering is what makes a refused or repeated delete write nothing
+ * (an App an earlier request already deleted is not live, so the cascade skips
+ * it and the delete below changes no row).
+ */
+const appDeletableConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM github_apps g
+            WHERE g.id = ${appRef} AND g.deleted_at IS NULL
+              AND NOT ${officialDefaultAppConditionSql(appRef)}
+              AND NOT ${lastVisibleAppConditionSql(appRef)})`;
+
+/**
+ * The zero-change classification shared by the delete and disable guards, read
+ * as the batch's LAST statement: the liveness and official-default facts a
+ * refusal is made of, taken inside the transaction that refused, so no later
+ * write can rewrite the reason. Only the facts the classifier reads are
+ * selected — the last-App veto is answered by the stamp changing no row while
+ * these two are clear.
+ */
+const DELETE_APP_FACTS_SQL = `
+  SELECT EXISTS (SELECT 1 FROM github_apps WHERE id = ?1 AND deleted_at IS NULL) AS live,
+         ${officialDefaultAppConditionSql("?1")} AS official_default`;
+
+/**
+ * The App delete's outcome. Refusals are VALUES, not thrown strings: the route
+ * maps each one to its keyed 409 body. `last_app` and `official_default_app`
+ * are the two states the guarded batch refuses to leave behind — a live
+ * workspace with zero visible Apps, and the platform App's source.
+ */
+export type AppDeleteOutcome =
+  | { outcome: "deleted" }
+  | { outcome: "last_app" }
+  | { outcome: "official_default_app" }
+  | { outcome: "not_found" };
+
+/**
+ * The status transition's outcome. Refusals are VALUES like the delete's: the
+ * route maps them to frozen status/body pairs. Disabling the App that is the
+ * official workspace's stored default is refused — it would silently remove
+ * the platform App every Free workspace reviews through.
+ */
+export type AppStatusOutcome =
+  | { outcome: "ok" }
+  | { outcome: "official_default_app" }
+  | { outcome: "not_found" };
+
+/**
  * The scope transition's outcome. Refusals are VALUES, not thrown strings: the
  * route maps each one to its frozen status/body pair and never parses a message.
  */
@@ -2476,6 +2714,7 @@ export type BotScopeOutcome =
   | { outcome: "ok"; scope: BotScope; sharedAt: string | null }
   | { outcome: "bot_not_found" }
   | { outcome: "outside_official_workspace" }
+  | { outcome: "official_default_app" }
   | { outcome: "confirm_required" }
   | { outcome: "forbidden" }
   | { outcome: "archived" };
@@ -2515,7 +2754,8 @@ export type BotScopeRow = {
 };
 
 const APP_SCOPE_READ_SQL = `
-  SELECT scope, shared_at FROM github_apps WHERE id = ? AND deleted_at IS NULL`;
+  SELECT scope, shared_at, ${officialDefaultAppConditionSql("github_apps.id")} AS official_default
+    FROM github_apps WHERE id = ? AND deleted_at IS NULL`;
 
 const REVIEW_BOT_SCOPE_READ_SQL = `
   SELECT scope, shared_at, workspace_id, archived_at FROM review_bots WHERE id = ? AND deleted_at IS NULL`;
@@ -2605,11 +2845,13 @@ const APP_SCOPE_UNSHARE_AUDIT_SQL = `
            'after', json_object('scope', 'owned', 'shared_at', NULL)),
          ?4
    WHERE EXISTS (SELECT 1 FROM github_apps b
-                  WHERE b.id = ?3 AND b.deleted_at IS NULL AND b.scope <> 'owned')`;
+                  WHERE b.id = ?3 AND b.deleted_at IS NULL AND b.scope <> 'owned'
+                    AND NOT ${officialDefaultAppConditionSql("b.id")})`;
 
 const APP_SCOPE_UNSHARE_SQL = `
   UPDATE github_apps SET scope = 'owned', shared_at = NULL
-   WHERE id = ?1 AND deleted_at IS NULL AND scope <> 'owned'`;
+   WHERE id = ?1 AND deleted_at IS NULL AND scope <> 'owned'
+     AND NOT ${officialDefaultAppConditionSql("?1")}`;
 
 const REVIEW_BOT_SCOPE_SHARE_AUDIT_SQL = `
   INSERT INTO platform_audit_events
@@ -2690,9 +2932,15 @@ async function scopeTransition(
   const persisted = await db
     .prepare(sql.read)
     .bind(id)
-    .first<{ scope: BotScope; shared_at: string | null; archived_at?: string | null }>();
+    .first<{
+      scope: BotScope;
+      shared_at: string | null;
+      archived_at?: string | null;
+      official_default?: number;
+    }>();
   if (persisted === null) return { outcome: "bot_not_found" };
   if (persisted.scope === scope) return { outcome: "ok", scope, sharedAt: persisted.shared_at };
+  if (persisted.official_default === 1) return { outcome: "official_default_app" };
   return { outcome: "outside_official_workspace" };
 }
 
@@ -2917,6 +3165,366 @@ export async function readBotOwnerWorkspace(
 export async function listBotScopes(db: AppsStoreD1): Promise<BotScopeRow[]> {
   const res = await db.prepare(BOT_SCOPE_LIST_SQL).all<BotScopeRow>();
   return res.results;
+}
+
+/**
+ * The platform App as the surfaces render it: enough to link its install page
+ * and to name it, not the credentials. `slug` is the GitHub slug the install
+ * URL needs; NULL when the App's profile was never synced.
+ */
+export type PlatformApp = { id: string; githubAppId: number; slug: string | null; name: string };
+
+/**
+ * What a workspace starts with, and the plan that decided it. `app` is the
+ * platform App on Free, the stored-or-oldest-visible App on Pro/Unlimited, and
+ * NULL only when the workspace has no App to start with at all.
+ */
+export type ResolvedDefaultApp = {
+  plan: PlanLimits;
+  app: GithubAppRow | null;
+  platform: { app: PlatformApp; visible: boolean } | null;
+};
+
+/** The platform App as the write answer states it: link slug + usability here. */
+export type DefaultAppPlatform = { slug: string | null; installed: boolean };
+
+/**
+ * The default-App write's outcome. Same value-not-message rule as
+ * {@link BotScopeOutcome}: the route maps each value to its frozen status. The
+ * `ok` value carries BOTH faces the response needs, read in the writing batch,
+ * so the route never resolves again after commit.
+ */
+export type DefaultAppOutcome =
+  | { outcome: "ok"; app: GithubAppRow; platform: DefaultAppPlatform | null }
+  | { outcome: "plan_default_app_fixed" }
+  | { outcome: "app_not_visible" }
+  | { outcome: "official_app_not_shared" }
+  | { outcome: "official_app_not_owned" }
+  | { outcome: "official_app_disabled" }
+  | { outcome: "app_row_missing_after_write" }
+  | { outcome: "workspace_not_found" };
+
+/**
+ * The Apps a workspace can use — the ones it owns plus the ones its install
+ * state names — live only, in ASCENDING order, because the first row is the
+ * fallback every resolution ends at. The ownership join is restricted to the
+ * caller, so `workspace_id` is NULL for an App the workspace only installs.
+ * Deliberately not `listApps`' DESC page order.
+ */
+const VISIBLE_APPS_SQL = `SELECT g.*, w.workspace_id FROM github_apps g LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1 WHERE g.deleted_at IS NULL AND (w.workspace_id = ?1 OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1)) ORDER BY g.created_at, g.id`;
+
+/**
+ * The visible set as a condition over `github_apps` alias `g` — the same set
+ * `VISIBLE_APPS_SQL` returns, stated here so the writer can carry it INSIDE the
+ * batch it mutates (a pre-read cannot close the race it guards).
+ */
+const visibleAppConditionSql = (appRef: string) => `EXISTS (
+           SELECT 1 FROM github_apps g
+            WHERE g.id = ${appRef} AND g.deleted_at IS NULL
+              AND (EXISTS (SELECT 1 FROM app_workspaces w
+                            WHERE w.app_id = g.id AND w.workspace_id = ?1)
+                OR EXISTS (SELECT 1 FROM app_installations ai
+                            WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1)))`;
+
+/** The workspace named by `platform.official_workspace_id` and still live. */
+const officialWorkspaceConditionSql = (workspaceRef: string) => `EXISTS (
+           SELECT 1 FROM review_runtime_settings s
+             JOIN workspaces o ON o.id = s.value AND o.deleted_at IS NULL
+            WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND o.id = ${workspaceRef})`;
+
+const STORED_DEFAULT_APP_SQL = `
+  SELECT default_app_id FROM workspaces WHERE id = ?1 AND deleted_at IS NULL`;
+
+/**
+ * The platform App: the official workspace's STORED default App while it is
+ * live, `shared` and `active`. The oldest-visible fallback never stands in for
+ * it — an unshared, disabled or deleted one is "no platform App", which is a
+ * state the surfaces report. One statement, so no step can be half-true.
+ */
+const PLATFORM_APP_SQL = `
+  SELECT a.*
+    FROM review_runtime_settings s
+    JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                       AND a.scope = 'shared' AND a.status = 'active'
+   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
+   LIMIT 1`;
+
+/**
+ * Free-ness stated as SQL, for the guard that must run inside the mutation:
+ * `saas` needs an ACTIVE subscription whose plan is not `free` (an absent row
+ * resolves to Free), and `self-hosted` is unlimited by definition — `?3 = 1`.
+ */
+const paidPlanConditionSql = `(?3 = 1 OR EXISTS (
+           SELECT 1 FROM workspace_subscriptions s
+            WHERE s.workspace_id = ?1 AND s.status = 'active' AND s.plan_id <> 'free'))`;
+
+/**
+ * Everything the write decides on, in one statement: workspace liveness (no
+ * row = gone), the plan gate, visible-set membership, and the official
+ * workspace's requirements — the App is `shared`, owned by that workspace (an
+ * installed-only App can never become the platform App) and `active`, each a
+ * separate fact so the refusal names the one the operator must fix. The same
+ * statement classifies a zero-change result inside the batch.
+ */
+const DEFAULT_APP_WRITE_FACTS_SQL = `
+  SELECT ${officialWorkspaceConditionSql("w.id")} AS official,
+         EXISTS (SELECT 1 FROM github_apps a
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.scope = 'shared') AS app_shared,
+         EXISTS (SELECT 1 FROM github_apps a
+                  WHERE a.id = ?2 AND a.deleted_at IS NULL AND a.status = 'active') AS app_active,
+         EXISTS (SELECT 1 FROM app_workspaces ao
+                  WHERE ao.app_id = ?2 AND ao.workspace_id = w.id) AS app_owned,
+         ${visibleAppConditionSql("?2")} AS visible,
+         ${paidPlanConditionSql} AS plan_open
+    FROM workspaces w
+   WHERE w.id = ?1 AND w.deleted_at IS NULL`;
+
+const SET_DEFAULT_APP_SQL = `
+  UPDATE workspaces SET default_app_id = ?2
+   WHERE id = ?1 AND deleted_at IS NULL
+     AND ${paidPlanConditionSql}
+     AND ${visibleAppConditionSql("?2")}
+     AND (NOT ${officialWorkspaceConditionSql("?1")}
+          OR (EXISTS (SELECT 1 FROM github_apps a
+                       WHERE a.id = ?2 AND a.deleted_at IS NULL
+                         AND a.scope = 'shared' AND a.status = 'active')
+              AND EXISTS (SELECT 1 FROM app_workspaces ao
+                           WHERE ao.app_id = ?2 AND ao.workspace_id = ?1)))`;
+
+/**
+ * The row the success answer carries, selected INSIDE the batch that wrote it:
+ * the App by id while it is live, with the caller's ownership marker attached
+ * the way the visible-set read attaches it. Nothing can delete the row between
+ * the UPDATE and this statement (one transaction), so a landed write always has
+ * its payload — and a post-commit delete elsewhere cannot take it away.
+ */
+const DEFAULT_APP_PAYLOAD_SQL = `
+  SELECT g.*, w.workspace_id
+    FROM github_apps g
+    LEFT JOIN app_workspaces w ON w.app_id = g.id AND w.workspace_id = ?1
+   WHERE g.id = ?2 AND g.deleted_at IS NULL`;
+
+/**
+ * The platform App face of the same answer, read INSIDE the write's batch so a
+ * committed write never depends on a post-commit resolution: the official
+ * workspace's live, shared and active stored default, plus whether this
+ * workspace can use it. `?1` is the writing workspace.
+ */
+const DEFAULT_APP_PLATFORM_SQL = `
+  SELECT a.github_slug AS slug, ${visibleAppConditionSql("a.id")} AS installed
+    FROM review_runtime_settings s
+    JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                       AND a.scope = 'shared' AND a.status = 'active'
+   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
+   LIMIT 1`;
+
+function platformAppOf(row: GithubAppRow): PlatformApp {
+  return { id: row.id, githubAppId: row.github_app_id, slug: row.github_slug, name: row.name };
+}
+
+/** The Apps a workspace owns or installs, live, oldest first — the visible set. */
+export async function visibleApps(db: AppsStoreD1, workspaceId: string): Promise<GithubAppRow[]> {
+  const res = await db.prepare(VISIBLE_APPS_SQL).bind(workspaceId).all<GithubAppRow>();
+  return res.results;
+}
+
+/** The raw stored id — NULL for an absent column and for an absent workspace alike. */
+export async function readStoredDefaultApp(
+  db: AppsStoreD1,
+  workspaceId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(STORED_DEFAULT_APP_SQL)
+    .bind(workspaceId)
+    .first<{ default_app_id: string | null }>();
+  return row?.default_app_id ?? null;
+}
+
+/**
+ * The platform App row — the official workspace's STORED default App while it
+ * is live, `shared` and active. THE platform resolution: one statement, so the
+ * answer cannot be half-true, and every reader goes through this function.
+ */
+async function platformAppRow(db: AppsStoreD1): Promise<GithubAppRow | null> {
+  return db.prepare(PLATFORM_APP_SQL).first<GithubAppRow>();
+}
+
+/**
+ * The platform App, or NULL when the official workspace or its shared default
+ * is missing. The public face of {@link platformAppRow}.
+ */
+export async function resolvePlatformApp(db: AppsStoreD1): Promise<PlatformApp | null> {
+  const row = await platformAppRow(db);
+  return row === null ? null : platformAppOf(row);
+}
+
+/**
+ * The App a workspace starts with. The plan decides first: Free always reviews
+ * through the platform App and IGNORES any stored id (a stored one survives a
+ * downgrade without effect); Pro/Unlimited honour the stored id only while it
+ * is still visible and fall back to the oldest visible App otherwise. Neither
+ * path fabricates one — zero visible Apps stays NULL.
+ *
+ * The platform row is read ONCE and feeds both faces: reducing it separately
+ * would let an unshare between the two reads report a platform App next to no
+ * resolved App.
+ */
+export async function resolveDefaultApp(
+  db: AppsStoreD1,
+  workspaceId: string,
+  mode: DeploymentMode,
+): Promise<ResolvedDefaultApp> {
+  const [plan, visible, stored, platformRow] = await Promise.all([
+    resolveWorkspacePlan(db, workspaceId, mode),
+    visibleApps(db, workspaceId),
+    readStoredDefaultApp(db, workspaceId),
+    platformAppRow(db),
+  ]);
+  const platform =
+    platformRow === null
+      ? null
+      : { app: platformAppOf(platformRow), visible: visible.some((app) => app.id === platformRow.id) };
+  const app = isFreeTierPlan(plan.id)
+    ? platformRow
+    : (visible.find((candidate) => candidate.id === stored) ?? visible[0] ?? null);
+  return { plan, app, platform };
+}
+
+/**
+ * The add-repository verdict. The three refusals are plain codes, not i18n
+ * keys: they are crafted-request backstops, the dialog explains both blocked
+ * states from the payload before any submit.
+ */
+export type AddRepositoryAppVerdict =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "platform_app_unavailable" | "platform_app_not_installed" | "platform_app_required";
+    };
+
+/**
+ * The Free add-repository gate's ONE fact beyond the plan: the platform App id
+ * and whether this workspace can use it. No visible-set read and no sort — a
+ * paid workspace never pays for an unrelated Apps read, and a Free one asks
+ * exactly this question.
+ */
+const PLATFORM_APP_INSTALL_SQL = `
+  SELECT a.id,
+         (EXISTS (SELECT 1 FROM app_workspaces aw
+                   WHERE aw.app_id = a.id AND aw.workspace_id = ?1)
+          OR EXISTS (SELECT 1 FROM app_installations ai
+                      WHERE ai.github_app_id = a.id AND ai.workspace_id = ?1)) AS installed
+    FROM review_runtime_settings s
+    JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+    JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
+                       AND a.scope = 'shared' AND a.status = 'active'
+   WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}'
+   LIMIT 1`;
+
+/**
+ * Whether this workspace may add a repository through the named App. A Free
+ * workspace reviews through the platform App: it must exist, be installed
+ * here, and be the one the request names. Pro/Unlimited pass and keep the
+ * route's own visibility check. Only the plan and the platform row are read —
+ * never the full visible set, so an unrelated Apps read cannot block creation.
+ */
+export async function resolveAddRepositoryApp(
+  db: AppsStoreD1,
+  workspaceId: string,
+  mode: DeploymentMode,
+  requestedAppId: string,
+): Promise<AddRepositoryAppVerdict> {
+  const plan = await resolveWorkspacePlan(db, workspaceId, mode);
+  if (!isFreeTierPlan(plan.id)) return { ok: true };
+  const platform = await db
+    .prepare(PLATFORM_APP_INSTALL_SQL)
+    .bind(workspaceId)
+    .first<{ id: string; installed: number }>();
+  if (platform === null) return { ok: false, reason: "platform_app_unavailable" };
+  if (platform.installed !== 1) return { ok: false, reason: "platform_app_not_installed" };
+  if (requestedAppId !== platform.id) return { ok: false, reason: "platform_app_required" };
+  return { ok: true };
+}
+
+/**
+ * Choose the default App. EVERY refusal before the write is read from ONE facts
+ * row — liveness, plan gate, visibility, share and ownership — in that
+ * precedence, so no reason is assembled from two snapshots: a later visible-set
+ * read could otherwise answer `app_not_visible` for a workspace that has since
+ * gone Free, masking the higher-precedence plan refusal. The guarded UPDATE
+ * then states the same facts as conditions, and the batch's trailing statement
+ * re-reads them INSIDE the transaction that refused, so a change landing after
+ * it cannot rewrite the reason either. `workspace_not_found` stays reserved for
+ * a workspace that was genuinely absent when it refused. The success payload is
+ * the batch's OWN trailing SELECT, so it is read in the transaction that wrote
+ * it: a delete landing after the commit cannot turn a landed write into an
+ * error, and a landed write without a row is an invariant violation, named
+ * rather than reported as a refusal.
+ */
+export async function setDefaultApp(
+  db: AppsStoreD1,
+  input: { workspaceId: string; appId: string; mode: DeploymentMode },
+): Promise<DefaultAppOutcome> {
+  const { workspaceId, appId, mode } = input;
+  const selfHosted = mode === "self-hosted" ? 1 : 0;
+  type WriteFacts = {
+    official: number;
+    app_shared: number;
+    app_active: number;
+    app_owned: number;
+    visible: number;
+    plan_open: number;
+  };
+  const factsStatement = () =>
+    db.prepare(DEFAULT_APP_WRITE_FACTS_SQL).bind(workspaceId, appId, selfHosted);
+
+  const facts = await factsStatement().first<WriteFacts>();
+  if (facts === null) return { outcome: "workspace_not_found" };
+  if (facts.plan_open !== 1) return { outcome: "plan_default_app_fixed" };
+  if (facts.visible !== 1) return { outcome: "app_not_visible" };
+  if (facts.official === 1 && facts.app_shared !== 1) return { outcome: "official_app_not_shared" };
+  if (facts.official === 1 && facts.app_owned !== 1) return { outcome: "official_app_not_owned" };
+  if (facts.official === 1 && facts.app_active !== 1) return { outcome: "official_app_disabled" };
+
+  const [write, payload, platform, trailing] = await db.batch([
+    db.prepare(SET_DEFAULT_APP_SQL).bind(workspaceId, appId, selfHosted),
+    db.prepare(DEFAULT_APP_PAYLOAD_SQL).bind(workspaceId, appId),
+    db.prepare(DEFAULT_APP_PLATFORM_SQL).bind(workspaceId),
+    factsStatement(),
+  ]);
+  if ((write?.meta.changes ?? 0) > 0) {
+    const app = payload?.results[0] as GithubAppRow | undefined;
+    if (app === undefined) return { outcome: "app_row_missing_after_write" };
+    const platformRow = platform?.results[0] as { slug: string | null; installed: number } | undefined;
+    return {
+      outcome: "ok",
+      app,
+      platform:
+        platformRow === undefined
+          ? null
+          : { slug: platformRow.slug, installed: platformRow.installed === 1 },
+    };
+  }
+
+  const refusal = trailing?.results[0] as WriteFacts | undefined;
+  if (refusal === undefined) return { outcome: "workspace_not_found" };
+  if (refusal.plan_open !== 1) return { outcome: "plan_default_app_fixed" };
+  if (refusal.visible !== 1) return { outcome: "app_not_visible" };
+  if (refusal.official === 1 && refusal.app_shared !== 1) {
+    return { outcome: "official_app_not_shared" };
+  }
+  if (refusal.official === 1 && refusal.app_owned !== 1) {
+    return { outcome: "official_app_not_owned" };
+  }
+  if (refusal.official === 1 && refusal.app_active !== 1) {
+    return { outcome: "official_app_disabled" };
+  }
+  // Every guard the UPDATE states held in the same transaction, so the write
+  // must have landed. Reaching here means the statement and this classifier
+  // disagree — a bug, never a refusal a caller could act on.
+  throw new Error("apps-store: the default-App write changed no row although every guard held");
 }
 
 type PullRequestBaseRow = {

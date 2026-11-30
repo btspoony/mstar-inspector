@@ -282,6 +282,7 @@ describe("the SPA parser applies the same domain", () => {
     // The list's plan fact: `parseApps` fails an absence without `quota_error`,
     // so a fixture that omits it describes no payload the route can serve.
     month_plan_rp: null,
+    default_app: null,
     apps: [
       {
         github_app_id: 1,

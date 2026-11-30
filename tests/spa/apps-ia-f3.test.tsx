@@ -10,10 +10,13 @@
  *     effective; a shared bot's stored multiplier shows through.
  */
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { Window as DomWindow } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
-import { AppsView } from "../../src/spa/pages/AppsPage";
+import { AppsPage, AppsView, type DefaultAppWrite } from "../../src/spa/pages/AppsPage";
+import type { SpaBoot } from "../../src/spa/boot";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { BotsView, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { usageCeilingCell } from "../../src/spa/pages/credits";
@@ -22,6 +25,7 @@ import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { SettingsPayload } from "../../src/spa/pages/data";
 import { legacyBotsTabRedirect } from "../../src/spa/routes";
 import { withLocation } from "./browser-stub";
+import { installDom } from "./dom";
 
 // --------------------------------------------------------------------- item 9
 
@@ -51,6 +55,7 @@ describe("item 9 — one bot directory", () => {
             viewer: { login: "mallory", role: "admin" },
             apps: [app({ installed: true })],
             shared_bots: [],
+            default_app: null,
           },
           canCreate: true,
           unavailableReason: "",
@@ -289,5 +294,791 @@ describe("item 13 — the shared cell helper", () => {
     expect(
       usageCeilingCell("en", null, { owned: false, quotaError: false, ceilingRp: 5000 }),
     ).toBe(t("en", "bots.monthNone"));
+  });
+});
+
+// ------------------------------------------ default-App selector (S5/S6/S9)
+
+const selectorPayload = (overrides: Partial<AppsPayload> = {}): AppsPayload => ({
+  viewer: { login: "mallory", role: "admin" },
+  apps: [
+    app({ github_app_id: 101, bot_id: "bot-1", github_name: "First App", github_slug: "first" }),
+    app({ github_app_id: 102, bot_id: "bot-2", github_name: "Second App", github_slug: "second" }),
+  ],
+  shared_bots: [],
+  shared_apps: [],
+  default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null },
+  month_plan_rp: null,
+  quota_error: false,
+  ...overrides,
+});
+
+function renderApps(payload: AppsPayload, write: Partial<DefaultAppWrite> = {}): string {
+  return withLocation("/dashboard/acme/apps", () =>
+    renderToStaticMarkup(
+      createElement(AppsView, {
+        locale: "en",
+        state: "ok",
+        payload,
+        canCreate: true,
+        unavailableReason: "",
+        tab: "installed",
+        onRetry: () => {},
+        defaultApp: {
+          planFixed: false,
+          saving: false,
+          saved: false,
+          failed: false,
+          onChoose: () => {},
+          ...write,
+        },
+      }),
+    ),
+  );
+}
+
+describe("default-App selector", () => {
+  test("an owner/admin gets the labelled selector and no fixed-rule line", () => {
+    const markup = renderApps(selectorPayload());
+    expect(markup).toContain(t("en", "apps.defaultApp.label"));
+    expect(markup).toContain('role="combobox"');
+    expect(markup).not.toContain(t("en", "apps.defaultApp.planFixed"));
+  });
+
+  test("Free states the fixed rule and renders no control (S5)", () => {
+    const markup = renderApps(selectorPayload(), { planFixed: true });
+    expect(markup).toContain(t("en", "apps.defaultApp.planFixed"));
+    expect(markup).not.toContain('data-slot="default-app"');
+    expect(markup).not.toContain('role="combobox"');
+  });
+
+  test("a single visible App states the rule instead of a dead selector", () => {
+    const markup = renderApps(
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", github_slug: "only" })],
+        default_app: null,
+      }),
+    );
+    expect(markup).toContain('data-slot="default-app-single"');
+    expect(markup).toContain("Only App");
+    expect(markup).not.toContain('role="combobox"');
+    expect(markup).not.toContain(t("en", "apps.defaultApp.saveFailed"));
+  });
+
+  test("a member renders neither the control nor the Free statement", () => {
+    for (const planFixed of [false, true]) {
+      const markup = renderApps(selectorPayload({ viewer: { login: "mallory", role: "member" } }), {
+        planFixed,
+      });
+      expect(markup).not.toContain('role="combobox"');
+      expect(markup).not.toContain(t("en", "apps.defaultApp.planFixed"));
+    }
+  });
+});
+
+const PRO_BOOT: SpaBoot = {
+  locale: "en",
+  login: "mallory",
+  name: null,
+  workspaceRef: "acme",
+  memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+};
+
+async function pickDefaultApp(win: DomWindow, label: string): Promise<void> {
+  const trigger = win.document.querySelector('[role="combobox"]');
+  await act(async () => {
+    trigger?.dispatchEvent(
+      new win.PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerType: "mouse",
+      }),
+    );
+    trigger?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  const option = [...win.document.querySelectorAll('[role="option"]')].find(
+    (node) => node.textContent === label,
+  );
+  await act(async () => {
+    option?.dispatchEvent(
+      new win.PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerType: "mouse",
+      }),
+    );
+    option?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+}
+
+async function mountApps(
+  boot: SpaBoot,
+  payload: AppsPayload,
+  answer: unknown = payload,
+  url = "http://localhost/dashboard/acme/apps",
+) {
+  const { win, cleanup } = installDom(url);
+  const realFetch = globalThis.fetch;
+  const sent: Array<{ url: string; method: string; body: string | null }> = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const wire = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? init.body : null,
+    };
+    sent.push(wire);
+    return new Response(JSON.stringify(wire.method === "PATCH" ? answer : payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as unknown as typeof fetch;
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  await act(async () => root.render(createElement(AppsPage, { boot })));
+  for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+  return {
+    win,
+    sent,
+    trigger: (): string => container.querySelector('[role="combobox"]')?.textContent ?? "",
+    text: (): string => container.textContent ?? "",
+    pick: (label: string): Promise<void> => pickDefaultApp(win, label),
+    unmount: async (): Promise<void> => {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    },
+  };
+}
+
+describe("default-App selector (mounted)", () => {
+  test("Free manager sees the fixed rule only; a member and an unknown plan see no control", async () => {
+    const free = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+      },
+      selectorPayload(),
+    );
+    try {
+      expect(free.trigger()).toBe("");
+      expect(free.text()).toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await free.unmount();
+    }
+
+    const member = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Pro", planId: "pro" }],
+      },
+      selectorPayload({ viewer: { login: "mallory", role: "member" } }),
+    );
+    try {
+      expect(member.trigger()).toBe("");
+      expect(member.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await member.unmount();
+    }
+
+    // Fail closed: a boot that lists no membership cannot name a plan.
+    const unknownPlan = await mountApps(
+      { locale: "en", login: "mallory", name: null, workspaceRef: "acme" },
+      selectorPayload(),
+    );
+    try {
+      expect(unknownPlan.trigger()).toBe("");
+      expect(unknownPlan.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await unknownPlan.unmount();
+    }
+  });
+
+  test("the addressed Pro workspace decides, not the Free first row", async () => {
+    const view = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [
+          { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
+          { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        ],
+      },
+      selectorPayload(),
+      { default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null } },
+      "http://localhost/dashboard/apps",
+    );
+    try {
+      expect(view.trigger()).toContain("Second App");
+      await view.pick("First App");
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(view.trigger()).toContain("First App");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an explicit unmatched ref renders no plan-derived control", async () => {
+    const view = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+      },
+      selectorPayload(),
+      undefined,
+      "http://localhost/dashboard/ghost/apps",
+    );
+    try {
+      expect(view.trigger()).toBe("");
+      expect(view.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+      expect(view.text()).not.toContain(t("en", "apps.defaultApp.label"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("the addressed Free workspace decides, not the paid first row", async () => {
+    const view = await mountApps(
+      {
+        ...PRO_BOOT,
+        memberships: [
+          { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+          { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+        ],
+      },
+      selectorPayload(),
+      undefined,
+      "http://localhost/dashboard/apps",
+    );
+    try {
+      expect(view.trigger()).toBe("");
+      expect(view.text()).toContain(t("en", "apps.defaultApp.planFixed"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a ref-less mount with no addressed workspace borrows no first-row plan", async () => {
+    const view = await mountApps(
+      {
+        ...PRO_BOOT,
+        workspaceRef: undefined,
+        memberships: [
+          { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+          { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+        ],
+      },
+      selectorPayload(),
+      undefined,
+      "http://localhost/dashboard/apps",
+    );
+    try {
+      // No plan fact for the page's own request: neither the Free rule nor a
+      // writable selector may borrow rows[0].
+      expect(view.text()).not.toContain(t("en", "apps.defaultApp.planFixed"));
+      expect(view.text()).not.toContain(t("en", "apps.defaultApp.label"));
+      expect(view.trigger()).toBe("");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("the write re-renders from the returned block, not the chosen row", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({
+        apps: [
+          ...selectorPayload().apps,
+          app({ github_app_id: 103, bot_id: "bot-3", github_name: "Third App", github_slug: "third" }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null },
+      }),
+      // The server re-resolves to a third App: neither the initial bot-1 nor
+      // the chosen bot-2, so an echo of either (or an ignored answer) shows.
+      { default_app: { bot_id: "bot-3", github_app_id: 103, platform_app: null } },
+    );
+    try {
+      expect(view.trigger()).toContain("First App");
+      await view.pick("Second App");
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-2" }));
+      expect(view.trigger()).toContain("Third App");
+      expect(view.trigger()).not.toContain("First App");
+      expect(view.trigger()).not.toContain("Second App");
+      expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("opens on the first visible App when the stored default is stale", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({ default_app: { bot_id: "bot-gone", github_app_id: 999, platform_app: null } }),
+    );
+    try {
+      expect(view.trigger()).toContain("First App");
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+/**
+ * The default-App face's visible text: the selector's trigger when the
+ * workspace offers a choice, or the single-App static rule's statement.
+ */
+function defaultAppText(container: {
+  querySelector(selector: string): { textContent: string | null } | null;
+}): string {
+  return (
+    container.querySelector('[data-slot="default-app"] [role="combobox"]')?.textContent ??
+    container.querySelector('[data-slot="default-app-single"]')?.textContent ??
+    ""
+  );
+}
+
+describe("default-App write across a workspace switch (F6)", () => {
+  test("a late answer for the previous workspace is dropped", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    let release: (value: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const acmePayload = selectorPayload();
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "PATCH") return held;
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => defaultAppText(container);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Second App");
+
+      await pickDefaultApp(win, "First App");
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      release(
+        new Response(
+          JSON.stringify({ default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await settle();
+      expect(trigger()).toContain("Beta App");
+      expect(container.textContent ?? "").not.toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("default-App write after an A→B→A switch (F6)", () => {
+  test("a stale A response that arrives last cannot overwrite the newer A save", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const pendingWrites: Array<(value: Response) => void> = [];
+    const acmePayload = selectorPayload();
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        return await new Promise<Response>((resolve) => pendingWrites.push(resolve));
+      }
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => defaultAppText(container);
+    const answer = (botId: string, githubAppId: number): Response =>
+      new Response(JSON.stringify({ default_app: { bot_id: botId, github_app_id: githubAppId, platform_app: null } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Second App");
+
+      // First A save; its answer is held.
+      await pickDefaultApp(win, "First App");
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      win.history.pushState(null, "", "/dashboard/acme/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Second App");
+
+      // Second A save; its answer lands first, then the older one lands last.
+      await pickDefaultApp(win, "First App");
+      pendingWrites[1]?.(answer("bot-1", 101));
+      await settle();
+      expect(trigger()).toContain("First App");
+
+      pendingWrites[0]?.(answer("bot-2", 102));
+      await settle();
+      expect(trigger()).toContain("First App");
+      expect(trigger()).not.toContain("Second App");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("Apps list read after a workspace switch (F-006)", () => {
+  test("a late read from the workspace left behind cannot replace the current list", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    let releaseAcme: (value: Response) => void = () => {};
+    const heldAcme = new Promise<Response>((resolve) => {
+      releaseAcme = resolve;
+    });
+    const acmePayload = selectorPayload();
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown) => {
+      return String(input).includes("/dashboard/beta/")
+        ? new Response(JSON.stringify(betaPayload), { status: 200, headers: { "Content-Type": "application/json" } })
+        : heldAcme;
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => defaultAppText(container);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      releaseAcme(
+        new Response(JSON.stringify(acmePayload), { status: 200, headers: { "Content-Type": "application/json" } }),
+      );
+      await settle();
+      expect(trigger()).toContain("Beta App");
+      expect(trigger()).not.toContain("Second App");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("installation bind across a workspace switch (QC3-F-007)", () => {
+  test("a bind completing for the previous workspace does not blank this one", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    let releaseBind: (value: Response) => void = () => {};
+    const heldBind = new Promise<Response>((resolve) => {
+      releaseBind = resolve;
+    });
+    const acmePayload = selectorPayload({
+      apps: [],
+      default_app: null,
+      pending_installations: [
+        {
+          installation_id: 9,
+          account_login: "acme",
+          seen_at: "2026-01-01 00:00:00",
+          app_id: "bot-1",
+          app_github_app_id: 9401,
+          app_name: "Acme Inspector",
+          can_bind: true,
+        },
+      ],
+    });
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    let acmeReads = 0;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") return await heldBind;
+      const url = String(input);
+      if (url.includes("/dashboard/beta/")) {
+        return new Response(JSON.stringify(betaPayload), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      acmeReads += 1;
+      return new Response(JSON.stringify(acmePayload), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const trigger = (): string => defaultAppText(container);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      const bind = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.claimAction"),
+      );
+      await act(async () => {
+        bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(acmeReads).toBe(1);
+
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+
+      releaseBind(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
+      await settle();
+      expect(trigger()).toContain("Beta App");
+      expect(container.querySelector('[data-slot="skeleton-table"]')).toBeNull();
+      // The stale bind did not refetch the workspace it was started for.
+      expect(acmeReads).toBe(1);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("installation bind OAuth redirect across a workspace switch (QC3-F-007)", () => {
+  test("a late authorize answer does not navigate away from the current workspace", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    let releaseBind: (value: Response) => void = () => {};
+    const heldBind = new Promise<Response>((resolve) => {
+      releaseBind = resolve;
+    });
+    const acmePayload = selectorPayload({
+      apps: [],
+      default_app: null,
+      pending_installations: [
+        {
+          installation_id: 9,
+          account_login: "acme",
+          seen_at: "2026-01-01 00:00:00",
+          app_id: "bot-1",
+          app_github_app_id: 9401,
+          app_name: "Acme Inspector",
+          can_bind: true,
+        },
+      ],
+    });
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") return await heldBind;
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      const bind = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.claimAction"),
+      );
+      await act(async () => {
+        bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+
+      releaseBind(
+        new Response(
+          JSON.stringify({ authorize_url: "https://github.com/login/oauth/authorize?client_id=x" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await settle();
+      expect(win.location.href).toContain("/dashboard/beta/apps");
+      expect(win.location.href).not.toContain("github.com/login");
+      expect(container.textContent ?? "").toContain("Beta App");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("stale bind OAuth redirect after A→B→A (QC3-F-007)", () => {
+  test("the first A authorize answer arriving last cannot navigate", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const pendingBinds: Array<(value: Response) => void> = [];
+    const acmePayload = selectorPayload({
+      apps: [],
+      default_app: null,
+      pending_installations: [
+        {
+          installation_id: 9,
+          account_login: "acme",
+          seen_at: "2026-01-01 00:00:00",
+          app_id: "bot-1",
+          app_github_app_id: 9401,
+          app_name: "Acme Inspector",
+          can_bind: true,
+        },
+      ],
+    });
+    const betaPayload = selectorPayload({
+      apps: [app({ github_app_id: 201, bot_id: "beta-1", github_name: "Beta App", github_slug: "beta" })],
+      default_app: { bot_id: "beta-1", github_app_id: 201, platform_app: null },
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return await new Promise<Response>((resolve) => pendingBinds.push(resolve));
+      }
+      const body = String(input).includes("/dashboard/beta/") ? betaPayload : acmePayload;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const boot: SpaBoot = {
+      ...PRO_BOOT,
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Pro", planId: "pro" },
+      ],
+    };
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    const clickBind = async (): Promise<void> => {
+      const bind = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.claimAction"),
+      );
+      await act(async () => {
+        bind?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+    };
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      await clickBind();
+
+      win.history.pushState(null, "", "/dashboard/beta/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+
+      win.history.pushState(null, "", "/dashboard/acme/apps");
+      await act(async () => root.render(createElement(AppsPage, { boot })));
+      await settle();
+      expect(pendingBinds).toHaveLength(1);
+
+      // The bind started in A answers only now, after A→B→A: stale by request
+      // id even though the addressed base is A again.
+      pendingBinds[0]?.(
+        new Response(
+          JSON.stringify({ authorize_url: "https://github.com/login/oauth/authorize?client_id=x" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await settle();
+      expect(win.location.href).toContain("/dashboard/acme/apps");
+      expect(win.location.href).not.toContain("github.com/login");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 });

@@ -1102,9 +1102,9 @@ describe("the switcher resolves each plan once", () => {
     const { db, login } = mixedPlanWorld();
     const rows = await switcherRows(envIn(db, "saas"), login);
     expect(rows).toEqual([
-      { id: "ws-a", slug: "ws-a", name: "ws-a", role: "member", plan: "Pro" },
-      { id: "ws-b", slug: "ws-b", name: "ws-b", role: "member", plan: "Pro" },
-      { id: "ws-c", slug: "ws-c", name: "ws-c", role: "member", plan: "Free" },
+      { id: "ws-a", slug: "ws-a", name: "ws-a", role: "member", plan: "Pro", planId: "pro" },
+      { id: "ws-b", slug: "ws-b", name: "ws-b", role: "member", plan: "Pro", planId: "pro" },
+      { id: "ws-c", slug: "ws-c", name: "ws-c", role: "member", plan: "Free", planId: "free" },
     ]);
   });
 });

@@ -155,6 +155,7 @@ function surfaceFindings(surface: string, markup: string): string[] {
 
 const APPS_PAYLOAD: AppsPayload = {
   viewer: { login: "mallory", role: "admin" },
+  default_app: null,
   apps: [
     {
       github_app_id: 42,
@@ -492,7 +493,7 @@ const SURFACES: readonly Surface[] = [
               login: "dana",
               name: "Dana",
               workspaceRef: "ws_acme",
-              memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" }],
+              memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
             },
           }),
         ),

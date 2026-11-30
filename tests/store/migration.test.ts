@@ -3551,3 +3551,40 @@ describe("migrations/0126_review_checks_executor_bot.sql", () => {
     });
   });
 });
+
+describe("migrations/0129_app_visibility_indexes.sql", () => {
+  const FILE = "0129_app_visibility_indexes.sql";
+  const EXPECTED = [
+    { index: "idx_app_workspaces_workspace", table: "app_workspaces", columns: ["workspace_id", "app_id"] },
+    {
+      index: "idx_app_installations_workspace",
+      table: "app_installations",
+      columns: ["workspace_id", "github_app_id"],
+    },
+  ] as const;
+
+  test("adds a workspace-leading, non-unique index to each App relation", () => {
+    const db = createMigratedTestD1();
+    for (const { index, table, columns } of EXPECTED) {
+      const row = db.raw
+        .query("SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get(index) as { tbl_name: string } | null;
+      expect(row?.tbl_name, index).toBe(table);
+      const info = db.raw.query(`PRAGMA index_info(${index})`).all() as Array<{ name: string }>;
+      expect(info.map((column) => column.name), index).toEqual([...columns]);
+      const list = db.raw.query(`PRAGMA index_list(${table})`).all() as Array<{ name: string; unique: number }>;
+      expect(list.find((entry) => entry.name === index)?.unique, index).toBe(0);
+    }
+  });
+
+  test("replays without a second index of the same name", () => {
+    const db = createMigratedTestD1();
+    execMigrationScript(db.raw, readFileSync(join(MIGRATIONS_DIR, FILE), "utf8"));
+    for (const { index, table } of EXPECTED) {
+      const count = db.raw
+        .query("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND name = ? AND tbl_name = ?")
+        .get(index, table) as { n: number } | null;
+      expect(count?.n, index).toBe(1);
+    }
+  });
+});

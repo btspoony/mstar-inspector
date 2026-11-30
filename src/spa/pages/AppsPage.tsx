@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -10,6 +10,11 @@ import {
   DialogHeader,
   DialogTitle,
   DialogTrigger,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -19,7 +24,8 @@ import {
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
-import { fetchJson } from "../api";
+import { fetchJson, saveDefaultApp } from "../api";
+import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
 import { appInstallHref } from "../components/AppInstallIdentity";
@@ -34,10 +40,12 @@ import {
   appStatusPill,
   formatCredits,
   parseApps,
+  parseDefaultApp,
   parseUsableBots,
   reviewEnabled,
   type AppsPayload,
   type PendingBindRow,
+  type ResolvedDefaultAppPayload,
   type SharedAppCard,
   type SharedBotRow,
   type UsableBotsPayload,
@@ -47,21 +55,53 @@ import { GitHubMark } from "./LoginPage";
 import { postInstallationBind } from "./SettingsPage";
 import { legacyBotsTabRedirect } from "../routes";
 import { apiBase } from "../workspace-base";
+import { effectiveMembership } from "../workspace-memberships";
 /**
- * Create eligibility for the workspace the PATH addresses, recomputed per
- * render — the once-injected `boot.canCreateApp` snapshot goes stale on the
- * first switcher navigation (pushState, no new document). The addressed ref
- * matches a membership on either identifier (id or slug); a page with no
- * ref (the legacy single-workspace mount) keeps trusting the snapshot, as
- * does a ref no membership names (nothing better is known client-side).
- * `workspaceRequired` (multi-workspace, no target) disables creation
- * regardless — the deployment cannot say which workspace an App would join.
+ * Why the create entry is unavailable for the workspace the PATH addresses,
+ * recomputed per render — the once-injected `boot.canCreateApp` snapshot goes
+ * stale on the first switcher navigation (pushState, no new document). The
+ * addressed ref matches a membership on either identifier (id or slug).
+ *
+ * A resolved membership answers for itself, most specific fact first: a member
+ * cannot create on ANY plan, so the role outranks the plan; an owner or admin on
+ * the Free tier is refused by the plan, through the same `isFreeTierPlan` the
+ * server uses, against the row's plan ID (never its display name).
+ *
+ * Only when no membership row answers — no ref (the legacy single-workspace
+ * mount) or a ref this login no longer lists — do the boot's snapshot facts
+ * speak: `workspaceRequired` (multi-workspace, no target) disables creation
+ * because the deployment cannot say which workspace an App would join, and
+ * otherwise the snapshot's role stands. A ref-less mount therefore keeps the
+ * role copy for a Free workspace — the server refusal holds either way.
  */
+export function appCreateBlockFor(
+  boot: SpaBoot,
+  addressedRef: string | null,
+): "plan" | "role" | "workspace" | null {
+  if (addressedRef !== null) {
+    const membership = boot.memberships?.find(
+      (m) => m.id === addressedRef || m.slug === addressedRef,
+    );
+    if (membership !== undefined) {
+      if (membership.role === "member") return "role";
+      return isFreeTierPlan(membership.planId) ? "plan" : null;
+    }
+  }
+  if (boot.workspaceRequired === true) return "workspace";
+  return boot.canCreateApp === false ? "role" : null;
+}
+/** The boolean spelling the create controls consume: nothing blocks creation. */
 export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boolean {
-  if (boot.workspaceRequired === true) return false;
-  if (addressedRef === null) return boot.canCreateApp !== false;
-  const membership = boot.memberships?.find((m) => m.id === addressedRef || m.slug === addressedRef);
-  return membership === undefined ? boot.canCreateApp !== false : membership.role !== "member";
+  return appCreateBlockFor(boot, addressedRef) === null;
+}
+/**
+ * Role-only management eligibility: the plan never blocks it. Creating a
+ * Review Bot and browsing/installing a shared App stay open to a Free owner or
+ * admin; only creating a GitHub App carries the plan gate.
+ */
+export function canManageWorkspaceFor(boot: SpaBoot, addressedRef: string | null): boolean {
+  const block = appCreateBlockFor(boot, addressedRef);
+  return block === null || block === "plan";
 }
 /**
  * One Apps list read under the given base. The base is a parameter, not
@@ -78,6 +118,22 @@ export async function loadUsableBots(base: string): Promise<UsableBotsPayload> {
   return parsed;
 }
 export type AppsTab = "installed" | "created";
+/**
+ * The write's re-resolved `default_app` block — the same shape the read
+ * carries, so the selector renders the server's value (fallback included) with
+ * no second read. A body this face cannot read is a failed save, never a local
+ * guess. The shared parser owns the shape; this reader only unwraps the answer.
+ */
+function readDefaultAppAnswer(body: string): ResolvedDefaultAppPayload | null {
+  let answer: unknown;
+  try {
+    answer = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (typeof answer !== "object" || answer === null || !("default_app" in answer)) return null;
+  return parseDefaultApp(answer.default_app) ?? null;
+}
 const APP_TABS: readonly AppsTab[] = ["installed", "created"];
 const NO_INSTALLED_APPS: ReadonlySet<string> = new Set();
 /**
@@ -131,26 +187,118 @@ export type AppsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: AppsPayload }
   | { kind: "error"; message: string };
+/** The default-App write's state, owned by the stateful page. */
+export type DefaultAppWrite = {
+  /** Free: the control is absent and the fixed rule is stated instead. */
+  planFixed: boolean;
+  saving: boolean;
+  saved: boolean;
+  failed: boolean;
+  onChoose: (botId: string) => void;
+};
+/**
+ * S5/S6: the workspace default App. The caller renders it only for an
+ * owner/admin — never a member — and the Free plan gets the fixed rule with no
+ * control. The current mark is the payload's RESOLVED default, so the server's
+ * fallback reads as current with no error state (D14/S9).
+ */
+export function DefaultAppSelector({
+  locale,
+  apps,
+  defaultApp,
+  write,
+}: {
+  locale: SpaBoot["locale"];
+  apps: AppsPayload["apps"];
+  defaultApp: ResolvedDefaultAppPayload | null;
+  write: DefaultAppWrite;
+}) {
+  if (write.planFixed) {
+    return (
+      <p className="text-sm text-muted-foreground" data-slot="default-app-plan-fixed">
+        {t(locale, "apps.defaultApp.planFixed")}
+      </p>
+    );
+  }
+  // A row the write cannot name (no App row id) is not choosable.
+  const options = apps.filter(
+    (app): app is AppsPayload["apps"][number] & { bot_id: string } => typeof app.bot_id === "string",
+  );
+  if (options.length === 0) return null;
+  const first = options[0];
+  if (first === undefined) return null;
+  const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
+  const label = t(locale, "apps.defaultApp.label");
+  // No choice to make: a select with one option preselects it, so choosing it
+  // never fires the write. State the rule instead of offering a dead control.
+  if (options.length === 1) {
+    return (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app-single">
+        <span className="text-sm font-medium">{label}</span>
+        <span className="text-sm">{appDisplayName(current)}</span>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app">
+      <span className="text-sm font-medium">{label}</span>
+      <Select value={current.bot_id} onValueChange={write.onChoose} disabled={write.saving}>
+        <SelectTrigger className="min-w-56" aria-label={label}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((app) => (
+            <SelectItem key={app.bot_id} value={app.bot_id}>
+              {appDisplayName(app)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {write.failed ? (
+        <p className="text-sm text-(--tone-warn-fg)">{t(locale, "apps.defaultApp.saveFailed")}</p>
+      ) : write.saved ? (
+        <p className="text-sm text-muted-foreground">{t(locale, "apps.defaultApp.saved")}</p>
+      ) : null}
+    </div>
+  );
+}
 export function AppsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const [apps, setApps] = useState<AppsReadState>({ kind: "loading" });
   const [tab, setTab] = useState<AppsTab>(() => appsTabOf(window.location.search));
   const base = apiBase();
-  const canCreate = canCreateAppFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
+  const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
+  const createBlock = appCreateBlockFor(boot, addressedRef);
+  // The plan fact comes from the membership this page acts for, through the
+  // same predicate the server uses (no new boot field).
+  const membership = effectiveMembership(boot, addressedRef);
+  const defaultAppPlanFixed = membership !== undefined && isFreeTierPlan(membership.planId);
+  const canCreate = createBlock === null;
+  // Shared-App browsing/installing is role-gated only: a Free manager still
+  // enters the shared catalog, just without the manifest action.
+  const canBrowseShared = canManageWorkspaceFor(boot, addressedRef);
   const unavailableReason =
-    boot.workspaceRequired === true
-      ? t(locale, "apps.createUnavailable.workspace")
-      : t(locale, "apps.createUnavailable.role");
+    createBlock === "plan"
+      ? t(locale, "apps.createUnavailable.plan")
+      : createBlock === "workspace"
+        ? t(locale, "apps.createUnavailable.workspace")
+        : t(locale, "apps.createUnavailable.role");
+  const appsRequestRef = useRef(0);
   const load = useCallback(async (): Promise<void> => {
+    const request = ++appsRequestRef.current;
+    const addressed = base;
     setApps({ kind: "loading" });
     try {
       const parsed = await loadApps(base);
+      // A late read from a previous workspace must not replace this one's list.
+      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
       setApps(
         parsed === null
           ? { kind: "error", message: t(locale, "common.loadFailed") }
           : { kind: "ok", payload: parsed },
       );
     } catch (err) {
+      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
       setApps({
         kind: "error",
         message: err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed"),
@@ -160,14 +308,72 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   useEffect(() => {
     void load();
   }, [load]);
+  const [defaultWrite, setDefaultWrite] = useState({ saving: false, saved: false, failed: false });
+  // Monotonic request id: only the LATEST default-App write may render. A base
+  // comparison alone cannot reject an A→B→A response that lands after a newer
+  // A write (both were addressed to A).
+  const defaultAppRequestRef = useRef(0);
+  // A switch re-addresses the page: the previous workspace's feedback is not
+  // this workspace's state, and any answer already in flight is stale.
+  useEffect(() => {
+    defaultAppRequestRef.current += 1;
+    setDefaultWrite({ saving: false, saved: false, failed: false });
+  }, [base]);
+  const chooseDefaultApp = useCallback(
+    async (botId: string): Promise<void> => {
+      const request = ++defaultAppRequestRef.current;
+      setDefaultWrite({ saving: true, saved: false, failed: false });
+      const current = (): boolean => defaultAppRequestRef.current === request && apiBase() === base;
+      try {
+        const answer = await saveDefaultApp(base, botId);
+        if (!current()) return;
+        const resolvedDefault = answer.status === 200 ? readDefaultAppAnswer(answer.body) : null;
+        if (resolvedDefault === null) {
+          setDefaultWrite({ saving: false, saved: false, failed: true });
+          return;
+        }
+        // The write answers the RE-RESOLVED block, fallback included: render it
+        // as the server returned it instead of guessing from the chosen row.
+        setApps((current) =>
+          current.kind === "ok"
+            ? { kind: "ok", payload: { ...current.payload, default_app: resolvedDefault } }
+            : current,
+        );
+        setDefaultWrite({ saving: false, saved: true, failed: false });
+      } catch {
+        if (!current()) return;
+        setDefaultWrite({ saving: false, saved: false, failed: true });
+      }
+    },
+    [base],
+  );
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
+  // Monotonic bind request id, like the default-App write: an A→B→A switch
+  // leaves the first A bind stale even though its base matches again.
+  const bindRequestRef = useRef(0);
+  useEffect(() => {
+    bindRequestRef.current += 1;
+    setBinding(null);
+    setBindFailed(false);
+  }, [base]);
   const bindPendingInstallation = useCallback(
     async (row: PendingBindRow): Promise<void> => {
+      const request = ++bindRequestRef.current;
+      const addressed = base;
+      const isCurrent = (): boolean => bindRequestRef.current === request && apiBase() === addressed;
       setBinding(row.installation_id);
       setBindFailed(false);
       try {
-        const outcome = await postInstallationBind(base, row.app_github_app_id, row.installation_id);
+        const outcome = await postInstallationBind(
+          base,
+          row.app_github_app_id,
+          row.installation_id,
+          isCurrent,
+        );
+        // A bind that completes after a workspace switch belongs to the
+        // workspace left behind: it must not refresh (or blank) this page.
+        if (!isCurrent()) return;
         if (outcome === "failed") {
           setBindFailed(true);
           return;
@@ -222,15 +428,31 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     );
     setTab(target);
   }
+  // Fail closed only when no membership resolves at all (a boot with no
+  // membership rows): the page cannot name a plan, so it offers no writable
+  // control and the server refusal stays the backstop. A resolved Free row
+  // states the fixed rule; a resolved paid row gets the selector.
+  const defaultAppControl: DefaultAppWrite | undefined =
+    membership === undefined
+      ? undefined
+      : {
+          planFixed: defaultAppPlanFixed,
+          saving: defaultWrite.saving,
+          saved: defaultWrite.saved,
+          failed: defaultWrite.failed,
+          onChoose: (botId) => void chooseDefaultApp(botId),
+        };
   return (
     <AppsView
       locale={locale}
       apps={apps}
       canCreate={canCreate}
+      canBrowseShared={canBrowseShared}
       unavailableReason={unavailableReason}
       tab={tab}
       onTabChange={onTabChange}
       onRetry={() => void load()}
+      defaultApp={defaultAppControl}
       pendingBind={{
         binding: binding !== null,
         failed: bindFailed,
@@ -250,22 +472,28 @@ export function AppsView({
   payload,
   apps,
   canCreate,
+  canBrowseShared = canCreate,
   unavailableReason,
   tab,
   onTabChange,
   onRetry,
   pendingBind,
+  defaultApp,
 }: {
   locale: SpaBoot["locale"];
   state?: "ok" | "error";
   payload?: AppsPayload | null;
   apps?: AppsReadState;
   canCreate: boolean;
+  /** Role-only: may browse/install shared Apps (defaults to the create gate). */
+  canBrowseShared?: boolean;
   unavailableReason: string;
   tab?: AppsTab;
   onTabChange?: (tab: string) => void;
   onRetry: () => void;
   pendingBind?: PendingBindFlow;
+  /** Stateful page only; the write state it owns. */
+  defaultApp?: DefaultAppWrite;
 }) {
   const appsState: AppsReadState =
     apps ?? (state === "error" ? { kind: "error", message: t(locale, "common.loadFailed") } : state === "ok" && payload ? { kind: "ok", payload } : { kind: "error", message: t(locale, "common.loadFailed") });
@@ -279,6 +507,7 @@ export function AppsView({
     <CreateAppChooser
       locale={locale}
       canCreate={canCreate}
+      canBrowseShared={canBrowseShared}
       reason={unavailableReason}
       sharedApps={loaded?.shared_apps ?? []}
       installedAppIds={installedAppIds}
@@ -309,36 +538,46 @@ export function AppsView({
         <ErrorState locale={locale} message={appsState.message} onRetry={onRetry} />
       ) : null}
       {appsState.kind === "ok" && loaded ? (
-        <Tabs value={activeTab} onValueChange={(next) => onTabChange?.(next)}>
-          <TabsList
-            variant="line"
-            className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
-          >
-            <TabsTrigger value="installed">{t(locale, "apps.tabInstalled")}</TabsTrigger>
-            <TabsTrigger value="created">{t(locale, "apps.tabCreated")}</TabsTrigger>
-          </TabsList>
-          <TabsContent value="installed">
-            <InstalledTab
+        <>
+          {defaultApp !== undefined && loaded.viewer.role !== "member" ? (
+            <DefaultAppSelector
               locale={locale}
-              payload={loaded}
-              installed={installed}
-              quotaError={loaded.quota_error === true}
-              canCreate={canCreate}
-              pendingBind={pendingBind}
+              apps={loaded.apps}
+              defaultApp={loaded.default_app}
+              write={defaultApp}
             />
-          </TabsContent>
-          <TabsContent value="created">
-            {hasCreated ? (
-              <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
-            ) : (
-              <EmptyState
-                icon={<GitHubMark />}
-                title={t(locale, "apps.emptyTitle")}
-                description={canCreate ? t(locale, "apps.emptyDescription") : t(locale, "apps.installed.emptyTitle")}
+          ) : null}
+          <Tabs value={activeTab} onValueChange={(next) => onTabChange?.(next)}>
+            <TabsList
+              variant="line"
+              className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
+            >
+              <TabsTrigger value="installed">{t(locale, "apps.tabInstalled")}</TabsTrigger>
+              <TabsTrigger value="created">{t(locale, "apps.tabCreated")}</TabsTrigger>
+            </TabsList>
+            <TabsContent value="installed">
+              <InstalledTab
+                locale={locale}
+                payload={loaded}
+                installed={installed}
+                quotaError={loaded.quota_error === true}
+                canBrowseShared={canBrowseShared}
+                pendingBind={pendingBind}
               />
-            )}
-          </TabsContent>
-        </Tabs>
+            </TabsContent>
+            <TabsContent value="created">
+              {hasCreated ? (
+                <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
+              ) : (
+                <EmptyState
+                  icon={<GitHubMark />}
+                  title={t(locale, "apps.emptyTitle")}
+                  description={canCreate ? t(locale, "apps.emptyDescription") : t(locale, "apps.installed.emptyTitle")}
+                />
+              )}
+            </TabsContent>
+          </Tabs>
+        </>
       ) : null}
     </div>
   );
@@ -348,14 +587,14 @@ function InstalledTab({
   payload,
   installed,
   quotaError,
-  canCreate,
+  canBrowseShared,
   pendingBind,
 }: {
   locale: SpaBoot["locale"];
   payload: AppsPayload;
   installed: AppsPayload["apps"];
   quotaError: boolean;
-  canCreate: boolean;
+  canBrowseShared: boolean;
   pendingBind?: PendingBindFlow;
 }) {
   const pending = payload.pending_installations ?? [];
@@ -366,7 +605,7 @@ function InstalledTab({
         title={t(locale, "apps.installed.emptyTitle")}
         description={t(locale, "apps.installed.emptyDescription")}
         action={
-          canCreate ? (
+          canBrowseShared ? (
             <SharedAppsDialog
               locale={locale}
               sharedApps={payload.shared_apps ?? []}
@@ -659,32 +898,50 @@ export function SharedAppsDialog({
 function CreateAppChooser({
   locale,
   canCreate,
+  canBrowseShared,
   reason,
   sharedApps,
   installedAppIds,
 }: {
   locale: SpaBoot["locale"];
   canCreate: boolean;
+  canBrowseShared: boolean;
   reason: string;
   sharedApps: SharedAppCard[];
   installedAppIds: ReadonlySet<string>;
 }) {
+  // The plan gates only the manifest action; the same dialog is the Free
+  // manager's way into the shared catalog, so it stays open for browsing.
   return (
     <div className="flex flex-wrap items-center gap-2" data-slot="create-app-chooser">
       <Dialog>
         <DialogTrigger asChild>
-          <Button disabled={!canCreate}>{t(locale, "apps.create")}</Button>
+          <Button disabled={!canCreate && !canBrowseShared}>
+            {canCreate || !canBrowseShared
+              ? t(locale, "apps.create")
+              : t(locale, "apps.installed.browseShared")}
+          </Button>
         </DialogTrigger>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{t(locale, "apps.createDialog.githubTitle")}</DialogTitle>
-            <DialogDescription>{t(locale, "apps.createDialog.description")}</DialogDescription>
+            <DialogTitle>
+              {t(locale, canCreate ? "apps.createDialog.githubTitle" : "apps.sharedApps.title")}
+            </DialogTitle>
+            <DialogDescription>
+              {t(locale, canCreate ? "apps.createDialog.description" : "apps.sharedApps.copy")}
+            </DialogDescription>
           </DialogHeader>
-          <form method="post" action={`${apiBase()}/manifest/start`}>
-            <Button type="submit">{t(locale, "apps.createDialog.selfHostedSubmit")}</Button>
-          </form>
+          {canCreate ? (
+            <form method="post" action={`${apiBase()}/manifest/start`}>
+              <Button type="submit">{t(locale, "apps.createDialog.selfHostedSubmit")}</Button>
+            </form>
+          ) : (
+            <p className="text-sm text-muted-foreground">{reason}</p>
+          )}
           <div className="flex flex-col gap-3 border-t border-border pt-3">
-            <h3 className="text-sm font-semibold">{t(locale, "apps.createDialog.shared")}</h3>
+            {canCreate ? (
+              <h3 className="text-sm font-semibold">{t(locale, "apps.createDialog.shared")}</h3>
+            ) : null}
             <SharedAppCardList
               locale={locale}
               apps={choosableSharedApps(sharedApps, installedAppIds)}

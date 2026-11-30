@@ -32,9 +32,11 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { fetchJson, ApiError, postJson } from "../api";
 import type { SpaBoot } from "../boot";
+import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
+import { effectiveMembership } from "../workspace-memberships";
 import { AppInsightsTab } from "./AppInsightsTab";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
@@ -45,6 +47,7 @@ import {
 } from "./TargetSettingsTab";
 import {
   parseAppInstallations,
+  parseDefaultApp,
   parseInstallationRepositories,
   parseTargetCreate,
   parseTargetDetailTab,
@@ -56,6 +59,7 @@ import {
   type PendingInstallation,
   type ReadScope,
   type RepositoryAppOption,
+  type ResolvedDefaultAppPayload,
   type TargetDetailTab,
   type TargetListRow,
 } from "./data";
@@ -102,31 +106,51 @@ export function TargetDetailShell({
 export async function loadTargets(base: string): Promise<TargetListRow[] | null> {
   return parseTargets(await fetchJson(`${base}/api/targets`));
 }
+/**
+ * The `GET /api/apps` face the dialog reads. A present-but-unreadable
+ * `default_app` block fails the whole read (null): no plan/App fact may be
+ * assumed, so the dialog opens with nothing to choose and no submit.
+ */
+export type RepositoryAppsRead = {
+  apps: RepositoryAppOption[];
+  defaultApp: ResolvedDefaultAppPayload | null;
+};
 /** The App list the dialog's select is built from — the same `GET /api/apps` face. */
-export async function loadRepositoryApps(base: string): Promise<RepositoryAppOption[] | null> {
+export async function loadRepositoryApps(base: string): Promise<RepositoryAppsRead | null> {
   const payload = await fetchJson(`${base}/api/apps`);
   if (typeof payload !== "object" || payload === null) return null;
-  const apps = (payload as { apps?: unknown }).apps;
+  if (!("apps" in payload)) return null;
+  const apps = payload.apps;
   if (!Array.isArray(apps)) return null;
+  // A present-but-malformed block is not "nothing resolved": it fails the read
+  // closed, the same rule `parseApps` applies to the Apps page.
+  const parsedDefault = "default_app" in payload ? parseDefaultApp(payload.default_app) : null;
+  if (parsedDefault === undefined) return null;
   const options: RepositoryAppOption[] = [];
   for (const raw of apps) {
     if (typeof raw !== "object" || raw === null) continue;
-    const row = raw as { github_app_id?: unknown; bot_id?: unknown; github_name?: unknown; github_slug?: unknown };
-    if (typeof row.github_app_id !== "number" || typeof row.bot_id !== "string") continue;
+    if (!("github_app_id" in raw) || !("bot_id" in raw)) continue;
+    const { github_app_id: githubAppId, bot_id: botId } = raw;
+    if (typeof githubAppId !== "number" || typeof botId !== "string") continue;
+    const githubName = "github_name" in raw ? raw.github_name : null;
+    const githubSlug = "github_slug" in raw ? raw.github_slug : null;
     const name =
-      typeof row.github_name === "string" && row.github_name !== ""
-        ? row.github_name
-        : typeof row.github_slug === "string" && row.github_slug !== ""
-          ? row.github_slug
-          : String(row.github_app_id);
+      typeof githubName === "string" && githubName !== ""
+        ? githubName
+        : typeof githubSlug === "string" && githubSlug !== ""
+          ? githubSlug
+          : String(githubAppId);
     options.push({
-      app_id: row.github_app_id,
-      bot_id: row.bot_id,
+      app_id: githubAppId,
+      bot_id: botId,
       name,
-      slug: typeof row.github_slug === "string" && row.github_slug !== "" ? row.github_slug : null,
+      slug: typeof githubSlug === "string" && githubSlug !== "" ? githubSlug : null,
     });
   }
-  return options;
+  return {
+    apps: options,
+    defaultApp: parsedDefault,
+  };
 }
 /** The fixed first row's count pill. */
 export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): string {
@@ -363,6 +387,10 @@ export function AddRepositoryDialogBody({
   locale,
   apps,
   appId,
+  platformApp,
+  locked,
+  appChoiceUnavailable = false,
+  defaultAppId,
   installations,
   repositories,
   existingRepoIds,
@@ -379,6 +407,14 @@ export function AddRepositoryDialogBody({
   locale: SpaBoot["locale"];
   apps: readonly RepositoryAppOption[];
   appId: string;
+  /** `default_app.platform_app`: null when no platform App is resolvable. */
+  platformApp: { slug: string | null; installed: boolean } | null;
+  /** Free: the platform App decides the App of every repository added here. */
+  locked: boolean;
+  /** No membership resolves: no plan fact, so neither a selector nor a lock. */
+  appChoiceUnavailable?: boolean;
+  /** `default_app.github_app_id`, the App a locked dialog is fixed to. */
+  defaultAppId: number | null;
   installations: InstallationsState;
   repositories: RepositoryOptionsState;
   existingRepoIds: ReadonlySet<number>;
@@ -395,8 +431,24 @@ export function AddRepositoryDialogBody({
   const base = apiBase();
   const appsHref = `${base}/apps`;
   const selectedApp = apps.find((app) => String(app.app_id) === appId) ?? null;
+  const fixedApp = apps.find((app) => app.app_id === defaultAppId) ?? null;
   const installed = installations.state === "ok" && installations.installations.length > 0;
+  // S3 (no platform App, or one that still NEEDS installing with no install
+  // destination), S2 (not installed here), or S1's read disagreement (the
+  // locked platform App is absent from the list): nothing the dialog could
+  // submit would pass the server rule, so it explains the block instead. An
+  // installed App proceeds even without a slug — the destination only serves
+  // the install prompt.
+  const platformInstallHref = appInstallHref(platformApp?.slug ?? null);
+  const platformUnavailable = platformApp === null || (!platformApp.installed && platformInstallHref === null);
+  // S1: the locked face is the payload's platform App. A visible-App list that
+  // does not carry it is a read disagreement — block, never fall back to
+  // another App the server would refuse.
+  const pinnedMissing = locked && platformApp !== null && platformApp.installed && fixedApp === null;
+  const platformBlocked = locked && (platformUnavailable || !platformApp.installed || pinnedMissing);
   const confirmDisabled =
+    appChoiceUnavailable ||
+    platformBlocked ||
     apps.length === 0 ||
     !installed ||
     repositories.state !== "ok" ||
@@ -411,7 +463,30 @@ export function AddRepositoryDialogBody({
   const installHref = appInstallHref(selectedApp?.slug ?? null);
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
-      {apps.length === 0 ? (
+      {appChoiceUnavailable ? (
+        <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.workspaceUnknown")}</p>
+      ) : platformBlocked ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            {t(
+              locale,
+              platformUnavailable || pinnedMissing
+                ? "targets.addDialog.platformUnavailable"
+                : "targets.addDialog.platformInstallRequired",
+            )}
+          </p>
+          {platformUnavailable || pinnedMissing ? null : (
+            <a
+              className="text-sm text-primary underline-offset-4 hover:underline"
+              href={platformInstallHref ?? undefined}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t(locale, "settings.installLink")}
+            </a>
+          )}
+        </>
+      ) : apps.length === 0 ? (
         <>
           <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.noApps")}</p>
           <a
@@ -426,19 +501,28 @@ export function AddRepositoryDialogBody({
         <>
           <section className="flex flex-col gap-1.5" data-slot="add-step-app">
             <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepApp")}</span>
-            <Select value={appId} onValueChange={(next) => onSelectApp?.(next)}>
-              <SelectTrigger aria-label={t(locale, "targets.addDialog.appLabel")}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {apps.map((app) => (
-                  <SelectItem key={app.app_id} value={String(app.app_id)}>
-                    {app.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.sharedScopeComing")}</p>
+            {locked ? (
+              <>
+                <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.platformFixed")}</p>
+                {fixedApp === null ? null : <p className="text-sm font-medium">{fixedApp.name}</p>}
+              </>
+            ) : (
+              <>
+                <Select value={appId} onValueChange={(next) => onSelectApp?.(next)}>
+                  <SelectTrigger aria-label={t(locale, "targets.addDialog.appLabel")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {apps.map((app) => (
+                      <SelectItem key={app.app_id} value={String(app.app_id)}>
+                        {app.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.sharedScopeComing")}</p>
+              </>
+            )}
           </section>
           <section className="@container flex flex-col gap-1.5" data-slot="add-step-installations">
             <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepInstall")}</span>
@@ -613,6 +697,9 @@ export function AddRepositoryDialog({
   open,
   onClose,
   apps,
+  defaultApp,
+  locked,
+  appChoiceUnavailable = false,
   existingRepoIds,
   onAdded,
 }: {
@@ -620,20 +707,49 @@ export function AddRepositoryDialog({
   open: boolean;
   onClose: () => void;
   apps: readonly RepositoryAppOption[];
+  defaultApp: ResolvedDefaultAppPayload | null;
+  /** Free: the platform App is the only App this dialog may add through. */
+  locked: boolean;
+  /** No membership resolves: the body offers neither a selector nor a lock. */
+  appChoiceUnavailable?: boolean;
   existingRepoIds: ReadonlySet<number>;
   onAdded: () => void;
 }) {
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
-  const selectedApp = apps.find((app) => app.app_id === pickedAppId) ?? apps[0] ?? null;
+  // S7: preselect the resolved default when it is still in the loaded list, so
+  // the dialog opens on the same App the Apps page marks. S1: a locked Free
+  // dialog is pinned to the payload's platform App — when the list does not
+  // carry it, select NOTHING (the body blocks) rather than another row the
+  // server would refuse. A stale unlocked default falls through to the first
+  // row (S9).
+  const selectedApp =
+    appChoiceUnavailable
+      ? null
+      : locked
+        ? (apps.find((app) => app.app_id === defaultApp?.github_app_id) ?? null)
+        : (apps.find((app) => app.app_id === pickedAppId) ??
+            apps.find((app) => app.app_id === defaultApp?.github_app_id) ??
+            apps[0] ??
+            null);
   const appId = selectedApp === null ? "" : String(selectedApp.app_id);
   const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
+  // Rows this dialog settled, keyed by the App they were submitted under: a
+  // server duplicate is App-scoped, so App A's lock must not disable the same
+  // repo id under App B. Committed rows stay locked even when the list refresh
+  // after a partial refusal fails.
+  const [lockedRepos, setLockedRepos] = useState<ReadonlyMap<number, ReadonlySet<number>>>(
+    new Map(),
+  );
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const resetDialog = useCallback((): void => {
+    // Reopening starts from the resolved default again, not the last pick.
+    setPickedAppId(null);
     setSelected(new Set());
+    setLockedRepos(new Map());
     setNotice(null);
   }, []);
   const requestRef = useRef(0);
@@ -712,8 +828,44 @@ export function AddRepositoryDialog({
         })),
       });
       const parsed = parseTargetCreate(body);
-      if (status >= 400 || parsed === null) {
+      if (parsed === null) {
         setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+        return;
+      }
+      // The plan/platform refusal is the rule the dialog already states; the
+      // plain server code is never rendered as prose.
+      const refusalKey =
+        parsed.error === "platform_app_unavailable"
+          ? "targets.addDialog.platformUnavailable"
+          : parsed.error === "platform_app_not_installed"
+            ? "targets.addDialog.platformInstallRequired"
+            : parsed.error === "platform_app_required"
+              ? "targets.addDialog.platformFixed"
+              : null;
+      if (status >= 400) {
+        // Rows committed before the refusal stay written. Lock them locally
+        // under the App they were submitted as, so a failed refresh never
+        // leaves a committed repository selectable again; duplicates are
+        // settled the same way (App-scoped, exactly like the server's test).
+        const settledIds = [
+          ...parsed.created.map((row) => row.repo_id),
+          ...parsed.duplicates.map((row) => row.repo_id),
+        ];
+        if (settledIds.length > 0) {
+          setLockedRepos((current) => {
+            const next = new Map(current);
+            next.set(app.app_id, new Set([...(current.get(app.app_id) ?? []), ...settledIds]));
+            return next;
+          });
+          const settled = new Set(settledIds);
+          setSelected((current) => new Set([...current].filter((id) => !settled.has(id))));
+        }
+        if (parsed.created.length > 0) {
+          onAdded();
+          setNotice({ kind: "warn", message: t(locale, refusalKey ?? "common.saveFailed") });
+          return;
+        }
+        setNotice({ kind: "error", message: t(locale, refusalKey ?? "common.saveFailed") });
         return;
       }
       setSelected(new Set(parsed.duplicates.map((repository) => repository.repo_id)));
@@ -736,6 +888,8 @@ export function AddRepositoryDialog({
       setBusy(false);
     }
   };
+  const lockedForSelectedApp =
+    selectedApp === null ? undefined : lockedRepos.get(selectedApp.app_id);
   return (
     <Dialog
       open={open}
@@ -754,9 +908,13 @@ export function AddRepositoryDialog({
           locale={locale}
           apps={apps}
           appId={appId}
+          platformApp={defaultApp?.platform_app ?? null}
+          locked={locked}
+          appChoiceUnavailable={appChoiceUnavailable}
+          defaultAppId={defaultApp?.github_app_id ?? null}
           installations={installations}
           repositories={repositories}
-          existingRepoIds={existingRepoIds}
+          existingRepoIds={new Set([...existingRepoIds, ...(lockedForSelectedApp ?? [])])}
           selectedRepoIds={selected}
           notice={notice}
           busy={busy}
@@ -795,6 +953,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const base = apiBase();
   const [targets, setTargets] = useState<TargetListRow[] | null>(null);
   const [apps, setApps] = useState<RepositoryAppOption[]>([]);
+  const [defaultApp, setDefaultApp] = useState<ResolvedDefaultAppPayload | null>(null);
   const [appsFailed, setAppsFailed] = useState(false);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -818,10 +977,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     setTargets(loaded);
     setState("ok");
     try {
-      const apps = await loadRepositoryApps(base);
+      const loadedApps = await loadRepositoryApps(base);
       if (stamp !== requestRef.current) return;
-      setApps(apps ?? []);
-      setAppsFailed(apps === null);
+      setApps(loadedApps?.apps ?? []);
+      setDefaultApp(loadedApps?.defaultApp ?? null);
+      setAppsFailed(loadedApps === null);
     } catch {
       if (stamp !== requestRef.current) return;
       setApps([]);
@@ -839,6 +999,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     return <PageSkeleton locale={locale} kind="table" />;
   }
   const canManage = state === "ok" && canManageHere(boot);
+  // The plan fact must answer for THIS request's workspace. An unresolved
+  // membership means no plan knowledge: the dialog offers neither a selector
+  // nor a Free lock, and the server remains authoritative.
+  const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
+  const membership = effectiveMembership(boot, addressedRef);
   return (
     <>
       <TargetsView
@@ -871,6 +1036,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           open={dialogOpen}
           onClose={() => setDialogOpen(false)}
           apps={apps}
+          defaultApp={defaultApp}
+          // An absent block means this read knows no platform fact; the POST is
+          // still refused, so the dialog is left exactly as it was.
+          locked={membership !== undefined && defaultApp !== null && isFreeTierPlan(membership.planId)}
+          appChoiceUnavailable={membership === undefined}
           existingRepoIds={existingRepoIds}
           onAdded={() => void load({ background: true })}
         />

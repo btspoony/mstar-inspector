@@ -1,8 +1,26 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedWorkspaceMember } from "../store/helpers";
-import { createReviewBotsStore, listBotScopes, setReviewBotScope } from "../../src/dashboard/apps-store";
+import {
+  AppPlanRefusedError,
+  createReviewBotsStore,
+  listBotScopes,
+  resolveAddRepositoryApp,
+  resolveDefaultApp,
+  resolvePlatformApp,
+  setAppScope,
+  setDefaultApp,
+  setReviewBotScope,
+  visibleApps,
+  type GithubAppRow,
+} from "../../src/dashboard/apps-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
-import { setOfficialWorkspace } from "../../src/dashboard/runtime-config-store";
+import { checkEntitlement } from "../../src/dashboard/entitlement";
+import {
+  PRO_APP_LIMIT_KEY,
+  getProAppLimit,
+  setOfficialWorkspace,
+} from "../../src/dashboard/runtime-config-store";
+import type { D1StatementLike } from "../../src/store/types";
 import type { TestD1 } from "../store/helpers";
 
 const WS = "default";
@@ -130,15 +148,29 @@ describe("app delete", () => {
       repoOwner: "acme",
       repoName: "repo",
       createdBy: "acme",
+      mode: "self-hosted",
     });
     if (created.outcome !== "created") throw new Error("seed: target was refused as a duplicate");
     const target = created.target;
 
-    expect(await store.softDeleteApp("app-delete")).toBe(true);
+    // A workspace always keeps one App: a second owned App makes this one deletable.
+    await store.createApp({
+      id: "app-delete-keep",
+      githubAppId: 5021,
+      githubSlug: null,
+      name: "app-delete-keep",
+      privateKeyEnc: "enc",
+      webhookSecretEnc: "enc",
+      createdBy: "acme",
+      workspaceId: WS,
+      maxApps: null,
+    });
+
+    expect(await store.softDeleteApp("app-delete")).toEqual({ outcome: "deleted" });
     expect((await store.getAppById("app-delete"))?.deleted_at).not.toBeNull();
     expect(await targets.getInWorkspace(WS, target.id)).toBeNull();
 
-    expect(await store.softDeleteApp("app-delete")).toBe(false);
+    expect(await store.softDeleteApp("app-delete")).toEqual({ outcome: "not_found" });
     const stamped = db.raw
       .query("SELECT deleted_at FROM review_targets WHERE id = ?")
       .get(target.id) as { deleted_at: string | null } | null;
@@ -1425,5 +1457,1105 @@ describe("the two names a completed Check prints (migration 0126)", () => {
       botName: null,
     });
     expect(await createReviewBotsStore(db).readExecutorNames("no-such-app", null)).toBeNull();
+  });
+});
+
+
+function seedSubscription(db: TestD1, workspaceId: string, planId: string): void {
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+       VALUES (?, ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(workspaceId, planId);
+}
+
+/** Pin the resolution order's first key: `created_at` (tests seed within one second). */
+function stampCreatedAt(db: TestD1, appId: string, at: string): void {
+  db.raw.prepare("UPDATE github_apps SET created_at = ? WHERE id = ?").run(at, appId);
+}
+
+function installState(db: TestD1, appId: string, workspaceId: string): void {
+  db.raw
+    .prepare(`INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)`)
+    .run(appId, workspaceId, NOW);
+}
+
+function storedDefaultApp(db: TestD1, workspaceId: string): string | null {
+  return (
+    db.raw.query("SELECT default_app_id FROM workspaces WHERE id = ?").get(workspaceId) as {
+      default_app_id: string | null;
+    }
+  ).default_app_id;
+}
+
+/** Live App rows in the fixture database (the entitlement's app-count input). */
+function appCount(db: TestD1): number {
+  const row = db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get();
+  return row !== null && typeof row === "object" && "n" in row && typeof row.n === "number" ? row.n : 0;
+}
+
+/** SQLite's cumulative row-change counter — the "did anything write?" probe. */
+function totalChanges(db: TestD1): number {
+  const row = db.raw.query("SELECT total_changes() AS n").get() as { n: number } | null;
+  return row?.n ?? 0;
+}
+
+function seedPlatformApp(db: TestD1, options: { shared?: boolean } = {}): void {
+  seedWorkspace(db, "ws-other");
+  seedScopedBot(db, "app-platform", {
+    workspaceId: "ws-other",
+    scope: options.shared === false ? "owned" : "shared",
+    sharedAt: options.shared === false ? null : NOW,
+  });
+  db.raw.prepare("UPDATE github_apps SET github_slug = 'mstar-inspector' WHERE id = ?").run("app-platform");
+  seedOfficialWorkspace(db, "ws-other");
+  db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-platform' WHERE id = 'ws-other'").run();
+}
+
+describe("default App resolution (contract § 7.2)", () => {
+  test("Free resolves the platform App and ignores a stored value", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-own' WHERE id = ?").run(WS);
+
+    const resolved = await resolveDefaultApp(db, WS, "saas");
+    expect(resolved.plan.id).toBe("free");
+    expect(resolved.app?.id).toBe("app-platform");
+    expect(resolved.platform).toEqual({
+      app: { id: "app-platform", githubAppId: githubAppIdOf(db, "app-platform"), slug: "mstar-inspector", name: "app-platform" },
+      visible: false,
+    });
+  });
+
+  test("a stale stored id falls back to the oldest visible App", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-older", { workspaceId: WS });
+    seedScopedBot(db, "app-newer", { workspaceId: WS });
+    stampCreatedAt(db, "app-older", "2026-01-01T00:00:00.000Z");
+    stampCreatedAt(db, "app-newer", "2026-01-02T00:00:00.000Z");
+
+    // The stored App was soft-deleted: the reference stays legal, the App does not.
+    seedScopedBot(db, "app-stale", { workspaceId: WS, deleted: true });
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-stale' WHERE id = ?").run(WS);
+    expect((await resolveDefaultApp(db, WS, "saas")).app?.id).toBe("app-older");
+
+    // The stored id may still be a live row the workspace no longer sees.
+    seedWorkspace(db, "ws-third");
+    seedScopedBot(db, "app-foreign", { workspaceId: "ws-third" });
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-foreign' WHERE id = ?").run(WS);
+    expect((await resolveDefaultApp(db, WS, "saas")).app?.id).toBe("app-older");
+  });
+
+  test("the stored id wins while it is still visible", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-older", { workspaceId: WS });
+    seedScopedBot(db, "app-newer", { workspaceId: WS });
+    stampCreatedAt(db, "app-older", "2026-01-01T00:00:00.000Z");
+    stampCreatedAt(db, "app-newer", "2026-01-02T00:00:00.000Z");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-newer' WHERE id = ?").run(WS);
+
+    expect((await resolveDefaultApp(db, WS, "saas")).app?.id).toBe("app-newer");
+  });
+
+  test("zero visible Apps resolves null and never fabricates one", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    const resolved = await resolveDefaultApp(db, WS, "saas");
+    expect(resolved.app).toBeNull();
+    expect(resolved.platform).toBeNull();
+  });
+
+  test("an App the workspace only installs is visible and selectable", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedWorkspace(db, "ws-other");
+    seedScopedBot(db, "app-installed", { workspaceId: "ws-other" });
+    installState(db, "app-installed", WS);
+
+    const visible = await visibleApps(db, WS);
+    expect(visible.map((app) => [app.id, app.workspace_id ?? null])).toEqual([["app-installed", null]]);
+    expect((await resolveDefaultApp(db, WS, "saas")).app?.id).toBe("app-installed");
+
+    const outcome = await setDefaultApp(db, { workspaceId: WS, appId: "app-installed", mode: "saas" });
+    expect(outcome.outcome).toBe("ok");
+    expect(storedDefaultApp(db, WS)).toBe("app-installed");
+  });
+});
+
+describe("the default-App write (contract § 7.2)", () => {
+  test("writes the chosen App and answers it back", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-older", { workspaceId: WS });
+    seedScopedBot(db, "app-newer", { workspaceId: WS });
+
+    const outcome = await setDefaultApp(db, { workspaceId: WS, appId: "app-newer", mode: "saas" });
+    expect(outcome.outcome).toBe("ok");
+    expect(outcome.outcome === "ok" ? outcome.app.id : null).toBe("app-newer");
+    expect(storedDefaultApp(db, WS)).toBe("app-newer");
+  });
+
+  test("refuses an App outside the visible set and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedWorkspace(db, "ws-other");
+    seedScopedBot(db, "app-foreign", { workspaceId: "ws-other" });
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-foreign", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-ghost", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("refuses a Free workspace even when the App is visible", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("refuses an App while the workspace is the official one, until it is shared", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedOfficialWorkspace(db, WS);
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "official_app_not_shared",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(await resolvePlatformApp(db)).toBeNull();
+
+    db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = 'app-own'").run(NOW);
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "saas" })).toMatchObject({
+      outcome: "ok",
+    });
+    expect((await resolvePlatformApp(db))?.id).toBe("app-own");
+  });
+
+  test("a disabled shared App cannot become the official workspace's default", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    seedSubscription(db, "ws-other", "pro");
+    seedScopedBot(db, "app-disabled", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-disabled'").run();
+
+    expect(await setDefaultApp(db, { workspaceId: "ws-other", appId: "app-disabled", mode: "saas" })).toEqual({
+      outcome: "official_app_disabled",
+    });
+    // The existing platform App is untouched: no silent removal.
+    expect(storedDefaultApp(db, "ws-other")).toBe("app-platform");
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+  });
+
+  test("refuses an App the official workspace only installs, even while it is shared", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedWorkspace(db, "ws-owner");
+    seedScopedBot(db, "app-foreign", { workspaceId: "ws-owner", scope: "shared", sharedAt: NOW });
+    installState(db, "app-foreign", WS);
+    seedOfficialWorkspace(db, WS);
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-foreign", mode: "saas" })).toEqual({
+      outcome: "official_app_not_owned",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(await resolvePlatformApp(db)).toBeNull();
+  });
+
+  test("a visibility change after the facts read cannot turn into official_app_not_owned", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedWorkspace(db, "ws-owner");
+    seedScopedBot(db, "app-foreign", { workspaceId: "ws-owner", scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, WS);
+
+    // At the facts read the official workspace is neither the owner nor able to
+    // see the App; the install relation lands right after it, so a later
+    // visible-set read would find the App. Official and visible never held
+    // together, so the refusal must stay `app_not_visible`.
+    const raced = factsCapturingD1(db, () => installState(db, "app-foreign", WS));
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-foreign", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("a downgrade that also costs visibility answers plan_default_app_fixed", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    // Paid and visible at the facts read; Free with the App no longer visible by
+    // the time anything else could read. The plan refusal outranks visibility.
+    const raced = factsCapturingD1(db, () => {
+      db.raw.prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?").run(WS);
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-own'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("an App deleted right after the write still answers ok with the batch's own row", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedScopedBot(db, "app-keep", { workspaceId: WS });
+
+    // The write commits, then another request deletes the App before anything
+    // outside the batch could read it back.
+    const raced = racingD1(db, () => {}, () =>
+      db.raw.prepare("UPDATE github_apps SET deleted_at = '2026-03-01 00:00:00' WHERE id = 'app-own'").run(),
+    );
+
+    const outcome = await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" });
+
+    expect(outcome.outcome).toBe("ok");
+    expect(outcome.outcome === "ok" ? outcome.app.id : null).toBe("app-own");
+    expect(outcome.outcome === "ok" ? outcome.app.deleted_at : null).toBeNull();
+    expect(storedDefaultApp(db, WS)).toBe("app-own");
+  });
+
+  test("answers workspace_not_found for a missing or retired workspace", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedWorkspace(db, "ws-retired", true);
+
+    expect(await setDefaultApp(db, { workspaceId: "ws-unknown", appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "workspace_not_found",
+    });
+    expect(await setDefaultApp(db, { workspaceId: "ws-retired", appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "workspace_not_found",
+    });
+  });
+});
+
+describe("the platform App (contract § 7.2)", () => {
+  test("is the official workspace's stored shared default App", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+
+    expect(await resolvePlatformApp(db)).toEqual({
+      id: "app-platform",
+      githubAppId: githubAppIdOf(db, "app-platform"),
+      slug: "mstar-inspector",
+      name: "app-platform",
+    });
+  });
+
+  test("is null without an official workspace row", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-shared", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-shared' WHERE id = ?").run(WS);
+
+    expect(await resolvePlatformApp(db)).toBeNull();
+  });
+
+  test("is null while the stored default is owned, and while it is soft-deleted", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db, { shared: false });
+    expect(await resolvePlatformApp(db)).toBeNull();
+
+    db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = 'app-platform'").run(NOW);
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+
+    db.raw.prepare("UPDATE github_apps SET deleted_at = ? WHERE id = 'app-platform'").run(NOW);
+    expect(await resolvePlatformApp(db)).toBeNull();
+  });
+
+  test("is null when the official workspace was soft-deleted", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    db.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = 'ws-other'").run(NOW);
+
+    expect(await resolvePlatformApp(db)).toBeNull();
+  });
+
+  test("a disabled App is no platform App, even while live and shared", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-platform'").run();
+
+    expect(await resolvePlatformApp(db)).toBeNull();
+    // The Free add-repository gate reads the same resolution.
+    expect(await resolveAddRepositoryApp(db, WS, "saas", "app-platform")).toEqual({
+      ok: false,
+      reason: "platform_app_unavailable",
+    });
+  });
+});
+
+describe("App status (contract § 7.2)", () => {
+  test("the official workspace's stored default cannot be disabled", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+
+    expect(await createReviewBotsStore(db).setAppStatus("app-platform", "disabled")).toEqual({
+      outcome: "official_default_app",
+    });
+    expect(db.raw.query("SELECT status FROM github_apps WHERE id = 'app-platform'").get()).toEqual({
+      status: "active",
+    });
+    expect((await resolvePlatformApp(db))?.id).toBe("app-platform");
+  });
+
+  test("an ordinary App still disables, and an unknown one answers not_found", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-plain", { workspaceId: WS });
+    const store = createReviewBotsStore(db);
+
+    expect(await store.setAppStatus("app-plain", "disabled")).toEqual({ outcome: "ok" });
+    expect(
+      db.raw.query("SELECT status FROM github_apps WHERE id = 'app-plain'").get(),
+    ).toEqual({ status: "disabled" });
+    expect(await store.setAppStatus("no-such-app", "disabled")).toEqual({ outcome: "not_found" });
+  });
+});
+
+describe("app creation re-resolves the plan and cap at write time", () => {
+  const input = () =>
+    ({
+      id: "app-write-time",
+      githubSlug: null,
+      githubAppId: 5300,
+      name: "app-write-time",
+      privateKeyEnc: "enc",
+      webhookSecretEnc: "enc",
+      createdBy: "acme",
+      workspaceId: WS,
+      maxApps: 5,
+    }) as const;
+
+  test("a Free workspace is refused from the live plan, not the caller's snapshot", async () => {
+    const db = createMigratedTestD1();
+
+    await expect(
+      createReviewBotsStore(db).createApp({ ...input(), mode: "saas" }),
+    ).rejects.toBeInstanceOf(AppPlanRefusedError);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 0 });
+  });
+
+  test("a Pro cap lowered after the start verdict refuses at the live number", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-owned", { workspaceId: WS });
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.pro_app_limit', '1', ?, 'fixture')`,
+      )
+      .run(NOW);
+
+    // The caller's start-time snapshot says five; the live cap is one.
+    await expect(
+      createReviewBotsStore(db).createApp({ ...input(), mode: "saas" }),
+    ).rejects.toMatchObject({ name: "AppCountExceededError", limit: 1 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 1 });
+  });
+
+  test("a paid workspace under its live cap lands", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+
+    expect((await createReviewBotsStore(db).createApp({ ...input(), mode: "saas" })).id).toBe(
+      "app-write-time",
+    );
+  });
+
+  test("a subscription with no catalogue plan row is capped at zero, never uncapped", async () => {
+    const db = createMigratedTestD1();
+    db.raw.prepare("PRAGMA foreign_keys = OFF").run();
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?1, 'ghost-plan', 'active', ?, ?)`,
+      )
+      .run(WS, NOW, NOW);
+
+    await expect(
+      createReviewBotsStore(db).createApp({ ...input(), mode: "saas" }),
+    ).rejects.toMatchObject({ name: "AppCountExceededError", limit: 0 });
+    expect(appCount(db)).toBe(0);
+  });
+
+  test("a catalogue plan with a NULL cap stays uncapped", async () => {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO plans (id, name, included_members, apps_per_workspace, created_at)
+         VALUES ('platinum', 'Platinum', 10, NULL, ?)`,
+      )
+      .run(NOW);
+    seedSubscription(db, WS, "platinum");
+
+    expect((await createReviewBotsStore(db).createApp({ ...input(), mode: "saas" })).id).toBe(
+      "app-write-time",
+    );
+  });
+
+  test("the write-time Pro cap is the entitlement's trusted parse, not a SQL CAST", async () => {
+    // `1junk` is untrusted (the default 5) and `1e1` is ten; a CAST would read
+    // both as 1 and let the write decision diverge from the entitlement.
+    for (const stored of ["1junk", "1e1"]) {
+      const probe = createMigratedTestD1();
+      seedSubscription(probe, WS, "pro");
+      probe.raw
+        .prepare(
+          `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+           VALUES (?1, ?2, ?, 'fixture')`,
+        )
+        .run(PRO_APP_LIMIT_KEY, stored, NOW);
+      const trusted = (await getProAppLimit(probe)).value;
+      expect(trusted).toBe(stored === "1junk" ? 5 : 10);
+
+      for (const count of [trusted - 1, trusted]) {
+        const db = createMigratedTestD1();
+        seedSubscription(db, WS, "pro");
+        db.raw
+          .prepare(
+            `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+             VALUES (?1, ?2, ?, 'fixture')`,
+          )
+          .run(PRO_APP_LIMIT_KEY, stored, NOW);
+        for (let at = 0; at < count; at += 1) {
+          seedScopedBot(db, `app-seed-${at}`, { workspaceId: WS });
+        }
+        const verdict = await checkEntitlement({
+          db,
+          mode: "saas",
+          workspaceId: WS,
+          kind: "app-count",
+          liveAppCount: async () => appCount(db),
+        });
+        expect(verdict.ok).toBe(count < trusted);
+
+        const id = `app-${stored}-${count}`;
+        const write = createReviewBotsStore(db).createApp({
+          ...input(),
+          id,
+          githubAppId: 5400 + count,
+          mode: "saas",
+          maxApps: 99,
+        });
+        if (verdict.ok) {
+          expect((await write).id).toBe(id);
+        } else {
+          await expect(write).rejects.toMatchObject({ name: "AppCountExceededError", limit: trusted });
+        }
+      }
+    }
+  });
+});
+
+
+/**
+ * A D1 double that runs `afterFacts` once, immediately after the FIRST read of
+ * the call returns — the facts row `setDefaultApp` opens with. Keyed on
+ * statement order, never on SQL text: a renamed alias must not silently disarm
+ * the race this test exists to create.
+ */
+function factsCapturingD1(db: TestD1, afterFacts: () => void): TestD1 {
+  let captured = false;
+  const intercept = (statement: D1StatementLike): D1StatementLike =>
+    ({
+      bind: (...values: unknown[]) => intercept(statement.bind(...values)),
+      first: async <T>() => {
+        const row = await statement.first<T>();
+        if (!captured) {
+          captured = true;
+          afterFacts();
+        }
+        return row;
+      },
+      all: <T>() => statement.all<T>(),
+      run: <T>() => statement.run<T>(),
+    });
+  return {
+    raw: db.raw,
+    prepare: (query: string) => intercept(db.prepare(query)),
+    batch: (statements) => db.batch(statements),
+  } as TestD1;
+}
+
+/**
+ * A D1 double that runs `race` once, immediately before the first `batch()` —
+ * the window between a resolver's pre-read and its guarded write — and `after`
+ * once that batch has settled: a blocker that clears the moment the write is
+ * refused, or a delete that lands right after the write commits.
+ */
+function racingD1(db: TestD1, race: () => void, after?: () => void): TestD1 {
+  let raced = false;
+  return {
+    raw: db.raw,
+    prepare: (query: string) => db.prepare(query),
+    batch: async (statements) => {
+      if (!raced) {
+        raced = true;
+        race();
+      }
+      const results = await db.batch(statements);
+      if (after !== undefined) after();
+      return results;
+    },
+  } as TestD1;
+}
+
+describe("the default-App write is guarded at mutation time (contract § 7.2)", () => {
+  test("a Free downgrade between the pre-read and the UPDATE cannot be written", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    // Pro is what the pre-read sees; the downgrade lands before the batch runs.
+    const raced = racingD1(db, () => {
+      db.raw.prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?").run(WS);
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("self-hosted is never gated by a subscription row", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "self-hosted" })).toMatchObject({
+      outcome: "ok",
+    });
+    expect(storedDefaultApp(db, WS)).toBe("app-own");
+  });
+
+  test("an App whose ownership and install relation both vanish before the batch cannot be written", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+    seedWorkspace(db, "ws-other");
+    seedScopedBot(db, "app-installed", { workspaceId: "ws-other" });
+    installState(db, "app-installed", WS);
+
+    // The pre-read sees both Apps; the App being written loses every relation.
+    const raced = racingD1(db, () => {
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-own'").run();
+      db.raw.prepare("DELETE FROM app_installations WHERE github_app_id = 'app-own' AND workspace_id = ?").run(WS);
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    // The other App is untouched and still resolvable.
+    expect((await resolveDefaultApp(db, WS, "saas")).app?.id).toBe("app-installed");
+  });
+
+  test("an unshare between the pre-read and the UPDATE is reported as official_app_not_shared", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, WS);
+
+    const raced = racingD1(db, () => {
+      db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-own'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "official_app_not_shared",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("an owner row that vanishes between the pre-read and the UPDATE is official_app_not_owned", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-owned", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    // The install relation keeps the App visible, so only ownership is gone.
+    installState(db, "app-owned", WS);
+    seedOfficialWorkspace(db, WS);
+
+    const raced = racingD1(db, () => {
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-owned'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-owned", mode: "saas" })).toEqual({
+      outcome: "official_app_not_owned",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+
+  test("a refusal keeps its reason when the blocker clears right after the batch", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS });
+
+    // Free when the UPDATE runs, Pro again the moment the batch returns: the
+    // reason was read inside that batch, so the restored plan cannot rewrite it.
+    const raced = racingD1(
+      db,
+      () =>
+        db.raw
+          .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?")
+          .run(WS),
+      () =>
+        db.raw
+          .prepare("UPDATE workspace_subscriptions SET plan_id = 'pro' WHERE workspace_id = ?")
+          .run(WS),
+    );
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "plan_default_app_fixed",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(
+      db.raw.query("SELECT plan_id FROM workspace_subscriptions WHERE workspace_id = ?").get(WS),
+    ).toEqual({ plan_id: "pro" });
+  });
+});
+
+
+describe("zero-change classification precedence (contract § 7.2)", () => {
+  test("a simultaneous disappearance and unshare reports app_not_visible", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-own", { workspaceId: WS, scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, WS);
+
+    const raced = racingD1(db, () => {
+      db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'app-own'").run();
+      db.raw.prepare("DELETE FROM app_installations WHERE github_app_id = 'app-own' AND workspace_id = ?").run(WS);
+      db.raw.prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = 'app-own'").run();
+    });
+
+    expect(await setDefaultApp(raced, { workspaceId: WS, appId: "app-own", mode: "saas" })).toEqual({
+      outcome: "app_not_visible",
+    });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+  });
+});
+
+
+/**
+ * The resolved `github_apps` row carries `scope` / `shared_at`; `GithubAppRow`'s
+ * declared shape omits the latter, so the assertions widen only at their site.
+ */
+type AppRowWithShare = GithubAppRow & { shared_at: string | null };
+
+/**
+ * A D1 double that intercepts the platform-row statement: it counts EVERY such
+ * read and runs `afterCapture` once, immediately after the first row comes back
+ * — i.e. after the platform App was read and before anything else can be read.
+ */
+function platformRowCapturingD1(
+  db: TestD1,
+  afterCapture: () => void,
+): { handle: TestD1; reads: () => number } {
+  type Prepared = ReturnType<TestD1["prepare"]>;
+  let reads = 0;
+  const intercept = (statement: Prepared): Prepared =>
+    ({
+      bind: (...values: unknown[]) => intercept(statement.bind(...values)),
+      first: async <T>() => {
+        const row = await statement.first<T>();
+        reads += 1;
+        if (reads === 1) afterCapture();
+        return row;
+      },
+      all: <T>() => statement.all<T>(),
+      run: <T>() => statement.run<T>(),
+    }) as Prepared;
+  const handle: TestD1 = {
+    raw: db.raw,
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      return query.includes("JOIN workspaces w ON w.id = s.value") ? intercept(statement) : statement;
+    },
+    batch: (statements) => db.batch(statements),
+  } as TestD1;
+  return { handle, reads: () => reads };
+}
+
+/**
+ * Move the platform App out from under a resolver that already read it. The
+ * unshare case keeps the captured row LIVE, so nothing can pass merely because
+ * a read came back empty — only the row's `scope` changed.
+ *
+ * - `unshare`: `scope = 'owned'`, the official default still names it.
+ * - `retire`: the same unshare, then the official default moves to
+ *   `replacementId` and the captured App is soft-deleted.
+ */
+function racePlatformApp(
+  db: TestD1,
+  race: "unshare" | "retire",
+  capturedId: string,
+  replacementId: string,
+): void {
+  db.raw
+    .prepare("UPDATE github_apps SET scope = 'owned', shared_at = NULL WHERE id = ?")
+    .run(capturedId);
+  if (race === "retire") {
+    db.raw
+      .prepare("UPDATE workspaces SET default_app_id = ? WHERE id = 'ws-other'")
+      .run(replacementId);
+    db.raw.prepare("UPDATE github_apps SET deleted_at = ? WHERE id = ?").run(NOW, capturedId);
+  }
+}
+
+describe("the platform App is read once per resolution (contract § 7.2)", () => {
+  test("an unshare after the first platform read cannot split the two faces", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+
+    const { handle, reads } = platformRowCapturingD1(db, () =>
+      racePlatformApp(db, "unshare", "app-platform", "app-platform-b"),
+    );
+
+    const resolved = await resolveDefaultApp(handle, WS, "saas");
+
+    // The App is still live; only its share went away, after the capture.
+    expect(
+      db.raw.query("SELECT scope, shared_at, deleted_at FROM github_apps WHERE id = 'app-platform'").get(),
+    ).toEqual({ scope: "owned", shared_at: null, deleted_at: null });
+
+    // One platform statement, and both faces describe the captured SHARED row.
+    expect(reads()).toBe(1);
+    expect(resolved.platform?.app.id).toBe("app-platform");
+    expect(resolved.platform?.app.slug).toBe("mstar-inspector");
+    expect(resolved.app?.id).toBe("app-platform");
+    // The RESULT row is the captured shared snapshot, not the unshared row.
+    expect(resolved.app as AppRowWithShare).toMatchObject({ scope: "shared", shared_at: NOW });
+  });
+
+  test("a default switch plus retire after the first platform read cannot split the two faces", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    seedScopedBot(db, "app-platform-b", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
+
+    const { handle, reads } = platformRowCapturingD1(db, () =>
+      racePlatformApp(db, "retire", "app-platform", "app-platform-b"),
+    );
+
+    const resolved = await resolveDefaultApp(handle, WS, "saas");
+
+    // The mutation landed, after the capture.
+    expect(
+      (db.raw.query("SELECT default_app_id AS id FROM workspaces WHERE id = 'ws-other'").get() as {
+        id: string;
+      }).id,
+    ).toBe("app-platform-b");
+    expect(
+      db.raw.query("SELECT scope, shared_at, deleted_at FROM github_apps WHERE id = 'app-platform'").get(),
+    ).toEqual({ scope: "owned", shared_at: null, deleted_at: NOW });
+
+    expect(reads()).toBe(1);
+    expect(resolved.platform?.app.id).toBe("app-platform");
+    expect(resolved.platform?.app.slug).toBe("mstar-inspector");
+    expect(resolved.app?.id).toBe("app-platform");
+    expect(resolved.app as AppRowWithShare).toMatchObject({ scope: "shared", shared_at: NOW });
+  });
+
+  test("resolvePlatformApp maps the captured row and reads the platform statement once", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    seedScopedBot(db, "app-platform-b", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
+
+    const { handle, reads } = platformRowCapturingD1(db, () =>
+      racePlatformApp(db, "retire", "app-platform", "app-platform-b"),
+    );
+
+    expect(await resolvePlatformApp(handle)).toEqual({
+      id: "app-platform",
+      githubAppId: githubAppIdOf(db, "app-platform"),
+      slug: "mstar-inspector",
+      name: "app-platform",
+    });
+    expect(reads()).toBe(1);
+  });
+});
+
+describe("delete guard: a workspace keeps one App, the official default stays", () => {
+  test("the last visible App of its owning workspace is refused last_app, with zero writes", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-only", { workspaceId: WS });
+    seedTargetIn(db, "app-only", WS);
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-only")).toEqual({ outcome: "last_app" });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-only'").get()).toEqual({
+      deleted_at: null,
+    });
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-only'").get(),
+    ).toEqual({ deleted_at: null });
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM review_targets WHERE deleted_at IS NULL").get() as { n: number }).n,
+    ).toBe(1);
+  });
+
+  test("an App a workspace only INSTALLS is refused too, even though another App owns it", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-other");
+    seedWorkspace(db, "ws-installer");
+    seedScopedBot(db, "app-installed", { workspaceId: "ws-other" });
+    seedScopedBot(db, "app-owner-second", { workspaceId: "ws-other" });
+    installState(db, "app-installed", "ws-installer");
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-installed")).toEqual({ outcome: "last_app" });
+    expect(
+      db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-installed'").get(),
+    ).toEqual({ deleted_at: null });
+  });
+
+  test("an installed-only holder with a second INSTALLED App does not veto the delete", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-owner");
+    seedWorkspace(db, "ws-installer");
+    seedScopedBot(db, "app-a", { workspaceId: "ws-owner" });
+    seedScopedBot(db, "app-b", { workspaceId: "ws-owner" });
+    // The installer owns neither App; its second visible App is an install.
+    installState(db, "app-a", "ws-installer");
+    installState(db, "app-b", "ws-installer");
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-a")).toEqual({ outcome: "deleted" });
+    expect(
+      db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-a'").get(),
+    ).not.toEqual({ deleted_at: null });
+  });
+
+  test("a last-App refusal keeps its reason when the second App returns after the batch", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-kept", { workspaceId: WS });
+    seedScopedBot(db, "app-returning", { workspaceId: WS });
+
+    // The second App is gone when the batch runs (so `app-kept` is the last
+    // visible one) and back as soon as it returns.
+    const raced = racingD1(
+      db,
+      () =>
+        db.raw
+          .prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-returning'")
+          .run(),
+      () => db.raw.prepare("UPDATE github_apps SET deleted_at = NULL WHERE id = 'app-returning'").run(),
+    );
+
+    expect(await createReviewBotsStore(raced).softDeleteApp("app-kept")).toEqual({ outcome: "last_app" });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-kept'").get()).toEqual({
+      deleted_at: null,
+    });
+  });
+
+  test("the official workspace's stored default is refused official_default_app", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-official");
+    seedScopedBot(db, "app-official", { workspaceId: "ws-official", scope: "shared", sharedAt: NOW });
+    seedScopedBot(db, "app-other", { workspaceId: "ws-official" });
+    seedOfficialWorkspace(db, "ws-official");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-official' WHERE id = 'ws-official'").run();
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-official")).toEqual({
+      outcome: "official_default_app",
+    });
+    expect(db.raw.query("SELECT deleted_at FROM github_apps WHERE id = 'app-official'").get()).toEqual({
+      deleted_at: null,
+    });
+    expect(await resolvePlatformApp(db)).not.toBeNull();
+  });
+
+  test("a normal delete clears the stored default and cascades bot + targets in the same batch", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-doomed", { workspaceId: WS });
+    seedScopedBot(db, "app-kept", { workspaceId: WS });
+    seedTargetIn(db, "app-doomed", WS);
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-doomed' WHERE id = ?").run(WS);
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-doomed")).toEqual({ outcome: "deleted" });
+    expect(storedDefaultApp(db, WS)).toBeNull();
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-doomed'").get(),
+    ).not.toEqual({ deleted_at: null });
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM review_targets WHERE deleted_at IS NULL").get() as { n: number }).n,
+    ).toBe(0);
+  });
+
+  test("unsharing the official default is refused official_default_app and audits nothing", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-official");
+    seedScopedBot(db, "app-official", { workspaceId: "ws-official", scope: "shared", sharedAt: NOW });
+    seedScopedBot(db, "app-plain", { workspaceId: "ws-official", scope: "shared", sharedAt: NOW });
+    seedOfficialWorkspace(db, "ws-official");
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-official' WHERE id = 'ws-official'").run();
+
+    expect(
+      await setAppScope(db, {
+        appId: "app-official",
+        scope: "owned",
+        confirm: true,
+        actor: "operator",
+        now: LATER,
+      }),
+    ).toEqual({ outcome: "official_default_app" });
+    expect(
+      db.raw.query("SELECT scope FROM github_apps WHERE id = 'app-official'").get(),
+    ).toEqual({ scope: "shared" });
+    expect(scopeAudits(db)).toEqual([]);
+
+    // Any other App still unshares, with its audit row.
+    expect(
+      await setAppScope(db, {
+        appId: "app-plain",
+        scope: "owned",
+        confirm: true,
+        actor: "operator",
+        now: LATER,
+      }),
+    ).toEqual({ outcome: "ok", scope: "owned", sharedAt: null });
+    expect(db.raw.query("SELECT scope FROM github_apps WHERE id = 'app-plain'").get()).toEqual({
+      scope: "owned",
+    });
+    expect(scopeAudits(db).map((audit) => audit.target_id)).toEqual(["app-plain"]);
+  });
+
+  test("the target cascade does not ride on the bot update: an App with no bot row still deletes its targets", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-nobot", { workspaceId: WS });
+    seedScopedBot(db, "app-keeper", { workspaceId: WS });
+    seedTargetIn(db, "app-nobot", WS);
+    // No bot row at all: the `changes()`-gated cascade would skip the targets.
+    db.raw.prepare("DELETE FROM review_bots WHERE id = 'app-nobot'").run();
+
+    expect(await createReviewBotsStore(db).softDeleteApp("app-nobot")).toEqual({ outcome: "deleted" });
+    expect(
+      (db.raw.query("SELECT COUNT(*) AS n FROM review_targets WHERE app_id = 'app-nobot' AND deleted_at IS NULL").get() as {
+        n: number;
+      }).n,
+    ).toBe(0);
+  });
+
+  test("repeating a delete an earlier request already committed writes nothing", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-earlier", { workspaceId: WS });
+    seedScopedBot(db, "app-keeper", { workspaceId: WS });
+    seedTargetIn(db, "app-earlier", WS);
+    // The App was stamped and its bot, target and workspace default were left
+    // behind by something that is not this batch (the batch is atomic).
+    db.raw.prepare("UPDATE github_apps SET deleted_at = '2026-01-01 00:00:00' WHERE id = 'app-earlier'").run();
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-earlier' WHERE id = ?").run(WS);
+
+    const before = totalChanges(db);
+    expect(await createReviewBotsStore(db).softDeleteApp("app-earlier")).toEqual({ outcome: "not_found" });
+    // Not one row moves: a repeat delete is no cleanup pass.
+    expect(totalChanges(db)).toBe(before);
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-earlier'").get(),
+    ).toEqual({ deleted_at: null });
+    expect(
+      db.raw.query("SELECT deleted_at FROM review_targets WHERE app_id = 'app-earlier'").get(),
+    ).toEqual({ deleted_at: null });
+    expect(storedDefaultApp(db, WS)).toBe("app-earlier");
+    // The keeper and its own rows are untouched.
+    expect(db.raw.query("SELECT deleted_at FROM review_bots WHERE id = 'app-keeper'").get()).toEqual({
+      deleted_at: null,
+    });
+  });
+
+  test("an unknown or already-deleted App answers not_found", async () => {
+    const db = createMigratedTestD1();
+    seedScopedBot(db, "app-gone", { workspaceId: WS, deleted: true });
+    const store = createReviewBotsStore(db);
+
+    expect(await store.softDeleteApp("no-such-app")).toEqual({ outcome: "not_found" });
+    expect(await store.softDeleteApp("app-gone")).toEqual({ outcome: "not_found" });
+  });
+});
+
+describe("the add-repository gate reads only what it needs (F5)", () => {
+  /**
+   * A D1 double that fails when the verdict prepares more statements than
+   * `allowed`. The guarantee is the read SET — the plan facts, then at most the
+   * one platform row — so it is keyed on statement position, not SQL text: a
+   * renamed join must not disarm it, and an added visible-App-set read trips it.
+   */
+  function readsAtMost(db: TestD1, allowed: number): TestD1 {
+    let prepared = 0;
+    // A row shaped like `github_apps` is the visible App set (or a full App
+    // read): the verdict's allowed reads return plan and platform-link rows.
+    const rejectAppRows = (rows: unknown[]): void => {
+      for (const row of rows) {
+        if (typeof row === "object" && row !== null && "github_app_id" in row) {
+          throw new Error("the verdict read App rows, not just the platform link");
+        }
+      }
+    };
+    const guard = (statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => guard(statement.bind(...values)),
+      first: async <T>() => {
+        const row = await statement.first<T>();
+        if (row !== null) rejectAppRows([row]);
+        return row;
+      },
+      all: async <T>() => {
+        const result = await statement.all<T>();
+        rejectAppRows(result.results);
+        return result;
+      },
+      run: <T>() => statement.run<T>(),
+    });
+    return {
+      raw: db.raw,
+      prepare(query: string) {
+        prepared += 1;
+        if (prepared > allowed) {
+          throw new Error(`the verdict prepared read ${prepared}; at most ${allowed} are allowed`);
+        }
+        return guard(db.prepare(query));
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+  }
+
+  test("a paid workspace's verdict never touches the visible App set", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, WS, "pro");
+    seedScopedBot(db, "app-visible", { workspaceId: WS });
+
+    // Two reads: the subscription, then the operator's Pro cap.
+    expect(await resolveAddRepositoryApp(readsAtMost(db, 2), WS, "saas", "app-anything")).toEqual({ ok: true });
+  });
+
+  test("a free workspace's verdict asks only the platform row", async () => {
+    const db = createMigratedTestD1();
+    seedPlatformApp(db);
+    // Three reads: the absent subscription, the seeded Free plan, the platform row.
+    const gate = () => readsAtMost(db, 3);
+
+    expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-platform")).toEqual({
+      ok: false,
+      reason: "platform_app_not_installed",
+    });
+
+    installState(db, "app-platform", WS);
+    expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-platform")).toEqual({ ok: true });
+    expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-other")).toEqual({
+      ok: false,
+      reason: "platform_app_required",
+    });
   });
 });

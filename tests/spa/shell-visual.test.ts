@@ -200,8 +200,8 @@ describe("top-bar workspace switcher (mounted)", () => {
     canCreateWorkspace: true,
     createWorkspaceBlockedReason: null,
     memberships: [
-      { id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free" },
-      { id: "ws_7d41", slug: "ws_7d41", name: "Side project", role: "member", plan: "Unlimited" },
+      { id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+      { id: "ws_7d41", slug: "ws_7d41", name: "Side project", role: "member", plan: "Unlimited", planId: "unlimited" },
     ],
   };
 

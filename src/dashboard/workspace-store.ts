@@ -5,6 +5,7 @@ import {
   FREE_SLOT_REFUSAL,
   FreeWorkspaceSlotError,
 } from "./entitlement";
+import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
 import type { DashboardUserRow } from "./users";
 
 /** Membership role inside one workspace (migration 0026 CHECK domain). */
@@ -488,49 +489,84 @@ export async function setWorkspaceName(
   return results[0] ?? null;
 }
 
+/** The retire's outcome: whether THIS call retired it, and why it refused. */
+export type WorkspaceDeleteOutcome = "deleted" | "not_found" | "official_workspace";
+
 /**
- * Retire one workspace as ONE `batch`: stamp `deleted_at`, cancel the active
- * subscription, drop every membership, revoke the pending invites and retire
- * the live review targets (a retired tenant's target must not keep its
- * repository claim from the next workspace that binds the installation). The row
- * itself is never hard-deleted — every live read filters `deleted_at IS NULL`,
- * so the tenant stops resolving while its history stays readable. The
- * subscription goes with the tenant: a retired workspace must not leave an
- * `active` plan row for a later billing or support read to pick up.
+ * The one condition a retire needs: the workspace is live and is NOT the
+ * workspace `platform.official_workspace_id` names. It rides every statement
+ * of the batch, so a refusal writes nothing at all — not a canceled
+ * subscription, not a dropped membership. The operator transfers or clears the
+ * designation first.
+ */
+const retirableConditionSql = (workspaceRef: string) => `EXISTS (
+           SELECT 1 FROM workspaces w WHERE w.id = ${workspaceRef} AND w.deleted_at IS NULL)
+       AND NOT EXISTS (
+           SELECT 1 FROM review_runtime_settings s
+            WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ${workspaceRef})`;
+
+/**
+ * Retire one workspace as ONE `batch`: cancel the active subscription, drop
+ * every membership, revoke the pending invites and retire the live review
+ * targets (a retired tenant's target must not keep its repository claim from
+ * the next workspace that binds the installation), then stamp `deleted_at`.
+ * The row itself is never hard-deleted — every live read filters
+ * `deleted_at IS NULL`, so the tenant stops resolving while its history stays
+ * readable. The subscription goes with the tenant: a retired workspace must not
+ * leave an `active` plan row for a later billing or support read to pick up.
  *
- * Returns whether THIS call retired the workspace: the `deleted_at IS NULL`
- * guard means a replay changes no row, so a caller can tell "retired now" from
- * "already gone, or never existed". The HTTP route still answers 200 on its
- * idempotent path (a replay never reaches here — the tenant gate 404s it).
+ * The official workspace is refused: the platform App is ITS stored default,
+ * so retiring it would leave every Free workspace without one. The whole
+ * decision is carried by each statement (and re-stated by the stamp), so the
+ * refusal is race-free and the trailing statement names the reason from inside
+ * the same transaction.
+ *
+ * Returns what this call did: `deleted` only when it retired the row, so a
+ * caller can tell "retired now" from "already gone, or never existed". The HTTP
+ * route still answers 200 on its idempotent path (a replay never reaches here —
+ * the tenant gate 404s it).
  */
 export async function deleteWorkspace(
   db: WorkspaceStoreWriteD1,
   workspaceId: string,
   deletedAt: string,
-): Promise<boolean> {
-  const [retired] = await db.batch([
-    db
-      .prepare(`UPDATE workspaces SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`)
-      .bind(deletedAt, workspaceId),
+): Promise<WorkspaceDeleteOutcome> {
+  const retirable = retirableConditionSql("?1");
+  const results = await db.batch([
     db
       .prepare(
-        `UPDATE workspace_subscriptions SET status = 'canceled', updated_at = ?
-          WHERE workspace_id = ? AND status = 'active'`,
+        `UPDATE workspace_subscriptions SET status = 'canceled', updated_at = ?2
+          WHERE workspace_id = ?1 AND status = 'active' AND ${retirable}`,
       )
-      .bind(deletedAt, workspaceId),
-    db.prepare(`DELETE FROM workspace_members WHERE workspace_id = ?`).bind(workspaceId),
+      .bind(workspaceId, deletedAt),
+    db.prepare(`DELETE FROM workspace_members WHERE workspace_id = ?1 AND ${retirable}`).bind(workspaceId),
     db
       .prepare(
         `UPDATE workspace_invites SET status = 'revoked'
-          WHERE workspace_id = ? AND status = 'pending'`,
+          WHERE workspace_id = ?1 AND status = 'pending' AND ${retirable}`,
       )
       .bind(workspaceId),
     db
       .prepare(
-        `UPDATE review_targets SET deleted_at = ?, updated_at = ?
-          WHERE workspace_id = ? AND deleted_at IS NULL`,
+        `UPDATE review_targets SET deleted_at = ?2, updated_at = ?2
+          WHERE workspace_id = ?1 AND deleted_at IS NULL AND ${retirable}`,
       )
-      .bind(deletedAt, deletedAt, workspaceId),
+      .bind(workspaceId, deletedAt),
+    db
+      .prepare(`UPDATE workspaces SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL AND ${retirable}`)
+      .bind(workspaceId, deletedAt),
+    db
+      .prepare(
+        `SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ?1 AND deleted_at IS NULL) AS live,
+                EXISTS (SELECT 1 FROM review_runtime_settings s
+                         WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1) AS official`,
+      )
+      .bind(workspaceId),
   ]);
-  return retired!.meta.changes > 0;
+  if ((results[4]?.meta.changes ?? 0) > 0) return "deleted";
+  const facts = results[5]?.results[0] as { live: number; official: number } | undefined;
+  // Live but not stamped: the official-workspace veto is the only guard the
+  // stamp could have hit.
+  if (facts !== undefined && facts.live === 1 && facts.official === 1) return "official_workspace";
+  return "not_found";
 }
