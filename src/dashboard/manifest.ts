@@ -195,6 +195,10 @@ export type ManifestConversion = {
   slug: string | null;
   pem: string;
   webhook_secret: string;
+  /** The App's public OAuth identifier — stored plainly, never a secret. */
+  client_id: string;
+  /** OAuth client secret — sealed by the commit, never logged or returned. */
+  client_secret: string;
 };
 
 /** null on any upstream failure or unexpected payload (fail-closed). */
@@ -231,6 +235,8 @@ export async function exchangeManifestCode(code: string): Promise<ManifestConver
     slug?: unknown;
     pem?: unknown;
     webhook_secret?: unknown;
+    client_id?: unknown;
+    client_secret?: unknown;
   } | null;
   if (
     data &&
@@ -240,7 +246,11 @@ export async function exchangeManifestCode(code: string): Promise<ManifestConver
     typeof data.pem === "string" &&
     data.pem.length > 0 &&
     typeof data.webhook_secret === "string" &&
-    data.webhook_secret.length > 0
+    data.webhook_secret.length > 0 &&
+    typeof data.client_id === "string" &&
+    data.client_id.length > 0 &&
+    typeof data.client_secret === "string" &&
+    data.client_secret.length > 0
   ) {
     return {
       id: data.id,
@@ -248,6 +258,8 @@ export async function exchangeManifestCode(code: string): Promise<ManifestConver
       slug: typeof data.slug === "string" && data.slug.length > 0 ? data.slug : null,
       pem: data.pem,
       webhook_secret: data.webhook_secret,
+      client_id: data.client_id,
+      client_secret: data.client_secret,
     };
   }
   logManifestFailure("conversion", "unexpected_payload");
@@ -264,6 +276,8 @@ export type ManifestHoldPayload = {
   workspaceId: string;
   pem: string;
   webhook_secret: string;
+  client_id: string;
+  client_secret: string;
   exp: number;
 };
 
@@ -306,6 +320,8 @@ export function buildHoldPayload(
     workspaceId,
     pem: conversion.pem,
     webhook_secret: conversion.webhook_secret,
+    client_id: conversion.client_id,
+    client_secret: conversion.client_secret,
     exp: Math.floor(nowMs / 1000) + MANIFEST_HOLD_MAX_AGE_SEC,
   };
 }
@@ -372,6 +388,8 @@ export async function readHoldValue(
   if (typeof payload.workspaceId !== "string" || payload.workspaceId.length === 0) return null;
   if (typeof payload.pem !== "string" || payload.pem.length === 0) return null;
   if (typeof payload.webhook_secret !== "string" || payload.webhook_secret.length === 0) return null;
+  if (typeof payload.client_id !== "string" || payload.client_id.length === 0) return null;
+  if (typeof payload.client_secret !== "string" || payload.client_secret.length === 0) return null;
   if (typeof payload.exp !== "number") return null;
   if (payload.exp <= Math.floor(nowMs / 1000)) return null;
   return payload;

@@ -1442,6 +1442,7 @@ async function commitManifestApp(args: {
   }
   let privateKeyEnc: string;
   let webhookSecretEnc: string;
+  let clientSecretEnc: string;
   try {
     const box = createSecretbox(encryptionKey);
     privateKeyEnc = await box.encryptSecret(
@@ -1451,6 +1452,10 @@ async function commitManifestApp(args: {
     webhookSecretEnc = await box.encryptSecret(
       hold.webhook_secret,
       `github_apps.webhook_secret_enc:${hold.appId}`,
+    );
+    clientSecretEnc = await box.encryptSecret(
+      hold.client_secret,
+      `github_apps.client_secret_enc:${hold.appId}`,
     );
   } catch (err) {
     logManifestFailure("commit", "encrypt_failed", {
@@ -1472,6 +1477,8 @@ async function commitManifestApp(args: {
       name: hold.name,
       privateKeyEnc,
       webhookSecretEnc,
+      clientId: hold.client_id,
+      clientSecretEnc,
       createdBy: login,
       workspaceId,
       // `mode` is the authority: the insert re-resolves the plan and cap in its
