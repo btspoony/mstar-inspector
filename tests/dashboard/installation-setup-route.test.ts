@@ -561,13 +561,83 @@ describe("GET /setup/{appId}", () => {
     expect(storedHtml).toContain(
       t("en", "settings.claimConfirmAccount", { account: "acme-org", id: String(INSTALLATION) }),
     );
-    // No timestamp is invented: the stored row's `seen_at` never becomes "now".
-    expect(storedHtml).not.toContain("just now");
-    // Assert the retired row's time-INDEPENDENT prefix. The seeded row has an old
-    // `seen_at`, so the real retired copy would read "seen 11 months ago", not
-    // "just now"; the spaces around the prefix also keep this off the random
-    // base64url intent token (which cannot contain a space), so it cannot flake.
-    expect(storedHtml).not.toContain(` · installation ${INSTALLATION} · seen `);
+    // The positive assertion above is the whole contract: the page names the
+    // account and the installation id. No negative scan is kept here — the
+    // rendered surface cannot emit a retired timestamped line at all, so such an
+    // assertion would pass for any implementation.
+  });
+
+  test("a second GET reuses the intent, so the first page's form still starts OAuth", async () => {
+    const db = await world({ scope: "shared", second: true });
+
+    // First page: mints an intent and sets the cookie.
+    const first = await call(db, setupPath(), "alice");
+    expect(first.status).toBe(200);
+    const firstHtml = await first.text();
+    const firstIntent = /name="intent" value="([^"]+)"/.exec(firstHtml)?.[1] ?? "";
+    const firstCookie = (first.headers.getSetCookie().find((v) => v.startsWith(`${INTENT_COOKIE}=`)) ?? "")
+      .split(";")[0]!;
+    expect(firstIntent.length).toBeGreaterThan(0);
+    expect(firstCookie).not.toBe("");
+
+    // Second GET, same browser: same token, NO new Set-Cookie (a reload must not
+    // invalidate the first tab's forms).
+    const second = await worker.fetch(
+      new Request(`https://worker.local${setupPath()}`, {
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${firstCookie}`,
+        },
+      }),
+      makeEnv(db),
+    );
+    expect(second.status).toBe(200);
+    const secondHtml = await second.text();
+    expect(/name="intent" value="([^"]+)"/.exec(secondHtml)?.[1]).toBe(firstIntent);
+    expect(second.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+
+    // The second page's form still completes the step-up.
+    const started = await confirm(db, "alice", {
+      intent: firstIntent,
+      cookie: firstCookie,
+      installationId: String(INSTALLATION),
+      workspace: SECOND,
+    });
+    expect(started.status).toBe(302);
+    expect(new URL(started.headers.get("Location") ?? "").origin).toBe("https://github.com");
+
+    // A different installation id is a different intent: the cookie's value is
+    // bound to both login and installation id.
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at)
+         VALUES (?, ?, 6202, 'acme-org', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(crypto.randomUUID(), APP);
+    const other = await worker.fetch(
+      new Request(`https://worker.local${setupPath(6202)}`, {
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${firstCookie}`,
+        },
+      }),
+      makeEnv(db),
+    );
+    expect(other.status).toBe(200);
+    const otherIntent = /name="intent" value="([^"]+)"/.exec(await other.text())?.[1] ?? "";
+    expect(otherIntent.length).toBeGreaterThan(0);
+    expect(otherIntent).not.toBe(firstIntent);
+  });
+
+  test("a stale workspace on the POST answers the bind-denied face", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const before = written(db);
+    const form = await formOf(db, "alice", SECOND);
+    // The page offered SECOND; by the time it is submitted that role is gone.
+    db.raw.run("DELETE FROM workspace_members WHERE workspace_id = ?", [SECOND]);
+    const res = await confirm(db, "alice", { ...form, workspace: SECOND });
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
+    expect(res.headers.get("Location")).toBeNull();
+    expect(written(db)).toBe(before);
   });
 
   test("the confirmation page is never cached", async () => {

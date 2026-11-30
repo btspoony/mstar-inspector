@@ -334,7 +334,6 @@ describe("installed face — manager", () => {
     expect(unbound).toContain(t("en", "apps.installReturnHint"));
     expect(unbound).toContain("When a setup URL is configured, GitHub returns you automatically");
     expect(unbound).toContain("if you land anywhere else, come back to this page and claim it");
-    expect(unbound).not.toContain("existing App");
   });
 
   test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {

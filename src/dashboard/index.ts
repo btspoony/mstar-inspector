@@ -5591,10 +5591,21 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
     accountLogin = (await apps.getInstallation(app.id, installationId))?.account_login ?? null;
   }
 
-  const intentToken = await mintSetupIntent(secrets.sessionSecret, session.login, installationId);
+  // A second tab or a reload must not silently invalidate the first page's
+  // forms: a still-valid intent for THIS login and installation is reused as-is.
+  const existingIntent = getCookie(c, SETUP_INTENT_COOKIE);
+  const reusableIntent =
+    existingIntent !== undefined &&
+    (await readSetupIntent(existingIntent, existingIntent, secrets.sessionSecret, session.login, installationId))
+      ? existingIntent
+      : null;
+  const intentToken =
+    reusableIntent ?? (await mintSetupIntent(secrets.sessionSecret, session.login, installationId));
   // The page carries a signed token and the caller's claim scope: never cache it.
   c.header("Cache-Control", "private, no-store");
-  c.header("Set-Cookie", serializeCookie(SETUP_INTENT_COOKIE, intentToken, SETUP_INTENT_MAX_AGE_SEC));
+  if (reusableIntent === null) {
+    c.header("Set-Cookie", serializeCookie(SETUP_INTENT_COOKIE, intentToken, SETUP_INTENT_MAX_AGE_SEC));
+  }
   return c.html(
     setupConfirmPage({
       user: session,
@@ -5650,7 +5661,11 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   // and a role removed after it rendered must not authorize anything.
   const candidates = await apps.listClaimableWorkspacesForUser(app.id, session.login);
   const chosen = candidates.find((workspace) => workspace.id === workspaceId);
-  if (chosen === undefined) return c.html(forbiddenPage(session.login, locale), 403);
+  // A role removed after the page rendered: the same bind-denied face its
+  // siblings use, still with no write and no OAuth.
+  if (chosen === undefined) {
+    return c.html(errorPage(t(locale, "common.oauth.bindDenied"), locale), 403);
+  }
 
   const binding = await apps.getInstallationBinding(app.id, installationId);
   if (binding === null) {

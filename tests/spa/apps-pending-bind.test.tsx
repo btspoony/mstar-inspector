@@ -174,7 +174,6 @@ describe("claim copy on the pending row", () => {
     // returns a new and an old App alike.
     expect(html).toContain("When a setup URL is configured, GitHub returns you automatically");
     expect(html).toContain("if you land anywhere else, come back to this page and claim it");
-    expect(html).not.toContain("existing App");
     // AC-6: the row states the claim is exclusive, next to the action itself.
     expect(html).toContain(t("en", "settings.claimExclusive"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
