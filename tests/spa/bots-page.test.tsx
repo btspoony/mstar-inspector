@@ -139,9 +139,11 @@ describe("the metric band", () => {
   test("three figures: every bot, mine, shared — and only when loaded", () => {
     // Unequal counts (2 owned + 1 shared) so a swapped owned/shared label fails.
     const metrics = metricsOf(render(payload([OWNED, OWNED_BOT, SHARED])));
-    expect(metrics[t("en", "bots.list.metricBots")]).toBe("3");
-    expect(metrics[t("en", "bots.list.metricOwned")]).toBe("2");
-    expect(metrics[t("en", "bots.list.metricShared")]).toBe("1");
+    expect(metrics).toEqual({
+      [t("en", "bots.list.metricBots")]: "3",
+      [t("en", "bots.list.metricOwned")]: "2",
+      [t("en", "bots.list.metricShared")]: "1",
+    });
     const loading = withLocation("/dashboard/acme/bots", () =>
       renderToStaticMarkup(
         createElement(BotsView, {
