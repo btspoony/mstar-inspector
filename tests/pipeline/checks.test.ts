@@ -4297,6 +4297,145 @@ describe("the settlement path names the row's recorded executor", () => {
     expect(sent).toBe(CHECK_SUMMARIES.inheritedGateMet(SHA.slice(0, 7), BASE7, "ship it", 92, GATE, null));
     expect(sent).not.toContain("Executed by");
   });
+
+  test("abandonTerminalize with a NULL recorded id omits the sentence on the inherited verdict", async () => {
+    const db = await seededDb();
+    seedBaseline(db, "ship it", 92);
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fakeChecks({}).octokit),
+      getCheckGate: async () => GATE,
+    });
+
+    // The handle's `executorBotId` explicitly permits null: that IS the
+    // documented no-recorded-executor case, so the fallback must not print
+    // `"unknown"` on a verdict it inherits.
+    expect(
+      await lifecycle.abandonTerminalize({
+        handle: {
+          attemptId: attempt.identity.attemptId,
+          scope: SCOPE,
+          githubAppId: GITHUB_APP_ID,
+          headSha: SHA,
+          lease,
+          executorBotId: null,
+        },
+        reason: "terminalize budget exceeded (100ms)",
+        outcome: "skipped",
+        inheritedHeadSha: BASE_SHA,
+      }),
+    ).toBe(true);
+
+    const row = await rowOf(db, attempt);
+    expect(row.desired).toBe("success");
+    expect(row.desired_summary).toBe(
+      CHECK_SUMMARIES.inheritedGateMet(SHA.slice(0, 7), BASE7, "ship it", 92, GATE, null),
+    );
+    expect(row.desired_summary).not.toContain("Executed by");
+  });
+
+  test("abandonTerminalize with a RECORDED id names it on the inherited verdict", async () => {
+    const db = await seededDb();
+    seedBaseline(db, "ship it", 92);
+    db.raw.prepare(`UPDATE review_bots SET name = 'infra-review' WHERE id = ?`).run(APP_ID);
+    db.raw.prepare(`UPDATE github_apps SET github_name = 'acme-bot' WHERE id = ?`).run(APP_ID);
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fakeChecks({}).octokit),
+      getCheckGate: async () => GATE,
+    });
+
+    await lifecycle.abandonTerminalize({
+      handle: {
+        attemptId: attempt.identity.attemptId,
+        scope: SCOPE,
+        githubAppId: GITHUB_APP_ID,
+        headSha: SHA,
+        lease,
+        executorBotId: APP_ID,
+      },
+      reason: "terminalize budget exceeded (100ms)",
+      outcome: "skipped",
+      inheritedHeadSha: BASE_SHA,
+    });
+
+    const row = await rowOf(db, attempt);
+    expect(row.desired_summary).toBe(
+      `${CHECK_SUMMARIES.inheritedGateMet(SHA.slice(0, 7), BASE7, "ship it", 92, GATE, null)}` +
+        ` Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
+    );
+  });
+});
+
+describe("coverage and the executor sentence are composed, not searched for", () => {
+  const gate: ReviewGate = { minScore: 80, passVerdicts: ["ship it"] };
+  const coverage = {
+    seatsTotal: 2,
+    seatsCompleted: 1,
+    stoppedReason: "cap" as const,
+    unreviewed: [{ seat: "correctness", scope: ["src/a.ts"], reason: "cap" }],
+  };
+  const seatLine = partialSeatCoverageLine(coverage);
+  const proof: PublicationProof = {
+    publicationId: crypto.randomUUID(),
+    scope: SCOPE,
+    headSha: SHA,
+    kind: "review",
+    round: 2,
+    commentId: 9001,
+    bodySha256: "f".repeat(64),
+    confirmedMs: T0,
+  };
+  const sha7 = SHA.slice(0, 7);
+
+  test("a Bot name carrying the sentence marker cannot corrupt the insertion point", () => {
+    const hostile = {
+      appId: APP_ID,
+      appName: "acme-bot",
+      botId: "bot-a",
+      botName: ` Executed by review bot "x`,
+    };
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate,
+      review: { verdict: "ship it", scorePct: 93, seatCoverage: coverage },
+      executor: hostile,
+    });
+    // Facts, then coverage, then ONE sentence that is last — the marker inside
+    // the name is data, never a boundary.
+    expect(decided.summary).toBe(
+      `${CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null)} ${seatLine}` +
+        ` Executed by review bot " Executed by review bot "x"; published as GitHub App "acme-bot".`,
+    );
+    expect(decided.summary.endsWith('published as GitHub App "acme-bot".')).toBe(true);
+    expect(decided.summary.split("Executed by review bot").length).toBe(3);
+  });
+
+  test("with executor: null a marker inside the verdict text cannot cause an insertion", () => {
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate,
+      review: {
+        verdict: `ship it Executed by review bot "nope`,
+        scorePct: 40,
+        seatCoverage: coverage,
+      },
+      executor: null,
+    });
+    // Nothing follows the coverage line: the verdict text is just data. The
+    // marker survives inside it once and is never treated as a boundary.
+    expect(decided.summary.endsWith(seatLine)).toBe(true);
+    expect(decided.summary.split("Executed by review bot").length).toBe(2);
+    expect(decided.summary).not.toContain('published as GitHub App');
+  });
 });
 
 describe("partial seat coverage rides before the executor sentence", () => {
