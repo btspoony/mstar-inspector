@@ -50,13 +50,19 @@ export type GithubAppRow = {
 export type GithubAppStatus = "active" | "disabled";
 
 /**
- * The guarded credential write's four answers: `set` wrote the row,
- * `not_creator` found a live App owned by another login, `not_manager` found
- * the creator no longer holding a live owner/admin membership of the App's
- * workspace, and `unknown_app` found none (absent or retired). The three
- * refusals write nothing.
+ * The guarded credential write's five answers: `set` wrote the row,
+ * `not_creator` found a live App owned by another login, `not_owner_workspace`
+ * found the request workspace is not the one that owns the App,
+ * `not_manager` found the creator no longer holding a live owner/admin
+ * membership of that workspace, and `unknown_app` found none (absent or
+ * retired). The four refusals write nothing.
  */
-export type AppClientCredentialsOutcome = "set" | "not_creator" | "not_manager" | "unknown_app";
+export type AppClientCredentialsOutcome =
+  | "set"
+  | "not_creator"
+  | "not_owner_workspace"
+  | "not_manager"
+  | "unknown_app";
 
 /**
  * An execution-facing App row: the two resolutions INNER JOIN `app_workspaces`,
@@ -1302,10 +1308,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
-     * The creator-only credential write. Both authorization rules live in the
-     * statement's WHERE — the App's `created_by` and the actor's CURRENT live
-     * workspace membership (owner/admin) — so neither a role change nor a
-     * demotion between the route's check and this write can land it.
+     * The creator-only credential write. All three authorization rules live in
+     * the statement's WHERE — the App's `created_by`, the request workspace
+     * being the App's OWNING workspace (`app_workspaces`), and the actor's
+     * CURRENT live membership there as owner/admin — so neither a consumer
+     * workspace nor a role change nor a demotion that lands between the route's
+     * check and this write can store a credential.
      * `COALESCE` keeps a stored Client ID immutable. A zero-change write is
      * classified by a follow-up read, never guessed.
      */
@@ -1321,6 +1329,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
               SET client_id = COALESCE(client_id, ?1), client_secret_enc = ?2,
                   updated_at = datetime('now')
             WHERE id = ?3 AND deleted_at IS NULL AND created_by = ?4 COLLATE NOCASE
+              AND EXISTS (SELECT 1 FROM app_workspaces aw
+                           WHERE aw.app_id = github_apps.id AND aw.workspace_id = ?5)
               AND EXISTS (SELECT 1 FROM workspace_members m
                             JOIN users u ON u.id = m.user_id
                            WHERE m.workspace_id = ?5
@@ -1331,24 +1341,35 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .run();
       if (res.meta.changes > 0) return "set";
       const row = await db
-        .prepare(`SELECT created_by, deleted_at FROM github_apps WHERE id = ?`)
+        .prepare(
+          `SELECT g.created_by, g.deleted_at,
+                  (SELECT aw.workspace_id FROM app_workspaces aw WHERE aw.app_id = g.id
+                    ORDER BY aw.workspace_id LIMIT 1) AS owner_workspace_id
+             FROM github_apps g WHERE g.id = ?`,
+        )
         .bind(appId)
-        .first<{ created_by: string; deleted_at: string | null }>();
+        .first<{ created_by: string; deleted_at: string | null; owner_workspace_id: string | null }>();
       if (row === null || row.deleted_at !== null) return "unknown_app";
       if (row.created_by.toLowerCase() !== actorLogin.toLowerCase()) return "not_creator";
+      if (row.owner_workspace_id !== workspaceId) return "not_owner_workspace";
       return "not_manager";
     },
 
-    async hasAppClientSecret(appId: string): Promise<boolean> {
-      const row = await db
+    /**
+     * The App a bot is MOUNTED from in one workspace — `app_install_bots` is
+     * the only record of that, so a same-id guess never stands in for it.
+     * `null` = no mount, or several mounts naming different Apps: either way
+     * the caller cannot know whose credentials it would be reading.
+     */
+    async getMountedAppIdForBot(botId: string, workspaceId: string): Promise<string | null> {
+      const res = await db
         .prepare(
-          `SELECT EXISTS (SELECT 1 FROM github_apps
-                           WHERE id = ? AND deleted_at IS NULL
-                             AND client_secret_enc IS NOT NULL) AS configured`,
+          `SELECT DISTINCT github_app_id FROM app_install_bots
+            WHERE bot_id = ?1 AND workspace_id = ?2`,
         )
-        .bind(appId)
-        .first<{ configured: number }>();
-      return row?.configured === 1;
+        .bind(botId, workspaceId)
+        .all<{ github_app_id: string }>();
+      return res.results.length === 1 ? res.results[0]!.github_app_id : null;
     },
 
     async listApps(): Promise<GithubAppRow[]> {

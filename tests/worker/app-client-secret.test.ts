@@ -374,3 +374,202 @@ describe("GET /api/review-bots/:botId/settings — client secret payload flags",
     expect(body.client_secret_settable).toBe(false);
   });
 });
+
+/**
+ * QC3 F-001: the credential surface belongs to the App's OWNING workspace.
+ * Managing a consumer workspace that merely installs the App — even as the
+ * App's creator login — grants nothing.
+ */
+describe("POST /api/apps/:appId/client-secret — owning workspace only", () => {
+  const TENANT = "ws-tenant";
+
+  /** The App installed (not owned) by `TENANT`, whose manager is the creator login. */
+  async function consumerWorld(): Promise<TestD1> {
+    const db = await world();
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO workspaces (id, slug, name, created_by, created_at)
+         VALUES ('${TENANT}', '${TENANT}', 'Tenant', 'dana', datetime('now'))`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created_at)
+         SELECT '${TENANT}', id, 'owner', datetime('now') FROM users WHERE github_login = 'dana'`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO app_installations (github_app_id, workspace_id, created_at)
+         VALUES ('${APP_ROW}', '${TENANT}', datetime('now'))`,
+      )
+      .run();
+    seedTarget(db, APP_ROW, { workspaceId: TENANT, id: "target-tenant" });
+    return db;
+  }
+
+  test("the creator managing only the consumer workspace gets 403 and writes nothing", async () => {
+    const db = await consumerWorld();
+    const calls = stubGithub({ client_id: "Iv1.consumer" });
+
+    const res = await post(db, "dana", { client_secret: "consumer-secret" }, `/dashboard/${TENANT}/api/apps/${GITHUB_APP_ID}/client-secret`);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "forbidden" });
+    expect(calls).toEqual([]);
+    expect(row(db)).toEqual({ client_id: null, client_secret_enc: null });
+  });
+
+  test("the same login writing through the OWNER workspace is allowed", async () => {
+    const db = await consumerWorld();
+    stubGithub({ client_id: "Iv1.owner" });
+
+    const res = await post(db, "dana", { client_secret: "owner-secret" });
+    expect(res.status).toBe(200);
+    expect(row(db)?.client_id).toBe("Iv1.owner");
+    expect(
+      await createSecretbox(TEST_KEY).decryptSecret(row(db)!.client_secret_enc!, SECRET_AAD),
+    ).toBe("owner-secret");
+  });
+
+  test("the consumer face never reports settable", async () => {
+    const db = await consumerWorld();
+    const body = (await (
+      await get(db, "dana", `/dashboard/${TENANT}/api/apps/${GITHUB_APP_ID}`)
+    ).json()) as Record<string, unknown>;
+    expect(body.client_secret_settable).toBe(false);
+    expect(body.client_secret_configured).toBe(false);
+  });
+});
+
+/**
+ * QC1 F-001: the bot settings read resolves its App through the real MOUNT
+ * (`app_install_bots`), so an independently created bot mounted on a
+ * configured App states that App's credential — and an ambiguous or absent
+ * mount states none.
+ */
+describe("GET /api/review-bots/:botId/settings — the App comes from the mount", () => {
+  test("an independently created bot mounted on a configured App reads its status", async () => {
+    const db = await world();
+    stubGithub({ client_id: "Iv1.first" });
+    expect((await post(db, "dana", { client_secret: "creator-secret" })).status).toBe(200);
+
+    // A bot of its own, mounted on the App: same workspace, different id, and
+    // its own id names no App at all — only the mount links the two.
+    expect(
+      await createReviewBotsStore(db).createBot({
+        id: "bot-own",
+        workspaceId: "default",
+        name: "own bot",
+        description: null,
+      }),
+    ).toBe(true);
+    db.raw
+      .prepare(
+        `INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+         VALUES ('${APP_ROW}', 'default', 2, 'bot-own')`,
+      )
+      .run();
+
+    const body = (await (
+      await get(db, "dana", "/dashboard/default/api/review-bots/bot-own/settings")
+    ).json()) as Record<string, unknown>;
+    expect(body.client_secret_configured).toBe(true);
+    expect(body.client_secret_settable).toBe(true);
+  });
+
+  test("a bot with no mount states neither fact", async () => {
+    const db = await world();
+    stubGithub({ client_id: "Iv1.first" });
+    await post(db, "dana", { client_secret: "creator-secret" });
+    db.raw.prepare(`DELETE FROM app_install_bots WHERE workspace_id = 'default'`).run();
+
+    const body = (await (
+      await get(db, "dana", `/dashboard/default/api/review-bots/${APP_ROW}/settings`)
+    ).json()) as Record<string, unknown>;
+    expect(body.client_secret_configured).toBe(false);
+    expect(body.client_secret_settable).toBe(false);
+  });
+
+  test("two mounts naming different Apps are ambiguous and state neither fact", async () => {
+    const db = await world();
+    stubGithub({ client_id: "Iv1.first" });
+    await post(db, "dana", { client_secret: "creator-secret" });
+    for (const [id, ghId] of [["app-second", 8102]] as const) {
+      await createReviewBotsStore(db).createApp({
+        id,
+        githubSlug: "second",
+        githubAppId: ghId,
+        name: "second",
+        privateKeyEnc: "enc",
+        webhookSecretEnc: "enc",
+        createdBy: "dana",
+        workspaceId: "default",
+        maxApps: null,
+      });
+    }
+    // The same bot mounted from a SECOND App in this workspace.
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO app_installations (github_app_id, workspace_id, created_at)
+         VALUES ('app-second', 'default', datetime('now'))`,
+      )
+      .run();
+    // The same bot mounted from a SECOND App in this workspace — the mount
+    // record no longer names one App, so the read cannot state either fact.
+    db.raw
+      .prepare(
+        `UPDATE app_install_bots SET position = 2
+          WHERE github_app_id = '${APP_ROW}' AND workspace_id = 'default' AND bot_id = '${APP_ROW}'`,
+      )
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+         VALUES ('app-second', 'default', 5, '${APP_ROW}')`,
+      )
+      .run();
+
+    const body = (await (
+      await get(db, "dana", `/dashboard/default/api/review-bots/${APP_ROW}/settings`)
+    ).json()) as Record<string, unknown>;
+    expect(body.client_secret_configured).toBe(false);
+    expect(body.client_secret_settable).toBe(false);
+  });
+});
+
+/**
+ * QC3 F-002: the wire shape is judged on the value AS SUBMITTED. A control
+ * character at the head or tail — where trimming would hide it — is refused;
+ * only the documented surrounding whitespace is stripped for the stored value.
+ */
+describe("POST /api/apps/:appId/client-secret — validation before trimming", () => {
+  test("a control character at the head or tail is 400 even though trim would hide it", async () => {
+    const db = await world();
+    const calls = stubGithub({ client_id: "Iv1.first" });
+    for (const bad of ["\u0001secret", "secret\u0001", "\t\u0000secret\u0000", " \u001fsecret "]) {
+      const res = await post(db, "dana", { client_secret: bad });
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid client secret" });
+    }
+    expect(calls).toEqual([]);
+    expect(row(db)).toEqual({ client_id: null, client_secret_enc: null });
+  });
+
+  test("surrounding spaces are documented whitespace: the stored value is the trimmed secret", async () => {
+    const db = await world();
+    stubGithub({ client_id: "Iv1.first" });
+    const res = await post(db, "dana", { client_secret: "   padded-secret   " });
+    expect(res.status).toBe(200);
+    expect(
+      await createSecretbox(TEST_KEY).decryptSecret(row(db)!.client_secret_enc!, SECRET_AAD),
+    ).toBe("padded-secret");
+  });
+
+  test("an all-whitespace value is refused, and 256 characters is the inclusive bound", async () => {
+    const db = await world();
+    stubGithub({ client_id: "Iv1.first" });
+    expect((await post(db, "dana", { client_secret: "    " })).status).toBe(400);
+    expect((await post(db, "dana", { client_secret: "x".repeat(257) })).status).toBe(400);
+    expect((await post(db, "dana", { client_secret: "y".repeat(256) })).status).toBe(200);
+  });
+});

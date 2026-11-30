@@ -3389,10 +3389,12 @@ const appSettingsRoute = async (c: DashboardContext) => {
   const app = gate.app;
   const blockedReason = blockedReasonFor(app, gate.scope.workspaceId);
   const target = gate.target;
-  // The bot face carries no App row, so the credential facts come from the App
-  // the bot resolves to. An unmapped legacy bot has none: not configured, and
-  // no control for anyone.
-  const appRow = await apps.getAppById(app.id);
+  // The bot face carries no App row: the App comes from the mount record
+  // (`app_install_bots`), never from a same-id guess. No mount, or several
+  // mounts naming different Apps, means this read cannot know whose credential
+  // it would be stating, so it states none.
+  const mountedAppId = await apps.getMountedAppIdForBot(app.id, gate.scope.workspaceId);
+  const appRow = mountedAppId === null ? null : await apps.getAppById(mountedAppId);
   const clientSecretFacts =
     appRow === null
       ? { client_secret_configured: false, client_secret_settable: false }
@@ -5765,23 +5767,30 @@ const CLIENT_SECRET_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 /**
  * The App credential facts both detail payloads carry — never the secret and
  * never the ciphertext. `settable` is the whole creator rule as the page reads
- * it: this viewer manages the workspace AND created this App.
+ * it: the request workspace OWNS this App, the viewer manages that workspace,
+ * and the viewer created the App. A consumer workspace's manager — even the
+ * creator's own login — may not set the credential.
  */
 function appClientSecretFacts(
-  app: Pick<GithubAppRow, "created_by" | "client_secret_enc">,
+  app: Pick<GithubAppRow, "created_by" | "client_secret_enc" | "workspace_id">,
   login: string,
   scope: WorkspaceScope,
 ): { client_secret_configured: boolean; client_secret_settable: boolean } {
   return {
     client_secret_configured: app.client_secret_enc !== null,
-    client_secret_settable: canManageApp(scope) && app.created_by.toLowerCase() === login.toLowerCase(),
+    client_secret_settable:
+      app.workspace_id !== undefined &&
+      app.workspace_id === scope.workspaceId &&
+      canManageApp(scope) &&
+      app.created_by.toLowerCase() === login.toLowerCase(),
   };
 }
 
 /**
- * The creator-only client-secret write (v130). Two `created_by` gates: this one
- * answers 403 before any GitHub call, and the guarded store UPDATE repeats it
- * in its WHERE, so a role change between the two cannot land the write. The
+ * The creator-only client-secret write (v130). The route checks the creator,
+ * the workspace's ownership of the App and the manager role up front, and the
+ * guarded store UPDATE repeats all three in its WHERE, so a consumer workspace
+ * or a role change between the two cannot land the write. The
  * Client ID is read once from `GET /app` while it is still NULL, is never
  * overwritten afterwards, and a failed read writes neither value. The secret
  * is encrypted under this App's AAD and is never echoed, logged or carried in
@@ -5794,18 +5803,27 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
   if (!app) return c.json({ error: "unknown app" }, 404);
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  // The credential belongs to the App's OWNING workspace: managing a consumer
+  // workspace that merely installs it never grants this write.
+  if (app.workspace_id !== member.scope.workspaceId) return c.json({ error: "forbidden" }, 403);
   if (app.created_by.toLowerCase() !== member.session.login.toLowerCase()) {
     return c.json({ error: "not_app_creator" }, 403);
   }
   const body = (await c.req.json().catch(() => null)) as { client_secret?: unknown } | null;
-  const clientSecret = typeof body?.client_secret === "string" ? body.client_secret.trim() : "";
+  const raw = typeof body?.client_secret === "string" ? body.client_secret : "";
+  // Validate the SHAPE on the value as submitted: a control character anywhere
+  // — a leading or trailing one included, where trimming would hide it — is
+  // refused. Only the documented surrounding whitespace is then stripped for
+  // the value actually stored.
   if (
-    clientSecret.length === 0 ||
-    clientSecret.length > CLIENT_SECRET_MAX_LENGTH ||
-    CLIENT_SECRET_CONTROL_CHARS.test(clientSecret)
+    raw.length === 0 ||
+    raw.length > CLIENT_SECRET_MAX_LENGTH ||
+    CLIENT_SECRET_CONTROL_CHARS.test(raw)
   ) {
     return c.json({ error: "invalid client secret" }, 400);
   }
+  const clientSecret = raw.trim();
+  if (clientSecret.length === 0) return c.json({ error: "invalid client secret" }, 400);
   const encryptionKey = c.env.DASHBOARD_ENCRYPTION_KEY;
   if (!encryptionKey) {
     return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
@@ -5839,8 +5857,9 @@ const appClientSecretRoute = async (c: DashboardContext): Promise<Response> => {
   );
   if (outcome === "unknown_app") return c.json({ error: "unknown app" }, 404);
   if (outcome === "not_creator") return c.json({ error: "not_app_creator" }, 403);
-  // The manager role was revoked while this request waited on decrypt/GitHub.
-  if (outcome === "not_manager") return c.json({ error: "forbidden" }, 403);
+  // A consumer workspace, or a role revoked while this request waited on
+  // decrypt/GET /app: neither may store the owning App's credential.
+  if (outcome !== "set") return c.json({ error: "forbidden" }, 403);
   return c.json({ configured: true });
 };
 

@@ -520,34 +520,36 @@ export function AppClientSecretRow({
           : t(locale, "settings.clientSecretNotConfigured")}
       </p>
       {settable ? (
-        <>
-          <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
-            <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-medium" htmlFor="app-client-secret">
-                {t(locale, "settings.clientSecretLabel")}
-              </label>
-              <Input
-                id="app-client-secret"
-                type="password"
-                autoComplete="off"
-                className="w-64"
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-              />
-            </div>
-            <Button type="submit" disabled={busy}>
-              {t(locale, "common.save")}
-            </Button>
-          </form>
-          <p className="text-xs text-muted-foreground">
-            {t(locale, "settings.clientSecretHint", {
-              callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
-            })}
-          </p>
-        </>
+        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
+          <div className="flex flex-col gap-1.5">
+            <label className="text-sm font-medium" htmlFor="app-client-secret">
+              {t(locale, "settings.clientSecretLabel")}
+            </label>
+            <Input
+              id="app-client-secret"
+              type="password"
+              autoComplete="off"
+              className="w-64"
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+          </div>
+          <Button type="submit" disabled={busy}>
+            {t(locale, "common.save")}
+          </Button>
+        </form>
       ) : (
         <p className="text-xs text-muted-foreground">{t(locale, "settings.clientSecretCreatorOnly")}</p>
       )}
+      {/* The first-time setup instructions describe work still to do, so they
+          belong to the not-configured state only. */}
+      {settable && !isConfigured ? (
+        <p className="text-xs text-muted-foreground">
+          {t(locale, "settings.clientSecretHint", {
+            callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
+          })}
+        </p>
+      ) : null}
       <NoticeRegion notice={notice} />
     </div>
   );
@@ -566,12 +568,7 @@ export function AppClientSecretSection(props: {
   onReload?: (options?: { background?: boolean }) => Promise<unknown>;
 }) {
   return (
-    <FlowSection
-      title={t(props.locale, "settings.clientSecretHeading")}
-      subtitle={t(props.locale, "settings.clientSecretHint", {
-        callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
-      })}
-    >
+    <FlowSection title={t(props.locale, "settings.clientSecretHeading")}>
       <AppClientSecretRow {...props} />
     </FlowSection>
   );

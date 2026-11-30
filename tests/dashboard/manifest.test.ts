@@ -275,7 +275,7 @@ describe("committing a manifest hold", () => {
       await box.decryptSecret(row!.client_secret_enc!, `github_apps.client_secret_enc:${APP_ID}`),
     ).toBe(CONVERSION.client_secret);
     expect(row!.client_secret_enc).not.toContain(CONVERSION.client_secret);
-    expect(await store.hasAppClientSecret(APP_ID)).toBe(true);
+    expect(row?.client_secret_enc).not.toBeNull();
     expect(await res.text()).not.toContain(CONVERSION.client_secret);
   });
 

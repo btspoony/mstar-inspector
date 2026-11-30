@@ -2779,16 +2779,48 @@ describe("client credentials (migration 0130)", () => {
     );
   });
 
-  test("hasAppClientSecret reflects the stored state before and after a set", async () => {
+  test("a non-owning workspace is not_owner_workspace even for the creator manager", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6010, "first-secret");
+    const snapshot = await store.getAppById("app-cred");
+    const rotated = await createSecretbox(KEY_32).encryptSecret("other-ws", secretAad("app-cred"));
+
+    // The same login, an owner of ANOTHER workspace that merely reaches the App.
+    seedWorkspace(db, "ws-consumer");
+    seedManager(db, "acme");
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created_at)
+         VALUES ('ws-consumer', 'user-acme', 'owner', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run();
+
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        "ws-consumer",
+        { clientId: "Iv1.consumer", clientSecretEnc: rotated },
+        "acme",
+      ),
+    ).toBe("not_owner_workspace");
+
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_id).toBe(snapshot!.client_id);
+    expect(row?.client_secret_enc).toBe(snapshot!.client_secret_enc);
+    expect(row?.updated_at).toBe(snapshot!.updated_at);
+  });
+
+  test("the row's client_secret_enc is the one configured-state source, before and after a set", async () => {
     const db = createMigratedTestD1();
     const store = createReviewBotsStore(db);
     await createWithCredentials(db, "app-cred", 6007, "first-secret");
     db.raw.prepare(`UPDATE github_apps SET client_secret_enc = NULL WHERE id = 'app-cred'`).run();
 
-    expect(await store.hasAppClientSecret("app-cred")).toBe(false);
+    expect((await store.getAppById("app-cred"))?.client_secret_enc).toBeNull();
     const enc = await createSecretbox(KEY_32).encryptSecret("later", secretAad("app-cred"));
     await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme");
-    expect(await store.hasAppClientSecret("app-cred")).toBe(true);
-    expect(await store.hasAppClientSecret("app-never")).toBe(false);
+    expect((await store.getAppById("app-cred"))?.client_secret_enc).not.toBeNull();
+    expect(await store.getAppById("app-never")).toBeNull();
   });
 });

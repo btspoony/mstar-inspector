@@ -1378,9 +1378,10 @@ describe("client secret control (v130)", () => {
     expect(markup).not.toContain('input[type="password"');
   });
 
-  test("a configured App reads configured and still never renders the value", async () => {
+  test("a configured App reads configured, never renders the value, and drops the first-time hint", async () => {
     const markup = renderDetail({ ...managePayload, client_secret_settable: true, client_secret_configured: true });
     expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "settings.clientSecretConfigured") });
+    expect(markup).not.toContain(t("en", "settings.clientSecretHint", { callback: "/dashboard/oauth/app-callback" }));
   });
 
   test("the identity face states the status but carries no control", async () => {
@@ -1430,6 +1431,8 @@ describe("client secret control (v130)", () => {
 
       expect(posted).toHaveLength(1);
       expect(JSON.parse(posted[0]!)).toEqual({ client_secret: "one-time-secret" });
+      // The value must not survive the save: a removed draft reset fails here.
+      expect((slot()?.querySelector('input[type="password"]') as HTMLInputElement).value).toBe("");
       expect(slot()?.textContent).toContain(t("en", "settings.clientSecretConfigured"));
       expect(slot()?.textContent).toContain(t("en", "settings.clientSecretSaved"));
       expect(container.textContent).not.toContain("one-time-secret");
@@ -1513,5 +1516,13 @@ describe("client secret on the installed and blocked faces (v130)", () => {
       configured: true,
       notConfigured: false,
     });
+  });
+
+  test("the setup hint rides the not-configured state on the installed face too", async () => {
+    const hint = t("en", "settings.clientSecretHint", { callback: "/dashboard/oauth/app-callback" });
+    const unset = renderDetail(installedPayload({ client_secret_configured: false, client_secret_settable: true }));
+    const set = renderDetail(installedPayload({ client_secret_configured: true, client_secret_settable: true }));
+    expect(unset).toContain(hint);
+    expect(set).not.toContain(hint);
   });
 });
