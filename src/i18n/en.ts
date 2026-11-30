@@ -1236,15 +1236,17 @@ export const en = {
     claimNoAdminTitle: "No repository to claim",
     claimNoAdmin:
       "This installation belongs to the GitHub account {account}, but you do not administer any of its repositories. Claiming needs the admin permission on at least one repository, so nothing was claimed.",
-    claimRepoListHeading: "Repositories in this installation",
-    claimRepoWillClaim: "Repositories that will be claimed",
-    claimRepoNote:
-      "Only repositories you administer will be claimed; a repository another workspace already owns is skipped, never taken.",
-    claimResultHeading: "Claim result",
-    claimResultClaimed: "Claimed for {workspace}",
-    claimResultSkipped: "Skipped — already owned by another workspace",
-    claimResultNone:
-      "Nothing was claimed for {workspace}: every repository you administer on this installation already belongs to {owners}.",
+    claimRepoListHeading: "Repositories you administer",
+    claimRepoWillClaim: "These repositories will be claimed for the workspace you choose.",
+    claimRepoNote: "Only repositories you administer can be claimed; a repository another workspace already claims is left with it.",
+    claimProbeUnavailableTitle: "Could not confirm your admin repositories",
+    claimProbeUnavailable:
+      "GitHub did not answer for the repositories of this installation in time, so nothing is shown and nothing is claimed. Reload the setup link to try again.",
+    claimProbeRetry: "Try again",
+    claimResultHeading: "Repositories claimed by {workspace}",
+    claimResultClaimed: "Currently claimed by {workspace}",
+    claimResultSkipped: "Already claimed by another workspace",
+    claimResultNone: "{workspace} currently claims no repository of this installation.",
     claimFullyClaimedTitle: "Installation already claimed",
     claimFullyClaimed:
       "This installation is claimed in full by {workspace}. Its repositories belong to that workspace, so there is nothing to claim here.",

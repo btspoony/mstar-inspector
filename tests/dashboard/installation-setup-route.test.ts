@@ -1223,6 +1223,8 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     // Only the administered repository is offered as a claim.
     expect(html).toContain("acme/alpha");
     expect(html).not.toContain("acme/beta");
+    // The page says what happens to a repository another workspace already holds.
+    expect(html).toContain(t("en", "settings.claimRepoNote"));
     // Both candidates still get their own form.
     expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
     // The listing and one probe per repository ran; the probe names the login.
@@ -1252,46 +1254,92 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(written(db)).toBe(before);
   });
 
-  test("an unknown probe answer falls back to the whole list under the generic note", async () => {
+  test("an unknown probe answer answers the retry notice, listing nothing", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const before = written(db);
     stubRepos({ admin: () => "unknown" });
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    // Never "you administer nothing" on a GitHub hiccup: the callback decides.
+    // Never "you administer nothing", and never a list the callback cannot honour.
     expect(html).not.toContain(t("en", "settings.claimNoAdminTitle"));
-    expect(html).toContain(t("en", "settings.claimRepoNote"));
-    expect(html).toContain("acme/alpha");
-    expect(html).toContain("acme/beta");
-    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    expect(html).toContain(t("en", "settings.claimProbeUnavailable"));
+    expect(html).toContain(t("en", "settings.claimProbeRetry"));
+    expect(html).not.toContain("acme/alpha");
+    // No form, no intent cookie, no write.
+    expect(html).not.toContain('name="workspace"');
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+    expect(written(db)).toBe(before);
   });
 
-  test("a listing the budget cut short answers the generic list, not a refusal", async () => {
+  test("above the repository cap the probe is skipped and the retry notice answers", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
-    // The repository cap is the deterministic stand-in for an over-budget probe:
-    // above ADMIN_PROBE_MAX_REPOS (200) the probe is skipped entirely.
     const many = Array.from({ length: 201 }, (_, index) => ({
       id: 8000 + index,
       owner: "acme",
       name: `repo-${index}`,
     }));
-    stubRepos({ listing: many });
+    const github = stubRepos({ listing: many });
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimRepoNote"));
-    expect(html).toContain("acme/repo-0");
-    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    expect(html).not.toContain("acme/repo-0");
+    // Skipped entirely: not one permission read was made.
+    expect(github.calls.some((url) => url.includes("/permission"))).toBe(false);
   });
 
-  test("an unusable installation listing answers the generic list too", async () => {
+  test("a probe that outlives the budget answers the retry notice, not a partial list", async () => {
+    // Every permission read hangs past the 5s budget. The page must stop waiting
+    // and report that admin repositories could not be confirmed.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) return json({ token: "installation-token" }, 201);
+      if (url.startsWith("https://api.github.com/installation/repositories")) {
+        return json({ repositories: [{ id: 7001, name: "alpha", owner: { login: "acme" } }] });
+      }
+      if (url.includes("/permission")) {
+        // Hang until the caller's own AbortSignal fires, then fail: a probe that
+        // ignored the caller's budget could never be answered by this stub.
+        const signal = init?.signal ?? null;
+        await new Promise<void>((resolve) => {
+          if (signal === null) return resolve();
+          signal.addEventListener("abort", () => resolve());
+        });
+        return json({ message: "timeout" }, 500);
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const startedAt = Date.now();
+    const res = await call(db, setupPath(), "alice");
+    const elapsed = Date.now() - startedAt;
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    expect(html).not.toContain("acme/alpha");
+    expect(html).not.toContain('name="workspace"');
+    // The budget bounded the wait: the request was made, aborted by the
+    // remaining budget, and the page answered without a list.
+    expect(calls.some((url) => url.includes("/permission"))).toBe(true);
+    expect(elapsed).toBeGreaterThanOrEqual(4_500);
+    expect(elapsed).toBeLessThan(9_000);
+  }, 20_000);
+
+  test("an unusable installation listing answers the retry notice too", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     stubRepos({ listing: null });
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimRepoNote"));
-    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+    expect(html).toContain(t("en", "settings.claimProbeUnavailableTitle"));
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(0);
   });
 });
 
@@ -1315,6 +1363,8 @@ describe("POST /setup/{appId}, App without a stored secret: the org-admin start 
 describe("POST /setup/{appId}, App with a stored secret: the App user start", () => {
   test("mints the App user state against the APP's client id and redirects to its authorize URL", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
+    // The GET's page needs a confirmed probe before it can hand out a form.
+    stubRepos();
     const form = await formOf(db, "alice", SECOND);
     const res = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(res.status).toBe(302);
@@ -1351,6 +1401,7 @@ describe("POST /setup/{appId}, App with a stored secret: the App user start", ()
   test("a secret with a NULL client id answers 409 and starts no authorization", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true, clientId: null });
     const before = written(db);
+    stubRepos();
     const form = await formOf(db, "alice", SECOND);
     const res = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(res.status).toBe(409);
@@ -1385,7 +1436,7 @@ describe("GET /setup/{appId}/result", () => {
       .run(APP, installationId, repoId, workspaceId, name);
   }
 
-  test("splits the installation's claims into this workspace's and another's", async () => {
+  test("shows the workspace's current claims and names skipped repositories without their owner", async () => {
     const db = await world({ scope: "shared", second: true, boundTo: null, clientSecret: true });
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7002, "beta", SECOND);
@@ -1394,39 +1445,61 @@ describe("GET /setup/{appId}/result", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimResultHeading"));
+    expect(html).toContain(
+      t("en", "settings.claimResultHeading", { workspace: "Owner workspace" }),
+    );
     expect(html).toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
     expect(html).toContain("acme/alpha");
     expect(html).toContain(t("en", "settings.claimResultSkipped"));
-    // The skipped list names the owning workspace next to the repository.
-    expect(html).toContain("acme/beta — Second workspace");
+    // A skipped row names the repository only — never the other workspace.
+    expect(html).toContain("acme/beta");
+    expect(html).not.toContain("Second workspace");
     // The App detail is reachable from the page.
     expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
     // Reads only.
     expect(written(db)).toBe(before);
   });
 
-  test("nothing claimed: names the owning workspaces instead of an empty page", async () => {
+  test("a pre-existing claim is described as currently claimed, not as a per-visit result", async () => {
+    // The page state is the claim table's, not this request's delta: a claim the
+    // workspace already held before any visit reads exactly as one just written.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
+    expect(html).toContain("acme/alpha");
+    // No per-visit vocabulary anywhere on the page.
+    for (const word of ["this time", "just claimed", "newly", "this visit"]) {
+      expect(html.toLowerCase()).not.toContain(word);
+    }
+  });
+
+  test("nothing claimed: says so without naming another workspace", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     seedClaim(db, 7001, "alpha", SECOND);
     const res = await call(db, resultPath(OWNER), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(
-      t("en", "settings.claimResultNone", { workspace: "Owner workspace", owners: "Second workspace" }),
-    );
-    expect(html).toContain("acme/alpha — Second workspace");
+    expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
+    expect(html).toContain("acme/alpha");
+    expect(html).toContain(t("en", "settings.claimResultSkipped"));
+    expect(html).not.toContain("Second workspace");
     expect(html).not.toContain(t("en", "settings.claimResultClaimed", { workspace: "Owner workspace" }));
   });
 
-  test("an installation with no claim at all renders the heading and the App link only", async () => {
+  test("an installation with no claim at all says nothing is claimed", async () => {
     const db = await world({ scope: "shared", clientSecret: true });
     const res = await call(db, resultPath(OWNER), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(t("en", "settings.claimResultHeading"));
-    // No owner to name: the sentence is omitted rather than printed with a blank.
-    expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace", owners: "" }));
+    expect(html).toContain(
+      t("en", "settings.claimResultHeading", { workspace: "Owner workspace" }),
+    );
+    expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
+    // Nothing to skip, so the skipped label is absent.
+    expect(html).not.toContain(t("en", "settings.claimResultSkipped"));
     expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
   });
 

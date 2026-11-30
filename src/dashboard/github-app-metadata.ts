@@ -675,18 +675,23 @@ export async function fetchUserInstallationRepositories(
  * installation, hence not admin), while `"unknown"` means GitHub could not
  * tell us. A caller may treat `"unknown"` as "ask again later"; it must never
  * read it as `"other"`.
+ *
+ * `timeoutMs` is the caller's remaining budget: a batch probe passes what its
+ * own deadline leaves, so one slow repository cannot outlive the whole walk
+ * (and a spent budget aborts immediately rather than waiting the default).
  */
 export async function probeRepoAdmin(
   installationToken: string,
   owner: string,
   repo: string,
   login: string,
+  timeoutMs = FETCH_TIMEOUT_MS,
 ): Promise<"admin" | "other" | "unknown"> {
   try {
     const res = await fetch(
       `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`,
       {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.max(1, Math.min(FETCH_TIMEOUT_MS, timeoutMs))),
         headers: {
           Authorization: `Bearer ${installationToken}`,
           Accept: "application/vnd.github+json",
