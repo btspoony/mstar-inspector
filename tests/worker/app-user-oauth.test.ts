@@ -320,6 +320,11 @@ function stubGithub(
   return { calls };
 }
 
+/** One response's cookie value, by name. */
+function setCookieValue(res: Response, name: string): string {
+  return (res.headers.getSetCookie().find((value) => value.startsWith(`${name}=`)) ?? "").split(";")[0]!.slice(name.length + 1);
+}
+
 const callback = async (
   db: TestD1,
   query: string,
@@ -877,7 +882,9 @@ describe("a large installation is listed, not capped", () => {
     const result = await worker.fetch(
       new Request(`https://worker.local${RETURN_TO}`, {
         method: "GET",
-        headers: { Cookie: await sessionCookie("alice") },
+        headers: {
+          Cookie: `${await sessionCookie("alice")}; __Host-mstar-claim-result=${setCookieValue(claimed, "__Host-mstar-claim-result")}`,
+        },
         redirect: "manual",
       }),
       makeEnv(db),
@@ -1051,6 +1058,53 @@ describe("the GitHub helpers fail closed", () => {
     }
     // Exactly one page was read: the budget refusal happens BEFORE the next fetch.
     expect(calls).toBe(1);
+  });
+
+  test("a deadline abort while a page fetch is in flight is too_large, not unusable", async () => {
+    // The request never answers; the walk's own controller aborts it and the
+    // helper must read that as budget exhaustion — the same 413 notice a
+    // too-queued walk gets — never as an upstream fault worth a 502 retry.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const { promise, reject } = Promise.withResolvers<Response>();
+      init?.signal?.addEventListener("abort", () =>
+        reject(new DOMException("The operation was aborted.", "AbortError")),
+      );
+      return promise;
+    }) as unknown as typeof fetch;
+    try {
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION, 30)).toEqual({
+        ok: false,
+        reason: "too_large",
+      });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("a deadline abort while a page body streams in is too_large, not unusable", async () => {
+    // The response headers arrived but the body never finishes: the abort
+    // fires DURING `res.json()`, and the answer is still the budget's.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => ({
+      ok: true,
+      headers: { get: () => null },
+      json: () => {
+        const { promise, reject } = Promise.withResolvers<unknown>();
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("The operation was aborted.", "AbortError")),
+        );
+        return promise;
+      },
+    })) as unknown as typeof fetch;
+    try {
+      expect(await fetchUserInstallationRepositories("user-token", INSTALLATION, 30)).toEqual({
+        ok: false,
+        reason: "too_large",
+      });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 
   test("probeRepoAdmin answers admin, other, other on 404, and unknown otherwise", async () => {

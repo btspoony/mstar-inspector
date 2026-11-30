@@ -1239,7 +1239,8 @@ export const en = {
     claimRepoEligibility:
       "This installation serves several workspaces: claiming takes only the repositories you administer into the workspace you choose, and the rest stay where they are.",
     claimRepoListHeading: "Repositories you administer",
-    claimRepoWillClaim: "These repositories will be claimed for the workspace you choose.",
+    claimRepoWillClaim:
+      "The repositories you administer are eligible to be claimed for the workspace you choose — the callback claims exactly those GitHub still grants you.",
     claimRepoNote: "Only repositories you administer can be claimed; a repository another workspace already claims is left with it.",
     claimProbeNoPreview:
       "GitHub did not finish listing the repositories of this installation within the time this page allows, so no repository list is shown here. Submitting still claims only the repositories you administer; the callback decides.",
@@ -1249,7 +1250,8 @@ export const en = {
       "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
     claimResultHeading: "Repositories claimed by {workspace}",
     claimResultClaimed: "Currently claimed by {workspace}",
-    claimResultSkipped: "Some repositories of this App are already claimed by other workspaces.",
+    claimResultSkipped:
+      "This attempt skipped repositories that other workspaces already claim; the list above is what it claimed.",
     claimResultNone: "{workspace} currently claims no repository of this App.",
     claimFullyClaimedTitle: "Installation already claimed",
     claimFullyClaimed:

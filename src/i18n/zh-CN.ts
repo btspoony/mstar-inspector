@@ -1150,7 +1150,8 @@ export const zhCN: Dictionary = {
     claimRepoEligibility:
       "此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。",
     claimRepoListHeading: "你具有 admin 权限的仓库",
-    claimRepoWillClaim: "这些仓库将认领到你选择的工作区。",
+    claimRepoWillClaim:
+      "你具有 admin 权限的仓库具备认领资格，可认领到你选择的工作区——回调只认领 GitHub 当时仍授予你的那些仓库。",
     claimRepoNote: "只有你具有 admin 权限的仓库会被认领；已被其他工作区认领的仓库仍归该工作区所有。",
     claimProbeNoPreview:
       "GitHub 未能在本页允许的时间内列完此安装的仓库，因此此处不显示仓库列表。提交后仍只会认领你具有 admin 权限的仓库，由回调决定结果。",
@@ -1160,7 +1161,7 @@ export const zhCN: Dictionary = {
       "GitHub 未能在本 Worker 允许的时间内列出安装 {id} 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。",
     claimResultHeading: "{workspace} 已认领的仓库",
     claimResultClaimed: "当前由 {workspace} 认领",
-    claimResultSkipped: "此 App 中已有部分仓库被其他工作区认领。",
+    claimResultSkipped: "本次尝试跳过了已被其他工作区认领的仓库；上方列表是它实际认领的部分。",
     claimResultNone: "{workspace} 当前未认领此 App 的任何仓库。",
     claimFullyClaimedTitle: "此安装已被认领",
     claimFullyClaimed: "此安装已整体归属 {workspace}。其仓库都属于该工作区，此处没有可认领的内容。",

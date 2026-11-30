@@ -611,11 +611,12 @@ function isRepoNamePart(value: unknown): value is string {
  * The walk is BUDGET-bounded, not page-bounded: a 6-page installation is an
  * ordinary answer, and {@link LISTING_MAX_PAGES} only stops a runaway chain.
  * The two failures are told apart because the caller's answer differs:
- * `"too_large"` means the deadlines ran out with pages still queued (the
- * installation cannot be listed here), while `"unusable"` means a page or row
- * was malformed, a request failed or a foreign next link appeared. Neither
- * ever returns a partial list, so a caller can never mistake a truncated
- * answer for "you administer nothing".
+ * `"too_large"` means this listing's own deadlines ran out — pages still
+ * queued, a request still in flight, or a body still streaming in when the
+ * budget hit — while `"unusable"` means a page or row was malformed, a request
+ * failed or a foreign next link appeared. Neither ever returns a partial list,
+ * so a caller can never mistake a truncated answer for "you administer
+ * nothing".
  *
  * `admin` is `row.permissions.admin` when it is a boolean and `false` when the
  * key is absent (fail closed — the claim eligibility is a proven admin bit,
@@ -630,6 +631,8 @@ export type UserInstallationListing =
 export async function fetchUserInstallationRepositories(
   userToken: string,
   installationId: number,
+  /** The whole walk's budget; overridable so tests exercise the abort paths. */
+  budgetMs: number = LISTING_BUDGET_MS,
 ): Promise<UserInstallationListing> {
   const base = `${USER_INSTALLATION_REPOSITORIES_URL}/${installationId}/repositories`;
   const unusable = { ok: false, reason: "unusable" } as const;
@@ -643,21 +646,36 @@ export async function fetchUserInstallationRepositories(
     };
     const repositories: UserInstallationRepository[] = [];
     let url: string | null = `${base}?per_page=100`;
-    const deadline = Date.now() + LISTING_BUDGET_MS;
+    const deadline = Date.now() + budgetMs;
     for (let page = 0; url !== null; page++) {
       // Both bounds leave a next page unread: that is "too large", not "bad".
       if (page >= LISTING_MAX_PAGES) return tooLarge;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) return tooLarge;
-      const res = await fetch(url, {
-        signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remainingMs)),
-        headers,
-      });
-      if (!res.ok) {
-        await res.body?.cancel();
-        return unusable;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(FETCH_TIMEOUT_MS, remainingMs));
+      let data: unknown;
+      let linkHeader: string | null = null;
+      try {
+        // The one signal covers the request AND the body read: a page whose
+        // bytes are still arriving when the budget expires aborts right here.
+        const res = await fetch(url, { signal: controller.signal, headers });
+        if (!res.ok) {
+          await res.body?.cancel();
+          return unusable;
+        }
+        linkHeader = res.headers.get("link");
+        data = await res.json();
+      } catch (err) {
+        // The deadline aborts through OUR controller, so an `AbortError` on this
+        // fetch's signal is always this listing's own budget — a request still
+        // in flight or a body still streaming in when the budget expired —
+        // never an upstream fault.
+        if (err instanceof Error && err.name === "AbortError") return tooLarge;
+        throw err;
+      } finally {
+        clearTimeout(timer);
       }
-      const data = (await res.json().catch(() => null)) as unknown;
       if (typeof data !== "object" || data === null || !("repositories" in data)) return unusable;
       const pageRepositories = data.repositories;
       if (!Array.isArray(pageRepositories)) return unusable;
@@ -677,7 +695,7 @@ export async function fetchUserInstallationRepositories(
         if (admin !== undefined && typeof admin !== "boolean") return unusable;
         repositories.push({ repo_id: repoId, owner, name, admin: admin === true });
       }
-      const next = nextListPage(res.headers.get("link"), `${base}?`);
+      const next = nextListPage(linkHeader, `${base}?`);
       if (next.kind === "unusable") return unusable;
       url = next.kind === "next" ? next.url : null;
     }

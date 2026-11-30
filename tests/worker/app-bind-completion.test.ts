@@ -516,7 +516,9 @@ describe("mutual exclusion — the manual bind is not a repo claim's sibling", (
 
     const res = await postBind(db);
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "repo_claims_available" });
+    // The refusal names the recovery (QC wave E): the scoped setup page the
+    // SPA claim actions walk the caller to.
+    expect(await res.json()).toEqual({ error: "repo_claims_available", setup_path: `/setup/${APP_ROW}` });
     expect(boundTo(db)).toBeNull();
   });
 

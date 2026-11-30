@@ -223,13 +223,15 @@ export type RepoClaimRef = { repoId: number; owner: string; name: string };
 /**
  * One claim batch's outcome: the candidates this workspace now owns, the ones
  * another workspace already owned (named, never taken), and the single refusal
- * that answers when nothing could be written because the workspace or the
- * actor's membership stopped being live mid-flow.
+ * that answers when nothing could be written — the workspace or the actor's
+ * membership stopped being live mid-flow (`workspace_gone`), or a legacy
+ * binding landed between the callback's read and the batch (`legacy_bound`, a
+ * 409 conflict, never a 403 denial).
  */
 export type RepoClaimOutcome = {
   claimed: RepoClaimRef[];
   skipped: Array<RepoClaimRef & { workspaceId: string; workspaceName: string | null }>;
-  refused: "workspace_gone" | null;
+  refused: "workspace_gone" | "legacy_bound" | null;
 };
 
 /**
@@ -697,25 +699,43 @@ function repoClaimInsert(
 }
 
 /**
+ * The canonical App claimability rule (AC-4): an App this workspace owns, or a
+ * shared App it may reach, and only ever for a LIVE requesting workspace. `?3`
+ * is the claiming workspace: a retired or unknown id admits nothing, so an App
+ * it cannot reach answers 404 instead of sending the caller through a login
+ * redirect. The shared branch keeps every requirement of `APP_BINDABLE_SQL`
+ * (including a LIVE owner association), and `g.deleted_at IS NULL` applies to
+ * both branches. The claim batch, the callback's step 4 and the legacy bind's
+ * write all ride this ONE text.
+ */
+const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
+          AND EXISTS (SELECT 1 FROM app_workspaces aw
+                        JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
+                       WHERE aw.app_id = g.id)`;
+const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
+          OR EXISTS (SELECT 1 FROM app_workspaces aw
+                       JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
+                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))
+          AND EXISTS (SELECT 1 FROM workspaces rws
+                       WHERE rws.id = ?3 AND rws.deleted_at IS NULL)`;
+
+/**
  * The claim batch's admission test over `?1` App, `?2` installation, `?3`
  * workspace and `?4` actor. The INSERT and the guard probe share this one text,
  * so the verdict the caller is told can never drift from the guard the write
  * applied:
  *
- * - the App is live and the caller's workspace may claim it — `shared`, or the
- *   App's owning workspace mapping to the destination — so a shared→owned change
+ * - the App is claimable by the canonical rule — `APP_CLAIMABLE_SQL`, so a
+ *   shared→owned change OR the retirement of a shared App's owning workspace
  *   between the callback's step 4 and the write lands nothing;
- * - the destination workspace is live and the actor is still its owner/admin;
+ * - the actor is still the destination workspace's owner/admin (the workspace's
+ *   own liveness is inside `APP_CLAIMABLE_SQL`);
  * - the installation has no live legacy binding (compass D9 — a retired
  *   binding's workspace reads as unclaimed) and no removal tombstone, while an
  *   ABSENT row is the install race the caller already proved through the App
  *   JWT.
  */
-const REPO_CLAIM_GUARD_SQL = `EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND g.deleted_at IS NULL
-              AND (g.scope = 'shared'
-                   OR EXISTS (SELECT 1 FROM app_workspaces aw
-                               WHERE aw.app_id = g.id AND aw.workspace_id = ?3)))
-          AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?3 AND ws.deleted_at IS NULL)
+const REPO_CLAIM_GUARD_SQL = `EXISTS (SELECT 1 FROM github_apps g WHERE g.id = ?1 AND ${APP_CLAIMABLE_SQL})
           AND EXISTS (SELECT 1 FROM workspace_members wm
                        WHERE wm.workspace_id = ?3 AND wm.user_id = ?4 AND wm.role IN ('owner','admin'))
           AND NOT EXISTS (SELECT 1 FROM github_app_installations i
@@ -764,13 +784,21 @@ export type RepoClaimAppRow = RepoClaimRow & { installationId: number };
  * The batch's admission verdict, as a statement inside the same transaction as
  * the INSERT: `0` means the guards refused every candidate row, so a row the
  * read-back finds is a claim that already existed — never one this batch made.
+ * `legacy_bound` names the D9 guard when it is the one that refused, so the
+ * callback can answer the conflict the batch actually hit (409) instead of
+ * blaming the caller's permissions.
  */
 function repoClaimGuardProbe(
   db: AppsStoreD1,
   input: { appId: string; installationId: number; workspaceId: string; actorUserId: string },
 ): AppsStoreStatement {
   return db
-    .prepare(`SELECT (${REPO_CLAIM_GUARD_SQL}) AS admitted`)
+    .prepare(
+      `SELECT (${REPO_CLAIM_GUARD_SQL}) AS admitted,
+              EXISTS (SELECT 1 FROM github_app_installations i
+                       JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                      WHERE i.app_id = ?1 AND i.installation_id = ?2) AS legacy_bound`,
+    )
     .bind(input.appId, input.installationId, input.workspaceId, input.actorUserId);
 }
 
@@ -944,26 +972,6 @@ export const APP_READ_SQL = {
 } as const;
 
 const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN app_workspaces w ON w.app_id = g.id INNER JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL WHERE g.github_app_id = ?1 AND g.deleted_at IS NULL AND (w.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = g.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM app_installations ai WHERE ai.github_app_id = g.id AND ai.workspace_id = ?2)) ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id LIMIT 1`;
-
-const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
-          AND EXISTS (SELECT 1 FROM app_workspaces aw
-                        JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
-                       WHERE aw.app_id = g.id)`;
-
-/**
- * Claim admission (AC-4): an App this workspace owns, or a shared App it may
- * reach, and only ever for a LIVE requesting workspace. `?3` is the claiming
- * workspace: a retired or unknown id admits nothing, so an App it cannot
- * reach answers 404 instead of sending the caller through a login redirect.
- * The shared branch keeps every requirement of `APP_BINDABLE_SQL` (including a
- * live association), and `g.deleted_at IS NULL` applies to both branches.
- */
-const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
-          OR EXISTS (SELECT 1 FROM app_workspaces aw
-                       JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
-                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))
-          AND EXISTS (SELECT 1 FROM workspaces rws
-                       WHERE rws.id = ?3 AND rws.deleted_at IS NULL)`;
 
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
@@ -2011,10 +2019,10 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * only ever consulted.
      *
      * `refused` is the guard's answer, not the read-back's: when the probe says
-     * the guards admitted nothing (workspace retired, actor demoted, or a live
-     * legacy binding owning the whole installation), every candidate is reported
-     * as refused and `claimed` stays empty — a claim row that already exists for
-     * this workspace is not evidence that this batch made it.
+     * the guards admitted nothing, every candidate is reported as refused and
+     * `claimed` stays empty — a claim row that already exists for this
+     * workspace is not evidence that this batch made it. `legacy_bound` names
+     * the live-binding guard as the refuser, so the caller answers 409.
      */
     async claimInstallationRepos(input: {
       appId: string;
@@ -2037,8 +2045,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         repoClaimGuardProbe(db, input),
       ]);
 
-      const [admitted] = results[4]!.results as Array<{ admitted: number }>;
-      if (admitted?.admitted !== 1) return { claimed: [], skipped: [], refused: "workspace_gone" };
+      const [verdict] = results[4]!.results as Array<{ admitted: number; legacy_bound: number }>;
+      if (verdict?.admitted !== 1) {
+        return {
+          claimed: [],
+          skipped: [],
+          refused: verdict?.legacy_bound === 1 ? "legacy_bound" : "workspace_gone",
+        };
+      }
 
       const holders = new Map(
         (results[3]!.results as Array<{ repo_id: number; workspace_id: string; workspace_name: string | null }>).map(

@@ -191,12 +191,45 @@ async function world(
   return db;
 }
 
-async function call(db: TestD1, path: string, login: string | null): Promise<Response> {
+async function call(db: TestD1, path: string, login: string | null, extraCookie = ""): Promise<Response> {
   const headers: Record<string, string> = {};
-  if (login !== null) {
-    headers.Cookie = `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`;
+  if (login !== null || extraCookie !== "") {
+    const cookies = [login === null ? "" : `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`, extraCookie]
+      .filter((value) => value !== "")
+      .join("; ");
+    headers.Cookie = cookies;
   }
   return worker.fetch(new Request(`https://worker.local${path}`, { headers }), makeEnv(db));
+}
+
+const CLAIM_RESULT_COOKIE = "__Host-mstar-claim-result";
+
+/**
+ * One signed attempt cookie, exactly as the callback's redirect sets it:
+ * counts only, bound to the login, App, installation and workspace the URL
+ * names. `claimed`/`skipped` are the batch's outcome; anything else — names,
+ * ids — has no way onto this cookie.
+ */
+async function attemptCookie(input: {
+  claimed: number;
+  skipped: number;
+  login?: string;
+  appId?: string;
+  installationId?: number;
+  workspaceId?: string;
+}): Promise<string> {
+  const payload = {
+    kind: "claim-result",
+    login: input.login ?? "alice",
+    appId: input.appId ?? APP,
+    installationId: input.installationId ?? INSTALLATION,
+    workspaceId: input.workspaceId ?? OWNER,
+    claimed: input.claimed,
+    skipped: input.skipped,
+    exp: Math.floor(Date.now() / 1000) + 60,
+  };
+  const raw = await signValue(JSON.stringify(payload), SESSION_SECRET);
+  return `${CLAIM_RESULT_COOKIE}=${raw}`;
 }
 
 const setupPath = (installationId: number | string = INSTALLATION, workspace?: string): string =>
@@ -1241,6 +1274,10 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimRepoListHeading"));
     expect(html).toContain(t("en", "settings.claimRepoWillClaim"));
+    // The preview is an ELIGIBILITY statement, never a guarantee (F-005): the
+    // callback decides what GitHub still grants, so the copy may not promise.
+    expect(html).toContain("eligible to be claimed");
+    expect(html).not.toContain("will be claimed");
     // Only the administered repository is offered as a claim.
     expect(html).toContain("acme/alpha");
     expect(html).not.toContain("acme/beta");
@@ -1493,7 +1530,18 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
   });
 });
 
-describe("POST /setup/{appId}, App without a stored secret: the org-admin start unchanged", () => {
+describe("GET /setup/{appId}, App without a stored secret: the org-admin start unchanged", () => {
+  test("the legacy face keeps the installation-wide copy the repo face dropped", () => {
+    // F-005: the repo face is an eligibility preview in BOTH locales — the
+    // exclusive/refusal statements belong to the legacy face alone.
+    const en = t("en", "settings.claimRepoWillClaim");
+    const zh = t("zh_CN", "settings.claimRepoWillClaim");
+    expect(en).toContain("eligible");
+    expect(en).not.toContain("will be claimed");
+    expect(zh).toContain("具备认领资格");
+    expect(zh).not.toContain("将认领到");
+  });
+
   test("the POST mints the dashboard bind state and redirects to the dashboard's authorize URL", async () => {
     const db = await world({ scope: "shared", second: true });
     const form = await formOf(db, "alice", SECOND);
@@ -1617,7 +1665,9 @@ describe("GET /setup/{appId}/result", () => {
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7002, "beta", SECOND);
     const before = written(db);
-    const res = await call(db, resultPath(OWNER), "alice");
+    // The skip line rides THIS attempt's counts: the callback that just
+    // landed skipped one of beta's candidates.
+    const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 1, skipped: 1, workspaceId: OWNER }));
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
     const html = await res.text();
@@ -1628,7 +1678,7 @@ describe("GET /setup/{appId}/result", () => {
     expect(html).toContain("acme/alpha");
     expect(html).toContain(t("en", "settings.claimResultSkipped"));
     // Another workspace's repository is never named, and the sentence carries no
-    // count: it is the bare fact that some repositories are already claimed.
+    // count: it is the bare fact that this attempt skipped a conflict.
     expect(html).not.toContain("acme/beta");
     expect(html).not.toContain("Second workspace");
     const skippedNotice = t("en", "settings.claimResultSkipped");
@@ -1636,8 +1686,33 @@ describe("GET /setup/{appId}/result", () => {
     expect(html).toContain(skippedNotice);
     // The App detail is reachable from the page.
     expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+    // The attempt cookie dies with the page that rendered it.
+    expect(res.headers.getSetCookie().some((value) => value.startsWith(`${CLAIM_RESULT_COOKIE}=;`))).toBe(true);
     // Reads only.
     expect(written(db)).toBe(before);
+  });
+
+  test("without the attempt cookie the page renders the claim table alone", async () => {
+    // The counts are the ONLY source of the skip line: a stale, expired or
+    // foreign cookie — or none at all — must not invent a conflict.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    seedClaim(db, 7002, "beta", SECOND);
+    const res = await call(db, resultPath(OWNER), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("acme/alpha");
+    expect(html).not.toContain(t("en", "settings.claimResultSkipped"));
+    // A cookie bound to ANOTHER workspace or installation is equally dead.
+    for (const foreign of [
+      await attemptCookie({ claimed: 0, skipped: 3, workspaceId: SECOND }),
+      await attemptCookie({ claimed: 0, skipped: 3, installationId: INSTALLATION + 1 }),
+      await attemptCookie({ claimed: 0, skipped: 3, login: "bob" }),
+    ]) {
+      const mismatched = await call(db, resultPath(OWNER), "alice", foreign);
+      expect(mismatched.status).toBe(200);
+      expect(await mismatched.text()).not.toContain(t("en", "settings.claimResultSkipped"));
+    }
   });
 
   test("a pre-existing claim is described as currently claimed, not as a per-visit result", async () => {
@@ -1659,7 +1734,10 @@ describe("GET /setup/{appId}/result", () => {
   test("nothing claimed: says so without naming the repositories or the owner", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
     seedClaim(db, 7001, "alpha", SECOND);
-    const res = await call(db, resultPath(OWNER), "alice");
+    // THIS attempt claimed nothing and skipped the conflict: the none line
+    // rides the cookie's claimed count, even though the workspace holds an
+    // unrelated claim elsewhere it does not affect this installation.
+    const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 0, skipped: 1, workspaceId: OWNER }));
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
@@ -1716,11 +1794,13 @@ describe("GET /setup/{appId}/result", () => {
 
   test("a claim on another installation of this App still reports the skipped conflict", async () => {
     // GitHub moved the repository to another installation of the same App: the
-    // owner's row keeps the old installation id, so only the App-wide read sees
-    // the conflict. The page reports it without naming the winner.
+    // owner's row keeps the old installation id, so no installation-scoped
+    // read could see the conflict — but the attempt that just skipped it
+    // carries the fact itself, in the cookie's counts. The page reports it
+    // without naming the winner.
     const db = await world({ scope: "shared", clientSecret: true });
     seedClaim(db, 7009, "moved", SECOND, INSTALLATION + 1);
-    const res = await call(db, resultPath(OWNER), "alice");
+    const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 0, skipped: 1, workspaceId: OWNER }));
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
@@ -1729,18 +1809,19 @@ describe("GET /setup/{appId}/result", () => {
     expect(html).not.toContain("Second workspace");
   });
 
-  test("the caller's claims on another installation of this App are listed", async () => {
-    // The page describes the App's current claim state for this workspace, so a
-    // repository it claimed through another installation is its own row too.
+  test("the page lists only the requested installation's claims for the caller", async () => {
+    // The claim table is THIS installation's: a repository the workspace
+    // claimed through another installation is that page's row, not this one's.
     const db = await world({ scope: "shared", clientSecret: true });
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7009, "elsewhere", OWNER, INSTALLATION + 1);
-    const res = await call(db, resultPath(OWNER), "alice");
+    const res = await call(db, resultPath(OWNER), "alice", await attemptCookie({ claimed: 1, skipped: 0, workspaceId: OWNER }));
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("acme/alpha");
-    expect(html).toContain("acme/elsewhere");
-    // Nothing belongs to another workspace here, so no skipped line.
+    expect(html).not.toContain("acme/elsewhere");
+    // Nothing belongs to another workspace here, and this attempt skipped
+    // nothing, so no skipped line.
     expect(html).not.toContain(t("en", "settings.claimResultSkipped"));
   });
 });

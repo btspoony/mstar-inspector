@@ -5429,6 +5429,83 @@ export async function mintAppUserState(
   return { authorizeUrl: buildAppAuthorizeUrl(input.app.client_id, callbackUri, state) };
 }
 
+const CLAIM_RESULT_COOKIE = "__Host-mstar-claim-result";
+const CLAIM_RESULT_MAX_AGE_SEC = 60;
+const CLAIM_RESULT_KIND = "claim-result";
+
+/**
+ * The ONE attempt's outcome, carried from the callback to the result page. It
+ * carries COUNTS only — no repository names and no other workspace's name or
+ * id — and it is bound to the login, the App, the installation and the chosen
+ * workspace, so a page it outlives (or a page for another installation,
+ * workspace or login) renders the claim table alone.
+ */
+type ClaimResultPayload = {
+  kind: typeof CLAIM_RESULT_KIND;
+  login: string;
+  appId: string;
+  installationId: number;
+  workspaceId: string;
+  claimed: number;
+  skipped: number;
+  exp: number;
+};
+
+/** Mint the signed result cookie the callback's redirect carries. */
+async function mintClaimResultCookie(
+  secret: string,
+  input: { login: string; appId: string; installationId: number; workspaceId: string; claimed: number; skipped: number },
+): Promise<string> {
+  const payload: ClaimResultPayload = {
+    kind: CLAIM_RESULT_KIND,
+    login: input.login,
+    appId: input.appId,
+    installationId: input.installationId,
+    workspaceId: input.workspaceId,
+    claimed: input.claimed,
+    skipped: input.skipped,
+    exp: Math.floor(Date.now() / 1000) + CLAIM_RESULT_MAX_AGE_SEC,
+  };
+  return signValue(JSON.stringify(payload), secret);
+}
+
+/**
+ * The reader the result page runs: signature, kind, expiry, and the binding to
+ * THIS login (case-insensitive), App, installation and workspace. Any mismatch
+ * is `null` — the page then renders the claim table without the attempt line.
+ */
+async function readClaimResult(
+  cookieValue: string | undefined,
+  secret: string,
+  expected: { login: string; appId: string; installationId: number; workspaceId: string },
+): Promise<{ claimed: number; skipped: number } | null> {
+  if (cookieValue === undefined) return null;
+  const raw = await verifyValue(cookieValue, secret);
+  if (raw === null) return null;
+  try {
+    const payload = JSON.parse(raw) as Partial<ClaimResultPayload>;
+    if (
+      payload.kind !== CLAIM_RESULT_KIND ||
+      typeof payload.login !== "string" ||
+      payload.login.toLowerCase() !== expected.login.toLowerCase() ||
+      payload.appId !== expected.appId ||
+      payload.installationId !== expected.installationId ||
+      payload.workspaceId !== expected.workspaceId ||
+      typeof payload.claimed !== "number" ||
+      typeof payload.skipped !== "number" ||
+      !Number.isSafeInteger(payload.claimed) ||
+      !Number.isSafeInteger(payload.skipped) ||
+      typeof payload.exp !== "number" ||
+      payload.exp <= Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+    return { claimed: payload.claimed, skipped: payload.skipped };
+  } catch {
+    return null;
+  }
+}
+
 const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
@@ -5639,18 +5716,23 @@ ${[hint, link].filter((block) => block !== "").join("\n")}`,
 }
 
 /**
- * The chosen workspace's CURRENT claim state for one installation — not a
- * per-visit delta. It lists the repositories THIS workspace claims and, when
- * another workspace holds some of the installation's repositories, one line
- * saying so. Neither the other repositories' names nor their number is
- * disclosed: another workspace's claim state is not this caller's information.
+ * The chosen workspace's CURRENT claim state for ONE installation — the rows
+ * the database holds now, not a per-visit delta. It lists the repositories
+ * THIS workspace claims on the installation the callback ran for and, when the
+ * ATTEMPT that just landed skipped conflicts, one line saying so. The attempt
+ * fact arrives in the signed result cookie's counts; it is never derived from
+ * other installations' rows, and neither the other repositories' names nor
+ * their number is disclosed: another workspace's claim state is not this
+ * caller's information.
  */
 function claimResultPage(input: {
   locale: Locale;
   workspaceName: string;
   claimed: Array<{ owner: string; name: string }>;
-  /** Whether any claim of this installation belongs to another workspace. */
-  skippedByOthers: boolean;
+  /** Whether THIS attempt skipped repositories other workspaces already own. */
+  attemptSkipped: boolean;
+  /** Whether this attempt (or, with no attempt cookie, the claim table) landed nothing. */
+  nothingClaimed: boolean;
   appHref: string;
 }): string {
   const heading = t(input.locale, "settings.claimResultHeading", {
@@ -5665,15 +5747,14 @@ function claimResultPage(input: {
 ${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}`;
   // One sentence, no repositories and no count: which other repositories are
   // taken, and by whom, stays with their owners.
-  const skippedBlock = input.skippedByOthers
+  const skippedBlock = input.attemptSkipped
     ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimResultSkipped"))}</p>`
     : "";
-  const noneBlock =
-    input.claimed.length === 0
-      ? `    <p class="note">${escapeHtml(
-          t(input.locale, "settings.claimResultNone", { workspace: input.workspaceName }),
-        )}</p>`
-      : "";
+  const noneBlock = input.nothingClaimed
+    ? `    <p class="note">${escapeHtml(
+        t(input.locale, "settings.claimResultNone", { workspace: input.workspaceName }),
+      )}</p>`
+    : "";
   return setupDocument(
     heading,
     [
@@ -6300,11 +6381,12 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
 }
 
 /**
- * `GET /setup/{appId}/result`: where the App user callback lands. It reads the
- * installation's claims back and splits them for ONE workspace — what that
- * workspace now owns, and what another workspace already owned (a claim is
- * skipped, never taken). Reads only, and never cached: the page carries the
- * caller's workspace scope.
+ * `GET /setup/{appId}/result`: where the App user callback lands. It renders
+ * THIS installation's claim rows for the chosen workspace, plus the attempt
+ * the signed result cookie carries (counts only, bound to this visit) — the
+ * skipped-conflict line exists only when the attempt that just landed skipped
+ * something. Reads only, and never cached: the page carries the caller's
+ * workspace scope, and it expires the attempt cookie on its way out.
  */
 export async function installationSetupResultRoute(c: DashboardContext): Promise<Response> {
   const secrets = dashboardSecrets(c.env);
@@ -6333,15 +6415,28 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
   const chosen = candidates.find((workspace) => workspace.id === workspaceId);
   if (chosen === undefined) return c.html(forbiddenPage(session.login, locale), 403);
 
-  // Every claim of THIS App: a repository moved to another installation keeps
-  // its single row, so only the App-wide read reports that conflict. Another
-  // workspace's claims stay a bare fact — their repositories, names and count
-  // are not this caller's information.
-  const claims = await apps.listRepoClaimsByApp(app.id);
+  // THIS attempt's outcome, signed by the callback that just landed and bound
+  // to this login, App, installation and workspace. It is the ONLY source of
+  // the skipped-conflict line: another installation's rows must not invent a
+  // conflict this attempt never hit, and a moved repository's conflict — which
+  // no installation-scoped read can see — still rides the cookie's counts. The
+  // page renders it once, then the cookie dies.
+  const attempt = await readClaimResult(getCookie(c, CLAIM_RESULT_COOKIE), secrets.sessionSecret, {
+    login: session.login,
+    appId: app.id,
+    installationId,
+    workspaceId: chosen.id,
+  });
+  c.header("Set-Cookie", expireCookie(CLAIM_RESULT_COOKIE));
+
+  // The claim table: THIS installation's rows for THIS workspace. A repository
+  // the workspace claims through another installation is that page's row, not
+  // this one's; another workspace's claims stay a bare fact — their
+  // repositories, names and count are not this caller's information.
+  const claims = await apps.listRepoClaims(app.id, installationId);
   const claimed = claims
     .filter((claim) => claim.workspaceId === chosen.id)
     .map((claim) => ({ owner: claim.repoOwner, name: claim.repoName }));
-  const skippedByOthers = claims.some((claim) => claim.workspaceId !== chosen.id);
 
   c.header("Cache-Control", "private, no-store");
   return c.html(
@@ -6349,7 +6444,8 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
       locale,
       workspaceName: chosen.name,
       claimed,
-      skippedByOthers,
+      attemptSkipped: (attempt?.skipped ?? 0) > 0,
+      nothingClaimed: attempt === null ? claimed.length === 0 : attempt.claimed === 0,
       appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps/${app.github_app_id}`,
     }),
   );
@@ -6472,10 +6568,11 @@ const appBindInstallationRoute = async (c: DashboardContext): Promise<Response> 
   if (app === null) return c.json({ error: "unknown app" }, 404);
   // An App with a stored client secret claims per repository through the setup
   // flow; its installation-wide bind would overlap that claim surface (compass
-  // D9). The refusal names the one supported recovery. The secret-less App keeps
-  // the org-admin bind this route has always served.
+  // D9). The refusal names the one supported recovery — the scoped setup URL —
+  // so both SPA claim actions can walk the caller there instead of dead-ending.
+  // The secret-less App keeps the org-admin bind this route has always served.
   if (app.client_secret_enc !== null) {
-    return c.json({ error: "repo_claims_available" }, 409);
+    return c.json({ error: "repo_claims_available", setup_path: `/setup/${app.id}` }, 409);
   }
   const admission = await bindAdmission(apps, app, installationId, member.scope.workspaceId);
   if (admission.kind === "bound") {
@@ -6808,9 +6905,28 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
     repos: admin.map((repo) => ({ repoId: repo.repo_id, owner: repo.owner, name: repo.name })),
     stamp,
   });
+  if (outcome.refused === "legacy_bound") {
+    // The legacy bind slipped past step 10 and the batch's D9 guard refused it:
+    // a conflict with the binding that just landed, never a permission denial.
+    return fail("common.oauth.bindConflict", 409, "legacy_bound");
+  }
   if (outcome.refused !== null) return fail("common.oauth.bindDenied", 403, outcome.refused);
 
-  // 14. The signed result page reads what the batch landed.
+  // 14. The signed result page reads what the batch landed. The attempt's own
+  // counts ride a short-lived signed cookie bound to this login, App,
+  // installation and workspace — the result page's only source for the
+  // skipped-conflict line. Appended: the state cookie's expiry above is first.
+  const resultCookie = await mintClaimResultCookie(secrets.sessionSecret, {
+    login: session.login,
+    appId: app.id,
+    installationId: state.installationId,
+    workspaceId: state.workspaceId,
+    claimed: outcome.claimed.length,
+    skipped: outcome.skipped.length,
+  });
+  c.header("Set-Cookie", serializeCookie(CLAIM_RESULT_COOKIE, resultCookie, CLAIM_RESULT_MAX_AGE_SEC), {
+    append: true,
+  });
   return c.redirect(state.returnTo, 302);
 }
 

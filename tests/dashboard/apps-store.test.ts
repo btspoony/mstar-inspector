@@ -3049,8 +3049,9 @@ describe("repo claims (migration 0131)", () => {
     ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
     expect(claimRows(demoted.db)).toEqual(before);
 
-    // A live legacy binding landing between POST and callback: same verdict, and
-    // the pre-existing claim still reads back untouched.
+    // A live legacy binding landing between POST and callback: the guard names
+    // it, so the callback answers the CONFLICT (409) instead of a permission
+    // denial — and the pre-existing claim still reads back untouched.
     const bound = repoClaimsWorld();
     const boundStamp = await bound.store.currentTimestamp();
     const otherActor = seedWorkspaceMember(bound.db, OTHER, "other-manager", "admin");
@@ -3074,7 +3075,7 @@ describe("repo claims (migration 0131)", () => {
         repos: [ref(21)],
         stamp: boundStamp,
       }),
-    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    ).toEqual({ claimed: [], skipped: [], refused: "legacy_bound" });
     expect(claimRows(bound.db)).toEqual(ownerRows);
   });
 
@@ -3162,11 +3163,16 @@ describe("repo claims (migration 0131)", () => {
     expect(await store.listRepoClaims("app-repo", INSTALL + 1)).toHaveLength(1);
   });
 
-  test("a live legacy-bound installation refuses repo claims; a retired one does not", async () => {
+  test("a live legacy-bound installation refuses repo claims; a retired binding's workspace does not", async () => {
     const { db, store, actor } = repoClaimsWorld();
     const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    // The binding belongs to a workspace that neither owns nor claims the App,
+    // so retiring it can only retire the BINDING — the App's claimability and
+    // the D9 unclaimed verdict must stay separable.
+    const HOLDER = "ws-binding-holder";
+    seedWorkspace(db, HOLDER);
     const stamp = await store.currentTimestamp();
-    claimRow(db, "app-repo", INSTALL, OWNER);
+    claimRow(db, "app-repo", INSTALL, HOLDER);
 
     const refused = await store.claimInstallationRepos({
       appId: "app-repo",
@@ -3176,11 +3182,11 @@ describe("repo claims (migration 0131)", () => {
       repos: [ref(11)],
       stamp,
     });
-    expect(refused).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(refused).toEqual({ claimed: [], skipped: [], refused: "legacy_bound" });
     expect(claimRows(db)).toEqual([]);
 
     // The binding's workspace is retired: the installation reads as unclaimed.
-    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OWNER]);
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [HOLDER]);
     const admitted = await store.claimInstallationRepos({
       appId: "app-repo",
       installationId: INSTALL,
@@ -3191,6 +3197,38 @@ describe("repo claims (migration 0131)", () => {
     });
     expect(admitted).toEqual({ claimed: [ref(11)], skipped: [], refused: null });
     expect(actor).not.toBeNull();
+  });
+
+  test("a shared App's owner workspace retiring mid-flow writes zero rows on all three surfaces", async () => {
+    // The callback read the App as claimable while its owner was live; the
+    // owner retires before the batch. The literal `scope = 'shared'` reading
+    // would still admit this write — the canonical claimability rule (a LIVE
+    // owner association) is what refuses it, on the claim rows, the install
+    // state and the copied chain alike.
+    const { db, store } = repoClaimsWorld();
+    const otherActor = seedWorkspaceMember(db, OTHER, "other-manager", "admin");
+    const stamp = await store.currentTimestamp();
+    const surfaces = (): string =>
+      JSON.stringify({
+        claims: claimRows(db),
+        states: db.raw.query("SELECT github_app_id, workspace_id FROM app_installations ORDER BY 1, 2").all(),
+        chain: db.raw
+          .query("SELECT github_app_id, workspace_id, position, bot_id FROM app_install_bots ORDER BY 1, 2, 3")
+          .all(),
+      });
+    const before = surfaces();
+    db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = ?", [OWNER]);
+    expect(
+      await store.claimInstallationRepos({
+        appId: "app-repo",
+        installationId: INSTALL,
+        workspaceId: OTHER,
+        actorUserId: otherActor,
+        repos: [ref(11)],
+        stamp,
+      }),
+    ).toEqual({ claimed: [], skipped: [], refused: "workspace_gone" });
+    expect(surfaces()).toBe(before);
   });
 
   test("a retired workspace or a demoted manager writes zero rows", async () => {

@@ -6,7 +6,7 @@
  * installation renders inside its App's row, and spend reads 本月已用 in
  * Credits with no 24h rejection figure anywhere.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -301,6 +301,53 @@ describe("pending installations attach to their App's row", () => {
       expect(page.text()).toContain(t("en", "settings.installBindFailed"));
     } finally {
       await page.cleanup();
+    }
+  });
+
+  test("a credentialed App's 409 walks the caller to the scoped setup the server names", async () => {
+    // The bind route refuses an App with a stored secret (`repo_claims_available`)
+    // and names the scoped setup page: the claim action must follow THAT, not
+    // dead-end in the generic failure notice.
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=installed");
+    const realFetch = globalThis.fetch;
+    const assign = spyOn(win.location, "assign");
+    const sent: Array<{ url: string; method: string }> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      sent.push({ url: String(input), method: init?.method ?? "GET" });
+      if ((init?.method ?? "GET") === "POST") {
+        return new Response(JSON.stringify({ error: "repo_claims_available", setup_path: "/setup/app-local-1" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify(payload([app()], { pending_installations: [PENDING] })),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
+    await act(async () => {});
+    try {
+      const button = [...win.document.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "settings.claimAction"),
+      );
+      expect(button).toBeDefined();
+      await act(async () => {
+        button?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await act(async () => {});
+      expect(assign.mock.calls[0]?.[0]).toBe("/setup/app-local-1");
+      assign.mockRestore();
+      // The handoff is not a failure: no error notice, no reload churn.
+      expect(win.document.body.textContent ?? "").not.toContain(t("en", "settings.installBindFailed"));
+      expect(sent.filter((request) => request.method === "POST")).toHaveLength(1);
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
     }
   });
 });
