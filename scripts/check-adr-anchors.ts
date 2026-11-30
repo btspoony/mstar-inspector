@@ -11,13 +11,19 @@
  *
  * Scope is the resolvable half of the anchor grammar (AGENTS.md § ADR anchors):
  *
- * - every `Spec:` line names an existing spec file AND the `##`/`###`/`####`
- *   heading after `§`; a `Spec:` with no heading names no section and fails;
- * - every inline code span of the form `path:line` — one repository-relative
- *   path carrying at least one slash, followed by positive line numbers, ranges
- *   (`392–403`) or comma lists (`35,399–407`) — names an existing file with at
- *   least that many lines. Any extension, and none (`sandbox-image/Dockerfile`),
- *   counts: the grammar restricts neither.
+ * - every `Spec:` line names a file under `docs/specs/` AND the non-empty
+ *   `##`/`###`/`####` heading after `§`, which must be a real heading of that
+ *   file — a heading-shaped line inside a fenced example is not one;
+ * - every `name:numbers` occurrence — inside a code span, inside a longer code
+ *   span, or bare in prose — is an anchor when the name resolves to an existing
+ *   file inside this checkout: a root file (`AGENTS.md`, `Dockerfile`,
+ *   `Makefile`), a nested path, or a dotted name. A file-like name that resolves
+ *   to nothing is a broken anchor; a non-file-like name (`localhost:8787`,
+ *   `12:30`, `kind: "shared-bot"`) is prose. Any extension, and none
+ *   (`sandbox-image/Dockerfile`), counts. Every cited line and both endpoints of
+ *   every range must be positive (`0`, `0,1` and `0–1` fail; `1,2–3` passes) and
+ *   within the file. A path that escapes the checkout (`..`, an absolute path)
+ *   is refused rather than read.
  *
  * Symbol anchors are deliberately not parsed: prose has no delimiter grammar,
  * and `rg <old-name> .agents/adr` already answers that question — the rename
@@ -28,7 +34,7 @@
  * every anchor resolves; exits 1 printing one line per failure, sorted.
  */
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const ADR_ROOT = join(".agents", "adr");
 
@@ -36,7 +42,7 @@ const ADR_ROOT = join(".agents", "adr");
 // a URL or an attribute can be excluded. Whether the name is an anchor at all is
 // decided in `anchorKind`, because shape alone cannot tell `Dockerfile:3` (a
 // root file) from `localhost:8787` (a host and a port).
-const NAME_LINE = /(?<![\w./@-])([\w.@-]+(?:\/[\w.@-]+)*):(\d+(?:[-–,]\d+)*)/g;
+const NAME_LINE = /(?<![\w./@-])([\w.@-]+(?:[./][\w.@-]+)*):(\d+(?:[-–,]\d+)*)/g;
 
 /** A name is file-like when its last segment looks like a file name. */
 function looksLikeFile(name: string): boolean {
@@ -46,23 +52,31 @@ function looksLikeFile(name: string): boolean {
   return last.includes(".") || /^[A-Z]/.test(last);
 }
 
+/** Whether a cited path stays inside the checkout it is resolved against. */
+function escapesCheckout(root: string, path: string): boolean {
+  const target = resolve(root, path);
+  const rel = relative(root, target);
+  return rel === "" || rel.startsWith("..") || isAbsolute(rel);
+}
+
 /**
  * Whether a `name:numbers` run is an anchor, as one of three verdicts.
  *
- * - `anchor` — the name resolves to an existing file at the repository root or
- *   anywhere below it, in which case its lines are checked;
- * - `missing` — the name is file-like but resolves to nothing, which is a
- *   broken anchor rather than prose (`Dockerfile:999999`, `AGENTS.md:999999`);
+ * - `anchor` — the name resolves to an existing file inside the checkout, at
+ *   its root or below it, in which case its lines are checked;
+ * - `missing` — the name is file-like but resolves to nothing (or escapes the
+ *   checkout), which is a broken anchor rather than prose (`Dockerfile:999999`,
+ *   `AGENTS.md:999999`, `../../x:1`);
  * - `prose` — anything else: `localhost:8787`, `12:30`, `kind: "shared-bot"`.
  */
 function anchorKind(root: string, name: string): "anchor" | "missing" | "prose" {
-  if (name.includes("/") || name.includes(".")) {
-    return lineCount(root, name) === null ? "missing" : "anchor";
-  }
-  if (!looksLikeFile(name)) return "prose";
+  const fileLike = looksLikeFile(name);
+  if (!fileLike && !name.includes("\"") && !name.includes("/")) return "prose";
+  if (escapesCheckout(root, name)) return "missing";
   return lineCount(root, name) === null ? "missing" : "anchor";
 }
 const HEADING = /^(#{2,4})\s+(.*)$/;
+const FENCE = /^\s*(```|~~~)/;
 // The value is captured even when empty, so `Spec:` with nothing after it is a
 // failure rather than a line that never matched.
 const SPEC = /^Spec:(.*)$/;
@@ -70,6 +84,9 @@ const SPEC = /^Spec:(.*)$/;
 // A heading may itself carry a comma (`7.7 Publication journal, complete
 // payload …`), so only a comma followed by a spec path starts a new entry.
 const SPEC_SEPARATOR = /,\s*(?=[\w./@-]+\.md\b)/;
+
+/** The one directory a `Spec:` line may cite (`.agents/adr/README.md` § Header). */
+const SPEC_PREFIX = "docs/specs/";
 
 interface Failure {
   adr: string;
@@ -130,9 +147,20 @@ function readLines(path: string): string[] | null {
   }
 }
 
+/**
+ * The `##`–`####` headings a reader can see: a fence opener (```` ` or `~~~`)
+ * toggles the block, and a heading-shaped line inside one is an example, not a
+ * section. One scan serves both the ADR body and the spec being cited.
+ */
 function headings(lines: string[]): string[] {
   const found: string[] = [];
+  let fenced = false;
   for (const line of lines) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
     const label = HEADING.exec(line)?.[2];
     if (label !== undefined) found.push(label.trim());
   }
@@ -158,7 +186,9 @@ function checkSpec(root: string, adr: AdrFile, line: number, value: string): Fai
       failures.push({ adr: adr.path, line, anchor: part });
       continue;
     }
-    const specLines = readLines(join(root, path));
+    // `.agents/adr/README.md` § Header fixes the form: a spec section, under
+    // docs/specs. A runbook section is a different document class.
+    const specLines = path.startsWith(SPEC_PREFIX) && !escapesCheckout(root, path) ? readLines(join(root, path)) : null;
     if (specLines === null || !headings(specLines).includes(heading)) {
       failures.push({ adr: adr.path, line, anchor: part });
     }
@@ -191,7 +221,7 @@ export function checkAnchors(root: string): Failure[] {
     let fenced = false;
     lines.forEach((text, index) => {
       const line = index + 1;
-      if (/^\s*(```|~~~)/.test(text)) {
+      if (FENCE.test(text)) {
         fenced = !fenced;
         return;
       }

@@ -256,6 +256,89 @@ describe("check-adr-anchors", () => {
     }
   });
 
+  test("a Spec: heading that exists only inside a fence does not resolve", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": [
+        "# Sample",
+        "",
+        "## Real heading",
+        "",
+        "```markdown",
+        "## Removed section",
+        "```",
+        "",
+      ].join("\n"),
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Removed section",
+        "",
+        "And a resolvable one beside it: `Spec: docs/specs/feature/sample.md § Real heading`.",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md § Removed section`);
+      expect(out).not.toContain("§ Real heading");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a Spec: path outside docs/specs is refused even when it exists", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "docs/deploy.md": "# Deploy\n\n## Cron failure sweep\n",
+      ...record([
+        ...HEADER,
+        "Spec: docs/deploy.md § Cron failure sweep",
+        "",
+        "Spec: docs/specs/feature/sample.md § Real heading",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/deploy.md § Cron failure sweep`);
+      expect(out).not.toContain("§ Real heading");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a path that escapes the checkout is refused, not read", () => {
+    // The repository sits one level below the temp root, so `../outside.ts`
+    // names a REAL file that only the containment check can reject.
+    const outer = mkdtempSync(join(tmpdir(), "adr-anchors-nest-"));
+    const root = join(outer, "repo");
+    const write = (path: string, content: string): void => {
+      const full = join(root, path);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content);
+    };
+    writeFileSync(join(outer, "outside.ts"), SOURCE);
+    write("docs/specs/feature/sample.md", SPEC);
+    write("src/thing.ts", SOURCE);
+    for (const [path, content] of Object.entries(
+      record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Real heading",
+        "",
+        "Out of tree at `../outside.ts:1`, in tree at `src/thing.ts:1`.",
+      ]),
+    )) {
+      write(path, content);
+    }
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  ../outside.ts:1`);
+      expect(out).not.toContain("src/thing.ts:1  ");
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
   test("a missing ADR tree fails closed and names the path", () => {
     const { root, cleanup } = fixture({});
     try {
