@@ -390,7 +390,9 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         }
         if (outcome === "bound") await load();
       } finally {
-        setBinding(null);
+        // Only the owning request may clear busy: a stale one landing after a
+        // newer bind started would re-enable the row the newer one owns.
+        if (isCurrent()) setBinding(null);
       }
     },
     [base, load],

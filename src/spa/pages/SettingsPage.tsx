@@ -533,7 +533,11 @@ export function AppInstallSection({
   const href = appInstallHref(slug);
   const [binding, setBinding] = useState<number | null>(null);
   const [bindFailed, setBindFailed] = useState(false);
+  // The bind busy row belongs to the request that owns it: an older request's
+  // `finally` must not re-enable the button a newer request still holds.
+  const bindRequestRef = useRef(0);
   async function bindInstallation(installationId: number): Promise<void> {
+    const request = ++bindRequestRef.current;
     setBinding(installationId);
     setBindFailed(false);
     try {
@@ -545,7 +549,7 @@ export function AppInstallSection({
       if (outcome === "authorize") return;
       await onReload({ background: true });
     } finally {
-      setBinding(null);
+      if (bindRequestRef.current === request) setBinding(null);
     }
   }
   const body = (
