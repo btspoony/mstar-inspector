@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type SubmitEvent, type ReactNode } from "react";
+import { useEffect, useState, type SubmitEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, Plus } from "lucide-react";
 import { isDictionaryKey, t, type DictionaryKey } from "../../i18n";
 import {
@@ -28,6 +28,7 @@ import { SectionCard, SectionCardTitle } from "../components/SectionCard";
 import { fetchJson, postForm, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
+import { requestOwnership } from "../request-ownership";
 import { apiBase, currentOrigin } from "../workspace-base";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
@@ -535,9 +536,9 @@ export function AppInstallSection({
   const [bindFailed, setBindFailed] = useState(false);
   // The bind busy row belongs to the request that owns it: an older request's
   // `finally` must not re-enable the button a newer request still holds.
-  const bindRequestRef = useRef(0);
+  const [bindOwnership] = useState(requestOwnership);
   async function bindInstallation(installationId: number): Promise<void> {
-    const request = ++bindRequestRef.current;
+    const request = bindOwnership.begin();
     setBinding(installationId);
     setBindFailed(false);
     try {
@@ -549,7 +550,7 @@ export function AppInstallSection({
       if (outcome === "authorize") return;
       await onReload({ background: true });
     } finally {
-      if (bindRequestRef.current === request) setBinding(null);
+      if (bindOwnership.owns(request)) setBinding(null);
     }
   }
   const body = (
