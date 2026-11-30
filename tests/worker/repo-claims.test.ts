@@ -229,7 +229,9 @@ type Flow = {
   /** The GET page's HTML (its repository list is part of the AC-1/AC-2 evidence). */
   html: string;
   candidates: string[];
-  /** The signed App-user state cookie the browser now holds. */
+  /** The `state` query GitHub returns with the code (from the authorize URL). */
+  state: string;
+  /** The signed App-user state cookie the browser holds, compared to `state`. */
   stateCookie: string;
   authorize: URL;
   /** The workspace the form submitted. */
@@ -251,13 +253,15 @@ async function startFlow(
   expect(form.intent).not.toBe("");
   const started = await confirm(db, login, form, options.workspaceId, appId);
   expect(started.status).toBe(302);
-  return {
-    html,
-    candidates: form.workspaces,
-    stateCookie: setCookie(started, STATE_COOKIE),
-    authorize: new URL(started.headers.get("Location") ?? ""),
-    workspaceId: options.workspaceId,
-  };
+  const authorize = new URL(started.headers.get("Location") ?? "");
+  const stateCookie = setCookie(started, STATE_COOKIE);
+  const state = authorize.searchParams.get("state") ?? "";
+  // The browser returns the `state` it was sent AND the cookie the POST set;
+  // a flow whose two halves disagree could never complete, so assert it here
+  // rather than letting every later callback answer the state error.
+  expect(state).not.toBe("");
+  expect(state).toBe(stateCookie);
+  return { html, candidates: form.workspaces, state, stateCookie, authorize, workspaceId: options.workspaceId };
 }
 
 type Repo = { id: number; name: string; admin?: unknown };
@@ -372,7 +376,12 @@ afterEach(() => {
   globalThis.fetch = origFetch;
 });
 
-/** The App user callback, carrying the state cookie the POST set. */
+/**
+ * The App user callback: the `state` QUERY comes from the authorize URL GitHub
+ * redirected to, the COOKIE is the one the POST set. They are the same value in
+ * a real browser round trip; keeping them separate is what lets a test prove
+ * the callback compares the query against the cookie.
+ */
 async function finish(
   db: TestD1,
   login: string,
@@ -381,7 +390,7 @@ async function finish(
   code = "code-1",
 ): Promise<Response> {
   gh.answers.set(code, { login, ...answer });
-  return request(db, `/dashboard/oauth/app-callback?code=${code}&state=${encodeURIComponent(flow.stateCookie)}`, {
+  return request(db, `/dashboard/oauth/app-callback?code=${code}&state=${encodeURIComponent(flow.state)}`, {
     headers: { Cookie: `${await sessionCookie(login)}; ${STATE_COOKIE}=${flow.stateCookie}` },
   });
 }
@@ -463,12 +472,14 @@ describe("AC-1: a repository admin who is no org owner claims through the setup 
     expect(authorize.origin).toBe("https://github.com");
     expect(authorize.searchParams.get("client_id")).toBe(APP_CLIENT_ID);
     const stateCookie = setCookie(started, STATE_COOKIE);
+    const state = authorize.searchParams.get("state") ?? "";
     expect(stateCookie).not.toBe("");
+    expect(state).toBe(stateCookie);
 
     const done = await finish(
       db,
       "alice",
-      { html, candidates: form.workspaces, stateCookie, authorize, workspaceId: WS_A },
+      { html, candidates: form.workspaces, state, stateCookie, authorize, workspaceId: WS_A },
       { repos: [repo(11), repo(12), repo(13, false)] },
     );
     expect(done.status).toBe(302);
@@ -521,6 +532,9 @@ describe("AC-2: a user with no administered repository", () => {
     const html = await done.text();
     expect(html).toContain(t("en", "settings.claimNoAdminTitle"));
     expect(html).toContain(ACCOUNT);
+    // The copy names the permission the claim needs, not just the account: a
+    // notice that dropped the admin requirement would still contain the account.
+    expect(html).toContain("Claiming needs the admin permission");
     expect(claimRows(db)).toEqual([]);
     expect(installStates(db, WS_B)).toEqual([]);
     expect(chain(db, WS_B)).toEqual([]);
@@ -555,11 +569,13 @@ describe("AC-4: the workspace choice", () => {
 
     const started = await confirm(db, "carol", form, WS_B);
     expect(started.status).toBe(302);
+    const authorize = new URL(started.headers.get("Location") ?? "");
     const flow: Flow = {
       html,
       candidates: form.workspaces,
+      state: authorize.searchParams.get("state") ?? "",
       stateCookie: setCookie(started, STATE_COOKIE),
-      authorize: new URL(started.headers.get("Location") ?? ""),
+      authorize,
       workspaceId: WS_B,
     };
     expect((await finish(db, "carol", flow, { repos: [repo(11)] })).status).toBe(302);
@@ -573,15 +589,58 @@ describe("AC-4: the workspace choice", () => {
 
 describe("AC-5: a callback with a bad state, App or code", () => {
   test("a state cookie that differs from the state param answers the state error", async () => {
+    // Mutation proof for the query/cookie split: the QUERY is the authorize
+    // URL's state (what GitHub redirects back with) and the COOKIE is the one
+    // the POST set. If the callback were driven with the cookie in both places,
+    // a forged cookie would answer 302 and this 400 would never appear.
     const db = await world();
     stubGithub();
     const flow = await startFlow(db, "alice", { workspaceId: WS_A });
     gh.answers.set("code-1", { login: "alice", repos: [repo(11)] });
+    expect(flow.state).not.toBe("forged");
+    // The flow's own state really is the cookie's value: the query is the
+    // authorize URL's, the cookie is the POST's, and both agree here.
+    expect(flow.state).toBe(flow.stateCookie);
     const res = await request(
       db,
-      `/dashboard/oauth/app-callback?code=code-1&state=${encodeURIComponent(flow.stateCookie)}`,
+      `/dashboard/oauth/app-callback?code=code-1&state=${encodeURIComponent(flow.state)}`,
       { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=forged` } },
     );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain(t("en", "common.oauth.stateInvalid"));
+    expect(claimRows(db)).toEqual([]);
+
+    // Positive control on the SAME flow: only the cookie differed, so the 400
+    // above is the cookie/query comparison and not a broken flow.
+    gh.answers.set("code-2", { login: "alice", repos: [repo(11)] });
+    const honest = await request(
+      db,
+      `/dashboard/oauth/app-callback?code=code-2&state=${encodeURIComponent(flow.state)}`,
+      { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
+    );
+    expect(honest.status).toBe(302);
+    expect(ownedIds(db, WS_A)).toEqual([11]);
+
+    // The reverse direction: a forged QUERY against the real cookie is refused
+    // too, so the callback compares both halves rather than trusting either.
+    const forgedQuery = await request(
+      db,
+      `/dashboard/oauth/app-callback?code=code-3&state=forged`,
+      { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
+    );
+    expect(forgedQuery.status).toBe(400);
+    expect(await forgedQuery.text()).toContain(t("en", "common.oauth.stateInvalid"));
+    expect(claimRows(db)).toHaveLength(1);
+  });
+
+  test("finish() sends the authorize URL's state as the query, not the cookie", async () => {
+    // Mutation proof for the driver itself: a flow whose `state` was tampered
+    // with (cookie untouched) must fail. If `finish()` put the cookie in the
+    // `state` query — the very bug this test exists for — this would be a 302.
+    const db = await world();
+    stubGithub();
+    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
+    const res = await finish(db, "alice", { ...flow, state: "forged" }, { repos: [repo(11)] });
     expect(res.status).toBe(400);
     expect(await res.text()).toContain(t("en", "common.oauth.stateInvalid"));
     expect(claimRows(db)).toEqual([]);
@@ -679,7 +738,7 @@ describe("AC-5: a callback with a bad state, App or code", () => {
     const before = github.calls.length;
     const res = await request(
       db,
-      `/dashboard/oauth/app-callback?state=${encodeURIComponent(flow.stateCookie)}`,
+      `/dashboard/oauth/app-callback?state=${encodeURIComponent(flow.state)}`,
       { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
     );
     expect(res.status).toBe(400);
@@ -696,7 +755,7 @@ describe("AC-5: a callback with a bad state, App or code", () => {
     const before = github.calls.length;
     const res = await request(
       db,
-      `/dashboard/oauth/app-callback?code=${encodeURIComponent("bad code!")}&state=${encodeURIComponent(flow.stateCookie)}`,
+      `/dashboard/oauth/app-callback?code=${encodeURIComponent("bad code!")}&state=${encodeURIComponent(flow.state)}`,
       { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
     );
     expect(res.status).toBe(400);
@@ -705,16 +764,26 @@ describe("AC-5: a callback with a bad state, App or code", () => {
     expect(claimRows(db)).toEqual([]);
   });
 
-  test("a replay after the browser dropped the state cookie is the state error, with no new rows", async () => {
+  test("a success expires the state cookie, so the replay answers the state error", async () => {
     const db = await world();
     stubGithub();
     const flow = await startFlow(db, "alice", { workspaceId: WS_A });
-    expect((await finish(db, "alice", flow, { repos: [repo(11)] })).status).toBe(302);
+    const first = await finish(db, "alice", flow, { repos: [repo(11)] });
+    expect(first.status).toBe(302);
     const rows = claimRows(db);
+
+    // The callback's FIRST header expires the state cookie — one-time use
+    // without a nonce store. A browser therefore replays with no cookie at all,
+    // which is exactly what the replay below sends.
+    const expired = first.headers
+      .getSetCookie()
+      .find((value) => value.startsWith(`${STATE_COOKIE}=`) && value.includes("Max-Age=0"));
+    expect(expired).toBeDefined();
+    expect(expired).toContain("Max-Age=0");
 
     const replay = await request(
       db,
-      `/dashboard/oauth/app-callback?code=code-1&state=${encodeURIComponent(flow.stateCookie)}`,
+      `/dashboard/oauth/app-callback?code=code-1&state=${encodeURIComponent(flow.state)}`,
       { headers: { Cookie: await sessionCookie("alice") } },
     );
     expect(replay.status).toBe(400);
@@ -789,9 +858,11 @@ describe("AC-6: an App without a stored secret keeps the org-admin path", () => 
     expect(res.status).toBe(403);
     const html = await res.text();
     expect(html).toContain(t("en", "common.oauth.accountAdminRequired", { account: ACCOUNT }));
-    // The secret-less App's notice names what unblocks the repo claim (the hint
-    // is HTML-escaped, so match its leading clause).
+    // The secret-less App's notice names WHO unblocks the repo claim — the App's
+    // creator, storing the OAuth client secret — not merely that claims are
+    // pending (the hint is HTML-escaped, so match its leading clauses).
     expect(html).toContain("Repository claims start once the App");
+    expect(html).toContain("creator stores its OAuth client secret");
     expect(boundTo(db, LEGACY_APP, LEGACY_INSTALLATION)).toBeNull();
     expect(claimRows(db)).toEqual([]);
   });
@@ -945,10 +1016,20 @@ describe("concurrency: two overlapping callbacks on one repository", () => {
     expect(rows.find((row) => row.repo_id === 13)!.workspace_id).toBe(WS_B);
     const owner = rows.find((row) => row.repo_id === 12)!.workspace_id;
     expect([WS_A, WS_B]).toContain(owner);
-    // The losing callback reports the collision without naming its owner.
+    // The losing callback reports the collision without naming the winner: the
+    // winner's workspace name must not appear anywhere on that page, next to
+    // the collision repository it already withholds.
     const loser = owner === WS_A ? WS_B : WS_A;
+    const names: Record<string, string> = { [WS_A]: "Alpha workspace", [WS_B]: "Beta workspace" };
+    const winnerName = names[owner]!;
     const loserPage = await (await getPath(db, resultPath(loser), loser === WS_A ? "alice" : "bob")).text();
     expect(loserPage).toContain(t("en", "settings.claimResultSkipped"));
+    expect(loserPage).toContain(names[loser]!);
+    // Nothing identifying the winner travels: not its name, not the same name
+    // URL-encoded inside a link, and not its workspace id.
+    expect(loserPage).not.toContain(winnerName);
+    expect(loserPage).not.toContain(encodeURIComponent(winnerName));
+    expect(loserPage).not.toContain(owner);
     expect(loserPage).not.toContain(`${ACCOUNT}/repo-12`);
   });
 });
