@@ -296,6 +296,17 @@ describe("create (one repository, one workspace)", () => {
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
       .run("app-platform-7", WS);
+    // v1.30: install state alone no longer admits — the repository claim does.
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('octocat', 'octocat', 'member', datetime('now'))")
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-platform-7', 777, 9700, ?, 'acme', 'widgets', 'octocat', datetime('now'))`,
+      )
+      .run(WS);
     expect((await store.create({ ...base, botId: "app-platform-7", mode: "saas" })).outcome).toBe("created");
 
     expect(await store.create({ ...base, repoId: 9701, botId: "app-own", mode: "saas" })).toEqual({
@@ -331,6 +342,18 @@ describe("create (one repository, one workspace)", () => {
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, datetime('now'))")
       .run("app-platform-8", WS);
+    // v1.30: the repository claim is what admits; the disabled-App refusal
+    // still outranks it (the plan gate answers before the claim gate).
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES ('octocat', 'octocat', 'member', datetime('now'))")
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('app-platform-8', 778, 9800, ?, 'acme', 'widgets', 'octocat', datetime('now'))`,
+      )
+      .run(WS);
     const store = createTargetsStore(db);
     const base = { workspaceId: WS, repoId: 9800, repoOwner: "acme", repoName: "widgets", createdBy: "octocat" };
 
@@ -990,5 +1013,90 @@ describe("setWorkspaceReviewDefaults (defaults + floor, one writer)", () => {
     await setWorkspaceReviewDefaults(db, WS, { checkMinScore: 75 }, "operator");
 
     expect(floorAudits(db)).toEqual([{ before: null, after: 75 }]);
+  });
+});
+
+describe("create (claim gate)", () => {
+  function claimInput(botId: string, repoId: number) {
+    return {
+      workspaceId: WS,
+      botId,
+      repoId,
+      repoOwner: "acme",
+      repoName: "widgets",
+      createdBy: "octocat",
+      mode: "self-hosted" as const,
+    };
+  }
+
+  function seedClaim(db: TestD1, botId: string, repoId: number, claimedBy: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES (?, 55, ?, ?, 'acme', 'widgets', ?, datetime('now'))`,
+      )
+      .run(botId, repoId, WS, claimedBy);
+  }
+
+  /** The `claimed_by` FK needs a users row; one fixture user per test. */
+  function seedUser(db: TestD1, login: string): string {
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at) VALUES (?, ?, 'member', datetime('now'))")
+      .run(login, login);
+    return login;
+  }
+
+  test("a repo claim admits exactly its repository; the rest is repo_unclaimed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    // The App belongs to ANOTHER workspace, so only the claim branch can admit.
+    seedBot(db, "bot-claim", OTHER_WS);
+    const holder = seedUser(db, "octocat");
+    seedClaim(db, "bot-claim", 9701, holder);
+    const store = createTargetsStore(db);
+
+    expect((await store.create(claimInput("bot-claim", 9701))).outcome).toBe("created");
+    expect(await store.create(claimInput("bot-claim", 9702))).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetCount(db)).toBe(1);
+  });
+
+  test("a claim row removed between walk and write is refused by the write itself", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-race", OTHER_WS);
+    const holder = seedUser(db, "octocat");
+    seedClaim(db, "bot-race", 9701, holder);
+    db.raw.prepare("DELETE FROM installation_repo_claims").run();
+    const store = createTargetsStore(db);
+
+    expect(await store.create(claimInput("bot-race", 9701))).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetCount(db)).toBe(0);
+  });
+
+  test("a live legacy binding admits every repository without a claim row", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-bound", OTHER_WS);
+    db.raw
+      .prepare(
+        `INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+         VALUES ('inst-bound', 'bot-bound', 66, 'acme', datetime('now'), ?, NULL)`,
+      )
+      .run(WS);
+    const store = createTargetsStore(db);
+
+    expect((await store.create(claimInput("bot-bound", 9703))).outcome).toBe("created");
+    expect(targetCount(db)).toBe(1);
+  });
+
+  test("a workspace that owns neither the App, a binding nor a claim is repo_unclaimed", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WS);
+    seedBot(db, "bot-foreign-owned", OTHER_WS);
+    const store = createTargetsStore(db);
+
+    expect(await store.create(claimInput("bot-foreign-owned", 9705))).toEqual({ outcome: "repo_unclaimed" });
+    expect(targetCount(db)).toBe(0);
   });
 });

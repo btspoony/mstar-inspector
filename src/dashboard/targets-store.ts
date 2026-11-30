@@ -180,13 +180,17 @@ export type CreateTargetInput = {
  * here, so the add-repository route maps it onto its `duplicates` list. The
  * plan/platform refusal is separate from `duplicate` so a downgrade during the
  * installation walk cannot be reported as an already-existing row.
+ * `repo_unclaimed` is the claim gate's answer — a claim that vanished during
+ * the caller's GitHub walk, or a repository the workspace never had a claim
+ * fact for.
  */
 export type CreateTargetOutcome =
   | { outcome: "created"; target: ReviewTargetRow }
   | { outcome: "duplicate" }
   | { outcome: "platform_app_unavailable" }
   | { outcome: "platform_app_required" }
-  | { outcome: "platform_app_not_installed" };
+  | { outcome: "platform_app_not_installed" }
+  | { outcome: "repo_unclaimed" };
 
 /**
  * `setReviewConfig`'s input: the columns to write. An absent key is left
@@ -232,13 +236,36 @@ const TARGET_PLAN_OR_PLATFORM_GATE = `(?8 = 1
                      OR EXISTS (SELECT 1 FROM app_installations ai
                                  WHERE ai.github_app_id = pa.id AND ai.workspace_id = ?2))))`;
 
+/**
+ * The repo-claim rule stated INSIDE the insert (`?2` workspace, `?3` App,
+ * `?4` repo — CREATE_TARGET_SQL's numbering): App ownership, a live legacy
+ * binding, or this workspace's own repo claim; a retired workspace admits
+ * nothing on any branch. The route has already refused unclaimed repositories
+ * after its GitHub walk, so this gate is the TOCTOU backstop: a claim removed
+ * during the walk finds the gate already false at the write itself.
+ */
+function targetClaimGate(workspace: string, app: string, repo: string): string {
+  return `(EXISTS (SELECT 1 FROM app_workspaces aw
+             JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+            WHERE aw.app_id = ${app} AND aw.workspace_id = ${workspace})
+ OR EXISTS (SELECT 1 FROM github_app_installations i
+             JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+            WHERE i.app_id = ${app} AND i.bound_workspace_id = ${workspace} AND i.removed_at IS NULL)
+ OR EXISTS (SELECT 1 FROM installation_repo_claims c
+             JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+            WHERE c.app_id = ${app} AND c.repo_id = ${repo} AND c.workspace_id = ${workspace}))`;
+}
+
+const TARGET_CLAIM_GATE = targetClaimGate("?2", "?3", "?4");
+
 const CREATE_TARGET_SQL = `
   INSERT INTO review_targets
     (id, workspace_id, app_id, name, repo_id, repo_owner, repo_name,
      follow_workspace_defaults, created_by, created_at, updated_at)
   SELECT ?1, ?2, ?3, ?6, ?4, ?5, ?6, 1, ?7, datetime('now'), datetime('now')
    WHERE NOT EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})
-     AND ${TARGET_PLAN_OR_PLATFORM_GATE}`;
+     AND ${TARGET_PLAN_OR_PLATFORM_GATE}
+     AND ${TARGET_CLAIM_GATE}`;
 
 /**
  * Classifies a zero-change insert in the same batch: an already-existing row is
@@ -273,7 +300,8 @@ const CREATE_TARGET_CLASSIFY_SQL = `
                    WHERE rs.key = '${OFFICIAL_WORKSPACE_KEY}'
                      AND pa.id = ?3 AND pa.deleted_at IS NULL
                      AND pa.scope = 'shared' AND pa.status = 'active')) AS is_platform,
-         (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate`;
+         (EXISTS (SELECT 1 FROM review_targets t WHERE ${DUPLICATE_REPO})) AS duplicate,
+         NOT ${targetClaimGate("?1", "?3", "?4")} AS unclaimed`;
 
 /**
  * The workspace's review defaults, read once per decision (`effectiveTargetSettings`
@@ -587,6 +615,7 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
             platform_visible: number;
             is_platform: number;
             duplicate: number;
+            unclaimed: number;
           }
         | undefined;
       if (facts === undefined) {
@@ -600,6 +629,10 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         if (facts.platform_visible !== 1) return { outcome: "platform_app_not_installed" };
         if (facts.is_platform !== 1) return { outcome: "platform_app_required" };
       }
+      // The claim gate answers last, the same order the route refuses in: the
+      // free/platform pre-check runs before its walk, so a workspace that is
+      // both off-plan and unclaimed hears the plan verdict first.
+      if (facts.unclaimed === 1) return { outcome: "repo_unclaimed" };
       throw new Error("targets-store: create changed no row although every guard held");
     },
 

@@ -2122,6 +2122,44 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return new Set(res.results.map((row) => row.repo_id));
     },
 
+    /**
+     * THE claim predicate: may `workspaceId` use `repoId` on this App. One
+     * SELECT, three admitting branches — this workspace's repo claim on the
+     * exact repository, a live legacy full-claim binding of this installation
+     * (the installation's repository list proves the repository is inside it),
+     * or App ownership via `app_workspaces`. Every branch requires the acting
+     * workspace to be LIVE, so a retired workspace's own rows — its claims, its
+     * legacy binding, its ownership — admit nothing. `repoId === null` (a
+     * delivery without a repository id) cannot match the claim branch; only
+     * legacy and ownership admit.
+     */
+    async canUseRepo(
+      appId: string,
+      workspaceId: string,
+      repoId: number | null,
+      installationId: number | null,
+    ): Promise<boolean> {
+      const row = await db
+        .prepare(
+          `SELECT EXISTS (
+             SELECT 1 FROM workspaces w WHERE w.id = ?4 AND w.deleted_at IS NULL
+           ) AND (
+             EXISTS (SELECT 1 FROM installation_repo_claims c
+                      WHERE c.app_id = ?1 AND c.repo_id = ?2 AND c.workspace_id = ?4)
+             OR (?3 IS NOT NULL AND EXISTS (SELECT 1 FROM github_app_installations i
+                                              JOIN workspaces bw ON bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL
+                                             WHERE i.app_id = ?1 AND i.installation_id = ?3
+                                               AND i.removed_at IS NULL AND i.bound_workspace_id = ?4))
+             OR EXISTS (SELECT 1 FROM app_workspaces aw
+                          JOIN workspaces ow ON ow.id = aw.workspace_id AND ow.deleted_at IS NULL
+                         WHERE aw.app_id = ?1 AND aw.workspace_id = ?4)
+           ) AS admitted`,
+        )
+        .bind(appId, repoId, installationId, workspaceId)
+        .first<{ admitted: number }>();
+      return row?.admitted === 1;
+    },
+
     async listPendingInstallations(
       appId: string,
       canBind: boolean,
