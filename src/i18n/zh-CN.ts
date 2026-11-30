@@ -115,6 +115,9 @@ export const zhCN: Dictionary = {
       sharedSection: "共享给我的机器人",
       sharedHint: "其他工作区共享给本工作区的 Review Bot，只读。",
       archived: "已归档",
+      metricBots: "机器人",
+      metricOwned: "我创建的",
+      metricShared: "共享给我的",
     },
     create: {
       open: "创建机器人",

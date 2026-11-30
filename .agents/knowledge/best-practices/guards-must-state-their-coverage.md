@@ -1,7 +1,7 @@
 ---
 module: design-system + SPA guards (tests and check scripts)
 date: 2026-11-01
-last_updated: 2026-11-06
+last_updated: 2026-11-30
 problem_type: best_practice
 category: best-practices
 severity: high
@@ -21,9 +21,9 @@ tags:
 
 ## Problem
 
-Four separate rounds in one iteration produced the same defect shape, each from
-a different author, each approved by a different reviewer until a later seat
-caught it:
+Five separate rounds in one iteration produced the same defect shape, each from
+a different author, each caught by a reviewer rather than by CI — three of them
+only after an earlier approval:
 
 1. A row-height contract: three source comments said the vocabulary was asserted
    in `surface-idioms.test.ts`. The file rendered cards and never imported the
@@ -39,11 +39,15 @@ caught it:
    `--gray-1000` (four digits, still declared) and the whole `teal`/`pink`
    vocabulary, while `DESIGN.md` described it as the fact that no consumer names
    a palette step.
+5. A metric-band test named "three figures". A fix replaced the whole-map
+   `toEqual` with three per-label lookups; every required label still matched,
+   so a fourth figure with a different label rendered green. The assertion
+   claimed the set of figures and examined a subset of it.
 
-Every one passed review because the guard *looked* complete: it had a test, an
-assertion, sometimes a comment explaining why it mattered. The defect is not
-weakness in the check — it is the gap between what the check covers and what its
-name and its documentation claim.
+Every one looked complete: it had a test, an assertion, sometimes a comment
+explaining why it mattered. The defect is not weakness in the check — it is the
+gap between what the check covers and what its name and its documentation
+claim.
 
 ## Rule
 
@@ -72,6 +76,10 @@ Concretely, when writing a guard:
 - **A handoff comment is a promise.** If three files say "this is asserted in
   `X`", then `X` asserts it. A dangling pointer is worse than no pointer,
   because it stops the next reader from looking.
+- **Compare the whole shape, not selected keys.** Where the contract is "these
+  N items", extract them all and assert equality (`toEqual` on the derived
+  map/list). Looking up the keys you expect cannot fail on an extra one, so it
+  silently narrows the contract to "these keys are present".
 - **Snapshot the load-bearing line.** When one line's absence fails silently —
   a `@source` directive, a selector order that wins by specificity — pin the
   line itself, plus the property that makes it load-bearing (the target must
@@ -108,7 +116,7 @@ the fixture's own green run — which is the reason the rule exists.
 
 ## Why this matters more than it looks
 
-The four instances in the Problem section were found by *review*, not by CI, and
+The five instances in the Problem section were found by *review*, not by CI, and
 three of them had already been approved once. A guard's value is not that it
 exists; it is that its failure mode is louder than the defect. Where that is not
 true, the guard has converted a visible bug into an invisible one — and a

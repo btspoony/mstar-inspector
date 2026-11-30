@@ -45,6 +45,7 @@ describe("content measure tier (SSR)", () => {
     expect(tierAt("/dashboard/acme/repos")).toBe("max-w-[1200px]");
     expect(tierAt("/dashboard/acme/apps")).toBe("max-w-[1200px]");
     expect(tierAt("/dashboard/acme/members")).toBe("max-w-[1200px]");
+    expect(tierAt("/dashboard/acme/bots")).toBe("max-w-[1200px]");
   });
 
   test("prose faces take the narrow tier", () => {

@@ -1,8 +1,8 @@
 /**
- * Task 9 — the /bots list (prototype screen 5): TWO sections instead of a
- * filter, the create action in the owned section only and only for a manager,
- * a dialog that POSTs the create route, the muted archived row with its pill,
- * and Credits at the payload's own rate.
+ * Task 9 — the /bots list (prototype screen 5): one table with two group bands
+ * instead of a filter, the create action in the page header and only for a
+ * manager, a dialog that POSTs the create route, the muted archived row with
+ * its pill, and Credits at the payload's own rate.
  */
 import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
@@ -12,7 +12,7 @@ import { t } from "../../src/i18n";
 import { BotsView, CreateBotDialog, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { formatCredits, type UsableBotsPayload } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
-import { installDom } from "./dom";
+import { installDom, withMarkup } from "./dom";
 
 const OWNED = {
   id: "bot-owned",
@@ -25,6 +25,21 @@ const OWNED = {
   scope: "owned" as const,
   multiplier: 1,
   month_used_rp: 1240,
+  effective_ceiling: null,
+  archived: false,
+};
+
+const OWNED_BOT = {
+  id: "bot-other-owned",
+  name: "Nightly Linter",
+  description: "Runs once a day",
+  workspace_id: "acme",
+  workspace_name: "Acme",
+  owned: true,
+  can_manage: true,
+  scope: "owned" as const,
+  multiplier: 2,
+  month_used_rp: 30,
   effective_ceiling: null,
   archived: false,
 };
@@ -86,16 +101,61 @@ describe("two sections, not a filter", () => {
     expect(html).toContain('href="/dashboard/acme/bots/bot-owned"');
   });
 
-  test("the create action exists only for a manager, only in the owned section", () => {
+  test("the create action is the page header's primary button, before the table", () => {
     const manager = render(payload(), true);
     const member = render(payload(), false);
     expect(manager).toContain(t("en", "bots.create.open"));
     expect(member).not.toContain(t("en", "bots.create.open"));
-    const ownedAt = manager.indexOf(t("en", "bots.list.ownedSection"));
+    // It lives in the header, above the one panel — not in a group band.
+    const headerEnd = manager.indexOf("</header>");
     const createAt = manager.indexOf(t("en", "bots.create.open"));
-    const sharedAt = manager.indexOf(t("en", "bots.list.sharedSection"));
-    expect(createAt).toBeGreaterThan(ownedAt);
-    expect(createAt).toBeLessThan(sharedAt);
+    const ownedAt = manager.indexOf(t("en", "bots.list.ownedSection"));
+    expect(headerEnd).toBeGreaterThan(0);
+    expect(createAt).toBeGreaterThan(0);
+    expect(createAt).toBeLessThan(headerEnd);
+    expect(createAt).toBeLessThan(ownedAt);
+  });
+
+  test("one panel, no group card, and both groups are band rows in it", () => {
+    const html = render(payload());
+    expect(html).not.toContain('data-slot="group-card"');
+    expect(html).not.toContain('data-slot="empty-state"');
+    expect(html.split('data-slot="table"').length - 1).toBe(1);
+    const ownedAt = html.indexOf(t("en", "bots.list.ownedSection"));
+    const sharedAt = html.indexOf(t("en", "bots.list.sharedSection"));
+    expect(html.indexOf(OWNED.name)).toBeGreaterThan(ownedAt);
+    expect(html.indexOf(SHARED.name)).toBeGreaterThan(sharedAt);
+  });
+});
+
+describe("the metric band", () => {
+  const metricsOf = (html: string): Record<string, string> =>
+    Object.fromEntries(
+      [...html.matchAll(/data-slot="metric-key"[^>]*>([^<]*)<\/span>.*?data-slot="metric-value"[^>]*>([^<]*)<\/span>/gs)].map(
+        (match) => [match[1]!, match[2]!],
+      ),
+    );
+
+  test("three figures: every bot, mine, shared — and only when loaded", () => {
+    // Unequal counts (2 owned + 1 shared) so a swapped owned/shared label fails.
+    const metrics = metricsOf(render(payload([OWNED, OWNED_BOT, SHARED])));
+    expect(metrics).toEqual({
+      [t("en", "bots.list.metricBots")]: "3",
+      [t("en", "bots.list.metricOwned")]: "2",
+      [t("en", "bots.list.metricShared")]: "1",
+    });
+    const loading = withLocation("/dashboard/acme/bots", () =>
+      renderToStaticMarkup(
+        createElement(BotsView, {
+          locale: "en",
+          base: "/dashboard/acme",
+          state: { kind: "loading" } as BotsReadState,
+          canCreate: true,
+          onCreated: () => {},
+        }),
+      ),
+    );
+    expect(loading).not.toContain('data-slot="metric-band"');
   });
 });
 
@@ -139,6 +199,23 @@ describe("row facts", () => {
     const html = render(payload([]));
     expect(html).toContain(t("en", "apps.bots.emptyMineTitle"));
     expect(html).toContain(t("en", "apps.bots.emptySharedTitle"));
+  });
+
+  test("an empty group is one full-width row inside the one table, not a card", async () => {
+    // Only an owned bot: the shared group has to render its own empty face.
+    const html = render(payload([OWNED]));
+    expect(html.split('data-slot="table"').length - 1).toBe(1);
+    await withMarkup(html, (container) => {
+      const table = container.querySelector('[data-slot="table"]');
+      const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find(
+        (cell) => cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
+      );
+      expect(emptyCell).toBeTruthy();
+      expect(emptyCell?.textContent).toContain(t("en", "apps.bots.emptySharedDescription"));
+      // One row only: title and description share the spanning cell.
+      expect(emptyCell?.querySelectorAll("p")).toHaveLength(2);
+      expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
+    });
   });
 });
 

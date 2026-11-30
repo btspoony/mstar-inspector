@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import {
   Button,
   Dialog,
@@ -10,14 +10,19 @@ import {
   DialogTrigger,
   Input,
   StatusBadge,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
 } from "@design-system";
 import { t } from "../../i18n";
 import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
-import { DataTable, type DataTableColumn } from "@/components/DataTable";
-import { GroupCard, GroupCardBody, GroupCardHeader } from "@/components/GroupCard";
+import type { DataTableColumn } from "@/components/DataTable";
+import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
-import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { spaClick } from "../spa-click";
@@ -76,87 +81,144 @@ export function BotsView({
   onRetry?: () => void;
   onCreated: () => void;
 }) {
+  const metrics: Metric[] =
+    state.kind === "ok" ? botMetrics(locale, state.payload) : [];
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title={t(locale, "bots.list.title")} description={t(locale, "bots.list.description")} />
+      <PageHeader
+        title={t(locale, "bots.list.title")}
+        description={t(locale, "bots.list.description")}
+        actions={
+          state.kind === "ok" && canCreate ? (
+            <CreateBotDialog locale={locale} base={base} onCreated={onCreated} />
+          ) : undefined
+        }
+        metrics={<MetricBand metrics={metrics} />}
+      />
       {state.kind === "loading" ? <PageSkeleton locale={locale} kind="table" /> : null}
       {state.kind === "error" ? (
         <ErrorState locale={locale} message={state.message} onRetry={onRetry} />
       ) : null}
       {state.kind === "ok" ? (
-        <BotsSections
-          locale={locale}
-          base={base}
-          payload={state.payload}
-          canCreate={canCreate}
-          onCreated={onCreated}
-        />
+        <BotsSections locale={locale} base={base} payload={state.payload} />
       ) : null}
     </div>
   );
+}
+/** The three list figures: every usable bot, the workspace's own, and the rest. */
+function botMetrics(locale: SpaBoot["locale"], payload: UsableBotsPayload): Metric[] {
+  const owned = payload.bots.filter((bot) => bot.owned).length;
+  return [
+    { key: t(locale, "bots.list.metricBots"), value: payload.bots.length },
+    { key: t(locale, "bots.list.metricOwned"), value: owned },
+    { key: t(locale, "bots.list.metricShared"), value: payload.bots.length - owned },
+  ];
 }
 function BotsSections({
   locale,
   base,
   payload,
-  canCreate,
-  onCreated,
 }: {
   locale: SpaBoot["locale"];
   base: string;
   payload: UsableBotsPayload;
-  canCreate: boolean;
-  onCreated: () => void;
 }) {
   const columns = botColumns(locale, base, payload);
-  const owned = payload.bots.filter((bot) => bot.owned);
-  const shared = payload.bots.filter((bot) => !bot.owned);
+  const groups = [
+    {
+      key: "owned",
+      title: t(locale, "bots.list.ownedSection"),
+      hint: t(locale, "bots.list.ownedHint"),
+      emptyTitle: t(locale, "apps.bots.emptyMineTitle"),
+      emptyDescription: t(locale, "apps.bots.emptyMineDescription"),
+      rows: payload.bots.filter((bot) => bot.owned),
+    },
+    {
+      key: "shared",
+      title: t(locale, "bots.list.sharedSection"),
+      hint: t(locale, "bots.list.sharedHint"),
+      emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
+      emptyDescription: t(locale, "apps.bots.emptySharedDescription"),
+      rows: payload.bots.filter((bot) => !bot.owned),
+    },
+  ];
   return (
-    <>
-      <GroupCard>
-        <GroupCardHeader
-          title={t(locale, "bots.list.ownedSection")}
-          summary={t(locale, "bots.list.ownedHint")}
-          actions={
-            canCreate ? <CreateBotDialog locale={locale} base={base} onCreated={onCreated} /> : undefined
-          }
-        />
-        <GroupCardBody>
-          <DataTable
-            columns={columns}
-            rows={owned}
-            rowKey={(bot) => `owned-${bot.id}`}
-            rowProps={(bot) => (bot.archived ? { className: "text-muted-foreground" } : {})}
-            empty={
-              <EmptyState
-                title={t(locale, "apps.bots.emptyMineTitle")}
-                description={t(locale, "apps.bots.emptyMineDescription")}
-              />
-            }
-          />
-        </GroupCardBody>
-      </GroupCard>
-      <GroupCard>
-        <GroupCardHeader
-          title={t(locale, "bots.list.sharedSection")}
-          summary={t(locale, "bots.list.sharedHint")}
-        />
-        <GroupCardBody>
-          <DataTable
-            columns={columns}
-            rows={shared}
-            rowKey={(bot) => `shared-${bot.id}`}
-            rowProps={(bot) => (bot.archived ? { className: "text-muted-foreground" } : {})}
-            empty={
-              <EmptyState
-                title={t(locale, "apps.bots.emptySharedTitle")}
-                description={t(locale, "apps.bots.emptySharedDescription")}
-              />
-            }
-          />
-        </GroupCardBody>
-      </GroupCard>
-    </>
+    <div className="overflow-hidden rounded-md border border-(--border-default)">
+      <Table>
+        <TableHeader className="bg-(--surface-raised)">
+          <TableRow className="h-(--row-h-compact) hover:bg-inherit">
+            {columns.map((column, index) => (
+              <TableHead
+                key={index}
+                className={`h-full text-xs tracking-(--typo-label-12-tracking)${
+                  column.align === "right" ? " text-right" : ""
+                }`}
+              >
+                {column.header}
+              </TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {groups.map((group) => (
+            <Fragment key={group.key}>
+              <TableRow className="hover:bg-inherit">
+                <TableCell
+                  colSpan={columns.length}
+                  className="border-b border-(--border-subtle) bg-(--surface-shell) whitespace-normal"
+                >
+                  <div className="flex flex-wrap items-baseline gap-x-(--spacing-2) gap-y-0.5">
+                    <span className="text-xs font-semibold text-(--text-secondary)">{group.title}</span>
+                    <span className="text-xs text-(--text-muted)">{group.hint}</span>
+                    <span className="ml-auto text-xs tabular-nums text-(--text-muted)">
+                      {group.rows.length}
+                    </span>
+                  </div>
+                </TableCell>
+              </TableRow>
+              {group.rows.length === 0 ? (
+                <TableRow className="hover:bg-inherit">
+                  <TableCell
+                    colSpan={columns.length}
+                    className="py-(--spacing-10) text-center whitespace-normal"
+                  >
+                    <p className="text-sm font-medium text-(--text-secondary)">{group.emptyTitle}</p>
+                    <p className="mt-1 text-xs text-(--text-faint)">{group.emptyDescription}</p>
+                  </TableCell>
+                </TableRow>
+              ) : (
+                group.rows.map((bot) => (
+                  <TableRow
+                    key={`${group.key}-${bot.id}`}
+                    className={`h-(--row-h-comfort) border-b border-(--border-subtle) hover:bg-(--surface-inset)${
+                      bot.archived ? " text-muted-foreground" : ""
+                    }`}
+                  >
+                    {columns.map((column, index) => (
+                      <TableCell key={index} className={column.align === "right" ? "text-right" : undefined}>
+                        {column.meta === undefined ? (
+                          column.cell(bot)
+                        ) : (
+                          <div data-slot="cell-composite" className="flex flex-col gap-0.5">
+                            <span data-slot="cell-primary">{column.cell(bot)}</span>
+                            <span
+                              data-slot="cell-meta"
+                              className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)"
+                            >
+                              {column.meta(bot)}
+                            </span>
+                          </div>
+                        )}
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))
+              )}
+            </Fragment>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
   );
 }
 function botColumns(
@@ -277,9 +339,7 @@ export function CreateBotDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button variant="secondary" size="sm">
-          {t(locale, "bots.create.open")}
-        </Button>
+        <Button>{t(locale, "bots.create.open")}</Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>

@@ -137,6 +137,9 @@ export const en = {
       sharedSection: "Bots shared with me",
       sharedHint: "Review bots other workspaces share with this workspace; read-only.",
       archived: "Archived",
+      metricBots: "Bots",
+      metricOwned: "Created by me",
+      metricShared: "Shared with me",
     },
     create: {
       open: "Create bot",

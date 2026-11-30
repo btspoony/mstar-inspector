@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="../../spa/styles/tokens.css" />
+<!--
+  Bots list — single-panel face (proposal).
+
+  Origin: the Repos list (`TargetsView`) is the layout reference; this prototype
+  converges `/bots` onto it (2026-11-30).
+  Status: proposal. A static reference page — not built, not a shipped component.
+  The shipped face is `src/spa/pages/BotsPage.tsx` (BotsView).
+
+  Repos reference points reproduced here:
+  - a 1200px content column (Layout gives 1200 to repos/apps/members, and to bots with this change)
+  - PageHeader carries the primary action ("添加仓库" -> "创建机器人")
+  - a metric band under the header
+  - ONE bordered panel (DataTable), no card nesting
+
+  Copy is the shipped `bots.*` / `apps.bots.*` / `credits.*` vocabulary from
+  `src/i18n/zh-CN.ts`; change one, change both. Illustrative only: the bot row,
+  figures and the empty shared group. The two band hints here ("可编辑 · 配置在详情页",
+  "只读 · 由其他工作区提供") are prototype shorthand — the shipped band renders the
+  longer `bots.list.ownedHint` / `bots.list.sharedHint` strings.
+-->
+<title>机器人列表原型 — mstar-inspector</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--surface-page); color: var(--text-primary);
+    font-family: var(--typo-copy-14-family); font-size: var(--typo-copy-14-size);
+    line-height: var(--typo-copy-14-line);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 24px 16px 64px; }
+  @media (min-width: 768px) { .wrap { padding: 24px 24px 64px; } }
+
+  /* ---------- page header (PageHeader) ---------- */
+  header.page {
+    display: flex; flex-direction: column;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-shell);
+    border-radius: 0;
+  }
+  .ph-top { display: flex; flex-direction: column; gap: 12px; padding: 24px 24px 16px; }
+  .ph-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  h1 {
+    margin: 0; font-size: var(--typo-heading-24-size); line-height: var(--typo-heading-24-line);
+    font-weight: var(--typo-heading-24-weight); letter-spacing: var(--typo-heading-24-tracking);
+  }
+  .ph-sub {
+    margin: 0; font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking); font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted);
+  }
+  .btn {
+    appearance: none; border: 1px solid transparent; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    height: var(--control-h-md); padding: 0 16px;
+    border-radius: var(--radius-control);
+    font-family: inherit; font-size: var(--typo-copy-14-size); font-weight: 500; white-space: nowrap;
+  }
+  .btn-primary { background: var(--tone-accent-solid); border-color: var(--tone-accent-solid); color: var(--on-brand); }
+  .btn-primary:hover { background: var(--brand-600); }
+
+  /* ---------- metric band ---------- */
+  .band { border-top: 1px solid var(--border-subtle); display: flex; }
+  .band .m { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 12px 8px; text-align: center; }
+  .band .m + .m { border-left: 1px solid var(--border-subtle); }
+  .band .k {
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking); font-weight: var(--typo-label-12-weight);
+    color: var(--text-faint); text-transform: uppercase;
+  }
+  .band .v {
+    font-size: var(--typo-heading-20-size); line-height: var(--typo-heading-20-line);
+    font-weight: var(--typo-heading-20-weight); font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- the one panel (DataTable) ---------- */
+  .panel {
+    margin-top: 24px;
+    border: 1px solid var(--border-default); border-radius: var(--radius-container);
+    background: var(--surface-card); overflow: hidden;
+  }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  thead { background: var(--surface-raised); }
+  th {
+    height: var(--row-h-compact); padding: 0 12px;
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    font-weight: var(--typo-label-12-weight); letter-spacing: var(--typo-label-12-tracking);
+    color: var(--text-muted); white-space: nowrap;
+  }
+  th.num { text-align: right; }
+  tbody tr.data { height: var(--row-h-comfort); border-bottom: 1px solid var(--border-subtle); }
+  tbody tr.data:hover { background: var(--surface-inset); }
+  tbody tr.data:last-child { border-bottom: 0; }
+  td { padding: 8px 12px; vertical-align: middle; white-space: nowrap; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .name { font-size: var(--typo-copy-14-size); font-weight: 600; color: var(--text-primary); text-decoration: none; }
+  .name:hover { text-decoration: underline; }
+  .meta {
+    display: block; font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking); font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted); margin-top: 2px;
+  }
+  .muted { color: var(--text-muted); }
+  .dim { color: var(--text-faint); }
+  .pill {
+    display: inline-flex; align-items: center; height: 20px; padding: 0 8px;
+    border-radius: var(--radius-pill); border: 1px solid var(--tone-neutral-border);
+    background: var(--tone-neutral-bg); color: var(--tone-neutral-fg);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    font-weight: var(--typo-label-12-weight); white-space: nowrap;
+  }
+  /* group rows stay inside the one panel: a banded row, never a second card */
+  tr.group > td {
+    padding: 8px 12px; height: auto;
+    background: var(--surface-shell);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .group-inner { display: flex; align-items: baseline; gap: 8px; }
+  .group-title { font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line); font-weight: 600; color: var(--text-secondary); }
+  .group-hint { font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line); color: var(--text-faint); }
+  .group-count { margin-left: auto; font-size: var(--typo-label-12-size); font-variant-numeric: tabular-nums; color: var(--text-faint); }
+  /* an empty group is one quiet row in the same panel — no nested EmptyState card */
+  tr.empty > td { padding: 40px 12px; text-align: center; white-space: normal; }
+  .empty-title { margin: 0; font-size: var(--typo-copy-14-size); font-weight: 500; color: var(--text-secondary); }
+  .empty-desc { margin: 4px 0 0; font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line); color: var(--text-faint); }
+
+  .footnote {
+    margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line); color: var(--text-faint);
+  }
+  .footnote p { margin: 0 0 6px; }
+  .footnote b { color: var(--text-muted); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="page">
+    <div class="ph-top">
+      <div class="ph-row">
+        <h1>机器人</h1>
+        <button class="btn btn-primary" type="button">创建机器人</button>
+      </div>
+      <p class="ph-sub">本工作区可用的 Review Bot：自有与共享。机器人配置只在其详情页进行。</p>
+    </div>
+    <div class="band">
+      <div class="m"><span class="k">机器人</span><span class="v">1</span></div>
+      <div class="m"><span class="k">我创建的</span><span class="v">1</span></div>
+      <div class="m"><span class="k">共享给我的</span><span class="v">0</span></div>
+    </div>
+  </header>
+
+  <div class="panel">
+    <table>
+      <thead>
+        <tr>
+          <th>名称</th>
+          <th>提供方</th>
+          <th>共享状态</th>
+          <th>倍率</th>
+          <th class="num">本月已用</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="group">
+          <td colspan="5">
+            <div class="group-inner">
+              <span class="group-title">我创建的机器人</span>
+              <span class="group-hint">可编辑 · 配置在详情页</span>
+              <span class="group-count">1</span>
+            </div>
+          </td>
+        </tr>
+        <tr class="data">
+          <td>
+            <a class="name" href="#" onclick="return false">Deepseek v41f</a>
+            <span class="meta">oc go powered</span>
+          </td>
+          <td class="muted">42ch</td>
+          <td><span class="pill">未共享</span></td>
+          <td class="muted">×1</td>
+          <td class="num muted">94.90 Credits · 不限（自有机器人）</td>
+        </tr>
+
+        <tr class="group">
+          <td colspan="5">
+            <div class="group-inner">
+              <span class="group-title">共享给我的机器人</span>
+              <span class="group-hint">只读 · 由其他工作区提供</span>
+              <span class="group-count">0</span>
+            </div>
+          </td>
+        </tr>
+        <tr class="empty">
+          <td colspan="5">
+            <p class="empty-title">没有共享机器人</p>
+            <p class="empty-desc">平台尚未向本工作区共享任何机器人。</p>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="footnote">
+    <p><b>原型说明</b>：内容列 1200px（与 Repos 一致）；「创建机器人」升级为页头主按钮（variant default，与「添加仓库」同款）。</p>
+    <p>下半部只有一个 panel：两张 GroupCard 合成一张表，分组用表内 band 行表达；空分组是同一 panel 内的一行安静文案，不再套 EmptyState 卡片。指标带（机器人 / 我创建的 / 共享给我的）沿用 Repos 的 MetricBand，是页头的固定组成部分。</p>
+  </div>
+
+</div>
+</body>
+</html>
