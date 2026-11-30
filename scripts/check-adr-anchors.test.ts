@@ -339,6 +339,69 @@ describe("check-adr-anchors", () => {
     }
   });
 
+  test("a bare ``` fence hides its heading, and a short fence inside a long one is content", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": [
+        "# Sample",
+        "",
+        "## Real heading",
+        "",
+        "````markdown",
+        "```",
+        "## Nested inside the long fence",
+        "```",
+        "````",
+        "",
+        "```",
+        "## Bare fence section",
+        "```",
+        "",
+        "~~~",
+        "## Tilde fence section",
+        "~~~",
+        "",
+      ].join("\n"),
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/feature/sample.md § Nested inside the long fence",
+        "",
+        "Spec: docs/specs/feature/sample.md § Bare fence section",
+        "",
+        "Spec: docs/specs/feature/sample.md § Tilde fence section",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/feature/sample.md § Nested inside the long fence`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  docs/specs/feature/sample.md § Bare fence section`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:7  docs/specs/feature/sample.md § Tilde fence section`);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a Spec: path that normalizes out of docs/specs is refused", () => {
+    const { root, cleanup } = fixture({
+      "docs/specs/feature/sample.md": SPEC,
+      "docs/deploy.md": "# Deploy\n\n## Cron failure sweep\n",
+      ...record([
+        ...HEADER,
+        "Spec: docs/specs/../deploy.md § Cron failure sweep",
+        "",
+        "Spec: /etc/passwd § Root",
+      ]),
+    });
+    try {
+      const { code, out } = run(root);
+      expect(code).toBe(1);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:3  docs/specs/../deploy.md § Cron failure sweep`);
+      expect(out).toContain(`${ADR}2026-01-01-record.md:5  /etc/passwd § Root`);
+    } finally {
+      cleanup();
+    }
+  });
+
   test("a missing ADR tree fails closed and names the path", () => {
     const { root, cleanup } = fixture({});
     try {

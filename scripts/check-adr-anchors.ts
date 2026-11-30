@@ -52,11 +52,34 @@ function looksLikeFile(name: string): boolean {
   return last.includes(".") || /^[A-Z]/.test(last);
 }
 
-/** Whether a cited path stays inside the checkout it is resolved against. */
-function escapesCheckout(root: string, path: string): boolean {
+/**
+ * A cited path's absolute target, or `null` when it is not a relative path that
+ * stays inside `root`. An absolute path or any `..` segment is refused before
+ * resolution, so a spelling such as `docs/specs/../deploy.md` cannot normalize
+ * its way out of the tree it claims to live in.
+ */
+function resolveInTree(root: string, path: string): string | null {
+  if (isAbsolute(path)) return null;
+  if (path.split(/[\\/]/).includes("..")) return null;
   const target = resolve(root, path);
   const rel = relative(root, target);
-  return rel === "" || rel.startsWith("..") || isAbsolute(rel);
+  return rel === "" || rel.startsWith("..") || isAbsolute(rel) ? null : target;
+}
+
+/** Whether a cited path stays inside the checkout it is resolved against. */
+function escapesCheckout(root: string, path: string): boolean {
+  return resolveInTree(root, path) === null;
+}
+
+/**
+ * Whether a `Spec:` path is a file under `docs/specs/`. The prefix is compared
+ * on the canonical target, never on the raw string.
+ */
+function insideSpecTree(root: string, path: string): boolean {
+  const target = resolveInTree(root, path);
+  if (target === null) return false;
+  const rel = relative(resolve(root, SPEC_PREFIX), target);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
 /**
@@ -76,7 +99,37 @@ function anchorKind(root: string, name: string): "anchor" | "missing" | "prose" 
   return lineCount(root, name) === null ? "missing" : "anchor";
 }
 const HEADING = /^(#{2,4})\s+(.*)$/;
-const FENCE = /^\s*(```|~~~)/;
+// A CommonMark fence opener: up to three spaces, then a run of at least three
+// backticks or tildes, then any info string. The closer is the same character,
+// at least as long, and carries nothing but spaces — so a shorter delimiter
+// inside a longer fence is example text, not the end of the block.
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+interface FenceState {
+  char: string;
+  length: number;
+}
+
+/**
+ * Advance a fence state over one line and say whether that line is a fence
+ * delimiter (and therefore never content). A fence opens on any opener and
+ * closes only on a matching, at-least-as-long run with no info string.
+ */
+function fenceStep(state: { open: FenceState | null }, line: string): boolean {
+  const match = FENCE_OPEN.exec(line);
+  if (state.open === null) {
+    const run = match?.[1];
+    if (run === undefined) return false;
+    state.open = { char: run[0] ?? "`", length: run.length };
+    return true;
+  }
+  const run = match?.[1];
+  if (run === undefined) return false;
+  const info = (match?.[2] ?? "").trim();
+  if ((run[0] ?? "`") !== state.open.char || run.length < state.open.length || info !== "") return false;
+  state.open = null;
+  return true;
+}
 // The value is captured even when empty, so `Spec:` with nothing after it is a
 // failure rather than a line that never matched.
 const SPEC = /^Spec:(.*)$/;
@@ -154,13 +207,10 @@ function readLines(path: string): string[] | null {
  */
 function headings(lines: string[]): string[] {
   const found: string[] = [];
-  let fenced = false;
+  const fence: { open: FenceState | null } = { open: null };
   for (const line of lines) {
-    if (FENCE.test(line)) {
-      fenced = !fenced;
-      continue;
-    }
-    if (fenced) continue;
+    if (fenceStep(fence, line)) continue;
+    if (fence.open !== null) continue;
     const label = HEADING.exec(line)?.[2];
     if (label !== undefined) found.push(label.trim());
   }
@@ -188,7 +238,7 @@ function checkSpec(root: string, adr: AdrFile, line: number, value: string): Fai
     }
     // `.agents/adr/README.md` § Header fixes the form: a spec section, under
     // docs/specs. A runbook section is a different document class.
-    const specLines = path.startsWith(SPEC_PREFIX) && !escapesCheckout(root, path) ? readLines(join(root, path)) : null;
+    const specLines = insideSpecTree(root, path) ? readLines(join(root, path)) : null;
     if (specLines === null || !headings(specLines).includes(heading)) {
       failures.push({ adr: adr.path, line, anchor: part });
     }
@@ -218,14 +268,11 @@ export function checkAnchors(root: string): Failure[] {
       continue;
     }
     const adr: AdrFile = { path: adrPath, lines };
-    let fenced = false;
+    const fence: { open: FenceState | null } = { open: null };
     lines.forEach((text, index) => {
       const line = index + 1;
-      if (FENCE.test(text)) {
-        fenced = !fenced;
-        return;
-      }
-      if (fenced) return;
+      if (fenceStep(fence, text)) return;
+      if (fence.open !== null) return;
       const spec = SPEC.exec(text)?.[1];
       if (spec !== undefined) failures.push(...checkSpec(root, adr, line, spec));
       for (const [, name, numbers] of text.matchAll(NAME_LINE)) {
