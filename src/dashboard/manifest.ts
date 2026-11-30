@@ -28,7 +28,14 @@
  *   (encrypted) — normalization to PKCS#8 stays at createReviewCommenter
  *   construction on the consumer side.
  */
-import { base64urlDecode, base64urlEncode, signValue, timingSafeEqual, verifyValue } from "./session";
+import {
+  base64urlDecode,
+  base64urlEncode,
+  serializeCookie,
+  signValue,
+  timingSafeEqual,
+  verifyValue,
+} from "./session";
 import { GITHUB_CODE_SHAPE } from "./github-code-shape";
 
 export const MANIFEST_STATE_COOKIE = "__Host-mstar-manifest-state";
@@ -36,6 +43,16 @@ export const MANIFEST_HOLD_COOKIE = "__Host-mstar-manifest-hold";
 export const MANIFEST_STATE_MAX_AGE_SEC = 600;
 export const MANIFEST_HOLD_MAX_AGE_SEC = 600;
 export const GITHUB_MANIFEST_CREATE_URL = "https://github.com/settings/apps/new";
+
+/** The App's user-authorization redirect — GitHub refuses authorize without it. */
+export const APP_USER_AUTHORIZATION_CALLBACK_PATH = "/dashboard/oauth/app-callback";
+
+/**
+ * Per-cookie budget browsers enforce (RFC 6265 §6.1). The limit applies to the
+ * whole `Set-Cookie` value — name, value and attributes — so the budget is
+ * checked on that string, not on the encrypted payload alone.
+ */
+export const MAX_COOKIE_BYTES = 4096;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -72,6 +89,7 @@ export type ManifestPayload = {
   url: string;
   hook_attributes: { url: string };
   redirect_url: string;
+  callback_urls: string[];
   setup_url: string;
   public: false;
   default_events: ["pull_request", "issue_comment", "check_run"];
@@ -110,6 +128,12 @@ export function buildAppName(login: string): string {
  * GitHub App has one setup URL, and every consumer installing a shared App is
  * redirected to the same one, so it cannot embed the creator's workspace. The
  * route resolves the claiming workspace from the signed-in manager.
+ *
+ * `callback_urls` is the App's user-authorization redirect, distinct from
+ * `redirect_url` (the manifest-callback that receives `code`). Without it
+ * GitHub refuses the App's authorize step with a `redirect_uri` error, so a
+ * manifest-created App carries it from creation; the route behind it is the
+ * repo-claim flow's.
  */
 export function buildManifest(
   origin: string,
@@ -122,6 +146,7 @@ export function buildManifest(
     url: origin,
     hook_attributes: { url: `${origin}/webhook/${workspaceId}/${appId}` },
     redirect_url: `${origin}/dashboard/manifest/callback`,
+    callback_urls: [`${origin}${APP_USER_AUTHORIZATION_CALLBACK_PATH}`],
     setup_url: `${origin}/setup/${appId}`,
     public: false,
     default_events: ["pull_request", "issue_comment", "check_run"],
@@ -195,6 +220,10 @@ export type ManifestConversion = {
   slug: string | null;
   pem: string;
   webhook_secret: string;
+  /** The App's public OAuth identifier — stored plainly, never a secret. */
+  client_id: string;
+  /** OAuth client secret — sealed by the commit, never logged or returned. */
+  client_secret: string;
 };
 
 /** null on any upstream failure or unexpected payload (fail-closed). */
@@ -231,6 +260,8 @@ export async function exchangeManifestCode(code: string): Promise<ManifestConver
     slug?: unknown;
     pem?: unknown;
     webhook_secret?: unknown;
+    client_id?: unknown;
+    client_secret?: unknown;
   } | null;
   if (
     data &&
@@ -240,7 +271,11 @@ export async function exchangeManifestCode(code: string): Promise<ManifestConver
     typeof data.pem === "string" &&
     data.pem.length > 0 &&
     typeof data.webhook_secret === "string" &&
-    data.webhook_secret.length > 0
+    data.webhook_secret.length > 0 &&
+    typeof data.client_id === "string" &&
+    data.client_id.length > 0 &&
+    typeof data.client_secret === "string" &&
+    data.client_secret.length > 0
   ) {
     return {
       id: data.id,
@@ -248,6 +283,8 @@ export async function exchangeManifestCode(code: string): Promise<ManifestConver
       slug: typeof data.slug === "string" && data.slug.length > 0 ? data.slug : null,
       pem: data.pem,
       webhook_secret: data.webhook_secret,
+      client_id: data.client_id,
+      client_secret: data.client_secret,
     };
   }
   logManifestFailure("conversion", "unexpected_payload");
@@ -264,6 +301,8 @@ export type ManifestHoldPayload = {
   workspaceId: string;
   pem: string;
   webhook_secret: string;
+  client_id: string;
+  client_secret: string;
   exp: number;
 };
 
@@ -306,6 +345,8 @@ export function buildHoldPayload(
     workspaceId,
     pem: conversion.pem,
     webhook_secret: conversion.webhook_secret,
+    client_id: conversion.client_id,
+    client_secret: conversion.client_secret,
     exp: Math.floor(nowMs / 1000) + MANIFEST_HOLD_MAX_AGE_SEC,
   };
 }
@@ -336,6 +377,27 @@ export async function createHoldValue(
   nowMs = Date.now(),
 ): Promise<string> {
   return encryptHoldValue(buildHoldPayload(conversion, login, appId, workspaceId, nowMs), secret);
+}
+
+/**
+ * The hold cookie exactly as the callback sends it, with the browser budget
+ * checked on the COMPLETE `Set-Cookie` value: name, encrypted payload and
+ * attributes. `too_large` is a refusal, not a truncation — a silently shortened
+ * cookie would fail to decrypt at the commit and strand the flow.
+ */
+export type ManifestHoldCookie =
+  | { kind: "ok"; cookie: string; bytes: number }
+  | { kind: "too_large"; bytes: number };
+
+export async function buildHoldCookie(
+  payload: ManifestHoldPayload,
+  secret: string,
+): Promise<ManifestHoldCookie> {
+  const value = await encryptHoldValue(payload, secret);
+  const cookie = serializeCookie(MANIFEST_HOLD_COOKIE, value, MANIFEST_HOLD_MAX_AGE_SEC);
+  const bytes = enc.encode(cookie).length;
+  if (bytes > MAX_COOKIE_BYTES) return { kind: "too_large", bytes };
+  return { kind: "ok", cookie, bytes };
 }
 
 /** Decrypts + shape/expiry check; anything off → null (treat as flow expired). */
@@ -372,6 +434,8 @@ export async function readHoldValue(
   if (typeof payload.workspaceId !== "string" || payload.workspaceId.length === 0) return null;
   if (typeof payload.pem !== "string" || payload.pem.length === 0) return null;
   if (typeof payload.webhook_secret !== "string" || payload.webhook_secret.length === 0) return null;
+  if (typeof payload.client_id !== "string" || payload.client_id.length === 0) return null;
+  if (typeof payload.client_secret !== "string" || payload.client_secret.length === 0) return null;
   if (typeof payload.exp !== "number") return null;
   if (payload.exp <= Math.floor(nowMs / 1000)) return null;
   return payload;

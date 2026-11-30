@@ -1202,6 +1202,14 @@ export const en = {
     appInfoSynced: "Synced {time}",
     appInfoRefresh: "Refresh from GitHub",
     appInfoRefreshDone: "Identity refreshed from GitHub.",
+    clientSecretHeading: "OAuth client credentials",
+    clientSecretLabel: "Client secret",
+    clientSecretHint:
+      "Generate a new client secret in your GitHub App settings and set the User authorization callback URL to {callback}, then paste the secret here once. If GitHub shows a redirect_uri error during setup, the callback URL is missing.",
+    clientSecretSaved: "Client secret saved.",
+    clientSecretCreatorOnly: "Only the App creator who manages this workspace can set the client secret.",
+    clientSecretNotConfigured: "Client secret not configured",
+    clientSecretConfigured: "Client secret configured",
     install: "Install",
     installCopy: "Share this link with any GitHub account to install the App.",
     installLink: "Open the installation page",
@@ -1292,6 +1300,8 @@ export const en = {
       appPlanRefuses:
         "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       dbRejected: "The App could not be stored — the dashboard database rejected the write. You can resubmit.",
+      holdCookieTooLarge:
+        "GitHub returned App credentials too large to hold in this browser session, so nothing was stored. Restart the app-creation flow; if it keeps failing, the App's private key is unexpectedly large.",
       dbUnbound: "Dashboard storage is not configured — the App could not be stored.",
       workspaceFloorUnreadable:
         "The App could not be connected — this workspace's default score floor cannot be read, so nothing was stored. Repair the setting, then resubmit.",

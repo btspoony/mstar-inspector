@@ -13,6 +13,7 @@ import {
   visibleApps,
   type GithubAppRow,
 } from "../../src/dashboard/apps-store";
+import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import { checkEntitlement } from "../../src/dashboard/entitlement";
 import {
@@ -2557,5 +2558,269 @@ describe("the add-repository gate reads only what it needs (F5)", () => {
       ok: false,
       reason: "platform_app_required",
     });
+  });
+});
+
+describe("client credentials (migration 0130)", () => {
+  const KEY_32 = btoa("c".repeat(32));
+  const secretAad = (appId: string) => `github_apps.client_secret_enc:${appId}`;
+
+  /** The guarded write re-checks a live owner/admin membership, so the actor needs one. */
+  function seedManager(db: TestD1, login: string, role: "owner" | "admin" | "member" = "owner"): void {
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, github_login, role, created_at, invited_by)
+         VALUES (?, ?, 'member', '2026-01-01T00:00:00.000Z', NULL)`,
+      )
+      .run(`user-${login}`, login);
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created_at)
+         VALUES (?, ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(WS, `user-${login}`, role);
+  }
+
+  async function createWithCredentials(
+    db: TestD1,
+    id: string,
+    githubAppId: number,
+    secret: string,
+  ): Promise<{ clientId: string; clientSecretEnc: string }> {
+    seedManager(db, "acme");
+    const credentials = {
+      clientId: `Iv1.${id}`,
+      clientSecretEnc: await createSecretbox(KEY_32).encryptSecret(secret, secretAad(id)),
+    };
+    await createReviewBotsStore(db).createApp({
+      id,
+      githubAppId,
+      githubSlug: null,
+      name: id,
+      privateKeyEnc: "enc",
+      webhookSecretEnc: "enc",
+      createdBy: "acme",
+      workspaceId: WS,
+      maxApps: null,
+      ...credentials,
+    });
+    return credentials;
+  }
+
+  test("the stored secret round-trips through its App's AAD and the column holds no plaintext", async () => {
+    const db = createMigratedTestD1();
+    const secret = "s3cr3t-plaintext-value";
+    const credentials = await createWithCredentials(db, "app-cred", 6001, secret);
+
+    const row = await createReviewBotsStore(db).getAppById("app-cred");
+    expect(row?.client_id).toBe("Iv1.app-cred");
+    expect(row?.client_secret_enc).toBe(credentials.clientSecretEnc);
+    expect(row?.client_secret_enc).not.toContain(secret);
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      secret,
+    );
+  });
+
+  test("a second set replaces the secret and never overwrites the stored client_id", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6002, "first-secret");
+
+    const rotated = await createSecretbox(KEY_32).encryptSecret("second-secret", secretAad("app-cred"));
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        WS,
+        { clientId: "Iv1.other-client", clientSecretEnc: rotated },
+        "acme",
+      ),
+    ).toBe("set");
+
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_id).toBe("Iv1.app-cred");
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      "second-secret",
+    );
+  });
+
+  test("a null client_id fills the gap on set, and only then", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6003, "first-secret");
+    // An App that predates the credential columns reads NULL.
+    db.raw.prepare(`UPDATE github_apps SET client_id = NULL WHERE id = 'app-cred'`).run();
+
+    const enc = await createSecretbox(KEY_32).encryptSecret("filled-secret", secretAad("app-cred"));
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: "Iv1.filled", clientSecretEnc: enc }, "acme")).toBe(
+      "set",
+    );
+    expect((await store.getAppById("app-cred"))?.client_id).toBe("Iv1.filled");
+  });
+
+  test("another App's AAD cannot decrypt the stored value (fail closed)", async () => {
+    const db = createMigratedTestD1();
+    const credentials = await createWithCredentials(db, "app-cred", 6004, "app-own-secret");
+
+    await expect(
+      createSecretbox(KEY_32).decryptSecret(credentials.clientSecretEnc, secretAad("app-other")),
+    ).rejects.toThrow(/decrypt failed/);
+  });
+
+  test("the creator rule is case-insensitive, and anyone else is not_creator with the row untouched", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    const before = await createWithCredentials(db, "app-cred", 6005, "first-secret");
+    const authorized = await createSecretbox(KEY_32).encryptSecret("hijacked", secretAad("app-cred"));
+    const unauthorized = await createSecretbox(KEY_32).encryptSecret("mallory-secret", secretAad("app-cred"));
+
+    expect(
+      await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: authorized }, "ACME"),
+    ).toBe("set");
+    const snapshot = await store.getAppById("app-cred");
+
+    // A refused write submits DIFFERENT values, so any write landing before the
+    // refusal shows up as a changed column rather than matching the snapshot.
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        WS,
+        { clientId: "Iv1.mallory-client", clientSecretEnc: unauthorized },
+        "mallory",
+      ),
+    ).toBe("not_creator");
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_secret_enc).toBe(snapshot!.client_secret_enc);
+    expect(row?.client_id).toBe(snapshot!.client_id);
+    expect(row?.updated_at).toBe(snapshot!.updated_at);
+    expect(row?.client_secret_enc).not.toBe(before.clientSecretEnc);
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      "hijacked",
+    );
+  });
+
+  test("an absent or soft-deleted App is unknown_app and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    const enc = await createSecretbox(KEY_32).encryptSecret("x", secretAad("app-gone"));
+    const unauthorized = await createSecretbox(KEY_32).encryptSecret("mallory-secret", secretAad("app-gone"));
+
+    expect(await store.setAppClientCredentials("app-never", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "unknown_app",
+    );
+
+    await createWithCredentials(db, "app-gone", 6006, "first-secret");
+    db.raw.prepare(`UPDATE github_apps SET deleted_at = datetime('now') WHERE id = 'app-gone'`).run();
+    const snapshot = db.raw
+      .prepare(`SELECT client_id, client_secret_enc, updated_at FROM github_apps WHERE id = 'app-gone'`)
+      .get() as { client_id: string | null; client_secret_enc: string | null; updated_at: string };
+
+    expect(
+      await store.setAppClientCredentials(
+        "app-gone",
+        WS,
+        { clientId: "Iv1.mallory-client", clientSecretEnc: unauthorized },
+        "acme",
+      ),
+    ).toBe("unknown_app");
+    expect(
+      db.raw.prepare(`SELECT client_id, client_secret_enc, updated_at FROM github_apps WHERE id = 'app-gone'`).get(),
+    ).toEqual(snapshot);
+  });
+
+  test("a manager role revoked before the write is not_manager and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6008, "first-secret");
+    const snapshot = await store.getAppById("app-cred");
+    const rotated = await createSecretbox(KEY_32).encryptSecret("late-secret", secretAad("app-cred"));
+
+    // The route checked while this viewer was an admin; the demotion lands
+    // before the guarded UPDATE, which is the window the guard exists for.
+    db.raw.prepare(`UPDATE workspace_members SET role = 'member' WHERE workspace_id = ? AND user_id = 'user-acme'`).run(WS);
+
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        WS,
+        { clientId: "Iv1.late-client", clientSecretEnc: rotated },
+        "acme",
+      ),
+    ).toBe("not_manager");
+
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_id).toBe(snapshot!.client_id);
+    expect(row?.client_secret_enc).toBe(snapshot!.client_secret_enc);
+    expect(row?.updated_at).toBe(snapshot!.updated_at);
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      "first-secret",
+    );
+  });
+
+  test("no membership row at all is not_manager, and an admin membership is admitted", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6009, "first-secret");
+    const enc = await createSecretbox(KEY_32).encryptSecret("admin-secret", secretAad("app-cred"));
+
+    db.raw.prepare(`DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = 'user-acme'`).run(WS);
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "not_manager",
+    );
+
+    seedManager(db, "acme", "admin");
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "set",
+    );
+    // The membership is per-workspace: another workspace's owner is not this one's.
+    db.raw.prepare(`INSERT OR IGNORE INTO workspaces (id, slug, name, created_at) VALUES ('ws-other', 'ws-other', 'Other', '2026-01-01T00:00:00.000Z')`).run();
+    db.raw.prepare(`UPDATE workspace_members SET workspace_id = 'ws-other' WHERE user_id = 'user-acme'`).run();
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "not_manager",
+    );
+  });
+
+  test("a non-owning workspace is not_owner_workspace even for the creator manager", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6010, "first-secret");
+    const snapshot = await store.getAppById("app-cred");
+    const rotated = await createSecretbox(KEY_32).encryptSecret("other-ws", secretAad("app-cred"));
+
+    // The same login, an owner of ANOTHER workspace that merely reaches the App.
+    seedWorkspace(db, "ws-consumer");
+    seedManager(db, "acme");
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created_at)
+         VALUES ('ws-consumer', 'user-acme', 'owner', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run();
+
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        "ws-consumer",
+        { clientId: "Iv1.consumer", clientSecretEnc: rotated },
+        "acme",
+      ),
+    ).toBe("not_owner_workspace");
+
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_id).toBe(snapshot!.client_id);
+    expect(row?.client_secret_enc).toBe(snapshot!.client_secret_enc);
+    expect(row?.updated_at).toBe(snapshot!.updated_at);
+  });
+
+  test("the row's client_secret_enc is the one configured-state source, before and after a set", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6007, "first-secret");
+    db.raw.prepare(`UPDATE github_apps SET client_secret_enc = NULL WHERE id = 'app-cred'`).run();
+
+    expect((await store.getAppById("app-cred"))?.client_secret_enc).toBeNull();
+    const enc = await createSecretbox(KEY_32).encryptSecret("later", secretAad("app-cred"));
+    await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme");
+    expect((await store.getAppById("app-cred"))?.client_secret_enc).not.toBeNull();
+    expect(await store.getAppById("app-never")).toBeNull();
   });
 });

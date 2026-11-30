@@ -907,6 +907,15 @@ export type BotSettingsPayload = {
   official_workspace?: boolean;
   rp_per_credit?: number;
   overview?: BotOverview;
+  /**
+   * The App credentials as the bot face states them. `app.github_app_id` is
+   * null by contract on this face, so `client_secret_github_app_id` is the only
+   * name of the App a save targets — the NUMERIC GitHub App id the credential
+   * route resolves, present only while `client_secret_settable`.
+   */
+  client_secret_configured?: boolean;
+  client_secret_settable?: boolean;
+  client_secret_github_app_id?: number | null;
 } & BotConfigSections;
 /** Provider-management data after the static catalog has loaded. */
 export type ProviderManagementPayload = BotConfigSections & {
@@ -927,6 +936,14 @@ type AppDetailViewerFacts = {
   viewer_relation: ViewerRelation;
   rp_per_credit?: number;
   can_edit_chain: boolean;
+  /**
+   * The App's OAuth client secret as the server states it: whether one is
+   * stored, and whether THIS viewer may set it (the App creator who manages
+   * the workspace). Optional because a payload that omits them degrades to
+   * "not configured, no control" — never to an input the server would refuse.
+   */
+  client_secret_configured?: boolean;
+  client_secret_settable?: boolean;
 };
 /** (spec §2): a non-manager gets the identity-only face (no ops stores). */
 export type SettingsReadOnlyPayload = AppDetailViewerFacts & {
@@ -2530,6 +2547,12 @@ export function parseSettings(data: unknown): SettingsPayload | null {
   if (data.blocked_reason !== null && !isBlockedReason(data.blocked_reason)) return null;
   if (data.blocked !== (data.blocked_reason !== null)) return null;
   if (data.targets_many !== undefined && typeof data.targets_many !== "boolean") return null;
+  if (data.client_secret_configured !== undefined && typeof data.client_secret_configured !== "boolean") {
+    return null;
+  }
+  if (data.client_secret_settable !== undefined && typeof data.client_secret_settable !== "boolean") {
+    return null;
+  }
   if (
     data.chain !== undefined &&
     (!Array.isArray(data.chain) || !data.chain.every(isAppChainEntry))
@@ -2672,6 +2695,21 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   if (data.overview !== undefined && data.overview !== null && parseBotOverview(data.overview) === null) return null;
   if (data.owned !== undefined && typeof data.owned !== "boolean") return null;
   if (data.quota_error !== undefined && typeof data.quota_error !== "boolean") return null;
+  if (data.client_secret_configured !== undefined && typeof data.client_secret_configured !== "boolean") {
+    return null;
+  }
+  if (data.client_secret_settable !== undefined && typeof data.client_secret_settable !== "boolean") {
+    return null;
+  }
+  if (
+    data.client_secret_github_app_id !== undefined &&
+    data.client_secret_github_app_id !== null &&
+    (typeof data.client_secret_github_app_id !== "number" ||
+      !Number.isSafeInteger(data.client_secret_github_app_id) ||
+      data.client_secret_github_app_id <= 0)
+  ) {
+    return null;
+  }
   return {
     ...(data as BotSettingsPayload),
     overview: data.overview == null ? undefined : parseBotOverview(data.overview) ?? undefined,

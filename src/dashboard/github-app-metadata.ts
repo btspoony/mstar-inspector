@@ -248,6 +248,43 @@ export async function fetchAppMetadata(
 }
 
 /**
+ * One App's public OAuth `client_id` from `GET /app` — the value an existing
+ * App is missing until its creator saves the client secret. Same JWT, bounds
+ * and never-throws discipline as {@link fetchAppMetadata}; `null` = no usable
+ * answer, which the caller turns into its own failure and writes nothing.
+ * Deliberately not folded into the metadata sync: that one runs on a timer for
+ * every App and must not start requiring a field it only caches.
+ */
+export async function fetchAppClientId(
+  githubAppId: number,
+  decryptedPem: string,
+): Promise<string | null> {
+  try {
+    const jwt = await mintAppJwt(githubAppId, decryptedPem);
+    const headers = {
+      Authorization: `Bearer ${jwt}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "mstar-inspector",
+    };
+    const res = await fetch(GITHUB_APP_API_URL, {
+      method: "GET",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers,
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return null;
+    }
+    const data = (await res.json().catch(() => null)) as { client_id?: unknown } | null;
+    const clientId = data?.client_id;
+    return typeof clientId === "string" && clientId.length > 0 ? clientId : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The authoritative installation list for this App, reduced to the ids the
  * local `bot_installations` rows are keyed by. `{ ok: false }` = the whole
  * answer is unusable (bad key, network/timeout, non-200, a payload that is not

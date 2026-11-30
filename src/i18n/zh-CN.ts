@@ -1117,6 +1117,14 @@ export const zhCN: Dictionary = {
     appInfoSynced: "同步于 {time}",
     appInfoRefresh: "从 GitHub 刷新",
     appInfoRefreshDone: "已从 GitHub 刷新身份。",
+    clientSecretHeading: "OAuth 客户端凭据",
+    clientSecretLabel: "Client secret",
+    clientSecretHint:
+      "在 GitHub App 设置中生成新的 client secret，并把 User authorization callback URL 设为 {callback}，然后在此粘贴一次该 secret。若设置时 GitHub 报 redirect_uri 错误，说明回调 URL 尚未配置。",
+    clientSecretSaved: "Client secret 已保存。",
+    clientSecretCreatorOnly: "只有管理此工作区的 App 创建者才能设置 client secret。",
+    clientSecretNotConfigured: "Client secret 未配置",
+    clientSecretConfigured: "Client secret 已配置",
     install: "安装",
     installCopy: "把此链接交给任意 GitHub 账号，即可在该账号上安装此 App。",
     installLink: "打开安装页面",
@@ -1199,6 +1207,8 @@ export const zhCN: Dictionary = {
       appPlanRefuses:
         "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       dbRejected: "无法存储该 App — 控制台数据库拒绝了写入。你可以重新提交。",
+      holdCookieTooLarge:
+        "GitHub 返回的 App 凭据过大，无法保存在此浏览器会话中，因此没有存储任何内容。请重新开始创建流程；若持续失败，说明该 App 的私钥异常地大。",
       dbUnbound: "控制台存储未配置 — 无法存储该 App。",
       workspaceFloorUnreadable:
         "无法连接该 App — 无法读取此工作区的默认评分下限，因此没有存储任何内容。修复该设置后再重新提交即可。",
