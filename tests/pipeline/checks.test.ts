@@ -171,7 +171,7 @@ const GATE: ReviewGate = { minScore: 80, passVerdicts: ["ship it"] };
 const SUCCESS: CheckConclusion = {
   desired: "success",
   title: CHECK_NAME,
-  summary: CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 90, GATE),
+  summary: CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 90, GATE, null),
 };
 
 describe("beginCheck — the create contract", () => {
@@ -1337,13 +1337,14 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     for (const outcome of outcomes) {
       for (const score of [80, 100]) {
         const decided = decideConclusion({
+          executor: null,
           proof: normal,
           outcome,
           gate,
           review: review("ship it", score),
         });
         expect(decided.desired).toBe("success");
-        expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, normal.round, "ship it", score, gate));
+        expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, normal.round, "ship it", score, gate, null));
         expect(decided.summary).toContain('verdict "ship it"');
         expect(decided.summary).toContain(`score ${score}`);
         expect(decided.summary).toContain("floor 80");
@@ -1353,9 +1354,9 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   });
 
   test("a score below the floor is failure; the summary names verdict, score, floor and allowed verdicts", () => {
-    const decided = decideConclusion({ proof: normal, outcome: "expired", gate, review: review("ship it", 79) });
+    const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate, review: review("ship it", 79) });
     expect(decided.desired).toBe("failure");
-    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMissed(sha7, "ship it", 79, gate));
+    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMissed(sha7, "ship it", 79, gate, null));
     expect(decided.summary).toContain('"ship it"');
     expect(decided.summary).toContain("score 79");
     expect(decided.summary).toContain("floor 80");
@@ -1365,15 +1366,15 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("a verdict outside the passing set is failure even at a high score", () => {
     for (const verdict of ["needs fixes", "blocked", "incomplete"]) {
-      const decided = decideConclusion({ proof: normal, outcome: "expired", gate, review: review(verdict, 95) });
+      const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate, review: review(verdict, 95) });
       expect(decided.desired).toBe("failure");
-      expect(decided.summary).toBe(CHECK_SUMMARIES.gateMissed(sha7, verdict, 95, gate));
+      expect(decided.summary).toBe(CHECK_SUMMARIES.gateMissed(sha7, verdict, 95, gate, null));
     }
   });
 
   test("a missing review row or a missing tally is an execution failure, never a pass", () => {
     for (const missing of [null, review("ship it", null)]) {
-      const decided = decideConclusion({ proof: normal, outcome: "expired", gate, review: missing });
+      const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate, review: missing });
       expect(decided.desired).toBe("failure");
       expect(decided.failureStatus).toBe("unknown-failure");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1409,7 +1410,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     expect(read).toBeNull();
     expect(await readPublishedReview(db, { scope: SCOPE, headSha: SHA })).toBeNull();
 
-    const decided = decideConclusion({ proof: unreadable, outcome: "expired", gate, review: read });
+    const decided = decideConclusion({ executor: null, proof: unreadable, outcome: "expired", gate, review: read });
     expect(decided.desired).toBe("failure");
     expect(decided.failureStatus).toBe("unknown-failure");
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1418,14 +1419,14 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   test("an EMPTY allowed-verdict set misses every review — a saved [] gates every Check to failure", () => {
     const empty: ReviewGate = { minScore: 0, passVerdicts: [] };
     for (const verdict of ["ship it", "needs fixes", "blocked", "incomplete"]) {
-      const decided = decideConclusion({ proof: normal, outcome: "expired", gate: empty, review: review(verdict, 100) });
+      const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate: empty, review: review(verdict, 100) });
       expect(decided.desired).toBe("failure");
     }
   });
 
   test("a confirmed DEGRADED publication is failure for every outcome (neutral is unreachable)", () => {
     for (const outcome of outcomes) {
-      const decided = decideConclusion({ proof: degraded, outcome, gate, review: review("ship it", 100) });
+      const decided = decideConclusion({ executor: null, proof: degraded, outcome, gate, review: review("ship it", 100) });
       expect(decided.desired).toBe("failure");
       expect(decided.failureStatus).toBe("unknown-failure");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1434,6 +1435,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("no proof + pre-publication failure carries the approved wording, never the reason", () => {
     const decided = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "pre-publication-failure",
       gate,
@@ -1447,6 +1449,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   test("an execution fault carries the settlement's stage+class text after the approved sentence", () => {
     const detail = "internal error in phase review: TypeError: the input write failed (attempt attempt-1)";
     const decided = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "pre-publication-failure",
       gate,
@@ -1461,12 +1464,13 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     expect(decided.summary).toContain("phase review");
     expect(decided.summary).toContain("TypeError");
     // Without the detail nothing changes: the approved wording alone.
-    const bare = decideConclusion({ proof: null, outcome: "pre-publication-failure", gate, review: null });
+    const bare = decideConclusion({ executor: null, proof: null, outcome: "pre-publication-failure", gate, review: null });
     expect(bare.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
   test("a credential shape inside the detail never reaches the summary", () => {
     const decided = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "pre-publication-failure",
       gate,
@@ -1477,14 +1481,14 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   });
 
   test("no proof + degraded-not-posted carries the approved wording", () => {
-    const decided = decideConclusion({ proof: null, outcome: "degraded-not-posted", gate, review: null });
+    const decided = decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate, review: null });
     expect(decided.desired).toBe("failure");
     expect(decided.failureStatus).toBe("unknown-failure");
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
   test("no proof + skipped (nothing to review and nothing to inherit) is neutral, never a failure", () => {
-    const decided = decideConclusion({ proof: null, outcome: "skipped", gate, review: null });
+    const decided = decideConclusion({ executor: null, proof: null, outcome: "skipped", gate, review: null });
     expect(decided.desired).toBe("neutral");
     expect(decided.summary).toBe(CHECK_SUMMARIES.skipped);
   });
@@ -1494,6 +1498,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("an empty increment inherits a missed baseline gate as failure", () => {
     const decided = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "skipped",
       gate,
@@ -1501,7 +1506,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       inherited,
     });
     expect(decided.desired).toBe("failure");
-    expect(decided.summary).toBe(CHECK_SUMMARIES.inheritedGateMissed(sha7, base7, "needs fixes", 40, gate));
+    expect(decided.summary).toBe(CHECK_SUMMARIES.inheritedGateMissed(sha7, base7, "needs fixes", 40, gate, null));
     expect(decided.summary).toContain(`No new changes at ${sha7}`);
     expect(decided.summary).toContain(base7);
     expect(decided.summary).toContain('verdict "needs fixes"');
@@ -1510,6 +1515,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("an empty increment inherits a met baseline gate as success", () => {
     const decided = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "skipped",
       gate,
@@ -1517,7 +1523,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       inherited,
     });
     expect(decided.desired).toBe("success");
-    expect(decided.summary).toBe(CHECK_SUMMARIES.inheritedGateMet(sha7, base7, "ship it", 92, gate));
+    expect(decided.summary).toBe(CHECK_SUMMARIES.inheritedGateMet(sha7, base7, "ship it", 92, gate, null));
     expect(decided.summary).toContain(`No new changes at ${sha7}`);
     expect(decided.summary).toContain(`score 92`);
     expect(decided.summary).not.toMatch(/approve|approved/i);
@@ -1529,7 +1535,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
       { gate, review: review("ship it", null) },
     ];
     for (const input of unreadable) {
-      const decided = decideConclusion({ proof: null, outcome: "skipped", ...input, inherited });
+      const decided = decideConclusion({ executor: null, proof: null, outcome: "skipped", ...input, inherited });
       expect(decided.desired).toBe("failure");
       expect(decided.failureStatus).toBe("unknown-failure");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1537,7 +1543,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   });
 
   test("an empty increment whose baseline result is unreadable fails closed with the approved wording", () => {
-    const decided = decideConclusion({ proof: null, outcome: "skipped", gate, review: null, inherited });
+    const decided = decideConclusion({ executor: null, proof: null, outcome: "skipped", gate, review: null, inherited });
     expect(decided.desired).toBe("failure");
     expect(decided.failureStatus).toBe("unknown-failure");
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1545,7 +1551,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("no proof + publication-unknown / expired is the unconfirmed execution failure", () => {
     for (const outcome of ["publication-unknown", "expired"] as const) {
-      const decided = decideConclusion({ proof: null, outcome, gate, review: null });
+      const decided = decideConclusion({ executor: null, proof: null, outcome, gate, review: null });
       expect(decided.desired).toBe("failure");
       expect(decided.failureStatus).toBe("unknown-failure");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1553,7 +1559,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   });
 
   test("the deadline concludes the same approved wording whatever evidence it could not read", () => {
-    const decided = decideConclusion({ proof: null, outcome: "expired", gate, review: null });
+    const decided = decideConclusion({ executor: null, proof: null, outcome: "expired", gate, review: null });
     expect(decided.desired).toBe("failure");
     expect(decided.title).toBe(CHECK_NAME);
     expect(decided.failureStatus).toBe("unknown-failure");
@@ -1561,7 +1567,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
   });
 
   test("no proof + local-error carries the approved wording", () => {
-    const decided = decideConclusion({ proof: null, outcome: "local-error", gate, review: null });
+    const decided = decideConclusion({ executor: null, proof: null, outcome: "local-error", gate, review: null });
     expect(decided.desired).toBe("failure");
     expect(decided.failureStatus).toBe("unknown-failure");
     expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1569,7 +1575,7 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("an unreadable App gate is failure — no floor, no allowed list, never a default", () => {
     for (const applied of [null, review("ship it", 100)]) {
-      const decided = decideConclusion({ proof: normal, outcome: "expired", gate: null, review: applied });
+      const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate: null, review: applied });
       expect(decided.desired).toBe("failure");
       expect(decided.failureStatus).toBe("unknown-failure");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
@@ -1580,23 +1586,23 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
 
   test("a non-default gate is honored (any passing verdict at a lower floor)", () => {
     const loose: ReviewGate = { minScore: 50, passVerdicts: ["ship it", "needs fixes"] };
-    const decided = decideConclusion({ proof: normal, outcome: "expired", gate: loose, review: review("needs fixes", 60) });
+    const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate: loose, review: review("needs fixes", 60) });
     expect(decided.desired).toBe("success");
-    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, normal.round, "needs fixes", 60, loose));
+    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, normal.round, "needs fixes", 60, loose, null));
   });
 
   test("every summary is bounded and carries no review-approval verbs", () => {
     for (const decided of [
-      decideConclusion({ proof: normal, outcome: "publication-unknown", gate, review: review("ship it", 96) }),
-      decideConclusion({ proof: normal, outcome: "expired", gate, review: review("needs fixes", 40) }),
-      decideConclusion({ proof: normal, outcome: "expired", gate, review: null }),
-      decideConclusion({ proof: normal, outcome: "expired", gate: null, review: review("ship it", 96) }),
-      decideConclusion({ proof: degraded, outcome: "publication-unknown", gate, review: null }),
-      decideConclusion({ proof: null, outcome: "pre-publication-failure", gate, review: null }),
-      decideConclusion({ proof: null, outcome: "publication-unknown", gate, review: null }),
-      decideConclusion({ proof: null, outcome: "degraded-not-posted", gate, review: null }),
-      decideConclusion({ proof: null, outcome: "expired", gate, review: null }),
-      decideConclusion({ proof: null, outcome: "local-error", gate, review: null }),
+      decideConclusion({ executor: null, proof: normal, outcome: "publication-unknown", gate, review: review("ship it", 96) }),
+      decideConclusion({ executor: null, proof: normal, outcome: "expired", gate, review: review("needs fixes", 40) }),
+      decideConclusion({ executor: null, proof: normal, outcome: "expired", gate, review: null }),
+      decideConclusion({ executor: null, proof: normal, outcome: "expired", gate: null, review: review("ship it", 96) }),
+      decideConclusion({ executor: null, proof: degraded, outcome: "publication-unknown", gate, review: null }),
+      decideConclusion({ executor: null, proof: null, outcome: "pre-publication-failure", gate, review: null }),
+      decideConclusion({ executor: null, proof: null, outcome: "publication-unknown", gate, review: null }),
+      decideConclusion({ executor: null, proof: null, outcome: "degraded-not-posted", gate, review: null }),
+      decideConclusion({ executor: null, proof: null, outcome: "expired", gate, review: null }),
+      decideConclusion({ executor: null, proof: null, outcome: "local-error", gate, review: null }),
     ]) {
       expect(decided.summary.length).toBeLessThanOrEqual(2_000);
       expect(decided.desired).not.toBe("in_progress");
@@ -2738,7 +2744,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
 
     expect((fake.updates[0]!.params as ChecksUpdateParams).conclusion).toBe("success");
     expect(fake.updates[0]!.params.output.summary).toBe(
-      CHECK_SUMMARIES.sameHeadInheritedGateMet(SHA.slice(0, 7), "ship it", 92, GATE),
+      CHECK_SUMMARIES.sameHeadInheritedGateMet(SHA.slice(0, 7), "ship it", 92, GATE, null),
     );
     expect(row.desired).toBe("success");
     expect(row.observed).toBe("success");
@@ -2753,7 +2759,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
 
     expect((fake.updates[0]!.params as ChecksUpdateParams).conclusion).toBe("failure");
     expect(fake.updates[0]!.params.output.summary).toBe(
-      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "ship it", 70, GATE),
+      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "ship it", 70, GATE, null),
     );
     expect(row.desired).toBe("failure");
     expect(row.observed).toBe("failure");
@@ -2768,7 +2774,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
 
     expect((fake.updates[0]!.params as ChecksUpdateParams).conclusion).toBe("failure");
     expect(fake.updates[0]!.params.output.summary).toBe(
-      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "needs fixes", 95, GATE),
+      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "needs fixes", 95, GATE, null),
     );
     expect(row.desired).toBe("failure");
   });
@@ -2809,7 +2815,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
 
     expect((fake.updates[0]!.params as ChecksUpdateParams).conclusion).toBe("failure");
     expect(fake.updates[0]!.params.output.summary).toBe(
-      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "needs fixes", 40, GATE),
+      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "needs fixes", 40, GATE, null),
     );
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("publication proof unreadable");
@@ -2906,7 +2912,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
 
     expect((fake.updates[0]!.params as ChecksUpdateParams).conclusion).toBe("failure");
     expect(fake.updates[0]!.params.output.summary).toBe(
-      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "needs fixes", 40, GATE),
+      CHECK_SUMMARIES.sameHeadInheritedGateMissed(SHA.slice(0, 7), "needs fixes", 40, GATE, null),
     );
     expect(row.desired).toBe("failure");
     expect(row.observed).toBe("failure");
@@ -3784,6 +3790,7 @@ describe("budget-exhausted Check vocabulary", () => {
       changedLines: 402,
     };
     const conclusion = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "budget-exhausted",
       gate: null,
@@ -3807,6 +3814,7 @@ describe("budget-exhausted Check vocabulary", () => {
       changedLines: 402,
     };
     const conclusion = decideConclusion({
+      executor: null,
       proof: {
         publicationId: "prior",
         scope: SCOPE,
@@ -3830,6 +3838,7 @@ describe("budget-exhausted Check vocabulary", () => {
   test("a missing record is a named refusal, never a bare TypeError", () => {
     expect(() =>
       decideConclusion({
+        executor: null,
         proof: null,
         outcome: "budget-exhausted",
         gate: null,
@@ -3927,6 +3936,7 @@ describe("the Check excerpt of a recorded detail", () => {
     const longMessage = `internal error in phase review (stage runner): Error: ${"x".repeat(600)}`;
     const detail = `${longMessage} (attempt attempt-4b-0001)`;
     const decided = decideConclusion({
+      executor: null,
       proof: null,
       outcome: "pre-publication-failure",
       gate: { minScore: 80, passVerdicts: ["ship it"] },
@@ -3988,7 +3998,7 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     });
 
     expect(first.summary).toBe(
-      `${CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate)} Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
+      `${CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null)} Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
     );
     expect(first.summary).not.toBe(second.summary);
     expect(second.summary).toContain('Executed by review bot "nightly-review"');
@@ -4009,7 +4019,7 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     });
     expect(missed.desired).toBe("failure");
     expect(missed.summary).toBe(
-      `${CHECK_SUMMARIES.gateMissed(sha7, "needs fixes", 40, gate)} Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
+      `${CHECK_SUMMARIES.gateMissed(sha7, "needs fixes", 40, gate, null)} Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
     );
   });
 
@@ -4034,9 +4044,9 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     expect(noIds.summary).toContain('Executed by review bot "unknown"');
   });
 
-  test("a caller that cannot reach the proven branch passes no executor and every summary stays byte-identical", () => {
-    const bare = decideConclusion({ proof, outcome: "expired", gate, review });
-    expect(bare.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate));
+  test("a caller with no recorded executor states executor: null and every summary stays byte-identical", () => {
+    const bare = decideConclusion({ executor: null, proof, outcome: "expired", gate, review });
+    expect(bare.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null));
     expect(bare.summary).not.toContain("Executed by");
 
     // The failure and inheritance branches never print the line either: that
@@ -4094,7 +4104,7 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     });
 
     const expected =
-      `${CHECK_SUMMARIES.gateMet(sha7, 1, "ship it", 93, gate)} ` +
+      `${CHECK_SUMMARIES.gateMet(sha7, 1, "ship it", 93, gate, null)} ` +
       `Executed by review bot "infra-review"; published as GitHub App "acme-bot".`;
     const row = await rowOf(db, attempt);
     expect(row.desired).toBe("success");
@@ -4102,6 +4112,91 @@ describe("the completed review's Check names its executor (migration 0126)", () 
     expect(fake.updates).toHaveLength(1);
     expect((fake.updates[0]!.params as ChecksUpdateParams).output.summary).toBe(expected);
   });
+});
+
+describe("decideConclusion's executor key is required (§7.9 sentence contract)", () => {
+  const gate: ReviewGate = { minScore: 80, passVerdicts: ["ship it"] };
+  const met = { verdict: "ship it", scorePct: 93 };
+  const missed = { verdict: "needs fixes", scorePct: 40 };
+  const proof: PublicationProof = {
+    publicationId: crypto.randomUUID(),
+    scope: SCOPE,
+    headSha: SHA,
+    kind: "review",
+    round: 2,
+    commentId: 9001,
+    bodySha256: "d".repeat(64),
+    confirmedMs: T0,
+  };
+  const sha7 = SHA.slice(0, 7);
+  const base = "fedcba9876543210fedcba9876543210fedcba98";
+  const executor = { appId: APP_ID, appName: "acme-bot", botId: "bot-a", botName: "infra-review" };
+  const sentence = ` Executed by review bot "infra-review"; published as GitHub App "acme-bot".`;
+  const ownHead = { headSha: SHA, reviewedHeadSha: SHA };
+  const baseline = { headSha: SHA, reviewedHeadSha: base };
+
+  test("every verdict-bearing class ends with the Bot/App sentence", () => {
+    const verdictBearing: CheckConclusion[] = [
+      decideConclusion({ proof, outcome: "expired", gate, review: met, executor }),
+      decideConclusion({ proof, outcome: "expired", gate, review: missed, executor }),
+      decideConclusion({ proof: null, outcome: "skipped", gate, review: met, inherited: baseline, executor }),
+      decideConclusion({ proof: null, outcome: "skipped", gate, review: missed, inherited: baseline, executor }),
+      decideConclusion({ proof: null, outcome: "skipped", gate, review: met, inherited: ownHead, executor }),
+      decideConclusion({ proof: null, outcome: "skipped", gate, review: missed, inherited: ownHead, executor }),
+    ];
+    for (const decided of verdictBearing) {
+      expect(decided.summary.endsWith(sentence)).toBe(true);
+    }
+  });
+
+  test("executor: null is the documented omission — it compiles and drops the sentence", () => {
+    const decided = decideConclusion({ proof, outcome: "expired", gate, review: met, executor: null });
+    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 93, gate, null));
+    expect(decided.summary).not.toContain("Executed by");
+  });
+
+  test("a cause-bearing class keeps its frozen wording and omits the sentence even with a known executor", () => {
+    const failure = decideConclusion({ proof: null, outcome: "pre-publication-failure", gate, review: null, executor });
+    expect(failure.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+    const budget = decideConclusion({
+      proof: null,
+      outcome: "budget-exhausted",
+      gate: null,
+      review: null,
+      budgetExhaustion: {
+        kind: "budget-exhausted",
+        cause: "runner-deadline",
+        budgetWindow: "runner",
+        tier: "default",
+        budgetMs: 600_000,
+        seatsDispatched: 5,
+        seatsStopped: 3,
+        changedLines: 402,
+      },
+      executor,
+    });
+    expect(budget.summary).toBe(budgetExhaustedSummary({
+      kind: "budget-exhausted",
+      cause: "runner-deadline",
+      budgetWindow: "runner",
+      tier: "default",
+      budgetMs: 600_000,
+      seatsDispatched: 5,
+      seatsStopped: 3,
+      changedLines: 402,
+    }));
+    for (const decided of [failure, budget, decideConclusion({ proof: null, outcome: "skipped", gate, review: null, executor })]) {
+      expect(decided.summary).not.toContain("Executed by");
+    }
+  });
+
+  // Type-level pin, enforced by `bun run typecheck` rather than by this runner:
+  // omitting the key must not compile. If `executor` ever becomes optional the
+  // directive goes unused and the build fails.
+  const omittingExecutorMustNotCompile = (): CheckConclusion =>
+    // @ts-expect-error — `executor` is a required key; a new caller must state it.
+    decideConclusion({ proof: null, outcome: "skipped", gate: null, review: null });
+  void omittingExecutorMustNotCompile;
 });
 
 describe("begin stamps the executing Bot (migration 0126)", () => {

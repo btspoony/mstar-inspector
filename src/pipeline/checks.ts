@@ -966,8 +966,10 @@ export type CheckExecutor = {
   botName: string | null;
 };
 
-function executorLine(executor: CheckExecutor | undefined): string {
-  if (executor === undefined) return "";
+function executorLine(executor: CheckExecutor | null): string {
+  // `null` is the one documented omission: the attempt has no recorded executor
+  // row, so there is no id to name.
+  if (executor === null) return "";
   const bot = boundedText(executor.botName ?? "", executor.botId ?? "unknown");
   const app = boundedText(executor.appName ?? "", executor.appId);
   return ` Executed by review bot "${bot}"; published as GitHub App "${app}".`;
@@ -984,21 +986,21 @@ function executorLine(executor: CheckExecutor | undefined): string {
  * the point rather than an internal cause.
  */
 export const CHECK_SUMMARIES = {
-  gateMet: (sha7: string, round: number, verdict: string, score: number, gate: ReviewGate, executor?: CheckExecutor) =>
+  gateMet: (sha7: string, round: number, verdict: string, score: number, gate: ReviewGate, executor: CheckExecutor | null) =>
     `Review gate met for ${sha7} (round ${round}): verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).${executorLine(executor)}`,
-  gateMissed: (sha7: string, verdict: string, score: number, gate: ReviewGate, executor?: CheckExecutor) =>
+  gateMissed: (sha7: string, verdict: string, score: number, gate: ReviewGate, executor: CheckExecutor | null) =>
     `Review gate missed for ${sha7}: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).${executorLine(executor)}`,
   inProgress: (sha7: string) => `Review started for ${sha7} — this run reports the review of this commit.`,
   unconfirmed: "Review attempt could not be confirmed complete; publication status is unknown.",
   skipped: "No new changes since the last reviewed head; nothing to review for this head.",
-  inheritedGateMet: (head7: string, base7: string, verdict: string, score: number, gate: ReviewGate) =>
-    `No new changes at ${head7} (since ${base7}); the review gate result of ${base7} is inherited: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
-  inheritedGateMissed: (head7: string, base7: string, verdict: string, score: number, gate: ReviewGate) =>
-    `No new changes at ${head7} (since ${base7}); the review gate of ${base7} was missed: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
-  sameHeadInheritedGateMet: (sha7: string, verdict: string, score: number, gate: ReviewGate) =>
-    `No new changes since the reviewed head ${sha7}; its own gate result is inherited: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
-  sameHeadInheritedGateMissed: (sha7: string, verdict: string, score: number, gate: ReviewGate) =>
-    `No new changes since the reviewed head ${sha7}; its own gate was missed: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
+  inheritedGateMet: (head7: string, base7: string, verdict: string, score: number, gate: ReviewGate, executor: CheckExecutor | null) =>
+    `No new changes at ${head7} (since ${base7}); the review gate result of ${base7} is inherited: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).${executorLine(executor)}`,
+  inheritedGateMissed: (head7: string, base7: string, verdict: string, score: number, gate: ReviewGate, executor: CheckExecutor | null) =>
+    `No new changes at ${head7} (since ${base7}); the review gate of ${base7} was missed: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).${executorLine(executor)}`,
+  sameHeadInheritedGateMet: (sha7: string, verdict: string, score: number, gate: ReviewGate, executor: CheckExecutor | null) =>
+    `No new changes since the reviewed head ${sha7}; its own gate result is inherited: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).${executorLine(executor)}`,
+  sameHeadInheritedGateMissed: (sha7: string, verdict: string, score: number, gate: ReviewGate, executor: CheckExecutor | null) =>
+    `No new changes since the reviewed head ${sha7}; its own gate was missed: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).${executorLine(executor)}`,
   superseded: (sha7: string) =>
     `Review attempt was superseded by a newer commit; no review was published for ${sha7}.`,
   skippedByDelivery: (reason: string) =>
@@ -1167,7 +1169,13 @@ export function decideConclusion(input: {
   headSha?: string;
   budgetExhaustion?: BudgetExhaustedOutcome;
   failureDetail?: string;
-  executor?: CheckExecutor;
+  /**
+   * Required, never optional: a new caller must state which attempt it is
+   * describing. `null` is the ONE documented absence — the attempt has no
+   * recorded executor row (written before 0126; the column is nullable), so
+   * there is no id to name and the sentence is omitted.
+   */
+  executor: CheckExecutor | null;
 }): CheckConclusion {
   const { proof, outcome, gate, review, inherited } = input;
   if (outcome === "budget-exhausted") {
@@ -1213,8 +1221,8 @@ export function decideConclusion(input: {
           title: CHECK_NAME,
           summary: withSeatCoverage(
             sameHead
-              ? CHECK_SUMMARIES.sameHeadInheritedGateMet(head7, review.verdict, review.scorePct, gate)
-              : CHECK_SUMMARIES.inheritedGateMet(head7, base7, review.verdict, review.scorePct, gate),
+              ? CHECK_SUMMARIES.sameHeadInheritedGateMet(head7, review.verdict, review.scorePct, gate, input.executor)
+              : CHECK_SUMMARIES.inheritedGateMet(head7, base7, review.verdict, review.scorePct, gate, input.executor),
             seatLine,
           ),
         }
@@ -1223,8 +1231,8 @@ export function decideConclusion(input: {
           title: CHECK_NAME,
           summary: withSeatCoverage(
             sameHead
-              ? CHECK_SUMMARIES.sameHeadInheritedGateMissed(head7, review.verdict, review.scorePct, gate)
-              : CHECK_SUMMARIES.inheritedGateMissed(head7, base7, review.verdict, review.scorePct, gate),
+              ? CHECK_SUMMARIES.sameHeadInheritedGateMissed(head7, review.verdict, review.scorePct, gate, input.executor)
+              : CHECK_SUMMARIES.inheritedGateMissed(head7, base7, review.verdict, review.scorePct, gate, input.executor),
             seatLine,
           ),
         };
@@ -1807,6 +1815,8 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
               gate,
               review,
               inherited: { headSha: input.headSha, reviewedHeadSha: input.headSha },
+              // An attach-only row never ran, so it has no recorded executor.
+              executor: null,
             })
           : input.paused === true
             ?
@@ -1919,8 +1929,11 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         input.inheritedHeadSha === undefined
           ? undefined
           : { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha };
+      // `null`, not "omit": a verdict this attempt never produced (the inherited
+      // branch) has no executor of its own to name, and the required key makes
+      // that stated rather than implied.
       const executor =
-        proof === null ? undefined : await readCheckExecutor(deps.db, handle.scope, handle.executorBotId ?? null);
+        proof === null ? null : await readCheckExecutor(deps.db, handle.scope, handle.executorBotId ?? null);
       const conclusion = decideConclusion({
         proof,
         outcome: input.outcome,
@@ -1928,7 +1941,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         review,
         inherited,
         headSha: handle.headSha,
-        ...(executor === undefined ? {} : { executor }),
+        executor,
         ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
         ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
       });
@@ -1990,6 +2003,9 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
                 ? {}
                 : { inherited: { headSha: handle.headSha, reviewedHeadSha: input.inheritedHeadSha } }),
               headSha: handle.headSha,
+              // The give-up path has no proof-derived verdict of its own; the
+              // frozen fallback never carries the executor sentence.
+              executor: null,
               ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
               ...(input.failureDetail === undefined ? {} : { failureDetail: input.failureDetail }),
             });
