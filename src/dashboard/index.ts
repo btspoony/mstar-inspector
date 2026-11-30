@@ -35,14 +35,13 @@ import {
 } from "./session";
 import {
   MANIFEST_HOLD_COOKIE,
-  MANIFEST_HOLD_MAX_AGE_SEC,
   MANIFEST_STATE_COOKIE,
   MANIFEST_STATE_MAX_AGE_SEC,
+  buildHoldCookie,
   buildHoldPayload,
   buildManifest,
   buildManifestCreateUrl,
   createManifestStateValue,
-  encryptHoldValue,
   exchangeManifestCode,
   logManifestFailure,
   readHoldValue,
@@ -1246,7 +1245,14 @@ dashboardApp.get("/manifest/callback", async (c) => {
     return c.text((error as Error).message, 500);
   }
   const holdPayload = buildHoldPayload(conversion, session.login, state.appId, state.workspaceId);
-  const hold = await encryptHoldValue(holdPayload, secrets.sessionSecret);
+  const hold = await buildHoldCookie(holdPayload, secrets.sessionSecret);
+  if (hold.kind === "too_large") {
+    logManifestFailure("callback", "hold_cookie_too_large", { bytes: hold.bytes });
+    return c.html(
+      manifestErrorPage(t(locale, "manifest.error.holdCookieTooLarge"), false, locale),
+      500,
+    );
+  }
   const outcome = await commitManifestApp({
     db: dashboardD1(c.env),
     encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
@@ -1256,7 +1262,7 @@ dashboardApp.get("/manifest/callback", async (c) => {
     mode,
   });
   const parkHold = () =>
-    c.header("Set-Cookie", serializeCookie(MANIFEST_HOLD_COOKIE, hold, MANIFEST_HOLD_MAX_AGE_SEC), {
+    c.header("Set-Cookie", hold.cookie, {
       append: true,
     });
   switch (outcome.kind) {

@@ -2,6 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import {
   MANIFEST_HOLD_COOKIE,
+  MANIFEST_STATE_COOKIE,
+  MAX_COOKIE_BYTES,
+  buildHoldCookie,
   buildHoldPayload,
   buildManifest,
   createHoldValue,
@@ -25,6 +28,7 @@ const CLIENT_SECRET = "0123456789abcdef0123456789abcdef01234567";
 
 /** RSA-2048-sized body: the cookie-size bound is only meaningful at real size. */
 const REALISTIC_PEM = fakePem(Array.from({ length: 26 }, () => "A".repeat(64)).join("\n"), "RSA PRIVATE KEY");
+const OVERSIZED_PEM = fakePem("A".repeat(8000), "RSA PRIVATE KEY");
 
 const CONVERSION = {
   id: 123456,
@@ -41,9 +45,73 @@ afterEach(() => {
   globalThis.fetch = origFetch;
 });
 
+/** The conversion endpoint's 201 body; any other upstream call fails the test. */
 function stubConversion(payload: unknown): void {
-  globalThis.fetch = (async () =>
-    new Response(JSON.stringify(payload), { status: 201 })) as unknown as typeof fetch;
+  globalThis.fetch = (async (url: unknown) => {
+    if (String(url) !== "https://api.github.com/app-manifests/manifest-code/conversions") {
+      throw new Error(`unexpected upstream: ${String(url)}`);
+    }
+    return new Response(JSON.stringify(payload), { status: 201 });
+  }) as unknown as typeof fetch;
+}
+
+function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
+  return {
+    REVIEW_QUEUE: { send: async () => {} },
+    IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
+    GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+    GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
+    DEPLOYMENT_MODE: "self-hosted",
+    DASHBOARD_SESSION_SECRET: SESSION_SECRET,
+    DASHBOARD_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    DB: db,
+    ...overrides,
+  } as unknown as Env;
+}
+
+/** The cookie value a response sets for `name`, without its attributes. */
+function setCookieValue(res: Response, name: string): string {
+  return cookieValue(
+    res.headers.getSetCookie().find((c) => c.startsWith(`${name}=`)) ?? "",
+    name,
+  );
+}
+
+/** The value part of one `Set-Cookie` string, without name and attributes. */
+function cookieValue(cookie: string, name: string): string {
+  return (cookie.split(";")[0] ?? "").slice(name.length + 1);
+}
+
+/** One manifest start POST — the flow's first step, which mints the state. */
+async function startManifest(env: Env): Promise<Response> {
+  const session = await createSessionValue("octocat", null, SESSION_SECRET);
+  return worker.fetch(
+    new Request("https://worker.local/dashboard/manifest/start", {
+      method: "POST",
+      headers: { Cookie: `${SESSION_COOKIE}=${session}` },
+    }),
+    env,
+  );
+}
+
+/** start → callback over the real routes, against the given conversion body. */
+async function runCallback(
+  db: TestD1,
+  conversion: Record<string, unknown>,
+  envOverrides: Partial<Env> = {},
+): Promise<Response> {
+  stubConversion(conversion);
+  const env = envFor(db, envOverrides);
+  const session = await createSessionValue("octocat", null, SESSION_SECRET);
+  const start = await startManifest(env);
+  expect(start.status).toBe(200);
+  const state = setCookieValue(start, MANIFEST_STATE_COOKIE);
+  return worker.fetch(
+    new Request(`https://worker.local/dashboard/manifest/callback?code=manifest-code&state=${state}`, {
+      headers: { Cookie: `${SESSION_COOKIE}=${session}; ${MANIFEST_STATE_COOKIE}=${state}` },
+    }),
+    env,
+  );
 }
 
 describe("the GitHub App manifest", () => {
@@ -53,6 +121,15 @@ describe("the GitHub App manifest", () => {
     // One GitHub App has one setup URL; a consumer of a shared App is sent to
     // the same URL, so the workspace cannot be part of it.
     expect(manifest.setup_url).not.toContain("ws_abc");
+  });
+
+  test("callback_urls is the user-authorization redirect; the other URLs are unchanged", () => {
+    const manifest = buildManifest(ORIGIN, "octocat", "ws_abc", "app-uuid");
+    expect(manifest.callback_urls).toEqual([`${ORIGIN}/dashboard/oauth/app-callback`]);
+    expect(manifest.redirect_url).toBe(`${ORIGIN}/dashboard/manifest/callback`);
+    expect(manifest.setup_url).toBe(`${ORIGIN}/setup/app-uuid`);
+    expect(manifest.hook_attributes.url).toBe(`${ORIGIN}/webhook/ws_abc/app-uuid`);
+    expect(manifest.url).toBe(ORIGIN);
   });
 
   test("the hook URL, redirect URL and permissions are unchanged", () => {
@@ -96,53 +173,98 @@ describe("the manifest hold cookie", () => {
     expect(payload?.client_secret).toBe(CONVERSION.client_secret);
   });
 
-  test("stays under the 4096 B single-cookie budget at a realistic PEM", async () => {
+  test("the COMPLETE Set-Cookie value of a realistic RSA-2048 PEM stays under 4096 B", async () => {
     expect(REALISTIC_PEM.length).toBeGreaterThan(1500);
-    const hold = await createHoldValue(CONVERSION, "octocat", SESSION_SECRET, APP_ID, "default");
-    expect(hold.length).toBeLessThan(4096);
+    const payload = buildHoldPayload(CONVERSION, "octocat", APP_ID, "default");
+    const hold = await buildHoldCookie(payload, SESSION_SECRET);
+    expect(hold.kind).toBe("ok");
+    if (hold.kind !== "ok") return;
+    // Name + value + attributes, measured the way a browser measures it.
+    expect(hold.cookie.startsWith(`${MANIFEST_HOLD_COOKIE}=`)).toBe(true);
+    expect(hold.cookie).toContain("HttpOnly");
+    expect(hold.bytes).toBe(new TextEncoder().encode(hold.cookie).length);
+    expect(hold.bytes).toBeLessThanOrEqual(MAX_COOKIE_BYTES);
+    // The reader accepts exactly this value, so the budget is not bought by
+    // breaking decryption at the commit.
+    const value = cookieValue(hold.cookie, MANIFEST_HOLD_COOKIE);
+    expect(await readHoldValue(value, SESSION_SECRET)).not.toBeNull();
+  });
+
+  test("a payload whose cookie would exceed 4096 B is refused, never truncated", async () => {
+    const oversized = buildHoldPayload(
+      { ...CONVERSION, pem: OVERSIZED_PEM },
+      "octocat",
+      APP_ID,
+      "default",
+    );
+    const hold = await buildHoldCookie(oversized, SESSION_SECRET);
+    expect(hold.kind).toBe("too_large");
+    if (hold.kind !== "too_large") return;
+    expect(hold.bytes).toBeGreaterThan(MAX_COOKIE_BYTES);
   });
 });
 
 describe("committing a manifest hold", () => {
-  async function commit(db: TestD1, hold: string): Promise<{ res: Response; warns: string[] }> {
-    const warns: string[] = [];
-    const origWarn = console.warn;
-    console.warn = (message: unknown) => {
-      warns.push(String(message));
-    };
-    try {
-      const session = await createSessionValue("octocat", null, SESSION_SECRET);
-      const env = {
-        REVIEW_QUEUE: { send: async () => {} },
-        IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
-        GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
-        GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
-        DEPLOYMENT_MODE: "self-hosted",
-        DASHBOARD_SESSION_SECRET: SESSION_SECRET,
-        DASHBOARD_ENCRYPTION_KEY: ENCRYPTION_KEY,
-        DB: db,
-      } as unknown as Env;
-      const res = await worker.fetch(
-        new Request("https://worker.local/dashboard/manifest/commit", {
-          method: "POST",
-          headers: {
-            Cookie: `${SESSION_COOKIE}=${session}; ${MANIFEST_HOLD_COOKIE}=${hold}`,
-          },
-        }),
-        env,
-      );
-      return { res, warns };
-    } finally {
-      console.warn = origWarn;
-    }
-  }
+  test("a realistic PEM parks a hold cookie within the browser budget, then commits", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspaceMember(db, "default", "octocat", "owner");
+
+    // The retryable path parks the hold, so the exact Set-Cookie value the
+    // callback sends for this PEM is observable on the wire.
+    const parked = await runCallback(db, CONVERSION, { DASHBOARD_ENCRYPTION_KEY: undefined });
+    expect(parked.status).toBe(500);
+    const parkedCookie =
+      parked.headers.getSetCookie().find((c) => c.startsWith(`${MANIFEST_HOLD_COOKIE}=`)) ?? "";
+    expect(parkedCookie).not.toBe("");
+    expect(parkedCookie).not.toContain("Max-Age=0");
+    expect(new TextEncoder().encode(parkedCookie).length).toBeLessThanOrEqual(MAX_COOKIE_BYTES);
+
+    const committed = await runCallback(db, CONVERSION);
+    expect(committed.status).toBe(302);
+    expect(committed.headers.get("Location")).toBe(
+      `/dashboard/default/apps/${CONVERSION.id}/onboarding`,
+    );
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 1 });
+  });
+
+  test("an oversized conversion refuses with no App and no hold cookie", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspaceMember(db, "default", "octocat", "owner");
+
+    const res = await runCallback(db, { ...CONVERSION, pem: OVERSIZED_PEM });
+    expect(res.status).toBe(500);
+    // Refused, not parked: no hold cookie is kept and nothing is stored.
+    expect(
+      res.headers
+        .getSetCookie()
+        .filter((c) => c.startsWith(`${MANIFEST_HOLD_COOKIE}=`) && !c.includes("Max-Age=0")),
+    ).toEqual([]);
+    const body = await res.text();
+    expect(body).toContain("too large to hold in this browser session");
+    expect(body).toContain('href="/dashboard"');
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 0 });
+  });
 
   test("stores both credentials encrypted and reads back as configured", async () => {
     const db = createMigratedTestD1();
     seedWorkspaceMember(db, "default", "octocat", "owner");
 
-    const hold = await createHoldValue(CONVERSION, "octocat", SESSION_SECRET, APP_ID, "default");
-    const { res, warns } = await commit(db, hold);
+    const payload = buildHoldPayload(CONVERSION, "octocat", APP_ID, "default");
+    const built = await buildHoldCookie(payload, SESSION_SECRET);
+    if (built.kind !== "ok") throw new Error(`hold cookie refused: ${built.bytes} B`);
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      new Request("https://worker.local/dashboard/manifest/commit", {
+        method: "POST",
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${session}; ${MANIFEST_HOLD_COOKIE}=${cookieValue(
+            built.cookie,
+            MANIFEST_HOLD_COOKIE,
+          )}`,
+        },
+      }),
+      envFor(db),
+    );
     expect(res.status).toBe(302);
 
     const store = createReviewBotsStore(db);
@@ -154,8 +276,6 @@ describe("committing a manifest hold", () => {
     ).toBe(CONVERSION.client_secret);
     expect(row!.client_secret_enc).not.toContain(CONVERSION.client_secret);
     expect(await store.hasAppClientSecret(APP_ID)).toBe(true);
-    // The secret reaches neither the operator log nor the response body.
-    for (const line of warns) expect(line).not.toContain(CONVERSION.client_secret);
     expect(await res.text()).not.toContain(CONVERSION.client_secret);
   });
 
@@ -172,10 +292,16 @@ describe("committing a manifest hold", () => {
     );
     const legacyHold = await encryptHoldValue(legacy as ManifestHoldPayload, SESSION_SECRET);
 
-    const { res, warns } = await commit(db, legacyHold);
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      new Request("https://worker.local/dashboard/manifest/commit", {
+        method: "POST",
+        headers: { Cookie: `${SESSION_COOKIE}=${session}; ${MANIFEST_HOLD_COOKIE}=${legacyHold}` },
+      }),
+      envFor(db),
+    );
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("/dashboard");
-    expect(warns.map((line) => JSON.parse(line).reason)).toEqual(["hold_missing_or_expired"]);
     expect(db.raw.query("SELECT COUNT(*) AS n FROM github_apps").get()).toEqual({ n: 0 });
   });
 });

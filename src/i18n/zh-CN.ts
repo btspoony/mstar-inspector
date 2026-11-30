@@ -1207,6 +1207,8 @@ export const zhCN: Dictionary = {
       appPlanRefuses:
         "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       dbRejected: "无法存储该 App — 控制台数据库拒绝了写入。你可以重新提交。",
+      holdCookieTooLarge:
+        "GitHub 返回的 App 凭据过大，无法保存在此浏览器会话中，因此没有存储任何内容。请重新开始创建流程；若持续失败，说明该 App 的私钥异常地大。",
       dbUnbound: "控制台存储未配置 — 无法存储该 App。",
       workspaceFloorUnreadable:
         "无法连接该 App — 无法读取此工作区的默认评分下限，因此没有存储任何内容。修复该设置后再重新提交即可。",
