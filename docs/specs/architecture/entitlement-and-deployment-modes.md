@@ -188,16 +188,18 @@ module. Exactly two surfaces ask the question, and neither re-derives the rule:
   another fact). `handleReviewJob` then takes no KV claim and writes no comment
   claim, records one terminal `entitlement` failure row and sends nothing. The
   Check rides the same delivery best-effort: the attach and its settlement are
-  each caught, and neither can change the 2xx GitHub is owed. On a fresh head
-  with no prior evidence the settlement freezes the `neutral` skip intent and
-  releases the claim, and the minute reconciler performs the single remote
-  update, because the refusal lane owns no adapter and a queued run is never
-  read as concluded on the strength of the persisted intent. Unreadable
-  evidence that has no fallback path is left to the recovery lane (the delivery
-  does not assert its completion), and evidence that already exists — a
-  publication or an inherited review — decides the conclusion; a parse failure
-  of the persisted evidence is caught and may still settle the `neutral` skip
-  intent, so the persisted intent is never read as a remote conclusion.
+  each caught, and neither can change the 2xx GitHub is owed. On a fresh
+  head with no prior evidence the settlement freezes the `neutral` skip
+  intent and releases the claim, and the minute reconciler performs the
+  single remote update when the Check is attached, a usable credential is
+  available and the request succeeds — because the refusal lane owns no
+  adapter, and a queued run is never read as concluded on the strength of
+  the persisted intent. Unreadable evidence that has no fallback path is left
+  to the recovery lane (the delivery does not assert its completion), and
+  evidence that already exists — a publication or an inherited review —
+  decides the conclusion; a parse failure of the persisted evidence is caught
+  and may still settle the `neutral` skip intent, so the persisted intent is
+  never read as a remote conclusion.
 
 The gate reads the bot's scope first: only a bot the platform SHARES consults
 the plan. A workspace's own bot never does — a Free workspace keeps reviewing
