@@ -55,6 +55,7 @@ import {
   suspendCheckRecovery,
   suspensionCredentialOf,
 } from "../../src/store/review-checks";
+import { CHECK_SUMMARIES, readCheckExecutor } from "../../src/pipeline/checks";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "./helpers";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
@@ -2079,14 +2080,15 @@ describe("executor_bot_id — the Bot a Check ran under (migration 0126)", () =>
     const stale: Lease = { ...lease, epoch: lease.epoch + 1 };
 
     expect(await setCheckExecutorBot(db, id, stale, APP_ID, T0)).toBeNull();
-    expect(await getCheckOwnership(db, id, lease, T0)).toMatchObject({ executorBotId: null });
-  });
+    const ownership = await getCheckOwnership(db, id, lease, T0);
+    expect(ownership).toMatchObject({ executorBotId: null });
 
-  test("a row claimed by a pre-0126-shaped insert reads null, so a summary can fall back", async () => {
-    const db = seededDb();
-    const { attempt, lease } = await claim(db);
-    const id = attempt.identity.attemptId;
-    db.raw.prepare(`UPDATE review_checks SET executor_bot_id = NULL WHERE id = ?`).run(id);
-    expect((await getCheckOwnership(db, id, lease, T0))?.executorBotId).toBeNull();
+    // The one consumer of that NULL: the recovery lane reads the id back off the
+    // row and the summary names the Bot as "unknown" instead of failing.
+    const executor = await readCheckExecutor(db, SCOPE, ownership?.executorBotId ?? null);
+    expect(executor).toMatchObject({ appId: APP_ID, botId: null, botName: null });
+    expect(
+      CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, executor),
+    ).toContain('Executed by review bot "unknown"');
   });
 });
