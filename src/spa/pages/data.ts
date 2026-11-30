@@ -2216,11 +2216,13 @@ export type CreatedTarget = { target_id: string; repo_id: number; repo_owner: st
  * `POST /api/targets` 201 body. `duplicates` is the partial outcome the dialog
  * reports: the rows in `created` are written, the listed repositories are not.
  *
- * A refusal arrives in one of two shapes: the plan/platform rule as a bare
- * `error` token the dialog compares, or the shared-bot capability refusal as a
- * keyed body. The keyed body carries no `created` list and still parses (empty),
- * so the dialog hands it to the refusal resolver instead of treating it as an
- * unreadable answer.
+ * A refusal arrives in one of two shapes and both must survive parsing, or the
+ * dialog loses the cause and can only say "could not save":
+ * - a bare `error` token — the early plan/platform rules, answered before the
+ *   create loop, with no `created` list at all;
+ * - a keyed body — the shared-bot capability refusal — also without `created`.
+ * Any other body stays unreadable, so a malformed answer is never mistaken for
+ * a refusal the dialog can name.
  */
 export function parseTargetCreate(body: string): {
   created: CreatedTarget[];
@@ -2235,7 +2237,8 @@ export function parseTargetCreate(body: string): {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const written = Array.isArray(parsed.created) ? parsed.created : typeof parsed.key === "string" ? [] : null;
+  const structured = typeof parsed.error === "string" || typeof parsed.key === "string";
+  const written = Array.isArray(parsed.created) ? parsed.created : structured ? [] : null;
   if (written === null) return null;
   const created: CreatedTarget[] = [];
   for (const value of written) {

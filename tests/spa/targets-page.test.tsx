@@ -1323,8 +1323,20 @@ describe("target create parser", () => {
     expect(parsed?.error).toBeNull();
   });
 
-  test("a body that is neither a partial outcome nor a keyed refusal stays unreadable", () => {
-    expect(parseTargetCreate(JSON.stringify({ error: "unknown app" }))).toBeNull();
+  test("an early platform token refusal (no created list, no key) is readable and keeps its token", () => {
+    for (const token of ["platform_app_unavailable", "platform_app_not_installed", "platform_app_required"]) {
+      const parsed = parseTargetCreate(JSON.stringify({ error: token }));
+      expect(parsed, token).not.toBeNull();
+      expect(parsed?.error).toBe(token);
+      expect(parsed?.created).toEqual([]);
+      expect(parsed?.duplicates).toEqual([]);
+      expect(parsed?.refused).toEqual([]);
+    }
+  });
+
+  test("a body that is neither a partial outcome nor a structured refusal stays unreadable", () => {
+    expect(parseTargetCreate(JSON.stringify({ message: "Server prose" }))).toBeNull();
+    expect(parseTargetCreate(JSON.stringify({ created: "nope" }))).toBeNull();
     expect(parseTargetCreate("not json")).toBeNull();
   });
 });
@@ -1931,6 +1943,19 @@ describe("target creation refusal copy (I-000779)", () => {
       expect(text).not.toContain("Server prose");
     }
   });
+
+  test.each([
+    ["platform_app_unavailable", "targets.addDialog.platformUnavailable"],
+    ["platform_app_not_installed", "targets.addDialog.platformInstallRequired"],
+    ["platform_app_required", "targets.addDialog.platformFixed"],
+  ] as const)(
+    "the early %s refusal (bare token, no created list) renders its own copy, not the fallback",
+    async (token, key) => {
+      const text = await submitOnce(() => wireJson({ error: token }, 409));
+      expect(text).toContain(t("en", key));
+      expect(text).not.toContain(t("en", "common.saveFailed"));
+    },
+  );
 });
 
 describe("partial target creation (F-002/F-005)", () => {
