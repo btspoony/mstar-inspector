@@ -224,6 +224,7 @@ import {
   manifestOnboardingPage,
   manifestStartPage,
   notFoundPage,
+  noticePage,
   removedPage,
 } from "./views";
 import { clampWindow, createInsightsStore } from "./insights-store";
@@ -5360,6 +5361,11 @@ function escapeHtml(value: string): string {
 /** The intent cookie's lifetime: enough to read the page, short enough to expire. */
 const SETUP_INTENT_COOKIE = "__Host-mstar-setup-intent";
 const SETUP_INTENT_MAX_AGE_SEC = 600;
+/**
+ * Reuse floor for a GET. A form handed out with seconds left would expire while
+ * the reader is filling it in, so anything below this mints a fresh intent.
+ */
+const SETUP_INTENT_REUSE_MIN_REMAINING_SEC = 120;
 const SETUP_INTENT_KIND = "installation-setup-intent";
 
 type SetupIntentPayload = {
@@ -5489,7 +5495,11 @@ async function mintSetupIntent(
   return signValue(JSON.stringify(payload), secret);
 }
 
-/** Cookie === token, valid signature, unexpired, and naming the same login + install. */
+/**
+ * Cookie === token, valid signature, unexpired, and naming the same login +
+ * install. `minRemainingSec` lets the GET path refuse to hand out a nearly-dead
+ * form; the POST path asks only for "not expired".
+ */
 async function readSetupIntent(
   cookieValue: string | undefined,
   token: string,
@@ -5497,6 +5507,7 @@ async function readSetupIntent(
   login: string,
   installationId: number,
   nowMs = Date.now(),
+  minRemainingSec = 0,
 ): Promise<boolean> {
   if (!cookieValue) return false;
   // Same byte-compare `readBindState` uses: a length/prefix difference must not
@@ -5512,7 +5523,7 @@ async function readSetupIntent(
       payload.login === login &&
       payload.installationId === installationId &&
       typeof payload.exp === "number" &&
-      payload.exp > Math.floor(nowMs / 1000)
+      payload.exp - Math.floor(nowMs / 1000) > minRemainingSec
     );
   } catch {
     return false;
@@ -5596,7 +5607,15 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const existingIntent = getCookie(c, SETUP_INTENT_COOKIE);
   const reusableIntent =
     existingIntent !== undefined &&
-    (await readSetupIntent(existingIntent, existingIntent, secrets.sessionSecret, session.login, installationId))
+    (await readSetupIntent(
+      existingIntent,
+      existingIntent,
+      secrets.sessionSecret,
+      session.login,
+      installationId,
+      Date.now(),
+      SETUP_INTENT_REUSE_MIN_REMAINING_SEC,
+    ))
       ? existingIntent
       : null;
   const intentToken =
@@ -5664,7 +5683,15 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   // A role removed after the page rendered: the same bind-denied face its
   // siblings use, still with no write and no OAuth.
   if (chosen === undefined) {
-    return c.html(errorPage(t(locale, "common.oauth.bindDenied"), locale), 403);
+    // A valid session whose role changed: never the sign-in-failed face.
+    return c.html(
+      noticePage(
+        "settings.claimCandidateGoneTitle",
+        "settings.claimCandidateGone",
+        locale,
+      ),
+      403,
+    );
   }
 
   const binding = await apps.getInstallationBinding(app.id, installationId);

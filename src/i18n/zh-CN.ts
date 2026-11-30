@@ -1129,6 +1129,8 @@ export const zhCN: Dictionary = {
     claimConflict: "若其他工作区先认领，此次认领会被拒绝。",
     claimBoundTo: "已由 {workspace} 占用",
     claimConfirmAccount: "GitHub 账号：{account} · 安装 {id}",
+    claimCandidateGoneTitle: "无法完成认领",
+    claimCandidateGone: "该工作区已不能再认领此安装。请重新打开 setup 链接并选择其他工作区。",
     setupUrlLabel: "GitHub setup URL",
     setupUrlHint:
       "把该 App 的 GitHub 设置里的 Setup URL 填成此地址：此后无论是共享 App 还是自有 App，新安装都会自动回到本页完成认领。本 Worker 无法为早于此字段创建的 App 补写该值；已有的共享 App 仍可在「已安装」标签页的待认领列表里手动认领，已有的自有 App 没有认领操作，也不需要认领即可评审。",

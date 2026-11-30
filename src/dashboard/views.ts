@@ -588,6 +588,19 @@ export function maintenancePage(
   );
 }
 
+/**
+ * A non-sign-in notice on the auth face: a known session met a state it cannot
+ * act on (e.g. a claim whose workspace role changed). Distinct from
+ * {@link errorPage}, whose title and body are the sign-in-failed story.
+ */
+export function noticePage(
+  titleKey: Parameters<typeof t>[1],
+  messageKey: Parameters<typeof t>[1],
+  locale: Locale = "en",
+): string {
+  return authFace(t(locale, titleKey), escapeHtml(t(locale, messageKey)), locale);
+}
+
 /** OAuth failure surface: red-700 banner + what-to-do-next (DESIGN.md § State legibility). */
 export function errorPage(message: string, locale: Locale = "en"): string {
   const body = t(locale, "common.error.signInErrorBody", { message: escapeHtml(message) }).replace(

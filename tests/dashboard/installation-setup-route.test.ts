@@ -627,6 +627,56 @@ describe("GET /setup/{appId}", () => {
     expect(otherIntent).not.toBe(firstIntent);
   });
 
+  test("a nearly-dead intent is not reused: the GET mints a fresh one and sets its cookie", async () => {
+    const db = await world({ scope: "shared", second: true });
+    const session = `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}`;
+
+    // A correctly signed intent with only 60s left: too little for a form.
+    const nearlyDead = await signValue(
+      JSON.stringify({
+        kind: "installation-setup-intent",
+        nonce: "nearly-dead",
+        login: "alice",
+        installationId: INSTALLATION,
+        exp: Math.floor(Date.now() / 1000) + 60,
+      }),
+      SESSION_SECRET,
+    );
+    const res = await worker.fetch(
+      new Request(`https://worker.local${setupPath()}`, {
+        headers: { Cookie: `${session}; ${INTENT_COOKIE}=${nearlyDead}` },
+      }),
+      makeEnv(db),
+    );
+    expect(res.status).toBe(200);
+    const rendered = /name="intent" value="([^"]+)"/.exec(await res.text())?.[1] ?? "";
+    // A NEW token, and the browser is told to replace the cookie.
+    expect(rendered.length).toBeGreaterThan(0);
+    expect(rendered).not.toBe(nearlyDead);
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(true);
+
+    // A comfortably fresh intent IS reused (the companion half of the rule).
+    const fresh = await signValue(
+      JSON.stringify({
+        kind: "installation-setup-intent",
+        nonce: "fresh",
+        login: "alice",
+        installationId: INSTALLATION,
+        exp: Math.floor(Date.now() / 1000) + 300,
+      }),
+      SESSION_SECRET,
+    );
+    const reused = await worker.fetch(
+      new Request(`https://worker.local${setupPath()}`, {
+        headers: { Cookie: `${session}; ${INTENT_COOKIE}=${fresh}` },
+      }),
+      makeEnv(db),
+    );
+    expect(reused.status).toBe(200);
+    expect(/name="intent" value="([^"]+)"/.exec(await reused.text())?.[1]).toBe(fresh);
+    expect(reused.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+  });
+
   test("a stale workspace on the POST answers the bind-denied face", async () => {
     const db = await world({ scope: "shared", second: true });
     const before = written(db);
@@ -635,7 +685,13 @@ describe("GET /setup/{appId}", () => {
     db.raw.run("DELETE FROM workspace_members WHERE workspace_id = ?", [SECOND]);
     const res = await confirm(db, "alice", { ...form, workspace: SECOND });
     expect(res.status).toBe(403);
-    expect(await res.text()).toContain(t("en", "common.oauth.bindDenied"));
+    const html = await res.text();
+    // A claim-specific face: the session is valid, so the sign-in-failed story
+    // would be wrong here.
+    expect(html).toContain(t("en", "settings.claimCandidateGoneTitle"));
+    expect(html).toContain(t("en", "settings.claimCandidateGone"));
+    expect(html).not.toContain(t("en", "common.error.signInErrorTitle"));
+    expect(html).not.toContain(t("en", "common.error.signInErrorBody", { message: "" }).split("{message}")[0]!.trim());
     expect(res.headers.get("Location")).toBeNull();
     expect(written(db)).toBe(before);
   });
