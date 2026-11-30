@@ -2565,12 +2565,29 @@ describe("client credentials (migration 0130)", () => {
   const KEY_32 = btoa("c".repeat(32));
   const secretAad = (appId: string) => `github_apps.client_secret_enc:${appId}`;
 
+  /** The guarded write re-checks a live owner/admin membership, so the actor needs one. */
+  function seedManager(db: TestD1, login: string, role: "owner" | "admin" | "member" = "owner"): void {
+    db.raw
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, github_login, role, created_at, invited_by)
+         VALUES (?, ?, 'member', '2026-01-01T00:00:00.000Z', NULL)`,
+      )
+      .run(`user-${login}`, login);
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created_at)
+         VALUES (?, ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(WS, `user-${login}`, role);
+  }
+
   async function createWithCredentials(
     db: TestD1,
     id: string,
     githubAppId: number,
     secret: string,
   ): Promise<{ clientId: string; clientSecretEnc: string }> {
+    seedManager(db, "acme");
     const credentials = {
       clientId: `Iv1.${id}`,
       clientSecretEnc: await createSecretbox(KEY_32).encryptSecret(secret, secretAad(id)),
@@ -2613,6 +2630,7 @@ describe("client credentials (migration 0130)", () => {
     expect(
       await store.setAppClientCredentials(
         "app-cred",
+        WS,
         { clientId: "Iv1.other-client", clientSecretEnc: rotated },
         "acme",
       ),
@@ -2633,7 +2651,7 @@ describe("client credentials (migration 0130)", () => {
     db.raw.prepare(`UPDATE github_apps SET client_id = NULL WHERE id = 'app-cred'`).run();
 
     const enc = await createSecretbox(KEY_32).encryptSecret("filled-secret", secretAad("app-cred"));
-    expect(await store.setAppClientCredentials("app-cred", { clientId: "Iv1.filled", clientSecretEnc: enc }, "acme")).toBe(
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: "Iv1.filled", clientSecretEnc: enc }, "acme")).toBe(
       "set",
     );
     expect((await store.getAppById("app-cred"))?.client_id).toBe("Iv1.filled");
@@ -2656,7 +2674,7 @@ describe("client credentials (migration 0130)", () => {
     const unauthorized = await createSecretbox(KEY_32).encryptSecret("mallory-secret", secretAad("app-cred"));
 
     expect(
-      await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: authorized }, "ACME"),
+      await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: authorized }, "ACME"),
     ).toBe("set");
     const snapshot = await store.getAppById("app-cred");
 
@@ -2665,6 +2683,7 @@ describe("client credentials (migration 0130)", () => {
     expect(
       await store.setAppClientCredentials(
         "app-cred",
+        WS,
         { clientId: "Iv1.mallory-client", clientSecretEnc: unauthorized },
         "mallory",
       ),
@@ -2685,7 +2704,7 @@ describe("client credentials (migration 0130)", () => {
     const enc = await createSecretbox(KEY_32).encryptSecret("x", secretAad("app-gone"));
     const unauthorized = await createSecretbox(KEY_32).encryptSecret("mallory-secret", secretAad("app-gone"));
 
-    expect(await store.setAppClientCredentials("app-never", { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+    expect(await store.setAppClientCredentials("app-never", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
       "unknown_app",
     );
 
@@ -2698,6 +2717,7 @@ describe("client credentials (migration 0130)", () => {
     expect(
       await store.setAppClientCredentials(
         "app-gone",
+        WS,
         { clientId: "Iv1.mallory-client", clientSecretEnc: unauthorized },
         "acme",
       ),
@@ -2705,6 +2725,58 @@ describe("client credentials (migration 0130)", () => {
     expect(
       db.raw.prepare(`SELECT client_id, client_secret_enc, updated_at FROM github_apps WHERE id = 'app-gone'`).get(),
     ).toEqual(snapshot);
+  });
+
+  test("a manager role revoked before the write is not_manager and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6008, "first-secret");
+    const snapshot = await store.getAppById("app-cred");
+    const rotated = await createSecretbox(KEY_32).encryptSecret("late-secret", secretAad("app-cred"));
+
+    // The route checked while this viewer was an admin; the demotion lands
+    // before the guarded UPDATE, which is the window the guard exists for.
+    db.raw.prepare(`UPDATE workspace_members SET role = 'member' WHERE workspace_id = ? AND user_id = 'user-acme'`).run(WS);
+
+    expect(
+      await store.setAppClientCredentials(
+        "app-cred",
+        WS,
+        { clientId: "Iv1.late-client", clientSecretEnc: rotated },
+        "acme",
+      ),
+    ).toBe("not_manager");
+
+    const row = await store.getAppById("app-cred");
+    expect(row?.client_id).toBe(snapshot!.client_id);
+    expect(row?.client_secret_enc).toBe(snapshot!.client_secret_enc);
+    expect(row?.updated_at).toBe(snapshot!.updated_at);
+    expect(await createSecretbox(KEY_32).decryptSecret(row!.client_secret_enc!, secretAad("app-cred"))).toBe(
+      "first-secret",
+    );
+  });
+
+  test("no membership row at all is not_manager, and an admin membership is admitted", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    await createWithCredentials(db, "app-cred", 6009, "first-secret");
+    const enc = await createSecretbox(KEY_32).encryptSecret("admin-secret", secretAad("app-cred"));
+
+    db.raw.prepare(`DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = 'user-acme'`).run(WS);
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "not_manager",
+    );
+
+    seedManager(db, "acme", "admin");
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "set",
+    );
+    // The membership is per-workspace: another workspace's owner is not this one's.
+    db.raw.prepare(`INSERT OR IGNORE INTO workspaces (id, slug, name, created_at) VALUES ('ws-other', 'ws-other', 'Other', '2026-01-01T00:00:00.000Z')`).run();
+    db.raw.prepare(`UPDATE workspace_members SET workspace_id = 'ws-other' WHERE user_id = 'user-acme'`).run();
+    expect(await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme")).toBe(
+      "not_manager",
+    );
   });
 
   test("hasAppClientSecret reflects the stored state before and after a set", async () => {
@@ -2715,7 +2787,7 @@ describe("client credentials (migration 0130)", () => {
 
     expect(await store.hasAppClientSecret("app-cred")).toBe(false);
     const enc = await createSecretbox(KEY_32).encryptSecret("later", secretAad("app-cred"));
-    await store.setAppClientCredentials("app-cred", { clientId: null, clientSecretEnc: enc }, "acme");
+    await store.setAppClientCredentials("app-cred", WS, { clientId: null, clientSecretEnc: enc }, "acme");
     expect(await store.hasAppClientSecret("app-cred")).toBe(true);
     expect(await store.hasAppClientSecret("app-never")).toBe(false);
   });
