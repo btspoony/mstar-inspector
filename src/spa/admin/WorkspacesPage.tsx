@@ -144,8 +144,8 @@ function OfficialWorkspaceCard({
                 className="mt-4 flex flex-wrap items-end gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (selection === null) return;
-                  void commit(selection);
+                  if (draft === null || draft === current) return;
+                  void commit(draft);
                 }}
               >
                 <div className="flex flex-col gap-1.5">
