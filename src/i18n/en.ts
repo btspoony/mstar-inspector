@@ -38,7 +38,7 @@ export const en = {
     workspaceSwitcher: "Workspace",
     newWorkspace: "New workspace",
     newWorkspaceBlockedFreeSlot:
-      "You already belong to a free workspace — one per login. Delete it, or ask its owner to remove you, then create another.",
+      "You already belong to a free workspace — one per login. Delete it in its workspace settings (Configuration tab), which only that workspace's owner can do, or ask the owner to remove you; then create another.",
     newWorkspaceBlockedFlag: "Workspace creation is closed on this platform right now.",
   },
   common: {
@@ -691,12 +691,6 @@ export const en = {
     pendingInvites: "{count} pending invitations",
     reviewAttemptsLabel: "Review attempts this month",
     reviewAttemptsHint: "Counted, not limited.",
-    deleteWorkspace: "Delete workspace",
-    deleteWorkspaceTitle: "Delete this workspace?",
-    deleteWorkspaceBody:
-      "This cannot be undone. Members will lose access, pending invites will be cancelled, and Apps in this workspace will no longer be reviewed. A review that has already started is not cancelled.",
-    deleteWorkspaceFailed: "Could not delete the workspace — try again.",
-    deleteWorkspaceNotOwner: "Only the workspace owner can delete it.",
     inviteLabel: "Invite by GitHub login",
     invitePlaceholder: "e.g. octocat",
     inviteButton: "Invite member",
@@ -803,6 +797,21 @@ export const en = {
       "The stored default could not be read, so new Apps use the platform default. Saving a value from {min} to {max} sets this workspace's default, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
     concurrencyUnreadable:
       "The stored review concurrency could not be read, so reviews may be running one at a time. The numbers shown are a fallback. Saving a value from {min} to {max} sets this workspace's value, and retrying the read refreshes it; if the warning returns after a reload, ask your platform operator.",
+    deleteHeading: "Delete workspace",
+    deleteDescription:
+      "Deleting removes this workspace and everything in it. Only the owner can do it.",
+    deleteButton: "Delete workspace",
+    deleteDialogTitle: "Delete this workspace?",
+    deleteDialogBody:
+      "This cannot be undone. Members will lose access, pending invites will be cancelled, and Apps in this workspace will no longer be reviewed. A review that has already started is not cancelled.",
+    deleteNameLabel: "Type {name} to confirm",
+    deleteNamePlaceholder: "Workspace name",
+    deleteNameMismatch: "The name does not match this workspace.",
+    deleteNotOwner: "Only the workspace owner can delete it.",
+    deleteOfficial:
+      "This is the platform's official workspace — it holds the shared App, so it cannot be deleted. Ask a platform operator to move the designation first.",
+    deleteFailed: "Could not delete the workspace — try again.",
+    deleteOwnerOnly: "Only the workspace owner can delete this workspace.",
   },
   support: {
     heading: "Support access",

@@ -9,6 +9,7 @@ import { workspaceMembershipForRef } from "../shell";
 import { useLiveMemberships } from "../workspace-memberships";
 import { ReviewUsageCard } from "./ReviewUsageCard";
 import { WorkspaceCheckMinScoreCard, WorkspaceConcurrencyCard, WorkspaceNameCard } from "./SettingsPage";
+import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 
 type WorkspaceSettingsTab = "quota" | "configuration";
 
@@ -48,6 +49,17 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                 {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
                 <WorkspaceConcurrencyCard locale={boot.locale} />
                 <WorkspaceCheckMinScoreCard locale={boot.locale} />
+                {isOwner ? (
+                  <WorkspaceDeleteCard
+                    locale={boot.locale}
+                    role={membership.role}
+                    workspaceName={membership.name}
+                  />
+                ) : (
+                  <p className="text-sm text-muted-foreground">
+                    {t(boot.locale, "workspace.deleteOwnerOnly")}
+                  </p>
+                )}
               </>
             ) : (
               <p className="text-sm text-muted-foreground">{t(boot.locale, "workspace.settingsOwnerOnly")}</p>
