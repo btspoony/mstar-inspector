@@ -854,6 +854,7 @@ describe("installation bind across a workspace switch (QC3-F-007)", () => {
           app_github_app_id: 9401,
           app_name: "Acme Inspector",
           can_bind: true,
+          claim_mode: "repo",
         },
       ],
     });
@@ -935,6 +936,7 @@ describe("installation bind OAuth redirect across a workspace switch (QC3-F-007)
           app_github_app_id: 9401,
           app_name: "Acme Inspector",
           can_bind: true,
+          claim_mode: "repo",
         },
       ],
     });
@@ -1012,6 +1014,7 @@ describe("stale bind OAuth redirect after A→B→A (QC3-F-007)", () => {
           app_github_app_id: 9401,
           app_name: "Acme Inspector",
           can_bind: true,
+          claim_mode: "repo",
         },
       ],
     });

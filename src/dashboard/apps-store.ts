@@ -196,6 +196,14 @@ export type AppInstallationRow = {
 };
 
 /**
+ * How a pending installation would be claimed: per repository when the App
+ * holds a stored client secret (the claim route diverts to repo setup), the
+ * whole installation otherwise (legacy org-admin bind). The UI's claim copy
+ * follows this, never the App's age.
+ */
+export type ClaimMode = "repo" | "installation";
+
+/**
  * The outcome of binding one installation to a workspace. `app_unavailable` is
  * the App losing its live+shared state between the route's admission and this
  * write: the write refuses, and the route answers the same `unknown app` it
@@ -719,6 +727,20 @@ const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
                       WHERE aw.app_id = g.id AND aw.workspace_id = ?3))
           AND EXISTS (SELECT 1 FROM workspaces rws
                        WHERE rws.id = ?3 AND rws.deleted_at IS NULL)`;
+
+/**
+ * "This workspace has not claimed any repository of this installation". The
+ * repo-claim batch writes `installation_repo_claims` and never
+ * `bound_workspace_id`, so a pending read that tests the binding alone keeps
+ * offering an installation the workspace already claimed from — and that
+ * offer can only answer 409. Placeholders are the caller's, since the two
+ * pending reads number them differently.
+ */
+function notRepoClaimedSql(app: string, installation: string, workspace: string): string {
+  return `NOT EXISTS (SELECT 1 FROM installation_repo_claims rc
+                       WHERE rc.app_id = ${app} AND rc.installation_id = ${installation}
+                         AND rc.workspace_id = ${workspace})`;
+}
 
 /**
  * The claim batch's admission test over `?1` App, `?2` installation, `?3`
@@ -2173,22 +2195,31 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return row?.admitted === 1;
     },
 
+    /**
+     * The installations this App still offers `workspaceId`: live, not bound to
+     * another live workspace, and carrying no repository claim of its own — a
+     * repo claim is a claim even though `bound_workspace_id` stays NULL.
+     */
     async listPendingInstallations(
       appId: string,
       canBind: boolean,
-    ): Promise<Array<AppInstallationRow & { can_bind: boolean }>> {
+      workspaceId: string,
+    ): Promise<Array<AppInstallationRow & { can_bind: boolean; claim_mode: ClaimMode }>> {
       const res = await db
         .prepare(
-          `SELECT i.installation_id, i.account_login, i.seen_at FROM github_app_installations i
+          `SELECT i.installation_id, i.account_login, i.seen_at,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
+             FROM github_app_installations i
              JOIN github_apps g ON g.id = i.app_id
             WHERE i.app_id = ?1 AND i.removed_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM workspaces bw
                                WHERE bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL)
+              AND ${notRepoClaimedSql("i.app_id", "i.installation_id", "?2")}
               AND ${APP_BINDABLE_SQL}
             ORDER BY i.seen_at DESC, i.installation_id`,
         )
-        .bind(appId)
-        .all<AppInstallationRow>();
+        .bind(appId, workspaceId)
+        .all<AppInstallationRow & { claim_mode: ClaimMode }>();
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 
@@ -2473,27 +2504,51 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
+    /**
+     * Every pending installation across the Apps the caller can bind. `?1` is
+     * the requesting workspace: an installation it already claimed repositories
+     * from is not pending for it (the claim never writes
+     * `bound_workspace_id`), while other workspaces and unclaimed installations
+     * keep appearing.
+     */
     async listWorkspacePendingInstallationsNamed(
       canBind: boolean,
+      workspaceId: string,
     ): Promise<
       Array<
-        AppInstallationRow & { app_id: string; app_github_app_id: number; app_name: string; can_bind: boolean }
+        AppInstallationRow & {
+          app_id: string;
+          app_github_app_id: number;
+          app_name: string;
+          can_bind: boolean;
+          claim_mode: ClaimMode;
+        }
       >
     > {
       const res = await db
         .prepare(
           `SELECT i.installation_id, i.account_login, i.seen_at, i.app_id,
                   g.github_app_id AS app_github_app_id,
-                  COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS app_name
+                  COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS app_name,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
              FROM github_app_installations i
              JOIN github_apps g ON g.id = i.app_id
             WHERE i.removed_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM workspaces bw
                                WHERE bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL)
+              AND ${notRepoClaimedSql("i.app_id", "i.installation_id", "?1")}
               AND ${APP_BINDABLE_SQL}
             ORDER BY i.seen_at DESC, i.installation_id`,
         )
-        .all<AppInstallationRow & { app_id: string; app_github_app_id: number; app_name: string }>();
+        .bind(workspaceId)
+        .all<
+          AppInstallationRow & {
+            app_id: string;
+            app_github_app_id: number;
+            app_name: string;
+            claim_mode: ClaimMode;
+          }
+        >();
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 

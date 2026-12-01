@@ -209,6 +209,7 @@ describe("pending installations attach to their App's row", () => {
     app_github_app_id: 101,
     app_name: "Demo App",
     can_bind: true,
+    claim_mode: "repo" as const,
   };
 
   /** Mount the page on the installed tab with a stubbed list read. */

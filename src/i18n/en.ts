@@ -75,6 +75,7 @@ export const en = {
       notFoundTitle: "Not found",
       notFoundBody:
         "This page does not exist, or it is not available in this workspace. Back to /dashboard.",
+      operationErrorTitle: "Operation unavailable",
       signInErrorTitle: "Sign-in error",
       signInErrorBody:
         "Sign-in failed. {message} No session was created. Return to /dashboard/login to try again.",
@@ -866,6 +867,7 @@ export const en = {
     installationsLastSync: "Last sync",
     installationsState: "State (live only)",
     installationsLive: "Live",
+    claimOwnedRepos: "Repositories claimed by this workspace",
     noInstallations: "No installations yet.",
     metricKeys: "Keys",
     addToChain: "Add to chain",
@@ -1263,6 +1265,7 @@ export const en = {
       "GitHub's repository listing for installation {id} did not finish within the time this Worker allows, so nothing was claimed. Ask the organization owner to install the App on smaller groups of repositories (split the installation), then claim again from the new setup link.",
     claimResultHeading: "Repositories claimed by {workspace}",
     claimResultClaimed: "Currently claimed by {workspace}",
+    claimResultOwned: "Claimed",
     claimResultSkipped: "This attempt skipped repositories that other workspaces already claim.",
     claimResultAttemptNone:
       "This attempt claimed nothing for {workspace}: the repositories it tried are already claimed by other workspaces.",

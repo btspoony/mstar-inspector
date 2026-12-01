@@ -48,14 +48,15 @@ async function world(): Promise<TestD1> {
   return db;
 }
 
-/** Read the manager App-detail payload at `origin` as `login`. */
+/** Read the App-detail payload at `origin` as `login`, in `workspace`. */
 async function readPayload(
   db: TestD1,
   login: string,
   origin = "https://worker.local",
+  workspace = WORKSPACE,
 ): Promise<Record<string, unknown>> {
   const res = await worker.fetch(
-    new Request(`${origin}/dashboard/${WORKSPACE}/api/apps/${GITHUB_APP_ID}`, {
+    new Request(`${origin}/dashboard/${workspace}/api/apps/${GITHUB_APP_ID}`, {
       headers: {
         Accept: "application/json",
         Cookie: `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`,
@@ -262,5 +263,57 @@ describe("F-001 — the roster names a foreign claim, the walker never touches i
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+/**
+ * `workspace_claims` — the receipt a repo-level claim leaves on the App
+ * detail. A claim writes `installation_repo_claims` and never a binding, so
+ * the roster's state column cannot show it; the payload carries the reader's
+ * OWN workspace's rows, and a foreign workspace's claims never cross over.
+ */
+describe("workspace_claims — this workspace's claim receipt, never another's", () => {
+  const OTHER = "ws-claim-other";
+
+  /** `default` and `OTHER` each hold one repo claim on the App row. */
+  async function claimsWorld(): Promise<TestD1> {
+    const db = await world();
+    db.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at) VALUES (?, ?, ?, 'x', datetime('now'))",
+      )
+      .run(OTHER, OTHER, "Other");
+    const otherManager = seedWorkspaceMember(db, OTHER, "olivia", "owner");
+    seedWorkspaceMember(db, WORKSPACE, "carol", "member");
+    for (const [installationId, workspaceId, claimant, repoId, repoName] of [
+      [8801, WORKSPACE, seedWorkspaceMember(db, WORKSPACE, "alice", "owner"), 91, "api"],
+      [8802, OTHER, otherManager, 92, "web"],
+    ] as const) {
+      db.raw
+        .prepare(
+          `INSERT INTO installation_repo_claims
+             (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+           VALUES (?, ?, ?, ?, 'acme', ?, ?, datetime('now'))`,
+        )
+        .run(APP_ROW, installationId, repoId, workspaceId, repoName, claimant);
+    }
+    return db;
+  }
+
+  test("the manager's payload lists this workspace's claims and never another workspace's", async () => {
+    const body = await readPayload(await claimsWorld(), "alice");
+    expect(body.workspace_claims).toEqual([{ installation_id: 8801, repo_owner: "acme", repo_name: "api" }]);
+  });
+
+  test("a member's read-only payload carries the same receipt", async () => {
+    const body = await readPayload(await claimsWorld(), "carol");
+    expect(body.can_manage).toBe(false);
+    expect(body.workspace_claims).toEqual([{ installation_id: 8801, repo_owner: "acme", repo_name: "api" }]);
+  });
+
+  test("another workspace reads only its own rows — even on the blocked face", async () => {
+    const body = await readPayload(await claimsWorld(), "olivia", "https://worker.local", OTHER);
+    expect(body.blocked).toBe(true);
+    expect(body.workspace_claims).toEqual([{ installation_id: 8802, repo_owner: "acme", repo_name: "web" }]);
   });
 });
