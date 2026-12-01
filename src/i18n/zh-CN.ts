@@ -821,6 +821,7 @@ export const zhCN: Dictionary = {
     installationsLastSync: "最近同步",
     installationsState: "状态（仅在线）",
     installationsLive: "在线",
+    claimOwnedRepos: "本工作区已认领的仓库",
     noInstallations: "还没有安装。",
     metricKeys: "密钥",
     addToChain: "加入模型链",
@@ -1171,6 +1172,7 @@ export const zhCN: Dictionary = {
       "GitHub 未能在本 Worker 允许的时间内列出安装 {id} 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。",
     claimResultHeading: "{workspace} 已认领的仓库",
     claimResultClaimed: "当前由 {workspace} 认领",
+    claimResultOwned: "已认领",
     claimResultSkipped: "本次尝试跳过了已被其他工作区认领的仓库。",
     claimResultAttemptNone:
       "本次尝试没有为 {workspace} 认领到任何仓库：它尝试的仓库已被其他工作区认领。",

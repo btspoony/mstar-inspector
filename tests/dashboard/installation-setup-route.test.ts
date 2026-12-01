@@ -41,6 +41,20 @@ const APP_STATE_COOKIE = "__Host-mstar-app-user-state";
 const APP_CLIENT_ID = "app-setup-client-id";
 const TEST_KEY = Buffer.alloc(32, 13).toString("base64");
 
+/**
+ * The task-page shell's contract, asserted per state: the response carries the
+ * design-system sheet (the token block both themes paint from), the brand and
+ * the heading land inside one card, and the primary action is present.
+ */
+function expectTaskShell(html: string, heading: string): void {
+  expect(html).toContain("<style>");
+  expect(html).toContain('--card-bg:');
+  expect(html).toContain('class="masthead"');
+  expect(html).toContain(`>${t("en", "nav.brand")}</span>`);
+  expect(html).toContain(`<h1>${heading}</h1>`);
+  expect(html).toContain('class="task-card');
+}
+
 function makeEnv(db: TestD1): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
@@ -404,6 +418,7 @@ describe("GET /setup/{appId}", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Location")).toBeNull();
     const html = await res.text();
+    expectTaskShell(html, t("en", "settings.claimFullyClaimedTitle"));
     expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
     expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Owner workspace" }));
     expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
@@ -491,6 +506,13 @@ describe("GET /setup/{appId}", () => {
     expect(res.headers.get("Location")).toBeNull();
     expect(res.headers.get("content-type")).toContain("text/html");
     const html = await res.text();
+    // The task shell: design-system sheet, brand, heading, one primary action.
+    expectTaskShell(html, t("en", "settings.claimPendingHeading"));
+    expect(html).toContain('class="masthead"');
+    expect(html).toContain(
+      `<span class="who">${t("en", "nav.signedInAs", { name: "alice" })}</span>`,
+    );
+    expect(html).toContain('class="btn btn-sm btn-primary"');
     // One form, one candidate, the token the POST will have to echo back.
     expect([...html.matchAll(/name="workspace" value="([^"]+)"/g)].map((m) => m[1])).toEqual([OWNER]);
     expect(html).toMatch(/name="intent" value="[^"]+"/);
@@ -666,9 +688,9 @@ describe("GET /setup/{appId}", () => {
     expect(probedPage.status).toBe(200);
     const probedHtml = await probedPage.text();
     expect(probeGithub.calls).toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
-    expect(probedHtml).toContain(
-      t("en", "settings.claimConfirmAccount", { account: "acme-org", id: String(INSTALLATION) }),
-    );
+    // The facts row names the account (label + value) and the installation id.
+    expect(probedHtml).toContain(`<dt>${t("en", "settings.installationsAccount")}</dt><dd>acme-org</dd>`);
+    expect(probedHtml).toContain(`<dd class="mono">${INSTALLATION}</dd>`);
 
     // An existing row: the stored `account_login` is the source, no probe needed.
     const stored = await world({ scope: "shared" });
@@ -677,10 +699,8 @@ describe("GET /setup/{appId}", () => {
     expect(storedPage.status).toBe(200);
     const storedHtml = await storedPage.text();
     expect(storedGithub.calls).not.toContain(`https://api.github.com/app/installations/${INSTALLATION}`);
-    expect(storedHtml).toContain(
-      t("en", "settings.claimConfirmAccount", { account: "acme-org", id: String(INSTALLATION) }),
-    );
-    // The positive assertion above is the whole contract: the page names the
+    expect(storedHtml).toContain(`<dt>${t("en", "settings.installationsAccount")}</dt><dd>acme-org</dd>`);
+    // The positive assertions above are the whole contract: the page names the
     // account and the installation id. No negative scan is kept here — the
     // rendered surface cannot emit a retired timestamped line at all, so such an
     // assertion would pass for any implementation.
@@ -1272,6 +1292,11 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
     const html = await res.text();
+    // The repo face rides the same task shell, and the previewed rows carry the
+    // state the page knows: every listed repository is claimable.
+    expectTaskShell(html, t("en", "settings.claimPendingHeading"));
+    expect(html).toContain(`<dt>${t("en", "settings.installationsAccount")}</dt><dd>acme-org</dd>`);
+    expect(html).toContain(`class="pill accent">${t("en", "settings.installPending")}</span>`);
     expect(html).toContain(t("en", "settings.claimRepoListHeading"));
     expect(html).toContain(t("en", "settings.claimRepoWillClaim"));
     // The preview is an ELIGIBILITY statement, never a guarantee (F-005): the
@@ -1329,6 +1354,12 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     // Never "you administer nothing", and never a list the callback cannot honour.
     expect(html).not.toContain(t("en", "settings.claimNoAdminTitle"));
     expect(html).toContain(t("en", "settings.claimProbeNoPreview"));
+    // The no-preview story rides the shell's warn notice; the retry is the
+    // secondary action beside the workspace forms.
+    expect(html).toContain('class="task-notice warn"');
+    expect(html).toContain(
+      `class="btn btn-secondary" href="/setup/${APP}?installation_id=${INSTALLATION}">${t("en", "settings.claimProbeRetry")}</a>`,
+    );
     expect(html).not.toContain("acme/alpha");
     // The workspace form survives, so the claim can still be started.
     expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
@@ -1671,6 +1702,11 @@ describe("GET /setup/{appId}/result", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("private, no-store");
     const html = await res.text();
+    // The result face rides the same task shell, and the rows it lists are the
+    // workspace's own claims: the owned pill marks each of them.
+    expectTaskShell(html, t("en", "settings.claimResultHeading", { workspace: "Owner workspace" }));
+    expect(html).toContain(`class="pill ok">${t("en", "settings.claimResultOwned")}</span>`);
+    expect(html).toContain('class="btn btn-primary"');
     expect(html).toContain(
       t("en", "settings.claimResultHeading", { workspace: "Owner workspace" }),
     );

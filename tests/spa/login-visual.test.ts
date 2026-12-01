@@ -103,17 +103,19 @@ describe("login SSR face sync (A3 dual-track)", () => {
       ["error", errorPage("boom")],
     ];
     for (const [name, html] of faces) {
-      expect(html, name).toContain('<main class="auth">');
-      expect(html, name).toContain('class="auth-card"');
-      expect(html, name).toContain('class="auth-brand"');
+      // The shared refusal face rides the task shell: brand above a narrow
+      // centered card, the alert notice carrying the story.
+      expect(html, name).toContain('<main class="task refusal">');
+      expect(html, name).toContain('class="task-card"');
+      expect(html, name).toContain('class="brand"');
       expect(html, name).toContain(">Morning Star Inspector</span>");
-      expect(html, name).toContain('<div class="banner" role="alert">');
+      expect(html, name).toContain('<div class="task-notice danger" role="alert">');
     }
   });
 
   test("auth faces consume the card/elevation tokens, not raw hex", async () => {
     const style = await ssrStyle();
-    const authCss = style.slice(style.indexOf("main.auth {"), style.indexOf("section {"));
+    const authCss = style.slice(style.indexOf(".brand svg {"), style.indexOf(".task-card > :first-child {"));
     expect(authCss).toContain("var(--card-bg)");
     expect(authCss).toContain("var(--card-border)");
     expect(authCss).toContain("var(--card-radius)");

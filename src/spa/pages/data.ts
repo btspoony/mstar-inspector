@@ -940,6 +940,12 @@ type AppDetailViewerFacts = {
   rp_per_credit?: number;
   can_edit_chain: boolean;
   /**
+   * The repositories THIS workspace has claimed on the App — the receipt a
+   * repo-level claim leaves (claims never bind an installation, so the install
+   * block cannot show them). Optional: an older payload omits the field.
+   */
+  workspace_claims?: WorkspaceRepoClaim[];
+  /**
    * The App's OAuth client secret as the server states it: whether one is
    * stored, and whether THIS viewer may set it (the App creator who manages
    * the workspace). Optional because a payload that omits them degrades to
@@ -950,6 +956,28 @@ type AppDetailViewerFacts = {
   /** The numeric App a save targets when `app.github_app_id` is null (bot face). */
   client_secret_github_app_id?: number | null;
 };
+/**
+ * One repository THIS workspace has claimed on the App: the identity the claim
+ * result page shows, kept on the detail so a claim outlives its one-time page.
+ * `installation_id` is the installation the repository is reached through.
+ */
+export type WorkspaceRepoClaim = {
+  installation_id: number;
+  repo_owner: string;
+  repo_name: string;
+};
+function isWorkspaceRepoClaim(value: unknown): value is WorkspaceRepoClaim {
+  return (
+    isRecord(value) &&
+    typeof value.installation_id === "number" &&
+    Number.isSafeInteger(value.installation_id) &&
+    value.installation_id > 0 &&
+    typeof value.repo_owner === "string" &&
+    value.repo_owner.length > 0 &&
+    typeof value.repo_name === "string" &&
+    value.repo_name.length > 0
+  );
+}
 /** (spec §2): a non-manager gets the identity-only face (no ops stores). */
 export type SettingsReadOnlyPayload = AppDetailViewerFacts & {
   can_manage: false;
@@ -2599,6 +2627,11 @@ export function formatCredits(rp: number, rpPerCredit?: number): string {
 }
 export function parseSettings(data: unknown): SettingsPayload | null {
   if (!isRecord(data)) return null;
+  // Claim rows are filtered, never trusted: a row that cannot name its
+  // installation and repository is dropped, and a non-array is no rows at all.
+  data.workspace_claims = Array.isArray(data.workspace_claims)
+    ? data.workspace_claims.filter(isWorkspaceRepoClaim)
+    : [];
   if (!isViewerRelation(data.viewer_relation)) return null;
   if (data.rp_per_credit !== undefined && !isStoredRpPerCredit(data.rp_per_credit)) return null;
   if (!isRecord(data.app)) return null;

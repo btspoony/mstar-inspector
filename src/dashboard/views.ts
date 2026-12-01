@@ -75,6 +75,36 @@ const SSR_TOKENS = [
   "typo-button-14-line",
   "typo-button-12-size",
   "typo-button-12-weight",
+  // Task pages (the standalone operation shell: setup/claim and the shared
+  // refusal faces). Same generated table, no second set of values.
+  "surface-inset",
+  "border-subtle",
+  "border-strong",
+  "text-secondary",
+  "text-muted",
+  "tone-neutral-bg",
+  "tone-neutral-border",
+  "tone-neutral-fg",
+  "tone-accent-bg",
+  "tone-accent-border",
+  "tone-success-bg",
+  "tone-success-border",
+  "tone-success-fg",
+  "tone-warn-bg",
+  "tone-warn-border",
+  "button-secondary-bg",
+  "button-secondary-fg",
+  "button-secondary-border",
+  "button-primary-hover-bg",
+  "radius-pill",
+  "row-h-compact",
+  "typo-label-12-line",
+  "typo-label-12-tracking",
+  "typo-label-14-size",
+  "typo-label-14-weight",
+  "typo-mono-13-size",
+  "spacing-10",
+  "spacing-16",
 ] as const;
 
 type SsrToken = (typeof SSR_TOKENS)[number];
@@ -106,7 +136,7 @@ function escapeHtml(value: string): string {
 
 const STYLE = `<style>
 /* The SSR face's token block. The values are the generated semantic/component
-   layer (src/dashboard/ssr-tokens.generated.ts), so these pages paint exactly
+   layer (the checked-in ssr-tokens.generated.ts table), so these pages paint exactly
    what the SPA paints in the same theme; nothing here names a palette step.
    Dark is the console default and the deterministic fallback: the pre-paint
    bootstrap in page() applies a stored light/dark choice, which wins; unset
@@ -194,44 +224,8 @@ h1 {
 }
 main { max-width: 960px; margin: 0 auto; padding: var(--spacing-6) var(--spacing-4); }
 /* Auth-journey faces (SSR sync): the no-chrome auth surfaces
-   (denied / removed / forbidden / OAuth error) share the SPA login face's
-   centered-card language — brand wordmark echo + card on the themed canvas.
-   Values ride the semantic and component layers, so the face follows the
-   active theme exactly as the SPA login card does; the manifest flow pages
-   stay on the plain main/banner face. */
-main.auth {
-  display: grid;
-  place-items: center;
-  min-height: 100vh;
-  max-width: none;
-  padding: var(--spacing-6) var(--spacing-4);
-}
-.auth-card {
-  width: 100%;
-  max-width: 384px;
-  background: var(--card-bg);
-  color: var(--card-fg);
-  border: 1px solid var(--card-border);
-  border-radius: var(--card-radius);
-  box-shadow: var(--shadow-card);
-  padding: var(--card-padding);
-}
-.auth-brand {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  margin: 0 0 var(--spacing-4);
-  /* The SPA sidebar wordmark's face, verbatim (14/600, tight tracking). */
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.025em;
-}
-.auth-brand svg {
-  width: 24px;
-  height: 24px;
-  flex: none;
-  color: var(--tone-accent-fg);
-}
+   (denied / removed / forbidden / OAuth error) now render through the task
+   shell above (taskPage + refusal), so no centered-card block lives here. */
 section {
   background: var(--card-bg);
   color: var(--card-fg);
@@ -284,6 +278,161 @@ a.primary, button.primary {
 .id { font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
 a.cancel { color: var(--text-primary); margin-left: var(--spacing-3); }
 main > section + section { margin-top: var(--spacing-8); }
+/* Task pages — the standalone operation shell (design-system prototype
+   src/design-system/prototypes/claim-flow.html): no console chrome, one
+   centered column, one card, one primary action. */
+main.task { max-width: 880px; margin: 0 auto; padding: var(--spacing-10) var(--spacing-6) var(--spacing-16); }
+main.task.refusal { padding-top: var(--spacing-16); }
+.masthead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-3); }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  font-size: var(--typo-label-14-size);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+.brand svg { width: 24px; height: 24px; flex: none; color: var(--tone-accent-fg); }
+.masthead .who {
+  margin-left: auto;
+  font-size: var(--typo-label-12-size);
+  letter-spacing: var(--typo-label-12-tracking);
+  color: var(--text-muted);
+}
+.task-card {
+  margin-top: var(--spacing-8);
+  background: var(--card-bg);
+  color: var(--card-fg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--card-radius);
+  padding: var(--card-padding);
+}
+main.task.refusal .task-card { max-width: 384px; margin: 0 auto; box-shadow: var(--shadow-card); }
+main.task.refusal .brand { display: flex; width: fit-content; margin-bottom: var(--spacing-4); }
+.task-card > :first-child { margin-top: 0; }
+.task-card > :last-child { margin-bottom: 0; }
+.task-card h1 {
+  margin: 0 0 var(--spacing-3);
+  font-size: var(--typo-heading-24-size);
+  font-weight: var(--typo-heading-24-weight);
+  line-height: var(--typo-heading-24-line);
+  letter-spacing: var(--typo-heading-24-tracking);
+}
+.task-card h2 {
+  margin: 0 0 var(--spacing-2);
+  font-size: var(--typo-heading-16-size);
+  font-weight: var(--typo-heading-16-weight);
+  line-height: var(--typo-heading-16-line);
+}
+.task-lede { margin: 0 0 var(--spacing-4); max-width: 66ch; color: var(--text-secondary); font-size: var(--typo-copy-14-size); line-height: var(--typo-copy-14-line); }
+.task-note { margin: var(--spacing-2) 0 0; max-width: 66ch; color: var(--text-muted); font-size: var(--typo-copy-14-size); line-height: var(--typo-copy-14-line); }
+.facts {
+  margin: 0 0 var(--spacing-4);
+  padding: var(--spacing-3) var(--spacing-4);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--spacing-2) var(--spacing-4);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+}
+.facts dt {
+  font-size: var(--typo-label-12-size);
+  line-height: var(--typo-label-12-line);
+  letter-spacing: var(--typo-label-12-tracking);
+  font-weight: var(--typo-label-12-weight);
+  color: var(--text-muted);
+}
+.facts dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: var(--typo-copy-14-size);
+  line-height: var(--typo-copy-14-line);
+}
+.facts dd.mono { font-family: var(--font-mono); font-size: var(--typo-mono-13-size); font-variant-numeric: tabular-nums; }
+.task-group { margin: 0 0 var(--spacing-4); }
+.task-group > .task-lede { margin-bottom: var(--spacing-2); }
+.rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; background: var(--border-subtle); border: 1px solid var(--border-default); border-radius: var(--radius-control); overflow: hidden; }
+.rows li { display: flex; align-items: center; gap: var(--spacing-3); min-height: var(--row-h-compact); padding: 9px 12px; background: var(--surface-inset); }
+.rows .repo { flex: 0 1 auto; min-width: 76px; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); font-size: var(--typo-label-14-size); white-space: nowrap; }
+.rows .pill:first-of-type { margin-left: auto; }
+.choices li.selected { background: var(--surface-overlay); }
+.choices .pick { flex: 1; min-width: 0; font-size: var(--typo-label-14-size); font-weight: var(--typo-label-14-weight); }
+.choices form { margin: 0; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 20px;
+  padding: 0 var(--spacing-2);
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  border: 1px solid var(--tone-neutral-border);
+  background: var(--tone-neutral-bg);
+  color: var(--tone-neutral-fg);
+  font-size: var(--typo-label-12-size);
+  line-height: var(--typo-label-12-line);
+  font-weight: var(--typo-label-12-weight);
+}
+.pill.accent { border-color: var(--tone-accent-border); background: var(--tone-accent-bg); color: var(--tone-accent-fg); }
+.pill.ok { border-color: var(--tone-success-border); background: var(--tone-success-bg); color: var(--tone-success-fg); }
+.task-notice {
+  margin: var(--spacing-4) 0 0;
+  padding: var(--spacing-3) var(--spacing-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--tone-neutral-border);
+  background: var(--tone-neutral-bg);
+  color: var(--tone-neutral-fg);
+  font-size: var(--typo-copy-14-size);
+  line-height: var(--typo-copy-14-line);
+}
+.task-notice.warn { border-color: var(--tone-warn-border); background: var(--tone-warn-bg); color: var(--tone-warn-fg); }
+.task-notice.danger { border-color: var(--tone-danger-border); background: var(--tone-danger-bg); color: var(--tone-danger-fg); }
+.task-notice.success { border-color: var(--tone-success-border); background: var(--tone-success-bg); color: var(--tone-success-fg); }
+.task-notice a { color: inherit; }
+main.task.refusal .task-notice { margin-top: 0; }
+.task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-3); margin-top: var(--spacing-6); }
+.btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-1);
+  height: var(--button-height-md);
+  padding: var(--button-padding-md);
+  border: 1px solid transparent;
+  border-radius: var(--button-radius);
+  font-family: var(--font-sans);
+  font-size: var(--typo-button-14-size);
+  font-weight: var(--typo-button-14-weight);
+  line-height: var(--typo-button-14-line);
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+}
+.btn-primary { background: var(--button-primary-bg); border-color: var(--button-primary-border); color: var(--button-primary-fg); }
+.btn-primary:hover { background: var(--button-primary-hover-bg); }
+.btn-secondary { background: var(--button-secondary-bg); border-color: var(--button-secondary-border); color: var(--button-secondary-fg); }
+.btn-secondary:hover { background: var(--surface-overlay); }
+.btn-sm { height: var(--button-height-sm); padding: var(--button-padding-sm); }
+.task-link { color: var(--focus-ring); text-decoration: none; font-size: var(--typo-copy-14-size); }
+.task-link:hover { text-decoration: underline; }
+.btn:focus-visible, .task-link:focus-visible { outline: none; box-shadow: var(--focus-halo); }
+.task-meta {
+  margin: var(--spacing-6) 0 0;
+  padding-top: var(--spacing-3);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--typo-label-12-size);
+  line-height: var(--typo-label-12-line);
+  letter-spacing: var(--typo-label-12-tracking);
+  color: var(--text-muted);
+}
+.task-meta p { margin: 0; }
+@media (max-width: 639.98px) {
+  main.task { padding: var(--spacing-6) var(--spacing-4) var(--spacing-10); }
+}
 </style>`;
 
 function htmlLang(locale: Locale): string {
@@ -299,16 +448,93 @@ function wrapPhraseAsLink(text: string, phrase: string, href: string): string {
 const AUTH_MARK =
   '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"></circle><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"></path></svg>';
 
-function authFace(title: string, bannerHtml: string, locale: Locale = "en"): string {
+/** One fact in the task shell's definition list: label left, value right. */
+export type TaskFact = { label: string; value: string; mono?: boolean };
+
+/** The one notice the shell may carry. Tone carries the meaning, copy is text. */
+export type TaskNotice = { tone: "neutral" | "warn" | "danger" | "success"; text: string };
+
+export type TaskPageInput = {
+  title: string;
+  heading: string;
+  lede?: string;
+  facts?: readonly TaskFact[];
+  /** Pre-rendered HTML for the content slot: rows, choice forms. */
+  content?: string;
+  /** Pre-rendered HTML in the notice slot; callers escape every interpolated value. */
+  notice?: TaskNotice;
+  /** Pre-rendered HTML for the action slot, primary first. */
+  actions?: string;
+  /** Pre-rendered HTML for the footer note (the irreversible fact). */
+  meta?: string;
+  /** Refusal composition: brand above a narrow centered card, danger notice. */
+  refusal?: boolean;
+  /** The signed-in identity, right side of the masthead. Refusal cards omit it. */
+  who?: string;
+  locale: Locale;
+};
+
+/**
+ * The standalone operation shell (src/design-system/prototypes/claim-flow.html):
+ * no console chrome, one 880px column, one card, one primary action. Every
+ * setup/claim face and the shared refusal faces render through it, so the token
+ * <style>, the theme bootstrap and `escapeHtml` keep one home in `page()`.
+ *
+ * Text slots are escaped here; `content`, `actions` and `meta` arrive
+ * pre-rendered because the callers compose links, lists and forms.
+ */
+export function taskPage(input: TaskPageInput): string {
+  const brand = `<span class="brand">${AUTH_MARK}<span>${escapeHtml(t(input.locale, "nav.brand"))}</span></span>`;
+  const masthead = input.refusal
+    ? ""
+    : `<header class="masthead">${brand}${
+        input.who === undefined ? "" : `<span class="who">${escapeHtml(input.who)}</span>`
+      }</header>`;
+  const facts =
+    input.facts === undefined || input.facts.length === 0
+      ? ""
+      : `      <dl class="facts">
+${input.facts
+  .map(
+    (fact) =>
+      `        <dt>${escapeHtml(fact.label)}</dt><dd${fact.mono === true ? ' class="mono"' : ""}>${escapeHtml(fact.value)}</dd>`,
+  )
+  .join("\n")}
+      </dl>`;
+  const notice =
+    input.notice === undefined
+      ? ""
+      : `      <div class="task-notice ${input.notice.tone}" role="${
+          input.notice.tone === "danger" || input.notice.tone === "warn" ? "alert" : "status"
+        }">${input.notice.text}</div>`;
+  const actions =
+    input.actions === undefined
+      ? ""
+      : `      <div class="task-actions">${input.actions}</div>`;
+  const meta = input.meta === undefined ? "" : `      <div class="task-meta">${input.meta}</div>`;
+  // A refusal whose whole story is one sentence (errorPage's plain face)
+  // carries no h1 at all — heading "" omits the element.
+  const body = [
+    input.refusal ? brand : "",
+    input.heading === "" ? "" : `<h1>${escapeHtml(input.heading)}</h1>`,
+    input.lede === undefined ? "" : `      <p class="task-lede">${escapeHtml(input.lede)}</p>`,
+    facts,
+    input.content === undefined ? "" : input.content,
+    notice,
+    actions,
+    meta,
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
   return page(
-    title,
-    `<main class="auth">
-    <section class="auth-card">
-      <div class="auth-brand">${AUTH_MARK}<span>${escapeHtml(t(locale, "nav.brand"))}</span></div>
-      <div class="banner" role="alert">${bannerHtml}</div>
+    input.title,
+    `<main class="task${input.refusal === true ? " refusal" : ""}">
+${masthead}
+    <section class="task-card">
+${body}
     </section>
   </main>`,
-    locale,
+    input.locale,
   );
 }
 
@@ -532,11 +758,16 @@ export function manifestErrorPage(
  * the login is re-admitted.
  */
 export function removedPage(login: string, locale: Locale = "en"): string {
-  return authFace(
-    t(locale, "common.error.removedTitle"),
-    t(locale, "common.error.removedBody", { login: escapeHtml(login) }),
+  return taskPage({
+    title: t(locale, "common.error.removedTitle"),
+    heading: t(locale, "common.error.removedTitle"),
+    notice: {
+      tone: "danger",
+      text: escapeHtml(t(locale, "common.error.removedBody", { login: escapeHtml(login) })),
+    },
+    refusal: true,
     locale,
-  );
+  });
 }
 
 /**
@@ -550,7 +781,13 @@ export function forbiddenPage(login: string, locale: Locale = "en"): string {
     "/dashboard",
     '<a href="/dashboard">/dashboard</a>',
   );
-  return authFace(t(locale, "common.error.forbiddenTitle"), body, locale);
+  return taskPage({
+    title: t(locale, "common.error.forbiddenTitle"),
+    heading: t(locale, "common.error.forbiddenTitle"),
+    notice: { tone: "danger", text: body },
+    refusal: true,
+    locale,
+  });
 }
 
 /**
@@ -564,7 +801,13 @@ export function notFoundPage(locale: Locale = "en"): string {
     "/dashboard",
     '<a href="/dashboard">/dashboard</a>',
   );
-  return authFace(t(locale, "common.error.notFoundTitle"), body, locale);
+  return taskPage({
+    title: t(locale, "common.error.notFoundTitle"),
+    heading: t(locale, "common.error.notFoundTitle"),
+    notice: { tone: "danger", text: body },
+    refusal: true,
+    locale,
+  });
 }
 
 /**
@@ -581,11 +824,13 @@ export function maintenancePage(
   const lines = [escapeHtml(t(locale, "common.maintenance.body"))];
   if (reason !== null) lines.push(escapeHtml(t(locale, "common.maintenance.reason", { reason })));
   if (since !== null) lines.push(escapeHtml(t(locale, "common.maintenance.since", { since })));
-  return authFace(
-    t(locale, "common.maintenance.title"),
-    `<strong>${escapeHtml(t(locale, "common.maintenance.title"))}</strong><br>${lines.join("<br>")}`,
+  return taskPage({
+    title: t(locale, "common.maintenance.title"),
+    heading: t(locale, "common.maintenance.title"),
+    notice: { tone: "warn", text: lines.join("<br>") },
+    refusal: true,
     locale,
-  );
+  });
 }
 
 /**
@@ -599,14 +844,37 @@ export function noticePage(
   locale: Locale = "en",
   params: Record<string, string> = {},
 ): string {
-  return authFace(t(locale, titleKey), escapeHtml(t(locale, messageKey, params)), locale);
+  return taskPage({
+    title: t(locale, titleKey),
+    heading: t(locale, titleKey),
+    notice: { tone: "warn", text: escapeHtml(t(locale, messageKey, params)) },
+    refusal: true,
+    locale,
+  });
 }
 
-/** OAuth failure surface: red-700 banner + what-to-do-next (DESIGN.md § State legibility). */
-export function errorPage(message: string, locale: Locale = "en"): string {
-  const body = t(locale, "common.error.signInErrorBody", { message: escapeHtml(message) }).replace(
-    "/dashboard/login",
-    '<a href="/dashboard/login">/dashboard/login</a>',
-  );
-  return authFace(t(locale, "common.error.signInErrorTitle"), body, locale);
+/**
+ * OAuth failure surface: red-700 banner + what-to-do-next (DESIGN.md § State
+ * legibility). `plain` renders the message alone — the setup faces' refusal,
+ * where the caller's session is fine and the sign-in-failed story would be
+ * wrong (the prototype's "one sentence + one way back").
+ */
+export function errorPage(message: string, locale: Locale = "en", plain = false): string {
+  const body = plain
+    ? escapeHtml(message)
+    : t(locale, "common.error.signInErrorBody", { message: escapeHtml(message) }).replace(
+        "/dashboard/login",
+        '<a href="/dashboard/login">/dashboard/login</a>',
+      );
+  return taskPage({
+    title: t(locale, "common.error.signInErrorTitle"),
+    heading: plain ? "" : t(locale, "common.error.signInErrorTitle"),
+    notice: { tone: "danger", text: body },
+    actions:
+      plain === false
+        ? undefined
+        : `<a class="task-link" href="/dashboard">${escapeHtml(t(locale, "nav.apps"))}</a>`,
+    refusal: true,
+    locale,
+  });
 }

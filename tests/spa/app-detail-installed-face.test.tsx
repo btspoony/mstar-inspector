@@ -336,10 +336,13 @@ describe("installed face — manager", () => {
     expect(unbound).toContain(t("en", "settings.claimAction"));
     // AC-6: the pending row states the claim's terms, not an unexplained bind.
     expect(unbound).toContain(t("en", "settings.claimPendingHeading"));
-    expect(unbound).toContain(t("en", "settings.claimExclusive"));
+    expect(unbound).toContain(t("en", "settings.claimRepoEligibility"));
+    expect(unbound).toContain(t("en", "settings.claimRepoNote"));
     expect(unbound).toContain(t("en", "settings.claimIrreversible"));
-    expect(unbound).toContain(t("en", "settings.claimConflict"));
-    expect(t("en", "settings.claimExclusive").toLowerCase()).toContain("one workspace");
+    // Repo-level claims never take the installation, so the legacy
+    // whole-installation copy must not reach this face.
+    expect(unbound).not.toContain(t("en", "settings.claimExclusive"));
+    expect(unbound).not.toContain(t("en", "settings.claimConflict"));
     expect(t("en", "settings.claimIrreversible").toLowerCase()).toContain("cannot be undone");
     // The install hint turns on whether GitHub returned the reader, not on the
     // App's age: a configured setup URL returns an old App as well.

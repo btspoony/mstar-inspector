@@ -338,10 +338,14 @@ describe("claim copy on the pending row", () => {
     // returns a new and an old App alike.
     expect(html).toContain("When a setup URL is configured, GitHub returns you automatically");
     expect(html).toContain("if you land anywhere else, come back to this page and claim it");
-    // AC-6: the row states the claim is exclusive, next to the action itself.
-    expect(html).toContain(t("en", "settings.claimExclusive"));
+    // The row states the repo-level claim's terms next to the action itself —
+    // never the legacy whole-installation exclusivity copy, which the claim no
+    // longer honours (a claim takes repositories, not the installation).
+    expect(html).toContain(t("en", "settings.claimRepoEligibility"));
+    expect(html).toContain(t("en", "settings.claimRepoNote"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
-    expect(html).toContain(t("en", "settings.claimConflict"));
+    expect(html).not.toContain(t("en", "settings.claimExclusive"));
+    expect(html).not.toContain(t("en", "settings.claimConflict"));
     expect(bindActions(html)).toBe(1);
   });
 

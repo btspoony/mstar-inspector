@@ -945,7 +945,7 @@ describe("pending installations of a bot", () => {
     seedInstallation(db, "bot-pending", 100);
     seedInstallation(db, "bot-pending", 200, true);
 
-    const rows = await createReviewBotsStore(db).listPendingInstallations("bot-pending", true);
+    const rows = await createReviewBotsStore(db).listPendingInstallations("bot-pending", true, WS);
     expect(rows.map((row) => row.installation_id)).toEqual([100]);
   });
 
@@ -959,9 +959,9 @@ describe("pending installations of a bot", () => {
 
     const store = createReviewBotsStore(db);
     // Not shared: the bind route refuses it outright, so it has no pending row.
-    expect(await store.listPendingInstallations("bot-foreign", true)).toEqual([]);
+    expect(await store.listPendingInstallations("bot-foreign", true, WS)).toEqual([]);
     // Shared: bindable by App, and the row states bindability rather than hiding.
-    expect((await store.listPendingInstallations("bot-shared", true)).map((row) => row.installation_id)).toEqual([
+    expect((await store.listPendingInstallations("bot-shared", true, WS)).map((row) => row.installation_id)).toEqual([
       502,
     ]);
   });
@@ -972,12 +972,43 @@ describe("pending installations of a bot", () => {
     seedScopedBot(db, "bot-shared", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
     seedInstallation(db, "bot-shared", 601);
     const store = createReviewBotsStore(db);
-    expect((await store.listPendingInstallations("bot-shared", true)).map((r) => r.installation_id)).toEqual([601]);
+    expect((await store.listPendingInstallations("bot-shared", true, WS)).map((r) => r.installation_id)).toEqual([601]);
 
     // The App's ONLY association goes away: nothing is left to bind through, so
     // the row the route can no longer honour disappears here too.
     db.raw.run("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = 'ws-other'");
-    expect(await store.listPendingInstallations("bot-shared", true)).toEqual([]);
+    expect(await store.listPendingInstallations("bot-shared", true, WS)).toEqual([]);
+  });
+
+  test("a repo claim hides the installation from its claimer alone, never from another workspace", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-other");
+    seedWorkspace(db, "ws-claimer");
+    seedWorkspace(db, "ws-bystander");
+    seedScopedBot(db, "bot-claimed", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW });
+    seedInstallation(db, "bot-claimed", 710);
+    seedInstallation(db, "bot-claimed", 711);
+    // The setup flow's claim writes this row and never `bound_workspace_id`,
+    // so a binding-only pending read kept offering the installation the
+    // claiming workspace had just claimed — an offer that answers 409.
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         VALUES ('bot-claimed', 710, 71, 'ws-claimer', 'acme', 'repo-71', ?, datetime('now'))`,
+      )
+      .run(seedWorkspaceMember(db, "ws-claimer", "claimant", "owner"));
+    const store = createReviewBotsStore(db);
+    const workspacePending = async (workspaceId: string): Promise<number[]> =>
+      (await store.listWorkspacePendingInstallationsNamed(true, workspaceId)).map((row) => row.installation_id);
+    const appPending = async (workspaceId: string): Promise<number[]> =>
+      (await store.listPendingInstallations("bot-claimed", true, workspaceId)).map((row) => row.installation_id);
+
+    expect(await workspacePending("ws-claimer")).toEqual([711]);
+    expect(await appPending("ws-claimer")).toEqual([711]);
+    // No claim here: both installations stay pending, the claimed one included.
+    expect(await workspacePending("ws-bystander")).toEqual([710, 711]);
+    expect(await appPending("ws-bystander")).toEqual([710, 711]);
   });
 });
 

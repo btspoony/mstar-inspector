@@ -893,8 +893,8 @@ describe("a large installation is listed, not capped", () => {
     const html = await result.text();
     expect(html).toContain(t("en", "settings.claimResultHeading", { workspace: "Default" }));
     // The page reports the workspace's own claims; spot-check the first and last.
-    expect(html).toContain("acme-org/repo-1\n");
-    expect(html).toContain("acme-org/repo-600\n");
+    expect(html).toContain('<span class="repo">acme-org/repo-1</span>');
+    expect(html).toContain('<span class="repo">acme-org/repo-600</span>');
     expect(html).not.toContain(t("en", "settings.claimResultNone", { workspace: "Default" }));
   });
 

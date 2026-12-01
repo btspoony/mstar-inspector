@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="../../spa/styles/tokens.css" />
+<!--
+  Out-of-console flow family — the standalone operation shell (proposal).
+
+  Origin: the setup/claim faces (GET /setup/{appId}, /setup/{appId}/result) render
+  as unstyled raw HTML — setupDocument() in src/dashboard/index.ts emits no
+  stylesheet — while the rest of the console paints Signal-Cyan surfaces (owner
+  report, 2026-12-01). This page is the layout reference for restyling them.
+
+  Status: proposal. A static reference page — not built, not a shipped component.
+  Shipped faces it converges: src/dashboard/index.ts — setupConfirmPage (~5810),
+  claimResultPage (~5739), claimNoticePage (~5704), fullyClaimedNotice (~5677) —
+  plus the shared error surface errorPage() in src/dashboard/views.ts (~606).
+
+  Shape of this file:
+  1. the shell anatomy — the nine regions every member of the class gets, each
+     marked required or optional, drawn once on a specimen;
+  2. four claim-family screens on that shell: setup confirmation, claim result
+     (with the mixed yours/others variant), the notices, the refusal face.
+
+  Theme: dark is the console default (unset = dark). The light face is this same
+  document with data-theme="light" on <html>; no toggle ships in the prototype.
+
+  Copy: every product string is the shipped value from src/i18n/zh-CN.ts
+  (settings.claim*, settings.install*, common.oauth.*, nav.*, appDetail.documentPage),
+  so this reference cannot teach a label the product never renders — change one,
+  change both. Two copy facts the owner corrected here:
+  - a claim is PER REPOSITORY and bound to one workspace, so the retired
+    installation-exclusive wording (claimExclusive / claimConflict) is absent from
+    every repo-claim face; eligibility and residue are settings.claimRepoEligibility
+    + settings.claimRepoNote;
+  - "已认领" has no shipped badge string: an owned row carries the shipped
+    settings.claimBoundTo ("已由 {workspace} 占用"), a taken row carries
+    targets.addDialog.claimedElsewhere, and the result face states ownership with
+    settings.claimResultClaimed.
+
+  Illustrative only: App, installation, repository and workspace data. The anatomy
+  legend and the footnote are this page's own chrome, not product copy.
+
+  Zero-JS POST semantics stay visible: one <form method="post"> per workspace,
+  carrying the signed intent, installation id and workspace id. A GET never starts
+  OAuth, exactly like the shipped face.
+-->
+<title>此安装可被认领 — Morning Star Inspector</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--surface-page); color: var(--text-primary);
+    font-family: var(--font-sans); font-size: var(--typo-copy-14-size);
+    line-height: var(--typo-copy-14-line);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: var(--spacing-10) var(--spacing-6) var(--spacing-16); }
+
+  /* ---------- 2 · masthead ---------- */
+  .masthead {
+    display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-3);
+  }
+  .brand {
+    display: inline-flex; align-items: center; gap: var(--spacing-2);
+    font-size: var(--typo-label-14-size); font-weight: 600; letter-spacing: -0.025em;
+  }
+  .brand svg { width: 24px; height: 24px; flex: none; color: var(--tone-accent-fg); }
+  .who {
+    margin-left: auto; font-size: var(--typo-label-12-size);
+    letter-spacing: var(--typo-label-12-tracking); color: var(--text-muted);
+  }
+
+  /* ---------- 3 · card: hairline + surface step carry it; no elevation ---------- */
+  .card {
+    margin-top: var(--spacing-8);
+    background: var(--card-bg); color: var(--card-fg);
+    border: 1px solid var(--card-border); border-radius: var(--card-radius);
+    padding: var(--card-padding);
+  }
+  .card > :first-child { margin-top: 0; }
+  .card > :last-child { margin-bottom: 0; }
+  .card.flat { background: var(--surface-raised); }
+  .card.warn { border-color: var(--tone-warn-border); background: var(--tone-warn-bg); }
+  .card.warn h1, .card.warn h2 { color: var(--tone-warn-fg); }
+
+  /* ---------- 4 · heading + lede ---------- */
+  h1 {
+    margin: 0 0 var(--spacing-3);
+    font-size: var(--typo-heading-24-size); line-height: var(--typo-heading-24-line);
+    font-weight: var(--typo-heading-24-weight); letter-spacing: var(--typo-heading-24-tracking);
+  }
+  h2 {
+    margin: 0 0 var(--spacing-2);
+    font-size: var(--typo-heading-16-size); line-height: var(--typo-heading-16-line);
+    font-weight: var(--typo-heading-16-weight);
+  }
+  .lede { margin: 0 0 var(--spacing-4); max-width: 66ch; color: var(--text-secondary); }
+  .note { margin: var(--spacing-2) 0 0; max-width: 66ch; color: var(--text-muted); }
+  .note:first-child { margin-top: 0; }
+
+  /* ---------- 5 · facts ---------- */
+  dl.facts {
+    margin: 0 0 var(--spacing-4); padding: var(--spacing-3) var(--spacing-4);
+    display: grid; grid-template-columns: auto 1fr; gap: var(--spacing-2) var(--spacing-4);
+    background: var(--surface-inset); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-control);
+  }
+  dl.facts dt {
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking); font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted);
+  }
+  dl.facts dd {
+    margin: 0; text-align: right; color: var(--text-secondary);
+    font-size: var(--typo-copy-14-size); line-height: var(--typo-copy-14-line);
+  }
+  dl.facts dd.id {
+    font-family: var(--font-mono); font-size: var(--typo-mono-13-size);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- 6 · content: group + rows ---------- */
+  .group { margin: 0 0 var(--spacing-4); }
+  .group > .lede { margin-bottom: var(--spacing-2); }
+  .rows, .ws {
+    list-style: none; margin: 0; padding: 0;
+    display: flex; flex-direction: column; gap: 1px;
+    background: var(--border-subtle);
+    border: 1px solid var(--border-default); border-radius: var(--radius-control);
+    overflow: hidden;
+  }
+  .rows li, .ws li {
+    display: flex; align-items: center; gap: var(--spacing-3);
+    min-height: var(--row-h-compact); padding: 9px 12px; background: var(--surface-inset);
+  }
+  .repo {
+    flex: 0 1 auto; min-width: 76px; overflow: hidden; text-overflow: ellipsis;
+    font-family: var(--font-mono); font-size: var(--typo-label-14-size); white-space: nowrap;
+  }
+  .rows .pill:first-of-type { margin-left: auto; }
+  .ws li.selected { background: var(--surface-overlay); }
+  .ws form { margin: 0; }
+  .ws-name { flex: 1; min-width: 0; font-size: var(--typo-label-14-size); font-weight: var(--typo-label-14-weight); }
+  .radio {
+    width: 14px; height: 14px; flex: none;
+    border-radius: var(--radius-pill); border: 1.5px solid var(--border-strong);
+  }
+  .ws li.selected .radio {
+    border-color: var(--tone-accent-solid); background: var(--tone-accent-solid);
+    box-shadow: inset 0 0 0 2px var(--surface-overlay);
+  }
+
+  /* pill = the tone system at label-12 on the pill radius (no second badge set) */
+  .pill {
+    display: inline-flex; align-items: center; flex: none; height: 20px; padding: 0 var(--spacing-2);
+    border-radius: var(--radius-pill); white-space: nowrap;
+    border: 1px solid var(--tone-neutral-border); background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-fg);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    font-weight: var(--typo-label-12-weight);
+  }
+  .pill.accent {
+    border-color: var(--tone-accent-border); background: var(--tone-accent-bg); color: var(--tone-accent-fg);
+  }
+  .pill.ok {
+    border-color: var(--tone-success-border); background: var(--tone-success-bg); color: var(--tone-success-fg);
+  }
+
+  /* ---------- 7 · notice ---------- */
+  .notice {
+    margin: var(--spacing-4) 0 0; padding: var(--spacing-3) var(--spacing-4);
+    border-radius: var(--radius-control); border: 1px solid;
+    font-size: var(--typo-copy-14-size); line-height: var(--typo-copy-14-line);
+  }
+  .notice.warn {
+    border-color: var(--tone-warn-border); background: var(--tone-warn-bg); color: var(--tone-warn-fg);
+  }
+  .notice.neutral {
+    border-color: var(--tone-neutral-border); background: var(--tone-neutral-bg); color: var(--tone-neutral-fg);
+  }
+  .notice.danger {
+    border-color: var(--tone-danger-border); background: var(--tone-danger-bg); color: var(--tone-danger-fg);
+  }
+  .notice.success {
+    border-color: var(--tone-success-border); background: var(--tone-success-bg); color: var(--tone-success-fg);
+  }
+  /* a link inside a tone notice wears the tone's label, never the focus ink */
+  .notice a { color: inherit; }
+
+  /* ---------- 8 · actions ---------- */
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-3); margin-top: var(--spacing-6); }
+  .btn {
+    appearance: none; display: inline-flex; align-items: center; justify-content: center;
+    gap: var(--spacing-1); height: var(--button-height-md); padding: var(--button-padding-md);
+    border: 1px solid transparent; border-radius: var(--button-radius);
+    font-family: var(--font-sans); font-size: var(--typo-button-14-size);
+    font-weight: var(--typo-button-14-weight); line-height: var(--typo-button-14-line);
+    white-space: nowrap; cursor: pointer; text-decoration: none;
+    transition: background var(--duration-base) var(--ease-in-out),
+      border-color var(--duration-base) var(--ease-in-out);
+  }
+  .btn-primary {
+    background: var(--button-primary-bg); border-color: var(--button-primary-border);
+    color: var(--button-primary-fg);
+  }
+  .btn-primary:hover { background: var(--button-primary-hover-bg); }
+  .btn-secondary {
+    background: var(--button-secondary-bg); border-color: var(--button-secondary-border);
+    color: var(--button-secondary-fg);
+  }
+  .btn-secondary:hover { background: var(--surface-overlay); }
+  .btn-sm { height: var(--button-height-sm); padding: var(--button-padding-sm); }
+  .link { color: var(--focus-ring); text-decoration: none; font-size: var(--typo-copy-14-size); }
+  .link:hover { text-decoration: underline; }
+  .btn:focus-visible, .link:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--surface-card), 0 0 0 4px var(--focus-ring);
+  }
+
+  /* ---------- 9 · footer meta ---------- */
+  .meta {
+    margin: var(--spacing-6) 0 0; padding-top: var(--spacing-3);
+    border-top: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking); color: var(--text-muted);
+  }
+  .meta p { margin: 0; }
+
+  /* ---------- the refusal face: the same shell, compact and centered ---------- */
+  .refusal { padding-top: var(--spacing-16); }
+  .refusal .card { max-width: 384px; margin: 0 auto; box-shadow: var(--shadow-card); }
+  .refusal .brand { margin-bottom: var(--spacing-4); }
+
+  /* ---------- anatomy specimen: region outlines + numbered chips ---------- */
+  .anatomy { margin-top: var(--spacing-8); }
+  .anatomy-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: var(--spacing-8); align-items: start; }
+  @media (max-width: 899.98px) { .anatomy-grid { grid-template-columns: minmax(0, 1fr); } }
+  .anatomy-grid > * { min-width: 0; }
+  .legend li p, .legend .term { min-width: 0; overflow-wrap: anywhere; }
+  .specimen { padding: var(--spacing-6) var(--spacing-4); border-radius: var(--radius-container); background: var(--surface-shell); }
+  .specimen[data-region], .specimen [data-region] { position: relative; outline: 1px dashed var(--border-strong); outline-offset: 4px; }
+  .specimen[data-region]::after, .specimen [data-region]::after {
+    content: attr(data-region); position: absolute; top: -9px; right: -4px; z-index: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 var(--spacing-1);
+    border-radius: var(--radius-pill); border: 1px solid var(--tone-accent-border);
+    background: var(--tone-accent-bg); color: var(--tone-accent-fg);
+    font-family: var(--font-mono); font-size: var(--typo-label-12-size); font-weight: 600;
+  }
+  .specimen .card { margin-top: 0; }
+  .specimen .rows li { min-height: 30px; }
+  .legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--spacing-3); }
+  .legend li { display: grid; grid-template-columns: 18px 1fr; gap: var(--spacing-1) var(--spacing-2); }
+  .legend .n {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; border-radius: var(--radius-pill);
+    border: 1px solid var(--tone-accent-border); background: var(--tone-accent-bg);
+    color: var(--tone-accent-fg); font-family: var(--font-mono); font-size: var(--typo-label-12-size);
+    font-weight: 600;
+  }
+  .legend .term { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2);
+    font-size: var(--typo-label-14-size); font-weight: var(--typo-label-14-weight); }
+  .legend p { grid-column: 2; margin: 0; color: var(--text-muted);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line); }
+  .tag {
+    display: inline-flex; align-items: center; height: 18px; padding: 0 var(--spacing-2);
+    border-radius: var(--radius-pill); font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight); white-space: nowrap;
+  }
+  .tag.req { border: 1px solid var(--tone-accent-border); background: var(--tone-accent-bg); color: var(--tone-accent-fg); }
+  .tag.opt { border: 1px solid var(--tone-neutral-border); background: var(--tone-neutral-bg); color: var(--tone-neutral-fg); }
+
+  /* ---------- prototype chrome ---------- */
+  .section-h {
+    margin: var(--spacing-16) 0 0; padding-bottom: var(--spacing-2);
+    border-bottom: 1px solid var(--border-default);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: 0.08em; font-weight: 600; text-transform: uppercase; color: var(--text-faint);
+  }
+  .state-h {
+    margin: var(--spacing-8) 0 0; color: var(--text-faint);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+    letter-spacing: var(--typo-label-12-tracking);
+  }
+  .footnote {
+    margin-top: var(--spacing-16); padding-top: var(--spacing-3);
+    border-top: 1px solid var(--border-subtle); color: var(--text-faint);
+    font-size: var(--typo-label-12-size); line-height: var(--typo-label-12-line);
+  }
+  .footnote p { margin: 0 0 var(--spacing-2); }
+  .footnote b { color: var(--text-muted); font-weight: 600; }
+  .footnote code { font-family: var(--font-mono); color: var(--text-muted); }
+</style>
+</head>
+<body>
+<main class="wrap">
+
+  <header class="masthead">
+    <span class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"/></svg>
+      Morning Star Inspector
+    </span>
+    <span class="who">已登录：acme-admin</span>
+  </header>
+
+  <!-- ============================================================ -->
+  <!-- 1 · SHELL ANATOMY: the class contract, drawn once            -->
+  <!-- ============================================================ -->
+  <section class="anatomy" aria-labelledby="anatomy-h">
+    <p id="anatomy-h" class="section-h">外壳解剖 · 脱离控制台的单一操作页</p>
+    <p class="lede" style="margin-top: var(--spacing-3);">
+      同一类页面：没有侧边栏与导航，一列内容居中，只要求读者做一件事——认领、绑定、授权、登录、确认或被告知拒绝。下面九个区域是该类页面的完整契约。
+
+    </p>
+
+    <div class="anatomy-grid">
+      <figure class="specimen" data-region="1" style="margin: 0;">
+        <div data-region="2" style="display: flex; align-items: center; gap: var(--spacing-2); padding-bottom: var(--spacing-4);">
+          <span class="brand">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"/></svg>
+            Morning Star Inspector
+          </span>
+          <span class="who">已登录：acme-admin</span>
+        </div>
+
+        <div class="card" data-region="3">
+          <div data-region="4">
+            <h1>此安装可被认领</h1>
+            <p class="lede">此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。</p>
+          </div>
+
+          <dl class="facts" data-region="5">
+            <dt>账号</dt><dd>acme-enterprise</dd>
+            <dt>安装 ID</dt><dd class="id">51234567</dd>
+          </dl>
+
+          <div class="group" data-region="6">
+            <h2>你具有 admin 权限的仓库</h2>
+            <ul class="rows">
+              <li><span class="repo">acme-enterprise/platform-api</span><span class="pill accent">可认领</span></li>
+              <li><span class="repo">acme-enterprise/web-console</span><span class="pill">已被其他工作区占用</span></li>
+            </ul>
+          </div>
+
+          <div class="notice neutral" data-region="7">只有你具有 admin 权限的仓库会被认领；已被其他工作区认领的仓库仍归该工作区所有。</div>
+
+          <div class="actions" data-region="8">
+            <button class="btn btn-primary" type="button">认领到本工作区</button>
+            <a class="btn btn-secondary" href="#">重新检查仓库列表</a>
+            <a class="link" href="#">应用</a>
+          </div>
+
+          <div class="meta" data-region="9"><p>认领无法在此撤销——本页不提供解绑，也不提供转移。</p></div>
+        </div>
+      </figure>
+
+      <ol class="legend">
+        <li>
+          <span class="n">1</span>
+          <span class="term">页面底 <span class="tag req">必需</span></span>
+          <p>整屏背景 <code>surface-page</code>，一列居中，720–880px；页面上没有控制台外壳。</p>
+        </li>
+        <li>
+          <span class="n">2</span>
+          <span class="term">品牌页眉 <span class="tag req">必需</span></span>
+          <p>品牌图形 + 产品名；右侧只放 <code>nav.signedInAs</code>，没有导航项与操作。</p>
+        </li>
+        <li>
+          <span class="n">3</span>
+          <span class="term">卡片 <span class="tag req">必需</span></span>
+          <p><code>card-bg</code> + <code>border-default</code> + <code>radius-container</code> + 24px 内边距；细线与表面色阶承担定义，卡片不抬升（仅拒绝面这类手绘小卡带 <code>shadow-card</code>）。一次操作一张。</p>
+        </li>
+        <li>
+          <span class="n">4</span>
+          <span class="term">标题 + 引导句 <span class="tag req">必需</span></span>
+          <p>一个 <code>h1</code>（heading-24）+ 一句引导（copy-14，<code>text-secondary</code>）。标题说读者面对的是什么，引导句说这一步要做什么。</p>
+        </li>
+        <li>
+          <span class="n">5</span>
+          <span class="term">事实槽 <span class="tag opt">可选</span></span>
+          <p>定义列表：标签在左（label-12 muted），值在右；id 用等宽字体与表格数字。仅当操作指向一个具名的远端对象时出现（安装、App、工作区）；登录身份归页眉，不重复。</p>
+        </li>
+        <li>
+          <span class="n">6</span>
+          <span class="term">内容槽 <span class="tag opt">可选</span></span>
+          <p>仓库行或工作区选择；行落在 <code>surface-inset</code> 上、以细线分隔，每行最多一个 tone 药丸，三态各自成色：可认领（accent）、已被其他工作区占用（neutral）、已由本工作区占用（success）。</p>
+        </li>
+        <li>
+          <span class="n">7</span>
+          <span class="term">通知槽 <span class="tag opt">可选</span></span>
+          <p>一句话，取 neutral / warn / danger / success 的 soft 面；一次只出现一条，绝不与页脚重复。</p>
+        </li>
+        <li>
+          <span class="n">8</span>
+          <span class="term">操作槽 <span class="tag req">必需</span></span>
+          <p>一个 primary；一个 secondary 或链接；一个三级文字链接（返回控制台）。永远不出现两个 primary——多个候选各带按钮时，只有预选那个是 primary。</p>
+        </li>
+        <li>
+          <span class="n">9</span>
+          <span class="term">页脚说明 <span class="tag opt">可选</span></span>
+          <p>那条不可逆的事实，或一句帮助；<code>text-muted</code>，与操作槽分开。</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <!-- 2 · THE CLAIM FAMILY ON THAT SHELL                           -->
+  <!-- ============================================================ -->
+
+  <!-- ---- setup confirmation: the repo-claim face (screenshot case) ---- -->
+  <h2 class="section-h">认领 · 安装确认</h2>
+
+  <div class="card">
+    <h1>此安装可被认领</h1>
+    <p class="lede">此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。</p>
+
+    <dl class="facts">
+      <dt>账号</dt><dd>acme-enterprise</dd>
+      <dt>安装 ID</dt><dd class="id">51234567</dd>
+    </dl>
+
+    <div class="group">
+      <h2>你具有 admin 权限的仓库</h2>
+      <p class="lede">你具有 admin 权限的仓库具备认领资格，可认领到你选择的工作区——回调只认领 GitHub 当时仍授予你的那些仓库。</p>
+      <ul class="rows">
+        <li><span class="repo">acme-enterprise/platform-api</span><span class="pill accent">可认领</span></li>
+        <li><span class="repo">acme-enterprise/web-console</span><span class="pill accent">可认领</span></li>
+        <li><span class="repo">acme-enterprise/docs-site</span><span class="pill">已被其他工作区占用</span></li>
+        <li><span class="repo">acme-enterprise/console-docs</span><span class="pill ok">已由 晨星平台组 占用</span></li>
+      </ul>
+      <p class="note">只有你具有 admin 权限的仓库会被认领；已被其他工作区认领的仓库仍归该工作区所有。</p>
+    </div>
+
+    <ul class="ws">
+      <li class="selected" aria-current="true">
+        <span class="radio" aria-hidden="true"></span>
+        <span class="ws-name">晨星平台组</span>
+        <form method="post" action="/setup/01j9app">
+          <input type="hidden" name="installation_id" value="51234567" />
+          <input type="hidden" name="workspace" value="ws-morning" />
+          <input type="hidden" name="intent" value="signed-intent-token" />
+          <button class="btn btn-primary btn-sm" type="submit">认领到本工作区</button>
+        </form>
+      </li>
+      <li>
+        <span class="radio" aria-hidden="true"></span>
+        <span class="ws-name">平台运维组</span>
+        <form method="post" action="/setup/01j9app">
+          <input type="hidden" name="installation_id" value="51234567" />
+          <input type="hidden" name="workspace" value="ws-ops" />
+          <input type="hidden" name="intent" value="signed-intent-token" />
+          <button class="btn btn-secondary btn-sm" type="submit">认领到本工作区</button>
+        </form>
+      </li>
+      <li>
+        <span class="radio" aria-hidden="true"></span>
+        <span class="ws-name">设计系统组</span>
+        <form method="post" action="/setup/01j9app">
+          <input type="hidden" name="installation_id" value="51234567" />
+          <input type="hidden" name="workspace" value="ws-design" />
+          <input type="hidden" name="intent" value="signed-intent-token" />
+          <button class="btn btn-secondary btn-sm" type="submit">认领到本工作区</button>
+        </form>
+      </li>
+    </ul>
+
+    <div class="meta">
+      <p>认领无法在此撤销——本页不提供解绑，也不提供转移。</p>
+    </div>
+  </div>
+
+  <!-- the no-preview body: the listing/probe did not finish in budget -->
+  <p class="state-h">同一确认页 · 未能在预算内列出仓库</p>
+  <div class="card flat">
+    <div class="notice warn" style="margin-top: 0;">
+      GitHub 未能在本页允许的时间内列完此安装的仓库，因此此处不显示仓库列表。提交后仍只会认领你具有 admin 权限的仓库，由回调决定结果。
+    </div>
+    <div class="actions">
+      <a class="btn btn-secondary" href="#">重新检查仓库列表</a>
+      <a class="link" href="#">应用</a>
+    </div>
+  </div>
+
+  <!-- ---- claim result ---- -->
+  <h2 class="section-h">认领 · 结果</h2>
+
+  <div class="card">
+    <h1>晨星平台组 已认领的仓库</h1>
+    <p class="lede">当前由 晨星平台组 认领</p>
+
+    <div class="group">
+      <ul class="rows">
+        <li><span class="repo">acme-enterprise/platform-api</span></li>
+        <li><span class="repo">acme-enterprise/web-console</span></li>
+        <li><span class="repo">acme-enterprise/design-tokens</span></li>
+      </ul>
+      <p class="note">本次尝试跳过了已被其他工作区认领的仓库。</p>
+    </div>
+
+    <div class="actions">
+      <a class="btn btn-primary" href="#">应用</a>
+    </div>
+  </div>
+
+  <!-- revisit variant: this workspace owns some rows; the rest sit with others -->
+  <p class="state-h">结果变体 · 本工作区持有部分仓库，其余仍在别的工作区</p>
+  <div class="card flat">
+    <h1>晨星平台组 已认领的仓库</h1>
+    <p class="lede">当前由 晨星平台组 认领</p>
+    <div class="group">
+      <ul class="rows">
+        <li><span class="repo">acme-enterprise/platform-api</span><span class="pill ok">已由 晨星平台组 占用</span></li>
+        <li><span class="repo">acme-enterprise/web-console</span><span class="pill ok">已由 晨星平台组 占用</span></li>
+      </ul>
+    </div>
+    <div class="group">
+      <p class="note" style="margin-top: 0;">本次尝试跳过了已被其他工作区认领的仓库。</p>
+      <ul class="rows" style="margin-top: var(--spacing-2);">
+        <li><span class="repo">acme-enterprise/design-tokens</span><span class="pill">已被其他工作区占用</span></li>
+        <li><span class="repo">acme-enterprise/docs-site</span><span class="pill">已被其他工作区占用</span></li>
+      </ul>
+    </div>
+    <div class="actions">
+      <a class="btn btn-secondary" href="#">应用</a>
+    </div>
+  </div>
+
+  <!-- empty verdict: nothing landed for this workspace -->
+  <p class="state-h">结果变体 · 本次尝试没有认领到任何仓库</p>
+  <div class="card flat">
+    <h1>晨星平台组 已认领的仓库</h1>
+    <p class="lede">本次尝试没有为 晨星平台组 认领到任何仓库：它尝试的仓库已被其他工作区认领。</p>
+    <div class="actions">
+      <a class="btn btn-secondary" href="#">应用</a>
+    </div>
+  </div>
+
+  <!-- ---- notices ---- -->
+  <h2 class="section-h">通知 · 拒绝与无事可做</h2>
+
+  <div class="card">
+    <h1>此安装已被认领</h1>
+    <p class="lede">此安装已整体归属 晨星平台组。其仓库都属于该工作区，此处没有可认领的内容。</p>
+    <div class="actions">
+      <a class="btn btn-secondary" href="#">应用</a>
+    </div>
+  </div>
+
+  <div class="card warn">
+    <h1>此安装已被认领</h1>
+    <p class="lede">此安装已被其他工作区整体认领，其仓库不可在此认领。</p>
+  </div>
+
+  <div class="card warn">
+    <h1>没有可认领的仓库</h1>
+    <p class="lede">此安装属于 GitHub 账号 acme-enterprise，但你不是其中任何仓库的管理员。认领需要至少一个仓库的 admin 权限，因此未写入任何认领。</p>
+  </div>
+
+  <div class="card warn">
+    <h1>尚未配置仓库级认领</h1>
+    <p class="lede">此 App 已保存 OAuth client secret，但还没有 client id，因此无法开始仓库级认领。请由 App 的创建者重新保存一次 client secret，以同时写入 client id，之后 setup 链接即可恢复正常。</p>
+  </div>
+
+  <div class="card warn">
+    <h1>此安装过大，无法在此认领</h1>
+    <p class="lede">GitHub 未能在本 Worker 允许的时间内列出安装 51234567 的仓库，因此没有写入任何认领。请让该组织 owner 把 App 安装到更小的仓库分组（拆分安装），再从新的 setup 链接重新认领。</p>
+  </div>
+
+  <div class="card warn">
+    <h1>无法完成认领</h1>
+    <p class="lede">该工作区已不能再认领此安装。请重新打开 setup 链接并选择其他工作区。</p>
+  </div>
+
+  <!-- ---- the shared refusal face ---- -->
+  <h2 class="section-h">拒绝 · 共用错误面</h2>
+
+  <p class="state-h">403 · forbiddenPage（common.error.forbiddenTitle / forbiddenBody）</p>
+  <div class="refusal" style="padding-top: 0;">
+    <div class="card">
+      <span class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"/></svg>
+        Morning Star Inspector
+      </span>
+      <h1 style="margin-top: var(--spacing-4);">禁止访问</h1>
+      <div class="notice danger" style="margin-top: 0;">
+        此页面仅限控制台管理员访问。你当前以 acme-admin 登录 — 返回 <a href="#">/dashboard</a>。
+      </div>
+    </div>
+  </div>
+
+  <p class="state-h">403 · 账号管理员拒绝，并带上唯一的解锁方式（claimNoticePage + claimCreatorSetupPending）</p>
+  <div class="refusal" style="padding-top: 0;">
+    <div class="card">
+      <span class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"/></svg>
+        Morning Star Inspector
+      </span>
+      <h1 style="margin-top: var(--spacing-4);">禁止访问</h1>
+      <div class="notice danger" style="margin-top: 0;">
+        该安装属于 GitHub 账号 acme-enterprise。请使用能够管理该安装的账号登录，然后重新认领。
+      </div>
+      <div class="meta">
+        <p>需由 App 的创建者先保存其 OAuth client secret，才能进行仓库级认领；在此之前，此安装只能由账号管理员整体认领。</p>
+      </div>
+    </div>
+  </div>
+
+  <p class="state-h">错误 · 共用错误面（common.oauth.bindUnavailable）：一句话 + 一个返回</p>
+  <div class="refusal" style="padding-top: 0;">
+    <div class="card">
+      <span class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"/></svg>
+        Morning Star Inspector
+      </span>
+      <div class="notice danger" style="margin-top: var(--spacing-4);">
+        无法通过 GitHub 验证该安装。请重新加载应用页面后重试。
+      </div>
+      <div class="actions">
+        <a class="link" href="#">应用</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="footnote">
+    <p><b>原型说明</b>：内容列 880px；一个操作一张卡，标题在卡内（与 shipped 的 section&gt;h2 同构）；同一页的第二种正文收在卡下安静的变体卡里，不另起标题。</p>
+    <p><b>认领模型</b>：认领按仓库、绑定到工作区，不是整台安装归某个工作区独占。仓库行三态：<code>installPending</code>（可认领，accent 药丸）、<code>targets.addDialog.claimedElsewhere</code>（已被其他工作区占用，neutral 药丸）、<code>claimBoundTo</code>（已由本工作区占用，success 药丸）。结果页不重复药丸，改用 <code>claimResultClaimed</code> 整句说「当前由 … 认领」——i18n 没有独立的「已认领」徽标文案，故不造。</p>
+    <p><b>已删文案</b>：<code>claimExclusive</code> / <code>claimConflict</code> 属于旧的「整台安装独占」模型，认领面上不再出现；不可逆事实只保留 <code>claimIrreversible</code>，且只放在本页确实不提供解绑的位置（页脚说明）。</p>
+    <p><b>并发提交</b>：每个工作区一个 <code>&lt;form method="post"&gt;</code>（hidden 字段：installation_id / workspace / intent）。同一时刻只有选中的候选是 primary，其余为 secondary，因此永不出现两个 primary；GET 从不启动 OAuth。</p>
+    <p><b>不在本页的旧面</b>：shipped 的 <code>setupConfirmPage</code> 还有 <code>repoFace: false</code> 分支——没有存 client secret 的 App 仍按整台安装认领，那份文案（<code>claimExclusive</code> / <code>claimConflict</code>）在那里仍然成立。本原型只画按仓库认领的家族；改造时该分支单独处理，不要用这里的行级模型去套它。</p>
+    <p><b>信息边界</b>：shipped 结果页只列本工作区的仓库，其他工作区仅以 <code>claimResultSkipped</code> 一句带过、不点名。混排变体画的是两种行级状态的并置证明，他人仓库名不来自产品载荷。</p>
+    <p><b>主题</b>：默认 dark（未设置即 dark 的控制台约定）；light 面为同一文档把 <code>&lt;html&gt;</code> 改成 <code>data-theme="light"</code>，本页不带切换器。</p>
+    <p><b>错误面的偏离</b>：shipped 的 <code>errorPage()</code> 把这句话再包进 <code>common.error.signInErrorBody</code>（「登录失败。{message} 未创建会话。请返回 /dashboard/login 重试。」），于是一段话里出现两句和两个返回目标。按「一句话 + 一个返回」的契约，这里只画 <code>common.oauth.bindUnavailable</code> 本身加一个返回控制台的链接；改造时把 <code>errorPage()</code> 的包裹句一并去掉。</p>
+  </div>
+
+</main>
+</body>
+</html>

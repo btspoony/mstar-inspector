@@ -2,13 +2,14 @@
  * QC F2-3 / F2-4: the Apps LIST route binds only the parameters its statement
  * uses, and offers a bind only where the bind route would accept one.
  *
- * F2-3 — the pending-installations statement has no placeholders (it is not
- * parameterised by workspace: a shared App belongs to its owner, not to the
- * reader). A leftover `.bind(workspaceId)` made D1 reject the whole list with
- * "wrong number of parameter bindings", so the Apps page 500ed. The regression
- * case drives the REAL route against a migrated fixture and asserts both the
- * 200 and the bounded parameter count; the test D1 double now enforces the
- * parameter count the way D1 does, so the old shape fails loudly here.
+ * F2-3 — the pending-installations statement binds exactly what it uses.
+ * Once it gained the requesting workspace (a repo claim hides an installation
+ * from its claimer even though `bound_workspace_id` stays NULL), a surplus or
+ * missing bind makes D1 reject the whole list with "wrong number of parameter
+ * bindings" and the Apps page 500s. The regression case drives the REAL route
+ * against a migrated fixture and asserts both the 200 and the parameter count;
+ * the test D1 double enforces the count the way D1 does, so a drifting shape
+ * fails loudly here.
  *
  * F2-4 — `can_bind` is the route's predicate, not a narrower one. The route
  * needs a live SHARED App with at least one live associated workspace; a list
@@ -107,6 +108,27 @@ describe("F2-3 — the Apps list answers 200 and binds only what its SQL uses", 
     // statement's bind matches — including the named pending statement, which
     // has NO placeholder. D1 rejects a surplus parameter; bun:sqlite does not.
     expect(db.boundValueCounts!.length).toBeGreaterThan(before);
+  });
+
+  test("a repo claim by this workspace removes the installation from its pending rows", async () => {
+    const db = await world();
+    db.raw
+      .prepare(
+        `INSERT INTO installation_repo_claims
+           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+         SELECT ?, 9901, 91, ?, 'acme-org', 'repo-91', id, datetime('now') FROM users WHERE github_login = 'alice'`,
+      )
+      .run(SHARED_APP, CALLER_WS);
+
+    // The setup flow's claim wrote only the claims table: the App still offers
+    // the installation to another workspace, and this one no longer sees it.
+    const parsed = parseApps(await (await list(db, "alice")).json()) as AppsPayload;
+    expect(parsed.pending_installations ?? []).toEqual([]);
+    expect(
+      (await createReviewBotsStore(db).listPendingInstallations(SHARED_APP, true, OWNER_WS)).map(
+        (row) => row.installation_id,
+      ),
+    ).toEqual([9901]);
   });
 
   test("an empty workspace still answers 200 with no pending rows", async () => {

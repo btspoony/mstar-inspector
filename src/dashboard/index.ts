@@ -229,6 +229,8 @@ import {
   notFoundPage,
   noticePage,
   removedPage,
+  taskPage,
+  type TaskNotice,
 } from "./views";
 import { clampWindow, createInsightsStore } from "./insights-store";
 import {
@@ -2406,6 +2408,7 @@ const appListRoute = async (c: DashboardContext) => {
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
       canManageApp(gate.scope),
+      gate.scope.workspaceId,
     ),
   });
 };
@@ -2744,6 +2747,16 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
     const viewerRelation = relation.relation;
     const chainCapability = chainCapabilityOf(member.scope, relation.installed);
     const creator = owned;
+    // The claim table's rows for THIS workspace: a claim leaves no binding, so
+    // this list is the only receipt the App detail can show for it. Another
+    // workspace's rows are filtered out here, at the one place they are read.
+    const workspaceClaims = (await store.listRepoClaimsByApp(appRow.id))
+      .filter((claim) => claim.workspaceId === member.scope.workspaceId)
+      .map((claim) => ({
+        installation_id: claim.installationId,
+        repo_owner: claim.repoOwner,
+        repo_name: claim.repoName,
+      }));
     if (!manages) {
       return c.json({
         can_manage: false,
@@ -2756,6 +2769,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
         installations: await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId),
+        workspace_claims: workspaceClaims,
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
         app: {
           github_app_id: appRow.github_app_id,
@@ -2833,6 +2847,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         installation: binding,
         claim_setup_url: claimSetupUrl,
         installations: await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId),
+        workspace_claims: workspaceClaims,
         chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
       });
     }
@@ -2928,7 +2943,11 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       claim_setup_url: claimSetupUrl,
       pending_installations:
         appRow.scope === "shared"
-          ? await store.listPendingInstallations(appRow.id, canManageApp(member.scope))
+          ? await store.listPendingInstallations(
+              appRow.id,
+              canManageApp(member.scope),
+              member.scope.workspaceId,
+            )
           : [],
       chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
       blocked: false,
@@ -2937,6 +2956,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       can_configure_bot: canWriteBotScope(appRow, member.scope),
       ...sections,
       installations,
+      workspace_claims: workspaceClaims,
     });
   } catch (err) {
     logSettingsFailure("api_render", appRow.id, err);
@@ -5641,31 +5661,22 @@ type SetupIntentPayload = {
   exp: number;
 };
 
-/**
- * The setup faces' document skeleton. Plain semantic HTML and a local
- * document, because `views.ts` is outside this task's files.
- */
-function setupDocument(title: string, inner: string, locale: Locale): string {
-  return `<!doctype html>
-<html lang="${locale === "zh_CN" ? "zh-CN" : "en"}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
-</head>
-<body>
-<main>
-  <section>
-${inner}
-  </section>
-</main>
-</body>
-</html>`;
-}
-
-/** One `owner/name` per line, or nothing: an empty list is the caller's story. */
-function repositoryListHtml(repository: string): string {
-  return repository === "" ? "" : `<ul>\n        ${repository}\n    </ul>`;
+/** The claim faces' repository row: the mono owner/name plus the known state. */
+function repositoryRows(
+  repositories: ReadonlyArray<{ owner: string; name: string }>,
+  pill: { label: string; tone: "accent" | "ok" } | null,
+): string {
+  return `      <ul class="rows">
+${repositories
+  .map(
+    (repo) =>
+      `        <li><span class="repo">${escapeHtml(`${repo.owner}/${repo.name}`)}</span>${
+        pill === null ? "" : ` <span class="pill ${pill.tone}">${escapeHtml(pill.label)}</span>`
+      }</li>`,
+  )
+  .join("\n")}
+      </ul>
+`;
 }
 
 /**
@@ -5685,6 +5696,7 @@ function fullyClaimedNotice(
     titleKey: "settings.claimFullyClaimedTitle",
     messageKey: mine === undefined ? "settings.claimFullyClaimedOther" : "settings.claimFullyClaimed",
     params: mine === undefined ? undefined : { workspace: mine.name },
+    tone: mine === undefined ? "warn" : "neutral",
     locale,
     link:
       mine === undefined
@@ -5699,31 +5711,34 @@ function fullyClaimedNotice(
 /**
  * A claim notice with an optional way back into the console: the legacy
  * binding's fully-claimed face links the owning workspace's App detail, which
- * is where the previous redirect landed.
+ * is where the previous redirect landed. Refusal copy takes the warn tone;
+ * a settled no-op face stays neutral.
  */
 function claimNoticePage(input: {
   titleKey: Parameters<typeof t>[1];
   messageKey: Parameters<typeof t>[1];
   params?: Record<string, string>;
+  tone?: TaskNotice["tone"];
   locale: Locale;
   link?: { href: string; label: string } | undefined;
   /** A second sentence the notice face has to carry (e.g. what unblocks it). */
   hint?: string;
 }): string {
   const title = t(input.locale, input.titleKey);
-  const link =
-    input.link === undefined
-      ? ""
-      : `    <p><a href="${escapeHtml(input.link.href)}">${escapeHtml(input.link.label)}</a></p>`;
-  const hint =
-    input.hint === undefined ? "" : `    <p class="note">${escapeHtml(input.hint)}</p>`;
-  return setupDocument(
+  return taskPage({
     title,
-    `    <h2>${escapeHtml(title)}</h2>
-    <p class="status">${escapeHtml(t(input.locale, input.messageKey, input.params))}</p>
-${[hint, link].filter((block) => block !== "").join("\n")}`,
-    input.locale,
-  );
+    heading: title,
+    notice: {
+      tone: input.tone ?? "warn",
+      text: escapeHtml(t(input.locale, input.messageKey, input.params)),
+    },
+    meta: input.hint === undefined ? undefined : `<p>${escapeHtml(input.hint)}</p>`,
+    actions:
+      input.link === undefined
+        ? undefined
+        : `<a class="btn btn-secondary" href="${escapeHtml(input.link.href)}">${escapeHtml(input.link.label)}</a>`,
+    locale: input.locale,
+  });
 }
 
 /**
@@ -5753,37 +5768,31 @@ function claimResultPage(input: {
   const heading = t(input.locale, "settings.claimResultHeading", {
     workspace: input.workspaceName,
   });
-  const claimedBlock =
-    input.claimed.length === 0
-      ? ""
-      : `    <p class="status">${escapeHtml(
-          t(input.locale, "settings.claimResultClaimed", { workspace: input.workspaceName }),
-        )}</p>
-${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}`;
-  // One sentence, no repositories and no count: which other repositories are
-  // taken, and by whom, stays with their owners.
-  const skippedBlock = input.attemptSkipped
-    ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimResultSkipped"))}</p>`
-    : "";
-  const noneBlock =
-    input.noneKey === null
-      ? ""
-      : `    <p class="note">${escapeHtml(
-          t(input.locale, input.noneKey, { workspace: input.workspaceName }),
-        )}</p>`;
-  return setupDocument(
+  const claimed = input.claimed.length > 0;
+  // The empty verdict replaces the "currently claimed" lede; the skipped line
+  // is the page's single notice, so one story renders even when both apply.
+  return taskPage({
+    title: heading,
     heading,
-    [
-      `    <h2>${escapeHtml(heading)}</h2>`,
-      claimedBlock,
-      skippedBlock,
-      noneBlock,
-      `    <p><a href="${escapeHtml(input.appHref)}">${escapeHtml(t(input.locale, "appDetail.documentPage"))}</a></p>`,
-    ]
-      .filter((block) => block !== "")
-      .join("\n"),
-    input.locale,
-  );
+    lede: claimed
+      ? t(input.locale, "settings.claimResultClaimed", { workspace: input.workspaceName })
+      : (input.noneKey === null
+          ? undefined
+          : t(input.locale, input.noneKey, { workspace: input.workspaceName })),
+    content:
+      claimed === false
+        ? undefined
+        : repositoryRows(input.claimed, {
+            label: t(input.locale, "settings.claimResultOwned"),
+            tone: "ok",
+          }),
+    notice:
+      input.attemptSkipped === false
+        ? undefined
+        : { tone: "neutral", text: escapeHtml(t(input.locale, "settings.claimResultSkipped")) },
+    actions: `<a class="btn btn-primary" href="${escapeHtml(input.appHref)}">${escapeHtml(t(input.locale, "appDetail.documentPage"))}</a>`,
+    locale: input.locale,
+  });
 }
 
 /**
@@ -5809,7 +5818,6 @@ ${repositoryListHtml(input.claimed.map((repo) => escapeHtml(`${repo.owner}/${rep
  */
 function setupConfirmPage(input: {
   user: { login: string; name?: string };
-  appName: string;
   /** The installation's GitHub account, from the row or the App-JWT probe. */
   accountLogin: string | null;
   installationId: number;
@@ -5831,68 +5839,76 @@ function setupConfirmPage(input: {
   retryHref: string;
   locale: Locale;
 }): string {
-  const forms = input.candidates
-    .map((workspace) => {
-      const selected = input.preselected === workspace.id;
-      const installationField = `<input type="hidden" name="installation_id" value="${input.installationId}">`;
-      return `<li${selected ? ' class="selected"' : ""}>
-          <form method="post" action="/setup/${escapeHtml(encodeURIComponent(input.appPath))}">
-            ${installationField}
-            <input type="hidden" name="workspace" value="${escapeHtml(workspace.id)}">
-            <input type="hidden" name="intent" value="${escapeHtml(input.intentToken)}">
-            <button type="submit" class="primary">${escapeHtml(t(input.locale, "settings.claimAction"))} — ${escapeHtml(workspace.name)}</button>
-          </form>
-        </li>`;
-    })
-    .join("\n        ");
   const title = t(input.locale, "settings.claimPendingHeading");
   const display = input.user.name ? `${input.user.name} (${input.user.login})` : input.user.login;
+  // The choice rows carry the page's only actions: one zero-JS POST per
+  // candidate, the preselected (or first) holding the single primary button.
+  const primaryId = input.preselected ?? input.candidates[0]?.id ?? "";
+  const choices = `      <ul class="rows choices">
+${input.candidates
+  .map((workspace) => {
+    const selected = workspace.id === primaryId;
+    return `        <li${selected ? ' class="selected" aria-current="true"' : ""}>
+          <span class="pick">${escapeHtml(workspace.name)}</span>
+          <form method="post" action="/setup/${escapeHtml(encodeURIComponent(input.appPath))}">
+            <input type="hidden" name="installation_id" value="${input.installationId}">
+            <input type="hidden" name="workspace" value="${escapeHtml(workspace.id)}">
+            <input type="hidden" name="intent" value="${escapeHtml(input.intentToken)}">
+            <button type="submit" class="btn btn-sm ${
+              selected ? "btn-primary" : "btn-secondary"
+            }" aria-label="${escapeHtml(`${t(input.locale, "settings.claimAction")}: ${workspace.name}`)}">${escapeHtml(t(input.locale, "settings.claimAction"))}</button>
+          </form>
+        </li>`;
+  })
+  .join("\n")}
+      </ul>
+`;
+  const repoGroup =
+    input.repositories === null
+      ? ""
+      : `      <div class="task-group">
+        <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
+        <p class="task-lede">${escapeHtml(t(input.locale, "settings.claimRepoWillClaim"))}</p>
+${repositoryRows(input.repositories, {
+  label: t(input.locale, "settings.installPending"),
+  tone: "accent",
+})}        <p class="task-note">${escapeHtml(t(input.locale, "settings.claimRepoNote"))}</p>
+      </div>
+`;
   // The legacy face promises the installation as a whole; the repo face
   // describes a shared installation and an eligibility preview instead.
-  const scope = input.repoFace
-    ? `    <p>${escapeHtml(t(input.locale, "settings.claimRepoEligibility"))}</p>`
-    : `    <p>${escapeHtml(t(input.locale, "settings.claimExclusive"))}</p>`;
-  const conflict = input.repoFace
-    ? ""
-    : `    <p class="note">${escapeHtml(t(input.locale, "settings.claimConflict"))}</p>`;
-  const repositories =
-    input.repositories !== null
-      ? `    <h2>${escapeHtml(t(input.locale, "settings.claimRepoListHeading"))}</h2>
-    <p class="status">${escapeHtml(t(input.locale, "settings.claimRepoWillClaim"))}</p>
-${repositoryListHtml(
-  input.repositories.map((repo) => escapeHtml(`${repo.owner}/${repo.name}`)).join("\n        "))}
-    <p class="note">${escapeHtml(t(input.locale, "settings.claimRepoNote"))}</p>`
-      : input.unprobed
-        ? `    <p class="note">${escapeHtml(t(input.locale, "settings.claimProbeNoPreview"))}</p>
-    <p class="note"><a href="${escapeHtml(input.retryHref)}">${escapeHtml(t(input.locale, "settings.claimProbeRetry"))}</a></p>`
-        : "";
-  return setupDocument(
+  return taskPage({
     title,
-    [
-      `    <h2>${escapeHtml(title)}</h2>`,
-      scope,
-      `    <p class="status">${escapeHtml(input.appName)} · ${escapeHtml(
-        t(input.locale, "nav.signedInAs", { name: display }),
-      )}</p>`,
-      `    <p class="status">${escapeHtml(
-        input.accountLogin === null
-          ? t(input.locale, "settings.installPendingUnknownAccount", { id: String(input.installationId) })
-          : t(input.locale, "settings.claimConfirmAccount", {
-              account: input.accountLogin,
-              id: String(input.installationId),
-            }),
-      )}</p>`,
-      repositories,
-      `    <ul>
-        ${forms}
-    </ul>`,
-      `    <p class="note">${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>`,
-      conflict,
-    ]
-      .filter((block) => block !== "")
-      .join("\n"),
-    input.locale,
-  );
+    heading: title,
+    lede: input.repoFace
+      ? t(input.locale, "settings.claimRepoEligibility")
+      : t(input.locale, "settings.claimExclusive"),
+    facts: [
+      {
+        label: t(input.locale, "settings.installationsAccount"),
+        value: input.accountLogin ?? t(input.locale, "targets.addDialog.installationNoAccount"),
+      },
+      {
+        label: t(input.locale, "settings.installationsId"),
+        value: String(input.installationId),
+        mono: true,
+      },
+    ],
+    content: `${repoGroup}${choices}`,
+    notice:
+      input.unprobed === true
+        ? { tone: "warn", text: escapeHtml(t(input.locale, "settings.claimProbeNoPreview")) }
+        : input.repoFace === false
+          ? { tone: "neutral", text: escapeHtml(t(input.locale, "settings.claimConflict")) }
+          : undefined,
+    actions:
+      input.unprobed === true
+        ? `<a class="btn btn-secondary" href="${escapeHtml(input.retryHref)}">${escapeHtml(t(input.locale, "settings.claimProbeRetry"))}</a>`
+        : undefined,
+    meta: `<p>${escapeHtml(t(input.locale, "settings.claimIrreversible"))}</p>`,
+    who: t(input.locale, "nav.signedInAs", { name: display }),
+    locale: input.locale,
+  });
 }
 
 /**
@@ -6113,7 +6129,7 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   const locale = requestLocale(c);
   const installationId = Number(c.req.query("installation_id") ?? "");
   if (!Number.isSafeInteger(installationId) || installationId <= 0) {
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 400);
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 400);
   }
   const db = dashboardD1(c.env);
   if (!db) return c.text("dashboard storage is not configured", 500);
@@ -6168,11 +6184,11 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   if (binding === null) {
     const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
     if (account === null) {
-      return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+      return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 404);
     }
     accountLogin = account.login;
   } else if (binding.removed_at !== null) {
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 404);
   } else if (binding.bound_workspace_id !== null) {
     // A live legacy binding owns the WHOLE installation (compass D9): the
     // repositories are its own, so this page reports that and offers nothing.
@@ -6252,7 +6268,6 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
   return c.html(
     setupConfirmPage({
       user: session,
-      appName: app.name,
       accountLogin,
       installationId,
       appPath,
@@ -6330,10 +6345,10 @@ export async function installationSetupConfirmRoute(c: DashboardContext): Promis
   if (binding === null) {
     const account = await installationAccountOf(app, installationId, c.env.DASHBOARD_ENCRYPTION_KEY);
     if (account === null) {
-      return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+      return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 404);
     }
   } else if (binding.removed_at !== null) {
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 404);
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 404);
   } else if (binding.bound_workspace_id !== null) {
     // A live legacy binding owns the installation in full (compass D9): this
     // start has nothing to offer, whatever App secret state the App is in.
@@ -6422,7 +6437,7 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
 
   const installationId = Number(c.req.query("installation_id") ?? "");
   if (!Number.isSafeInteger(installationId) || installationId <= 0) {
-    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale), 400);
+    return c.html(errorPage(t(locale, "common.oauth.bindUnavailable"), locale, true), 400);
   }
   // The workspace must still be one this caller manages: a role removed since
   // the callback ran must not read that workspace's claim report.
