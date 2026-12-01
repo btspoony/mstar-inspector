@@ -1159,6 +1159,8 @@ export const zhCN: Dictionary = {
     claimNoAdminTitle: "没有可认领的仓库",
     claimNoAdmin:
       "此安装属于 GitHub 账号 {account}，但你不是其中任何仓库的管理员。认领需要至少一个仓库的 admin 权限，因此未写入任何认领。",
+    claimNoClaimableTitle: "没有剩余可认领的仓库",
+    claimNoClaimable: "此安装中你具有 admin 权限的仓库已被工作区认领，没有剩余可认领的仓库。",
     claimRepoEligibility:
       "此安装为多个工作区服务：认领只会把你具有 admin 权限的仓库取到你选择的工作区，其余仓库仍留在原处。",
     claimRepoListHeading: "你具有 admin 权限的仓库",

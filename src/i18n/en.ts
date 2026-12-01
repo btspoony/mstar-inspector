@@ -1251,6 +1251,9 @@ export const en = {
     claimNoAdminTitle: "No repository to claim",
     claimNoAdmin:
       "This installation belongs to the GitHub account {account}, but you do not administer any of its repositories. Claiming needs the admin permission on at least one repository, so nothing was claimed.",
+    claimNoClaimableTitle: "No claimable repositories",
+    claimNoClaimable:
+      "Every repository you administer in this installation is already claimed by a workspace.",
     claimRepoEligibility:
       "This installation serves several workspaces: claiming takes only the repositories you administer into the workspace you choose, and the rest stay where they are.",
     claimRepoListHeading: "Repositories you administer",

@@ -169,6 +169,27 @@ function seedInstallation(
 }
 
 /**
+ * One claim row, as the callback's batch wrote it: `(app_id, repo_id)` is the
+ * identity, `installation_id` an attribute.
+ */
+function seedClaim(
+  db: TestD1,
+  repoId: number,
+  name: string,
+  workspaceId: string,
+  installationId = INSTALLATION,
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO installation_repo_claims
+         (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+       VALUES (?, ?, ?, ?, 'acme', ?, (SELECT id FROM users WHERE github_login = 'alice'),
+               '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(APP, installationId, repoId, workspaceId, name);
+}
+
+/**
  * `alice` manages OWNER and, when asked, SECOND. The App is OWNER's, shared or
  * owned: a shared App makes every managed workspace of the installer a
  * candidate, an owned App names only its own workspace.
@@ -252,7 +273,7 @@ const setupPath = (installationId: number | string = INSTALLATION, workspace?: s
 /**
  * Every table a refused setup visit must leave untouched. The route only
  * reads; the claim is `completeInstallationBind`'s write, so a refusal that
- * changed any of these three is a regression the count alone would hide.
+ * changed any of these is a regression the count alone would hide.
  */
 const written = (db: TestD1): string =>
   JSON.stringify({
@@ -260,6 +281,12 @@ const written = (db: TestD1): string =>
       .query(
         `SELECT app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at
            FROM github_app_installations ORDER BY app_id, installation_id`,
+      )
+      .all(),
+    repoClaims: db.raw
+      .query(
+        `SELECT app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_at
+           FROM installation_repo_claims ORDER BY app_id, installation_id, repo_id`,
       )
       .all(),
     installStates: db.raw
@@ -1564,6 +1591,74 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
     expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
     expect(written(db)).toBe(before);
   });
+
+  test("repositories this workspace already claims answer the no-claimable notice, no form", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    seedClaim(db, 7002, "beta", OWNER);
+    const before = written(db);
+    const github = stubRepos();
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimNoClaimableTitle"));
+    expect(html).toContain(t("en", "settings.claimNoClaimable"));
+    // No repository row, no claimable pill, no form and no intent: nothing is
+    // offered that the claim would only re-report as already owned.
+    expect(html).not.toContain("acme/alpha");
+    expect(html).not.toContain("acme/beta");
+    expect(html).not.toContain(`class="pill accent">${t("en", "settings.installPending")}`);
+    expect(html).not.toContain('name="workspace"');
+    expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+    expect(github.calls.some((url) => url.includes("github.com/login/oauth"))).toBe(false);
+    expect(written(db)).toBe(before);
+  });
+
+  test("a mixed admin set previews only the repository no workspace claims", async () => {
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    stubRepos();
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("acme/beta");
+    expect(html).not.toContain("acme/alpha");
+    expect(html).not.toContain(t("en", "settings.claimNoClaimableTitle"));
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+  });
+
+  test("a repository another workspace claims is excluded too", async () => {
+    // A claim is globally exclusive per repository, so another holder's row is
+    // just as unavailable as this caller's own. FOREIGN is not one of alice's
+    // candidates, so a read wrongly limited to candidate workspaces misses it.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", FOREIGN);
+    const before = written(db);
+    stubRepos();
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("acme/beta");
+    expect(html).not.toContain("acme/alpha");
+    expect(html).not.toContain(t("en", "settings.claimNoClaimableTitle"));
+    expect(written(db)).toBe(before);
+  });
+
+  test("an unprobed face is not filtered against claims", async () => {
+    // Without a complete probe there is no admin set to subtract from: the
+    // form stays, and the callback decides.
+    const db = await world({ scope: "shared", second: true, clientSecret: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    seedClaim(db, 7002, "beta", OWNER);
+    stubRepos({ admin: () => "unknown" });
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimProbeNoPreview"));
+    expect(html).not.toContain(t("en", "settings.claimNoClaimableTitle"));
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
+  });
 });
 
 describe("GET /setup/{appId}, App without a stored secret: the org-admin start unchanged", () => {
@@ -1576,6 +1671,20 @@ describe("GET /setup/{appId}, App without a stored secret: the org-admin start u
     expect(en).not.toContain("will be claimed");
     expect(zh).toContain("具备认领资格");
     expect(zh).not.toContain("将认领到");
+  });
+
+  test("an existing repository claim changes nothing on the installation-wide start", async () => {
+    // No per-repository probe or claim read runs on this face: it claims the
+    // installation as a whole, so a claim row cannot filter it.
+    const db = await world({ scope: "shared", second: true });
+    seedClaim(db, 7001, "alpha", OWNER);
+    const res = await call(db, setupPath(), "alice");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(t("en", "settings.claimExclusive"));
+    expect(html).not.toContain(t("en", "settings.claimNoClaimableTitle"));
+    expect(html).not.toContain(t("en", "settings.claimRepoListHeading"));
+    expect(html.match(/name="workspace"/g) ?? []).toHaveLength(2);
   });
 
   test("the POST mints the dashboard bind state and redirects to the dashboard's authorize URL", async () => {
@@ -1677,24 +1786,6 @@ describe("POST /setup/{appId}, App with a stored secret: the App user start", ()
 describe("GET /setup/{appId}/result", () => {
   const resultPath = (workspace = OWNER): string =>
     `/setup/${APP}/result?installation_id=${INSTALLATION}&workspace=${workspace}`;
-
-  /** One claim row, as the callback's batch wrote it. */
-  function seedClaim(
-    db: TestD1,
-    repoId: number,
-    name: string,
-    workspaceId: string,
-    installationId = INSTALLATION,
-  ): void {
-    db.raw
-      .prepare(
-        `INSERT INTO installation_repo_claims
-           (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
-         VALUES (?, ?, ?, ?, 'acme', ?, (SELECT id FROM users WHERE github_login = 'alice'),
-                 '2026-01-01T00:00:00.000Z')`,
-      )
-      .run(APP, installationId, repoId, workspaceId, name);
-  }
 
   test("shows only the workspace's claims, plus one line that others exist", async () => {
     const db = await world({ scope: "shared", second: true, boundTo: null, clientSecret: true });

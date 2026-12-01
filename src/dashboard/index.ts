@@ -6235,8 +6235,22 @@ export async function installationSetupRoute(c: DashboardContext): Promise<Respo
         }),
       );
     } else {
-      // A complete probe lists exactly the repositories this caller will claim.
-      repositories = probed.admin;
+      // A claim is globally exclusive per repository, so any workspace's row
+      // makes it unavailable here — not just this caller's own claims.
+      const claimedRepoIds = new Set(
+        (await apps.listRepoClaims(app.id, installationId)).map((claim) => claim.repoId),
+      );
+      repositories = probed.admin.filter((repo) => !claimedRepoIds.has(repo.repo_id));
+      if (repositories.length === 0) {
+        c.header("Cache-Control", "private, no-store");
+        return c.html(
+          claimNoticePage({
+            titleKey: "settings.claimNoClaimableTitle",
+            messageKey: "settings.claimNoClaimable",
+            locale,
+          }),
+        );
+      }
     }
   }
 
