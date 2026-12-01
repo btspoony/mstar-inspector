@@ -273,7 +273,7 @@ describe("delete write and refusal mapping", () => {
 
   test("deleteRefusal maps 403, 404, the official 409 and everything else", () => {
     expect(deleteRefusal({ status: 403, error: null })).toEqual({
-      next: "stay",
+      next: "retire",
       kind: "warn",
       key: "workspace.deleteNotOwner",
     });
@@ -301,10 +301,14 @@ describe("delete write and refusal mapping", () => {
       "This cannot be undone. Members will lose access, pending invites will be cancelled, and Apps in this workspace will no longer be reviewed. A review that has already started is not cancelled.",
     );
     expect(t("en", "workspace.deleteNameLabel", { name: "Acme" })).toContain("Acme");
-    expect(t("en", "workspace.deleteOwnerOnly")).not.toBe(
-      t("zh_CN", "workspace.deleteOwnerOnly"),
+    expect(t("en", "workspace.deleteOwnerOnly")).toBe("Only the workspace owner can delete this workspace.");
+    expect(t("zh_CN", "workspace.deleteOwnerOnly")).toBe("只有工作区所有者可以删除此工作区。");
+    expect(t("en", "workspace.deleteOfficial")).toBe(
+      "This is the platform's official workspace — it holds the shared App, so it cannot be deleted. Ask a platform operator to move the designation first.",
     );
-    expect(t("en", "workspace.deleteOfficial")).not.toBe(t("zh_CN", "workspace.deleteOfficial"));
+    expect(t("zh_CN", "workspace.deleteOfficial")).toBe(
+      "这是平台的官方工作区——它承载共享 App，因此无法删除。请先联系平台运维转移该指定。",
+    );
     expect(t("en", "nav.newWorkspaceBlockedFreeSlot")).toContain("workspace settings (Configuration tab)");
     expect(t("zh_CN", "nav.newWorkspaceBlockedFreeSlot")).toContain("工作区设置");
   });

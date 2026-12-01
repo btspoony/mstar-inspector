@@ -22,26 +22,30 @@ import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./Page
 export type DeleteOutcome = { status: number; error: string | null };
 
 /**
- * What a refused delete must say and do next.
+ * What a refused delete must say and do next — the ONE owner of the refusal
+ * policy, so the card holds no status of its own.
  *
  * 404: the workspace no longer resolves for this viewer (deleted elsewhere, or
  * the membership is gone) — the page is dead, so it leaves for the dashboard
- * carrying the "unavailable" flash. 403: this viewer is no longer the owner.
- * 409 `official_workspace`: the platform's designated workspace holds the
- * shared App, so the refusal is permanent — no retry wording. Everything else
+ * carrying the "unavailable" flash. 403: this viewer is no longer the owner,
+ * which is authoritative — the entry retires instead of offering a retry that
+ * can only fail. 409 `official_workspace`: the platform's designated workspace
+ * holds the shared App, so the refusal is permanent — no retry wording, but the
+ * entry stays for a later attempt once the designation moves. Everything else
  * keeps the generic retry copy and the page untouched.
  */
 export type DeleteRefusal =
   | { next: "leave" }
+  | { next: "retire"; kind: NoticeKind; key: "workspace.deleteNotOwner" }
   | {
       next: "stay";
       kind: NoticeKind;
-      key: "workspace.deleteNotOwner" | "workspace.deleteOfficial" | "workspace.deleteFailed";
+      key: "workspace.deleteOfficial" | "workspace.deleteFailed";
     };
 
 export function deleteRefusal({ status, error }: DeleteOutcome): DeleteRefusal {
   if (status === 404) return { next: "leave" };
-  if (status === 403) return { next: "stay", kind: "warn", key: "workspace.deleteNotOwner" };
+  if (status === 403) return { next: "retire", kind: "warn", key: "workspace.deleteNotOwner" };
   if (status === 409 && error === "official_workspace") {
     return { next: "stay", kind: "warn", key: "workspace.deleteOfficial" };
   }
@@ -91,17 +95,17 @@ export function WorkspaceDeleteCard({
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  // A 403 is authoritative: this viewer is no longer the owner, so the entry
-  // retires until a fresh mount resolves the role again. Retrying could only
-  // fail; the server is right and this render is stale.
-  const [ownerRefused, setOwnerRefused] = useState(false);
-  if (role !== "owner" || ownerRefused) {
-    // The retired entry still states why, instead of silently disappearing.
-    return ownerRefused ? (
+  // The refusal that ended this entry's life (`retire`): an authoritative 403
+  // means this viewer is no longer the owner, so the destructive control goes
+  // away until a fresh mount resolves the role again. Retrying could only fail.
+  const [refusal, setRefusal] = useState<Extract<DeleteRefusal, { next: "retire" }> | null>(null);
+  if (role !== "owner") return null;
+  if (refusal !== null) {
+    return (
       <FlowSection title={t(locale, "workspace.deleteHeading")} subtitle={t(locale, "workspace.deleteDescription")}>
-        <PageNotice kind="warn" message={t(locale, "workspace.deleteNotOwner")} />
+        <PageNotice kind={refusal.kind} message={t(locale, refusal.key)} />
       </FlowSection>
-    ) : null;
+    );
   }
 
   const confirmed = typed.trim() === workspaceName.trim();
@@ -113,17 +117,17 @@ export function WorkspaceDeleteCard({
       const outcome = await deleteWorkspace(apiBase());
       if (outcome.status < 400) return;
       setOpen(false);
-      const refusal = deleteRefusal(outcome);
-      if (refusal.next === "leave") {
+      const next = deleteRefusal(outcome);
+      if (next.next === "leave") {
         setFlash("workspaceUnavailable");
         window.location.assign("/dashboard");
         return;
       }
-      if (outcome.status === 403) {
-        setOwnerRefused(true);
+      if (next.next === "retire") {
+        setRefusal(next);
         return;
       }
-      setNotice({ kind: refusal.kind, message: t(locale, refusal.key) });
+      setNotice({ kind: next.kind, message: t(locale, next.key) });
     } catch {
       setOpen(false);
       setNotice({ kind: "error", message: t(locale, "workspace.deleteFailed") });
