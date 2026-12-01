@@ -273,7 +273,7 @@ const setupPath = (installationId: number | string = INSTALLATION, workspace?: s
 /**
  * Every table a refused setup visit must leave untouched. The route only
  * reads; the claim is `completeInstallationBind`'s write, so a refusal that
- * changed any of these three is a regression the count alone would hide.
+ * changed any of these is a regression the count alone would hide.
  */
 const written = (db: TestD1): string =>
   JSON.stringify({
@@ -281,6 +281,12 @@ const written = (db: TestD1): string =>
       .query(
         `SELECT app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at
            FROM github_app_installations ORDER BY app_id, installation_id`,
+      )
+      .all(),
+    repoClaims: db.raw
+      .query(
+        `SELECT app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_at
+           FROM installation_repo_claims ORDER BY app_id, installation_id, repo_id`,
       )
       .all(),
     installStates: db.raw
@@ -1588,9 +1594,9 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
 
   test("repositories this workspace already claims answer the no-claimable notice, no form", async () => {
     const db = await world({ scope: "shared", second: true, clientSecret: true });
-    const before = written(db);
     seedClaim(db, 7001, "alpha", OWNER);
     seedClaim(db, 7002, "beta", OWNER);
+    const before = written(db);
     const github = stubRepos();
     const res = await call(db, setupPath(), "alice");
     expect(res.status).toBe(200);
@@ -1624,9 +1630,10 @@ describe("GET /setup/{appId}, App with a stored secret: the repo-claim face", ()
 
   test("a repository another workspace claims is excluded too", async () => {
     // A claim is globally exclusive per repository, so another holder's row is
-    // just as unavailable as this caller's own.
+    // just as unavailable as this caller's own. FOREIGN is not one of alice's
+    // candidates, so a read wrongly limited to candidate workspaces misses it.
     const db = await world({ scope: "shared", second: true, clientSecret: true });
-    seedClaim(db, 7001, "alpha", SECOND);
+    seedClaim(db, 7001, "alpha", FOREIGN);
     const before = written(db);
     stubRepos();
     const res = await call(db, setupPath(), "alice");
