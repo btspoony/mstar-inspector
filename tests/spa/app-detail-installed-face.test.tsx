@@ -269,7 +269,8 @@ describe("face selection — the served relation is the authority", () => {
       expect(container.querySelector('[data-slot="tabs"]')).not.toBeNull();
       expect(container.querySelector('[data-slot="installed-chain"]')).toBeNull();
     });
-    expect(html).toContain("Stored credentials");
+    expect(html).toContain(t("en", "appDetail.credentialsTitle"));
+    expect(html).toContain(t("en", "appDetail.credentialsPrivateKey"));
     // The share block marks the creator face; its control is one stable switch
     // name in both states — "Stop sharing" is the revoke dialog's action only.
     expect(html).toContain(t("en", "apps.shareAppSwitch"));

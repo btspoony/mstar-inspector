@@ -148,11 +148,11 @@ describe("creator face — one merged GitHub App section", () => {
       return section === undefined
         ? null
         : {
-            stored: (section.textContent ?? "").includes(t("en", "appDetail.credentialsStored")),
-            value: (section.textContent ?? "").includes(t("en", "appDetail.credentialsStoredValue")),
+            privateKey: (section.textContent ?? "").includes(t("en", "appDetail.credentialsPrivateKey")),
+            webhookSecret: (section.textContent ?? "").includes(t("en", "appDetail.credentialsWebhookSecret")),
           };
     });
-    expect(found).toEqual({ stored: true, value: true });
+    expect(found).toEqual({ privateKey: true, webhookSecret: true });
   });
 
   test("no repository notice renders, targeted or not", () => {

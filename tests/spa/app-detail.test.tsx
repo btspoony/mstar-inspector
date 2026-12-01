@@ -1357,30 +1357,30 @@ describe("client secret control (v130)", () => {
       return {
         field: slot?.querySelector('input[type="password"]') !== null,
         configured:
-          slot?.textContent?.includes(t("en", "settings.clientSecretConfigured")) ?? null
-            ? t("en", "settings.clientSecretConfigured")
-            : slot?.textContent?.includes(t("en", "settings.clientSecretNotConfigured"))
-              ? t("en", "settings.clientSecretNotConfigured")
+          slot?.textContent?.includes(t("en", "appDetail.credentialsSaved")) ?? null
+            ? t("en", "appDetail.credentialsSaved")
+            : slot?.textContent?.includes(t("en", "appDetail.credentialsNotConfigured"))
+              ? t("en", "appDetail.credentialsNotConfigured")
               : null,
       };
     });
 
   test("the settable creator sees the input and the not-configured status", async () => {
     const markup = renderDetail({ ...managePayload, client_secret_settable: true, client_secret_configured: false });
-    expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "settings.clientSecretNotConfigured") });
+    expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "appDetail.credentialsNotConfigured") });
     expect(markup).toContain(t("en", "settings.clientSecretHint", { callback: "/dashboard/oauth/app-callback" }));
   });
 
   test("a manager who may not set it gets the status and the creator-only line, never the input", async () => {
     const markup = renderDetail({ ...managePayload, client_secret_settable: false, client_secret_configured: false });
-    expect(await secretRow(markup)).toEqual({ field: false, configured: t("en", "settings.clientSecretNotConfigured") });
+    expect(await secretRow(markup)).toEqual({ field: false, configured: t("en", "appDetail.credentialsNotConfigured") });
     expect(markup).toContain(t("en", "settings.clientSecretCreatorOnly"));
     expect(markup).not.toContain('input[type="password"');
   });
 
   test("a configured App reads configured, never renders the value, and drops the first-time hint", async () => {
     const markup = renderDetail({ ...managePayload, client_secret_settable: true, client_secret_configured: true });
-    expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "settings.clientSecretConfigured") });
+    expect(await secretRow(markup)).toEqual({ field: true, configured: t("en", "appDetail.credentialsSaved") });
     expect(markup).not.toContain(t("en", "settings.clientSecretHint", { callback: "/dashboard/oauth/app-callback" }));
   });
 
@@ -1424,7 +1424,7 @@ describe("client secret control (v130)", () => {
       expect(JSON.parse(posted[0]!)).toEqual({ client_secret: "one-time-secret" });
       // The value must not survive the save: a removed draft reset fails here.
       expect((slot()?.querySelector('input[type="password"]') as HTMLInputElement).value).toBe("");
-      expect(slot()?.textContent).toContain(t("en", "settings.clientSecretConfigured"));
+      expect(slot()?.textContent).toContain(t("en", "appDetail.credentialsSaved"));
       expect(slot()?.textContent).toContain(t("en", "settings.clientSecretSaved"));
       expect(container.textContent).not.toContain("one-time-secret");
     } finally {

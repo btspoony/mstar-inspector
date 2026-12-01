@@ -495,7 +495,8 @@ describe("3. absence — the installed face carries none of the creator machiner
         t("en", "settings.appInfoRefresh"),
         t("en", "apps.shareAppSwitch"),
         t("en", "appDetail.credentialsTitle"),
-        t("en", "appDetail.credentialsStored"),
+        t("en", "appDetail.credentialsPrivateKey"),
+        t("en", "appDetail.credentialsWebhookSecret"),
         t("en", "settings.ops"),
         t("en", "appDetail.delivery.copy"),
       ]) {
@@ -506,7 +507,7 @@ describe("3. absence — the installed face carries none of the creator machiner
       // The OAuth client secret is the creator's own App configuration; this
       // face must never render it, regardless of what the payload states.
       expect(container.querySelector('[data-slot="app-client-secret"]')).toBeNull();
-      expect(text).not.toContain(t("en", "settings.clientSecretHeading"));
+      expect(text).not.toContain(t("en", "appDetail.credentialsTitle"));
       expect(text).not.toContain("24h");
     });
   });

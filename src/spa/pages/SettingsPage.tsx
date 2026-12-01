@@ -458,13 +458,13 @@ export function AppInfoSection({
 /** The User authorization callback URL an App needs before its secret can be used. */
 const APP_CALLBACK_PATH = "/dashboard/oauth/app-callback";
 /**
- * The App's OAuth client secret, as this viewer may act on it. The server's
- * `client_secret_settable` is the whole permission — the page never re-derives
- * the creator rule. A settable viewer gets the one-time input; everyone else
- * gets the status line and, when nothing is stored, who has to set it. The
- * value is never read back: a save only flips the status to configured.
+ * The App's stored credentials as one table: the private key and webhook
+ * secret the App was created with, plus the OAuth client secret the creator
+ * may (re)set here. Every value is encrypted at rest and never read back, so a
+ * row states saved / not configured only. `client_secret_settable` is the
+ * whole permission — the page never re-derives the creator rule.
  */
-export function AppClientSecretRow({
+export function AppCredentialsTable({
   locale,
   githubAppId,
   configured,
@@ -514,45 +514,71 @@ export function AppClientSecretRow({
       setBusy(false);
     }
   }
+  const encrypted = `${t(locale, "appDetail.credentialsSaved")} · ${t(locale, "appDetail.credentialsEncrypted")}`;
   return (
-    <div className="flex flex-col gap-1" data-slot="app-client-secret">
-      <p className="text-xs text-muted-foreground">
-        {isConfigured
-          ? t(locale, "settings.clientSecretConfigured")
-          : t(locale, "settings.clientSecretNotConfigured")}
-      </p>
-      {settable ? (
-        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onSubmit(event)}>
-          <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-medium" htmlFor="app-client-secret">
-              {t(locale, "settings.clientSecretLabel")}
-            </label>
-            <Input
-              id="app-client-secret"
-              type="password"
-              autoComplete="off"
-              className="w-64"
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-            />
-          </div>
-          <Button type="submit" disabled={busy}>
-            {t(locale, "common.save")}
-          </Button>
-        </form>
-      ) : (
-        <p className="text-xs text-muted-foreground">{t(locale, "settings.clientSecretCreatorOnly")}</p>
-      )}
-      {/* The first-time setup instructions describe work still to do, so they
-          belong to the not-configured state only. */}
-      {settable && !isConfigured ? (
-        <p className="text-xs text-muted-foreground">
-          {t(locale, "settings.clientSecretHint", {
-            callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
-          })}
-        </p>
-      ) : null}
-      <NoticeRegion notice={notice} />
+    <div className="flex flex-col gap-2">
+      <p className="text-sm font-medium">{t(locale, "appDetail.credentialsTitle")}</p>
+      <div className="overflow-hidden rounded-lg border border-(--border-default)">
+        <table className="w-full text-sm">
+          <tbody>
+            <tr className="border-b border-(--border-default)">
+              <th scope="row" className="w-1/3 px-3 py-2 text-left font-normal">
+                {t(locale, "appDetail.credentialsPrivateKey")}
+              </th>
+              <td className="px-3 py-2 text-muted-foreground">{encrypted}</td>
+            </tr>
+            <tr className="border-b border-(--border-default)">
+              <th scope="row" className="w-1/3 px-3 py-2 text-left font-normal">
+                {t(locale, "appDetail.credentialsWebhookSecret")}
+              </th>
+              <td className="px-3 py-2 text-muted-foreground">{encrypted}</td>
+            </tr>
+            <tr>
+              <th scope="row" className="w-1/3 px-3 py-2 text-left font-normal align-top">
+                {t(locale, "settings.clientSecretLabel")}
+              </th>
+              <td className="px-3 py-2" data-slot="app-client-secret">
+                <div className="flex flex-col gap-2">
+                  <p className="text-sm">
+                    {isConfigured
+                      ? t(locale, "appDetail.credentialsSaved")
+                      : t(locale, "appDetail.credentialsNotConfigured")}
+                  </p>
+                  {settable ? (
+                    <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => void onSubmit(event)}>
+                      <Input
+                        aria-label={t(locale, "settings.clientSecretLabel")}
+                        type="password"
+                        autoComplete="off"
+                        className="w-64"
+                        value={draft}
+                        onChange={(event) => setDraft(event.target.value)}
+                      />
+                      <Button type="submit" disabled={busy}>
+                        {isConfigured
+                          ? t(locale, "settings.clientSecretRotate")
+                          : t(locale, "common.save")}
+                      </Button>
+                    </form>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">{t(locale, "settings.clientSecretCreatorOnly")}</p>
+                  )}
+                  {/* The first-time setup instructions describe work still to do,
+                      so they belong to the not-configured state only. */}
+                  {settable && !isConfigured ? (
+                    <p className="text-xs text-muted-foreground">
+                      {t(locale, "settings.clientSecretHint", {
+                        callback: `${currentOrigin()}${APP_CALLBACK_PATH}`,
+                      })}
+                    </p>
+                  ) : null}
+                  <NoticeRegion notice={notice} />
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

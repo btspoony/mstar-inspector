@@ -20,7 +20,7 @@ import {
   TabsTrigger,
 } from "@design-system";
 import {
-  AppClientSecretRow,
+  AppCredentialsTable,
   AppInfoSection,
   AppInstallationsSection,
   AppInstallSection,
@@ -814,18 +814,13 @@ export function AppDetailView({
                 canManage={true}
                 onReload={onReload}
                 credentialsSlot={
-                  <>
-                    <p className="text-xs text-muted-foreground">
-                      {t(locale, "appDetail.credentialsStored")}: {t(locale, "appDetail.credentialsStoredValue")}
-                    </p>
-                    <AppClientSecretRow
-                      locale={locale}
-                      githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
-                      configured={payload.client_secret_configured === true}
-                      settable={payload.client_secret_settable === true}
-                      onReload={onReload}
-                    />
-                  </>
+                  <AppCredentialsTable
+                    locale={locale}
+                    githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
+                    configured={payload.client_secret_configured === true}
+                    settable={payload.client_secret_settable === true}
+                    onReload={onReload}
+                  />
                 }
               />
             )}
