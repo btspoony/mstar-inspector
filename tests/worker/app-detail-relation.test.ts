@@ -449,7 +449,7 @@ describe("an unshared mount keeps availability and history, not configuration", 
        VALUES ('${APP_ID}', '${TENANT_WS}', 2, '${second}');
        -- The list's month window is the CURRENT UTC month: stamp the spend now.
        INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, bot_id, rp, occurred_at)
-       VALUES ('review-second', 1, 'token-second', '${TENANT_WS}', '${second}', 900, datetime('now'));`,
+       VALUES ('review-second', 1, 'token-second', '${TENANT_WS}', '${second}', 900, '${new Date().toISOString()}');`,
     );
     const read = async (): Promise<{ multiplier: number | null; archived: boolean[]; used: number }> => {
       const list = (await (await get(db, TENANT_LIST, "mallory")).json()) as {

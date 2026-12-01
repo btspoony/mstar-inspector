@@ -193,10 +193,11 @@ describe("GET /_internal_admin/api/quota-versions", () => {
     ]);
   });
 
-  test("a version published mid-month shows as scheduled, never as current", async () => {
+  test("a version already in force this month shows as current, not scheduled", async () => {
     const db = fixture();
-    const month = quotaMonth(new Date());
-    const midMonth = `${month.startIso.slice(0, 8)}15T00:00:00.000Z`;
+    // An instant already in force, not a fixed 15th: on the 1st a future 15th
+    // reads as scheduled, which says nothing about the read under test.
+    const midMonth = new Date().toISOString();
     seed(
       db,
       `INSERT INTO quota_profiles
