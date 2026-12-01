@@ -151,7 +151,8 @@ workspace's, and the chain is what that state mounts.
   be mountable.
 - **The pending list is physical.** `pending_installations` lists live
   `github_app_installations` rows of that App minus those bound to a live
-  workspace, and is empty unless the App is `shared` or mapped to the addressed
+  workspace and minus those the addressed workspace has claimed a repository
+  from, and is empty unless the App is `shared` or mapped to the addressed
   workspace. The legacy bind writes `bound_workspace_id` only after the
   signed-in manager's own GitHub user token shows they administer the
   installation's account; the webhook never writes it, and neither does the
@@ -265,7 +266,7 @@ A workspace may read a target when it holds that live target: the repository cla
 
 ### Pending installations and binding
 
-`GET`-side payload field `pending_installations` lists live `github_app_installations` of that App that are bound to no live workspace (`removed_at` excluded; a deleted workspace's binding counts as unbound), and is empty unless the App is `shared` or mapped to the addressed workspace.
+`GET`-side payload field `pending_installations` lists live `github_app_installations` of that App that are bound to no live workspace (`removed_at` excluded; a deleted workspace's binding counts as unbound) and that the addressed workspace has claimed no repository from, and is empty unless the App is `shared` or mapped to the addressed workspace. The exclusion is per workspace: an installation this workspace already claimed repositories from is not pending for it — a repo claim never writes `bound_workspace_id` — while it stays pending for every other workspace. Both pending reads (`listPendingInstallations`, `listWorkspacePendingInstallationsNamed`) apply the same predicate (`notRepoClaimedSql`).
 
 One shared-App predicate decides bindability — live, `shared`, at least one live associated workspace — and the POST bind route plus both pending lists reuse it, so a row never offers an action the route refuses — except that an App storing a client secret answers the bind action with the setup handoff instead (below). The setup route instead resolves the signed-in user's claimable workspaces — live workspaces where they hold owner/admin and the App is either shared with a live association or mapped to that workspace — and the OAuth callback re-checks the chosen workspace against the same wider claim predicate: that shared shape, or an App this workspace owns (`app_workspaces` maps it), with the addressed workspace itself live. The workspace-wide pending list binds no workspace parameter at all: the App belongs to its owner, not to the reader, and D1 rejects surplus parameters outright.
 
@@ -281,7 +282,7 @@ Admission starts from the claimable workspaces of the signed-in user: live works
 
 `POST /setup/:appId` is the explicit confirmation and the only half that can start the claim. It requires the intent cookie to equal the form's hidden token, a valid unexpired signature naming the same login and installation, and a chosen workspace that is a CURRENT candidate — the page's list is a suggestion, so a role removed after it rendered authorizes nothing. It then re-checks the same binding states (unknown → 404, removed → 404, legacy-bound → the fully-claimed notice) and, otherwise, drops the single-use intent cookie and starts the OAuth step-up the App's credentials select: a secret-less App mints the signed bind-state cookie the POST bind route mints and 302s to the GitHub authorize URL; an App with a stored secret mints the App-user state cookie and 302s to the App's authorize URL (§ Repository claims); a secret with no Client ID answers 409 `credentials_incomplete`. A tampered, missing, expired or mismatched intent answers 403 with no write and no OAuth.
 
-The confirmation page is zero-script HTML. It names the installation's GitHub account (organization or user) beside the App, so the manager can verify what is being claimed before submitting, and renders one form per candidate — a single candidate still renders one form and needs that explicit submit. Each form carries the installation id and the signed intent as hidden fields and the claim action as its button; the page states the claim's exclusivity and irreversibility, writes nothing and starts no OAuth. On the repo-claim face the same page lists the repositories that will be claimed and says that only repositories the caller administers are taken, while a repository another workspace already claims stays with it. Only a submitted form starts the step-up: the GET never does, even with a single candidate.
+The confirmation page is zero-script HTML and renders through `taskPage` (§ Standalone task pages). It names the installation's GitHub account (organization or user) beside the App, so the manager can verify what is being claimed before submitting, and renders one form per candidate — a single candidate still renders one form and needs that explicit submit. Each form carries the installation id and the signed intent as hidden fields and the claim action as its button; the page writes nothing and starts no OAuth. The copy follows the App's credentials and never mixes the two modes: the secret-less legacy face states the claim's exclusivity and the first-binder conflict (`claimExclusive`, `claimConflict`), while the repo-claim face lists the repositories that will be claimed under the eligibility line `claimRepoEligibility` and the note `claimRepoNote` — only repositories the caller administers are taken, and a repository another workspace already claims stays with it — and states no exclusivity. The irreversibility line (`claimIrreversible`) is shared by both faces. Only a submitted form starts the step-up: the GET never does, even with a single candidate.
 
 On the secret-less App the claim itself is first-binder-wins and the installation-account check is unchanged: the OAuth callback still proves, with the signed-in manager's own GitHub user token, that they administer the installation's account — the user themselves, or an organization where they are an `active` admin — before the guarded `UPDATE … SET bound_workspace_id` runs. The completed claim also records the installation when GitHub's `installation` webhook has not landed yet: one insert-only row (`recordIfMissing`) rides the bind's batch and is deleted again when the bind does not land, so a refusal leaves no row and a webhook-written or elsewhere-claimed row is never touched. A legacy bind landing between the POST and the callback answers 409 at the callback (`bindAdmission` re-proves the installation live and unbound). No route unbinds or transfers a live claim.
 
@@ -289,7 +290,30 @@ The login leg accepts exactly one return path — same origin, under `/setup/`, 
 
 `setup_url` is manifest-only. GitHub REST exposes `GET /app` and no `PATCH /app`, so the Worker cannot backfill it; an existing App claims automatically only after the operator sets its GitHub App settings **Setup URL** to `{origin}/setup/{appId}` (deploy note), and only a fresh install redirects — `setup_on_update` stays off. Without that setting an existing **shared** App without a stored client secret keeps the manual path: `POST /api/apps/:appId/bind-installation` plus its pending list, unchanged and shared-only. With a stored secret the bind route refuses (`409 repo_claims_available`), so the setup URL is the only claim path — set it before the creator sets the secret. An existing **owned** App has no manual claim action and needs none to review: creation already writes its install state and the owner is admitted on every repository of its own App, so its installations review, and only the installation-account record (`bound_workspace_id`) is missing until a claim happens.
 
-The App detail payload states the claim: `installation` is the installation this workspace claimed (id, account login, removed flag) or null, `installations[]` names a claiming workspace only when it is another one, and `claim_setup_url` is the App-level setup URL a manager can copy. It states the App's OAuth client secret only as `client_secret_configured` / `client_secret_settable` (§ Repository claims; the App detail page's matrix).
+The App detail payload states the claim: `installation` is the installation this workspace claimed (id, account login, removed flag) or null, `installations[]` names a claiming workspace only when it is another one, `workspace_claims` is the persistent receipt of this workspace's repository claims (one `installation_id` / `repo_owner` / `repo_name` row per claim, another workspace's rows filtered out), and `claim_setup_url` is the App-level setup URL a manager can copy. It states the App's OAuth client secret only as `client_secret_configured` / `client_secret_settable` (§ Repository claims; the App detail page's matrix).
+
+#### Standalone task pages
+
+Every standalone SSR task face — the setup confirmation, the claim result, the
+claim notices and the SSR refusal faces (`errorPage`, `forbiddenPage`,
+`notFoundPage`, `noticePage`, `removedPage`, `maintenancePage`) — renders
+through one shell, `taskPage`
+(`src/dashboard/views.ts`): no console chrome, one centered column, one card.
+Its slots are a heading and lede, optional facts, pre-rendered content, one
+notice, one action row carrying at most one primary action, and an optional
+footer note; `refusal` drops the masthead and the identity line and places the
+brand inside the card. The shell escapes `heading`, `lede` and each fact's
+label and value; `notice.text`, `content`, `actions` and `meta` arrive
+pre-rendered because callers compose links, lists and forms, and every current
+caller escapes its interpolations. The visual contract is the static prototype
+`src/design-system/prototypes/claim-flow.html`; product copy stays in
+`src/i18n/*`.
+
+The shell is zero-build template HTML. It reads the generated SSR token table
+(`ssr-tokens.generated.ts`) and never imports the SPA token bundle, so no
+palette is copied into the SSR face. Dark is the deterministic default, and the
+pre-paint bootstrap in `page()` honors the stored `mstar.dashboard.theme`
+choice before first paint.
 
 ### Derived Blocked state
 
