@@ -20,7 +20,7 @@ export const zhCN: Dictionary = {
     workspaceSwitcher: "工作区",
     newWorkspace: "新建工作区",
     newWorkspaceBlockedFreeSlot:
-      "你已属于一个免费工作区 — 每个账号限一个。请删除它，或请其所有者移除你，然后再创建新的工作区。",
+      "你已属于一个免费工作区 — 每个账号限一个。请在其工作区设置的「配置」标签页中删除它（只有该工作区的所有者可以执行），或请所有者移除你，然后再创建新的工作区。",
     newWorkspaceBlockedFlag: "平台当前已关闭工作区创建。",
   },
   common: {
@@ -650,12 +650,6 @@ export const zhCN: Dictionary = {
     pendingInvites: "{count} 个待接受的邀请",
     reviewAttemptsLabel: "本月审查次数",
     reviewAttemptsHint: "只计数，不限额。",
-    deleteWorkspace: "删除工作区",
-    deleteWorkspaceTitle: "删除此工作区？",
-    deleteWorkspaceBody:
-      "此操作无法撤销。成员将失去访问权限，待接受的邀请将被撤销，本工作区内的 App 将不再接受审查。已开始的审查不会被取消。",
-    deleteWorkspaceFailed: "无法删除工作区 — 请重试。",
-    deleteWorkspaceNotOwner: "只有工作区所有者才能删除它。",
     inviteLabel: "按 GitHub 登录名邀请",
     invitePlaceholder: "例如 octocat",
     inviteButton: "邀请成员",
@@ -759,6 +753,20 @@ export const zhCN: Dictionary = {
     concurrencyRange: "可设置 {min}–{max}。",
     concurrencyUnreadable:
       "无法读取已存储的审查并发数，因此审查可能仍逐个运行。显示的数字只是兜底值。保存 {min}–{max} 之间的值会设置本工作区的值，重新读取可刷新；若刷新后仍提示，请联系平台运维。",
+    deleteHeading: "删除工作区",
+    deleteDescription: "删除会移除本工作区及其全部内容。只有所有者可以执行。",
+    deleteButton: "删除工作区",
+    deleteDialogTitle: "删除此工作区？",
+    deleteDialogBody:
+      "此操作无法撤销。成员将失去访问权限，待接受的邀请将被撤销，本工作区内的 App 将不再接受审查。已开始的审查不会被取消。",
+    deleteNameLabel: "输入 {name} 以确认",
+    deleteNamePlaceholder: "工作区名称",
+    deleteNameMismatch: "名称与此工作区不一致。",
+    deleteNotOwner: "只有工作区所有者才能删除它。",
+    deleteOfficial:
+      "这是平台的官方工作区——它承载共享 App，因此无法删除。请先联系平台运维转移该指定。",
+    deleteFailed: "无法删除工作区 — 请重试。",
+    deleteOwnerOnly: "只有工作区所有者可以删除此工作区。",
   },
   support: {
     heading: "支持访问",

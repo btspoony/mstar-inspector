@@ -4,22 +4,17 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { installDom } from "./dom";
 import { t } from "../../src/i18n";
-import { FLASH_STORAGE_KEY, takeFlash } from "../../src/spa/flash";
 import { Layout } from "../../src/spa/Layout";
 import { formatRelativeTime } from "../../src/spa/relative-time";
 import {
-  DeleteWorkspaceAction,
   WorkspacePanel,
-  deleteRefusal,
-  deleteWorkspace,
   inviteFailureNotice,
-  leaveWorkspaceForDashboard,
   loadMembersPage,
   MembersList,
   postMemberWrite,
   showsPendingInvites,
 } from "../../src/spa/pages/MembersPage";
-import type { InviteRow, MemberRow, WorkspaceRole } from "../../src/spa/pages/data";
+import type { InviteRow, MemberRow } from "../../src/spa/pages/data";
 
 const invite = (): InviteRow => ({
   id: "i1",
@@ -370,114 +365,6 @@ describe("workspace settings block", () => {
     expect(html).toContain("128");
   });
 
-  test("the delete entry renders for the owner only", () => {
-    const render = (role: WorkspaceRole | null) =>
-      renderToStaticMarkup(
-        createElement(DeleteWorkspaceAction, { locale: "en", role, busy: false, onDelete: () => {} }),
-      );
-    expect(render("owner")).toContain("Delete workspace");
-    for (const role of ["admin", "member", null] as const) expect(render(role)).toBe("");
-  });
-
-  test("the confirmation title, body and button are the Product copy verbatim", () => {
-    expect(t("en", "members.deleteWorkspaceTitle")).toBe("Delete this workspace?");
-    expect(t("en", "members.deleteWorkspaceBody")).toBe(
-      "This cannot be undone. Members will lose access, pending invites will be cancelled, and Apps in this workspace will no longer be reviewed. A review that has already started is not cancelled.",
-    );
-    expect(t("en", "members.deleteWorkspace")).toBe("Delete workspace");
-    expect(t("en", "notice.success.workspaceDeleted")).toBe(
-      "Workspace deleted. Its Apps are not reviewed.",
-    );
-    expect(t("zh_CN", "notice.success.workspaceDeleted")).toBe("工作区已删除，其 App 不再接受审查。");
-  });
-
-  test("confirm posts to the workspace delete route, then lands on /dashboard", async () => {
-    const calls: Array<{ url: string; method: string }> = [];
-    const redirects: string[] = [];
-    const realFetch = globalThis.fetch;
-    const scope = globalThis as {
-      window?: { location: { assign: (url: string) => void } };
-      sessionStorage?: Storage;
-    };
-    const store = new Map<string, string>();
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      calls.push({ url: String(input), method: init?.method ?? "GET" });
-      return new Response("", { status: 200 });
-    }) as unknown as typeof fetch;
-    scope.window = { location: { assign: (url: string) => redirects.push(url) } };
-    scope.sessionStorage = {
-      getItem: (key: string) => store.get(key) ?? null,
-      setItem: (key: string, value: string) => void store.set(key, value),
-      removeItem: (key: string) => void store.delete(key),
-    } as unknown as Storage;
-    try {
-      expect(await deleteWorkspace("/dashboard/acme")).toBe(200);
-      expect(calls).toEqual([{ url: "/dashboard/acme/api/workspace/delete", method: "POST" }]);
-      expect(redirects).toEqual(["/dashboard"]);
-
-      const line = "Workspace deleted. Its Apps are not reviewed.";
-      const landing = renderToStaticMarkup(
-        createElement(Layout, {
-          boot: { locale: "en", login: "octocat", name: null },
-          pathname: "/dashboard",
-          flash: takeFlash(),
-          children: createElement("p", null, "page"),
-        }),
-      );
-      expect(landing.split(line).length - 1).toBe(1);
-      expect(store.has(FLASH_STORAGE_KEY)).toBe(false);
-    } finally {
-      globalThis.fetch = realFetch;
-      delete scope.window;
-      delete scope.sessionStorage;
-    }
-  });
-
-  test("a 404 delete leaves for the dashboard carrying the one-shot unavailable flash", async () => {
-    const redirects: string[] = [];
-    const calls: string[] = [];
-    const realFetch = globalThis.fetch;
-    const scope = globalThis as {
-      window?: { location: { assign: (url: string) => void } };
-      sessionStorage?: Storage;
-    };
-    const store = new Map<string, string>();
-    globalThis.fetch = (async (input: unknown) => {
-      calls.push(String(input));
-      return new Response("", { status: 404 });
-    }) as unknown as typeof fetch;
-    scope.window = { location: { assign: (url: string) => redirects.push(url) } };
-    scope.sessionStorage = {
-      getItem: (key: string) => store.get(key) ?? null,
-      setItem: (key: string, value: string) => void store.set(key, value),
-      removeItem: (key: string) => void store.delete(key),
-    } as unknown as Storage;
-    try {
-      expect(deleteRefusal(404)).toEqual({ next: "leave" });
-      expect(await deleteWorkspace("/dashboard/acme")).toBe(404);
-      expect(redirects).toEqual([]);
-      expect(store.size).toBe(0);
-
-      leaveWorkspaceForDashboard();
-      expect(redirects).toEqual(["/dashboard"]);
-      const line = "This workspace is no longer available to you.";
-      const landing = renderToStaticMarkup(
-        createElement(Layout, {
-          boot: { locale: "en", login: "octocat", name: null },
-          pathname: "/dashboard",
-          flash: takeFlash(),
-          children: createElement("p", null, "page"),
-        }),
-      );
-      expect(landing.split(line).length - 1).toBe(1);
-      expect(store.has(FLASH_STORAGE_KEY)).toBe(false);
-      expect(calls).toEqual(["/dashboard/acme/api/workspace/delete"]);
-    } finally {
-      globalThis.fetch = realFetch;
-      delete scope.window;
-      delete scope.sessionStorage;
-    }
-  });
 
   test("a mounted shell keeps the flash until the pathname changes", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard");
@@ -518,50 +405,6 @@ describe("workspace settings block", () => {
       await act(async () => root.unmount());
     } finally {
       cleanup();
-    }
-  });
-
-  test("a refused delete picks copy and next move by status", () => {
-    expect(deleteRefusal(403)).toEqual({
-      next: "reload",
-      kind: "warn",
-      key: "members.deleteWorkspaceNotOwner",
-    });
-    expect(deleteRefusal(404)).toEqual({ next: "leave" });
-    expect(t("en", "members.deleteWorkspaceNotOwner")).toBe("Only the workspace owner can delete it.");
-    expect(t("en", "notice.warn.workspaceUnavailable")).toBe(
-      "This workspace is no longer available to you.",
-    );
-    expect(deleteRefusal(500)).toEqual({
-      next: "stay",
-      kind: "error",
-      key: "members.deleteWorkspaceFailed",
-    });
-  });
-
-  test("a refused delete keeps the page in place and flashes nothing", async () => {
-    const redirects: string[] = [];
-    const realFetch = globalThis.fetch;
-    const scope = globalThis as {
-      window?: { location: { assign: (url: string) => void } };
-      sessionStorage?: Storage;
-    };
-    const store = new Map<string, string>();
-    globalThis.fetch = (async () => new Response("owner only", { status: 403 })) as unknown as typeof fetch;
-    scope.window = { location: { assign: (url: string) => redirects.push(url) } };
-    scope.sessionStorage = {
-      getItem: (key: string) => store.get(key) ?? null,
-      setItem: (key: string, value: string) => void store.set(key, value),
-      removeItem: (key: string) => void store.delete(key),
-    } as unknown as Storage;
-    try {
-      expect(await deleteWorkspace("/dashboard/acme")).toBe(403);
-      expect(redirects).toEqual([]);
-      expect(store.size).toBe(0);
-    } finally {
-      globalThis.fetch = realFetch;
-      delete scope.window;
-      delete scope.sessionStorage;
     }
   });
 });

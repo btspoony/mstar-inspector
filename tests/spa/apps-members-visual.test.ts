@@ -145,7 +145,6 @@ function expectFullPageRegions(name: string, html: string): void {
     t("en", "members.inviteButton"),
     t("en", "members.tableLogin"),
     t("en", "members.pendingHeading"),
-    t("en", "members.deleteWorkspace"),
   ]) {
     expect(html, `${name} ${marker}`).toContain(marker);
   }

@@ -33,7 +33,6 @@ import type { SpaBoot } from "../boot";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
-import { setFlash } from "../flash";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
 import {
@@ -96,30 +95,6 @@ export function inviteFailureNotice(
   if (duplicate) return { kind: "warn", key: "notice.warn.invitePending" };
   if (existed) return { kind: "warn", key: "notice.warn.alreadyMember" };
   return { kind: "error", key: "notice.error.inviteFailed" };
-}
-
-/**
- * What a refused delete must say and do next.
- *
- * 403: this viewer is no longer the owner — the page stays and a background
- * reload refreshes `memberRole`, which is what removes the stale owner-only
- * entry. 404: the workspace does not resolve for this viewer (deleted
- * elsewhere, or the membership is gone) — the page is dead, so it leaves for
- * the dashboard and carries its copy through the flash instead of an inline
- * notice it would never render. Any other status (a 5xx) keeps the generic
- * retry wording and leaves the page untouched.
- */
-export type DeleteRefusal =
-  | { next: "reload"; kind: NoticeKind; key: "members.deleteWorkspaceNotOwner" }
-  | { next: "leave" }
-  | { next: "stay"; kind: NoticeKind; key: "members.deleteWorkspaceFailed" };
-
-export function deleteRefusal(status: number): DeleteRefusal {
-  if (status === 403) {
-    return { next: "reload", kind: "warn", key: "members.deleteWorkspaceNotOwner" };
-  }
-  if (status === 404) return { next: "leave" };
-  return { next: "stay", kind: "error", key: "members.deleteWorkspaceFailed" };
 }
 
 /**
@@ -233,56 +208,6 @@ export function WorkspacePanel({
 }
 
 /**
- * The owner-only deletion entry. Non-owners never see it; the route refuses
- * them independently.
- */
-export function DeleteWorkspaceAction({
-  locale,
-  role,
-  busy,
-  onDelete,
-}: {
-  locale: Locale;
-  role: WorkspaceRole | null;
-  busy: boolean;
-  onDelete: () => void;
-}) {
-  if (role !== "owner") return null;
-  return (
-    <section className="flex flex-col gap-2">
-      <Button type="button" variant="destructive" className="w-fit" disabled={busy} onClick={onDelete}>
-        {t(locale, "members.deleteWorkspace")}
-      </Button>
-    </section>
-  );
-}
-
-/**
- * The owner's delete write: the one soft-delete route. A success lands on the
- * dashboard root — this workspace's own paths answer 404 afterwards — and
- * flashes the outcome once for the landing shell.
- */
-export async function deleteWorkspace(base: string): Promise<number> {
-  const { status } = await postForm(`${base}/api/workspace/delete`, {});
-  if (status < 400) {
-    setFlash("workspaceDeleted");
-    window.location.assign("/dashboard");
-  }
-  return status;
-}
-
-/**
- * The terminal 404 outcome: the workspace no longer resolves for this viewer,
- * so the page leaves for the dashboard carrying the one-shot "unavailable"
- * flash — the landing states it once. No background reload and no inline
- * notice: neither would have anything valid left to show.
- */
-export function leaveWorkspaceForDashboard(): void {
-  setFlash("workspaceUnavailable");
-  window.location.assign("/dashboard");
-}
-
-/**
  * The member list — one group card of list rows: identity (login, the viewer's
  * own row marked), the role pill, the join time with its absolute stamp as the
  * tooltip, and the row's actions menu. Split out of the stateful page so a real
@@ -387,7 +312,6 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
   const [inviteLogin, setInviteLogin] = useState("");
   const [inviteRole, setInviteRole] = useState<"admin" | "member">("member");
   const [pending, setPending] = useState<PendingAction | null>(null);
-  const [deleteOpen, setDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const roleLabel = (role: WorkspaceRole): string => t(locale, `members.role.${role}`);
@@ -511,29 +435,6 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
     }
   }
 
-  async function onConfirmDelete(): Promise<void> {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const status = await deleteWorkspace(base);
-      if (status >= 400) {
-        setDeleteOpen(false);
-        const refusal = deleteRefusal(status);
-        if (refusal.next === "leave") {
-          leaveWorkspaceForDashboard();
-          return;
-        }
-        const refreshed = refusal.next === "reload" ? await load({ background: true }) : true;
-        if (refreshed) setNotice({ kind: refusal.kind, message: t(locale, refusal.key) });
-      }
-    } catch {
-      setDeleteOpen(false);
-      setNotice({ kind: "error", message: t(locale, "members.deleteWorkspaceFailed") });
-    } finally {
-      setBusy(false);
-    }
-  }
-
   if (state === "loading") {
     return <PageSkeleton locale={locale} kind="table" />;
   }
@@ -644,14 +545,6 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
           ) : null}
         </>
       ) : null}
-      {state === "ok" ? (
-        <DeleteWorkspaceAction
-          locale={locale}
-          role={memberRole}
-          busy={busy}
-          onDelete={() => setDeleteOpen(true)}
-        />
-      ) : null}
       <Dialog
         open={pending !== null}
         onOpenChange={(open) => {
@@ -710,29 +603,6 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
               </DialogFooter>
             </>
           ) : null}
-        </DialogContent>
-      </Dialog>
-      <Dialog
-        open={deleteOpen}
-        onOpenChange={(open) => {
-          if (!open && !busy) setDeleteOpen(false);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t(locale, "members.deleteWorkspaceTitle")}</DialogTitle>
-            <DialogDescription>{t(locale, "members.deleteWorkspaceBody")}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <DialogClose asChild>
-              <Button variant="outline" disabled={busy}>
-                {t(locale, "common.cancel")}
-              </Button>
-            </DialogClose>
-            <Button variant="destructive" disabled={busy} onClick={() => void onConfirmDelete()}>
-              {t(locale, "members.deleteWorkspace")}
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
