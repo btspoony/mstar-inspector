@@ -16,7 +16,7 @@ import { postForm } from "../api";
 import { setFlash } from "../flash";
 import { apiBase } from "../workspace-base";
 import type { WorkspaceRole } from "./data";
-import { NoticeRegion, type NoticeKind, type OpNotice } from "./PageNotice";
+import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 
 /** The delete route's answer: status plus the `error` code its JSON body names. */
 export type DeleteOutcome = { status: number; error: string | null };
@@ -91,7 +91,18 @@ export function WorkspaceDeleteCard({
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  if (role !== "owner") return null;
+  // A 403 is authoritative: this viewer is no longer the owner, so the entry
+  // retires until a fresh mount resolves the role again. Retrying could only
+  // fail; the server is right and this render is stale.
+  const [ownerRefused, setOwnerRefused] = useState(false);
+  if (role !== "owner" || ownerRefused) {
+    // The retired entry still states why, instead of silently disappearing.
+    return ownerRefused ? (
+      <FlowSection title={t(locale, "workspace.deleteHeading")} subtitle={t(locale, "workspace.deleteDescription")}>
+        <PageNotice kind="warn" message={t(locale, "workspace.deleteNotOwner")} />
+      </FlowSection>
+    ) : null;
+  }
 
   const confirmed = typed.trim() === workspaceName.trim();
 
@@ -106,6 +117,10 @@ export function WorkspaceDeleteCard({
       if (refusal.next === "leave") {
         setFlash("workspaceUnavailable");
         window.location.assign("/dashboard");
+        return;
+      }
+      if (outcome.status === 403) {
+        setOwnerRefused(true);
         return;
       }
       setNotice({ kind: refusal.kind, message: t(locale, refusal.key) });

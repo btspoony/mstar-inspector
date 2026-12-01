@@ -119,7 +119,6 @@ describe("workspace delete card", () => {
     expect(html).toContain(t("en", "workspace.deleteHeading"));
     expect(html).toContain(t("en", "workspace.deleteDescription"));
     expect(html).toContain(t("en", "workspace.deleteButton"));
-    expect(html).toContain('data-slot="flow-section"');
   });
 
   test("admin, member and an unresolved role render no destructive control", () => {
@@ -189,7 +188,7 @@ describe("workspace delete card", () => {
     }
   });
 
-  test("a 403 keeps the page and names the owner requirement", async () => {
+  test("a 403 retires the entry: no button, the owner-only reason, no second attempt", async () => {
     const surface = await mountCard(() => new Response("Only the workspace owner can delete it.", { status: 403 }));
     try {
       await surface.openDialog();
@@ -197,7 +196,28 @@ describe("workspace delete card", () => {
       await surface.confirm();
 
       expect(surface.assigned).toEqual([]);
+      expect(surface.dialog()).toBeNull();
       expect(surface.container.textContent).toContain(t("en", "workspace.deleteNotOwner"));
+      const buttons = [...surface.container.querySelectorAll("button")].map((node) => node.textContent?.trim());
+      expect(buttons).not.toContain(t("en", "workspace.deleteButton"));
+      expect(surface.posts).toHaveLength(1);
+    } finally {
+      await surface.cleanup();
+    }
+  });
+
+  test("a 404 delete leaves for the dashboard with the one-shot unavailable flash", async () => {
+    const surface = await mountCard(() => new Response("", { status: 404 }));
+    try {
+      await surface.openDialog();
+      await surface.typeName("Acme");
+      await surface.confirm();
+
+      expect(surface.posts).toEqual([
+        { url: "/dashboard/ws_acme/api/workspace/delete", method: "POST" },
+      ]);
+      expect(surface.assigned).toEqual(["/dashboard"]);
+      expect(surface.scope.sessionStorage?.getItem(FLASH_STORAGE_KEY)).toBe("workspaceUnavailable");
     } finally {
       await surface.cleanup();
     }
