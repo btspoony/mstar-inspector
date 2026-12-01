@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.3.0",
-    "extracted": "2026-11-29",
+    "version": "19.4.0",
+    "extracted": "2026-11-30",
     "upstream": [
       "src/compat/rules/auth/*.kdl — every `login \"api-key\"` block carrying a `validate \"models-endpoint\"` entry",
       "src/compat/rules.json — the compiled auth rules (login kind + validate entry)"
@@ -147,6 +147,10 @@
     {
       "id": "typesafe",
       "url": "https://api.typesafe.ai/v1/models"
+    },
+    {
+      "id": "verda",
+      "url": "https://inference.verda.com/v1/models"
     },
     {
       "id": "wafer-serverless",
