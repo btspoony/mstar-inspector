@@ -2,7 +2,7 @@
 category: Fixed
 ---
 
-- **Month-window tests no longer depend on the calendar day.** The quota-version fixture uses an instant already in force instead of a fixed 15th of the month, and the archived-factor fixture writes `occurred_at` as an ISO-8601 instant instead of SQLite's `datetime('now')`, whose space-separated form sorted before the month window on the 1st.
+- **Month-window fixtures no longer assume the run is past the 15th.** The quota-version fixture uses an instant already in force, and the archived-factor fixture writes `occurred_at` in the ISO-8601 form the production writers use, so both pass on the 1st of a month.
 
 <!-- CN -->
-- **月度窗口测试不再依赖日期。** quota 版本 fixture 改用已生效的时刻，不再固定为本月 15 日；归档因子 fixture 的 `occurred_at` 改为 ISO-8601 时刻，替代在每月 1 日会排到月度窗口之前的 SQLite `datetime('now')`。
+- **月度窗口 fixture 不再假设运行日已过 15 日。** quota 版本 fixture 改用已生效的时刻；归档因子 fixture 的 `occurred_at` 改为生产写入使用的 ISO-8601 形式，因此两者在每月 1 日都能通过。
