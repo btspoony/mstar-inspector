@@ -8,6 +8,12 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-01
+
+### Fixed
+
+- **Setup preview no longer offers claimed repositories.** The setup confirmation page lists only the repositories you administer on that installation that no workspace has claimed for this App installation — a claim is exclusive per repository, so another workspace's claim hides a repository just as your own does — and when none remain it shows a no-claimable notice with no workspace form instead of an offer the claim would only re-report. A repository GitHub moved to another installation of the same App is still left to the callback's re-check.
+
 ## [1.3.1] - 2026-12-01
 
 ### Changed
