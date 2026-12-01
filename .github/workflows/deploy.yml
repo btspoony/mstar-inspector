@@ -25,10 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
 
@@ -66,18 +66,16 @@ jobs:
     permissions: { contents: read }   # no git push / API writes — digest recorded in run summary + artifacts
     runs-on: ubuntu-latest
     environment: staging
+    # NON-SECRET only. Every secret is declared on the exact run: step that
+    # consumes it, so a compromised action revision cannot read the credential
+    # set from a job-wide environment.
     env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}   # account id is public — configured as a variable
       OAUTH_CLIENT_ID: ${{ vars.OAUTH_CLIENT_ID }}   # client id is not sensitive — configured as a variable
       PLATFORM_OPERATORS: ${{ vars.PLATFORM_OPERATORS }}   # operator allowlist — logins are public identity
-      OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
-      DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
-      DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
-      ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # Bugbot #14: digest write-back merges origin/main — shallow clone has no merge base
 
@@ -97,7 +95,7 @@ jobs:
           fi
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
 
@@ -154,6 +152,8 @@ jobs:
         run: bun run build:spa
 
       - name: Verify Cloudflare account
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           test -n "$CLOUDFLARE_ACCOUNT_ID"   # account id is a variable — must be configured
           bunx wrangler whoami    # token/账户名佐证，输出进 run log（人工核对账户）
@@ -163,6 +163,8 @@ jobs:
       # must already be satisfied (they need only the API token, not the
       # dashboard secrets).
       - name: Apply D1 migrations (remote)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bunx wrangler d1 migrations apply mstar-inspector-db --remote
 
       # The replay file carries ONLY the App-attribution repair (INSERT…SELECT …
@@ -174,6 +176,8 @@ jobs:
       # the step above: replaying a per-person write here made every routine
       # deploy re-add every login (removed members included) to 'default'.
       - name: Re-run App attribution repair (workspace-backfill.sql, idempotent)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bunx wrangler d1 execute mstar-inspector-db --remote --file scripts/workspace-backfill.sql
 
       # ABORT GATE: every execution-facing App read INNER JOINs
@@ -181,6 +185,8 @@ jobs:
       # pipeline. Ordered before EVERY deploy-capable step — `wrangler secret
       # bulk` publishes a version just as `wrangler deploy` does.
       - name: Assert zero orphan Apps (pre-deploy gate)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bun scripts/assert-tenant-attribution.ts --db mstar-inspector-db
 
       # ABORT GATE: the runtime validates the key lazily, so a malformed
@@ -190,9 +196,16 @@ jobs:
       # it holds on an empty one. Ordered before every version-publishing step,
       # same as the attribution gate.
       - name: Assert usable encryption key (pre-deploy gate)
+        env:
+          DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
         run: bun scripts/assert-encryption-key.ts
 
       - name: Write required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+          DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
+          DASHBOARD_ENCRYPTION_KEY: ${{ secrets.DASHBOARD_ENCRYPTION_KEY }}
         run: |
           : "${OAUTH_CLIENT_ID:?required}" "${OAUTH_CLIENT_SECRET:?required}" \
             "${DASHBOARD_SESSION_SECRET:?required}" "${DASHBOARD_ENCRYPTION_KEY:?required}"
@@ -202,17 +215,22 @@ jobs:
                   DASHBOARD_ENCRYPTION_KEY: env.DASHBOARD_ENCRYPTION_KEY}' \
             | bunx wrangler secret bulk
 
-      - name: Write optional ALERT_WEBHOOK_URL secret
-        if: env.ALERT_WEBHOOK_URL != ''
-        run: "jq -n '{ALERT_WEBHOOK_URL: env.ALERT_WEBHOOK_URL}' | bunx wrangler secret bulk"
-
-      - name: Remove ALERT_WEBHOOK_URL secret (unset = log-only)
-        if: env.ALERT_WEBHOOK_URL == ''
-        run: "jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk"
+      - name: Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          if [ -n "$ALERT_WEBHOOK_URL" ]; then
+            jq -n '{ALERT_WEBHOOK_URL: env.ALERT_WEBHOOK_URL}' | bunx wrangler secret bulk
+          else
+            jq -n '{ALERT_WEBHOOK_URL: null}' | bunx wrangler secret bulk
+          fi
 
       - name: Deploy Worker
         id: deploy
         shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           # No plaintext var carries review behaviour: the review depth,
           # Pause/Resume, the Check gate and the concurrency caps are D1 rows
@@ -302,16 +320,20 @@ jobs:
       # Post-deploy re-check: the artifact now serving traffic is the one the
       # pre-deploy gate approved; the same question is asked against it.
       - name: Assert zero orphan Apps (post-deploy)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bun scripts/assert-tenant-attribution.ts --db mstar-inspector-db
       # The routing gate is deployment-owned (docs/deploy.md): a successful
       # deploy opens `review.route.workflow` so the just-shipped Workflow route
       # serves. The upsert is idempotent and runs against THIS environment's
       # own database — the operator surface no longer writes it.
       - name: Open the review routing gate (idempotent)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bunx wrangler d1 execute mstar-inspector-db --remote --file scripts/review-route-gate.sql
 
       - name: Upload deploy evidence artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deploy-evidence
           path: |
