@@ -8,6 +8,14 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-01
+
+### Changed
+
+- **One standalone task-page shell.** Setup confirmation, claim result and claim notices now render through `taskPage`, a centered console-free shell whose layout follows the static `claim-flow.html` prototype.
+- **Claimed installations are no longer re-offered, and claim copy follows the claim mode.** An installation this workspace has already claimed repositories from leaves its pending list, while other workspaces keep seeing it; the confirmation page states repository-scoped eligibility for repo claims and keeps the exclusivity and conflict copy for the legacy installation-wide claim.
+- **App detail shows this workspace's claimed repositories.** A repository claim now leaves a persistent receipt on the App detail instead of existing only on the one-time result page.
+
 ## [1.3.0] - 2026-12-01
 
 ### Fixed
