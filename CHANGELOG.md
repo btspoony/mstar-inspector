@@ -8,6 +8,18 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-01
+
+### Fixed
+
+- **OAuth client secret is creator-only.** The client-secret block renders only in the GitHub App section of an App the workspace owns; installed, blocked-manager and member faces never show it, whatever the payload states. Only the App creator gets the save/rotate input.
+- **Stored credentials are one table.** Private key, webhook secret and OAuth client secret are listed together with their state.
+- **Month-window fixtures no longer assume the run is past the 15th.** The quota-version fixture uses an instant already in force, and the archived-factor fixture writes `occurred_at` in the ISO-8601 form the production writers use, so both pass on the 1st of a month.
+
+### Changed
+
+- **harness engine, CLI and image ref move to 5.0.1**: the root and `packages/runner` manifests move `@mstar-harness/engine` from `^5.0.0`/`5.0.0` to `^5.0.1`/`5.0.1`, and both lockfiles re-resolve. The image pin moves with them — `HARNESS_VERSION`/`harnessRef` (tag v5.0.1, deref `2d6dbe36f65db88dc2a887feb224c151a384703b`), the global-install `@mstar-harness/cli` 5.0.1 and its lock, and the Dockerfile clone ref. The omp SDK stays on 19.4.0. The `# image-inputs:` fingerprint is refreshed in the same commit because `packages/runner/package.json` and its lockfile are image inputs.
+
 ## [1.2.2] - 2026-11-30
 
 ### Fixed

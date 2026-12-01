@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-01
+
+### Fixed
+
+- **OAuth client secret 仅限 App 创建者。** 凭据区只出现在工作区拥有的 App 的 GitHub App 配置区；已安装、blocked-manager 与成员视图都不显示，无论 payload 内容如何。只有 App 创建者能拿到保存/轮换输入框。
+- **已保存凭据统一展示。** 私钥、webhook secret 与 client secret 以一张表并列展示状态。
+- **月度窗口 fixture 不再假设运行日已过 15 日。** quota 版本 fixture 改用已生效的时刻；归档因子 fixture 的 `occurred_at` 改为生产写入使用的 ISO-8601 形式，因此两者在每月 1 日都能通过。
+
+### Changed
+
+- **harness engine、CLI 与镜像 ref 升至 5.0.1**：根目录与 `packages/runner` 的 `@mstar-harness/engine` pin 从 `^5.0.0`/`5.0.0` 升到 `^5.0.1`/`5.0.1`，两个 lock 重新解析。镜像 pin 一并移动——`HARNESS_VERSION`/`harnessRef`（tag v5.0.1，deref `2d6dbe36f65db88dc2a887feb224c151a384703b`）、全局安装的 `@mstar-harness/cli` 5.0.1 及其 lock、以及 Dockerfile 克隆 ref。omp SDK 仍停留在 19.4.0。同一提交中刷新了 `# image-inputs:` 指纹，因为 `packages/runner/package.json` 及其 lock 是镜像输入。
+
 ## [1.2.2] - 2026-11-30
 
 ### Fixed
