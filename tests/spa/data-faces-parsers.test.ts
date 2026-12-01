@@ -462,7 +462,9 @@ describe("parseApps — a pending row without can_bind is shown, not dropped", (
 
   test("an older row survives with the bind action withheld", () => {
     const parsed = parseApps(payload([pending]));
-    expect(parsed?.pending_installations).toEqual([{ ...pending, can_bind: false }]);
+    expect(parsed?.pending_installations).toEqual([
+      { ...pending, can_bind: false, claim_mode: "installation" },
+    ]);
   });
 
   test("a stated true is preserved, and rows mix without losing either", () => {

@@ -51,6 +51,7 @@ import {
   seatSelectValue,
   splitModelChain,
   chainRowKey,
+  claimModeOf,
   moveChainEntry,
   type ChainTab,
   type BotConfigSections,
@@ -726,8 +727,17 @@ export function AppInstallSection({
         <div className="flex flex-col gap-2">
           <p className="text-sm font-medium">{t(locale, "settings.claimPendingHeading")}</p>
           {/* The eligibility and the irreversibility are the claim's own facts, not a warning. */}
-          <p className="text-sm text-muted-foreground">{t(locale, "settings.claimRepoEligibility")}</p>
-          <p className="text-sm text-muted-foreground">{t(locale, "settings.claimRepoNote")}</p>
+          {claimModeOf(pendingInstallations[0]) === "repo" ? (
+            <>
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimRepoEligibility")}</p>
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimRepoNote")}</p>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimExclusive")}</p>
+              <p className="text-sm text-muted-foreground">{t(locale, "settings.claimConflict")}</p>
+            </>
+          )}
           <p className="text-sm text-muted-foreground">{t(locale, "settings.claimIrreversible")}</p>
           <p className="text-xs text-muted-foreground">{t(locale, "apps.installReturnHint")}</p>
           <ul className="flex flex-col gap-2">

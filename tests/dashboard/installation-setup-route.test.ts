@@ -356,6 +356,11 @@ describe("GET /setup/{appId}", () => {
       const res = await call(db, setupPath(bad), "alice");
       expect(res.status, bad).toBe(400);
       expect(res.headers.get("content-type")).toContain("text/html");
+      // A plain refusal is not a sign-in failure: its page title names the
+      // operation, and the sign-in story stays off the page.
+      const html = await res.text();
+      expect(html, bad).toContain(t("en", "common.error.operationErrorTitle"));
+      expect(html, bad).not.toContain(t("en", "common.error.signInErrorTitle"));
     }
     expect(written(db)).toBe(before);
   });

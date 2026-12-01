@@ -196,6 +196,14 @@ export type AppInstallationRow = {
 };
 
 /**
+ * How a pending installation would be claimed: per repository when the App
+ * holds a stored client secret (the claim route diverts to repo setup), the
+ * whole installation otherwise (legacy org-admin bind). The UI's claim copy
+ * follows this, never the App's age.
+ */
+export type ClaimMode = "repo" | "installation";
+
+/**
  * The outcome of binding one installation to a workspace. `app_unavailable` is
  * the App losing its live+shared state between the route's admission and this
  * write: the write refuses, and the route answers the same `unknown app` it
@@ -2196,10 +2204,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       appId: string,
       canBind: boolean,
       workspaceId: string,
-    ): Promise<Array<AppInstallationRow & { can_bind: boolean }>> {
+    ): Promise<Array<AppInstallationRow & { can_bind: boolean; claim_mode: ClaimMode }>> {
       const res = await db
         .prepare(
-          `SELECT i.installation_id, i.account_login, i.seen_at FROM github_app_installations i
+          `SELECT i.installation_id, i.account_login, i.seen_at,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
+             FROM github_app_installations i
              JOIN github_apps g ON g.id = i.app_id
             WHERE i.app_id = ?1 AND i.removed_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM workspaces bw
@@ -2209,7 +2219,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             ORDER BY i.seen_at DESC, i.installation_id`,
         )
         .bind(appId, workspaceId)
-        .all<AppInstallationRow>();
+        .all<AppInstallationRow & { claim_mode: ClaimMode }>();
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 
@@ -2506,14 +2516,21 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       workspaceId: string,
     ): Promise<
       Array<
-        AppInstallationRow & { app_id: string; app_github_app_id: number; app_name: string; can_bind: boolean }
+        AppInstallationRow & {
+          app_id: string;
+          app_github_app_id: number;
+          app_name: string;
+          can_bind: boolean;
+          claim_mode: ClaimMode;
+        }
       >
     > {
       const res = await db
         .prepare(
           `SELECT i.installation_id, i.account_login, i.seen_at, i.app_id,
                   g.github_app_id AS app_github_app_id,
-                  COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS app_name
+                  COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS app_name,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
              FROM github_app_installations i
              JOIN github_apps g ON g.id = i.app_id
             WHERE i.removed_at IS NULL
@@ -2524,7 +2541,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             ORDER BY i.seen_at DESC, i.installation_id`,
         )
         .bind(workspaceId)
-        .all<AppInstallationRow & { app_id: string; app_github_app_id: number; app_name: string }>();
+        .all<
+          AppInstallationRow & {
+            app_id: string;
+            app_github_app_id: number;
+            app_name: string;
+            claim_mode: ClaimMode;
+          }
+        >();
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 

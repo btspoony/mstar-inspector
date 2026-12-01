@@ -55,6 +55,7 @@ export const zhCN: Dictionary = {
       forbiddenBody: "此页面仅限控制台管理员访问。你当前以 {login} 登录 — 返回 /dashboard。",
       notFoundTitle: "页面不存在",
       notFoundBody: "此页面不存在，或当前工作空间无权访问。返回 /dashboard。",
+      operationErrorTitle: "无法完成操作",
       signInErrorTitle: "登录错误",
       signInErrorBody: "登录失败。{message} 未创建会话。请返回 /dashboard/login 重试。",
     },

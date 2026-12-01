@@ -857,7 +857,8 @@ export function noticePage(
  * OAuth failure surface: red-700 banner + what-to-do-next (DESIGN.md § State
  * legibility). `plain` renders the message alone — the setup faces' refusal,
  * where the caller's session is fine and the sign-in-failed story would be
- * wrong (the prototype's "one sentence + one way back").
+ * wrong (the prototype's "one sentence + one way back"); only its page title
+ * remains, and it says what happened rather than naming a sign-in.
  */
 export function errorPage(message: string, locale: Locale = "en", plain = false): string {
   const body = plain
@@ -867,7 +868,7 @@ export function errorPage(message: string, locale: Locale = "en", plain = false)
         '<a href="/dashboard/login">/dashboard/login</a>',
       );
   return taskPage({
-    title: t(locale, "common.error.signInErrorTitle"),
+    title: t(locale, plain ? "common.error.operationErrorTitle" : "common.error.signInErrorTitle"),
     heading: plain ? "" : t(locale, "common.error.signInErrorTitle"),
     notice: { tone: "danger", text: body },
     actions:

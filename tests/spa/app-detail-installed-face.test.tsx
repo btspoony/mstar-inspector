@@ -105,7 +105,13 @@ function managerPayload(): SettingsManagePayload {
     can_configure_bot: true,
     installation: { id: 88123456, account_login: "btspoony", removed: false },
     pending_installations: [
-      { installation_id: 99231774, account_login: null, seen_at: "2026-11-27 09:00", can_bind: true },
+      {
+        installation_id: 99231774,
+        account_login: null,
+        seen_at: "2026-11-27 09:00",
+        can_bind: true,
+        claim_mode: "repo",
+      },
     ],
     blocked: false,
     blocked_reason: null,
@@ -349,6 +355,29 @@ describe("installed face — manager", () => {
     expect(unbound).toContain(t("en", "apps.installReturnHint"));
     expect(unbound).toContain("When a setup URL is configured, GitHub returns you automatically");
     expect(unbound).toContain("if you land anywhere else, come back to this page and claim it");
+  });
+
+  test("a legacy App's pending installation states whole-installation terms, not the repo pair", () => {
+    // No stored client secret: the bind takes the whole installation, so the
+    // block states exclusivity and the conflict rule instead of repo claims.
+    const unbound = renderFace({
+      ...managerPayload(),
+      installation: null,
+      pending_installations: [
+        {
+          installation_id: 99231774,
+          account_login: null,
+          seen_at: "2026-11-27 09:00",
+          can_bind: true,
+          claim_mode: "installation",
+        },
+      ],
+    });
+    expect(unbound).toContain(t("en", "settings.claimExclusive"));
+    expect(unbound).toContain(t("en", "settings.claimConflict"));
+    expect(unbound).toContain(t("en", "settings.claimIrreversible"));
+    expect(unbound).not.toContain(t("en", "settings.claimRepoEligibility"));
+    expect(unbound).not.toContain(t("en", "settings.claimRepoNote"));
   });
 
   test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {

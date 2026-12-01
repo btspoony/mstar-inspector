@@ -103,11 +103,21 @@ describe("F2-3 — the Apps list answers 200 and binds only what its SQL uses", 
     const parsed = parseApps(await res.json());
     expect(parsed).not.toBeNull();
     expect((parsed as AppsPayload).pending_installations?.map((row) => row.installation_id)).toEqual([9901]);
+    // The fixture App stores no client secret, so the row takes the legacy
+    // whole-installation bind — and says so.
+    expect((parsed as AppsPayload).pending_installations?.map((row) => row.claim_mode)).toEqual(["installation"]);
     // The fixture throws on any bind whose value count differs from the
     // statement's parameter count, so reaching this line at all proves every
     // statement's bind matches — including the named pending statement, which
     // has NO placeholder. D1 rejects a surplus parameter; bun:sqlite does not.
     expect(db.boundValueCounts!.length).toBeGreaterThan(before);
+  });
+
+  test("a stored client secret states the repo claim mode instead", async () => {
+    const db = await world();
+    db.raw.prepare("UPDATE github_apps SET client_secret_enc = 'enc' WHERE id = ?").run(SHARED_APP);
+    const parsed = parseApps(await (await list(db, "alice")).json()) as AppsPayload;
+    expect(parsed.pending_installations?.map((row) => row.claim_mode)).toEqual(["repo"]);
   });
 
   test("a repo claim by this workspace removes the installation from its pending rows", async () => {

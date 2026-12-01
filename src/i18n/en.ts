@@ -75,6 +75,7 @@ export const en = {
       notFoundTitle: "Not found",
       notFoundBody:
         "This page does not exist, or it is not available in this workspace. Back to /dashboard.",
+      operationErrorTitle: "Operation unavailable",
       signInErrorTitle: "Sign-in error",
       signInErrorBody:
         "Sign-in failed. {message} No session was created. Return to /dashboard/login to try again.",

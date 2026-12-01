@@ -132,6 +132,7 @@ export type PendingBindRow = {
   app_github_app_id: number;
   app_name: string;
   can_bind: boolean;
+  claim_mode: ClaimMode;
 };
 function isPendingBindRow(value: unknown): value is PendingBindRow {
   return (
@@ -143,11 +144,16 @@ function isPendingBindRow(value: unknown): value is PendingBindRow {
     typeof value.app_name === "string" &&
     isNullableString(value.account_login) &&
     typeof value.seen_at === "string" &&
-    (value.can_bind === undefined || typeof value.can_bind === "boolean")
+    (value.can_bind === undefined || typeof value.can_bind === "boolean") &&
+    (value.claim_mode === undefined || isClaimMode(value.claim_mode))
   );
 }
 function pendingBindRow(value: PendingBindRow): PendingBindRow {
-  return { ...value, can_bind: value.can_bind === true };
+  return {
+    ...value,
+    can_bind: value.can_bind === true,
+    claim_mode: value.claim_mode ?? "installation",
+  };
 }
 /** One row of the "Bots I can use" read (D6): the bot plus the caller's month. */
 export type UsableBotRow = {
@@ -644,6 +650,16 @@ export type BoundInstallation = {
   removed: boolean;
 };
 /**
+ * How a pending installation would be claimed: per repository for an App with
+ * a stored client secret, the whole installation for a legacy App. Older
+ * payloads omit it; an unlabelled row keeps the conservative whole-installation
+ * copy rather than promising repository claims it may not honour.
+ */
+export type ClaimMode = "repo" | "installation";
+export function claimModeOf(row: { claim_mode?: ClaimMode } | undefined): ClaimMode {
+  return row?.claim_mode ?? "installation";
+}
+/**
  * One installation the bot already carries that no live target references —
  * the install block's bind source. `account_login` is NULL until the webhook
  * reports it, exactly like the bound row.
@@ -653,6 +669,7 @@ export type PendingInstallation = {
   account_login: string | null;
   /** Null for a claim-only roster row the App's webhook has never reported. */
   seen_at: string | null;
+  claim_mode?: ClaimMode;
 };
 /**
  * A pending installation plus the server's own answer to "may THIS caller bind
@@ -721,6 +738,9 @@ export type TargetReviewSlice = {
 function isInstallationRow(value: unknown): value is InstallationRow {
   return isPendingInstallationList([value]) && isNullableString((value as Record<string, unknown>).bound_workspace_name ?? null);
 }
+function isClaimMode(value: unknown): value is ClaimMode {
+  return value === "repo" || value === "installation";
+}
 function isPendingInstallationList(value: unknown): value is PendingInstallation[] {
   return (
     Array.isArray(value) &&
@@ -733,7 +753,8 @@ function isPendingInstallationList(value: unknown): value is PendingInstallation
         isNullableString(row.account_login) &&
         // A claim-only roster row has never been seen by a webhook: its
         // `seen_at` is null, and the UI renders `common.time.never` for it.
-        isNullableString(row.seen_at ?? null),
+        isNullableString(row.seen_at ?? null) &&
+        (row.claim_mode === undefined || isClaimMode(row.claim_mode)),
     )
   );
 }
