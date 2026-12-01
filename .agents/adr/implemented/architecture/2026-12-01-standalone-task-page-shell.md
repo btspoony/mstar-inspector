@@ -38,15 +38,18 @@ which repositories this workspace holds.
 faces: a page plane, a masthead carrying the brand and the signed-in identity, a
 single card, a heading and lede, optional facts, pre-rendered content, one
 notice, one action row with at most one primary action, and an optional footer
-note. `refusal` drops the masthead and the identity line for faces that must not
-look like a signed-in console. `setupDocument` is deleted. `setupConfirmPage`,
-`claimResultPage` and `claimNoticePage` (`src/dashboard/index.ts`) all render
-through `taskPage`, and so do the SSR refusal faces `errorPage`,
+note. `refusal` drops the masthead and the identity line and places the brand
+inside the card, for faces that must not look like a signed-in console.
+`setupDocument` is deleted. `setupConfirmPage`, `claimResultPage` and
+`claimNoticePage` (`src/dashboard/index.ts`) all render through `taskPage`, and
+so do the SSR refusal faces `errorPage`,
 `forbiddenPage`, `notFoundPage`, `noticePage`, `removedPage` and
 `maintenancePage` (`src/dashboard/views.ts`).
 
-Text slots are escaped by the shell; `content`, `actions` and `meta` arrive
-pre-rendered because callers compose links, lists and forms. The shell owns the
+The shell escapes `heading`, `lede` and each fact's label and value.
+`notice.text`, `content`, `actions` and `meta` arrive pre-rendered because
+callers compose links, lists and forms, and every current caller escapes its
+interpolations. The shell owns the
 page-level concerns — title, theme bootstrap, the one `<style>` block — so a
 caller cannot reintroduce a second stylesheet or a second doctype.
 
@@ -71,7 +74,11 @@ shipped strings, it does not become their source.
 installation's claim follows, and both pending store reads produce it:
 `listPendingInstallations` and `listWorkspacePendingInstallationsNamed`
 (`src/dashboard/apps-store.ts`) derive it from whether the App stores a client
-secret. The confirmation page reads that mode and never mixes the two vocabularies:
+secret. The SPA pending surfaces read that field and choose their copy from it.
+The SSR confirmation page does not read the row: `setupConfirmPage` branches on
+its own `repoFace` input, derived from the same App credential fact (a stored
+client secret), so both surfaces split on one stored fact without sharing a
+payload. Neither mixes the two vocabularies:
 
 - **`repo`** — repository-scoped. The page lists the repositories the caller
   administers, leads with repository eligibility and closes with the note that
@@ -103,10 +110,11 @@ other workspace, and the physical row is untouched.
   own body, so the result and notice faces keep their copies and the next state
   copies them again. Styling also gives the prototype nothing to be a contract
   of — there is still no slot structure to conform to.
-- **Reuse `authFace` for every state.** Rejected: `authFace` is the sign-in and
-  identity frame — brand over a narrow card — and it has no facts, content,
-  notice or action slots. A successful claim result would render in the shape of
-  a failed sign-in, and the refusal faces would keep their separate composition.
+- **Reuse the former `authFace` for every state.** Rejected: that frame was the
+  sign-in and identity frame — brand over a narrow card — and it has no facts,
+  content, notice or action slots. A successful claim result would render in
+  the shape of a failed sign-in, and the refusal faces would keep their separate
+  composition.
 - **Load the SPA bundle or its CSS into the SSR face.** Rejected: these pages
   are zero client runtime, and importing the SPA token bundle would add a build
   chain and a second palette source to a face that must stay a template string.

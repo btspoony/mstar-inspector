@@ -301,11 +301,13 @@ through one shell, `taskPage`
 (`src/dashboard/views.ts`): no console chrome, one centered column, one card.
 Its slots are a heading and lede, optional facts, pre-rendered content, one
 notice, one action row carrying at most one primary action, and an optional
-footer note; `refusal` drops the masthead and the identity line. Text slots are
-escaped by the shell; `content`, `actions` and `meta` arrive pre-rendered
-because callers compose links, lists and forms. The visual contract is the
-static prototype `src/design-system/prototypes/claim-flow.html`; product copy
-stays in `src/i18n/*`.
+footer note; `refusal` drops the masthead and the identity line and places the
+brand inside the card. The shell escapes `heading`, `lede` and each fact's
+label and value; `notice.text`, `content`, `actions` and `meta` arrive
+pre-rendered because callers compose links, lists and forms, and every current
+caller escapes its interpolations. The visual contract is the static prototype
+`src/design-system/prototypes/claim-flow.html`; product copy stays in
+`src/i18n/*`.
 
 The shell is zero-build template HTML. It reads the generated SSR token table
 (`ssr-tokens.generated.ts`) and never imports the SPA token bundle, so no
