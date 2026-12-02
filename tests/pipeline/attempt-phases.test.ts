@@ -3853,6 +3853,108 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     });
   });
 
+  describe("paid-step failure classes", () => {
+    const transientFacts = {
+      stage: "pipeline" as const,
+      headSha: SHA,
+      runnerReturned: false,
+      sendAttemptPublicationId: null,
+      rateLimited: null,
+    };
+    test("an unclassified throw over a launched row is terminal-unknown: observation, no row, no release", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      const ref = makeRef(payload);
+      expect(
+        await acquireInflight(db as never, ref.inflight.key, {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        }),
+      ).toEqual({ ok: true });
+      await reserveAttemptHandoff(db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId: ATTEMPT_ID,
+        payload,
+        nowMs: Date.now(),
+        createdMs: ref.roundStartedAt,
+        enqueuedMs: 0,
+        deadlineMs: ref.deadlineMs,
+      });
+      expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
+      expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
+
+      const outcome = await settleAttemptFailure(
+        deps,
+        ref,
+        ordinaryFailure(
+          new Error("Attempt failed due to internal workflows error"),
+          "review",
+          null,
+          transientFacts,
+        ),
+        null,
+      );
+
+      expect(outcome).toEqual({ kind: "unknown" });
+      expect(failureRows(db)).toHaveLength(0);
+      const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(payload));
+      expect(handoff?.observation?.code).toBe("review.internal.unclassified");
+      const launch = db.raw
+        .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
+        .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
+      expect(launch).toEqual({ state: "launched", result_outcome: null });
+      expect(h.logLines.filter((line) => line.fields?.event === "review_unresolved")).toHaveLength(1);
+
+      expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "unknown" });
+      expect(h.sandbox.destroyCalls).toBe(0);
+      const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all();
+      expect(inflight).toHaveLength(1);
+    });
+
+    test("an unclassified throw over a never-paid row is terminal-known and releases capacity", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      const ref = makeRef(payload);
+      expect(
+        await acquireInflight(db as never, ref.inflight.key, {
+          systemCap: 32,
+          workspaceCap: 16,
+          attemptId: ATTEMPT_ID,
+          ttlSeconds: 900,
+          headSha: SHA,
+          now: new Date().toISOString(),
+        }),
+      ).toEqual({ ok: true });
+      expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
+
+      const outcome = await settleAttemptFailure(
+        deps,
+        ref,
+        ordinaryFailure(
+          new Error("Attempt failed due to internal workflows error"),
+          "review",
+          null,
+          transientFacts,
+        ),
+        null,
+      );
+
+      expect(outcome).toEqual({ kind: "ok" });
+      const rows = failureRows(db);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.error_code).toBe("review.internal.unclassified");
+      expect(String(rows[0]!.error)).toContain("phase review");
+
+      expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "no-paid-work" });
+      const inflight = db.raw.prepare("SELECT attempt_id FROM review_inflight").all();
+      expect(inflight).toEqual([]);
+    });
+  });
+
   test("a retired slot is never rendered as retryable-unavailable", () => {
     // The cause the throw site observed drives the record: a slot that can never
     // run again must not reach `review.container.unavailable` just because the

@@ -168,6 +168,8 @@ describe("review route — the workflow is the only paid route", () => {
     expect(started).toHaveLength(1);
     expect(steps.map((step) => step.name)).toEqual(["prepare", "review", "collect", "publish", "cleanup"]);
     expect(steps.find((step) => step.name === "review")!.config?.retries?.limit).toBe(0);
+    for (const name of ["prepare", "collect", "publish"])
+      expect(steps.find((step) => step.name === name)!.config?.retries).toBeUndefined();
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     const launch = db.raw
       .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")

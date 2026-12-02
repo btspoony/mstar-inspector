@@ -2821,9 +2821,11 @@ export function transientFactsOf(err: unknown): TransientFacts | undefined {
 
 /**
  * The D6 classifier: a phase wrapper's terminal outcome becomes a `PhaseFailure`
- * record, everything else stays a THROW so the platform retries the step.
- * "Terminal" is read off the closed error set A1 throws plus the budget stops;
- * an ordinary error (clone failed, D1 fault) is transient by default.
+ * record, everything else stays a THROW so the STEP's own retry policy decides:
+ * the non-paid steps declare none and inherit the platform default, the paid
+ * `review` step declares `limit: 0`, so there an ordinary throw reaches the
+ * settlement at once, which classifies it from durable paid state
+ * (docs/specs/feature/review-lifecycle.md §7.7, Paid-step failure classes).
  */
 export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): PhaseFailure | null {
   const cause = err === null || typeof err !== "object" ? undefined : safeStringProp(err, "cause");
