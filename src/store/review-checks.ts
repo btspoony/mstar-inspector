@@ -2036,7 +2036,7 @@ export async function listReenableableCheckPairs(
  * `COALESCE(next_attempt_ms, created_ms), id`, LIMIT.
  *
  * A row still wanting `in_progress` with NO recorded due time is the live-work
- * shape: neither bookkeeping nor a renewed recovery lease makes it eligible
+ * shape: neither bookkeeping nor a re-claimed recovery lease makes it eligible
  * before its EXECUTION deadline. A row RELEASED to recovery carries its own
  * due time (`releaseForRecovery` writes the first backoff rung), so it is due
  * on `next_attempt_ms` — the proof it was released for may already be

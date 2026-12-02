@@ -34,19 +34,22 @@ async function probeSeatFailover(input: {
 }): Promise<{ selectors: ProbeSelectorVerdict[]; droppedCandidate: ProbeSelectorVerdict | null }> {
   const chain = parseModelSelectors(input.chain);
   const agentDir = await writePerReviewModelsYaml(input.capabilityHosts, input.customProviders ?? []);
-  const authStorage = await createInMemoryAuthStorage();
   try {
-    for (const [providerId, keys] of Object.entries(input.pool)) {
-      await authStorage.credentials.set(
-        providerId,
-        keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
-      );
+    const authStorage = await createInMemoryAuthStorage();
+    try {
+      for (const [providerId, keys] of Object.entries(input.pool)) {
+        await authStorage.credentials.set(
+          providerId,
+          keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
+        );
+      }
+      const registry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
+      const selectors = walkSeatGates({ registry, chain, retryContextTokens: input.retryContextTokens });
+      return { selectors, droppedCandidate: selectors.find((verdict) => verdict.gate !== "eligible") ?? null };
+    } finally {
+      authStorage.close();
     }
-    const registry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
-    const selectors = walkSeatGates({ registry, chain, retryContextTokens: input.retryContextTokens });
-    return { selectors, droppedCandidate: selectors.find((verdict) => verdict.gate !== "eligible") ?? null };
   } finally {
-    authStorage.close();
     await rm(agentDir, { recursive: true, force: true });
   }
 }
