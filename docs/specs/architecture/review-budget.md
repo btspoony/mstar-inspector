@@ -258,6 +258,24 @@ assumed away, and three owners cover it in order — each named, none implied:
      that never provisioned is not a failure), and a handoff whose
      `settled_effects` carries `skip` (a moved head, left to the successor
      outbox).
+     A write that affects no row is a REFUSAL, never a landed effect: the
+     guarded failure insert reports whether it wrote the record, found it
+     already durable, or no longer matched its guard, and a refused batch stops
+     the pass before `failure-row` enters its plan — so no later mark or
+     dead-letter computation can certify a record that was never written. The
+     refusal round's accounting (`ensureRecheckAccounting`) re-evaluates the
+     same guard inside EACH of its writes: the duty row and its
+     `${attemptId}:recheck` row are one guarded batch, and the attribution fact
+     plus both discharges are another. A replay that loses the row after the
+     take therefore lands no accounting at all; the row stays selected and the
+     next pass finishes the round. (The attribution LINE is at-least-once by
+     contract — a line whose fact did not land is re-emitted, never the
+     reverse.)
+     The commit's failed-claim stamp is written only through a durable INTENT
+     (`review_settlement_stamp_intents`): the owning pass takes the window in
+     one guarded D1 write, performs the KV round trip inside it, and releases
+     it. KV has no compare-and-set, so no read before the put can own the
+     window; the dead letter's stamp arm is what checks the intent.
    - **Check proof.** The one effect this pass cannot produce is the Check
      conclusion, so it records `check` only from the attempt's frozen
      `(attempt_key, attempt_generation)` pair, read as a three-value proof
@@ -307,7 +325,15 @@ assumed away, and three owners cover it in order — each named, none implied:
      on a named row), and the shared settlement statements never rewrite its
      stored effects. A missing `check` whose proof is `absent`, any multi-effect
      missing set and any other missing effect are never dead-lettered; that row
-     stays selected.
+     stays selected. The ROW guard is the LANE's shape, never the arm's: the
+     replayer's launch term applies to the incomplete lane only, because the
+     lost-reply lane reaches the same write over the `launched` launch it
+     releases, and borrowing the replayer's term there would refuse its
+     authorized arm. The stamp arm additionally requires that no live stamp
+     intent exists for the row — an owning pass holds that window through its KV
+     write, and naming the arm under it would let the put land after the name; an
+     intent older than `STAMP_INTENT_STALE_MS` (the route's own recovery window)
+     is ignored, so a dead holder cannot block the name forever.
      `check-local-abandoned` has no authorized revival in this contract:
      `reopenTerminalCorrection` reopens only `remote-unconfirmed`, never
      `local-error`, so such a handoff stays dead-lettered until an owner acts.
@@ -355,7 +381,8 @@ assumed away, and three owners cover it in order — each named, none implied:
      and its write succeeds; a persistent retryable fault can still prevent
      recording. No fixed per-row completion interval is promised.
    It lands the effects that need no dead host's memory — the failure row, marked
-   `settlement replay: …`, and the commit's failed-claim stamp — and completes
+   `settlement replay: …`, and the commit's failed-claim stamp, written inside a
+   durable stamp intent — and completes
    the mark only when the UNION of every execution's effects covers the
    settlement's obligation (row, the Check when the attempt had one, the stamp
    when the delivery names a commit). A completed settlement is immutable: the

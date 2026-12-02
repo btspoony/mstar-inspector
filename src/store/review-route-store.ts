@@ -988,19 +988,49 @@ export async function readRefusalPending(db: D1Like, attemptId: string): Promise
 }
 
 /** Discharge the refusal marker — its round's effects are durable. */
+export function clearRefusalPendingStatement(
+  db: D1Like,
+  attemptId: string,
+  replayEligible = false,
+): D1StatementLike {
+  const guard = replayEligible ? ` AND ${REPLAY_ELIGIBLE_GUARD_SQL}` : "";
+  return db
+    .prepare(`${CLEAR_REFUSAL_PENDING_SQL}${guard}`)
+    .bind(...(replayEligible ? [attemptId, attemptId] : [attemptId]));
+}
+
 export async function clearRefusalPending(db: D1Like, attemptId: string): Promise<void> {
-  await db.prepare(CLEAR_REFUSAL_PENDING_SQL).bind(attemptId).run();
+  await clearRefusalPendingStatement(db, attemptId).run();
 }
 
 /**
  * Open the round's duty: written BEFORE any effect, so a host that dies mid-way
  * leaves the recovery owner everything it needs. Idempotent.
+ *
+ * The builders below take `replayEligible` because the RECOVERY pass is one of
+ * their writers: its writes must re-evaluate the replayer's shape inside the
+ * statement, or a stale replay can register, ship or discharge accounting for a
+ * row that lost eligibility after the take. The live path passes `false` and
+ * keeps its own shape.
  */
+export function recheckDutyStatement(
+  db: D1Like,
+  duty: RecheckDuty,
+  nowMs: number,
+  replayEligible = false,
+): D1StatementLike {
+  const values = [duty.attemptId, duty.headSha, duty.failureError, duty.outcome, nowMs];
+  if (!replayEligible) return db.prepare(RECORD_RECHECK_DUTY_SQL).bind(...values);
+  return db
+    .prepare(
+      `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+       SELECT ?, ?, ?, ?, ? WHERE ${REPLAY_ELIGIBLE_GUARD_SQL} ON CONFLICT(attempt_id) DO NOTHING`,
+    )
+    .bind(...values, duty.attemptId);
+}
+
 export async function recordRecheckDuty(db: D1Like, duty: RecheckDuty, nowMs: number): Promise<void> {
-  await db
-    .prepare(RECORD_RECHECK_DUTY_SQL)
-    .bind(duty.attemptId, duty.headSha, duty.failureError, duty.outcome, nowMs)
-    .run();
+  await recheckDutyStatement(db, duty, nowMs).run();
 }
 
 /** The attempt's open round duty, or `null` when nothing is owed. */
@@ -1021,8 +1051,15 @@ export async function readRecheckDuty(db: D1Like, attemptId: string): Promise<Re
 }
 
 /** Discharge the duty — BOTH its effects are durable. */
+export function clearRecheckDutyStatement(db: D1Like, attemptId: string, replayEligible = false): D1StatementLike {
+  const guard = replayEligible ? ` AND ${REPLAY_ELIGIBLE_GUARD_SQL}` : "";
+  return db
+    .prepare(`${CLEAR_RECHECK_DUTY_SQL}${guard}`)
+    .bind(...(replayEligible ? [attemptId, attemptId] : [attemptId]));
+}
+
 export async function clearRecheckDuty(db: D1Like, attemptId: string): Promise<void> {
-  await db.prepare(CLEAR_RECHECK_DUTY_SQL).bind(attemptId).run();
+  await clearRecheckDutyStatement(db, attemptId).run();
 }
 
 /** Whether the round's attribution line was already emitted for this attempt. */
@@ -1036,6 +1073,21 @@ export async function readRecheckAttribution(db: D1Like, attemptId: string): Pro
  * call, so the delivery contract is at-least-once: a crash in between re-emits,
  * and the sink accepts a duplicate; it can never claim a line that never ran.
  */
+export function recheckAttributionStatement(
+  db: D1Like,
+  attemptId: string,
+  nowMs: number,
+  replayEligible = false,
+): D1StatementLike {
+  if (!replayEligible) return db.prepare(RECORD_RECHECK_ATTRIBUTION_SQL).bind(attemptId, nowMs);
+  return db
+    .prepare(
+      `INSERT INTO review_recheck_attributions (attempt_id, created_ms)
+       SELECT ?, ? WHERE ${REPLAY_ELIGIBLE_GUARD_SQL} ON CONFLICT(attempt_id) DO NOTHING`,
+    )
+    .bind(attemptId, nowMs, attemptId);
+}
+
 export async function recordRecheckAttribution(db: D1Like, attemptId: string, nowMs: number): Promise<void> {
   await db.prepare(RECORD_RECHECK_ATTRIBUTION_SQL).bind(attemptId, nowMs).run();
 }
@@ -1152,8 +1204,11 @@ export async function canReplaySettlement(
  * effect (C-002). `alias` is the handoff row's name at the call site; the text
  * is assembled from module constants only, like the dead letter's guards.
  */
+function settlementOpenSql(alias: string): string {
+  return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
+}
 function replayEligibleSql(alias: string): string {
-  return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL
+  return `${settlementOpenSql(alias)}
     AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
     AND NOT EXISTS (
       SELECT 1 FROM review_launches l
@@ -1161,10 +1216,22 @@ function replayEligibleSql(alias: string): string {
     )`;
 }
 const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
-/** The same predicate on an INSERT's `?1` attempt bind, for a write to another table. */
-const REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL = `EXISTS (
-  SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ?1 AND ${replayEligibleSql("h")}
-)`;
+/**
+ * The same predicate on a bound attempt id, for a write to another table. The
+ * bind is spelled by the caller: `?1` in a numbered statement, `?` in a
+ * positional one whose guard binds come last.
+ */
+function replayEligibleForAttemptSql(bind: string): string {
+  return `EXISTS (
+    SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ${bind} AND ${replayEligibleSql("h")}
+  )`;
+}
+const REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL = replayEligibleForAttemptSql("?1");
+/**
+ * The replay's write-time eligibility for a statement that binds positionally:
+ * its guard takes one bind, the attempt id, placed after the statement's own.
+ */
+export const REPLAY_ELIGIBLE_GUARD_SQL = replayEligibleForAttemptSql("?");
 
 /**
  * The settlement rule as a plain statement for the attempt's OWN handoff row —
@@ -1189,11 +1256,14 @@ export async function settlementStatementForEffects(
  * (a crash, a KV fault, a second pass) can ever see one without the other; the
  * insert's deterministic attempt-scoped id makes a concurrent pass a no-op.
  *
- * `landed` is the OWNERSHIP proof the caller needs for the head-wide claim: the
- * insert reports whether THIS pass wrote the row (`meta.changes`), so an
- * overlapping pass that lost the race knows it owns nothing. `false` when the
- * attempt has no handoff row to mark — nothing is written, because a row the
- * settle-once rule cannot see is not a fact.
+ * `landed` is THIS pass's proof that the row is durable — on a zero-change batch
+ * it is the record's own existence read back, so a duplicate (another pass, or
+ * earlier execution, wrote it) is a fact while a REFUSED write (the insert's
+ * guard no longer matched) is not. `owned` is the stricter proof the head-wide
+ * claim needs: only the insert that reported a change proves THIS pass created
+ * the record. `landed: false` means the pass wrote nothing and owns nothing: the
+ * caller must stop before adding `failure-row` to its plan, or a later mark or
+ * dead-letter computation would certify a record that was never written.
  */
 export async function landFailureEffect(
   db: D1Like,
@@ -1217,7 +1287,17 @@ export async function landFailureEffect(
     mark,
   ]);
   const insert = results[results.length - 2];
-  return { landed: true, owned: (insert?.meta.changes ?? 0) === 1 };
+  if ((insert?.meta.changes ?? 0) === 1) return { landed: true, owned: true };
+  return { landed: await settlementRecordIsDurable(db, input.attemptId), owned: false };
+}
+
+/** Whether the attempt's settlement record exists NOW — the zero-change batch's answer. */
+async function settlementRecordIsDurable(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS present FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS}`)
+    .bind(attemptId, subRecordPattern(attemptId))
+    .first<{ present: number }>();
+  return row !== null;
 }
 
 /**
@@ -1230,9 +1310,21 @@ export async function landFailureEffect(
  * already have been re-claimed by a fresh delivery, and the row's failure record
  * stands without this write.
  *
- * residual: an owner whose KV write faulted leaves the stamp owed forever; no
- * later pass can prove ownership, so no repair is attempted. Closing that needs a
- * compare-and-set (or a generation-scoped key) this platform does not offer.
+ * Ownership must also survive the external write. The eligibility check cannot
+ * be a read before `kv.get`/`kv.put`: a concurrent replay can name the row's
+ * dead letter in that window and the late put would land after it. So this pass
+ * takes a durable STAMP INTENT (`review_settlement_stamp_intents`) in one
+ * guarded D1 write — eligibility evaluated inside it — and the dead letter's
+ * `claim-stamp-unowned` arm refuses to run while a live intent exists. The KV
+ * write then happens inside the window that intent owns, and the intent is
+ * released afterwards. A crash leaves the intent behind; it stops blocking the
+ * dead letter once it is older than `STAMP_INTENT_STALE_MS`, and a later pass
+ * takes it over, so recovery needs no repair path.
+ *
+ * residual: an owner whose KV write never resumed leaves the stamp owed forever;
+ * no later pass can prove ownership, so no repair is attempted. Closing that
+ * needs a compare-and-set (or a generation-scoped key) this platform does not
+ * offer.
  *
  * `null` means nothing was written. The write's own proof is the caller's to
  * judge (`written`/`done` are facts, `unreadable` is still owed).
@@ -1240,24 +1332,60 @@ export async function landFailureEffect(
 export async function stampOwedSettlementClaim(
   db: D1Like,
   kv: KVNamespace,
-  input: { attemptId: string; key: string; ttlSeconds: number; owned: boolean; replayEligible?: boolean },
+  input: {
+    attemptId: string;
+    key: string;
+    ttlSeconds: number;
+    owned: boolean;
+    replayEligible?: boolean;
+    nowMs: number;
+  },
 ): Promise<AbandonClaimWrite | null> {
   if (!input.owned) return null;
-  const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
-  if (handoff === null || handoff.settledMs !== null) return null;
-  // The replay's last window between its take and this write: a row that became
-  // a refused shape now must not receive the head-wide stamp either (C-002).
-  if (input.replayEligible && !(await replayEligibleNow(db, input.attemptId))) return null;
-  return putAbandonClaim(kv, input.key, IDEM_FAILED, input.ttlSeconds);
+  if (!(await takeStampIntent(db, input))) return null;
+  try {
+    const written = await putAbandonClaim(kv, input.key, IDEM_FAILED, input.ttlSeconds);
+    return written === "unreadable" ? null : written;
+  } finally {
+    await releaseStampIntent(db, input.attemptId).catch(() => {});
+  }
 }
 
-/** Whether the attempt's handoff still has the replayer's shape, read NOW. */
-async function replayEligibleNow(db: D1Like, attemptId: string): Promise<boolean> {
-  const row = await db
-    .prepare(`SELECT 1 AS ok FROM review_attempt_handoffs WHERE attempt_id = ? AND ${REPLAY_ELIGIBLE_SQL}`)
-    .bind(attemptId)
-    .first<{ ok: number }>();
-  return row !== null;
+/**
+ * How long a stamp intent is trusted. It is the route's own recovery window
+ * (`HANDOFF_RECOVERY_AFTER_MS`): a pass that has not completed the KV write
+ * within it is treated as dead, so the intent neither blocks a dead letter nor a
+ * takeover forever.
+ */
+export const STAMP_INTENT_STALE_MS = 5 * 60_000;
+
+/**
+ * Take the stamp window, or learn that this pass may not write. The eligibility
+ * guard (the replay's own shape, or just an open settlement row for the lanes
+ * that keep their launch shape) is evaluated INSIDE the write, so a row that
+ * became refused receives no intent and no put. A stale intent is taken over;
+ * a live one makes this pass write nothing.
+ */
+async function takeStampIntent(
+  db: D1Like,
+  input: { attemptId: string; replayEligible?: boolean; nowMs: number },
+): Promise<boolean> {
+  const rowOpen = input.replayEligible ? replayEligibleSql("h") : settlementOpenSql("h");
+  const written = await db
+    .prepare(
+      `INSERT INTO review_settlement_stamp_intents (attempt_id, created_ms)
+       SELECT ?1, ?2
+        WHERE EXISTS (SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ?1 AND ${rowOpen})
+       ON CONFLICT(attempt_id) DO UPDATE SET created_ms = excluded.created_ms
+        WHERE review_settlement_stamp_intents.created_ms <= ?3`,
+    )
+    .bind(input.attemptId, input.nowMs, input.nowMs - STAMP_INTENT_STALE_MS)
+    .run();
+  return written.meta.changes === 1;
+}
+
+async function releaseStampIntent(db: D1Like, attemptId: string): Promise<void> {
+  await db.prepare(`DELETE FROM review_settlement_stamp_intents WHERE attempt_id = ?`).bind(attemptId).run();
 }
 
 /**
@@ -1304,12 +1432,19 @@ export async function settlementStatementIfDischarged(
  * The dead letter as ONE guarded statement: the arm's own condition is
  * re-evaluated against the row at write time, so a proof read that went stale
  * (or a missing set that changed) writes nothing and leaves the row selected.
+ *
+ * The row must always be an open settlement — settled and named rows are
+ * terminal. The REPLAYER's shape (no landed `skip`, a launch that failed or
+ * persisted or none) is added only for the incomplete lane: the lost-reply lane
+ * reaches this write over a `launched` launch by construction, and borrowing the
+ * replayer's launch term there would refuse the arm forever.
  */
-function deadLetterStatement(db: D1Like, guardSql: string): D1StatementLike {
+function deadLetterStatement(db: D1Like, guardSql: string, replayEligible: boolean): D1StatementLike {
+  const rowGuard = replayEligible ? REPLAY_ELIGIBLE_SQL : settlementOpenSql("review_attempt_handoffs");
   return db.prepare(
     `UPDATE review_attempt_handoffs
         SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
-      WHERE attempt_id = ? AND ${REPLAY_ELIGIBLE_SQL}
+      WHERE attempt_id = ? AND ${rowGuard}
         AND ${guardSql}`,
   );
 }
@@ -1326,6 +1461,17 @@ const CHECK_LOCAL_ABANDONED_SQL = `EXISTS (
 
 const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
   SELECT 1 FROM json_each(COALESCE(settled_effects, '[]')) WHERE value = 'claim-stamp'
+)`;
+
+/**
+ * The stamp window nobody is holding. A live intent means an owning pass is
+ * inside its KV write right now (`stampOwedSettlementClaim`); naming the arm
+ * under it would let the put land after the name. A stale intent is treated as
+ * absent: its holder is dead, and the dead letter must not be blocked forever.
+ */
+const STAMP_INTENT_LIVE_SQL = `NOT EXISTS (
+  SELECT 1 FROM review_settlement_stamp_intents i
+   WHERE i.attempt_id = review_attempt_handoffs.attempt_id AND i.created_ms > ?
 )`;
 
 const REFUSAL_MARKER_PRESENT_SQL = `EXISTS (
@@ -1379,7 +1525,9 @@ function refusalGuardSql(refusalPending: boolean): string {
  *   only revives `remote-unconfirmed` — no later pass can land it.
  * - `missing == ["claim-stamp"]` and this pass does not own the record
  *   (`owned === false`): KV has no compare-and-set and a repair could overwrite a
- *   fresh delivery's claim (see `stampOwedSettlementClaim`'s residual).
+ *   fresh delivery's claim (see `stampOwedSettlementClaim`'s residual). No live
+ *   stamp intent may exist either: an owning pass that hold the window through
+ *   its KV write owns the stamp, and naming the arm under it would race the put.
  *
  * The disposition is not trusted from the read that chose the arm: each UPDATE
  * re-evaluates the row's CURRENT missing set — the Check proof, the claim
@@ -1397,6 +1545,11 @@ function refusalGuardSql(refusalPending: boolean): string {
  * a bounded batch slot on every pass for an effect it can never land and starve
  * fresh work. `settled_ms` stays NULL on purpose — this pass did NOT settle the
  * attempt and must not certify the missing effect.
+ *
+ * `replayEligible` selects the ROW GUARD, never the arm: the replay's launch
+ * shape is required only by the incomplete lane. The lost-reply lane always
+ * reaches this write over the `launched` launch it just released, so applying
+ * the replayer's term there would refuse an arm the contract grants it.
  *
  * `null` means nothing was written: the handoff is settled (or already named),
  * no lane has closed, the refusal marker has no accounting duty yet — the
@@ -1421,11 +1574,13 @@ export async function deadLetterSettlement(
   if (missing.length !== 1) return null;
   let reason: SettlementDeadLetter;
   let guardSql: string;
+  let guardBinds: number[] = [];
   if (missing[0] === "claim-stamp" && !input.owned) {
     reason = "claim-stamp-unowned";
     // The row may have lost its Check proof since the read: then `check` is
     // missing too, and this arm no longer names the whole missing set.
-    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${refusalGuardSql(plan.refusalPending)}`;
+    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${refusalGuardSql(plan.refusalPending)} AND ${STAMP_INTENT_LIVE_SQL}`;
+    guardBinds = [nowMs - STAMP_INTENT_STALE_MS];
   } else if (missing[0] === "check" && proof === "local-abandoned") {
     reason = "check-local-abandoned";
     // The row must still prove `local-abandoned`: a Check that concluded (or
@@ -1434,7 +1589,9 @@ export async function deadLetterSettlement(
   } else {
     return null;
   }
-  const written = await deadLetterStatement(db, guardSql).bind(reason, nowMs, input.attemptId).run();
+  const written = await deadLetterStatement(db, guardSql, input.replayEligible === true)
+    .bind(reason, nowMs, input.attemptId, ...guardBinds)
+    .run();
   return written.meta.changes === 1 ? reason : null;
 }
 

@@ -15,15 +15,18 @@ import { settlementFailureRowStatement, type ReviewFailureInput } from "../store
 import {
   beginAttemptSettlementStatement,
   canReplaySettlement,
+  clearRefusalPendingStatement,
+  clearRecheckDutyStatement,
   deadLetterSettlement,
   landFailureEffect,
   recordLandedEffectStatement,
   revokeUnsettledLaunchStatement,
+  REPLAY_ELIGIBLE_GUARD_SQL,
+  recheckAttributionStatement,
+  recheckDutyStatement,
   settlementRecordInsertStatement,
   listCommentClaimsForRecovery,
   listHandoffsForRecovery,
-  clearRefusalPending,
-  clearRecheckDuty,
   listIncompleteSettlements,
   listLateObservedFailures,
   LOST_REPLY_FALLBACK_ERROR,
@@ -34,8 +37,6 @@ import {
   readRefusalPending,
   readRecheckAttribution,
   readRecheckDuty,
-  recordRecheckDuty,
-  recordRecheckAttribution,
   recheckRowExists,
   listOwedSuccessors,
   listUnpublishedLaunchSettlements,
@@ -51,6 +52,7 @@ import {
   type AttemptObservation,
   type SettlementEffect,
 } from "../store/review-route-store";
+import type { D1StatementLike } from "../store/types";
 
 /** A handoff is retried only after this quiet period (a live delivery is still trying). */
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -251,7 +253,7 @@ async function landSettlementEffects(
    */
   replayEligible = false,
 ): Promise<void> {
-  await ensureRecheckAccounting(env, handoff, nowMs);
+  await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
   if (!landed.has("failure-row")) {
     const recorded = await landFailureEffect(
@@ -264,6 +266,11 @@ async function landSettlementEffects(
       },
       nowMs,
     );
+    // A refused batch proves nothing: the guard no longer matched, so neither
+    // the record nor the mark was written. Stop HERE — adding `failure-row` to a
+    // plan nothing landed would let a later mark or dead letter certify a
+    // record that does not exist (F-005).
+    if (!recorded.landed) return;
     owned = recorded.owned;
     landed.add("failure-row");
   }
@@ -280,6 +287,7 @@ async function landSettlementEffects(
       ttlSeconds: IDEMPOTENCY_SECONDS,
       owned,
       replayEligible,
+      nowMs,
     });
     if (stamped === "written" || stamped === "done") landed.add("claim-stamp");
   }
@@ -292,8 +300,9 @@ async function landSettlementEffects(
   // effect it may never write is the head-wide claim stamp. Name that dead letter
   // so the row leaves the incomplete lane instead of taking a batch slot on every
   // pass for an effect no replay can own; any other missing effect keeps it
-  // selected.
-  await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned }, nowMs);
+  // selected. The replayer's launch shape is this lane's guard only — the
+  // lost-reply lane reaches the same write over the `launched` launch it released.
+  await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
 }
 
 /**
@@ -303,6 +312,13 @@ async function landSettlementEffects(
  * is attempt+stage keyed, the attribution fact is keyed by attempt, and a delivery
  * that already emitted is not re-emitted once its fact exists.
  *
+ * Every write here is `replayEligible`-guarded in the recovery lane: the pass
+ * took the row, and a row that lost the replayer's shape must not gain a duty, a
+ * `:recheck` row, an attribution fact or a discharge afterwards. The duty and
+ * its row are one batch (so a crash cannot leave one without the other), and so
+ * are the attribution fact and the two discharges (a discharge is only valid
+ * once the fact is durable).
+ *
  * A fault leaves the duty open; the row stays on the incomplete list and the next
  * pass retries.
  */
@@ -310,9 +326,11 @@ async function ensureRecheckAccounting(
   env: ReviewRouteEnv,
   handoff: AttemptHandoff,
   nowMs: number,
+  replayEligible: boolean,
 ): Promise<void> {
   if (!(await readRefusalPending(env.DB, handoff.attemptId))) return;
   let duty = await readRecheckDuty(env.DB, handoff.attemptId);
+  const owed: D1StatementLike[] = [];
   if (duty === null) {
     // The marker is all that survived: register the duty FIRST (so the row and
     // the main failure row this pass writes can never exist without it), owing
@@ -323,28 +341,33 @@ async function ensureRecheckAccounting(
       failureError: null,
       outcome: "absent",
     };
-    await recordRecheckDuty(env.DB, duty, nowMs);
+    owed.push(recheckDutyStatement(env.DB, duty, nowMs, replayEligible));
   }
   if (duty.failureError !== null && !(await recheckRowExists(env.DB, duty.attemptId))) {
-    await settlementFailureRowStatement(
-      env.DB,
-      {
-        target_id: handoff.payload.targetId,
-        installation_id: handoff.payload.installation_id,
-        owner: handoff.payload.owner,
-        repo: handoff.payload.repo,
-        pr_number: handoff.payload.pr_number,
-        head_sha: duty.headSha,
-        stage: "recheck",
-        code: "review.recheck.unaccounted",
-        trackId: handoff.attemptId,
-        message: FAILURE_SUMMARIES["review.recheck.unaccounted"],
-        error: duty.failureError,
-      },
-      `${duty.attemptId}:recheck`,
-    ).run();
+    owed.push(
+      settlementFailureRowStatement(
+        env.DB,
+        {
+          target_id: handoff.payload.targetId,
+          installation_id: handoff.payload.installation_id,
+          owner: handoff.payload.owner,
+          repo: handoff.payload.repo,
+          pr_number: handoff.payload.pr_number,
+          head_sha: duty.headSha,
+          stage: "recheck",
+          code: "review.recheck.unaccounted",
+          trackId: handoff.attemptId,
+          message: FAILURE_SUMMARIES["review.recheck.unaccounted"],
+          error: duty.failureError,
+        },
+        `${duty.attemptId}:recheck`,
+        replayEligible ? { guard: REPLAY_ELIGIBLE_GUARD_SQL, binds: [handoff.attemptId] } : undefined,
+      ),
+    );
   }
-  if (!(await readRecheckAttribution(env.DB, duty.attemptId))) {
+  if (owed.length > 0) await env.DB.batch(owed as D1PreparedStatement[]);
+  const attribution = await readRecheckAttribution(env.DB, duty.attemptId);
+  if (!attribution) {
     // At-least-once, like the live emission: log first, then the fact. A pass
     // with no sink cannot certify a line it never emitted, so the duty stays open.
     const sink = env.log?.info;
@@ -361,10 +384,12 @@ async function ensureRecheckAccounting(
       },
       "recheck round accounted — replayed by the route recovery pass",
     );
-    await recordRecheckAttribution(env.DB, duty.attemptId, nowMs);
   }
-  await clearRecheckDuty(env.DB, duty.attemptId);
-  await clearRefusalPending(env.DB, duty.attemptId);
+  await env.DB.batch([
+    ...(attribution ? [] : [recheckAttributionStatement(env.DB, duty.attemptId, nowMs, replayEligible)]),
+    clearRecheckDutyStatement(env.DB, duty.attemptId, replayEligible),
+    clearRefusalPendingStatement(env.DB, duty.attemptId, replayEligible),
+  ] as D1PreparedStatement[]);
 }
 
 /**

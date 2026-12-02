@@ -1473,6 +1473,138 @@ describe("the bounded incomplete-settlement lane", () => {
       settlement_dead_letter: null,
     });
   });
+
+  test("a refused failure batch is never recorded as a landed effect", async () => {
+    const db = await createSeededTestD1();
+    // note: Headless, so `failure-row` is this settlement's ONLY obligation: a plan
+    // that adds it without a record certifies completion outright (F-005). The
+    // launch a concurrent delivery writes refuses the batch, and it terminalizes
+    // before the mark — so only the invented effect could have settled the row.
+    const payload = makePayload({ head_sha: null });
+    await seedIncomplete(db, FRESH, payload, null);
+    let armed = false;
+    let fired = false;
+    const racingDb: D1Like = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        // The settlement record's guarded insert, prepared immediately before its batch.
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?3")) armed = true;
+        return statement;
+      },
+      batch: async (statements: D1StatementLike[]) => {
+        if (armed && !fired) {
+          fired = true;
+          armed = false;
+          db.raw
+            .prepare(
+              `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+               VALUES (?, 'launched', 890, 895)`,
+            )
+            .run(FRESH);
+        }
+        const results = await db.batch(statements);
+        if (fired) {
+          // The row the batch saw is refused; the attempt then fails, so eligibility
+          // is BACK before the pass reaches its own settlement mark.
+          db.raw
+            .prepare(
+              `UPDATE review_launches SET state = 'failed', failed_at_ms = 900, result_outcome = 'failed'
+                WHERE attempt_id = ?`,
+            )
+            .run(FRESH);
+        }
+        return results;
+      },
+      raw: db.raw,
+    } as D1Like;
+    const env = await h.makeEnv({ DB: racingDb as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    expect(fired).toBe(true);
+    expect(failureRows(db)).toHaveLength(0);
+    expect(h.kvPuts).toHaveLength(0);
+    expect(settlementRow(db, FRESH)).toMatchObject({
+      settled_ms: null,
+      settled_effects: null,
+      settling_ms: 1_000,
+      settlement_dead_letter: null,
+    });
+
+    // note: The row stayed selected with nothing written, so the next sweep lands the
+    // real record — the refusal cost a pass, not the failure.
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
+    expect(failureRows(db)).toHaveLength(1);
+    expect(failureRows(db)[0]!.track_id).toBe(FRESH);
+    expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
+    expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(["failure-row"]);
+  });
+
+  test("accounting that loses eligibility after the take writes nothing", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedIncomplete(db, FRESH, payload, "[]");
+    // note: The dead host's refusal round: the marker, a duty that SHIPPED a failure,
+    // no `:recheck` row and no attribution. The launch appears at the accounting
+    // write — AFTER the take — so nothing after it may land (F-002).
+    db.raw
+      .prepare(`INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)`)
+      .run(FRESH, 1_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+         VALUES (?, ?, ?, 'failed', ?)`,
+      )
+      .run(FRESH, payload.head_sha, "the recheck round threw", 1_000);
+    let armed = false;
+    let fired = false;
+    const racingDb: D1Like = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        // The round's `${attempt}:recheck` failure row: the accounting batch.
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("quota_scope")) armed = true;
+        return statement;
+      },
+      batch: async (statements: D1StatementLike[]) => {
+        if (armed && !fired) {
+          fired = true;
+          armed = false;
+          db.raw
+            .prepare(
+              `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+               VALUES (?, 'launched', 890, 895)`,
+            )
+            .run(FRESH);
+        }
+        return db.batch(statements);
+      },
+      raw: db.raw,
+    } as D1Like;
+    const env = { ...(await h.makeEnv({ DB: racingDb as never })), log: h.testLog };
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    expect(fired).toBe(true);
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(`${FRESH}:recheck`),
+    ).toEqual({ n: 0 });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_attributions").get()).toEqual({ n: 0 });
+    expect(failureRows(db)).toHaveLength(0);
+    expect(h.kvPuts).toHaveLength(0);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(FRESH)).toEqual({
+      n: 1,
+    });
+    expect(db.raw.prepare("SELECT failure_error FROM review_recheck_duties WHERE attempt_id = ?").get(FRESH)).toEqual({
+      failure_error: "the recheck round threw",
+    });
+    expect(settlementRow(db, FRESH)).toMatchObject({
+      settled_ms: null,
+      settling_ms: 1_000,
+      settlement_dead_letter: null,
+    });
+  });
 });
 
 describe("a rejection is not an observation", () => {
@@ -4189,6 +4321,7 @@ describe("the publication-failure settlement under QC scrutiny", () => {
         key: settledKey,
         ttlSeconds: 1_800,
         owned: false,
+        nowMs: NOW,
       }),
     ).toBeNull();
     expect(settledKv.claims.get(settledKey)).toBe("1");
@@ -4205,6 +4338,7 @@ describe("the publication-failure settlement under QC scrutiny", () => {
         key: loserKey,
         ttlSeconds: 1_800,
         owned: false,
+        nowMs: NOW,
       }),
     ).toBeNull();
     expect(loserKv.claims.get(loserKey)).toBe("1");
@@ -4220,6 +4354,7 @@ describe("the publication-failure settlement under QC scrutiny", () => {
         key: ownerKey,
         ttlSeconds: 1_800,
         owned: true,
+        nowMs: NOW,
       }),
     ).toBe("written");
     expect(ownerKv.claims.get(ownerKey)).toBe("failed");
