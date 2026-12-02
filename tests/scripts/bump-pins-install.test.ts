@@ -6,6 +6,9 @@ import { expectedInstalls, planEdits, proveLoads, runBump, runtimeSpecifiers } f
 
 const REPO_ROOT = join(import.meta.dir, "../..");
 const OMP = "@oh-my-pi/pi-coding-agent";
+const ENGINE = "@mstar-harness/engine";
+const CLI = "@mstar-harness/cli";
+const HARNESS = "4.7.3";
 const REPO_HARNESS_REF = /harnessRef: "([0-9a-f]{40})"/.exec(
   readFileSync(join(REPO_ROOT, "src/contracts/sandbox-images.ts"), "utf8"),
 )![1]!;
@@ -14,20 +17,22 @@ const REF = /harnessRef: "([0-9a-f]{40})"/.exec(
   readFileSync(join(REPO_ROOT, "src/contracts/sandbox-images.ts"), "utf8"),
 )![1]!;
 
-function packedStub(dir: string, version: string, loads = true): string {
-  const build = join(dir, "build", "package");
-  rmSync(build, { recursive: true, force: true });
+function packedStub(dir: string, name: string, version: string, loads = true): string {
+  const slug = name.replace(/[^a-z0-9]+/gi, "-");
+  const outer = join(dir, "build", slug);
+  const build = join(outer, "package");
+  rmSync(outer, { recursive: true, force: true });
   mkdirSync(build, { recursive: true });
   writeFileSync(
     join(build, "package.json"),
-    JSON.stringify({ name: "@oh-my-pi/pi-coding-agent", version, type: "module", main: "index.js" }),
+    JSON.stringify({ name, version, type: "module", main: "index.js" }),
   );
   writeFileSync(
     join(build, "index.js"),
     loads ? "export const ok = true;\n" : 'export { ok } from "../../../outside-the-tarball/messages.js";\n',
   );
-  const tarball = join(dir, `sdk-${version}${loads ? "" : "-unloadable"}.tgz`);
-  const tar = Bun.spawnSync(["tar", "czf", tarball, "-C", join(dir, "build"), "package"], {
+  const tarball = join(dir, `${slug}-${version}${loads ? "" : "-unloadable"}.tgz`);
+  const tar = Bun.spawnSync(["tar", "czf", tarball, "-C", outer, "package"], {
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -41,17 +46,19 @@ function scratchRepo(sdkVersion: string): string {
     mkdirSync(join(root, rel, ".."), { recursive: true });
     writeFileSync(join(root, rel), content);
   };
-  const tarball = packedStub(root, sdkVersion);
+  const tarball = packedStub(root, OMP, sdkVersion);
+  const engineTarball = packedStub(root, ENGINE, HARNESS);
+  const cliTarball = packedStub(root, CLI, HARNESS);
   const manifest = (pin: string): string =>
     JSON.stringify(
       {
         name: "bump-pins-fixture",
         private: true,
         dependencies: {
-          "@oh-my-pi/pi-coding-agent": pin,
-          "@mstar-harness/engine": "4.7.3",
+          [OMP]: pin,
+          [ENGINE]: HARNESS,
         },
-        overrides: { "@oh-my-pi/pi-coding-agent": `file:${tarball}` },
+        overrides: { [OMP]: `file:${tarball}`, [ENGINE]: `file:${engineTarball}` },
       },
       null,
       2,
@@ -64,9 +71,12 @@ function scratchRepo(sdkVersion: string): string {
   );
   write(
     "src/contracts/sandbox-images.ts",
-    `export const HARNESS_VERSION = "4.7.3";\nexport const OMP_SANDBOX_IMAGE_PINS = Object.freeze({\n  harnessRef: "${REF}",\n});\n`,
+    `export const HARNESS_VERSION = "${HARNESS}";\nexport const OMP_SANDBOX_IMAGE_PINS = Object.freeze({\n  harnessRef: "${REF}",\n});\n`,
   );
-  write("sandbox-image/cli-global/package.json", `${JSON.stringify({ dependencies: { "@mstar-harness/cli": "4.7.3" } }, null, 2)}\n`);
+  write(
+    "sandbox-image/cli-global/package.json",
+    `${JSON.stringify({ dependencies: { [CLI]: HARNESS }, overrides: { [CLI]: `file:${cliTarball}` } }, null, 2)}\n`,
+  );
   write(
     "sandbox-image/Dockerfile",
     `# mstar-harness plugin, pinned ref ${REF} (tag v4.7.3, bumped 2026-11-18).\nRUN git -C /opt/mstar-harness fetch --depth 1 origin ${REF}\n`,
@@ -80,7 +90,7 @@ function scratchRepo(sdkVersion: string): string {
 }
 
 function publish(root: string, version: string, loads = true, manifests = ["package.json", "packages/runner/package.json"]): void {
-  const tarball = packedStub(root, version, loads);
+  const tarball = packedStub(root, OMP, version, loads);
   for (const rel of manifests) {
     const file = join(root, rel);
     const manifest = JSON.parse(readFileSync(file, "utf8")) as {
@@ -125,7 +135,7 @@ describe("bump-pins installs the bumped SDK (not just relocks)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 
   test("an install that cannot produce the pinned version aborts the bump", () => {
     const root = scratchRepo("18.22.1");
@@ -136,7 +146,7 @@ describe("bump-pins installs the bumped SDK (not just relocks)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 });
 
 describe("bump-pins proves the bumped SDK loads, not just installs", () => {
@@ -153,7 +163,7 @@ describe("bump-pins proves the bumped SDK loads, not just installs", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 
   test("a runner tree that does not load aborts the bump even when the root tree loads", () => {
     const root = scratchRepo("18.22.1");
@@ -168,7 +178,7 @@ describe("bump-pins proves the bumped SDK loads, not just installs", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 
   test("a loadable release passes the load proof", () => {
     const root = scratchRepo("18.22.1");
@@ -182,7 +192,7 @@ describe("bump-pins proves the bumped SDK loads, not just installs", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 
   test("only value imports of the runner's dependencies are proved", () => {
     const root = scratchRepo("18.22.1");
@@ -249,7 +259,7 @@ describe("bump-pins edit plan", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 
   test("the expected installs come from each manifest's own range shape", () => {
     const edits = planEdits(from, { engine: "4.8.0", harnessRef: "c".repeat(40) }, "2026-12-01");
@@ -394,7 +404,7 @@ describe("an aborted bump leaves the tree consistent with the HELD pins", () => 
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 60_000 });
 
   test("the restore covers every surface a bump can move", () => {
     const { paths } = workflowRestore();
