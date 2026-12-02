@@ -10,6 +10,7 @@ const PY_DUMP = "import json,sys,yaml; print(json.dumps(yaml.safe_load(open(sys.
 type Step = {
   id?: string;
   name?: string;
+  uses?: string;
   run?: string;
   if?: string;
   env?: Record<string, string>;
@@ -508,5 +509,77 @@ describe("ci.yml image rebuild gate", () => {
     });
     expect(firstPush.code, `ci.yml: the all-zeros base must not fail\n${firstPush.out}`).toBe(0);
     expect(firstPush.out, "ci.yml: the first-push skip must say why").toContain("no previous commit");
+  });
+});
+
+describe("deploy.yml action and secret scope guards", () => {
+  const wf = parseWorkflow("deploy.yml");
+  const jobs = [wf.jobs.test, wf.jobs.deploy];
+  const secretsOf = (step: Step) =>
+    Object.entries(step.env ?? {})
+      .filter(([, value]) => value.includes("secrets."))
+      .map(([key]) => key)
+      .sort();
+
+  test("job env is non-secret only", () => {
+    expect(wf.jobs.deploy.env).toEqual({
+      CLOUDFLARE_ACCOUNT_ID: "${{ vars.CLOUDFLARE_ACCOUNT_ID }}",
+      OAUTH_CLIENT_ID: "${{ vars.OAUTH_CLIENT_ID }}",
+      PLATFORM_OPERATORS: "${{ vars.PLATFORM_OPERATORS }}",
+    });
+    for (const job of jobs) expect(JSON.stringify(job.env ?? {})).not.toContain("secrets.");
+  });
+
+  test("every action is SHA-pinned and no uses: step carries a secret", () => {
+    for (const job of jobs) {
+      for (const step of job.steps as Step[]) {
+        if (step.uses === undefined) continue;
+        expect(step.uses).toMatch(/^[^@]+@[0-9a-f]{40}$/);
+        expect(JSON.stringify(step)).not.toContain("secrets.");
+      }
+    }
+  });
+
+  test("each secret is scoped to its consuming run: steps", () => {
+    const steps = wf.jobs.deploy.steps as Step[];
+    const byName = (name: string) => steps.find((step) => step.name === name)!;
+    const expectSecrets = (name: string, keys: string[]) =>
+      expect([name, secretsOf(byName(name))]).toEqual([name, [...keys].sort()]);
+
+    expectSecrets("Verify Cloudflare account", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Apply D1 migrations (remote)", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Re-run App attribution repair (workspace-backfill.sql, idempotent)", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Assert zero orphan Apps (pre-deploy gate)", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Assert usable encryption key (pre-deploy gate)", ["DASHBOARD_ENCRYPTION_KEY"]);
+    expectSecrets("Write required secrets", [
+      "CLOUDFLARE_API_TOKEN",
+      "OAUTH_CLIENT_SECRET",
+      "DASHBOARD_SESSION_SECRET",
+      "DASHBOARD_ENCRYPTION_KEY",
+    ]);
+    expectSecrets("Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)", ["CLOUDFLARE_API_TOKEN", "ALERT_WEBHOOK_URL"]);
+    expectSecrets("Deploy Worker", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Assert zero orphan Apps (post-deploy)", ["CLOUDFLARE_API_TOKEN"]);
+    expectSecrets("Open the review routing gate (idempotent)", ["CLOUDFLARE_API_TOKEN"]);
+
+    const secretSteps = steps.filter((step) => secretsOf(step).length > 0).map((step) => step.name).sort();
+    expect(secretSteps).toEqual(
+      [
+        "Verify Cloudflare account",
+        "Apply D1 migrations (remote)",
+        "Re-run App attribution repair (workspace-backfill.sql, idempotent)",
+        "Assert zero orphan Apps (pre-deploy gate)",
+        "Assert usable encryption key (pre-deploy gate)",
+        "Write required secrets",
+        "Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)",
+        "Deploy Worker",
+        "Assert zero orphan Apps (post-deploy)",
+        "Open the review routing gate (idempotent)",
+      ].sort(),
+    );
+    for (const step of steps) {
+      expect(step.run ?? "").not.toContain("secrets.");
+      expect(step.if ?? "").not.toContain("secrets.");
+    }
   });
 });
