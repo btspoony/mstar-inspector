@@ -315,23 +315,26 @@ assumed away, and three owners cover it in order — each named, none implied:
      `provisioned` or `abandoned` launch) is never stamped and the selector
      excludes its shape, so it can neither reorder the queue nor take a batch
      slot. A terminal disposition is guaranteed only when a selected row reaches
-     an effect plan and matches one of the two exact dead-letter arms; it then
-     leaves the selection set on that pass and is never selected again.
+     an effect plan, matches one of the two exact dead-letter arms, is not
+     refused for a refusal marker with no accounting duty, and its guarded
+     UPDATE writes; it then leaves the selection set on that pass and is never
+     selected again.
      Refused rows (`launched`, `provisioned` or `abandoned`, or landed `skip`),
-     a missing `check` with `absent` proof, retryable faults inside the pass,
-     and selection-budget delay (25 rows per pass) have no fixed completion
-     bound: the row stays eligible for selection. This pass is not what moves
-     the refused ones: a `skip` is owed to the successor outbox; a `launched`
-     row (`paid-unknown`) and a `provisioned` or `abandoned` row
-     (`never-paid`, `owned-by-cleanup`) belong to the launch row's retention
-     and cleanup owner; an `absent` Check belongs to the check reconciler,
-     which attempts closure at its lease but may not reach it. The cadence is
-     the sweep's: each sweep is an opportunity to select up to 25 eligible rows
-     after the 5-minute quiet window, not a guaranteed per-row
-     reconsideration, and selection-budget delay is unbounded. A later pass
-     records a conclusion only after it selects the row and its write
-     succeeds; a persistent retryable fault can still prevent recording. No
-     fixed per-row completion interval is promised.
+     a missing `check` with `absent` proof, a refusal marker whose accounting
+     duty is not recorded yet (the recheck accounting owner registers it),
+     retryable faults inside the pass, and selection-budget delay (25 rows per
+     pass) have no fixed completion bound: the row stays eligible for
+     selection. This pass is not what moves the refused ones: a `skip` is owed
+     to the successor outbox; a `launched` row (`paid-unknown`) and a
+     `provisioned` or `abandoned` row (`never-paid`, `owned-by-cleanup`) belong
+     to the launch row's retention and cleanup owner; an `absent` Check belongs
+     to the check reconciler, which attempts closure at its lease but may not
+     reach it. The cadence is the sweep's: each sweep is an opportunity to
+     select up to 25 eligible rows after the 5-minute quiet window, not a
+     guaranteed per-row reconsideration, and selection-budget delay is
+     unbounded. A later pass records a conclusion only after it selects the row
+     and its write succeeds; a persistent retryable fault can still prevent
+     recording. No fixed per-row completion interval is promised.
    It lands the effects that need no dead host's memory — the failure row, marked
    `settlement replay: …`, and the commit's failed-claim stamp — and completes
    the mark only when the UNION of every execution's effects covers the
