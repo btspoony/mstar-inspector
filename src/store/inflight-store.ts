@@ -49,7 +49,12 @@ export type AcquireInflightOptions = {
   priorStopped?: { attemptId: string };
 };
 
-const PAID_STATE_UNKNOWN = `EXISTS (SELECT 1 FROM review_launches l
+/**
+ * The paid state nothing observed: the launch row is still `launched` with no
+ * outcome. Capacity is held by this state, and the pending-settlement
+ * projection (`listPendingUnknownSettlements`) selects by the same predicate.
+ */
+export const PAID_STATE_UNKNOWN = `EXISTS (SELECT 1 FROM review_launches l
            WHERE l.attempt_id = r.attempt_id
              AND l.state = 'launched' AND l.result_outcome IS NULL)`;
 

@@ -238,6 +238,7 @@ import {
   RuntimeConfigError,
   UnknownWorkspaceError,
   WORKSPACE_CONCURRENCY_MAX,
+  getLostReplySettleMs,
   getMaintenanceMode,
   getWorkspaceCheckMinScore,
   getWorkspaceConcurrency,
@@ -7208,13 +7209,21 @@ const pullRequestRecordsRoute = async (
   if (rawScope !== "" && rawScope !== "head" && rawScope !== "all") {
     return c.json({ error: "invalid scope" }, 400);
   }
-  const page = await gate.store.listPullRequestFailures(gate.scope, owner, repo, number, {
-    offset,
-    limit,
-    history: rawScope === "all",
-  });
+  const lostReply = await getLostReplySettleMs(gate.db);
+  const page = await gate.store.listPullRequestFailures(
+    gate.scope,
+    owner,
+    repo,
+    number,
+    {
+      offset,
+      limit,
+      history: rawScope === "all",
+    },
+    { settleMs: lostReply.settleMs, settleDegraded: lostReply.degraded },
+  );
   if (page === null) return c.json({ error: "unknown pull request" }, 404);
-  return c.json({ items: page.items, total: page.total, limit });
+  return c.json({ items: page.items, total: page.total, limit, pending: page.pending ?? [] });
 };
 
 

@@ -1437,6 +1437,28 @@ export type PullRequestFailure = {
   track_id: string | null;
   created_at: string;
 };
+/**
+ * One attempt the ledger counts as paid but whose terminal outcome was never
+ * observed: the launch row stays `launched`, the handoff is settling and not
+ * settled, and only the lost-reply sweep can settle it. `observation_*` are
+ * empty strings (and `observation_cause` null) when the attempt recorded no
+ * observation; `settlement_eligible_at_ms` is null for a legacy row with no
+ * frozen deadline. Only the failures route answers this list.
+ */
+export type PendingUnknownSettlement = {
+  attempt_id: string;
+  observation_code: string;
+  observation_message: string;
+  observation_cause: string | null;
+  launched_at_ms: number | null;
+  deadline_ms: number | null;
+  settling_ms: number | null;
+  settle_ms: number;
+  settle_degraded: boolean;
+  settlement_eligible_at_ms: number | null;
+  capacity_held: boolean;
+  inflight_expires_at: string | null;
+};
 export type PullRequestFinding = {
   finding_id: string;
   severity: string;
@@ -1476,7 +1498,14 @@ export type RecordSection = "findings" | "reviews" | "failures";
  * on the size it asked for. `limit` is absent from a payload that predates
  * the echo, and the pager then falls back to its own constant.
  */
-export type RecordPage<T> = { items: T[]; total: number; dropped: number; limit?: number };
+export type RecordPage<T> = {
+  items: T[];
+  total: number;
+  dropped: number;
+  limit?: number;
+  /** The failures route also answers the PR's pending unknown settlements; absent from a payload that predates the field. */
+  pending?: PendingUnknownSettlement[];
+};
 /** Each section's row type — what `parseRecordPage` yields for that section. */
 export type RecordPageItems = {
   findings: PullRequestFinding;
@@ -1582,6 +1611,28 @@ function parsePullRequestFailure(value: unknown): PullRequestFailure | null {
     created_at: value.created_at,
   };
 }
+function parsePendingUnknownSettlement(value: unknown): PendingUnknownSettlement | null {
+  if (!isRecord(value) || typeof value.attempt_id !== "string" || value.attempt_id === "") {
+    return null;
+  }
+  const settle_ms = finiteCount(value.settle_ms);
+  if (settle_ms === null) return null;
+  return {
+    attempt_id: value.attempt_id,
+    observation_code: typeof value.observation_code === "string" ? value.observation_code : "",
+    observation_message:
+      typeof value.observation_message === "string" ? value.observation_message : "",
+    observation_cause: typeof value.observation_cause === "string" ? value.observation_cause : null,
+    launched_at_ms: finiteCount(value.launched_at_ms),
+    deadline_ms: finiteCount(value.deadline_ms),
+    settling_ms: finiteCount(value.settling_ms),
+    settle_ms,
+    settle_degraded: value.settle_degraded === true,
+    settlement_eligible_at_ms: finiteCount(value.settlement_eligible_at_ms),
+    capacity_held: value.capacity_held === true,
+    inflight_expires_at: typeof value.inflight_expires_at === "string" ? value.inflight_expires_at : null,
+  };
+}
 function parsePullRequestFinding(value: unknown): PullRequestFinding | null {
   if (!isRecord(value)) return null;
   if (typeof value.finding_id !== "string") return null;
@@ -1678,12 +1729,16 @@ export function parseRecordPage<S extends RecordSection>(
   const parse = RECORD_PARSERS[section] as (value: unknown) => RecordPageItems[S] | null;
   const items = data.items.map(parse).filter(present);
   const limit = finiteCount(data.limit);
-  return {
+  const page: RecordPage<RecordPageItems[S]> = {
     items,
     total,
     dropped: data.items.length - items.length,
     ...(limit === null || limit <= 0 ? {} : { limit }),
   };
+  if (section === "failures" && Array.isArray(data.pending)) {
+    page.pending = data.pending.map(parsePendingUnknownSettlement).filter(present);
+  }
+  return page;
 }
 export function scopedPullRequestsUrl(base: string, scope: ReadScope, repo?: string): string {
   const path = `${base}${scopePath(scope)}/pull-requests`;

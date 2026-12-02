@@ -16,11 +16,12 @@ An attempt's hard stop is ONE absolute instant, frozen when its delivery is firs
 admitted:
 
 ```
-deadlineMs = enqueued_ms + capMs
+deadlineMs = created_ms + capMs
 ```
 
-`enqueued_ms` is the original Queue send stamp (the queue wait counts against
-the cap) and `capMs` is the operator's end-to-end cap: the system row
+`created_ms` is the first admission's entry instant — the instant the claiming
+delivery froze its cap from — stored on the handoff row and identical on every
+later delivery, and `capMs` is the operator's end-to-end cap: the system row
 `review.attempt.duration_cap_ms` in `review_runtime_settings`, whose absent-row
 default is `1 200 000 ms` (20 minutes — see
 [`docs/runtime-configuration.md`](../../runtime-configuration.md)). The instant
@@ -28,6 +29,10 @@ is recorded on the delivery's handoff row and written as the Check attempt row's
 `execution_deadline_ms`, so a redelivery, a recovery replay and the independent
 Check reconciler all read the same value. No step re-derives it, and a
 present-but-untrusted cap leaves admission retryable instead of inventing one.
+
+Queue wait before admission is not part of the cap: `enqueued_ms` is stored
+beside the origin for the duration report's queue-wait phase, and a delivery
+admitted long after its send still receives the whole cap.
 
 The Queue consumer's 900 000 ms invocation cap remains an **admission**
 invariant — the guard TTL's FLOOR and the Check attach window derive from it —
@@ -607,8 +612,8 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
 
 ## Change obligations
 
-A change to the cap's read or absent-row default, the reserve ledger, the tier table, the per-tier
-floors, the saturation point or the refusal vocabulary updates this page,
+A change to the cap's read or absent-row default, the cap's clock origin, the reserve ledger, the
+tier table, the per-tier floors, the saturation point or the refusal vocabulary updates this page,
 `docs/runtime-configuration.md` and `tests/pipeline/review-budget.test.ts` in the same change.
 
 ## Known limits

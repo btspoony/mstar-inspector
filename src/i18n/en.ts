@@ -466,6 +466,22 @@ export const en = {
     copyError: "Copy error",
     copyCopied: "Copied",
     copyFailed: "Copy failed",
+    pendingSettlementsTitle: "Pending unknown settlements",
+    pendingSettlementsHintHeld:
+      "The paid outcome could not be observed, so nothing is concluded yet. This pull request's capacity slot stays held until the row settles.",
+    pendingSettlementsHintUnheld:
+      "The paid outcome could not be observed, so nothing is concluded yet. This attempt holds no capacity slot.",
+    pendingSettlementsCadence:
+      "The lost-reply sweep runs every 15 minutes and settles an eligible row when a pass reaches and processes it.",
+    pendingSettlementEligibleAt: "Eligible for the lost-reply sweep at {time}",
+    pendingSettlementEligibleSince: "Eligible for the lost-reply sweep since {time}",
+    pendingSettlementEstimate:
+      "Estimate — the settle window could not be read, so eligibility uses the 15-minute default",
+    pendingSettlementClockUnknown:
+      "No deadline is recorded, so no eligibility instant is known; the sweep settles the row when a pass reaches and processes it",
+    pendingSettlementUtcLabel: "UTC",
+    pendingSettlementLaunchedLabel: "launched",
+    pendingSettlementDeadlineLabel: "deadline",
     asideFacts: "Pull request",
     asideActivity: "Activity",
     factRepo: "Repo",
