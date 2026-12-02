@@ -152,23 +152,17 @@ export const en = {
       nameRequired: "Enter a bot name.",
       failed: "The bot was not created — nothing changed.",
     },
-    overridesTitle: "Per-workspace ceilings",
     overridesHint:
       "Blank uses the default ceiling. A workspace appears here once it mounts this bot.",
     overridesEmpty: "No per-workspace ceiling yet.",
-    overrideValue: "{rp} RP / month",
     overrideWorkspace: "Workspace id",
-    overrideCeiling: "Ceiling (RP)",
     overrideSave: "Save ceiling",
     overrideClearLabel: "Clear",
     overrideClear: "Clear the ceiling for {workspace}",
     overrideInvalid: "Enter a number of Credits greater than 0, or leave blank.",
     overridesFailed: "The ceiling was not saved — nothing changed.",
     overviewTitle: "Overview",
-    editableTitle: "Configuration",
     fieldName: "Name",
-    fieldDescription: "Description",
-    fieldProvider: "Provider workspace",
     fieldSharing: "Sharing",
     fieldMounted: "Mounted by",
     fieldMultiplier: "Multiplier",
@@ -178,17 +172,7 @@ export const en = {
     mountedNone: "Not mounted by any of this workspace's Apps",
     monthLabel: "This month",
     monthNone: "\u2014",
-    monthNoneHint: "No review bot is mounted, so nothing is metered.",
     monthUnknown: "ceiling unavailable",
-    quotaErrorTitle: "Could not read the plan ceiling",
-    quotaErrorBody: "The plan ceiling could not be resolved, so usage cannot be compared against it. Retry to read it again.",
-    writeForbidden: "Only an owner or admin of the workspace that provides this bot can change its configuration.",
-    monthHint: "Credits this workspace spent through this bot this month (UTC).",
-    monthLimit: "{used} / {limit} RP",
-    monthNoCeiling: "{used} RP \u00b7 no ceiling",
-    monthOwn: "{used} RP \u00b7 unlimited (own bot)",
-    monthRemainingNone: "{used} RP \u00b7 no ceiling",
-    monthRemainingOwn: "{used} RP \u00b7 unlimited (own bot)",
     capabilityDefaultChain: "Default chain: {models}",
     capabilityChainUnset: "Default chain not configured",
     capabilitySandbox: "Runs under the {id} runtime harness.",
@@ -218,7 +202,6 @@ export const en = {
     },
     overrides: {
       title: "Per-workspace overrides",
-      clear: "Clear override",
     },
     usage: {
       title: "Usage",
@@ -271,8 +254,6 @@ export const en = {
     tabInstallations: "Installed",
     metricMountedBots: "Mounted bots",
     credentialsTitle: "Credentials",
-    credentialsCopy:
-      "This App's stored credentials: the private key it authenticates with and the webhook secret it verifies deliveries against. Rotate them on the App's GitHub settings page; the dashboard never displays a secret.",
     credentialsWebhook: "Webhook URL",
     credentialsAppId: "GitHub App ID",
     credentialsPrivateKey: "Private key",
@@ -367,7 +348,6 @@ export const en = {
       recheck: "Re-check",
       installationRow: "{account} · installation {id} · seen {time}",
       installationNoAccount: "unknown account",
-      repoLabel: "Repositories",
       searchLabel: "Find repositories",
       searchHint: "Type an owner or repository name to search the App's installations.",
       resultsCount: "{count} matching · keep typing to narrow",
@@ -397,11 +377,7 @@ export const en = {
     appsReadFailed: "Could not read this workspace's applications — adding a repository is unavailable for now.",
   },
   botSettings: {
-    health: "Credentials health",
-    healthCopy: "Deliveries GitHub sent to this bot's webhook, and the ones it refused.",
     sandboxCopy: "The runtime harness every review of this bot runs under.",
-    providersNone: "No provider key or custom provider yet.",
-    chainsCopy: "The model chains this bot's reviews select their models from.",
     shareTitle: "Share this bot",
     shareCopy:
       "Let other workspaces use this bot on their own repositories. Its credentials and model chains stay configured here.",
@@ -546,7 +522,6 @@ export const en = {
   apps: {
     origin: {
       installed: "Installed",
-      created: "Created here",
     },
     tabInstalled: "Installed apps",
     tabCreated: "Apps I created",
@@ -557,8 +532,6 @@ export const en = {
     },
     bots: {
       columnOwner: "Provided by",
-      monthNone: "—",
-      monthNoneHint: "No review bot is mounted, so nothing is metered.",
       emptyMineTitle: "No bot created by this workspace",
       emptyMineDescription: "Shared bots stay under All.",
       emptySharedTitle: "No shared bot",
@@ -582,7 +555,6 @@ export const en = {
       columnBot: "Bot",
       columnProvider: "Provided by",
       columnMultiplier: "Multiplier",
-      columnMonth: "This month",
       tagMine: "mine",
       tagShared: "shared",
       rowUnavailable: "No longer shared with this workspace — skipped",
@@ -615,7 +587,6 @@ export const en = {
     metricApps: "Apps",
     metricEnabled: "Enabled",
     metricReviewOff: "Review off",
-    metricRejected24h: "24h rejected",
     createUnavailable: {
       plan: "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       role: "Only a workspace owner or admin can create an App here.",
@@ -651,7 +622,6 @@ export const en = {
     health: {
       delivery: "delivery {time}",
       deliveryNever: "delivery never",
-      rejected24h: "{count} rejected in 24h",
       outcome: {
         ok: "OK",
         paused: "Paused",
@@ -667,7 +637,6 @@ export const en = {
     tableCreator: "Creator",
     openAria: "Open {name} detail",
     createDialog: {
-      title: "Create a review target",
       githubTitle: "Create GitHub App",
       shared: "Use a platform-shared App",
       description: "Use an App this platform already shares, or connect your own GitHub App.",
@@ -826,7 +795,6 @@ export const en = {
     noticeHeading: "Support access is active",
     noticeLine: "{login} can read this workspace's members until {expires} — {reason}",
     noticeError: "Could not check for active support access.",
-    noGrant: "No support access is active.",
   },
   settings: {
     changesSaved: "Changes saved.",
@@ -998,12 +966,8 @@ export const en = {
     triggerModeOpen: "First open",
     triggerModeEveryPush: "Every push",
     triggerModeManual: "Manual",
-    triggerModeMention: "PR author or repo owner: comment this on the PR to (re-)start a review:",
-    triggerModeMentionAria: "Bot mention: {mention}",
     reviewDrafts: "Review draft pull requests",
     reviewDepth: "Review depth",
-    reviewDepthCopy:
-      "How thoroughly each review of this App runs. Quick is the cheapest; Deep is the most thorough.",
     reviewDepthQuick: "Quick",
     reviewDepthQuickHint: "fast, single-pass review",
     reviewDepthStandard: "Standard",
@@ -1201,8 +1165,6 @@ export const en = {
     confirmRemoveCustomBody:
       "The provider and every key in its pool are removed. To free one slot only, remove that key's own row. Chains referencing its models fail on save.",
     reviewTrigger: "Review trigger",
-    reviewTriggerCopy:
-      "How a review starts: on a pull request opening, on every push, or only when someone mentions the bot in a comment.",
     runtimeHarness: "Runtime harness",
     runtimeHarnessCopy:
       "The {id} runtime harness mounted into the sandbox image that executes this App's reviews. Reviews read their model configuration at run time — nothing App-specific is baked in.",
@@ -1244,7 +1206,6 @@ export const en = {
     claimAction: "Claim for this workspace",
     claimConflict: "If another workspace claims it first, this action is refused.",
     claimBoundTo: "Taken by {workspace}",
-    claimConfirmAccount: "GitHub account: {account} · installation {id}",
     claimCandidateGoneTitle: "Claim unavailable",
     claimCandidateGone:
       "This workspace can no longer claim this installation. Re-open the setup link and choose another workspace.",
@@ -1288,7 +1249,6 @@ export const en = {
       "Set the App's Setup URL in its GitHub settings to this address: GitHub then returns every fresh install here — of a shared App or an owned one — and the claim runs automatically. This Worker cannot set it for an App created before this field existed; an existing shared App is still claimed by hand from the pending list on the installations tab, and an existing owned App has no claim action and needs none to review.",
     installBindFailed: "The installation could not be claimed. Reload this page and try again.",
     reviewGate: "Review gate",
-    reviewGateCopy: "The Check passes only when the verdict is one of these and the score meets the floor.",
     reviewGateScore: "Minimum score (0–100)",
     reviewGateVerdicts: "Verdicts that pass",
     reviewGateFailClosed:
@@ -1296,7 +1256,6 @@ export const en = {
     reviewGateSave: "Save review gate",
     reviewGateUnreadable:
       "This App's stored review gate could not be read, so it cannot be edited here. The Check keeps failing closed until the stored configuration is repaired.",
-    reviewGateReset: "Reset to the default gate (score {score}+, verdicts: {verdicts})",
   },
   manifest: {
     title: "Create GitHub App",
