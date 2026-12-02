@@ -1778,7 +1778,10 @@ export async function listIncompleteSettlements(
 /**
  * Stamp that this pass TOOK the row for a settlement attempt — the fairness
  * mark behind `listIncompleteSettlements`' bounded retry order (I-000709).
- * Written BEFORE the settlement work, so a row that faults (or is skipped)
+ * The pass takes the row it ACCEPTED, and also a still-eligible row whose
+ * deciding read faulted, so the fault yields to fresher work and is retried
+ * after it instead of dropping the row; a refused row is never taken. Written
+ * BEFORE the settlement work, so a row that faults (or is skipped)
  * still yields to unattempted rows on the next pass and takes its own next
  * turn after them. Rows settled in between are not re-stamped: the mark
  * describes an attempt the lane owes, and a settled row owes nothing.

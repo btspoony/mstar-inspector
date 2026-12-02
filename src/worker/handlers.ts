@@ -325,7 +325,11 @@ async function refuseDelivery(
  * A comment-triggered job takes a D1 claim BEFORE the send (migration 0048).
  * The row — not the KV key — is the "at most one review per comment id" proof
  * under concurrent deliveries, and its stored payload is the outbox record the
- * cron sweep re-sends if this isolate dies between the claim and the send.
+ * cron sweep re-sends if this isolate dies between the claim and the send. A
+ * healthy duplicate finds the row and skips. An ABANDONED delivery's
+ * replacement requeues that same unique key instead: the key ignores state, so
+ * a `DO NOTHING` conflict would leave the replacement with no consumable claim
+ * and the consumer would ack it forever as already claimed.
  *
  * `refusal` is the route's verdict (shared-bot capability or the month's RP
  * ceiling): non-null skips the whole idempotency surface and takes the
@@ -352,6 +356,10 @@ export async function handleReviewJob(
         })
       : null;
 
+  // Carried out of the idempotency branch: the comment-claim path below must
+  // requeue its unique row when this delivery is the abandoned one's
+  // replacement, and dedupe with `DO NOTHING` for every healthy delivery.
+  let abandonedDelivery = false;
   if (key !== null) {
     let decision: IdempotencyDecision;
     try {
@@ -376,6 +384,7 @@ export async function handleReviewJob(
       return { kind: "skipped", reason: "idempotency hit" };
     }
     if (decision.abandonedDelivery) {
+      abandonedDelivery = true;
       // The abandoned delivery's own replacement generation. Re-enqueueing its
       // key would land on the abandoned handoff's `created` state and be acked
       // without a start; a replacement attachment id names a DIFFERENT delivery,
@@ -398,11 +407,21 @@ export async function handleReviewJob(
   const commentId = payload.comment_id;
   if (commentId !== undefined) {
     const nowMs = Date.now();
+    // A healthy duplicate keeps the primary-key proof (`DO NOTHING`). The
+    // abandoned delivery's replacement requeues the SAME unique key to a
+    // consumable `queued` row bound to its replacement payload, resetting the
+    // outbox attempt counter; the minted attachment id is reused by every
+    // redelivery, so duplicates still name one replacement.
     const claim = await deps.env.DB.prepare(
       `INSERT INTO comment_trigger_claims
          (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms)
        VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?)
-       ON CONFLICT (installation_id, owner, repo, pr_number, comment_id) DO NOTHING`,
+       ON CONFLICT (installation_id, owner, repo, pr_number, comment_id) ${
+         abandonedDelivery
+           ? `DO UPDATE SET state = 'queued', payload_json = excluded.payload_json, attempts = 0,
+                queued_ms = excluded.queued_ms, consumed_ms = NULL`
+           : "DO NOTHING"
+       }`,
     )
       .bind(
         payload.installation_id,

@@ -543,6 +543,55 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     expect(deliveryKeyOf(sent[1]!)).toBe(deliveryKeyOf(sent[0]!));
   });
 
+  // The comment claim's unique key ignores state, so the abandoned branch must
+  // requeue it: a `DO NOTHING` conflict would leave the replacement with no
+  // consumable claim and the consumer would ack it forever as already claimed.
+  for (const state of ["queued", "consumed"] as const) {
+    test(`an abandoned comment delivery requeues a pre-existing ${state} claim and enqueues one replacement`, async () => {
+      const { kv } = makeKvStub();
+      const { queue, sent } = makeQueueStub();
+      const log = makeLog();
+      const db = createMigratedTestD1() as unknown as D1Database;
+      insertClaim(db, state);
+      seedAbandonment(db, mentionPayload());
+
+      const outcome = await handleReviewJob(mentionPayload(), { env: handlerEnv(kv, queue, db), log });
+
+      expect(outcome.kind).toBe("enqueued");
+      expect(queue.send).toHaveBeenCalledTimes(1);
+      expect(sent[0]!.attachDeliveryId).toStartWith("replacement:");
+      expect(deliveryKeyOf(sent[0]!)).not.toBe(deliveryKeyOf(mentionPayload()));
+      const [row] = claimRows(db);
+      expect(row).toMatchObject({ state: "queued", attempts: 0, consumed_ms: null });
+      expect(JSON.parse(row!.payload_json)).toEqual(sent[0]!);
+    });
+  }
+
+  test("a duplicate abandoned comment delivery reuses the replacement id and leaves the claim consumable", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    insertClaim(db, "consumed");
+    seedAbandonment(db, mentionPayload());
+    const env = handlerEnv(kv, queue, db);
+
+    await handleReviewJob(mentionPayload(), { env, log });
+    await handleReviewJob(mentionPayload(), { env, log });
+
+    expect(queue.send).toHaveBeenCalledTimes(2);
+    expect(sent[0]!.attachDeliveryId).toStartWith("replacement:");
+    expect(sent[1]!.attachDeliveryId).toBe(sent[0]!.attachDeliveryId);
+    expect(claimRows(db)).toEqual([
+      expect.objectContaining({
+        state: "queued",
+        attempts: 0,
+        consumed_ms: null,
+        payload_json: JSON.stringify(sent[0]!),
+      }),
+    ]);
+  });
+
   test("a completed claim is never overridden by an abandonment", async () => {
     const { kv, store } = makeKvStub();
     store.set(key, { value: "done" });
