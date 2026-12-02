@@ -25,6 +25,7 @@ import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
+import { withFrozenClock } from "../helpers/clock";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -4074,6 +4075,149 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       attempt_id: ATTEMPT_ID,
     });
   });
+  test("a non-budget failure past the attempt deadline still concludes its own Check", async () => {
+    // The claim made inside the deadline carries a lease capped AT it, so after
+    // that instant every fenced write is refused and the row would wait for a
+    // generic close. The settlement exchange is what lets the Check carry THIS
+    // attempt's category, whatever the failure class.
+    await withFrozenClock(async (clock) => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      const scope = {
+        appId: TEST_APP_ID,
+        installationId: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        prNumber: payload.pr_number,
+      };
+      const deadline = clock.now + 60_000;
+      const claimed = await claimAttempt(db as never, {
+        scope,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: "consumer:late-non-budget",
+        nowMs: clock.now,
+        executionDeadlineMs: deadline,
+      });
+      if (claimed.kind !== "claimed") throw new Error(`fixture: the check claim was refused (${claimed.kind})`);
+      const checkAttemptId = claimed.attempt.identity.attemptId;
+      expect(await setCheckCreateState(db as never, checkAttemptId, claimed.lease, "sending", undefined, clock.now)).toBe(true);
+      expect(await attachCheckRunId(db as never, checkAttemptId, claimed.lease, 4242, clock.now)).toBe(true);
+      const externalId = (
+        db.raw.prepare("SELECT external_id FROM review_checks WHERE id = ?").get(checkAttemptId) as { external_id: string }
+      ).external_id;
+      // The attempt's own lease IS this instant.
+      clock.now = deadline + 60_000;
+
+      const sent: Array<{ conclusion?: string; summary?: string }> = [];
+      const octokit: ChecksOctokit = {
+        rest: {
+          checks: {
+            update: async (params) => {
+              const terminal = "conclusion" in params ? params.conclusion : undefined;
+              sent.push({
+                conclusion: terminal,
+                summary: "output" in params ? (params.output as { summary?: string }).summary : undefined,
+              });
+              return {
+                data: {
+                  id: 4242,
+                  name: CHECK_NAME,
+                  head_sha: SHA,
+                  external_id: externalId,
+                  status: "completed",
+                  conclusion: terminal,
+                  output: "output" in params ? params.output : undefined,
+                  app: { id: 424242 },
+                },
+              };
+            },
+            create: async () => {
+              throw new Error("no create expected");
+            },
+            get: async () => {
+              throw new Error("no get expected");
+            },
+            listForRef: async () => {
+              throw new Error("no list expected");
+            },
+          },
+        },
+      } as ChecksOctokit;
+      const adapter = createChecksAdapter({ db: db as never, nowMs: () => clock.now, getOctokit: async () => octokit });
+      deps.checks = createCheckLifecycle({
+        db: db as never,
+        nowMs: () => clock.now,
+        getAdapter: () => adapter,
+        getCheckGate: async () => ({ minScore: 0, passVerdicts: ["needs fixes"] }),
+      });
+      const check = createCheckSettlement({
+        deps,
+        payload,
+        attemptId: ATTEMPT_ID,
+        checkBudgets: null,
+        deadlineMs: deadline,
+      });
+      // The claim prepare made: its row is real, its lease is dead.
+      check.handle = {
+        attemptId: checkAttemptId,
+        scope,
+        githubAppId: 424242,
+        headSha: SHA,
+        lease: claimed.lease,
+        executorBotId: null,
+      };
+      deps.checkSettlements.set(ATTEMPT_ID, check);
+      const ref = { ...makeRef(payload), budgetStartMs: clock.now - 300_000, deadlineMs: deadline };
+
+      const settlement = await settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: SHA,
+          runnerReturned: false,
+          message: "the runner input write failed: exit 3",
+          errorClass: "TypeError",
+          sendAttemptPublicationId: null,
+        },
+        null,
+      );
+      expect(settlement.kind).not.toBe("unknown");
+
+      const row = db.raw
+        .prepare(
+          `SELECT desired, desired_summary, terminal_failure_status, observed, terminal_ms, holder,
+                  lease_until_ms, execution_deadline_ms
+             FROM review_checks WHERE id = ?`,
+        )
+        .get(checkAttemptId) as {
+        desired: string;
+        desired_summary: string | null;
+        terminal_failure_status: string | null;
+        observed: string;
+        terminal_ms: number | null;
+        holder: string | null;
+        lease_until_ms: number | null;
+        execution_deadline_ms: number;
+      };
+      expect(row.desired).toBe("failure");
+      expect(row.terminal_failure_status).toBe("unknown-failure");
+      expect(row.desired_summary).toStartWith(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+      expect(row.desired_summary).toContain("Recorded: internal error in phase prepare");
+      expect(row.observed).toBe("failure");
+      expect(row.terminal_ms).not.toBeNull();
+      expect(row.holder).toBeNull();
+      expect(row.lease_until_ms).toBeNull();
+      expect(row.execution_deadline_ms).toBe(deadline);
+      expect(sent.at(-1)).toEqual({ conclusion: "failure", summary: row.desired_summary ?? undefined });
+    });
+  });
+
   test("a container lost after the claim is named apart from one lost before it", async () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());

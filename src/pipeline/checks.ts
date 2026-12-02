@@ -1466,18 +1466,6 @@ export type CheckLifecycle = {
     attachDeliveryId?: string;
     botId?: string;
   }): Promise<CheckLifecycleHandle | null>;
-  /**
-   * Close a settlement-claimed Check without a live send: the claim exists only
-   * because the attempt's frozen deadline has already spent its execution
-   * lease, so the conclusion is frozen under the settlement lease and the lease
-   * given straight back. A frozen intent needs no due time, and the recovery
-   * lane — whose send authority outlives the deadline — delivers that wording.
-   */
-  freezeForRecovery(input: {
-    handle: CheckLifecycleHandle;
-    outcome: CheckTerminalOutcome;
-    budgetExhaustion?: BudgetExhaustedOutcome;
-  }): Promise<boolean>;
   terminalize(input: {
     handle: CheckLifecycleHandle;
     publicationId: string | null;
@@ -1904,25 +1892,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         lease,
         executorBotId: attempt.executorBotId,
       };
-    },
-
-    async freezeForRecovery(input) {
-      const conclusion = decideConclusion({
-        proof: null,
-        outcome: input.outcome,
-        gate: null,
-        review: null,
-        headSha: input.handle.headSha,
-        executor: null,
-        ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
-      });
-      const fence = fenceFor(input.handle.lease);
-      if (
-        !(await setCheckDesired(deps.db, input.handle.attemptId, fence.lease, conclusion, null, fence.nowMs))
-      ) {
-        return false;
-      }
-      return releaseCheckClaim(deps.db, input.handle.attemptId, input.handle.lease, deps.nowMs());
     },
 
     async markInProgress(input) {
