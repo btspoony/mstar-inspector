@@ -5126,7 +5126,7 @@ export async function settleAttemptFailure(
     } catch (recordErr) {
       const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
       deps.log.warn(
-        { ...payloadIdentityFields(payload), attempt_id: attemptId, reason: "sealed-secrets-unopenable" },
+        { ...payloadIdentityFields(payload), attempt_id: attemptId, event: "review_unresolved", reason: "sealed-secrets-unopenable" },
         `the sealed set's observation could not be recorded (the attempt stays unknown): ${recordDetail}`,
       );
     }
@@ -5209,7 +5209,10 @@ export async function settleAttemptFailure(
     } catch (recordErr) {
       const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
       deps.log.warn(
-        fields ?? { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
+        {
+          ...(fields ?? { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId }),
+          event: "review_unresolved",
+        },
         `the unobservable outcome's cause could not be recorded (the attempt stays unknown): ${recordDetail}`,
       );
     }

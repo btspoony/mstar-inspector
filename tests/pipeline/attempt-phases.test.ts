@@ -3907,7 +3907,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
         .get(ATTEMPT_ID) as { state: string; result_outcome: string | null };
       expect(launch).toEqual({ state: "launched", result_outcome: null });
-      expect(h.logLines.filter((line) => line.fields?.event === "review_unresolved")).toHaveLength(1);
+      const unresolved = h.logLines.filter((line) => line.fields?.event === "review_unresolved");
+      expect(unresolved).toHaveLength(1);
+      expect(unresolved[0]!.level).toBe("warn");
 
       expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "unknown" });
       expect(h.sandbox.destroyCalls).toBe(0);
@@ -5627,6 +5629,7 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
     expect(failureRows(db)).toHaveLength(0);
     const warns = h.logLines.filter((line) => line.fields?.event === "review_unresolved");
     expect(warns).toHaveLength(1);
+    expect(warns[0]!.level).toBe("warn");
     expect(warns[0]!.fields).toMatchObject({
       event: "review_unresolved",
       reason: "sealed-secrets-unopenable",

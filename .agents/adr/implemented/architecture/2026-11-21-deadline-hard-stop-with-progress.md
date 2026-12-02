@@ -11,7 +11,7 @@ An orchestrator can lose contact during a blocking paid call. Losing the reply, 
 
 One absolute hard stop lives in the container across waits and recovery. The Workflow decides whether to continue only at durable progress boundaries. The existing `deep` whole-wave stop and exhaustion precedence in the [budget spec](../../../../docs/specs/architecture/review-budget.md#exhaustion-outcome) remain constraints.
 
-The instant is `created_ms + capMs`, the first admission's entry instant, frozen when the delivery is first admitted and written as the Check attempt's `execution_deadline_ms`; no step re-derives it. `EXEC_DEADLINE_WRAPPER` (`src/pipeline/sandbox.ts`) computes `remaining = deadline − date +%s` in the container's own shell immediately before the command starts, and refuses rather than issuing a zero-length bound when the window is already spent.
+The instant is `created_ms + capMs`, where `created_ms` is the first admission's entry instant, frozen when the delivery is first admitted and written as the Check attempt's `execution_deadline_ms`; no step re-derives it. `EXEC_DEADLINE_WRAPPER` (`src/pipeline/sandbox.ts`) computes `remaining = deadline − date +%s` in the container's own shell immediately before the command starts, and refuses rather than issuing a zero-length bound when the window is already spent.
 
 A confirmed hard stop is an expected platform decision with its own approved Check summary wording, not a generic fault; see the [failure-status decision](2026-11-21-review-failure-user-facing-status.md).
 
