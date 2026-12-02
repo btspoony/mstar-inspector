@@ -3,7 +3,7 @@ import worker from "../../src/worker/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
-import { insertSupportGrant } from "../../src/dashboard/operator-store";
+import { seedSupportGrant } from "../helpers/support-grants";
 
 const SESSION_SECRET = ["test", "operator", "matrix", "secret", "32-bytes!"].join("-");
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -118,7 +118,7 @@ function seedApp(db: TestD1, id: string, slug: string, workspaceId: string): voi
 
 function grant(db: TestD1, operatorLogin = OPERATOR_KEY): Promise<unknown> {
   const now = Date.now();
-  return insertSupportGrant(db, {
+  return seedSupportGrant(db, {
     workspaceId: WORKSPACE,
     operatorLogin,
     reason: "tenant-reported incident",
@@ -258,7 +258,7 @@ describe("operator matrix (actor × surface)", () => {
   test("an EXPIRED grant is the denied row of the matrix, cell for cell", async () => {
     const { db, memberId } = fixture();
     const now = Date.now();
-    await insertSupportGrant(db, {
+    await seedSupportGrant(db, {
       workspaceId: WORKSPACE,
       operatorLogin: OPERATOR,
       reason: "tenant-reported incident",

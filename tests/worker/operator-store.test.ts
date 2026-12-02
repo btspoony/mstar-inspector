@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { seedSupportGrant } from "../helpers/support-grants";
 import {
   deleteSupportGrantWithAudit,
   hasValidGrant,
   insertAuditEvent,
-  insertSupportGrant,
   listActiveSupportGrants,
   listAllActiveSupportGrants,
   listAuditEvents,
@@ -30,7 +30,7 @@ function createFixture(): TestD1 {
 }
 
 function grant(db: TestD1, workspaceId: string, expiresAt: string, login = OPERATOR): Promise<SupportGrantRow> {
-  return insertSupportGrant(db, {
+  return seedSupportGrant(db, {
     workspaceId,
     operatorLogin: login,
     reason: "investigating webhook delivery",
@@ -95,7 +95,7 @@ describe("hasValidGrant", () => {
     expect(await hasValidGrant(db, W1, OPERATOR, NOW)).toBe(true);
     expect(await listActiveSupportGrants(db, W1, NOW)).toHaveLength(1);
 
-    await insertSupportGrant(db, {
+    await seedSupportGrant(db, {
       workspaceId: W1,
       operatorLogin: OPERATOR,
       reason: "revoked: request withdrawn",

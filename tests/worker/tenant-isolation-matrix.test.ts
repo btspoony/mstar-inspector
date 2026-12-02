@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
-import { insertSupportGrant } from "../../src/dashboard/operator-store";
+import { seedSupportGrant } from "../helpers/support-grants";
 import { createMigratedTestD1, seedTarget, syncSplitPair, type TestD1 } from "../store/helpers";
 
 const { default: worker } = await import("../../src/worker/index");
@@ -390,7 +390,7 @@ describe("tenant isolation matrix (scenario × layer)", () => {
   test("row 9 · a support grant on one workspace opens that tenant only, on both ref forms", async () => {
     const { db } = matrixFixture();
     seedUser(db, "support-bot", "member");
-    await insertSupportGrant(db, {
+    await seedSupportGrant(db, {
       workspaceId: "ws-acme",
       operatorLogin: "support-bot",
       reason: "tenant-reported incident",
