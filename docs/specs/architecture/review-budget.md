@@ -308,7 +308,22 @@ assumed away, and three owners cover it in order — each named, none implied:
      every duplicate on that handoff's `created` state. The first claimant mints
      the id; later redeliveries reuse it. A claim fault is retryable (the
      original payload is never enqueued under an abandonment): the webhook
-     answers a retryable failure and GitHub's redelivery retries the claim.
+     answers a retryable non-2xx and **manual GitHub redelivery** retries the
+     claim — GitHub does not retry a failed webhook delivery on its own.
+     The abandonment is read for EVERY non-`done` KV outcome — `1`,
+     missing/expired, `failed`, `degraded`, any other value, or a KV read fault
+     — because any of them can front an abandoned delivery; `done` alone
+     outranks it. A D1 fault on that read is NOT a conservative enqueue: the
+     webhook answers a retryable non-2xx with an actionable sentence and sends
+     nothing, because the abandoned payload must never be enqueued. The
+     supported recovery is **manual GitHub redelivery** — the operator
+     redelivers the event once D1 answers, and the redelivery reuses the
+     delivery's persisted replacement id (a claim UPDATE that committed before
+     a lost reply is read back, not re-minted). The Check-rerun header guard
+     reads the SAME delivery's abandonment before it may skip: only a
+     successful read that finds none allows the healthy-duplicate 200, so an
+     abandoned rerun reaches settlement-aware admission and a guard read fault
+     falls through to admission's retryable answer.
      The abandonment INSERT and the `claim-stamp` effect it certifies carry the
      SAME in-statement lane authority, and the effect additionally proves the
      matching abandonment row exists: the replayer's replay uses its own
@@ -388,7 +403,11 @@ assumed away, and three owners cover it in order — each named, none implied:
      `settling_ms` (the settlement started) and by the recovery lease
      (`review_checks.lease_until_ms = now + CHECK_LEASE_MS`, which lets this
      holder write). `execution_deadline_ms` is never assigned by a settlement
-     claim.
+     claim. A recovery take (`settle_attempt_ms`) is a stronger fact: the
+     recovery pass owns the attempt, so a live claimant's Check terminalization
+     refuses to send. The guard reads the REVIEW attempt id, never the Check
+     row's own id; the live settlement's own claims carry no marker and keep
+     terminalizing inline.
    - **liveness scope.** Fair ordering is the queue's only guarantee: a pass
      stamps `settle_attempt_ms` only on the attempt it ACCEPTS, so an
      already-attempted row yields to rows not yet attempted, and fresh work is
@@ -440,25 +459,41 @@ assumed away, and three owners cover it in order — each named, none implied:
    passed, no landed `skip`, no named dead letter and no journal of its own — so
    a row that gained its own publication after selection is neither stamped nor
    diagnosed. A no-match writes nothing at all: no `publication never started`
-   failure and no settlement for work the publication lane owns. Staging is
-   fenced from the other side: when the payload names its attempt,
-   `stagePublication`'s INSERT is refused if that attempt's settlement already
-   started, settled, or was dead-lettered. Whichever write wins first owns the
-   row — a staged journal blocks the promotion, a settlement start blocks the
-   journal. That ownership refusal OUTRANKS an existing journal: a zero-change
-   INSERT on a settlement-owned attempt answers `null` even when another
-   attempt's immutable row exists for the same scope+head+kind, and that row is
-   never modified or adopted. A caller that loses the race yields without
-   publishing: collect returns settled, and the degraded notice treats the
-   refusal as a settlement-owned outcome — no Check conclusion, no publication
-   effect and no `IDEM_DEGRADED` claim, with its staging lease released in
-   `finally`. Only an eligible caller that hits a journal conflict keeps the
-   existing "immutable payload wins" behavior. A full batch of older rows whose
-   abandonment write keeps faulting
-   therefore leaves the unpublished batch on the next sweep, and a younger
-   healthy row gets its turn. The selector keeps a `failure-row`-without-
-   `claim-stamp` row because that missing fact is recoverable work — any pass
-   may record it — not a reason to hide the row.
+   failure and no settlement for work the publication lane owns. The take's
+   `settle_attempt_ms` is the RECOVERY OWNERSHIP MARKER: a live consumer starts
+   a settlement with `settling_ms` alone and never stamps it, so only a
+   recovered take fences a live write. Staging is fenced from the other side:
+   when the payload names its attempt, `stagePublication`'s INSERT is refused
+   if that attempt was recovery-owned, settled, or dead-lettered — never on
+   `settling_ms` alone. That ownership recheck runs AGAIN after the existing
+   journal is read: a promotion can win between the INSERT's fence and the
+   conflict read, and a caller that then treated the foreign row as its own
+   would go on to write losing effects. Whichever write wins first owns the
+   row — a staged journal blocks the promotion, a recovery take blocks the
+   journal — and the ownership refusal OUTRANKS an existing journal: a
+   recovery-owned attempt answers `null` even when another attempt's immutable
+   row exists for the same scope+head+kind, and that row is never modified or
+   adopted. A caller that loses the race yields without publishing: collect
+   returns settled, and the degraded notice treats the refusal as a
+   settlement-owned outcome — no Check conclusion, no publication effect and no
+   `IDEM_DEGRADED` claim, with its staging lease released in `finally`. The
+   same marker fences the other writes a losing caller could attempt: the
+   degraded PRE-STAGE target-contention path answers `settlement-owned` when
+   recovery owns the attempt (otherwise it keeps the existing failed-publication
+   behavior), Check terminalization refuses to send for a recovery-owned review
+   attempt, the live publication settlement's write predicate requires
+   `settle_attempt_ms IS NULL`, and the final degraded KV claim is skipped when
+   the pre-read sees recovery ownership. That KV skip is BEST-EFFORT: KV has no
+   compare-and-set, so a value written after a later take is still safe —
+   admission reads the delivery's abandonment for every non-`done` outcome
+   (`degraded` included) and starts the replacement generation. Only an eligible
+   caller that hits a journal conflict keeps the existing "immutable payload
+   wins" behavior. A full batch of older
+   rows whose abandonment write keeps faulting therefore leaves the unpublished
+   batch on the next sweep, and a younger healthy row gets its turn. The
+   selector keeps a `failure-row`-without-`claim-stamp` row because that
+   missing fact is recoverable work — any pass may record it — not a reason to
+   hide the row.
 
 **The settlement record is one guarded insert.** A settlement record is the row
 keyed by the ATTEMPT itself, or — for a build before that key — a row carrying the

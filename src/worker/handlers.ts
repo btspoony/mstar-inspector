@@ -55,7 +55,9 @@ export type HandlerDeps = {
 
 export type HandleOutcome =
   | { kind: "enqueued" }
-  | { kind: "skipped"; reason: string };
+  | { kind: "skipped"; reason: string }
+  /** A retryable admission fault: answer non-2xx, send nothing. */
+  | { kind: "retry"; reason: string };
 
 /** Default sink: structured JSON lines on stdout. No secrets are logged. */
 export const defaultLog: HandlerLog = {
@@ -74,6 +76,9 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
     head_sha: payload.head_sha,
   };
 }
+
+/** What the idempotency pre-check decides for one delivery. */
+export type IdempotencyDecision = { hit: boolean; abandonedDelivery: boolean };
 
 /**
  * The idempotency pre-check's answer: `hit` means this commit needs no new job
@@ -94,8 +99,11 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
  * already failed, so a redelivery for that same delivery must enqueue a
  * REPLACEMENT generation (`claimSettlementReplacement`), never the same
  * delivery. `done` is never overridden — a completed review is not abandoned.
- * A D1 read fault is conservative too: enqueue, and the D1 duplicate guard
- * still holds.
+ * EVERY other outcome ("1", missing/expired, `failed`, `degraded`, any other
+ * value, or a KV read fault) consults the durable abandonment, because any of
+ * them can front an abandoned delivery. The D1 read is NOT best-effort: a fault
+ * throws so `handleReviewJob` can answer a retryable non-2xx and send nothing
+ * (the original payload must never be enqueued under an unread abandonment).
  */
 export async function idempotencyHit(
   kv: KVNamespace,
@@ -103,27 +111,24 @@ export async function idempotencyHit(
   fields: WorkerEventLog,
   log: HandlerLog,
   abandoned?: { db: D1Database; deliveryKey: string },
-): Promise<{ hit: boolean; abandonedDelivery: boolean }> {
+): Promise<IdempotencyDecision> {
   let value: string | null;
   try {
     value = await kv.get(key);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
-    return { hit: false, abandonedDelivery: false };
+    log.warn(fields, `idempotency KV error — reading the abandonment without a claim (D1 fallback): ${detail}`);
+    value = null;
   }
   // `done` outranks any abandonment: the review completed.
   if (value === IDEM_DONE) return { hit: true, abandonedDelivery: false };
-  if (value !== IDEM_ENQUEUED) return { hit: false, abandonedDelivery: false };
-  if (abandoned === undefined) return { hit: true, abandonedDelivery: false };
-  try {
-    const delivered = await hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey);
-    return { hit: !delivered, abandonedDelivery: delivered };
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    log.warn(fields, `abandonment read failed — enqueueing anyway (D1 fallback): ${detail}`);
-    return { hit: false, abandonedDelivery: false };
-  }
+  const claimed = value === IDEM_ENQUEUED;
+  if (abandoned === undefined) return { hit: claimed, abandonedDelivery: false };
+  // Deliberately uncaught: a D1 read fault is a retryable admission fault.
+  const delivered = await hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey);
+  return delivered
+    ? { hit: false, abandonedDelivery: true }
+    : { hit: claimed, abandonedDelivery: false };
 }
 
 /**
@@ -347,10 +352,24 @@ export async function handleReviewJob(
       : null;
 
   if (key !== null) {
-    const decision = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
-      db: deps.env.DB,
-      deliveryKey: deliveryKeyOf(payload),
-    });
+    let decision: IdempotencyDecision;
+    try {
+      decision = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
+        db: deps.env.DB,
+        deliveryKey: deliveryKeyOf(payload),
+      });
+    } catch (err) {
+      // A D1 fault cannot prove the delivery is healthy: send NOTHING (the
+      // original key would land on the abandoned handoff) and let the webhook
+      // answer a retryable non-2xx. Manual GitHub redelivery is the supported
+      // recovery; once D1 answers, the redelivery reuses this delivery's facts.
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(
+        fields,
+        `review admission: the delivery's abandonment could not be read (${detail}) — no send; redeliver this event to retry (manual GitHub redelivery)`,
+      );
+      return { kind: "retry", reason: "abandonment read fault" };
+    }
     if (decision.hit) {
       deps.log.info(fields, "idempotency hit — skipping enqueue");
       return { kind: "skipped", reason: "idempotency hit" };
@@ -362,7 +381,16 @@ export async function handleReviewJob(
       // so `deliveryKeyOf` changes and the consumer starts one new attempt. The
       // id is minted once and reused, so duplicate redeliveries name the same
       // replacement and the consumer's `created` handoff stops a second start.
-      payload = await replacementDelivery(payload, deps);
+      try {
+        payload = await replacementDelivery(payload, deps);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        deps.log.warn(
+          fields,
+          `review admission: the replacement claim faulted (${detail}) — no send; redeliver this event to reuse the persisted replacement (manual GitHub redelivery)`,
+        );
+        return { kind: "retry", reason: "replacement claim fault" };
+      }
     }
   }
 

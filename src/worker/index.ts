@@ -24,6 +24,7 @@ import {
 import { defaultLog, deliveryRefusalReason, handleReviewJob, type DeliveryRefusal } from "./handlers";
 import { selectReviewBot } from "./select-review-bot";
 import { findCheckAttemptByRunId } from "../store/review-checks";
+import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import {
   createReviewBotsStore,
   type BotScope,
@@ -777,41 +778,58 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     return c.text("ignored", 200);
   }
   const skipSettlement = refusalSkipSettlement({ db, target: target! });
+  const selectedBotIdOrRefused = selectedBotId;
+  // ONE payload identity for the rerun guard and admission: the guard's
+  // abandonment read must name the same delivery admission does, so `botRef`,
+  // `targetId` and the delivery header are stamped before either looks it up.
+  const jobPayload: ReviewJobPayload = {
+    ...settled.payload,
+    botRef: { appId: row.id, botId: selectedBotIdOrRefused ?? row.id },
+    targetId: target!.id,
+    // The STABLE ingress identity: GitHub's delivery header is the same value on
+    // every redelivery of one event, so admission (`deliveryKeyOf`), the queued
+    // handoff and the abandonment all name the same delivery. A random id here
+    // would be generated after admission had already looked the delivery up.
+    // Non-webhook callers keep the hook's UUID fallback (below).
+    attachDeliveryId: githubDeliveryId ?? undefined,
+  };
   const rerunDeliveryKey =
     outcome.kind === "check_rerun" && githubDeliveryId !== null
       ? `check-rerun-delivery:${row.github_app_id}:${githubDeliveryId}`
       : null;
   if (rerunDeliveryKey !== null) {
+    // The header guard may only skip a HEALTHY duplicate, and only a
+    // SUCCESSFUL abandonment read that finds none may authorize it. An
+    // abandonment reaches admission (start the replacement generation); a read
+    // fault also falls through, so admission answers the retryable non-2xx
+    // instead of losing the retry behind a 200.
+    let healthyDuplicate = false;
     try {
-      if ((await c.env.IDEMPOTENCY_KV.get(rerunDeliveryKey)) !== null) {
-        webhookInfo(
-          "check_rerun_redelivery",
-          `${webhookRef} delivery=${githubDeliveryId}`,
-          "GitHub redelivered a rerequested check run already accepted — no second enqueue",
+      healthyDuplicate = !(await hasSettlementAbandonment(db, deliveryKeyOf(jobPayload)));
+    } catch {
+      healthyDuplicate = false;
+    }
+    if (healthyDuplicate) {
+      try {
+        if ((await c.env.IDEMPOTENCY_KV.get(rerunDeliveryKey)) !== null) {
+          webhookInfo(
+            "check_rerun_redelivery",
+            `${webhookRef} delivery=${githubDeliveryId}`,
+            "GitHub redelivered a rerequested check run already accepted — no second enqueue",
+          );
+          return c.text("ignored", 200);
+        }
+      } catch (err) {
+        webhookWarn(
+          "check_rerun_redelivery_read_failed",
+          `${webhookRef} delivery=${githubDeliveryId} detail=${err instanceof Error ? err.message : String(err)}`,
+          "rerun redelivery guard read failed — proceeding without it (fail-open)",
         );
-        return c.text("ignored", 200);
       }
-    } catch (err) {
-      webhookWarn(
-        "check_rerun_redelivery_read_failed",
-        `${webhookRef} delivery=${githubDeliveryId} detail=${err instanceof Error ? err.message : String(err)}`,
-        "rerun redelivery guard read failed — proceeding without it (fail-open)",
-      );
     }
   }
-  const selectedBotIdOrRefused = selectedBotId;
   const handleOutcome = await handleReviewJob(
-    {
-      ...settled.payload,
-      botRef: { appId: row.id, botId: selectedBotIdOrRefused ?? row.id },
-      targetId: target!.id,
-      // The STABLE ingress identity: GitHub's delivery header is the same value on
-      // every redelivery of one event, so admission (`deliveryKeyOf`), the queued
-      // handoff and the abandonment all name the same delivery. A random id here
-      // would be generated after admission had already looked the delivery up.
-      // Non-webhook callers keep the hook's UUID fallback (below).
-      attachDeliveryId: githubDeliveryId ?? undefined,
-    },
+    jobPayload,
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
@@ -856,6 +874,14 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       return { ...payload, attachDeliveryId };
     },
   }, refusal);
+  if (handleOutcome.kind === "retry") {
+    webhookWarn(
+      "admission_retry",
+      `${webhookRef} delivery=${githubDeliveryId} reason=${handleOutcome.reason}`,
+      "admission could not settle the delivery's identity — answering 503 so GitHub's manual redelivery retries it; nothing was sent",
+    );
+    return c.text("admission fault — redeliver this event", 503);
+  }
   if (handleOutcome.kind === "enqueued" && rerunDeliveryKey !== null) {
     try {
       await c.env.IDEMPOTENCY_KV.put(rerunDeliveryKey, "1", { expirationTtl: IDEMPOTENCY_SECONDS });

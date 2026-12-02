@@ -58,6 +58,7 @@ import {
   clearRefusalPending,
   clearRecheckDuty,
   deliveryKeyOf,
+  isSettlementRecoveryOwned,
   readRecheckAttribution,
   markRefusalPending,
   recordAttemptObservation,
@@ -523,7 +524,7 @@ export async function boundedBestEffort<T>(step: Promise<T>, budgetMs: number): 
   }
 }
 
-export type CheckHandle = { attemptId: string; scope: Scope; githubAppId: number; headSha: string; lease: Lease;
+export type CheckHandle = { attemptId: string; reviewAttemptId?: string; scope: Scope; githubAppId: number; headSha: string; lease: Lease;
   executorBotId?: string | null };
 
 /**
@@ -1397,6 +1398,13 @@ async function publishDegradedPublication(input: {
         nowMs: Date.now(),
       });
       if (targetLease === null) {
+        // Recovery owns the attempt: the held target is irrelevant, and this
+        // caller must write no Check conclusion, publication effect or KV
+        // claim. The `settlement-owned` outcome is the same early exit the
+        // staging fence uses.
+        if (await isSettlementRecoveryOwned(input.db, input.admittedAttemptId)) {
+          return { phase: "settlement-owned" };
+        }
         return {
           phase: "failed",
           reason: `the degraded target ${targetRef.commentId} is held by its cleanup (or its delete is unresolved) — the notice was not staged`,
@@ -2284,6 +2292,9 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
       );
       return null;
     }
+    // The review attempt id is what the settlement record is keyed by; the
+    // Check row's own id never names it. Stamp it for the ownership guard.
+    if (handle !== null) handle = { ...handle, reviewAttemptId: attemptId };
     settlement.handle = handle;
     if (handle !== null && (await promoteCheckInProgress(handle)) === "abandoned") {
       settlement.promotionAbandoned = handle.attemptId;
@@ -4221,16 +4232,29 @@ async function collectPhase(
         `${degradedOutcome.phase === "failed" ? ` (${degradedOutcome.reason})` : ""}; acked, no retry/DLQ`,
     );
     if (payload.head_sha) {
+      // BEST-EFFORT narrowing, not a fence: KV has no compare-and-set, so
+      // recovery can take the row after this read. A late `degraded` value is
+      // safe because admission reads the delivery's abandonment for EVERY
+      // non-`done` outcome and starts the replacement generation instead.
+      let recoveryOwned = true;
       try {
-        await putAbandonClaim(
-          deps.env.IDEMPOTENCY_KV,
-          kvClaimKey(payload, payload.head_sha!),
-          IDEM_DEGRADED,
-          IDEMPOTENCY_SECONDS,
-        );
+        recoveryOwned = await isSettlementRecoveryOwned(deps.env.DB, attemptId);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(fields, `degraded-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+        deps.log.warn(fields, `degraded-claim ownership read failed — skipping the KV claim: ${detail}`);
+      }
+      if (!recoveryOwned) {
+        try {
+          await putAbandonClaim(
+            deps.env.IDEMPOTENCY_KV,
+            kvClaimKey(payload, payload.head_sha!),
+            IDEM_DEGRADED,
+            IDEMPOTENCY_SECONDS,
+          );
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(fields, `degraded-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+        }
       }
     }
     return { kind: "settled", outcome: { kind: "degraded" } };

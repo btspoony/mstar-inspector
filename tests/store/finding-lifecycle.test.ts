@@ -240,10 +240,11 @@ describe("stagePublication (spec §7.7 staging)", () => {
 
   test("a settlement that owns the attempt first refuses the journal", async () => {
     const db = createSeededTestD1();
-    // The three shapes the fence must honor: settlement started, settled, or
-    // dead-lettered. Whichever write wins first owns the attempt.
+    // The three shapes the fence must honor: a recovery take, settled, or
+    // dead-lettered. Whichever write wins first owns the attempt. A live
+    // settlement start (`settling_ms` alone) is NOT ownership.
     const owned = [
-      "settling_ms = 5",
+      "settle_attempt_ms = 5",
       "settled_ms = 6, settling_ms = NULL",
       "settlement_dead_letter = 'claim-stamp-unowned', settling_ms = NULL",
     ];
@@ -285,9 +286,12 @@ describe("stagePublication (spec §7.7 staging)", () => {
     const count = db.raw.query("SELECT COUNT(*) AS n FROM review_publications").get() as { n: number };
     expect(count.n).toBe(0);
 
-    // The reverse order: nothing took the last attempt, so its journal stages.
+    // The reverse order: a LIVE settlement start (settling_ms alone) is not
+    // ownership, and nothing else took the last attempt, so its journal stages.
     db.raw
-      .prepare("UPDATE review_attempt_handoffs SET settlement_dead_letter = NULL WHERE attempt_id = ?")
+      .prepare(
+        "UPDATE review_attempt_handoffs SET settlement_dead_letter = NULL, settle_attempt_ms = NULL, settling_ms = 5 WHERE attempt_id = ?",
+      )
       .run("attempt-fence-2");
     const staged = await stagePublication(db, {
       id: "pub-fence-open",
@@ -297,7 +301,7 @@ describe("stagePublication (spec §7.7 staging)", () => {
     expect(staged?.id).toBe("pub-fence-open");
   });
 
-  test("a settlement-owned attempt never reads another attempt's journal as its own", async () => {
+  test("a recovery-owned attempt never reads another attempt's journal as its own", async () => {
     const db = createSeededTestD1();
     // Another attempt's IMMUTABLE journal already exists for this scope+SHA+kind,
     // so the second INSERT conflicts — but the conflict is not this attempt's.
@@ -330,7 +334,7 @@ describe("stagePublication (spec §7.7 staging)", () => {
       enqueuedMs: 0,
       deadlineMs: 900_000,
     });
-    db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = 5 WHERE attempt_id = ?").run(attemptId);
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settle_attempt_ms = 5 WHERE attempt_id = ?").run(attemptId);
 
     // Refused by OWNERSHIP, not answered with the other attempt's journal: the
     // caller must take the ownership path (no publication effect).
@@ -351,6 +355,82 @@ describe("stagePublication (spec §7.7 staging)", () => {
     expect(rows[0]!.id).toBe("pub-other-attempt");
     expect(rows[0]!.phase).toBe("prepared");
     expect(rows[0]!.payload_json).toBe(JSON.stringify(payload({ attemptId: "attempt-other" })));
+  });
+
+  /**
+   * F-019: promotion can win between the INSERT's fence and the foreign-journal
+   * read. The ownership recheck AFTER the read is what refuses the conflict.
+   */
+  function promoteDuringJournalRead(db: TestD1, attemptId: string): D1Like {
+    let promoted = false;
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => {
+        const row = await statement.first<T>();
+        if (!promoted && sql.includes("FROM review_publications WHERE id = ?")) {
+          promoted = true;
+          db.raw
+            .prepare("UPDATE review_attempt_handoffs SET settle_attempt_ms = 9 WHERE attempt_id = ?")
+            .run(attemptId);
+        }
+        return row;
+      },
+      all: async <T = Record<string, unknown>>() => statement.all<T>(),
+      run: () => statement.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a promotion that wins during the journal read refuses the conflict", async () => {
+    const db = createSeededTestD1();
+    const attemptId = "attempt-race";
+    const other = await stagePublication(db, {
+      id: "pub-race-other",
+      payload: payload({ attemptId: "attempt-other" }),
+      nowMs: 1_000,
+    });
+    expect(other?.id).toBe("pub-race-other");
+    const queued: ReviewJobPayload = {
+      installation_id: SCOPE.installationId,
+      owner: SCOPE.owner,
+      repo: SCOPE.repo,
+      pr_number: SCOPE.prNumber,
+      head_sha: SHA,
+      action: "opened",
+      triggered_by: "pull_request",
+      botRef: { appId: SCOPE.appId, botId: SCOPE.appId },
+      targetId: "target-race",
+      attachDeliveryId: "delivery-race",
+    };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(queued),
+      attemptId,
+      payload: queued,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+
+    const refused = await stagePublication(promoteDuringJournalRead(db, attemptId), {
+      id: "pub-race-current",
+      payload: payload({ admittedAttemptId: attemptId }),
+      nowMs: 2_000,
+    });
+    expect(refused).toBeNull();
+
+    const marker = db.raw
+      .prepare("SELECT settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { settle_attempt_ms: number | null };
+    expect(marker.settle_attempt_ms).toBe(9);
+    const ids = (db.raw.query("SELECT id FROM review_publications").all() as Array<{ id: string }>).map(
+      (row) => row.id,
+    );
+    expect(ids).toEqual(["pub-race-other"]);
   });
 });
 

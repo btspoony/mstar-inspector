@@ -238,7 +238,7 @@ describe("createCheckSettlement", () => {
       deadlineMs: Date.now() + 900_000,
     });
 
-    expect(await settlement.begin(SCOPE, 424242, SHA)).toEqual(HANDLE);
+    expect(await settlement.begin(SCOPE, 424242, SHA)).toEqual({ ...HANDLE, reviewAttemptId: ATTEMPT_ID });
     expect(settlement.claimAttempted).toBe(false);
     await settlement.terminalize(null, "skipped", SHA);
     await settlement.terminalize(null, "pre-publication-failure");
@@ -1155,6 +1155,78 @@ describe("a first publication past the frozen instant", () => {
     expect(staged.n).toBe(0);
   });
 
+  test("a recovery-owned attempt yields on target contention without Check, publication or KV writes", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = "not a verdict";
+    h.fakeCommenter.planDegradedUpsert = async () => ({ action: "update", commentId: 7001, round: 2 });
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+    const { deps: reviewing } = await makeDeps({ db });
+    await reviewAttempt(reviewing, ref, prepared);
+
+    // A recovery pass owns this attempt's settlement.
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(ref.payload),
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const ownedAt = Date.now();
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = ?, settle_attempt_ms = ? WHERE attempt_id = ?")
+      .run(ownedAt, ownedAt, ref.attemptId);
+
+    const held = await claimDegradedTarget(db as never, {
+      scope: SCOPE,
+      commentId: 7001,
+      holder: "cleanup:123:7001",
+      nowMs: Date.now(),
+    });
+    expect(held).not.toBeNull();
+
+    let terminalized = 0;
+    const kvPutsBefore = h.kvPuts.length;
+    const { deps: collecting } = await makeDeps({ db });
+    collecting.checks = {
+      begin: async () => ({
+        attemptId: "check-row-recovery-owned",
+        reviewAttemptId: ref.attemptId,
+        scope: SCOPE,
+        githubAppId: 424242,
+        headSha: SHA,
+        lease: { holder: "consumer:recovery-owned", epoch: 1, untilMs: Date.now() + 60_000 },
+      }),
+      terminalize: async () => {
+        terminalized += 1;
+      },
+    };
+
+    expect(await collectAttempt(collecting, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "degraded" } });
+
+    // The recovery-owned attempt wins on contention: no Check conclusion, no
+    // staged publication, no degraded claim, and its handoff stays untouched.
+    expect(terminalized).toBe(0);
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared-degraded")).toHaveLength(0);
+    const staged = db.raw.prepare(`SELECT COUNT(*) AS n FROM review_publications WHERE kind = 'degraded'`).get() as { n: number };
+    expect(staged.n).toBe(0);
+    expect(h.kvPuts.length).toBe(kvPutsBefore);
+    expect(
+      h.logLines.some((line) => line.msg.includes("the attempt's settlement already started")),
+    ).toBe(true);
+    const handoff = db.raw
+      .prepare("SELECT settle_attempt_ms, settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ref.attemptId) as { settle_attempt_ms: number | null; settled_ms: number | null; settled_effects: string | null };
+    expect(handoff).toEqual({ settle_attempt_ms: ownedAt, settled_ms: null, settled_effects: null });
+  });
+
   test("a settlement that starts after the deadline precheck owns the degraded outcome", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
@@ -1193,12 +1265,13 @@ describe("a first publication past the frozen instant", () => {
     });
 
     // The degraded target is an UPDATE, so the staging attempt also holds a lease.
-    // Promotion wins AFTER the collect deadline precheck, while this caller builds
+    // Recovery wins AFTER the collect deadline precheck, while this caller builds
     // the payload — before `stagePublication`.
     h.fakeCommenter.planDegradedUpsert = async () => {
+      const now = Date.now();
       db.raw
-        .prepare("UPDATE review_attempt_handoffs SET settling_ms = ? WHERE attempt_id = ?")
-        .run(Date.now(), ATTEMPT_ID);
+        .prepare("UPDATE review_attempt_handoffs SET settling_ms = ?, settle_attempt_ms = ? WHERE attempt_id = ?")
+        .run(now, now, ATTEMPT_ID);
       return { action: "update", commentId: 7001, round: 2 };
     };
 

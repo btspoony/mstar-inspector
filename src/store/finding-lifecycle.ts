@@ -243,11 +243,12 @@ export async function countRecheckableFindings(db: D1Like, scope: Scope): Promis
  * as phase `prepared`, `recovery_state='pending'`, attempts 0.
  *
  * When the payload NAMES the attempt that produced it, the INSERT is fenced
- * against that attempt's settlement: a handoff whose settlement already
- * started, settled, or was dead-lettered refuses it, and the function answers
- * `null`. Whichever write wins first owns the row — a staged journal blocks the
- * unpublished lane's guarded promotion, and a settlement start blocks this
- * journal (F-015).
+ * against that attempt's recovery ownership: a handoff the recovery pass took
+ * (`settle_attempt_ms`), settled, or dead-lettered refuses it, and the function
+ * answers `null`. Whichever write wins first owns the row — a staged journal
+ * blocks the unpublished lane's guarded promotion, and a recovery take blocks
+ * this journal (F-015). The live consumer's own settlement start
+ * (`settling_ms`) is not ownership: the same invocation may still stage.
  */
 export async function stagePublication(
   db: D1Like,
@@ -274,7 +275,7 @@ export async function stagePublication(
           SELECT 1 FROM review_attempt_handoffs h
            WHERE h.attempt_id = ?12
              AND (
-               h.settling_ms IS NOT NULL
+               h.settle_attempt_ms IS NOT NULL
                OR h.settled_ms IS NOT NULL
                OR h.settlement_dead_letter IS NOT NULL
              )
@@ -289,11 +290,6 @@ export async function stagePublication(
     .run();
 
   if (insert.meta.changes === 0) {
-    // The named attempt's settlement refusal OUTRANKS an existing journal: the
-    // journal may belong to another attempt (immutable, preserved either way),
-    // but a settlement-owned attempt may not publish at all, so the caller must
-    // take the ownership path instead of reading the conflict as its own row.
-    if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
     const existing =
       (await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>()) ??
       (await db
@@ -304,6 +300,11 @@ export async function stagePublication(
         )
         .bind(scope.appId, scope.installationId, scope.owner, scope.repo, scope.prNumber, input.payload.headSha, input.payload.kind)
         .first<ReviewPublicationRow>());
+    // Ownership refusal OUTRANKS the conflict, and it is re-read AFTER the
+    // journal read: a recovery pass can take the attempt between the INSERT's
+    // fence and this read, and a caller that then treated the foreign row as a
+    // conflict would go on to write losing Check/publication effects.
+    if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
     if (existing === null) {
       // Nothing was written and nothing already exists: the settlement fence
       // refused. Anything else is the unreadable-conflict fault it always was.
@@ -317,13 +318,13 @@ export async function stagePublication(
   return publicationRowOf(row);
 }
 
-/** Whether the attempt's settlement already owns it — the fence's refusal proof. */
+/** Whether a recovery pass owns the attempt — the fence's refusal proof. */
 async function attemptSettlementOwned(db: D1Like, attemptId: string): Promise<boolean> {
   const row = await db
     .prepare(
       `SELECT 1 AS present FROM review_attempt_handoffs h
         WHERE h.attempt_id = ?
-          AND (h.settling_ms IS NOT NULL OR h.settled_ms IS NOT NULL OR h.settlement_dead_letter IS NOT NULL)`,
+          AND (h.settle_attempt_ms IS NOT NULL OR h.settled_ms IS NOT NULL OR h.settlement_dead_letter IS NOT NULL)`,
     )
     .bind(attemptId)
     .first<{ present: number }>();

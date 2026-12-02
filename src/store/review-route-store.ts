@@ -1278,7 +1278,12 @@ export async function settlementStatementForEffects(
 ): Promise<D1StatementLike | null> {
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
-  const whereSql = `attempt_id = ?${input.replayEligible ? ` AND ${REPLAY_ELIGIBLE_SQL}` : ""}`;
+  // The recovery take (`settle_attempt_ms`) is ownership: a live settlement
+  // that lost the row to the replayer must not certify an effect over it. The
+  // replay's own lanes already hold the stamp, so only they are exempt.
+  const whereSql = `attempt_id = ?${
+    input.replayEligible ? ` AND ${REPLAY_ELIGIBLE_SQL}` : " AND settle_attempt_ms IS NULL"
+  }`;
   return settlementStatement(db, whereSql, [input.attemptId], plan.landed, plan.required, nowMs);
 }
 
@@ -1381,6 +1386,24 @@ export async function hasSettlementAbandonment(db: D1Like, deliveryKey: string):
 }
 
 /**
+ * Whether a RECOVERY pass took this attempt — the fairness take
+ * (`settle_attempt_ms`) is the ownership marker. The live consumer starts a
+ * settlement with `settling_ms` alone, so only this stamp fences a live write:
+ * journal staging, Check terminalization and the degraded contention yield all
+ * read it, and the live settlement's own write predicate requires it NULL.
+ */
+export async function isSettlementRecoveryOwned(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_attempt_handoffs
+        WHERE attempt_id = ? AND settle_attempt_ms IS NOT NULL`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/**
  * The delivery's stable replacement generation: the attachment id admission
  * queues a redelivery of an abandoned delivery under. The abandoned handoff
  * keeps its own delivery key, so re-enqueueing the SAME payload would land on
@@ -1444,7 +1467,7 @@ export async function settlementStatementIfDischarged(
   if (plan === null) return null;
   return settlementStatement(
     db,
-    `attempt_id = ? AND EXISTS (
+    `attempt_id = ? AND settle_attempt_ms IS NULL AND EXISTS (
        SELECT 1 FROM review_publications WHERE id = ? AND phase = 'applied'
      )`,
     [input.attemptId, input.publicationId],

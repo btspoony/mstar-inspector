@@ -1085,6 +1085,53 @@ describe("frozen terminal intent (spec §7.9)", () => {
   });
 });
 
+describe("terminalize — recovery ownership", () => {
+  test("a recovery-owned REVIEW attempt refuses the send even when the Check row id differs", async () => {
+    const db = await seededDb();
+    CLOCK = T0;
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    // The Check row id is a per-Check UUID; the settlement is keyed by the
+    // REVIEW attempt id. The two must never be conflated.
+    const reviewAttemptId = "review-attempt-distinct";
+    expect(attempt.identity.attemptId).not.toBe(reviewAttemptId);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES (?, ?, '{}', 'created', ?, ?)`,
+      )
+      .run("delivery-recovery-owned", reviewAttemptId, T0, T0);
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settle_attempt_ms = ? WHERE attempt_id = ?")
+      .run(T0, reviewAttemptId);
+
+    const fake = fakeChecks({ update: () => runPayload(attempt.identity) });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+    await lifecycle.terminalize({
+      handle: {
+        attemptId: attempt.identity.attemptId,
+        reviewAttemptId,
+        scope: attempt.identity.scope,
+        githubAppId: attempt.identity.githubAppId,
+        headSha: SHA,
+        lease,
+      },
+      publicationId: null,
+      outcome: "publication-unknown",
+    });
+
+    expect(fake.updates).toHaveLength(0);
+    const row = await rowOf(db, attempt);
+    expect(row.desired).toBe("in_progress");
+    expect(row.recovery_state).toBe("pending");
+  });
+});
+
 describe("per-call update budget (spec §7.10)", () => {
   test("a terminalize per-call bound fires on an adapter built without its own fallback", async () => {
     const db = await seededDb();

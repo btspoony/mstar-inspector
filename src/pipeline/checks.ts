@@ -40,6 +40,7 @@ import {
   recordTerminalizeOutcome,
 } from "../store/review-checks";
 import { claimPublicationLease, releasePublicationLease } from "../store/finding-lifecycle";
+import { isSettlementRecoveryOwned } from "../store/review-route-store";
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { boundedCheckDetail, redactSecrets } from "./redact";
 import { CHECK_UPDATE_DEFAULT } from "./check-budgets-reader";
@@ -1425,6 +1426,8 @@ export function createCheckBeginLatch(): CheckBeginLatch & { abandon(): void } {
  */
 export type CheckLifecycleHandle = {
   attemptId: string;
+  /** The REVIEW attempt this Check belongs to (distinct from the Check row id). */
+  reviewAttemptId?: string;
   scope: Scope;
   githubAppId: number;
   headSha: string;
@@ -1631,6 +1634,27 @@ const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 function retryableOverlap(attempt: CheckAttempt): boolean {
   return attempt.lease !== null && attempt.lease.holder.startsWith("delivery:") && attempt.desired === "in_progress";
+}
+
+/**
+ * The REVIEW attempt a Check row belongs to. `handle.attemptId` is the
+ * `review_checks.id` (a per-Check UUID), never the settlement's attempt id;
+ * the frozen `(attempt_key, generation)` pair is what links them to
+ * `review_launches`. The handle normally carries the id already (stamped by
+ * `createCheckSettlement`); this join is the fallback for a caller-built handle.
+ */
+async function reviewAttemptIdOfCheck(db: D1Like, checkId: string): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `SELECT l.attempt_id AS attemptId
+         FROM review_checks c
+         JOIN review_launches l
+           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+        WHERE c.id = ?`,
+    )
+    .bind(checkId)
+    .first<{ attemptId: string | null }>();
+  return row?.attemptId ?? null;
 }
 
 /**
@@ -1984,6 +2008,13 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
 
     async terminalize(input) {
       const { handle } = input;
+      // A recovery pass owns this attempt's settlement: it alone may conclude
+      // the Check, so a live claimant that lost the row sends nothing. The LIVE
+      // settlement starts with `settling_ms` alone, never the recovery stamp,
+      // so its own inline terminalization keeps working. The guard reads the
+      // REVIEW attempt (`reviewAttemptId`), never the Check row's own id.
+      const reviewAttemptId = handle.reviewAttemptId ?? (await reviewAttemptIdOfCheck(deps.db, handle.attemptId));
+      if (reviewAttemptId !== null && (await isSettlementRecoveryOwned(deps.db, reviewAttemptId))) return;
       const ownPublicationId = input.publicationId ?? undefined;
       const readProof =
         input.outcome === "budget-exhausted" ||

@@ -20,6 +20,7 @@ import {
   recordRecheckAttribution,
   recordReviewedHead,
   reserveAttemptHandoff,
+  settleAttemptIfDischarged,
 } from "../../src/store/review-route-store";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
@@ -840,6 +841,41 @@ describe("a completed settlement", () => {
       settled_ms: 3_000,
       settled_effects: '["check","claim-stamp","failure-row"]',
     });
+  });
+});
+
+/**
+ * The recovery take (`settle_attempt_ms`) is ownership: a live settlement that
+ * lost the row may not certify an effect or complete the row.
+ */
+describe("recovery ownership marker", () => {
+  const ATTEMPT = "attempt-recovery-owned";
+
+  test("a live publication settlement cannot certify a recovery-owned row", async () => {
+    const db = createMigratedTestD1();
+    const payload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settle_attempt_ms = 2_500
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    expect(await settleAttemptIfDischarged(db, { attemptId: ATTEMPT, landed: ["publication"] }, 4_000)).toBe(false);
+    const row = db.raw
+      .prepare("SELECT settled_ms, settled_effects, settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT);
+    expect(row).toEqual({ settled_ms: null, settled_effects: null, settle_attempt_ms: 2_500 });
   });
 });
 

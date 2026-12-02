@@ -295,6 +295,26 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     ]);
   });
 
+  test("an abandonment read fault answers 503 and sends nothing", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(failingDb(db, (query) => query.includes("FROM review_settlement_abandonments")), {
+      REVIEW_QUEUE: queue as never,
+    });
+    const body = JSON.stringify(PR_PAYLOAD);
+
+    const res = await postWebhook(
+      "/webhook/default/app-x",
+      body,
+      { "x-hub-signature-256": await signatureFor("secret-x", body), "x-github-event": "pull_request" },
+      env,
+    );
+
+    expect(res.status).toBe(503);
+    expect(sent).toHaveLength(0);
+  });
+
   test("saas: a plan without the shared bot skips the delivery — 200, outcome skipped, no send, one entitlement failure", async () => {
     const db = createMigratedTestD1();
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
@@ -3403,6 +3423,69 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
     const second = await postWebhook("/webhook/default/app-x", body, headers, env);
     expect(second.status).toBe(200);
     expect(await second.text()).toBe("ignored");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("an abandoned rerun passes the delivery guard and enqueues its replacement", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-abandoned",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+
+    // The settlement lane abandons THIS rerun delivery after its enqueue.
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(sent[0]!), "attempt-rerun-abandoned", 1_000);
+
+    // The header guard must NOT skip: the abandoned rerun reaches admission and
+    // starts the delivery's one replacement generation.
+    const second = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe("accepted");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.attachDeliveryId).toStartWith("replacement:");
+    expect(deliveryKeyOf(sent[1]!)).not.toBe(deliveryKeyOf(sent[0]!));
+  });
+
+  test("a rerun guard abandonment read fault cannot skip on the stored header", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-fault",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+
+    // The header key IS stored; only the abandonment read faults. The guard may
+    // not answer 200 ignored — admission owns the retry.
+    const faulty: RouteEnv = {
+      ...env,
+      DB: failingDb(db, (query) => query.includes("FROM review_settlement_abandonments")) as never,
+    };
+    const second = await postWebhook("/webhook/default/app-x", body, headers, faulty);
+    expect(second.status).toBe(503);
     expect(sent).toHaveLength(1);
   });
 
