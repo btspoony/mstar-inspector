@@ -3,7 +3,7 @@ import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
-import { insertSupportGrant } from "../../src/dashboard/operator-store";
+import { seedSupportGrant } from "../helpers/support-grants";
 
 const SESSION_SECRET = ["test", "support", "grant", "secret", "32-bytes"].join("-");
 const OPERATOR = "Support-Bot";
@@ -62,7 +62,7 @@ function fixture(): TestD1 {
 }
 
 function seedGrant(db: TestD1, workspaceId: string, ttlMs: number): Promise<{ id: string }> {
-  return insertSupportGrant(db, {
+  return seedSupportGrant(db, {
     workspaceId,
     operatorLogin: OPERATOR,
     reason: "tenant-reported incident",
