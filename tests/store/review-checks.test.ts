@@ -520,6 +520,47 @@ describe("fenced mutations (spec §7.9)", () => {
     expect(after?.checkRunId).toBe(4242);
   });
 
+  test("a settlement claim refuses a terminal row in its own mint predicate", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db);
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    await setCheckDesired(db, id, lease, FAILURE, null, T0);
+    expect(
+      await recordCheckObservation(db, id, lease, remoteFor(attempt, { summary: FAILURE.summary }, "failure"), T0),
+    ).toBe(true);
+
+    const refused = await claimAttempt(
+      db,
+      claimInput({ holder: "settlement:late", nowMs: T0 + 1_000, noTerminal: true }),
+    );
+    expect(refused.kind).toBe("terminal");
+    const rows = db.raw
+      .query("SELECT generation, terminal_ms FROM review_checks ORDER BY generation")
+      .all() as Array<{ generation: number; terminal_ms: number | null }>;
+    expect(rows.map((row) => row.generation)).toEqual([1]);
+    expect(rows[0]!.terminal_ms).not.toBeNull();
+  });
+
+  test("an ordinary claim still supersedes a terminal row (rerun behavior is unchanged)", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db);
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    await setCheckDesired(db, id, lease, FAILURE, null, T0);
+    expect(
+      await recordCheckObservation(db, id, lease, remoteFor(attempt, { summary: FAILURE.summary }, "failure"), T0),
+    ).toBe(true);
+
+    const rerun = await claimAttempt(db, claimInput({ holder: "run-b", nowMs: T0 + 1_000 }));
+    expect(rerun.kind).toBe("claimed");
+    expect(attemptOfClaim(rerun).identity.generation).toBe(2);
+    const rows = db.raw.query("SELECT generation FROM review_checks ORDER BY generation").all() as Array<{
+      generation: number;
+    }>;
+    expect(rows.map((row) => row.generation)).toEqual([1, 2]);
+  });
+
   test("an attached remote id is never replaced, and re-attaching the same id is idempotent", async () => {
     const db = seededDb();
     const { attempt, lease } = await claim(db);

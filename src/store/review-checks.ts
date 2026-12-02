@@ -547,6 +547,14 @@ export async function claimAttempt(
     executionDeadlineMs: number;
     attachDeliveryId?: string;
     expect?: { key: string; generation: number };
+    /**
+     * The late settlement's exclusive mint: refuse to claim when a TERMINAL
+     * generation already answers for this key. The predicate rides the INSERT
+     * itself, so a terminalization landing between a caller's read and this
+     * write cannot be overwritten by a new generation. Ordinary claims keep the
+     * rerun behavior — a fresh attempt may supersede a concluded one.
+     */
+    noTerminal?: boolean;
   },
 ): Promise<ClaimAttemptResult> {
   if (input.holder.length === 0) {
@@ -587,6 +595,17 @@ export async function claimAttempt(
       WHERE p.attempt_key = ? AND p.observed = 'success') = 0
     AND ${provenPublication} = 0
   )`;
+  // The settlement's exclusive mint: a concluded Check is immutable BY THE
+  // INSERT, not by a caller's read, so a terminalization that lands between the
+  // two cannot be overwritten by a new generation.
+  const noTerminal =
+    input.noTerminal === true
+      ? `
+          AND NOT EXISTS (
+            SELECT 1 FROM review_checks t
+             WHERE t.attempt_key = ? AND t.terminal_ms IS NOT NULL
+          )`
+      : "";
   const insert = db
     .prepare(
       `INSERT INTO review_checks
@@ -604,7 +623,7 @@ export async function claimAttempt(
               'pending', NULL, 0, NULL, NULL, NULL, ?, ?, ?
          FROM (SELECT 1) AS seed
         WHERE NOT EXISTS (SELECT 1 FROM review_checks o WHERE o.attempt_key = ? AND ${NONTERMINAL_WHERE})
-          AND ${noProvenPublication}`,
+          AND ${noProvenPublication}${noTerminal}`,
     )
     .bind(
       attemptId, scope.appId, input.githubAppId, scope.installationId,
@@ -617,6 +636,7 @@ export async function claimAttempt(
       key,
       key,
       key,
+      ...(input.noTerminal === true ? [key] : []),
     );
 
   try {

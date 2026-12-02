@@ -49,6 +49,7 @@ import { CHECK_NAME, attachCheckRunId, claimAttempt, claimCheckRecovery, release
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
 import type { TestD1 } from "../store/helpers";
+import type { D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type { Lease } from "../../src/store/finding-lifecycle";
@@ -4315,6 +4316,124 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(rows[0]!.id).toBe(first.attempt.identity.attemptId);
       expect(rows[0]!.generation).toBe(1);
       expect(rows[0]!.desired).toBe("failure");
+      expect(rows[0]!.terminal_ms).not.toBeNull();
+      expect(checkRequests).toBe(0);
+    });
+  });
+
+  test("a terminalization between the caller's read and the mint admits no second generation", async () => {
+    // The guard's read is only an early exit: the terminal refusal must ride the
+    // INSERT, or a conclusion landing in between is overwritten by generation N+1.
+    await withFrozenClock(async (clock) => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      const scope = {
+        appId: TEST_APP_ID,
+        installationId: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        prNumber: payload.pr_number,
+      };
+      const first = await claimAttempt(db as never, {
+        scope,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: "consumer:earlier",
+        nowMs: clock.now,
+        executionDeadlineMs: clock.now + 60_000,
+      });
+      if (first.kind !== "claimed") throw new Error(`fixture: the check claim was refused (${first.kind})`);
+      const checkAttemptId = first.attempt.identity.attemptId;
+
+      // Generation 1 is OPEN when the settlement reads it, so the early exit lets
+      // the mint through; the INSERT below is where the race is decided. The
+      // wrapper terminalizes the row at the INSERT's execution, after the read.
+      let armed = true;
+      const wrap = (sql: string, st: D1StatementLike): D1StatementLike => ({
+        bind: (...values: unknown[]) => wrap(sql, st.bind(...values)),
+        first: () => st.first(),
+        all: () => st.all(),
+        run: async () => {
+          if (armed && /INSERT INTO review_checks/.test(sql)) {
+            armed = false;
+            db.raw
+              .prepare(
+                `UPDATE review_checks
+                    SET desired = 'failure', desired_title = ?, desired_summary = ?,
+                        observed = 'failure', recovery_state = 'done', terminal_ms = ?
+                  WHERE id = ?`,
+              )
+              .run(CHECK_NAME, TERMINAL_FAILURE_TEXT["unknown-failure"], clock.now, checkAttemptId);
+          }
+          return st.run();
+        },
+      });
+      const racing = {
+        prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+        batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+        raw: db.raw,
+      } as TestD1;
+      deps.env = { ...deps.env, DB: racing as never } as typeof deps.env;
+
+      let checkRequests = 0;
+      const octokit: ChecksOctokit = {
+        rest: {
+          checks: {
+            create: async () => {
+              checkRequests += 1;
+              throw new Error("a second Check must never be created");
+            },
+            update: async () => {
+              checkRequests += 1;
+              throw new Error("a second Check must never be sent");
+            },
+            get: async () => {
+              throw new Error("no get expected");
+            },
+            listForRef: async () => {
+              throw new Error("no list expected");
+            },
+          },
+        },
+      } as ChecksOctokit;
+      const adapter = createChecksAdapter({ db: racing as never, nowMs: () => clock.now, getOctokit: async () => octokit });
+      deps.checks = createCheckLifecycle({
+        db: racing as never,
+        nowMs: () => clock.now,
+        getAdapter: () => adapter,
+        getCheckGate: async () => ({ minScore: 0, passVerdicts: ["needs fixes"] }),
+      });
+      deps.checkSettlements.set(
+        ATTEMPT_ID,
+        createCheckSettlement({ deps, payload, attemptId: ATTEMPT_ID, checkBudgets: null, deadlineMs: clock.now + 60_000 }),
+      );
+      const ref = { ...makeRef(payload), budgetStartMs: clock.now - 300_000, deadlineMs: clock.now + 60_000 };
+      const outcome = await settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: SHA,
+          runnerReturned: false,
+          message: "the runner input write failed: exit 3",
+          errorClass: "TypeError",
+          sendAttemptPublicationId: null,
+        },
+        null,
+      );
+      expect(outcome.kind).not.toBe("unknown");
+      const rows = db.raw.query("SELECT id, generation, terminal_ms FROM review_checks ORDER BY generation").all() as Array<{
+        id: string;
+        generation: number;
+        terminal_ms: number | null;
+      }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.id).toBe(checkAttemptId);
+      expect(rows[0]!.generation).toBe(1);
       expect(rows[0]!.terminal_ms).not.toBeNull();
       expect(checkRequests).toBe(0);
     });
