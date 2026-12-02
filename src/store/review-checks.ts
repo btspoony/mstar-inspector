@@ -1289,6 +1289,24 @@ export async function setCheckCreateState(
 }
 
 /**
+ * The settlement replayer's recovery take on this Check's review attempt
+ * (`settle_attempt_ms`). Once it lands, only a recovery caller may freeze the
+ * Check's terminal intent or dispatch it — a live collector that read the
+ * marker before the take must not win afterwards (QC3 F-021). A live
+ * settlement that only set `settling_ms` is not a take and keeps working.
+ * The join is the frozen `(attempt_key, generation)` pair, never the Check row
+ * id, which is a distinct UUID.
+ */
+const RECOVERY_TAKE_ABSENT_SQL = `NOT EXISTS (
+  SELECT 1
+    FROM review_launches l
+    JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+   WHERE l.attempt_key = review_checks.attempt_key
+     AND l.attempt_generation = review_checks.generation
+     AND h.settle_attempt_ms IS NOT NULL
+)`;
+
+/**
  * Record that a terminal update is ABOUT to be sent (migration 0089, §7.9a).
  *
  * Written in the same fenced statement that holds the attempt, immediately
@@ -1311,6 +1329,7 @@ export async function recordTerminalDispatch(
   id: string,
   lease: Lease,
   nowMs: CheckClock,
+  options: { recovery?: boolean } = {},
 ): Promise<boolean> {
   const result = await db
     .prepare(
@@ -1321,9 +1340,11 @@ export async function recordTerminalDispatch(
                 ELSE COALESCE(correction_dispatched_ms, ?) END,
               updated_ms = ?
         WHERE id = ? AND holder = ? AND lease_epoch = ? AND lease_until_ms = ?
-          AND terminal_dispatch_ms IS NULL`,
+          AND lease_until_ms > ?
+          AND terminal_dispatch_ms IS NULL` +
+        (options.recovery === true ? "" : ` AND ${RECOVERY_TAKE_ABSENT_SQL}`),
     )
-    .bind(nowMs, nowMs, nowMs, id, lease.holder, lease.epoch, lease.untilMs)
+    .bind(nowMs, nowMs, nowMs, id, lease.holder, lease.epoch, lease.untilMs, nowMs)
     .run();
   return result.meta.changes === 1;
 }
@@ -1434,8 +1455,9 @@ export async function setCheckDesired(
   conclusion: CheckConclusion,
   publicationId: string | null,
   nowMs: CheckClock,
+  options: { recovery?: boolean } = {},
 ): Promise<boolean> {
-  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, undefined, [], options);
 }
 
 /** The evidence snapshot the fallback was decided from: unchanged means still no usable stop. */
@@ -1480,10 +1502,11 @@ export async function setCheckDesiredIfStopEvidenceUnchanged(
   publicationId: string | null,
   nowMs: CheckClock,
   snapshot: StopEvidenceSnapshot | null,
+  options: { recovery?: boolean } = {},
 ): Promise<boolean> {
-  if (snapshot === null) return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+  if (snapshot === null) return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, undefined, [], options);
   const guard = stopEvidenceGuard(snapshot);
-  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, guard.sql, guard.values);
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, guard.sql, guard.values, options);
 }
 
 async function writeCheckDesired(
@@ -1495,7 +1518,14 @@ async function writeCheckDesired(
   nowMs: CheckClock,
   guard?: string,
   guardValues: unknown[] = [],
+  options: { recovery?: boolean } = {},
 ): Promise<boolean> {
+  const fenceGuard =
+    options.recovery === true
+      ? guard
+      : guard === undefined
+        ? RECOVERY_TAKE_ABSENT_SQL
+        : `(${guard}) AND ${RECOVERY_TAKE_ABSENT_SQL}`;
   const current = await getCheckOwnership(db, id, lease, nowMs);
   if (current === null) return false;
   const was = current.desired;
@@ -1518,7 +1548,7 @@ async function writeCheckDesired(
               recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
       [publicationId],
       nowMs,
-      guard,
+      fenceGuard,
       guardValues,
     );
   }
@@ -1534,7 +1564,7 @@ async function writeCheckDesired(
             recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
     [conclusion.desired, title, summary, conclusion.failureStatus ?? null, publicationId, conclusion.desired, summary],
     nowMs,
-    guard,
+    fenceGuard,
     guardValues,
   );
 }
@@ -1555,6 +1585,7 @@ export async function setCheckFallbackDesired(
   lease: Lease,
   conclusion: CheckConclusion,
   nowMs: CheckClock,
+  options: { recovery?: boolean } = {},
 ): Promise<boolean> {
   const title = frozenTitle(conclusion.title);
   const summary = boundText(conclusion.summary, CHECK_SUMMARY_MAX_CHARS);
@@ -1566,7 +1597,7 @@ export async function setCheckFallbackDesired(
             recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
     [conclusion.desired, title, summary, conclusion.failureStatus ?? null],
     nowMs,
-    "desired = 'in_progress'",
+    options.recovery === true ? "desired = 'in_progress'" : `desired = 'in_progress' AND ${RECOVERY_TAKE_ABSENT_SQL}`,
   );
 }
 

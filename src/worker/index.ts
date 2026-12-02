@@ -24,6 +24,7 @@ import {
 import { defaultLog, deliveryRefusalReason, handleReviewJob, type DeliveryRefusal } from "./handlers";
 import { selectReviewBot } from "./select-review-bot";
 import { findCheckAttemptByRunId } from "../store/review-checks";
+import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import {
   createReviewBotsStore,
   type BotScope,
@@ -195,6 +196,59 @@ async function resolveCheckRerunOutcome(
     installationAccount: rerun.installationAccount,
     accountAuthoritative: false,
   };
+}
+
+/**
+ * The rerun redelivery marker, VERSIONED. It stores the payload admission
+ * actually enqueued — the delivery identity a redelivery must reuse. The head a
+ * redelivery resolves can move (a watermark fault or advance), so recomputing
+ * the delivery key from the current request would name another delivery and let
+ * an abandoned rerun look healthy.
+ */
+const RERUN_MARKER_VERSION = 1;
+
+function admittedRerunPayload(raw: string): ReviewJobPayload | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const marker = parsed as { v?: unknown; payload?: unknown };
+  if (marker.v !== RERUN_MARKER_VERSION) return null;
+  const payload = marker.payload as Partial<ReviewJobPayload> | undefined;
+  const botRef = payload?.botRef;
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    typeof payload.installation_id !== "number" ||
+    typeof payload.owner !== "string" ||
+    typeof payload.repo !== "string" ||
+    typeof payload.pr_number !== "number" ||
+    typeof payload.action !== "string" ||
+    typeof payload.triggered_by !== "string" ||
+    typeof payload.targetId !== "string" ||
+    // Entirely reconstructable identity: a marker without any of these cannot
+    // name the delivery it admitted, and `deliveryKeyOf` would look up another
+    // tuple and call the abandoned delivery healthy (F-023).
+    typeof payload.head_sha !== "string" ||
+    payload.head_sha === "" ||
+    typeof payload.attachDeliveryId !== "string" ||
+    payload.attachDeliveryId === "" ||
+    typeof botRef !== "object" ||
+    botRef === null ||
+    typeof botRef.appId !== "string" ||
+    botRef.appId === "" ||
+    // The claim key of a rerun is `rerunIdemKey`, not the head-wide key. A
+    // marker without the signed id would let admission read the ordinary
+    // head's `done` claim and silently drop the replacement (F-025).
+    !Number.isInteger(payload.rerun_check_run_id) ||
+    (payload.rerun_check_run_id as number) <= 0
+  ) {
+    return null;
+  }
+  return payload as ReviewJobPayload;
 }
 
 function webhookWarn(event: string, detail: string, msg: string): void {
@@ -777,40 +831,143 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     return c.text("ignored", 200);
   }
   const skipSettlement = refusalSkipSettlement({ db, target: target! });
+  const selectedBotIdOrRefused = selectedBotId;
+  // ONE payload identity for the rerun guard and admission: the guard's
+  // abandonment read must name the same delivery admission does, so `botRef`,
+  // `targetId` and the delivery header are stamped before either looks it up.
+  const jobPayload: ReviewJobPayload = {
+    ...settled.payload,
+    botRef: { appId: row.id, botId: selectedBotIdOrRefused ?? row.id },
+    targetId: target!.id,
+    // The STABLE ingress identity: GitHub's delivery header is the same value on
+    // every redelivery of one event, so admission (`deliveryKeyOf`), the queued
+    // handoff and the abandonment all name the same delivery. A random id here
+    // would be generated after admission had already looked the delivery up.
+    // Non-webhook callers keep the hook's UUID fallback (below).
+    attachDeliveryId: githubDeliveryId ?? undefined,
+  };
   const rerunDeliveryKey =
     outcome.kind === "check_rerun" && githubDeliveryId !== null
       ? `check-rerun-delivery:${row.github_app_id}:${githubDeliveryId}`
       : null;
+  // Admission runs on the delivery's ADMITTED identity. For a rerun redelivery
+  // the marker is authoritative: the request resolves its head again, and a
+  // watermark fault/advance would otherwise name another delivery (F-021).
+  let admittedPayload: ReviewJobPayload = jobPayload;
   if (rerunDeliveryKey !== null) {
+    let raw: string | null;
     try {
-      if ((await c.env.IDEMPOTENCY_KV.get(rerunDeliveryKey)) !== null) {
-        webhookInfo(
-          "check_rerun_redelivery",
-          `${webhookRef} delivery=${githubDeliveryId}`,
-          "GitHub redelivered a rerequested check run already accepted — no second enqueue",
-        );
-        return c.text("ignored", 200);
-      }
+      raw = await c.env.IDEMPOTENCY_KV.get(rerunDeliveryKey);
     } catch (err) {
       webhookWarn(
-        "check_rerun_redelivery_read_failed",
+        "check_rerun_marker_read_failed",
         `${webhookRef} delivery=${githubDeliveryId} detail=${err instanceof Error ? err.message : String(err)}`,
-        "rerun redelivery guard read failed — proceeding without it (fail-open)",
+        "rerun redelivery marker read failed — answering 503 so the delivery is retried; nothing was sent",
       );
+      return c.text("admission fault — redeliver this event", 503);
+    }
+    if (raw !== null) {
+      const admitted = admittedRerunPayload(raw);
+      if (admitted !== null) {
+        // The marker names the ADMITTED delivery; the current request supplies
+        // the execution policy. Any identity field that disagrees means the
+        // marker does not describe this delivery, so nothing may be sent.
+        const currentBot = jobPayload.botRef;
+        if (
+          admitted.installation_id !== jobPayload.installation_id ||
+          admitted.owner !== jobPayload.owner ||
+          admitted.repo !== jobPayload.repo ||
+          admitted.pr_number !== jobPayload.pr_number ||
+          admitted.botRef.appId !== currentBot.appId ||
+          admitted.targetId !== jobPayload.targetId ||
+          // A replay may reuse the stored id only when it IS this event's id;
+          // a mismatched id names another rerun's claim key (F-025).
+          admitted.rerun_check_run_id !== jobPayload.rerun_check_run_id
+        ) {
+          webhookWarn(
+            "check_rerun_scope_mismatch",
+            `${webhookRef} delivery=${githubDeliveryId}`,
+            "rerun redelivery marker names another delivery scope — answering 503; nothing was sent",
+          );
+          return c.text("admission fault — redeliver this event", 503);
+        }
+        // Keep the admitted head/attachment identity (F-021) but execute with
+        // the bot selected for THIS redelivery: `botId` is not part of the
+        // delivery key, so the replacement still claims the admitted delivery.
+        admittedPayload = {
+          ...admitted,
+          botRef: { appId: admitted.botRef.appId, botId: currentBot.botId },
+        };
+        // ONE abandonment read for the admitted delivery. A fault cannot prove
+        // health, so the request is retried instead of falling through to a
+        // second read that could find no row and send a duplicate (F-022).
+        let abandoned: boolean;
+        try {
+          abandoned = await hasSettlementAbandonment(db, deliveryKeyOf(admitted));
+        } catch (err) {
+          webhookWarn(
+            "check_rerun_abandonment_read_failed",
+            `${webhookRef} delivery=${githubDeliveryId} detail=${err instanceof Error ? err.message : String(err)}`,
+            "rerun redelivery abandonment read failed — answering 503; nothing was sent",
+          );
+          return c.text("admission fault — redeliver this event", 503);
+        }
+        if (!abandoned) {
+          webhookInfo(
+            "check_rerun_redelivery",
+            `${webhookRef} delivery=${githubDeliveryId}`,
+            "GitHub redelivered a rerequested check run already accepted — no second enqueue",
+          );
+          return c.text("ignored", 200);
+        }
+        webhookInfo(
+          "check_rerun_recovery",
+          `${webhookRef} delivery=${githubDeliveryId}`,
+          "redelivered rerequested check run was abandoned — re-admitting its originally admitted delivery identity",
+        );
+      } else if (raw === "1") {
+        // The LEGACY marker (the pre-versioning bare "1") cannot name the
+        // admitted identity, so it may only use the current request's key. A
+        // successful positive lookup can skip a healthy duplicate; a fault
+        // proves nothing and must be retried, never handed to admission where a
+        // second successful read could send the original payload again (F-022).
+        try {
+          if (!(await hasSettlementAbandonment(db, deliveryKeyOf(jobPayload)))) {
+            webhookInfo(
+              "check_rerun_redelivery",
+              `${webhookRef} delivery=${githubDeliveryId}`,
+              "GitHub redelivered a rerequested check run already accepted — no second enqueue",
+            );
+            return c.text("ignored", 200);
+          }
+        } catch (err) {
+          webhookWarn(
+            "check_rerun_abandonment_read_failed",
+            `${webhookRef} delivery=${githubDeliveryId} detail=${err instanceof Error ? err.message : String(err)}`,
+            "legacy rerun redelivery abandonment read failed — answering 503; nothing was sent",
+          );
+          return c.text("admission fault — redeliver this event", 503);
+        }
+      } else {
+        // A versioned marker this build cannot read proves nothing about the
+        // delivery's health: never skip on it and never enqueue the original
+        // payload again.
+        webhookWarn(
+          "check_rerun_marker_unreadable",
+          `${webhookRef} delivery=${githubDeliveryId}`,
+          "rerun redelivery marker is unreadable — answering 503 so the delivery is re-admitted; nothing was sent",
+        );
+        return c.text("admission fault — redeliver this event", 503);
+      }
     }
   }
-  const selectedBotIdOrRefused = selectedBotId;
   const handleOutcome = await handleReviewJob(
-    {
-      ...settled.payload,
-      botRef: { appId: row.id, botId: selectedBotIdOrRefused ?? row.id },
-      targetId: target!.id,
-    },
+    admittedPayload,
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
     beforeEnqueue: async (payload) => {
-      const attachDeliveryId = crypto.randomUUID();
+      const attachDeliveryId = payload.attachDeliveryId ?? crypto.randomUUID();
       const attach = attachCheckOnAcceptance({ db, env: c.env, row, payload, deliveryId: attachDeliveryId });
       const headSha = payload.head_sha;
       const work =
@@ -850,9 +1007,21 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       return { ...payload, attachDeliveryId };
     },
   }, refusal);
+  if (handleOutcome.kind === "retry") {
+    webhookWarn(
+      "admission_retry",
+      `${webhookRef} delivery=${githubDeliveryId} reason=${handleOutcome.reason}`,
+      "admission could not settle the delivery's identity — answering 503 so GitHub's manual redelivery retries it; nothing was sent",
+    );
+    return c.text("admission fault — redeliver this event", 503);
+  }
   if (handleOutcome.kind === "enqueued" && rerunDeliveryKey !== null) {
     try {
-      await c.env.IDEMPOTENCY_KV.put(rerunDeliveryKey, "1", { expirationTtl: IDEMPOTENCY_SECONDS });
+      await c.env.IDEMPOTENCY_KV.put(
+        rerunDeliveryKey,
+        JSON.stringify({ v: RERUN_MARKER_VERSION, payload: handleOutcome.payload }),
+        { expirationTtl: IDEMPOTENCY_SECONDS },
+      );
     } catch (err) {
       webhookWarn(
         "check_rerun_redelivery_write_failed",

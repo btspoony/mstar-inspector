@@ -222,17 +222,29 @@ export function assertFailureStage(stage: string): void {
  * per-stage row. Passing it is the only way to write a row a later
  * `reclassify` can address, since the random id of an unidentified row is
  * unknowable to the caller.
+ *
+ * `extra` is a caller's own precondition, ANDed in after the row's values, so
+ * its binds come LAST. The recovery pass uses it for write-time replay
+ * eligibility: accounting it writes for a row that lost its shape after the take
+ * must not land (C-002).
  */
 export function settlementFailureRowStatement(
   db: D1Like,
   input: ReviewFailureInput,
   rowId: string,
+  extra?: { guard: string; binds?: readonly unknown[] },
 ): D1StatementLike {
   assertFailureStage(input.stage);
+  const columns =
+    "INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, quota_scope, quota_bot_id)";
   return db
     .prepare(
-      `INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message, quota_scope, quota_bot_id)
+      extra === undefined
+        ? `${columns}
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO NOTHING`
+        : `${columns}
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${extra.guard}
        ON CONFLICT(id) DO NOTHING`,
     )
     .bind(
@@ -250,6 +262,7 @@ export function settlementFailureRowStatement(
       input.message ?? null,
       input.quotaScope ?? null,
       input.quotaBotId ?? null,
+      ...(extra?.binds ?? []),
     );
 }
 

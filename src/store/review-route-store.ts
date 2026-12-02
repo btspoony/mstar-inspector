@@ -6,10 +6,8 @@
  * See `docs/specs/architecture/review-budget.md` § Deployment gate — the review
  * route for the recovery claims those records exist to satisfy.
  */
-import type { KVNamespace } from "@cloudflare/workers-types";
 import { REVIEW_ATTEMPT_CAP_MAX_MS } from "../dashboard/runtime-config-store";
 import type { ReviewJobPayload } from "../contracts/review-job";
-import { IDEM_FAILED, putAbandonClaim, type AbandonClaimWrite } from "../contracts/idem";
 import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts/failure-codes";
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
 import { assertFailureStage, type ReviewFailureInput } from "./failure-store";
@@ -85,6 +83,7 @@ export type AttemptHandoff = {
   settledMs: number | null;
   settledEffects: SettlementEffect[] | null;
   settlingMs: number | null;
+  settlementDeadLetter: SettlementDeadLetter | null;
   observation: AttemptObservation | null;
   knownStop: KnownStop | null;
   reviewedHeadSha: string | null;
@@ -193,6 +192,7 @@ type HandoffRow = {
   settled_ms: number | null;
   settled_effects: string | null;
   settling_ms: number | null;
+  settlement_dead_letter: SettlementDeadLetter | null;
   settle_attempt_ms: number | null;
 };
 
@@ -214,6 +214,7 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
     settledMs: row.settled_ms,
     settledEffects: row.settled_effects === null ? null : (JSON.parse(row.settled_effects) as SettlementEffect[]),
     settlingMs: row.settling_ms,
+    settlementDeadLetter: row.settlement_dead_letter,
     observation: toObservation(raw),
     knownStop: toKnownStop(storedKnownStop),
     reviewedHeadSha: typeof reviewedHead === "string" && reviewedHead !== "" ? reviewedHead : null,
@@ -550,7 +551,7 @@ export async function listLateObservedFailures(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_failures f ON f.id = h.attempt_id
         WHERE json_extract(h.payload_json, '$.${OBSERVATION_KEY}.message') IS NOT NULL
@@ -589,7 +590,7 @@ export async function syncSettledFailureRow(
 export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs WHERE delivery_key = ?`,
     )
     .bind(deliveryKey)
@@ -605,7 +606,7 @@ export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promi
 export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
@@ -614,21 +615,50 @@ export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string)
 }
 
 /**
- * Whether this attempt's Check is still open. The pair is the one the attempt
- * froze on its launch row; a row with no frozen key has no Check to conclude.
+ * What the attempt's own Check proves: only a remotely observed conclusion may
+ * land `check`. `terminal_ms` alone is not proof — `markCheckLocalError` and
+ * `parkCheckCorrection` also set it, with `recovery_state = 'local-error'`.
  */
-export async function attemptCheckIsOpen(db: D1Like, attemptId: string): Promise<boolean> {
+export type CheckProof = "remote-observed" | "local-abandoned" | "absent";
+
+/**
+ * The Check conclusion as an EXISTS over the row being settled: the attempt's
+ * frozen `(attempt_key, generation)` pair, terminal only when a remote
+ * observation recorded it. Unioned into BOTH halves of `settlementStatement`,
+ * so the proof is evaluated at write time against the row's own `attempt_id`
+ * and no read-then-write window remains.
+ */
+const CHECK_REMOTE_OBSERVED_SQL = `EXISTS (
+  SELECT 1 FROM review_launches l
+    JOIN review_checks c
+      ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
+   WHERE l.attempt_id = review_attempt_handoffs.attempt_id
+     AND c.terminal_ms IS NOT NULL
+     AND c.recovery_state IN ('done','remote-unconfirmed')
+)`;
+
+/**
+ * Classify the attempt's Check from its frozen pair. A conclusion this process
+ * did not observe remotely (a local error, a state no writer produces with
+ * `terminal_ms`) is never `remote-observed`.
+ */
+export async function readAttemptCheckProof(db: D1Like, attemptId: string): Promise<CheckProof> {
   const row = await db
     .prepare(
-      `SELECT 1 AS open FROM review_launches l
+      `SELECT CASE
+                WHEN c.terminal_ms IS NULL THEN 'absent'
+                WHEN c.recovery_state IN ('done','remote-unconfirmed') THEN 'remote-observed'
+                WHEN c.recovery_state = 'local-error' THEN 'local-abandoned'
+                ELSE 'absent'
+              END AS proof
+         FROM review_launches l
          JOIN review_checks c
            ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
-        WHERE l.attempt_id = ? AND c.terminal_ms IS NULL
-        LIMIT 1`,
+        WHERE l.attempt_id = ?`,
     )
     .bind(attemptId)
-    .first<{ open: number }>();
-  return row !== null;
+    .first<{ proof: CheckProof }>();
+  return row === null ? "absent" : row.proof;
 }
 
 /**
@@ -739,6 +769,14 @@ export type SettlementEffect =
   | "recheck-row"
   | "recheck-attribution";
 
+/**
+ * The reason a settlement left the incomplete lane without settling. Exactly two
+ * arms exist (contract: `docs/specs/architecture/review-budget.md` § What replays
+ * an incomplete settlement): a locally abandoned Check, and a claim stamp this
+ * pass may not write because it did not create the record.
+ */
+export type SettlementDeadLetter = "check-local-abandoned" | "claim-stamp-unowned";
+
 /** The seat's own round outcome — the vocabulary the attribution line reports. */
 export type RecheckOutcome = "ok" | "failed" | "absent" | "skipped";
 
@@ -758,7 +796,26 @@ ON CONFLICT(attempt_id) DO NOTHING
 const READ_RECHECK_DUTY_SQL = `
 SELECT attempt_id, head_sha, failure_error, outcome FROM review_recheck_duties WHERE attempt_id = ?
 `;
-const CLEAR_RECHECK_DUTY_SQL = `DELETE FROM review_recheck_duties WHERE attempt_id = ?`;
+/**
+ * The round's accounting is DISCHARGED for `alias`: its attribution fact is
+ * durable, and no duty still owes a `${attemptId}:recheck` row. Both discharges
+ * re-evaluate this inside their DELETE, so a discharge can never outrun the
+ * evidence it certifies — renewed eligibility is not proof that a refused
+ * insert landed, and the marker's durable obligations are exactly this fact.
+ */
+function accountingDischargedSql(alias: string): string {
+  return `EXISTS (
+    SELECT 1 FROM review_recheck_attributions a WHERE a.attempt_id = ${alias}.attempt_id
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM review_recheck_duties d
+     WHERE d.attempt_id = ${alias}.attempt_id
+       AND d.failure_error IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM review_failures f WHERE f.id = d.attempt_id || ':recheck')
+  )`;
+}
+const CLEAR_RECHECK_DUTY_SQL = `DELETE FROM review_recheck_duties AS d WHERE d.attempt_id = ?1
+  AND ${accountingDischargedSql("d")}`;
 const RECORD_RECHECK_ATTRIBUTION_SQL = `
 INSERT INTO review_recheck_attributions (attempt_id, created_ms) VALUES (?, ?)
 ON CONFLICT(attempt_id) DO NOTHING
@@ -863,6 +920,7 @@ export function recordLandedEffectStatement(
   attemptId: string,
   effect: SettlementEffect,
   extraGuard = "",
+  extraBinds: readonly unknown[] = [],
 ): D1StatementLike {
   return db
     .prepare(
@@ -876,7 +934,7 @@ export function recordLandedEffectStatement(
               )
         WHERE attempt_id = ?1 AND ${SETTLEMENT_RECORD_PRESENT}${extraGuard === "" ? "" : ` AND ${extraGuard}`}`,
     )
-    .bind(attemptId, subRecordPattern(attemptId), effect);
+    .bind(attemptId, subRecordPattern(attemptId), effect, ...extraBinds);
 }
 /**
  * See `docs/specs/architecture/review-budget.md` § The settlement record is one
@@ -928,7 +986,8 @@ INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)
 ON CONFLICT(attempt_id) DO NOTHING
 `;
 const READ_REFUSAL_PENDING_SQL = `SELECT 1 AS present FROM review_refusal_pending WHERE attempt_id = ?`;
-const CLEAR_REFUSAL_PENDING_SQL = `DELETE FROM review_refusal_pending WHERE attempt_id = ?`;
+const CLEAR_REFUSAL_PENDING_SQL = `DELETE FROM review_refusal_pending AS m WHERE m.attempt_id = ?1
+  AND ${accountingDischargedSql("m")}`;
 
 /**
  * Record the refusal INTENT, before any accounting effect. Its presence — not
@@ -948,19 +1007,49 @@ export async function readRefusalPending(db: D1Like, attemptId: string): Promise
 }
 
 /** Discharge the refusal marker — its round's effects are durable. */
+export function clearRefusalPendingStatement(
+  db: D1Like,
+  attemptId: string,
+  replayEligible = false,
+): D1StatementLike {
+  const guard = replayEligible ? ` AND ${REPLAY_ELIGIBLE_GUARD_SQL}` : "";
+  return db
+    .prepare(`${CLEAR_REFUSAL_PENDING_SQL}${guard}`)
+    .bind(...(replayEligible ? [attemptId, attemptId] : [attemptId]));
+}
+
 export async function clearRefusalPending(db: D1Like, attemptId: string): Promise<void> {
-  await db.prepare(CLEAR_REFUSAL_PENDING_SQL).bind(attemptId).run();
+  await clearRefusalPendingStatement(db, attemptId).run();
 }
 
 /**
  * Open the round's duty: written BEFORE any effect, so a host that dies mid-way
  * leaves the recovery owner everything it needs. Idempotent.
+ *
+ * The builders below take `replayEligible` because the RECOVERY pass is one of
+ * their writers: its writes must re-evaluate the replayer's shape inside the
+ * statement, or a stale replay can register, ship or discharge accounting for a
+ * row that lost eligibility after the take. The live path passes `false` and
+ * keeps its own shape.
  */
+export function recheckDutyStatement(
+  db: D1Like,
+  duty: RecheckDuty,
+  nowMs: number,
+  replayEligible = false,
+): D1StatementLike {
+  const values = [duty.attemptId, duty.headSha, duty.failureError, duty.outcome, nowMs];
+  if (!replayEligible) return db.prepare(RECORD_RECHECK_DUTY_SQL).bind(...values);
+  return db
+    .prepare(
+      `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+       SELECT ?, ?, ?, ?, ? WHERE ${REPLAY_ELIGIBLE_GUARD_SQL} ON CONFLICT(attempt_id) DO NOTHING`,
+    )
+    .bind(...values, duty.attemptId);
+}
+
 export async function recordRecheckDuty(db: D1Like, duty: RecheckDuty, nowMs: number): Promise<void> {
-  await db
-    .prepare(RECORD_RECHECK_DUTY_SQL)
-    .bind(duty.attemptId, duty.headSha, duty.failureError, duty.outcome, nowMs)
-    .run();
+  await recheckDutyStatement(db, duty, nowMs).run();
 }
 
 /** The attempt's open round duty, or `null` when nothing is owed. */
@@ -980,9 +1069,20 @@ export async function readRecheckDuty(db: D1Like, attemptId: string): Promise<Re
   };
 }
 
-/** Discharge the duty — BOTH its effects are durable. */
+/**
+ * Discharge the duty — its attribution fact is durable and, when it shipped a
+ * failure, its `${attemptId}:recheck` row is too. Refused while either is
+ * missing: the duty and its marker survive for a later pass.
+ */
+export function clearRecheckDutyStatement(db: D1Like, attemptId: string, replayEligible = false): D1StatementLike {
+  const guard = replayEligible ? ` AND ${REPLAY_ELIGIBLE_GUARD_SQL}` : "";
+  return db
+    .prepare(`${CLEAR_RECHECK_DUTY_SQL}${guard}`)
+    .bind(...(replayEligible ? [attemptId, attemptId] : [attemptId]));
+}
+
 export async function clearRecheckDuty(db: D1Like, attemptId: string): Promise<void> {
-  await db.prepare(CLEAR_RECHECK_DUTY_SQL).bind(attemptId).run();
+  await clearRecheckDutyStatement(db, attemptId).run();
 }
 
 /** Whether the round's attribution line was already emitted for this attempt. */
@@ -996,6 +1096,21 @@ export async function readRecheckAttribution(db: D1Like, attemptId: string): Pro
  * call, so the delivery contract is at-least-once: a crash in between re-emits,
  * and the sink accepts a duplicate; it can never claim a line that never ran.
  */
+export function recheckAttributionStatement(
+  db: D1Like,
+  attemptId: string,
+  nowMs: number,
+  replayEligible = false,
+): D1StatementLike {
+  if (!replayEligible) return db.prepare(RECORD_RECHECK_ATTRIBUTION_SQL).bind(attemptId, nowMs);
+  return db
+    .prepare(
+      `INSERT INTO review_recheck_attributions (attempt_id, created_ms)
+       SELECT ?, ? WHERE ${REPLAY_ELIGIBLE_GUARD_SQL} ON CONFLICT(attempt_id) DO NOTHING`,
+    )
+    .bind(attemptId, nowMs, attemptId);
+}
+
 export async function recordRecheckAttribution(db: D1Like, attemptId: string, nowMs: number): Promise<void> {
   await db.prepare(RECORD_RECHECK_ATTRIBUTION_SQL).bind(attemptId, nowMs).run();
 }
@@ -1029,19 +1144,36 @@ export async function markAttemptSettled(
 export type AttemptSettlementInput = {
   attemptId: string;
   landed: readonly SettlementEffect[];
+  /**
+   * Re-evaluate the replayer's current eligibility INSIDE the writes this input
+   * plans: the route's take and every effect it lands (C-002). Only the
+   * incomplete lane sets it — live and publication settlements keep their own
+   * launch shapes.
+   */
+  replayEligible?: boolean;
 };
 
 async function settlementPlan(
   db: D1Like,
   input: AttemptSettlementInput,
-): Promise<{ deliveryKey: string; landed: SettlementEffect[]; required: SettlementEffect[] } | null> {
+): Promise<{
+  deliveryKey: string;
+  landed: SettlementEffect[];
+  required: SettlementEffect[];
+  /** The refusal marker as THIS read saw it — the dead letter guards that exact fact. */
+  refusalPending: boolean;
+  /** The marker is present but its accounting duty is not recorded yet. */
+  refusalDutyMissing: boolean;
+} | null> {
   const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
   if (handoff === null) return null;
   const landed = new Set<SettlementEffect>([...(handoff.settledEffects ?? []), ...input.landed]);
+  // `check` is never "landed": a stored one is an earlier write's claim, and the
+  // statement re-derives it from the row's CURRENT proof. Keeping it here would
+  // let a Check that reopened or was locally abandoned cover its own obligation
+  // — in the completeness check and in the dead-letter missing set alike.
+  landed.delete("check");
   const checkInvolved = (await readAttemptCheckKey(db, input.attemptId)) !== null;
-  const checkOpen = checkInvolved ? await attemptCheckIsOpen(db, input.attemptId) : false;
-  if (checkOpen) landed.delete("check");
-  else if (checkInvolved) landed.add("check");
 
   let required: SettlementEffect[];
   if (landed.has("skip")) {
@@ -1054,8 +1186,11 @@ async function settlementPlan(
   } else {
     return null;
   }
-  if (required.includes("failure-row") && (await readRefusalPending(db, input.attemptId))) {
+  const refusalPending = required.includes("failure-row") && (await readRefusalPending(db, input.attemptId));
+  let refusalDutyMissing = false;
+  if (refusalPending) {
     const duty = await readRecheckDuty(db, input.attemptId);
+    refusalDutyMissing = duty === null;
     if (duty !== null && duty.failureError !== null) {
       if (await recheckRowExists(db, input.attemptId)) landed.add("recheck-row");
       else required.push("recheck-row");
@@ -1063,8 +1198,72 @@ async function settlementPlan(
     if (await readRecheckAttribution(db, input.attemptId)) landed.add("recheck-attribution");
     else required.push("recheck-attribution");
   }
-  return { deliveryKey: handoff.deliveryKey, landed: [...landed], required };
+  return { deliveryKey: handoff.deliveryKey, landed: [...landed], required, refusalPending, refusalDutyMissing };
 }
+
+/**
+ * Whether a replay has an effect plan at all — the route refuses BEFORE any
+ * write (the fairness stamp included) when it does not. Every refusal decision
+ * passes `failure-row`, and a landing carrying `skip`, `failure-row` or
+ * `publication` always closes a lane, so only the handoff's own existence can
+ * answer no; the full plan read this used to make added nothing but D1 round
+ * trips before another plan read persisted the settlement (C-006).
+ */
+export async function canReplaySettlement(
+  db: D1Like,
+  input: AttemptSettlementInput,
+): Promise<boolean> {
+  const laneClosed =
+    input.landed.includes("skip") ||
+    input.landed.includes("failure-row") ||
+    input.landed.includes("publication");
+  return laneClosed && (await readAttemptHandoffByAttempt(db, input.attemptId)) !== null;
+}
+
+/**
+ * The replayer's write-time eligibility — the same shape the incomplete selector
+ * requires, re-evaluated by every write the route makes so a row that becomes a
+ * refused shape after the deciding read takes no fairness stamp and lands no
+ * effect (C-002). `alias` is the handoff row's name at the call site; the text
+ * is assembled from module constants only, like the dead letter's guards.
+ */
+function settlementOpenSql(alias: string): string {
+  return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
+}
+function replayEligibleSql(alias: string): string {
+  return `${settlementOpenSql(alias)}
+    AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
+    AND NOT EXISTS (
+      SELECT 1 FROM review_launches l
+       WHERE l.attempt_id = ${alias}.attempt_id AND l.state NOT IN ('failed', 'persisted')
+    )`;
+}
+const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
+/**
+ * The same predicate on a bound attempt id, for a write to another table. The
+ * bind is spelled by the caller: `?1` in a numbered statement, `?` in a
+ * positional one whose guard binds come last.
+ */
+function replayEligibleForAttemptSql(bind: string): string {
+  return `EXISTS (
+    SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ${bind} AND ${replayEligibleSql("h")}
+  )`;
+}
+export const REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL = replayEligibleForAttemptSql("?1");
+/**
+ * The same CURRENT authority for the lanes that are not the replayer's replay:
+ * the row is still open (no completed settlement, no named dead letter). Both
+ * settlement writes of one batch and the delivery's abandonment use it, so the
+ * fact and the effect it certifies can never stand on different row shapes.
+ */
+export const SETTLEMENT_OPEN_FOR_ATTEMPT_SQL = `EXISTS (
+    SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ?1 AND ${settlementOpenSql("h")}
+  )`;
+/**
+ * The replay's write-time eligibility for a statement that binds positionally:
+ * its guard takes one bind, the attempt id, placed after the statement's own.
+ */
+export const REPLAY_ELIGIBLE_GUARD_SQL = replayEligibleForAttemptSql("?");
 
 /**
  * The settlement rule as a plain statement for the attempt's OWN handoff row —
@@ -1079,7 +1278,13 @@ export async function settlementStatementForEffects(
 ): Promise<D1StatementLike | null> {
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
-  return settlementStatement(db, "attempt_id = ?", [input.attemptId], plan.landed, plan.required, nowMs);
+  // The recovery take (`settle_attempt_ms`) is ownership: a live settlement
+  // that lost the row to the replayer must not certify an effect over it. The
+  // replay's own lanes already hold the stamp, so only they are exempt.
+  const whereSql = `attempt_id = ?${
+    input.replayEligible ? ` AND ${REPLAY_ELIGIBLE_SQL}` : " AND settle_attempt_ms IS NULL"
+  }`;
+  return settlementStatement(db, whereSql, [input.attemptId], plan.landed, plan.required, nowMs);
 }
 
 /**
@@ -1088,11 +1293,14 @@ export async function settlementStatementForEffects(
  * (a crash, a KV fault, a second pass) can ever see one without the other; the
  * insert's deterministic attempt-scoped id makes a concurrent pass a no-op.
  *
- * `landed` is the OWNERSHIP proof the caller needs for the head-wide claim: the
- * insert reports whether THIS pass wrote the row (`meta.changes`), so an
- * overlapping pass that lost the race knows it owns nothing. `false` when the
- * attempt has no handoff row to mark — nothing is written, because a row the
- * settle-once rule cannot see is not a fact.
+ * `landed` is THIS pass's proof that the row is durable — on a zero-change batch
+ * it is the record's own existence read back, so a duplicate (another pass, or
+ * earlier execution, wrote it) is a fact while a REFUSED write (the insert's
+ * guard no longer matched) is not. `owned` is the stricter proof the head-wide
+ * claim needs: only the insert that reported a change proves THIS pass created
+ * the record. `landed: false` means the pass wrote nothing and owns nothing: the
+ * caller must stop before adding `failure-row` to its plan, or a later mark or
+ * dead-letter computation would certify a record that was never written.
  */
 export async function landFailureEffect(
   db: D1Like,
@@ -1104,39 +1312,129 @@ export async function landFailureEffect(
   const landed: SettlementEffect[] = input.landed.includes("failure-row")
     ? [...input.landed]
     : [...input.landed, "failure-row"];
-  const mark = await settlementStatementForEffects(db, { attemptId: input.attemptId, landed }, nowMs);
+  const mark = await settlementStatementForEffects(db, { ...input, landed }, nowMs);
   if (mark === null) return { landed: false, owned: false };
-  const results = await db.batch([settlementRecordInsertStatement(db, input.failure, input.attemptId), mark]);
+  const results = await db.batch([
+    settlementRecordInsertStatement(
+      db,
+      input.failure,
+      input.attemptId,
+      input.replayEligible ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : "",
+    ),
+    mark,
+  ]);
   const insert = results[results.length - 2];
-  return { landed: true, owned: (insert?.meta.changes ?? 0) === 1 };
+  if ((insert?.meta.changes ?? 0) === 1) return { landed: true, owned: true };
+  return { landed: await settlementRecordIsDurable(db, input.attemptId), owned: false };
+}
+
+/** Whether the attempt's settlement record exists NOW — the zero-change batch's answer. */
+async function settlementRecordIsDurable(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS present FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS}`)
+    .bind(attemptId, subRecordPattern(attemptId))
+    .first<{ present: number }>();
+  return row !== null;
 }
 
 /**
- * Stamp the head's abandoned claim — the head-wide key — ONLY from the pass that
- * provably owns this attempt's settlement, i.e. the pass whose own insert landed
- * the failure record (`owned`). KV has no compare-and-set and the value cannot
- * tell one delivery's `1` from another's, so exclusivity is the only safe rule: a
- * pass that lost the insert race — or that is only repairing an earlier pass's
- * unlanded stamp — cannot prove its generation and writes NOTHING. The head may
- * already have been re-claimed by a fresh delivery, and the row's failure record
- * stands without this write.
+ * Record the delivery's own abandonment once its failure record is durable.
  *
- * residual: an owner whose KV write faulted leaves the stamp owed forever; no
- * later pass can prove ownership, so no repair is attempted. Closing that needs a
- * compare-and-set (or a generation-scoped key) this platform does not offer.
+ * The head-wide claim is a KV put with no compare-and-set, so a delayed pass
+ * writing it can overwrite a newer delivery's `1` — or a completed `done` — for
+ * the same commit. This fact is scoped to ONE delivery (`deliveryKeyOf`), so it
+ * grants no ownership a generation could lose: any pass may record it, and the
+ * insert is idempotent. Admission reads it to let a redelivery enqueue over a
+ * stale `1`; it never overrides `done`.
  *
- * `null` means nothing was written. The write's own proof is the caller's to
- * judge (`written`/`done` are facts, `unreadable` is still owed).
+ * The record's existence is evaluated inside the insert, so a pass that has not
+ * yet landed the failure row records nothing. `changes === 0` on an existing key
+ * is the same durable fact, not a refusal.
+ *
+ * The insert carries the SAME current lane authority as the `claim-stamp` effect
+ * it is batched with, re-evaluated here rather than at the earlier read: a row
+ * another owner settled or dead-lettered in between then records neither the
+ * fact nor the effect. A successful INSERT followed by a refused UPDATE would
+ * leave admission-visible evidence for an attempt this pass does not own, and a
+ * zero-change UPDATE does not roll its batch back.
  */
-export async function stampOwedSettlementClaim(
+export function settlementAbandonmentStatement(
   db: D1Like,
-  kv: KVNamespace,
-  input: { attemptId: string; key: string; ttlSeconds: number; owned: boolean },
-): Promise<AbandonClaimWrite | null> {
-  if (!input.owned) return null;
-  const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
-  if (handoff === null || handoff.settledMs !== null) return null;
-  return putAbandonClaim(kv, input.key, IDEM_FAILED, input.ttlSeconds);
+  input: { deliveryKey: string; attemptId: string; replayEligible?: boolean },
+  nowMs: number,
+): D1StatementLike {
+  const laneGuard =
+    input.replayEligible === true ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : SETTLEMENT_OPEN_FOR_ATTEMPT_SQL;
+  return db
+    .prepare(
+      `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+       SELECT ?3, ?1, ?4
+        WHERE EXISTS (SELECT 1 FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS})
+          AND ${laneGuard}
+       ON CONFLICT(delivery_key) DO NOTHING`,
+    )
+    .bind(input.attemptId, subRecordPattern(input.attemptId), input.deliveryKey, nowMs);
+}
+
+/** Whether a durable settlement abandoned this delivery. */
+export async function hasSettlementAbandonment(db: D1Like, deliveryKey: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS present FROM review_settlement_abandonments WHERE delivery_key = ?`)
+    .bind(deliveryKey)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/**
+ * Whether a RECOVERY pass took this attempt — the fairness take
+ * (`settle_attempt_ms`) is the ownership marker. The live consumer starts a
+ * settlement with `settling_ms` alone, so only this stamp fences a live write:
+ * journal staging, Check terminalization and the degraded contention yield all
+ * read it, and the live settlement's own write predicate requires it NULL.
+ */
+export async function isSettlementRecoveryOwned(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_attempt_handoffs
+        WHERE attempt_id = ? AND settle_attempt_ms IS NOT NULL`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/**
+ * The delivery's stable replacement generation: the attachment id admission
+ * queues a redelivery of an abandoned delivery under. The abandoned handoff
+ * keeps its own delivery key, so re-enqueueing the SAME payload would land on
+ * that handoff's `created` state and be acked without a start. The replacement
+ * key is a different delivery, so the consumer starts one new attempt.
+ *
+ * The first claimant mints the id (`UPDATE` with `replacement_attach_delivery_id IS
+ * NULL`); every later redelivery reads the SAME id, so repeated webhook/queue
+ * deliveries name one replacement and the consumer's `created` handoff stops a
+ * second paid start. `null` means this delivery was not abandoned — nothing to
+ * replace, enqueue exactly as before.
+ */
+export async function claimSettlementReplacement(
+  db: D1Like,
+  deliveryKey: string,
+  mint: () => string,
+): Promise<string | null> {
+  const proposed = mint();
+  const claimed = await db
+    .prepare(
+      `UPDATE review_settlement_abandonments SET replacement_attach_delivery_id = ?
+        WHERE delivery_key = ? AND replacement_attach_delivery_id IS NULL`,
+    )
+    .bind(proposed, deliveryKey)
+    .run();
+  if (claimed.meta.changes === 1) return proposed;
+  const row = await db
+    .prepare(`SELECT replacement_attach_delivery_id FROM review_settlement_abandonments WHERE delivery_key = ?`)
+    .bind(deliveryKey)
+    .first<{ replacement_attach_delivery_id: string | null }>();
+  return row?.replacement_attach_delivery_id ?? null;
 }
 
 /**
@@ -1149,9 +1447,9 @@ export async function settleAttemptIfDischarged(
   input: AttemptSettlementInput,
   nowMs: number,
 ): Promise<boolean> {
-  const plan = await settlementPlan(db, input);
-  if (plan === null) return false;
-  return markAttemptSettled(db, plan.deliveryKey, plan.landed, plan.required, nowMs);
+  const mark = await settlementStatementForEffects(db, input, nowMs);
+  if (mark === null) return false;
+  return (await mark.run()).meta.changes === 1;
 }
 
 /**
@@ -1169,7 +1467,7 @@ export async function settlementStatementIfDischarged(
   if (plan === null) return null;
   return settlementStatement(
     db,
-    `attempt_id = ? AND EXISTS (
+    `attempt_id = ? AND settle_attempt_ms IS NULL AND EXISTS (
        SELECT 1 FROM review_publications WHERE id = ? AND phase = 'applied'
      )`,
     [input.attemptId, input.publicationId],
@@ -1179,40 +1477,160 @@ export async function settlementStatementIfDischarged(
   );
 }
 
-const CLOSE_SETTLEMENT_SQL = `
-UPDATE review_attempt_handoffs SET settling_ms = NULL
- WHERE attempt_id = ? AND settled_ms IS NULL AND settling_ms IS NOT NULL`;
-
 /**
- * Stop scheduling a settlement only an owner could finish. Called by a pass that
- * could NOT land the record itself (`owned === false`), once every other effect
- * has landed: the only thing still owed is the head-wide claim stamp, which no
- * non-owner may write (KV has no compare-and-set, so a repair could overwrite a
- * fresh delivery's claim — see `stampOwedSettlementClaim`'s residual).
+ * The dead letter as ONE guarded statement: the arm's own condition is
+ * re-evaluated against the row at write time, so a proof read that went stale
+ * (or a missing set that changed) writes nothing and leaves the row selected.
  *
- * The disposition is the settlement-start marker: clearing it takes the row out
- * of `listIncompleteSettlements`, which would otherwise select it on every pass
- * for an effect it can never land and starve the bounded oldest-first batch.
- * `settled_ms` stays NULL on purpose — this pass did NOT settle the attempt and
- * must not certify the missing effect (I-000688 leaves the same residue for the
- * unpublished lane).
- *
- * `false` keeps the row scheduled: recoverable work is still owed (a Check that
- * has not concluded, the refused round's accounting), or the marker is already
- * gone.
+ * The row must always be an open settlement — settled and named rows are
+ * terminal. The REPLAYER's shape (no landed `skip`, a launch that failed or
+ * persisted or none) is added only for the incomplete lane: the lost-reply lane
+ * reaches this write over a `launched` launch by construction, and borrowing the
+ * replayer's launch term there would refuse the arm forever.
  */
-export async function closeUnownedSettlement(
-  db: D1Like,
-  input: AttemptSettlementInput,
-): Promise<boolean> {
-  const plan = await settlementPlan(db, input);
-  if (plan === null) return false;
-  const missing = plan.required.filter((effect) => !plan.landed.includes(effect));
-  if (missing.length !== 1 || missing[0] !== "claim-stamp") return false;
-  await db.prepare(CLOSE_SETTLEMENT_SQL).bind(input.attemptId).run();
-  return true;
+function deadLetterStatement(db: D1Like, guardSql: string, replayEligible: boolean): D1StatementLike {
+  const rowGuard = replayEligible ? REPLAY_ELIGIBLE_SQL : settlementOpenSql("review_attempt_handoffs");
+  return db.prepare(
+    `UPDATE review_attempt_handoffs
+        SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
+      WHERE attempt_id = ? AND ${rowGuard}
+        AND ${guardSql}`,
+  );
 }
 
+/** The `check` obligation still unsatisfied: a locally parked, terminal Check. */
+const CHECK_LOCAL_ABANDONED_SQL = `EXISTS (
+  SELECT 1 FROM review_launches l
+    JOIN review_checks c
+      ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
+   WHERE l.attempt_id = review_attempt_handoffs.attempt_id
+     AND c.terminal_ms IS NOT NULL
+     AND c.recovery_state = 'local-error'
+)`;
+
+const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
+  SELECT 1 FROM json_each(COALESCE(settled_effects, '[]')) WHERE value = 'claim-stamp'
+)`;
+
+const REFUSAL_MARKER_PRESENT_SQL = `EXISTS (
+  SELECT 1 FROM review_refusal_pending m
+   WHERE m.attempt_id = review_attempt_handoffs.attempt_id
+)`;
+
+const REFUSAL_MARKER_ABSENT_SQL = `NOT ${REFUSAL_MARKER_PRESENT_SQL}`;
+
+/**
+ * The refusal round's accounting obligations are already durable. It is only
+ * half the guard: the marker's presence/absence must still be the fact the plan
+ * read (a marker that appears later can register its duty afterwards, and one
+ * that clears stops owing anything).
+ */
+const RECHECK_OBLIGATIONS_SETTLED_SQL = `(${accountingDischargedSql("review_attempt_handoffs")})`;
+
+/**
+ * The refusal fact the arm was decided on, re-evaluated at write time. A marker
+ * that appeared AFTER the read writes nothing — its duty may not exist yet, so
+ * attribution presence alone cannot prove its obligations durable — and a marker
+ * that CLEARED stops owing the recheck effects the plan may still carry.
+ */
+function refusalGuardSql(refusalPending: boolean): string {
+  return refusalPending
+    ? `${REFUSAL_MARKER_PRESENT_SQL} AND ${RECHECK_OBLIGATIONS_SETTLED_SQL}`
+    : REFUSAL_MARKER_ABSENT_SQL;
+}
+
+/**
+ * Leave the incomplete lane BY NAME: the settlement owes exactly one effect no
+ * replay is allowed to write. Two arms exist, each an exact missing-set match
+ * (contract: `docs/specs/architecture/review-budget.md` § What replays an
+ * incomplete settlement):
+ *
+ * - `missing == ["check"]` and the Check proof is `local-abandoned`: the row was
+ *   parked by a local error, not concluded remotely, and `reopenTerminalCorrection`
+ *   only revives `remote-unconfirmed` — no later pass can land it.
+ * - `missing == ["claim-stamp"]` and this pass does not own the record
+ *   (`owned === false`): preserved for a caller that cannot record the
+ *   delivery-scoped abandonment. The replayer always can once the failure
+ *   record is durable, so it normally records the fact and continues instead of
+ *   naming this arm.
+ *
+ * The disposition is not trusted from the read that chose the arm: each UPDATE
+ * re-evaluates the row's CURRENT missing set — the Check proof, the claim
+ * stamp's absence, and the refusal fact the plan read: the marker's exact
+ * presence/absence, plus (when it was present) its durable obligations. A
+ * marker that appeared after the read may not have registered its duty yet, so
+ * attribution presence alone never proves the new obligations durable. Any of
+ * these changing between the read and this write leaves the row selected with
+ * nothing written. Any other missing effect keeps
+ * the row selected for its existing owner, and a missing `check` whose proof is
+ * `absent` is still owed to the check reconciler.
+ *
+ * Clearing the settlement-start marker is the disposition:
+ * `listIncompleteSettlements` stops selecting the row, which would otherwise take
+ * a bounded batch slot on every pass for an effect it can never land and starve
+ * fresh work. `settled_ms` stays NULL on purpose — this pass did NOT settle the
+ * attempt and must not certify the missing effect.
+ *
+ * `replayEligible` selects the ROW GUARD, never the arm: the replay's launch
+ * shape is required only by the incomplete lane. The lost-reply lane always
+ * reaches this write over the `launched` launch it just released, so applying
+ * the replayer's term there would refuse an arm the contract grants it.
+ *
+ * `null` means nothing was written: the handoff is settled (or already named),
+ * no lane has closed, the refusal marker has no accounting duty yet — the
+ * recheck accounting owner must register it and finish the round first — no
+ * arm matches, or the guarded write re-read a different missing set.
+ */
+export async function deadLetterSettlement(
+  db: D1Like,
+  input: AttemptSettlementInput & { owned: boolean },
+  nowMs: number,
+): Promise<SettlementDeadLetter | null> {
+  const plan = await settlementPlan(db, input);
+  if (plan === null || plan.refusalDutyMissing) return null;
+  const checkRequired = plan.required.includes("check");
+  // `check` is counted from the CURRENT proof, never from a stored or supplied
+  // effect: an earlier write's `check` must not hide the obligation, and a
+  // remote observation that landed now must satisfy it.
+  const proof = checkRequired ? await readAttemptCheckProof(db, input.attemptId) : "absent";
+  const missing = plan.required.filter((effect) =>
+    effect === "check" ? proof !== "remote-observed" : !plan.landed.includes(effect),
+  );
+  if (missing.length !== 1) return null;
+  let reason: SettlementDeadLetter;
+  let guardSql: string;
+  if (missing[0] === "claim-stamp" && !input.owned) {
+    reason = "claim-stamp-unowned";
+    // The row may have lost its Check proof since the read: then `check` is
+    // missing too, and this arm no longer names the whole missing set.
+    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${refusalGuardSql(plan.refusalPending)}`;
+  } else if (missing[0] === "check" && proof === "local-abandoned") {
+    reason = "check-local-abandoned";
+    // The row must still prove `local-abandoned`: a Check that concluded (or
+    // reopened) since the read is not this arm's missing set any more.
+    guardSql = `${CHECK_LOCAL_ABANDONED_SQL} AND ${refusalGuardSql(plan.refusalPending)}`;
+  } else {
+    return null;
+  }
+  const written = await deadLetterStatement(db, guardSql, input.replayEligible === true)
+    .bind(reason, nowMs, input.attemptId)
+    .run();
+  return written.meta.changes === 1 ? reason : null;
+}
+
+/**
+ * The settlement rule as ONE statement, so the current Check proof is read by
+ * the write itself. A stored or caller-supplied `check` is stripped first — it
+ * records what an EARLIER write observed, not what the row proves now — and
+ * `check` is then unioned in only where the row's own frozen Check is remotely
+ * observed, in the effects merge AND in the completeness check. A Check that
+ * reopened or was parked locally after an earlier write therefore lands
+ * nothing and certifies nothing.
+ *
+ * The WHERE also fences the row's terminal facts: a completed settlement's
+ * stored effects are immutable, and a named dead letter can never be rewritten
+ * into a settlement (C-001/C-005).
+ */
 function settlementStatement(
   db: D1Like,
   whereSql: string,
@@ -1224,26 +1642,29 @@ function settlementStatement(
   return db
     .prepare(
       `UPDATE review_attempt_handoffs
-          SET settled_effects = (
-                SELECT json_group_array(value) FROM (
-                  SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
-                  UNION
-                  SELECT value FROM json_each(?)
-                )
-              ),
-              settled_ms = CASE
-                WHEN settled_ms IS NOT NULL THEN settled_ms
-                WHEN NOT EXISTS (
-                  SELECT 1 FROM json_each(?) req
-                   WHERE req.value NOT IN (
-                     SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
-                     UNION
-                     SELECT value FROM json_each(?)
-                   )
-                ) THEN ?
-                ELSE NULL
-              END
-        WHERE ${whereSql}`,
+         SET settled_effects = (
+               SELECT json_group_array(value) FROM (
+                 SELECT value FROM json_each(COALESCE(settled_effects, '[]')) WHERE value <> 'check'
+                 UNION
+                 SELECT value FROM json_each(?) WHERE value <> 'check'
+                 UNION
+                 SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
+               )
+             ),
+             settled_ms = CASE
+               WHEN NOT EXISTS (
+                 SELECT 1 FROM json_each(?) req
+                  WHERE req.value NOT IN (
+                    SELECT value FROM json_each(COALESCE(settled_effects, '[]')) WHERE value <> 'check'
+                    UNION
+                    SELECT value FROM json_each(?) WHERE value <> 'check'
+                    UNION
+                    SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
+                  )
+               ) THEN ?
+               ELSE NULL
+             END
+        WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL`,
     )
     .bind(
       JSON.stringify(landed),
@@ -1263,7 +1684,8 @@ export async function beginAttemptSettlement(db: D1Like, deliveryKey: string, no
   await db.prepare(BEGIN_SETTLEMENT_SQL).bind(nowMs, deliveryKey).run();
 }
 
-const BEGIN_SETTLEMENT_SQL = `UPDATE review_attempt_handoffs SET settling_ms = COALESCE(settling_ms, ?) WHERE delivery_key = ?`;
+const BEGIN_SETTLEMENT_SQL = `UPDATE review_attempt_handoffs SET settling_ms = COALESCE(settling_ms, ?)
+  WHERE delivery_key = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL`;
 
 /**
  * The settlement-start mark as a batchable statement. `changes() > 0` reads the
@@ -1282,11 +1704,13 @@ export function beginAttemptSettlementStatement(
 
 /**
  * The effects a settlement OWES for this delivery: its own durable failure row,
- * and the commit's failed-claim stamp when the delivery names a commit. The
- * Check conclusion is not listed: a settlement only writes the mark after its
- * `terminalize` returned, so a Check that never concluded leaves no mark at all
- * (and the Check row's own lease hands it to the check reconciler), while a
- * concluded one is already recorded in the effects.
+ * and the commit's abandoned-claim fact when the delivery names a commit. The
+ * live settlement records `claim-stamp` with its KV `failed` claim; a replayer
+ * records it as the delivery-scoped D1 abandonment and never touches the
+ * head-wide key. The Check conclusion is not listed: a settlement only writes
+ * the mark after its `terminalize` returned, so a Check that never concluded
+ * leaves no mark at all (and the Check row's own lease hands it to the check
+ * reconciler), while a concluded one is already recorded in the effects.
  */
 export function settlementObligationsOf(payload: ReviewJobPayload, checkInvolved: boolean): SettlementEffect[] {
   return [
@@ -1311,14 +1735,22 @@ export async function readAttemptCheckKey(
 
 /**
  * Settlements that STARTED and never completed, quiet long enough that a live
- * step is not racing this pass. Bounded retry discipline (I-000709): rows the
- * pass already attempted and could not settle sort BEHIND rows not yet
- * attempted (then by their last attempt stamp, oldest first), so a handful of
- * permanently faulting settlements cannot consume the whole batch before
- * newer work is reached — and none of them is ever skipped: once every open
- * row has been attempted, they take their turns again oldest-stamp first.
- * `delivery_key` breaks ties deterministically (every stamp of one pass
- * shares one clock value).
+ * step is not racing this pass — and NOT permanently refused. Refused shapes are
+ * excluded here so they can never take a bounded-batch slot ahead of healthy
+ * work: a handoff whose landed effects carry `skip` belongs to the successor
+ * outbox, and a launch row in `launched` (unknown paid state), `provisioned` or
+ * `abandoned` never failed. A settlement whose attempt has NO launch row stays
+ * eligible — it replays from the handoff's durable effects. The route re-checks
+ * the same refusals before it writes, so a launch that changes between this
+ * selection and that read is still refused without a stamp.
+ *
+ * Bounded retry discipline (I-000709): rows the pass already attempted and could
+ * not settle sort BEHIND rows not yet attempted (then by their last attempt
+ * stamp, oldest first), so a handful of permanently faulting settlements cannot
+ * consume the whole batch before newer work is reached — and none of them is
+ * ever skipped: once every open row has been attempted, they take their turns
+ * again oldest-stamp first. `delivery_key` breaks ties deterministically (every
+ * stamp of one pass shares one clock value).
  */
 export async function listIncompleteSettlements(
   db: D1Like,
@@ -1326,10 +1758,16 @@ export async function listIncompleteSettlements(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
-         FROM review_attempt_handoffs
-        WHERE settled_ms IS NULL AND settling_ms IS NOT NULL AND settling_ms <= ?
-        ORDER BY (settle_attempt_ms IS NOT NULL), COALESCE(settle_attempt_ms, settling_ms), delivery_key
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
+         FROM review_attempt_handoffs h
+         LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
+        WHERE h.settled_ms IS NULL AND h.settling_ms IS NOT NULL AND h.settling_ms <= ?
+          AND h.settlement_dead_letter IS NULL
+          AND (l.attempt_id IS NULL OR l.state IN ('failed', 'persisted'))
+          AND NOT EXISTS (
+            SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]')) WHERE value = 'skip'
+          )
+        ORDER BY (h.settle_attempt_ms IS NOT NULL), COALESCE(h.settle_attempt_ms, h.settling_ms), h.delivery_key
         LIMIT ?`,
     )
     .bind(input.settlingBeforeMs, input.limit)
@@ -1340,20 +1778,34 @@ export async function listIncompleteSettlements(
 /**
  * Stamp that this pass TOOK the row for a settlement attempt — the fairness
  * mark behind `listIncompleteSettlements`' bounded retry order (I-000709).
- * Written BEFORE the settlement work, so a row that faults (or is skipped)
+ * The pass takes the row it ACCEPTED, and also a still-eligible row whose
+ * deciding read faulted, so the fault yields to fresher work and is retried
+ * after it instead of dropping the row; a refused row is never taken. Written
+ * BEFORE the settlement work, so a row that faults (or is skipped)
  * still yields to unattempted rows on the next pass and takes its own next
  * turn after them. Rows settled in between are not re-stamped: the mark
  * describes an attempt the lane owes, and a settled row owes nothing.
+ *
+ * The take is also the route's write-boundary eligibility check (C-002): the
+ * UPDATE re-evaluates the row's CURRENT shape — settled, named dead letter,
+ * landed `skip`, launch state — so a row that became a refused shape after the
+ * deciding read is not stamped and `false` tells the route to leave all its
+ * effects unwritten.
  */
-export async function recordSettlementAttempt(db: D1Like, deliveryKey: string, nowMs: number): Promise<void> {
-  await db
+export async function recordSettlementAttempt(
+  db: D1Like,
+  deliveryKey: string,
+  nowMs: number,
+): Promise<boolean> {
+  const written = await db
     .prepare(
       `UPDATE review_attempt_handoffs
           SET settle_attempt_ms = ?
-        WHERE delivery_key = ? AND settled_ms IS NULL AND settling_ms IS NOT NULL`,
+        WHERE delivery_key = ? AND settling_ms IS NOT NULL AND ${REPLAY_ELIGIBLE_SQL}`,
     )
     .bind(nowMs, deliveryKey)
     .run();
+  return written.meta.changes === 1;
 }
 
 /**
@@ -1380,15 +1832,14 @@ export async function recordSettlementAttempt(db: D1Like, deliveryKey: string, n
  * headless launch with NO journal of its own is recorded with the empty-head
  * convention and without a claim write.
  *
- * A row whose durable effects carry `failure-row` but NOT `claim-stamp` has LEFT
- * this lane: the record landed, the head-wide claim stamp never did, and the
- * owner-exclusive rule lets no later pass write it (`owned === false`), so such
- * a row can never discharge and re-selecting it every pass would let those rows
- * monopolize the bounded oldest-first batch; its residual sentinel decays on its
- * own TTL (I-000688). A row whose stamp landed TOO keeps a live obligation (the
- * Check, while it is still open), so it stays selected and its settlement
- * completes once that obligation clears — and the landed stamp means no second
- * claim write is attempted.
+ * A row whose durable effects carry `failure-row` but NOT `claim-stamp` stays
+ * selected: the missing effect is the delivery-scoped abandonment, which any
+ * pass records once the record is durable (no ownership is granted, so there is
+ * nothing a later pass could overwrite). Hiding it would strand exactly the
+ * crash-window rows this lane exists to finish. The pass moves an accepted row
+ * into `listIncompleteSettlements` with `settling_ms` before it writes effects,
+ * so a row that keeps faulting yields to younger unpublished rows on the next
+ * sweep instead of taking a slot here forever.
  */
 export async function listUnpublishedLaunchSettlements(
   db: D1Like,
@@ -1397,63 +1848,95 @@ export async function listUnpublishedLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
-         JOIN review_launches l ON l.attempt_id = h.attempt_id
-        WHERE h.settled_ms IS NULL AND h.settling_ms IS NULL AND h.state = 'created'
-          AND l.state = 'persisted'
-          AND h.deadline_ms IS NOT NULL AND h.deadline_ms <= ?
-          AND NOT (
-            EXISTS (
-              SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
-               WHERE value = 'failure-row'
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
-               WHERE value = 'claim-stamp'
-            )
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM review_publications p
-             WHERE (
-               -- OWNERSHIP FIRST, head-independent: a journal this attempt staged is
-               -- its own body (a headless delivery's checkout head, or a resolved head
-               -- that differs from the payload) and the publication lane owns it. The
-               -- tenant scope leads so the expression index (0101) seeks by prefix and
-               -- an unrelated tenant's history is never touched.
-               p.app_id = json_extract(h.payload_json, '$.botRef.appId')
-               AND p.installation_id = json_extract(h.payload_json, '$.installation_id')
-               AND p.owner = json_extract(h.payload_json, '$.owner')
-               AND p.repo = json_extract(h.payload_json, '$.repo')
-               AND p.pr_number = json_extract(h.payload_json, '$.pr_number')
-               AND COALESCE(
-                 json_extract(p.payload_json, '$.admittedAttemptId'),
-                 json_extract(p.payload_json, '$.attemptId')
-               ) = h.attempt_id
-             )
-             OR (
-               -- Legacy rows carry no identity: keep the old conservative scope/head
-               -- rule. A headless delivery has no head to match, so it never lands
-               -- here (no migration invents an identity).
-               COALESCE(
-                 json_extract(p.payload_json, '$.admittedAttemptId'),
-                 json_extract(p.payload_json, '$.attemptId')
-               ) IS NULL
-               AND json_extract(h.payload_json, '$.head_sha') IS NOT NULL
-               AND p.app_id = json_extract(h.payload_json, '$.botRef.appId')
-               AND p.installation_id = json_extract(h.payload_json, '$.installation_id')
-               AND p.owner = json_extract(h.payload_json, '$.owner')
-               AND p.repo = json_extract(h.payload_json, '$.repo')
-               AND p.pr_number = json_extract(h.payload_json, '$.pr_number')
-               AND p.head_sha = json_extract(h.payload_json, '$.head_sha')
-             )
-          )
+        WHERE ${unpublishedOwnershipSql("h", "?1")}
         ORDER BY h.deadline_ms, h.delivery_key
-        LIMIT ?`,
+        LIMIT ?2`,
     )
     .bind(input.deadlineBeforeMs, input.limit)
     .all<HandoffRow>();
   return rows.results.map(toHandoff);
+}
+
+/**
+ * The unpublished lane's ownership predicate — the ONE definition the selector
+ * and the guarded transition below share. A row is the lane's only while
+ * nothing else took it: still open and never started, `state = 'created'`, a
+ * `persisted` launch, its frozen deadline passed, no landed `skip`, no named
+ * dead letter and no journal of its own.
+ *
+ * Evaluating it INSIDE the transition's UPDATE is what keeps the promotion and
+ * journal staging mutually exclusive: a journal staged after selection now
+ * blocks the settlement start (and its failure diagnosis), while a settlement
+ * start blocks that journal's INSERT at `stagePublication` (F-015).
+ */
+function unpublishedOwnershipSql(alias: string, nowBind: string): string {
+  return `${alias}.settled_ms IS NULL AND ${alias}.settling_ms IS NULL
+    AND ${alias}.state = 'created'
+    AND ${alias}.settlement_dead_letter IS NULL
+    AND EXISTS (SELECT 1 FROM review_launches l WHERE l.attempt_id = ${alias}.attempt_id AND l.state = 'persisted')
+    AND ${alias}.deadline_ms IS NOT NULL AND ${alias}.deadline_ms <= ${nowBind}
+    AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
+    AND NOT EXISTS (
+      SELECT 1 FROM review_publications p
+       WHERE (
+         -- OWNERSHIP FIRST, head-independent: a journal this attempt staged is
+         -- its own body (a headless delivery's checkout head, or a resolved head
+         -- that differs from the payload) and the publication lane owns it. The
+         -- tenant scope leads so the expression index (0101) seeks by prefix and
+         -- an unrelated tenant's history is never touched.
+         p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+         AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+         AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+         AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+         AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+         AND COALESCE(
+           json_extract(p.payload_json, '$.admittedAttemptId'),
+           json_extract(p.payload_json, '$.attemptId')
+         ) = ${alias}.attempt_id
+       )
+       OR (
+         -- Legacy rows carry no identity: keep the old conservative scope/head
+         -- rule. A headless delivery has no head to match, so it never lands
+         -- here (no migration invents an identity).
+         COALESCE(
+           json_extract(p.payload_json, '$.admittedAttemptId'),
+           json_extract(p.payload_json, '$.attemptId')
+         ) IS NULL
+         AND json_extract(${alias}.payload_json, '$.head_sha') IS NOT NULL
+         AND p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+         AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+         AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+         AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+         AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+         AND p.head_sha = json_extract(${alias}.payload_json, '$.head_sha')
+       )
+    )`;
+}
+
+/**
+ * Take an unpublished row into the FAIR incomplete lane: the settlement start
+ * (`settling_ms`) and the fairness take (`settle_attempt_ms`) in ONE guarded
+ * write, re-evaluating the selector's ownership at the write boundary. A row
+ * that gained its own journal, a landed `skip`, or another owner's terminal
+ * move after selection is neither stamped nor diagnosed: `false` means this
+ * pass writes NOTHING for it — no failure row, no abandonment, no mark.
+ */
+export async function beginUnpublishedSettlement(
+  db: D1Like,
+  deliveryKey: string,
+  nowMs: number,
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET settling_ms = ?1, settle_attempt_ms = ?1
+        WHERE delivery_key = ?2 AND ${unpublishedOwnershipSql("review_attempt_handoffs", "?1")}`,
+    )
+    .bind(nowMs, deliveryKey)
+    .run();
+  return written.meta.changes === 1;
 }
 
 /**
@@ -1507,7 +1990,7 @@ export async function listLostReplyLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE l.state = 'launched' AND l.result_outcome IS NULL
@@ -1538,7 +2021,7 @@ export async function listHandoffsForRecovery(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs
         WHERE state IN ('owed', 'ambiguous') AND updated_ms <= ?
         ORDER BY updated_ms

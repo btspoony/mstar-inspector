@@ -79,7 +79,7 @@ type AttemptSeed = {
   settlingMs?: number | null;
   settledMs: number | null;
   settledEffects?: string[] | null;
-  check?: { key: string; generation: number; terminalMs: number | null };
+  check?: { key: string; generation: number; terminalMs: number | null; recoveryState?: string };
   omitCheckRow?: boolean;
 };
 
@@ -148,7 +148,7 @@ function seedAttempt(db: TestD1, seed: AttemptSeed): void {
           execution_deadline_ms, desired, observed, recovery_state, attempts, terminal_ms,
           created_ms, updated_ms)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'duration-report', 'review', ?, ?, ?, 'not-sent',
-               ?, 'in_progress', 'unknown', 'pending', 0, ?, ?, ?)`,
+               ?, 'in_progress', 'unknown', ?, 0, ?, ?, ?)`,
     )
     .run(
       crypto.randomUUID(),
@@ -163,6 +163,7 @@ function seedAttempt(db: TestD1, seed: AttemptSeed): void {
       seed.check.generation,
       `ext-${seed.attemptId}`,
       seed.admittedMs + 4 * DAY_MS,
+      seed.check.recoveryState ?? (seed.check.terminalMs === null ? "pending" : "done"),
       seed.check.terminalMs,
       seed.admittedMs,
       seed.check.terminalMs ?? seed.admittedMs,
@@ -461,6 +462,70 @@ describe("GET /_internal_admin/api/runtime/duration-report", () => {
       "no-settlement-record": 0,
       "no-boundary": 0,
       unsettled: 0,
+      "pre-prepare": 0,
+    });
+  });
+
+  test("check-open-at-settle: a locally abandoned Check is not a conclusion at the settle instant", async () => {
+    const db = fixture();
+    const t0 = Date.now() - 3_600_000;
+    // note: `terminal_ms` is set, but a local error is not a delivered conclusion:
+    // the same proof rule the settlement applies refuses to measure this row.
+    seedAttempt(db, {
+      attemptId: "check-local-error",
+      enqueuedMs: t0,
+      admittedMs: t0,
+      persistedMs: t0 + 30_000,
+      settledMs: t0 + 40_000,
+      check: { key: "check-local-error", generation: 1, terminalMs: t0 + 30_000, recoveryState: "local-error" },
+    });
+
+    const body = (await (await getReport(db)).json()) as {
+      sampleSize: number;
+      total: unknown;
+      excluded: Record<string, number>;
+    };
+    expect(body.sampleSize).toBe(0);
+    expect(body.total).toBeNull();
+    expect(body.excluded).toEqual({
+      "check-open-at-settle": 1,
+      "no-settlement-record": 0,
+      "no-boundary": 0,
+      unsettled: 0,
+      "pre-prepare": 0,
+    });
+  });
+
+  test("a dead-lettered settlement counts under unsettled, never as a bucket", async () => {
+    const db = fixture();
+    const t0 = Date.now() - 3_600_000;
+    seedAttempt(db, {
+      attemptId: "dead-lettered",
+      enqueuedMs: t0,
+      admittedMs: t0,
+      persistedMs: t0 + 20_000,
+      settledMs: null,
+      settledEffects: ["failure-row"],
+      check: { key: "dead-lettered", generation: 1, terminalMs: t0 + 30_000, recoveryState: "local-error" },
+    });
+    // note: The settlement left the incomplete lane by name and never certified a
+    // mark; the report counts it as unsettled, exactly like any owed settlement.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settlement_dead_letter = 'check-local-abandoned' WHERE attempt_id = ?")
+      .run("dead-lettered");
+
+    const body = (await (await getReport(db)).json()) as {
+      sampleSize: number;
+      total: unknown;
+      excluded: Record<string, number>;
+    };
+    expect(body.sampleSize).toBe(0);
+    expect(body.total).toBeNull();
+    expect(body.excluded).toEqual({
+      "check-open-at-settle": 0,
+      "no-settlement-record": 0,
+      "no-boundary": 0,
+      unsettled: 1,
       "pre-prepare": 0,
     });
   });

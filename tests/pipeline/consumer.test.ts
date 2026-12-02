@@ -11,6 +11,8 @@ import { acquireInflight } from "../../src/store/inflight-store";
 import { claimPublication, recordPublicationProof } from "../../src/store/finding-lifecycle";
 import { computeFindingFingerprint } from "../../src/store/fingerprint";
 import { idemKey, IDEMPOTENCY_SECONDS } from "../../src/contracts/idem";
+import { handleReviewJob } from "../../src/worker/handlers";
+import { deliveryKeyOf } from "../../src/store/review-route-store";
 import { quotaMonth } from "../../src/store/quota-store";
 import { sumMonthlyRp } from "../../src/store/usage-store";
 import { DEFAULT_CHECK_MIN_SCORE } from "../../src/contracts/review-gate";
@@ -7636,9 +7638,11 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     expect(row.terminal_ms).toBeNull();
     expect(row.holder).toBeNull();
     expect(row.lease_until_ms).toBeNull();
-    expect(row.recovery_state).toBe("remote-unconfirmed");
-    expect(row.attempts).toBe(1);
-    expect(row.next_attempt_ms).toBeGreaterThan(Date.now());
+    // A proven zero-request refusal releases the exact lease without spending
+    // an attempt or writing a backoff: the row stays due for the reconciler.
+    expect(row.recovery_state).toBe("pending");
+    expect(row.attempts).toBe(0);
+    expect(row.next_attempt_ms).toBeNull();
   });
 
   test("check lifecycle: a real begin that outlives the budget leaves its run recoverable, not concluded", async () => {
@@ -9978,7 +9982,7 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
     db: TestD1,
     payload: ReviewJobPayload,
     commentId: number,
-    state: "queued" | "expired",
+    state: "queued" | "consumed" | "expired",
   ): void {
     db.raw
       .prepare(
@@ -10026,6 +10030,59 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
     expect(h.logLines.some((l) => l.msg.includes("comment trigger already claimed"))).toBe(true);
     expect(h.sandbox.calls).toHaveLength(0);
     expect(claimRows(db)).toHaveLength(1);
+  });
+
+  test("a requeued replacement claim is consumed by its own delivery and starts once", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    const original = makePayload({
+      head_sha: null,
+      action: "created",
+      triggered_by: "issue_comment",
+      comment_id: 9101,
+    });
+    // The abandoned delivery left a terminal tombstone behind.
+    seedClaim(db, original, 9101, "consumed");
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(original), "attempt-abandoned-9101", 1);
+
+    const env = await h.makeEnv({ DB: db as never });
+    const sent: ReviewJobPayload[] = [];
+    const outcome = await handleReviewJob(original, {
+      env: {
+        DB: db as never,
+        IDEMPOTENCY_KV: env.IDEMPOTENCY_KV,
+        REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
+      },
+      log: { info: () => {}, warn: () => {} },
+    });
+    if (outcome.kind !== "enqueued") throw new Error(`expected an enqueued replacement, got ${outcome.kind}`);
+    const replacement = outcome.payload;
+    expect(sent).toHaveLength(1);
+    expect(replacement.attachDeliveryId).toStartWith("replacement:");
+
+    // handleReviewJob requeued the SAME unique comment row: consumption keys
+    // off the comment primary key plus `state = 'queued'`, never the delivery
+    // key or the payload's shape.
+    const requeued = claimRows(db)[0]!;
+    expect(requeued.state).toBe("queued");
+    expect(JSON.parse(requeued.payload_json!)).toEqual(replacement);
+
+    const consumer = createReviewConsumer(env, h.testLog, h.overrides);
+    await consumer(h.makeBatch(replacement));
+
+    expect(reviewCount(db)).toBe(1);
+    expect(claimRows(db)).toEqual([{ state: "consumed", consumed_ms: expect.any(Number), payload_json: null }]);
+
+    const sandboxCalls = h.sandbox.calls.length;
+    await consumer(h.makeBatch(replacement));
+
+    expect(reviewCount(db)).toBe(1);
+    expect(h.sandbox.calls).toHaveLength(sandboxCalls);
   });
 
   test("a held comment claim is requeued and runs exactly once after capacity is released", async () => {

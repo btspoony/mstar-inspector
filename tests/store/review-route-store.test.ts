@@ -2,18 +2,28 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "./helpers";
 import {
   attemptFailureStoryExists,
+  deadLetterSettlement,
   deliveryKeyOf,
+  hasSettlementAbandonment,
+  listIncompleteSettlements,
+  markAttemptSettled,
+  markRefusalPending,
+  settlementAbandonmentStatement,
   settlementRecordInsertStatement,
   LOST_REPLY_FALLBACK_ERROR,
   LOST_REPLY_FALLBACK_SHAPE,
+  readAttemptCheckProof,
   readAttemptHandoff,
   readKnownStop,
   readKnownStopForCheck,
   recordKnownStop,
+  recordRecheckAttribution,
   recordReviewedHead,
   reserveAttemptHandoff,
+  settleAttemptIfDischarged,
 } from "../../src/store/review-route-store";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
 /**
@@ -520,5 +530,541 @@ describe("knownStop row state", () => {
     const db = createMigratedTestD1();
     expect(await recordKnownStop(db, { attemptId: "attempt-absent", stop: STOP, nowMs: 2_000 })).toBe(false);
     expect(await readKnownStop(db, "attempt-absent")).toBeNull();
+  });
+});
+
+describe("deadLetterSettlement", () => {
+  const NOW = 5_000;
+  const ATTEMPT = "attempt-dead-letter";
+
+  /** A payload that names a head, so the claim stamp is one of its obligations. */
+  function payloadWithHead(): ReviewJobPayload {
+    return { ...payloadFor(), head_sha: "c".repeat(40) };
+  }
+
+  async function seedSettlement(
+    db: TestD1,
+    effects: string | null,
+    settledMs: number | null,
+    attemptId = ATTEMPT,
+  ): Promise<void> {
+    const payload = payloadWithHead();
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = ?, settled_ms = ?
+          WHERE attempt_id = ?`,
+      )
+      .run(effects, settledMs, attemptId);
+  }
+
+  function settlementRow(
+    db: TestD1,
+    attemptId = ATTEMPT,
+  ): {
+    settled_ms: number | null;
+    settled_effects: string | null;
+    settling_ms: number | null;
+    settlement_dead_letter: string | null;
+  } {
+    return db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(attemptId) as {
+      settled_ms: number | null;
+      settled_effects: string | null;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+  }
+
+  test("an unowned settlement missing only the claim stamp leaves a named dead letter", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBe(
+      "claim-stamp-unowned",
+    );
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "claim-stamp-unowned",
+    });
+  });
+
+  test("an owned settlement answers null and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: true }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+  });
+
+  test("a handoff with no closed lane still owing its failure row answers null", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["claim-stamp"]', null);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["claim-stamp"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+  });
+
+  test("a settled settlement answers null and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["claim-stamp", "failure-row"]', 3_000);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: 3_000,
+      settled_effects: '["claim-stamp", "failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+  });
+
+  test("a refusal marker whose duty is not recorded yet is not dead-lettered", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+    // note: The marker was already present when the plan read it, its
+    // attribution is durable, and no duty row exists yet — so the plan owes no
+    // recheck effect while the accounting owner still has to register one.
+    await markRefusalPending(db, ATTEMPT, NOW);
+    await recordRecheckAttribution(db, ATTEMPT, NOW);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+    expect(
+      (await listIncompleteSettlements(db, { settlingBeforeMs: NOW, limit: 25 })).map(
+        (handoff) => handoff.attemptId,
+      ),
+    ).toEqual([ATTEMPT]);
+  });
+
+  test("a lost-reply row over a launched launch names the unowned stamp", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+    // note: The lost-reply lane releases the launch row and reaches this write over it
+    // while it still reads `launched`. The REPLAYER's launch term is not that lane's
+    // guard, so the arm must fire; applying it there refuses the arm forever.
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+         VALUES (?, 'launched', 890, 895)`,
+      )
+      .run(ATTEMPT);
+
+    // The replayer's lane keeps its own guard: the same row is not its arm.
+    expect(
+      await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false, replayEligible: true }, NOW),
+    ).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBe(
+      "claim-stamp-unowned",
+    );
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "claim-stamp-unowned",
+    });
+  });
+});
+
+/**
+ * The replayer's only durable claim is the DELIVERY-scoped abandonment. KV has
+ * no compare-and-set, so it never writes the head-wide key: the fact cannot
+ * overwrite a newer delivery's `1` or a completed `done`.
+ */
+describe("delivery-scoped abandonment", () => {
+  const NOW = 5_000;
+  const ATTEMPT = "attempt-abandonment";
+
+  async function seedOpen(db: TestD1, withRecord = true): Promise<ReviewJobPayload> {
+    const payload = { ...payloadFor(), head_sha: "e".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(`UPDATE review_attempt_handoffs SET settling_ms = 2_000, settled_effects = '["failure-row"]' WHERE attempt_id = ?`)
+      .run(ATTEMPT);
+    if (withRecord) {
+      // The fact is only ever recorded once the failure row is durable.
+      db.raw
+        .prepare(
+          `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
+           VALUES (?, ?, ?, ?, ?, ?, 'consumer', 'replay', ?)`,
+        )
+        .run(
+          ATTEMPT,
+          payload.installation_id,
+          payload.owner,
+          payload.repo,
+          payload.pr_number,
+          payload.head_sha,
+          ATTEMPT,
+        );
+    }
+    return payload;
+  }
+
+  function effects(db: TestD1): string[] {
+    const row = db.raw
+      .prepare("SELECT settled_effects AS effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT) as { effects: string | null };
+    return JSON.parse(row.effects ?? "[]") as string[];
+  }
+
+  test("the fact belongs to one delivery, never to the head", async () => {
+    const db = createMigratedTestD1();
+    const payload = await seedOpen(db);
+    const abandoned = await settlementAbandonmentStatement(
+      db,
+      { deliveryKey: deliveryKeyOf(payload), attemptId: ATTEMPT },
+      NOW,
+    ).run();
+    expect(abandoned.meta.changes).toBe(1);
+    expect(await hasSettlementAbandonment(db, deliveryKeyOf(payload))).toBe(true);
+    // note: Another delivery of the SAME head is a different queue message; this
+    // fact says nothing about it, which is what makes an overwrite impossible.
+    expect(await hasSettlementAbandonment(db, deliveryKeyOf({ ...payload, action: "synchronize" }))).toBe(false);
+  });
+
+  test("recording is idempotent and requires the durable failure record", async () => {
+    const db = createMigratedTestD1();
+    const payload = await seedOpen(db, false);
+    const input = { deliveryKey: deliveryKeyOf(payload), attemptId: ATTEMPT };
+
+    expect((await settlementAbandonmentStatement(db, input, NOW).run()).meta.changes).toBe(0);
+    expect(await hasSettlementAbandonment(db, input.deliveryKey)).toBe(false);
+
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'consumer', 'replay', ?)`,
+      )
+      .run(
+        ATTEMPT,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        ATTEMPT,
+      );
+
+    expect((await settlementAbandonmentStatement(db, input, NOW).run()).meta.changes).toBe(1);
+    // A second pass records the same fact: no new row, no error.
+    expect((await settlementAbandonmentStatement(db, input, NOW + 1).run()).meta.changes).toBe(0);
+    expect(effects(db)).toEqual(["failure-row"]);
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBe(
+      "claim-stamp-unowned",
+    );
+  });
+});
+
+/**
+ * A completed settlement is immutable: `settled_ms` certifies the effects it
+ * records, so no later statement may merge an effect in or strip one out.
+ */
+describe("a completed settlement", () => {
+  const ATTEMPT = "attempt-settled-immutable";
+
+  test("a later settlement statement cannot rewrite its stored effects", async () => {
+    const db = createMigratedTestD1();
+    const payload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    // note: A row settled by an earlier build whose stored `check` no current
+    // proof backs. The statement below re-derives `check` from the proof and
+    // would strip it — but the completed row must not be written at all.
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = '["check","claim-stamp","failure-row"]',
+                settled_ms = 3_000
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    expect(
+      await markAttemptSettled(db, deliveryKeyOf(payload), [], ["failure-row", "claim-stamp"], 4_000),
+    ).toBe(false);
+    const row = db.raw
+      .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT);
+    expect(row).toEqual({
+      settled_ms: 3_000,
+      settled_effects: '["check","claim-stamp","failure-row"]',
+    });
+  });
+});
+
+/**
+ * The recovery take (`settle_attempt_ms`) is ownership: a live settlement that
+ * lost the row may not certify an effect or complete the row.
+ */
+describe("recovery ownership marker", () => {
+  const ATTEMPT = "attempt-recovery-owned";
+
+  test("a live publication settlement cannot certify a recovery-owned row", async () => {
+    const db = createMigratedTestD1();
+    const payload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settle_attempt_ms = 2_500
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    expect(await settleAttemptIfDischarged(db, { attemptId: ATTEMPT, landed: ["publication"] }, 4_000)).toBe(false);
+    const row = db.raw
+      .prepare("SELECT settled_ms, settled_effects, settle_attempt_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT);
+    expect(row).toEqual({ settled_ms: null, settled_effects: null, settle_attempt_ms: 2_500 });
+  });
+});
+
+/**
+ * The Check proof the settlement's in-statement guard rests on: only a
+ * remotely observed conclusion may land `check`. `terminal_ms` alone is not
+ * proof — two local paths set it while the conclusion was never delivered.
+ */
+describe("Check proof", () => {
+  const ATTEMPT = "attempt-check-proof";
+  const KEY = "check-proof-key";
+
+  function seedFrozenPair(db: TestD1): void {
+    seedBot(db, BOT_ID, 424242);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome)
+         VALUES (?, ?, 1, 'failed', 900, 950, 990, 'failed')`,
+      )
+      .run(ATTEMPT, KEY);
+  }
+
+  function seedCheck(db: TestD1, label: string, terminalMs: number | null, recoveryState: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_checks
+           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+            triggered_by, action, attempt_key, generation, external_id, create_state,
+            execution_deadline_ms, desired, observed, recovery_state, attempts, terminal_ms,
+            created_ms, updated_ms)
+         VALUES (?, ?, 424242, 123, 'acme', 'widgets', 7, ?, 'proof', 'review', ?, 1, ?, 'not-sent',
+                 900_000, 'in_progress', 'unknown', ?, 0, ?, 1_000, 1_000)`,
+      )
+      .run(`check-${label}`, BOT_ID, "a".repeat(40), KEY, `ext-check-${label}`, recoveryState, terminalMs);
+  }
+
+  const cases = [
+    ["remote-observed", 2_000, "done"],
+    ["remote-observed", 2_000, "remote-unconfirmed"],
+    ["local-abandoned", 2_000, "local-error"],
+    ["absent", null, "pending"],
+    ["absent", null, "local-error"],
+  ] as const;
+
+  for (const [expected, terminalMs, recoveryState] of cases) {
+    test(`answers ${expected} for terminal_ms ${terminalMs ?? "NULL"} + ${recoveryState}`, async () => {
+      const db = createMigratedTestD1();
+      seedFrozenPair(db);
+      seedCheck(db, `${expected}-${recoveryState}-${String(terminalMs)}`, terminalMs, recoveryState);
+
+      expect(await readAttemptCheckProof(db, ATTEMPT)).toBe(expected);
+    });
+  }
+
+  test("answers absent when the attempt froze no pair", async () => {
+    const db = createMigratedTestD1();
+
+    expect(await readAttemptCheckProof(db, ATTEMPT)).toBe("absent");
+  });
+
+  test("a stored check the current proof does not back is missing, not landed", async () => {
+    const db = createMigratedTestD1();
+    seedFrozenPair(db);
+    seedCheck(db, "stored-local-error", 2_000, "local-error");
+    const payload: ReviewJobPayload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    // note: An EARLIER settlement write landed `check`; the Check was parked
+    // locally afterwards, so that stored value proves nothing about now.
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = '["check","claim-stamp","failure-row"]'
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, 5_000)).toBe(
+      "check-local-abandoned",
+    );
+    // bun:sqlite raw read of the row the call just wrote.
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(ATTEMPT) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","claim-stamp","failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "check-local-abandoned",
+    });
+  });
+
+  /**
+   * The check arm's guarded write: the proof read may go stale before the
+   * UPDATE, so the statement re-evaluates `local-abandoned` itself.
+   */
+  function checkFlipsAfterTheProofRead(db: TestD1, recoveryState: string): D1Like {
+    let flipped = false;
+    const flip = (): void => {
+      if (flipped) return;
+      flipped = true;
+      db.raw
+        .prepare("UPDATE review_checks SET recovery_state = ? WHERE attempt_key IS NOT NULL")
+        .run(recoveryState);
+    };
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => {
+        const row = await statement.first<T>();
+        if (sql.includes("END AS proof")) flip();
+        return row;
+      },
+      all: async <T = Record<string, unknown>>() => {
+        const rows = await statement.all<T>();
+        if (sql.includes("END AS proof")) flip();
+        return rows;
+      },
+      run: () => statement.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a Check that concludes between the proof read and the dead letter writes nothing", async () => {
+    const db = createMigratedTestD1();
+    seedFrozenPair(db);
+    seedCheck(db, "concludes-after-read", 2_000, "local-error");
+    const payload: ReviewJobPayload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = '["check","claim-stamp","failure-row"]'
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    // note: The proof read sees `local-abandoned`; the write runs after the Check
+    // became remotely observed, so `check` is no longer missing.
+    expect(
+      await deadLetterSettlement(
+        checkFlipsAfterTheProofRead(db, "remote-unconfirmed"),
+        { attemptId: ATTEMPT, landed: [], owned: false },
+        5_000,
+      ),
+    ).toBeNull();
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(ATTEMPT) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","claim-stamp","failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
   });
 });
