@@ -1283,14 +1283,22 @@ export async function readAttemptCheckKey(
 
 /**
  * Settlements that STARTED and never completed, quiet long enough that a live
- * step is not racing this pass. Bounded retry discipline (I-000709): rows the
- * pass already attempted and could not settle sort BEHIND rows not yet
- * attempted (then by their last attempt stamp, oldest first), so a handful of
- * permanently faulting settlements cannot consume the whole batch before
- * newer work is reached — and none of them is ever skipped: once every open
- * row has been attempted, they take their turns again oldest-stamp first.
- * `delivery_key` breaks ties deterministically (every stamp of one pass
- * shares one clock value).
+ * step is not racing this pass — and NOT permanently refused. Refused shapes are
+ * excluded here so they can never take a bounded-batch slot ahead of healthy
+ * work: a handoff whose landed effects carry `skip` belongs to the successor
+ * outbox, and a launch row in `launched` (unknown paid state), `provisioned` or
+ * `abandoned` never failed. A settlement whose attempt has NO launch row stays
+ * eligible — it replays from the handoff's durable effects. The route re-checks
+ * the same refusals before it writes, so a launch that changes between this
+ * selection and that read is still refused without a stamp.
+ *
+ * Bounded retry discipline (I-000709): rows the pass already attempted and could
+ * not settle sort BEHIND rows not yet attempted (then by their last attempt
+ * stamp, oldest first), so a handful of permanently faulting settlements cannot
+ * consume the whole batch before newer work is reached — and none of them is
+ * ever skipped: once every open row has been attempted, they take their turns
+ * again oldest-stamp first. `delivery_key` breaks ties deterministically (every
+ * stamp of one pass shares one clock value).
  */
 export async function listIncompleteSettlements(
   db: D1Like,
@@ -1298,10 +1306,15 @@ export async function listIncompleteSettlements(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
-         FROM review_attempt_handoffs
-        WHERE settled_ms IS NULL AND settling_ms IS NOT NULL AND settling_ms <= ?
-        ORDER BY (settle_attempt_ms IS NOT NULL), COALESCE(settle_attempt_ms, settling_ms), delivery_key
+      `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms, h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
+         FROM review_attempt_handoffs h
+         LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
+        WHERE h.settled_ms IS NULL AND h.settling_ms IS NOT NULL AND h.settling_ms <= ?
+          AND (l.attempt_id IS NULL OR l.state IN ('failed', 'persisted'))
+          AND NOT EXISTS (
+            SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]')) WHERE value = 'skip'
+          )
+        ORDER BY (h.settle_attempt_ms IS NOT NULL), COALESCE(h.settle_attempt_ms, h.settling_ms), h.delivery_key
         LIMIT ?`,
     )
     .bind(input.settlingBeforeMs, input.limit)

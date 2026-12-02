@@ -608,15 +608,9 @@ describe("claim 2 — the mark proves completion, not entry", () => {
       expect(row).toEqual({ settled_ms: null, settle_attempt_ms: null, settlement_dead_letter: null });
     }
 
-    // note: Refused rows stay eligible and unnamed — their existing owners remain
-    // responsible; only an accepted attempt spends a fairness stamp.
-    const selected = await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT });
-    expect(selected.map((row) => row.attemptId).sort()).toEqual([
-      "attempt-abandoned",
-      "attempt-provisioned",
-      "attempt-skip",
-      "attempt-unknown",
-    ]);
+    // note: The selector excludes every refused shape, so none can take a bounded
+    // batch slot; the route's pre-stamp refusals remain the race-time defence.
+    expect(await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT })).toEqual([]);
   });
 
   test("no mark completes over an open Check; the pass finishes it once the Check is terminal", async () => {
@@ -900,6 +894,113 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(await listIncompleteSettlements(db, { settlingBeforeMs: NOW + 60_000, limit: ROUTE_RECOVERY_LIMIT })).toEqual(
       [],
     );
+  });
+
+  test("a full batch of older refused rows cannot starve a healthy settlement", async () => {
+    const db = await createSeededTestD1();
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    const refusedIds: string[] = [];
+    // note: ROUTE_RECOVERY_LIMIT refused rows, older than the healthy one: a naive
+    // oldest-first batch would take every slot before reaching it. Alternating the two
+    // excluded shapes exercises both selector predicates.
+    for (let index = 0; index < ROUTE_RECOVERY_LIMIT; index++) {
+      const attemptId = `attempt-refused-${index}`;
+      refusedIds.push(attemptId);
+      await seedIncomplete(db, attemptId, makePayload({ head_sha: `r${index}`.padEnd(40, "f") }), null);
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settling_ms = ? WHERE attempt_id = ?")
+        .run(900 + index, attemptId);
+      if (index % 2 === 0) {
+        db.raw
+          .prepare(`UPDATE review_attempt_handoffs SET settled_effects = '["skip"]' WHERE attempt_id = ?`)
+          .run(attemptId);
+      } else {
+        db.raw
+          .prepare(
+            `INSERT INTO review_launches (attempt_id, state, claimed_at_ms)
+             VALUES (?, 'provisioned', 890)`,
+          )
+          .run(attemptId);
+      }
+    }
+    await seedIncomplete(db, FRESH, makePayload({ head_sha: "h".repeat(40) }), null);
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    // note: The healthy settlement takes the first pass; no refused row was selected,
+    // stamped, dead-lettered or written.
+    expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
+    expect(failureRows(db)).toHaveLength(1);
+    for (const attemptId of refusedIds) {
+      expect(settlementRow(db, attemptId)).toMatchObject({
+        settled_ms: null,
+        settle_attempt_ms: null,
+        settlement_dead_letter: null,
+      });
+    }
+  });
+
+  /** The launch row a concurrent delivery writes between selection and the route's read. */
+  function launchAppearsAfterSelection(
+    db: TestD1,
+    attemptId: string,
+    state: "launched" | "provisioned" | "abandoned",
+  ): D1Like {
+    const row = {
+      state,
+      claimed_at_ms: 890,
+      launched_at_ms: state === "provisioned" ? null : 895,
+      persisted_at_ms: null,
+      failed_at_ms: null,
+      abandoned_at_ms: state === "abandoned" ? 895 : null,
+      result_json: null,
+      result_outcome: null,
+      check_owed_ms: null,
+    };
+    return {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        if (!sql.includes("FROM review_launches") || !sql.includes("WHERE attempt_id = ?")) return statement;
+        return {
+          bind: (...values: unknown[]) => {
+            if (String(values[0]) !== attemptId) return statement.bind(...values);
+            const racing: D1StatementLike = {
+              bind: () => racing,
+              first: async <T = Record<string, unknown>>() => row as T,
+              all: async () => ({ results: [] }),
+              run: async () => ({ results: [], meta: { changes: 0, last_row_id: 0 } }),
+            };
+            return racing;
+          },
+          first: statement.first.bind(statement),
+          all: statement.all.bind(statement),
+          run: statement.run.bind(statement),
+        } as D1StatementLike;
+      },
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as D1Like;
+  }
+
+  test("a launch that changes state after selection is refused without the fairness stamp", async () => {
+    const db = await createSeededTestD1();
+    // note: The row is launch-less when the selector runs, so it IS selected; the
+    // launch then appears (a concurrent delivery provisioned it) before the route's
+    // defensive read. That refusal must not spend the stamp.
+    await seedIncomplete(db, FRESH, makePayload(), null);
+    const env = await h.makeEnv({ DB: launchAppearsAfterSelection(db, FRESH, "provisioned") as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    expect(failureRows(db)).toHaveLength(0);
+    expect(h.kvPuts).toHaveLength(0);
+    expect(settlementRow(db, FRESH)).toMatchObject({
+      settled_ms: null,
+      settle_attempt_ms: null,
+      settlement_dead_letter: null,
+    });
   });
 });
 
