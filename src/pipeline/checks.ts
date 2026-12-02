@@ -14,6 +14,7 @@ import {
   readInheritedReview,
   readPublicationProof,
   readPublishedReview,
+  reclaimExpiredCheckForSettlement,
   recordCheckObservation,
   releaseAttachedCheck,
   releaseCheckClaim,
@@ -1446,6 +1447,37 @@ export type CheckLifecycle = {
     latch?: CheckBeginLatch;
     botId?: string;
   }): Promise<CheckLifecycleHandle | null>;
+  /**
+   * The post-deadline claim (spec §7.9): the execution lease is capped at the
+   * attempt's frozen deadline, so after that instant the settlement exchanges
+   * its OWN spent claim for the settlement lease — or, when the stop came
+   * before any claim, takes the row this delivery attached. Never assigns
+   * `execution_deadline_ms`; `null` means no settlement authority was available
+   * and the row stays with the recovery lane.
+   */
+  beginForSettlement(input: {
+    scope: Scope;
+    githubAppId: number;
+    headSha: string;
+    triggeredBy: string;
+    action: string;
+    rerunCheckRunId?: number;
+    owned?: { attemptId: string; lease: Lease };
+    attachDeliveryId?: string;
+    botId?: string;
+  }): Promise<CheckLifecycleHandle | null>;
+  /**
+   * Close a settlement-claimed Check without a live send: the claim exists only
+   * because the attempt's frozen deadline has already spent its execution
+   * lease, so the conclusion is frozen under the settlement lease and the lease
+   * given straight back. A frozen intent needs no due time, and the recovery
+   * lane — whose send authority outlives the deadline — delivers that wording.
+   */
+  freezeForRecovery(input: {
+    handle: CheckLifecycleHandle;
+    outcome: CheckTerminalOutcome;
+    budgetExhaustion?: BudgetExhaustedOutcome;
+  }): Promise<boolean>;
   terminalize(input: {
     handle: CheckLifecycleHandle;
     publicationId: string | null;
@@ -1830,6 +1862,67 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         lease: claim.lease,
         executorBotId,
       };
+    },
+
+    async beginForSettlement(input) {
+      const adapter = deps.getAdapter(input.scope);
+      if (adapter === null) return null;
+      const nowMs = deps.nowMs();
+      const holder = `settlement:${crypto.randomUUID()}`;
+      let attempt: CheckAttempt | null = null;
+      let lease: Lease | null = null;
+      if (input.owned === undefined) {
+        const claimed = await claimAttachedCheckForSettlement(deps.db, {
+          scope: input.scope,
+          headSha: input.headSha,
+          triggeredBy: input.triggeredBy,
+          action: input.action,
+          rerunCheckRunId: input.rerunCheckRunId,
+          attachDeliveryId: input.attachDeliveryId,
+          holder,
+          nowMs,
+        });
+        if (claimed !== null) {
+          attempt = claimed.attempt;
+          lease = claimed.lease;
+        }
+      } else {
+        lease = await reclaimExpiredCheckForSettlement(deps.db, {
+          attemptId: input.owned.attemptId,
+          lease: input.owned.lease,
+          holder,
+          nowMs,
+        });
+        if (lease !== null) attempt = await getCheckAttempt(deps.db, input.owned.attemptId);
+      }
+      if (attempt === null || lease === null) return null;
+      return {
+        attemptId: attempt.identity.attemptId,
+        scope: attempt.identity.scope,
+        githubAppId: attempt.identity.githubAppId,
+        headSha: attempt.identity.headSha,
+        lease,
+        executorBotId: attempt.executorBotId,
+      };
+    },
+
+    async freezeForRecovery(input) {
+      const conclusion = decideConclusion({
+        proof: null,
+        outcome: input.outcome,
+        gate: null,
+        review: null,
+        headSha: input.handle.headSha,
+        executor: null,
+        ...(input.budgetExhaustion === undefined ? {} : { budgetExhaustion: input.budgetExhaustion }),
+      });
+      const fence = fenceFor(input.handle.lease);
+      if (
+        !(await setCheckDesired(deps.db, input.handle.attemptId, fence.lease, conclusion, null, fence.nowMs))
+      ) {
+        return false;
+      }
+      return releaseCheckClaim(deps.db, input.handle.attemptId, input.handle.lease, deps.nowMs());
     },
 
     async markInProgress(input) {

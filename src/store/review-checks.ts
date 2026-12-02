@@ -969,6 +969,55 @@ export async function claimAttachedCheckForSettlement(
 }
 
 /**
+ * Exchange this attempt's OWN spent claim for a settlement lease (spec §7.9).
+ * The claim writes `lease_until_ms = execution_deadline_ms`, so the instant
+ * that deadline passes the row is still exactly this attempt's but every fenced
+ * write is refused — the lease triple is the proof, and it has to be taken back
+ * with a fresh window before a typed stop can freeze and deliver its Check.
+ *
+ * The fence is that same triple: any other writer's touch (holder, epoch or
+ * lease) loses the claim. Only an EXPIRED, still-`in_progress` known-run claim
+ * is taken — a live lease needs no exchange, and a frozen intent belongs to
+ * whoever wrote it. `execution_deadline_ms` is never assigned: the settlement
+ * lease is the whole post-deadline write authority.
+ */
+export async function reclaimExpiredCheckForSettlement(
+  db: D1Like,
+  input: { attemptId: string; lease: Lease; holder: string; nowMs: number },
+): Promise<Lease | null> {
+  if (input.holder.length === 0) {
+    throw new Error("review-checks: settlement requires a nonblank holder identity");
+  }
+  const claimed = await db
+    .prepare(
+      `UPDATE review_checks
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ? AND lease_until_ms = ?
+          AND lease_until_ms <= ? AND ${NONTERMINAL_WHERE}
+          AND desired = 'in_progress'
+          AND create_state = 'known' AND check_run_id IS NOT NULL`,
+    )
+    .bind(
+      input.holder,
+      input.nowMs + CHECK_LEASE_MS,
+      input.nowMs,
+      input.attemptId,
+      input.lease.holder,
+      input.lease.epoch,
+      input.lease.untilMs,
+      input.nowMs,
+    )
+    .run();
+  if (claimed.meta.changes !== 1) return null;
+  const row = await db
+    .prepare(`SELECT holder, lease_epoch, lease_until_ms FROM review_checks WHERE id = ?`)
+    .bind(input.attemptId)
+    .first<Pick<ReviewCheckRow, "holder" | "lease_epoch" | "lease_until_ms">>();
+  if (row === null || row.holder !== input.holder || row.lease_until_ms === null) return null;
+  return { holder: input.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms };
+}
+
+/**
  * Release a recovery claim WITHOUT spending an attempt (spec §7.11.2 step 5:
  * a budget deferral "does not spend an attempt"; the same applies to a paused
  * App's not-sent row, which must stay due rather than be charged). Everything

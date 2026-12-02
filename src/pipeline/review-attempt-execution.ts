@@ -546,6 +546,22 @@ export type CheckLifecycleHooks = {
     latch?: CheckBeginLatch;
     botId?: string;
   }): Promise<CheckHandle | null>;
+  beginForSettlement?(input: {
+    scope: Scope;
+    githubAppId: number;
+    headSha: string;
+    triggeredBy: string;
+    action: string;
+    rerunCheckRunId?: number;
+    owned?: { attemptId: string; lease: Lease };
+    attachDeliveryId?: string;
+    botId?: string;
+  }): Promise<CheckHandle | null>;
+  freezeForRecovery?(input: {
+    handle: CheckHandle;
+    outcome: CheckTerminalOutcome;
+    budgetExhaustion?: BudgetExhaustedOutcome;
+  }): Promise<boolean>;
   markInProgress?(input: {
     handle: CheckHandle;
     summary: string;
@@ -1866,6 +1882,13 @@ export type CheckSettlement = {
     headSha: string,
     expect?: AttemptIdentity,
   ): Promise<CheckHandle | null>;
+  /**
+   * Take the settlement lease a spent execution window leaves behind: this
+   * attempt's own claim (its lease IS the frozen deadline) or, before any
+   * claim, the row this delivery attached. `null` when the deadline is still
+   * open or nothing settlement-shaped is available.
+   */
+  beginForSettlement(scope: Scope, githubAppId: number, headSha: string): Promise<CheckHandle | null>;
   abandon(
     handle: CheckHandle,
     reason: string,
@@ -2019,6 +2042,10 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   const sandboxId = attemptSandboxId(attemptId);
   const baseLog = (): ConsumerLogFields => toBaseFields(payload);
   const roundLog = (): ConsumerLogFields => settlement.fields ?? baseLog();
+  // True once the handle came from the post-deadline settlement claim: that
+  // lease may freeze the intent, but only the recovery lane may send after the
+  // attempt's deadline.
+  let settlementClaimed = false;
   const abandonCheck = (
     handle: CheckHandle,
     reason: string,
@@ -2197,6 +2224,54 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   ): Promise<void> => {
     if (deps.checks === undefined || settlement.handle === null || settlement.terminalized) return;
     settlement.terminalized = true;
+    if (settlementClaimed) {
+      // The settlement lease was minted after the attempt's own deadline: it
+      // freezes the conclusion and hands the send to the recovery lane, whose
+      // lease is the one that outlives that instant.
+      const handle = settlement.handle;
+      const freeze = deps.checks.freezeForRecovery;
+      const startedMs = Date.now();
+      if (freeze !== undefined) {
+        const budgets = checkBudgets ?? {
+          terminalizeMs: CHECK_TERMINALIZE_DEFAULT,
+          updateMs: CHECK_UPDATE_DEFAULT,
+          degraded: false,
+        };
+        try {
+          const frozen = await withHookTimeout(
+            freeze({
+              handle,
+              outcome,
+              ...(budgetExhaustion === undefined ? {} : { budgetExhaustion }),
+            }),
+            false,
+            budgets.terminalizeMs,
+            () => {
+              deps.log.warn(
+                { ...baseLog(), sandbox_id: sandboxId, attempt_id: handle.attemptId },
+                "check settlement freeze exceeded its budget (the recovery lane still owns the row)",
+              );
+            },
+          );
+          if (!frozen) {
+            deps.log.warn(
+              { ...baseLog(), sandbox_id: sandboxId, attempt_id: handle.attemptId },
+              "check settlement freeze refused (the row keeps its owner and the recovery lane's own deadline path concludes it)",
+            );
+          }
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(
+            { ...baseLog(), sandbox_id: sandboxId, attempt_id: handle.attemptId },
+            `check settlement freeze failed (isolated; recovery still owns the row): ${detail}`,
+          );
+        }
+      }
+      await recordTerminalizeOutcome(deps.env.DB, handle.attemptId, "completed", Date.now() - startedMs).catch(
+        () => {},
+      );
+      return;
+    }
     await runTerminalize(settlement.handle, publicationId, outcome, inheritedHeadSha, budgetExhaustion, failureDetail);
   };
 
@@ -2283,6 +2358,43 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     }
     return handle;
   };
+  const beginForSettlementCheck = async (
+    scope: Scope,
+    githubAppId: number,
+    headSha: string,
+  ): Promise<CheckHandle | null> => {
+    const hook = deps.checks?.beginForSettlement;
+    // An open execution window still owns its claim; the settlement claim is
+    // for the instant the attempt's frozen deadline has already spent.
+    if (hook === undefined || deadlineMs > Date.now()) return null;
+    const owned = settlement.handle;
+    try {
+      const handle = await withHookTimeout(
+        hook({
+          scope,
+          githubAppId,
+          headSha,
+          triggeredBy: payload.triggered_by,
+          action: payload.action,
+          rerunCheckRunId: payload.rerun_check_run_id,
+          ...(owned === null ? {} : { owned: { attemptId: owned.attemptId, lease: owned.lease } }),
+          ...(payload.attachDeliveryId === undefined ? {} : { attachDeliveryId: payload.attachDeliveryId }),
+          botId: payload.botRef.botId,
+        }),
+        null,
+        CHECK_HOOK_TIMEOUT_MS,
+      );
+      if (handle !== null) {
+        settlement.handle = handle;
+        settlementClaimed = true;
+      }
+      return handle;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(roundLog(), `check settlement claim failed (isolated): ${detail}`);
+      return null;
+    }
+  };
   const settlement: CheckSettlement = {
     handle: null,
     claimAttempted: false,
@@ -2290,6 +2402,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     promotionAbandoned: null,
     terminalized: false,
     begin: beginCheck,
+    beginForSettlement: beginForSettlementCheck,
     abandon: abandonCheck,
     terminalize: terminalizeCheck,
   };
@@ -5075,13 +5188,20 @@ export async function settleAttemptFailure(
     if (
       deps.checks !== undefined &&
       check !== undefined &&
-      check.handle === null &&
-      !check.claimAttempted &&
       lifecycleScope !== undefined &&
       headSha !== null
     ) {
-      check.claimAttempted = true;
-      await check.begin(lifecycleScope, githubAppId, headSha);
+      if (check.handle === null && !check.claimAttempted) {
+        check.claimAttempted = true;
+        await check.begin(lifecycleScope, githubAppId, headSha);
+      }
+      // The claim's lease IS the attempt's frozen deadline, so a stop past that
+      // instant leaves a Check this invocation can no longer write: exchange
+      // the dead claim for the settlement lease (or, when the stop came before
+      // any claim, take the row this delivery attached).
+      if (check.handle === null || check.handle.lease.untilMs <= Date.now()) {
+        await check.beginForSettlement(lifecycleScope, githubAppId, headSha);
+      }
     }
     // The typed stop is persisted before the failure row and the Check's live
     // conclusion: recovery reads it through the frozen pair, so a failed write
