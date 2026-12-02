@@ -239,7 +239,7 @@ assumed away, and three owners cover it in order — each named, none implied:
    instance the platform failed. It selects handoffs whose `settling_ms` is set
    and `settled_ms` is still NULL (quiet for `HANDOFF_RECOVERY_AFTER_MS` = 5
    minutes, at most `ROUTE_RECOVERY_LIMIT` = 25 rows per pass), under five
-   rules — [decision record](../../../../.agents/adr/implemented/architecture/2026-12-02-settlement-replayer-contract.md):
+   rules — [decision record (proposed)](../../../.agents/adr/proposed/architecture/2026-12-02-settlement-replayer-contract.md):
    - **the effect allowlist.** The pass produces exactly `failure-row` (the
      guarded settlement record insert, `settlementRecordInsertStatement`),
      `recheck-row` and `recheck-attribution` (`ensureRecheckAccounting`), and
@@ -264,16 +264,20 @@ assumed away, and three owners cover it in order — each named, none implied:
      (`reconcileReviewChecks`) closes that row at its lease, and the next pass
      records the conclusion — **no mark completes over an open Check**, and
      none over a locally abandoned one.
-   - **the dead letter.** A settlement whose only missing effect can never land
-     leaves the lane by name: `review_attempt_handoffs.settlement_dead_letter`
-     (`TEXT NULL`, CHECK-constrained to `'check-local-abandoned'` or
-     `'claim-stamp-unowned'`, and to NULL whenever `settled_ms` is set) is
-     written together with `settling_ms = NULL`; `settled_effects` keeps what
-     landed, the row is no longer selected, and `settled_ms` stays NULL — the
-     report counts it under `unsettled`. Two reasons exist: the only missing
-     effect is a `local-abandoned` Check, or it is `claim-stamp` and this pass
-     does not own the record. A settlement with a `remote-observed` or `absent`
-     Check, or with any other missing effect, is never dead-lettered.
+   - **the dead letter.** `deadLetterSettlement` leaves the lane by name only
+     on an exact missing-set match: the missing set is exactly `["check"]` and
+     the Check proof is `local-abandoned`, or it is exactly `["claim-stamp"]`
+     and this pass does not own the record. It writes
+     `review_attempt_handoffs.settlement_dead_letter` (`TEXT NULL`,
+     CHECK-constrained to `'check-local-abandoned'` or `'claim-stamp-unowned'`,
+     and to NULL whenever `settled_ms` is set) together with `settling_ms =
+     NULL`; `settled_effects` keeps what landed, the row is no longer selected,
+     and `settled_ms` stays NULL — the report counts it under `unsettled`. A
+     missing `check` whose proof is `absent`, any multi-effect missing set and
+     any other missing effect are never dead-lettered; that row stays selected.
+     `check-local-abandoned` has no authorized revival in this contract:
+     `reopenTerminalCorrection` reopens only `remote-unconfirmed`, never
+     `local-error`, so such a handoff stays dead-lettered until an owner acts.
    - **launch-less replay.** A selected settlement whose attempt has no
      `review_launches` row replays from the handoff's `settled_effects` (what
      landed) and the attempt-keyed `review_failures` row (whether the failure is
@@ -289,9 +293,22 @@ assumed away, and three owners cover it in order — each named, none implied:
    the mark only when the UNION of every execution's effects covers the
    settlement's obligation (row, the Check when the attempt had one, the stamp
    when the delivery names a commit).
-   The cadence is the sweep's, so an abandoned settlement is finished within one
-   sweep interval plus the 5-minute quiet window, and one Check lease for the
-   conclusion — not instantly, and not never.
+   **What is guaranteed, and what is not.** A selected row that reaches an
+   effect plan and matches a dead-letter arm leaves the selection set on that
+   pass — through `settled_ms` or a named dead letter — and is never selected
+   again. A row the pass refuses (`launched`, `provisioned` or `abandoned`, or
+   landed `skip`), or whose missing `check` has an `absent` proof, stays
+   selected and may be selected on every later pass; this pass is not what
+   moves it. Their owners are elsewhere: a `skip` is owed to the successor
+   outbox; a `launched` row (`paid-unknown`) and a `provisioned` or
+   `abandoned` row (`never-paid`, `owned-by-cleanup`) belong to the launch
+   row's retention and cleanup owner; an `absent` Check belongs to the check
+   reconciler. Each pass stamps such a row's `settle_attempt_ms`, so it yields
+   to rows not yet attempted and does not block them. The cadence is the
+   sweep's, so a row that can be finished is finished within one sweep
+   interval plus the 5-minute quiet window, and one Check lease for the
+   conclusion — not instantly, and not never; a refused row has no completion
+   bound from this pass.
 
 **The settlement record is one guarded insert.** A settlement record is the row
 keyed by the ATTEMPT itself, or — for a build before that key — a row carrying the
