@@ -2009,7 +2009,14 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         return false;
       }
       const observedFence = fenceFor(claimed.lease);
-      return recordCheckObservation(deps.db, identity.attemptId, observedFence.lease, completed.remote, observedFence.nowMs);
+      return recordCheckObservation(
+        deps.db,
+        identity.attemptId,
+        observedFence.lease,
+        completed.remote,
+        observedFence.nowMs,
+        { endLease: true },
+      );
     },
 
     async markQueuedBehindInflight(input) {
@@ -2134,6 +2141,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         const observedFence = fenceFor(handle.lease);
         await recordCheckObservation(deps.db, attemptId, observedFence.lease, completed.remote, observedFence.nowMs, {
           conclusionUnproven: proof === null,
+          endLease: true,
         });
         return;
       }
