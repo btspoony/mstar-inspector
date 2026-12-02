@@ -239,7 +239,7 @@ assumed away, and three owners cover it in order — each named, none implied:
    instance the platform failed. It selects handoffs whose `settling_ms` is set
    and `settled_ms` is still NULL (quiet for `HANDOFF_RECOVERY_AFTER_MS` = 5
    minutes, at most `ROUTE_RECOVERY_LIMIT` = 25 rows per pass), under six
-   rules — [decision record (proposed)](../../../.agents/adr/proposed/architecture/2026-12-02-settlement-replayer-contract.md):
+   rules — [decision record](../../../.agents/adr/implemented/architecture/2026-12-02-settlement-replayer-contract.md):
    - **the effect allowlist.** The pass produces exactly `failure-row` (the
      guarded settlement record insert, `settlementRecordInsertStatement`),
      `recheck-row` and `recheck-attribution` (`ensureRecheckAccounting`), and
@@ -289,10 +289,13 @@ assumed away, and three owners cover it in order — each named, none implied:
      (`review_checks.lease_until_ms = now + CHECK_LEASE_MS`, which lets this
      holder write). `execution_deadline_ms` is never assigned by a settlement
      claim.
-   - **liveness scope.** Fair ordering is the queue's only guarantee: each pass
-     stamps a selected row's `settle_attempt_ms`, so an already-attempted row
-     yields to rows not yet attempted, and fresh work is never starved behind
-     it. A terminal disposition is guaranteed only when a selected row reaches
+   - **liveness scope.** Fair ordering is the queue's only guarantee: a pass
+     stamps `settle_attempt_ms` only on the attempt it ACCEPTS, so an
+     already-attempted row yields to rows not yet attempted, and fresh work is
+     never starved behind it. A refused row (a landed `skip`, a `launched`,
+     `provisioned` or `abandoned` launch) is never stamped and the selector
+     excludes its shape, so it can neither reorder the queue nor take a batch
+     slot. A terminal disposition is guaranteed only when a selected row reaches
      an effect plan and matches one of the two exact dead-letter arms; it then
      leaves the selection set on that pass and is never selected again.
      Refused rows (`launched`, `provisioned` or `abandoned`, or landed `skip`),

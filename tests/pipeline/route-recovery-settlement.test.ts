@@ -668,7 +668,9 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     expect(JSON.parse(settlementOf(db, key).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
     expect(settlementOf(db, key).settled_ms).toBeNull();
 
-    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(Date.now(), claimed.attempt.identity.attemptId);
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'done', observed = desired WHERE id = ?")
+      .run(Date.now(), claimed.attempt.identity.attemptId);
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 1_000 + 10 * 60_000);
     expect(JSON.parse(settlementOf(db, key).settled_effects!)).toEqual(["check", "claim-stamp", "failure-row"]);
     expect(settlementOf(db, key).settled_ms).toEqual(expect.any(Number));
@@ -676,6 +678,161 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     const rows = failureRows(db).length;
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 1_000 + 15 * 60_000);
     expect(failureRows(db)).toHaveLength(rows);
+  });
+
+  /** Claims a Check and returns the attempt identity the handoff/launch carry. */
+  async function claimForCheck(
+    db: TestD1,
+    payload: ReviewJobPayload,
+    holder: string,
+  ): Promise<{ attemptId: string; checkKey: string; generation: number }> {
+    const scope: Scope = {
+      appId: TEST_APP_ID,
+      installationId: 123,
+      owner: TEST_OWNER,
+      repo: TEST_REPO,
+      prNumber: TEST_PR_NUMBER,
+    };
+    const claimed = await claimAttempt(db as never, {
+      scope,
+      githubAppId: 424242,
+      headSha: payload.head_sha!,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder,
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 600_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`the test could not create the Check: ${claimed.kind}`);
+    // Raw bun:sqlite read of a column the fixture just wrote.
+    const checkRow = db.raw
+      .query("SELECT attempt_key FROM review_checks WHERE id = ?")
+      .get(claimed.attempt.identity.attemptId) as { attempt_key: string } | null;
+    if (checkRow === null) throw new Error("the test's Check row disappeared");
+    return {
+      attemptId: claimed.attempt.identity.attemptId,
+      checkKey: checkRow.attempt_key,
+      generation: claimed.attempt.identity.generation,
+    };
+  }
+
+  /** The settlement a dead host started, over an attempt whose launch froze a Check pair. */
+  async function startSettlementOverCheck(
+    db: TestD1,
+    payload: ReviewJobPayload,
+    attempt: { attemptId: string; checkKey: string; generation: number },
+  ): Promise<string> {
+    const key = deliveryKeyOf(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: key,
+      attemptId: attempt.attemptId,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: Date.now() + 600_000,
+    });
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = ? WHERE delivery_key = ?").run(1_000, key);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome)
+         VALUES (?, ?, ?, 'failed', ?, ?, ?, 'failed')`,
+      )
+      .run(attempt.attemptId, attempt.checkKey, attempt.generation, 900, 950, 990);
+    return key;
+  }
+
+  test("a locally abandoned Check never completes the mark and dead-letters the settlement", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attempt = await claimForCheck(db, payload, "consumer:attempt-local-abandoned");
+    const key = await startSettlementOverCheck(db, payload, attempt);
+    // note: `markCheckLocalError` / `parkCheckCorrection` set `terminal_ms` with
+    // 'local-error': the row is parked, never concluded remotely.
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'local-error' WHERE id = ?")
+      .run(Date.now(), attempt.attemptId);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    const now = 1_000 + 5 * 60_000 + 1;
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
+
+    expect(failureRows(db)).toHaveLength(1);
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE delivery_key = ?`,
+      )
+      .get(key) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["claim-stamp","failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "check-local-abandoned",
+    });
+    // note: The named row left the selection set; no later pass spends a slot on it.
+    expect(await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT })).toEqual([]);
+  });
+
+  /**
+   * The Check reopens between the plan's read of the attempt's frozen pair and
+   * the settlement UPDATE. Only a write that re-evaluates the proof itself
+   * refuses to certify a conclusion the plan could still have believed.
+   */
+  function checkReopensAfterThePlanRead(db: TestD1): D1Like {
+    let reopened = false;
+    const reopen = (): void => {
+      if (reopened) return;
+      reopened = true;
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_ms = NULL, recovery_state = 'pending' WHERE attempt_key IS NOT NULL")
+        .run();
+    };
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => {
+        const row = await statement.first<T>();
+        if (sql.includes("SELECT attempt_key, attempt_generation FROM review_launches")) reopen();
+        return row;
+      },
+      all: async <T = Record<string, unknown>>() => {
+        const rows = await statement.all<T>();
+        if (sql.includes("SELECT attempt_key, attempt_generation FROM review_launches")) reopen();
+        return rows;
+      },
+      run: () => statement.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a Check reopened between plan and write is not certified", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attempt = await claimForCheck(db, payload, "consumer:attempt-reopened-check");
+    const key = await startSettlementOverCheck(db, payload, attempt);
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'done', observed = desired WHERE id = ?")
+      .run(Date.now(), attempt.attemptId);
+    const env = await h.makeEnv({ DB: checkReopensAfterThePlanRead(db) as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 1_000 + 5 * 60_000 + 1);
+
+    // note: The plan read saw a remotely observed Check; the write ran after it
+    // reopened. Certification comes from the write, so nothing is certified.
+    expect(JSON.parse(settlementOf(db, key).settled_effects!)).not.toContain("check");
+    expect(settlementOf(db, key).settled_ms).toBeNull();
   });
 
   test("one transient error inside the settlement is retried and completes", async () => {

@@ -560,21 +560,50 @@ export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string)
 }
 
 /**
- * Whether this attempt's Check is still open. The pair is the one the attempt
- * froze on its launch row; a row with no frozen key has no Check to conclude.
+ * What the attempt's own Check proves: only a remotely observed conclusion may
+ * land `check`. `terminal_ms` alone is not proof — `markCheckLocalError` and
+ * `parkCheckCorrection` also set it, with `recovery_state = 'local-error'`.
  */
-export async function attemptCheckIsOpen(db: D1Like, attemptId: string): Promise<boolean> {
+export type CheckProof = "remote-observed" | "local-abandoned" | "absent";
+
+/**
+ * The Check conclusion as an EXISTS over the row being settled: the attempt's
+ * frozen `(attempt_key, generation)` pair, terminal only when a remote
+ * observation recorded it. Unioned into BOTH halves of `settlementStatement`,
+ * so the proof is evaluated at write time against the row's own `attempt_id`
+ * and no read-then-write window remains.
+ */
+const CHECK_REMOTE_OBSERVED_SQL = `EXISTS (
+  SELECT 1 FROM review_launches l
+    JOIN review_checks c
+      ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
+   WHERE l.attempt_id = review_attempt_handoffs.attempt_id
+     AND c.terminal_ms IS NOT NULL
+     AND c.recovery_state IN ('done','remote-unconfirmed')
+)`;
+
+/**
+ * Classify the attempt's Check from its frozen pair. A conclusion this process
+ * did not observe remotely (a local error, a state no writer produces with
+ * `terminal_ms`) is never `remote-observed`.
+ */
+export async function readAttemptCheckProof(db: D1Like, attemptId: string): Promise<CheckProof> {
   const row = await db
     .prepare(
-      `SELECT 1 AS open FROM review_launches l
+      `SELECT CASE
+                WHEN c.terminal_ms IS NULL THEN 'absent'
+                WHEN c.recovery_state IN ('done','remote-unconfirmed') THEN 'remote-observed'
+                WHEN c.recovery_state = 'local-error' THEN 'local-abandoned'
+                ELSE 'absent'
+              END AS proof
+         FROM review_launches l
          JOIN review_checks c
            ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
-        WHERE l.attempt_id = ? AND c.terminal_ms IS NULL
-        LIMIT 1`,
+        WHERE l.attempt_id = ?`,
     )
     .bind(attemptId)
-    .first<{ open: number }>();
-  return row !== null;
+    .first<{ proof: CheckProof }>();
+  return row === null ? "absent" : row.proof;
 }
 
 /**
@@ -993,9 +1022,6 @@ async function settlementPlan(
   if (handoff === null) return null;
   const landed = new Set<SettlementEffect>([...(handoff.settledEffects ?? []), ...input.landed]);
   const checkInvolved = (await readAttemptCheckKey(db, input.attemptId)) !== null;
-  const checkOpen = checkInvolved ? await attemptCheckIsOpen(db, input.attemptId) : false;
-  if (checkOpen) landed.delete("check");
-  else if (checkInvolved) landed.add("check");
 
   let required: SettlementEffect[];
   if (landed.has("skip")) {
@@ -1153,21 +1179,27 @@ UPDATE review_attempt_handoffs
 
 /**
  * Leave the incomplete lane BY NAME: the settlement owes exactly one effect no
- * replay is allowed to write — the head-wide claim stamp when this pass did not
- * create the record itself (`owned === false`, because KV has no compare-and-set
- * and a repair could overwrite a fresh delivery's claim — see
- * `stampOwedSettlementClaim`'s residual).
+ * replay is allowed to write. Two arms exist, each an exact missing-set match
+ * (contract: `docs/specs/architecture/review-budget.md` § What replays an
+ * incomplete settlement):
  *
- * The arm is an exact missing-set match; any other missing effect keeps the row
- * selected for its existing owner. Clearing the settlement-start marker is the
- * disposition: `listIncompleteSettlements` stops selecting the row, which would
- * otherwise take a bounded batch slot on every pass for an effect it can never
- * land and starve fresh work. `settled_ms` stays NULL on purpose — this pass did
- * NOT settle the attempt and must not certify the missing effect.
+ * - `missing == ["check"]` and the Check proof is `local-abandoned`: the row was
+ *   parked by a local error, not concluded remotely, and `reopenTerminalCorrection`
+ *   only revives `remote-unconfirmed` — no later pass can land it.
+ * - `missing == ["claim-stamp"]` and this pass does not own the record
+ *   (`owned === false`): KV has no compare-and-set and a repair could overwrite a
+ *   fresh delivery's claim (see `stampOwedSettlementClaim`'s residual).
+ *
+ * Any other missing effect keeps the row selected for its existing owner, and a
+ * missing `check` whose proof is `absent` is still owed to the check reconciler.
+ * Clearing the settlement-start marker is the disposition:
+ * `listIncompleteSettlements` stops selecting the row, which would otherwise take
+ * a bounded batch slot on every pass for an effect it can never land and starve
+ * fresh work. `settled_ms` stays NULL on purpose — this pass did NOT settle the
+ * attempt and must not certify the missing effect.
  *
  * `null` means nothing was written: the handoff is settled (or already named),
- * no lane has closed, or the missing set is not exactly `["claim-stamp"]` for an
- * unowned pass.
+ * no lane has closed, or no arm matches.
  */
 export async function deadLetterSettlement(
   db: D1Like,
@@ -1177,14 +1209,29 @@ export async function deadLetterSettlement(
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
   const missing = plan.required.filter((effect) => !plan.landed.includes(effect));
-  if (input.owned || missing.length !== 1 || missing[0] !== "claim-stamp") return null;
+  if (missing.length !== 1) return null;
+  let reason: SettlementDeadLetter;
+  if (missing[0] === "claim-stamp" && !input.owned) {
+    reason = "claim-stamp-unowned";
+  } else if (missing[0] === "check" && (await readAttemptCheckProof(db, input.attemptId)) === "local-abandoned") {
+    reason = "check-local-abandoned";
+  } else {
+    return null;
+  }
   const written = await db
     .prepare(DEAD_LETTER_SETTLEMENT_SQL)
-    .bind("claim-stamp-unowned", nowMs, input.attemptId)
+    .bind(reason, nowMs, input.attemptId)
     .run();
-  return written.meta.changes === 1 ? "claim-stamp-unowned" : null;
+  return written.meta.changes === 1 ? reason : null;
 }
 
+/**
+ * The settlement rule as ONE statement, so the Check proof is read by the write
+ * itself. `check` is never bound in `landed`: it is unioned in only where the
+ * row's own frozen Check is remotely observed, in the effects merge AND in the
+ * completeness check — an unserialized read cannot certify a conclusion, and a
+ * Check that reopens before this statement runs lands nothing.
+ */
 function settlementStatement(
   db: D1Like,
   whereSql: string,
@@ -1196,25 +1243,29 @@ function settlementStatement(
   return db
     .prepare(
       `UPDATE review_attempt_handoffs
-          SET settled_effects = (
-                SELECT json_group_array(value) FROM (
-                  SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
-                  UNION
-                  SELECT value FROM json_each(?)
-                )
-              ),
-              settled_ms = CASE
-                WHEN settled_ms IS NOT NULL THEN settled_ms
-                WHEN NOT EXISTS (
-                  SELECT 1 FROM json_each(?) req
-                   WHERE req.value NOT IN (
-                     SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
-                     UNION
-                     SELECT value FROM json_each(?)
-                   )
-                ) THEN ?
-                ELSE NULL
-              END
+         SET settled_effects = (
+               SELECT json_group_array(value) FROM (
+                 SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
+                 UNION
+                 SELECT value FROM json_each(?)
+                 UNION
+                 SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
+               )
+             ),
+             settled_ms = CASE
+               WHEN settled_ms IS NOT NULL THEN settled_ms
+               WHEN NOT EXISTS (
+                 SELECT 1 FROM json_each(?) req
+                  WHERE req.value NOT IN (
+                    SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
+                    UNION
+                    SELECT value FROM json_each(?)
+                    UNION
+                    SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
+                  )
+               ) THEN ?
+               ELSE NULL
+             END
         WHERE ${whereSql}`,
     )
     .bind(

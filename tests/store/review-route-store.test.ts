@@ -7,6 +7,7 @@ import {
   settlementRecordInsertStatement,
   LOST_REPLY_FALLBACK_ERROR,
   LOST_REPLY_FALLBACK_SHAPE,
+  readAttemptCheckProof,
   readAttemptHandoff,
   readKnownStop,
   readKnownStopForCheck,
@@ -600,5 +601,64 @@ describe("deadLetterSettlement", () => {
       settling_ms: 2_000,
       settlement_dead_letter: null,
     });
+  });
+});
+
+/**
+ * The Check proof the settlement's in-statement guard rests on: only a
+ * remotely observed conclusion may land `check`. `terminal_ms` alone is not
+ * proof — two local paths set it while the conclusion was never delivered.
+ */
+describe("Check proof", () => {
+  const ATTEMPT = "attempt-check-proof";
+  const KEY = "check-proof-key";
+
+  function seedFrozenPair(db: TestD1): void {
+    seedBot(db, BOT_ID, 424242);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome)
+         VALUES (?, ?, 1, 'failed', 900, 950, 990, 'failed')`,
+      )
+      .run(ATTEMPT, KEY);
+  }
+
+  function seedCheck(db: TestD1, label: string, terminalMs: number | null, recoveryState: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_checks
+           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+            triggered_by, action, attempt_key, generation, external_id, create_state,
+            execution_deadline_ms, desired, observed, recovery_state, attempts, terminal_ms,
+            created_ms, updated_ms)
+         VALUES (?, ?, 424242, 123, 'acme', 'widgets', 7, ?, 'proof', 'review', ?, 1, ?, 'not-sent',
+                 900_000, 'in_progress', 'unknown', ?, 0, ?, 1_000, 1_000)`,
+      )
+      .run(`check-${label}`, BOT_ID, "a".repeat(40), KEY, `ext-check-${label}`, recoveryState, terminalMs);
+  }
+
+  const cases = [
+    ["remote-observed", 2_000, "done"],
+    ["remote-observed", 2_000, "remote-unconfirmed"],
+    ["local-abandoned", 2_000, "local-error"],
+    ["absent", null, "pending"],
+    ["absent", null, "local-error"],
+  ] as const;
+
+  for (const [expected, terminalMs, recoveryState] of cases) {
+    test(`answers ${expected} for terminal_ms ${terminalMs ?? "NULL"} + ${recoveryState}`, async () => {
+      const db = createMigratedTestD1();
+      seedFrozenPair(db);
+      seedCheck(db, `${expected}-${recoveryState}-${String(terminalMs)}`, terminalMs, recoveryState);
+
+      expect(await readAttemptCheckProof(db, ATTEMPT)).toBe(expected);
+    });
+  }
+
+  test("answers absent when the attempt froze no pair", async () => {
+    const db = createMigratedTestD1();
+
+    expect(await readAttemptCheckProof(db, ATTEMPT)).toBe("absent");
   });
 });
