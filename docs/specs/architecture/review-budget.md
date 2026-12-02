@@ -327,10 +327,13 @@ assumed away, and three owners cover it in order — each named, none implied:
      faulting read or an unreadable marker answers the retryable non-2xx with
      nothing sent — never a fall-through that could send a duplicate. A
      supported version missing any identity field it needs to reconstruct the
-     delivery (`head_sha`, `attachDeliveryId`, `botRef.appId`) is unreadable
-     under that same rule, and a marker whose delivery scope (installation,
-     owner, repo, PR, `botRef.appId`, `targetId`) disagrees with the redelivery
-     is retried, not sent. A legacy bare marker uses the current request's key
+     delivery (`head_sha`, `attachDeliveryId`, `botRef.appId`, a positive
+     integer `rerun_check_run_id`) is unreadable under that same rule, and a
+     marker whose delivery scope (installation, owner, repo, PR,
+     `botRef.appId`, `targetId`, `rerun_check_run_id`) disagrees with the
+     redelivery is retried, not sent. The signed rerun id is what separates the
+     rerun's claim key from the ordinary head's, so a missing or a different id
+     must never be replayed against the ordinary key. A legacy bare marker uses the current request's key
      with the SAME success-only rule: only a successful read that finds no
      abandonment may skip, and a fault answers the retryable non-2xx so a
      manual redelivery can still recover it. A recovery replays the admitted

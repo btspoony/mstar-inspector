@@ -239,7 +239,12 @@ function admittedRerunPayload(raw: string): ReviewJobPayload | null {
     typeof botRef !== "object" ||
     botRef === null ||
     typeof botRef.appId !== "string" ||
-    botRef.appId === ""
+    botRef.appId === "" ||
+    // The claim key of a rerun is `rerunIdemKey`, not the head-wide key. A
+    // marker without the signed id would let admission read the ordinary
+    // head's `done` claim and silently drop the replacement (F-025).
+    !Number.isInteger(payload.rerun_check_run_id) ||
+    (payload.rerun_check_run_id as number) <= 0
   ) {
     return null;
   }
@@ -874,7 +879,10 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
           admitted.repo !== jobPayload.repo ||
           admitted.pr_number !== jobPayload.pr_number ||
           admitted.botRef.appId !== currentBot.appId ||
-          admitted.targetId !== jobPayload.targetId
+          admitted.targetId !== jobPayload.targetId ||
+          // A replay may reuse the stored id only when it IS this event's id;
+          // a mismatched id names another rerun's claim key (F-025).
+          admitted.rerun_check_run_id !== jobPayload.rerun_check_run_id
         ) {
           webhookWarn(
             "check_rerun_scope_mismatch",

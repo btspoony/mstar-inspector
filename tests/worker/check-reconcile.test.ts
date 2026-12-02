@@ -3944,6 +3944,129 @@ describe("a live zero-request terminalize refusal leaves the row due (QC wave 9 
   });
 });
 
+describe("a live zero-send skip or missing-adapter refusal leaves the row due (QC wave 10 F-025)", () => {
+  const MAX_ONE = "platform.reconcile.check.max_attempts";
+
+  async function attachedRun(db: TestD1): Promise<{ lease: Lease; id: string }> {
+    const { attempt, lease } = await claim(db, {
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+      attachDeliveryId: "skip-delivery",
+    });
+    const id = attempt.identity.attemptId;
+    await attachProvenRun(db, id, lease, T0 + 1);
+    db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)").run(MAX_ONE, "1", "now");
+    return { lease, id };
+  }
+
+  async function expectOneRecoverySend(db: TestD1): Promise<void> {
+    const sends: CheckConclusion[] = [];
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _checkRunId, conclusion) => {
+            sends.push(conclusion);
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    expect(sends).toHaveLength(1);
+  }
+
+  test("the skip completion refusal spends no attempt, and the reconciler sends exactly once", async () => {
+    const db = seededDb();
+    const { lease, id } = await attachedRun(db);
+    await releaseAttachedCheck(db, id, lease, T0, T0);
+    const base = createChecksAdapter({
+      db: db as never,
+      nowMs: () => T0,
+      getOctokit: async () => {
+        throw new Error("the skip adapter never reaches GitHub");
+      },
+    });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => T0,
+      getAdapter: () => ({
+        ...base,
+        completeCheck: async () => ({
+          kind: "unavailable",
+          reason: "no review-write Checks client for this App: token mint failed",
+          requests: 0,
+        }),
+      }),
+      getCheckGate: async () => ({ minScore: 0, passVerdicts: ["ship it"] }),
+    });
+
+    const settled = await lifecycle.settleSkipped({
+      scope: SCOPE,
+      headSha: SHA,
+      triggeredBy: "octocat",
+      action: "review",
+      attachDeliveryId: "skip-delivery",
+      reason: "already reviewed for this head",
+    });
+
+    expect(settled).toBe(false);
+    let row = await rawRow(db, id);
+    expect(row.attempts).toBe(0);
+    expect(row.last_error).toBeNull();
+    expect(row.next_attempt_ms).toBeNull();
+    expect(row.holder).toBeNull();
+    expect(row.terminal_ms).toBeNull();
+    expect(row.desired).toBe("neutral");
+    expect(await listCheckReconcileBatch(db, T0, 1, RECONCILE_DEFAULTS.checkSelectLimit)).toHaveLength(1);
+
+    await expectOneRecoverySend(db);
+    row = await rawRow(db, id);
+    expect(row.terminal_ms).not.toBeNull();
+    expect(row.observed).not.toBe("unknown");
+  });
+
+  test("the pre-send missing adapter spends no attempt, and the reconciler sends exactly once", async () => {
+    const db = seededDb();
+    const { lease, id } = await attachedRun(db);
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => T0,
+      getAdapter: () => null,
+      getCheckGate: async () => ({ minScore: 0, passVerdicts: ["ship it"] }),
+    });
+
+    await lifecycle.terminalize({
+      handle: { attemptId: id, scope: SCOPE, githubAppId: NUMERIC_APP, headSha: SHA, lease },
+      publicationId: null,
+      outcome: "skipped",
+    });
+
+    let row = await rawRow(db, id);
+    expect(row.attempts).toBe(0);
+    expect(row.last_error).toBeNull();
+    expect(row.holder).toBeNull();
+    expect(row.terminal_ms).toBeNull();
+    expect(row.desired).toBe("neutral");
+    expect(await listCheckReconcileBatch(db, T0, 1, RECONCILE_DEFAULTS.checkSelectLimit)).toHaveLength(1);
+
+    await expectOneRecoverySend(db);
+    row = await rawRow(db, id);
+    expect(row.terminal_ms).not.toBeNull();
+  });
+});
+
 describe("operator retry accepts a recorded in-progress observation (L2 fix 1 finding 5)", () => {
   test("an in_progress observation survives give-up and is reopened by retry with its identity intact", async () => {
     const db = seededDb();

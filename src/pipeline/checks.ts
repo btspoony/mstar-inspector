@@ -1977,7 +1977,14 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         updateBudgetMs: input.updateBudgetMs,
       });
       if (completed.kind !== "completed") {
-        await releaseForRecovery(identity.attemptId, claimed.lease, completed.reason, completed.requests > 0);
+        if (completed.requests === 0) {
+          // The skip lane's completion never dispatched, so it must not spend a
+          // recovery attempt (spec §7.11.2 step 5, F-025).
+          const zeroFence = fenceFor(claimed.lease);
+          await releaseExpiredCheckClaim(deps.db, identity.attemptId, zeroFence.lease, zeroFence.nowMs);
+          return false;
+        }
+        await releaseForRecovery(identity.attemptId, claimed.lease, completed.reason, true);
         return false;
       }
       const observedFence = fenceFor(claimed.lease);
@@ -2102,7 +2109,8 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
       }
       const adapter = deps.getAdapter(handle.scope);
       if (adapter === null) {
-        await releaseForRecovery(attemptId, fenceFor(handle.lease).lease, "no Checks surface for this App", true);
+        const zeroFence = fenceFor(handle.lease);
+        await releaseExpiredCheckClaim(deps.db, attemptId, zeroFence.lease, zeroFence.nowMs);
         return;
       }
       const completed = await adapter.completeCheck({

@@ -32,7 +32,7 @@ import { seedDefaultMemberships, syncSplitPair, seedBot, createMigratedTestD1, t
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
-import { idemKey } from "../../src/contracts/idem";
+import { IDEM_DONE, idemKey } from "../../src/contracts/idem";
 import { deliveryKeyOf, readAttemptHandoff, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import { createConsumerHarness, loadConsumer } from "../helpers/consumer-harness";
@@ -3757,6 +3757,72 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
       const marker = JSON.parse(complete) as { v: number; payload: Record<string, unknown> };
       if (field === "botRef") marker.payload.botRef = {};
       else delete marker.payload[field];
+      kvStore.set(markerKey!, JSON.stringify(marker));
+
+      const res = await postWebhook("/webhook/default/app-x", body, headers, env);
+      expect(res.status).toBe(503);
+      expect(await res.text()).toContain("redeliver");
+      expect(sent).toHaveLength(1);
+    }
+  });
+
+  // F-025: the marker must carry the signed rerun id, and the replay must
+  // prove it equals THIS event's id; otherwise admission can lose the rerun
+  // claim key and let the ordinary head's `done` suppress the replacement.
+  test("a signed v1 marker missing or mismatching the rerun id answers 503 with no send", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const kvStore = new Map<string, string>();
+    const env: RouteEnv = {
+      IDEMPOTENCY_KV: {
+        get: async (key: string) => kvStore.get(key) ?? null,
+        put: async (key: string, value: string) => {
+          kvStore.set(key, value);
+        },
+      } as never,
+      REVIEW_QUEUE: queue as never,
+      DB: db as never,
+      DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
+      DEPLOYMENT_MODE: "self-hosted",
+    };
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-missing-id",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    // The admitted rerun is abandoned, and the ordinary head-wide claim is
+    // DONE: a marker that loses the rerun id would be skipped at admission.
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(sent[0]!), "attempt-rerun-missing-id", 1_000);
+    kvStore.set(
+      idemKey({
+        installation_id: sent[0]!.installation_id,
+        owner: sent[0]!.owner,
+        repo: sent[0]!.repo,
+        pr_number: sent[0]!.pr_number,
+        head_sha: sent[0]!.head_sha!,
+      }),
+      IDEM_DONE,
+    );
+    const markerKey = [...kvStore.keys()].find((key) => key.startsWith("check-rerun-delivery:"));
+    expect(markerKey).toBeDefined();
+    const complete = kvStore.get(markerKey!)!;
+
+    for (const rerunId of [undefined, RERUN_CHECK_RUN_ID + 1]) {
+      const marker = JSON.parse(complete) as { v: number; payload: Record<string, unknown> };
+      if (rerunId === undefined) delete marker.payload.rerun_check_run_id;
+      else marker.payload.rerun_check_run_id = rerunId;
       kvStore.set(markerKey!, JSON.stringify(marker));
 
       const res = await postWebhook("/webhook/default/app-x", body, headers, env);
