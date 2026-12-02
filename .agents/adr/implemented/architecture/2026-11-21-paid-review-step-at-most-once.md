@@ -28,6 +28,8 @@ The [failure-status decision](2026-11-21-review-failure-user-facing-status.md) o
 - Concurrent launches cannot both proceed — `attempt-phases.test.ts`, "a concurrent launch wins the race: the CAS loses and the container survives".
 - A persisted result is recovered without calling the model again — `attempt-phases.test.ts`, "prepare → review → collect → publish → cleanup runs from persisted records alone".
 - No completion confirmation precedes durability — `attempt-phases.test.ts`, "a launched row with no persisted result destroys nothing and releases nothing".
+- An unclassified throw over a launched row with no outcome is terminal-unknown — `tests/pipeline/attempt-phases.test.ts`, "an unclassified throw over a launched row is terminal-unknown: observation, no row, no release".
+- An unclassified throw over a never-paid row is terminal-known and releases capacity — `attempt-phases.test.ts`, "an unclassified throw over a never-paid row is terminal-known and releases capacity".
 
 ## Risks
 
