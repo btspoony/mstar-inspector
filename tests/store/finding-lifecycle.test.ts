@@ -296,6 +296,62 @@ describe("stagePublication (spec §7.7 staging)", () => {
     });
     expect(staged?.id).toBe("pub-fence-open");
   });
+
+  test("a settlement-owned attempt never reads another attempt's journal as its own", async () => {
+    const db = createSeededTestD1();
+    // Another attempt's IMMUTABLE journal already exists for this scope+SHA+kind,
+    // so the second INSERT conflicts — but the conflict is not this attempt's.
+    const other = await stagePublication(db, {
+      id: "pub-other-attempt",
+      payload: payload({ attemptId: "attempt-other" }),
+      nowMs: 1_000,
+    });
+    expect(other?.id).toBe("pub-other-attempt");
+
+    const attemptId = "attempt-current";
+    const queued: ReviewJobPayload = {
+      installation_id: SCOPE.installationId,
+      owner: SCOPE.owner,
+      repo: SCOPE.repo,
+      pr_number: SCOPE.prNumber,
+      head_sha: SHA,
+      action: "opened",
+      triggered_by: "pull_request",
+      botRef: { appId: SCOPE.appId, botId: SCOPE.appId },
+      targetId: "target-current",
+      attachDeliveryId: "delivery-current",
+    };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(queued),
+      attemptId,
+      payload: queued,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = 5 WHERE attempt_id = ?").run(attemptId);
+
+    // Refused by OWNERSHIP, not answered with the other attempt's journal: the
+    // caller must take the ownership path (no publication effect).
+    const refused = await stagePublication(db, {
+      id: "pub-current",
+      payload: payload({ admittedAttemptId: attemptId }),
+      nowMs: 2_000,
+    });
+    expect(refused).toBeNull();
+
+    // The other attempt's journal is preserved exactly; nothing new was staged.
+    const rows = db.raw.query("SELECT id, payload_json, phase FROM review_publications").all() as Array<{
+      id: string;
+      payload_json: string;
+      phase: string;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.id).toBe("pub-other-attempt");
+    expect(rows[0]!.phase).toBe("prepared");
+    expect(rows[0]!.payload_json).toBe(JSON.stringify(payload({ attemptId: "attempt-other" })));
+  });
 });
 
 describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => {

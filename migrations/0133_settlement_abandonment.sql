@@ -14,8 +14,17 @@
 -- no ownership, so there is no generation to overwrite. `created_ms` is the
 -- first recorder's clock, operational metadata only. Additive only: no existing
 -- row is touched.
+--
+-- `replacement_attach_delivery_id` is the ONE authorized replacement
+-- generation: the attachment id admission queues a redelivery under (the first
+-- claimant mints it, every later redelivery reads it back). It is the
+-- abandonment's own fact, not a head-wide claim — a queued payload keyed by it
+-- is a DIFFERENT delivery from the abandoned handoff, so the consumer starts a
+-- replacement attempt once and its `created` handoff stops every duplicate from
+-- paying twice.
 CREATE TABLE review_settlement_abandonments (
   delivery_key TEXT PRIMARY KEY,
   attempt_id TEXT NOT NULL,
-  created_ms INTEGER NOT NULL
+  created_ms INTEGER NOT NULL,
+  replacement_attach_delivery_id TEXT NULL
 );

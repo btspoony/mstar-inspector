@@ -468,7 +468,7 @@ describe("handleReviewJob — a delivery-scoped abandonment overrides a stale qu
       .run(deliveryKeyOf(payload), "attempt-abandoned", 1_000);
   }
 
-  test("a stale queued claim plus an abandonment enqueues the redelivery", async () => {
+  test("a stale queued claim plus an abandonment enqueues the replacement generation", async () => {
     const { kv, store } = makeKvStub();
     store.set(key, { value: "1" });
     const { queue, sent } = makeQueueStub();
@@ -480,7 +480,27 @@ describe("handleReviewJob — a delivery-scoped abandonment overrides a stale qu
 
     expect(outcome).toEqual({ kind: "enqueued" });
     expect(sent).toHaveLength(1);
+    // The abandoned delivery's OWN key would land on its `created` handoff and be
+    // acked without a start; the replacement id names a different delivery.
+    expect(sent[0]!.attachDeliveryId).toStartWith("replacement:");
+    expect(deliveryKeyOf(sent[0]!)).not.toBe(deliveryKeyOf(prPayload()));
     expect(store.get(key)?.value).toBe("1");
+  });
+
+  test("every redelivery reuses the ONE replacement generation", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+    await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.attachDeliveryId).toBe(sent[0]!.attachDeliveryId);
+    expect(deliveryKeyOf(sent[1]!)).toBe(deliveryKeyOf(sent[0]!));
   });
 
   test("a completed claim is never overridden by an abandonment", async () => {
@@ -515,35 +535,35 @@ describe("handleReviewJob — a delivery-scoped abandonment overrides a stale qu
 });
 
 describe("idempotencyHit", () => {
-  test("returns true when the key already exists and never writes", async () => {
+  test("returns a hit when the key already exists and never writes", async () => {
     const { kv, store } = makeKvStub();
     store.set("idem:1:a/b:2:sha", { value: "1" });
     const log = makeLog();
 
     const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, log);
 
-    expect(result).toBe(true);
+    expect(result).toEqual({ hit: true, abandonedDelivery: false });
     expect(kv.put).not.toHaveBeenCalled();
   });
 
-  test("returns false when the key is absent", async () => {
+  test("returns a miss when the key is absent", async () => {
     const { kv } = makeKvStub();
     const log = makeLog();
 
     const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, log);
 
-    expect(result).toBe(false);
+    expect(result).toEqual({ hit: false, abandonedDelivery: false });
     expect(kv.put).not.toHaveBeenCalled();
   });
 
-  test("KV get failure returns false (conservative pass) and logs a warning", async () => {
+  test("KV get failure returns a miss (conservative pass) and logs a warning", async () => {
     const { kv } = makeKvStub();
     kv.get.mockRejectedValueOnce(new Error("kv down"));
     const log = makeLog();
 
     const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, log);
 
-    expect(result).toBe(false);
+    expect(result).toEqual({ hit: false, abandonedDelivery: false });
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.warn.mock.calls[0]?.[1]).toContain("D1 fallback");
   });

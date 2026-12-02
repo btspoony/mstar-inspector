@@ -1381,6 +1381,40 @@ export async function hasSettlementAbandonment(db: D1Like, deliveryKey: string):
 }
 
 /**
+ * The delivery's stable replacement generation: the attachment id admission
+ * queues a redelivery of an abandoned delivery under. The abandoned handoff
+ * keeps its own delivery key, so re-enqueueing the SAME payload would land on
+ * that handoff's `created` state and be acked without a start. The replacement
+ * key is a different delivery, so the consumer starts one new attempt.
+ *
+ * The first claimant mints the id (`UPDATE` with `replacement_attach_delivery_id IS
+ * NULL`); every later redelivery reads the SAME id, so repeated webhook/queue
+ * deliveries name one replacement and the consumer's `created` handoff stops a
+ * second paid start. `null` means this delivery was not abandoned — nothing to
+ * replace, enqueue exactly as before.
+ */
+export async function claimSettlementReplacement(
+  db: D1Like,
+  deliveryKey: string,
+  mint: () => string,
+): Promise<string | null> {
+  const proposed = mint();
+  const claimed = await db
+    .prepare(
+      `UPDATE review_settlement_abandonments SET replacement_attach_delivery_id = ?
+        WHERE delivery_key = ? AND replacement_attach_delivery_id IS NULL`,
+    )
+    .bind(proposed, deliveryKey)
+    .run();
+  if (claimed.meta.changes === 1) return proposed;
+  const row = await db
+    .prepare(`SELECT replacement_attach_delivery_id FROM review_settlement_abandonments WHERE delivery_key = ?`)
+    .bind(deliveryKey)
+    .first<{ replacement_attach_delivery_id: string | null }>();
+  return row?.replacement_attach_delivery_id ?? null;
+}
+
+/**
  * Apply the rule now: merge what this execution landed and complete the mark
  * only when the attempt's obligations are discharged. `false` means nothing was
  * written (no lane closed, or no handoff row).

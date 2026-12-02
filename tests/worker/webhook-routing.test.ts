@@ -33,8 +33,10 @@ import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { idemKey } from "../../src/contracts/idem";
-import { deliveryKeyOf, reserveAttemptHandoff } from "../../src/store/review-route-store";
+import { deliveryKeyOf, readAttemptHandoff, reserveAttemptHandoff } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
+import { createConsumerHarness, loadConsumer } from "../helpers/consumer-harness";
+import { createSeededTestD1, SHA, TEST_APP_ID } from "../helpers/consumer-fixtures";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 const SESSION_SECRET = ["test", "webhook", "session", "secret", "32-by"].join("-");
@@ -3611,23 +3613,141 @@ describe("webhook ingress identity — a redelivery reads its own abandonment (F
     expect(store.get(claimKey)).toBe("1");
 
     // GitHub redelivers the SAME event over the stale `1`: the abandonment is the
-    // delivery's own, so admission lets it through.
+    // delivery's own, so admission lets it through — under the delivery's ONE
+    // replacement generation, never the abandoned delivery's own key.
     const second = await postWebhook("/webhook/default/app-x", body, headers, env);
     expect(second.status).toBe(200);
     expect(sent).toHaveLength(2);
-    expect(sent[1]!.attachDeliveryId).toBe("delivery-1");
+    expect(sent[1]!.attachDeliveryId).toStartWith("replacement:");
+    expect(deliveryKeyOf(sent[1]!)).not.toBe(deliveryKeyOf(queued));
+
+    // A second redelivery reuses that same replacement id: repeated deliveries
+    // name ONE replacement delivery, so the consumer cannot start a second attempt.
+    const repeated = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(repeated.status).toBe(200);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.attachDeliveryId).toBe(sent[1]!.attachDeliveryId);
 
     // An UNRELATED delivery of the same head carries a different id: its key has
     // no abandonment, so the stale claim still skips it.
     const unrelated = { ...headers, "x-github-delivery": "delivery-2" };
     const third = await postWebhook("/webhook/default/app-x", body, unrelated, env);
     expect(third.status).toBe(200);
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(3);
 
     // `done` still outranks any abandonment: a completed review is never re-run.
     store.set(claimKey, "done");
     const done = await postWebhook("/webhook/default/app-x", body, headers, env);
     expect(done.status).toBe(200);
+    expect(sent).toHaveLength(3);
+  });
+
+  test("one replacement generation reaches the consumer start seam; a duplicate delivery starts no second attempt", async () => {
+    // The seeded App (id = TEST_APP_ID, webhook secret `whsec-consumer-test`)
+    // serves this webhook AND the consumer, so the captured queue payload is run
+    // through the real start seam on the same D1.
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO review_runtime_settings (key, value, updated_at)
+         VALUES ('review.route.workflow', 'on', datetime('now'))`,
+      )
+      .run();
+    const { kv, store } = makeKv();
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, IDEMPOTENCY_KV: kv as never });
+    const body = JSON.stringify({
+      action: "opened",
+      number: 42,
+      installation: { id: 123 },
+      pull_request: { number: 42, state: "open", head: { sha: SHA }, user: { login: "alice" } },
+      repository: { id: 4242, name: "widgets", owner: { login: "acme" } },
+    });
+    const headers = {
+      "x-hub-signature-256": await signatureFor("whsec-consumer-test", body),
+      "x-github-event": "pull_request",
+      "x-github-delivery": "delivery-seam",
+    };
+    const claimKey = idemKey({ installation_id: 123, owner: "acme", repo: "widgets", pr_number: 42, head_sha: SHA });
+
+    const first = await postWebhook(`/webhook/default/${TEST_APP_ID}`, body, headers, env);
+    expect(first.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachDeliveryId).toBe("delivery-seam");
+
+    // The delivery's attempt is frozen from THAT queue body, then abandoned: its
+    // settlement started and its host died before the effects landed.
+    const attemptId = "attempt-seam";
+    const abandoned = sent[0]!;
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(abandoned),
+      attemptId,
+      payload: abandoned,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 2_000,
+    });
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = 3000 WHERE attempt_id = ?").run(attemptId);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
+         VALUES (?, 'persisted', 1000, 2000, 2500, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
+      )
+      .run(attemptId);
+    await reconcileReviewRoute(
+      { ...env, DB: db as never, REVIEW_QUEUE: { send: async () => {} } as never },
+      3_000 + 5 * 60_000 + 1,
+    );
+    expect(store.get(claimKey)).toBe("1");
+
+    const redelivery = await postWebhook(`/webhook/default/${TEST_APP_ID}`, body, headers, env);
+    expect(redelivery.status).toBe(200);
+    expect(sent).toHaveLength(2);
+    const replacement = sent[1]!;
+    expect(replacement.attachDeliveryId).toStartWith("replacement:");
+    expect(deliveryKeyOf(replacement)).not.toBe(deliveryKeyOf(abandoned));
+
+    // The captured replacement reaches the start seam ONCE.
+    const h = createConsumerHarness();
+    const { createReviewConsumer } = await loadConsumer();
+    const starts: string[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async (_deps, ref) => {
+        starts.push(ref.attemptId);
+      },
+    });
+    await consumer(h.makeBatch(replacement));
+    expect(starts).toHaveLength(1);
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(h.sandbox.calls).toHaveLength(0);
+    const created = await readAttemptHandoff(db as never, deliveryKeyOf(replacement));
+    expect(created?.state).toBe("created");
+    expect(created?.attemptId).not.toBe(attemptId);
+
+    // A duplicate queue delivery of the SAME replacement payload finds the
+    // `created` handoff and acks without a second paid start.
+    await consumer(h.makeBatch(replacement));
+    expect(starts).toHaveLength(1);
+    expect(h.messageAckCalls).toHaveLength(2);
+
+    // The abandoned handoff keeps its own identity: recovery finished that
+    // settlement, and the replacement never reused or rewrote its row.
+    const original = await readAttemptHandoff(db as never, deliveryKeyOf(abandoned));
+    expect(original?.attemptId).toBe(attemptId);
+    expect(original?.settledMs).not.toBeNull();
+
+    // An unrelated same-head delivery still skips on the stale claim, and `done`
+    // still outranks the abandonment — neither re-enqueues.
+    const unrelated = { ...headers, "x-github-delivery": "delivery-unrelated" };
+    const unrelatedRes = await postWebhook(`/webhook/default/${TEST_APP_ID}`, body, unrelated, env);
+    expect(unrelatedRes.status).toBe(200);
+    expect(sent).toHaveLength(2);
+    store.set(claimKey, "done");
+    const doneRes = await postWebhook(`/webhook/default/${TEST_APP_ID}`, body, headers, env);
+    expect(doneRes.status).toBe(200);
     expect(sent).toHaveLength(2);
   });
 });

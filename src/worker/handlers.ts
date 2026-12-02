@@ -14,7 +14,7 @@ import type { SharedBotRefusal } from "../dashboard/entitlement";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
-import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
+import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
 
 /** Seven-field structured event log (along M0 gateway semantics). */
@@ -76,24 +76,26 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
 }
 
 /**
- * Idempotency pre-check: true only when the stored value proves this commit
- * needs no new job — "1" (queued) or "done" (already reviewed). A "dropped"
- * (the guard gave the job up), "failed" (the final delivery is heading to the
- * DLQ), "paused" (the App is paused), "degraded" (the run ended in a degraded
- * notice) or "superseded" (a newer commit overtook it at ack time) value means
- * the commit was NEVER reviewed, so a redelivery must enqueue again instead of
- * being skipped. `superseded` is therefore no tombstone: a force-push back to
- * that sha makes it the head again, and the consumer's ledger comparison — not
- * this claim — then decides whether it is a leftover. On KV failure, returns
- * false (conservative pass) and logs a warning — for commit jobs the D1
- * UNIQUE constraint is the durable duplicate guard, and a comment job has its
- * own `comment_trigger_claims` row regardless of KV.
+ * The idempotency pre-check's answer: `hit` means this commit needs no new job
+ * — "1" (queued) or "done" (already reviewed). A "dropped" (the guard gave the
+ * job up), "failed" (the final delivery is heading to the DLQ), "paused" (the
+ * App is paused), "degraded" (the run ended in a degraded notice) or
+ * "superseded" (a newer commit overtook it at ack time) value means the commit
+ * was NEVER reviewed, so a redelivery must enqueue again instead of being
+ * skipped. `superseded` is therefore no tombstone: a force-push back to that
+ * sha makes it the head again, and the consumer's ledger comparison — not this
+ * claim — then decides whether it is a leftover. On KV failure, returns a miss
+ * (conservative pass) and logs a warning — for commit jobs the D1 UNIQUE
+ * constraint is the durable duplicate guard, and a comment job has its own
+ * `comment_trigger_claims` row regardless of KV.
  *
- * `abandoned` is the DELIVERY-scoped D1 fact the settlement replayer records
- * instead of writing the head-wide key: a stale "1" claims a job that already
- * failed, so a redelivery for that same delivery must enqueue. `done` is never
- * overridden — a completed review is not abandoned. A D1 read fault is
- * conservative too: enqueue, and the D1 duplicate guard still holds.
+ * `abandonedDelivery` is the DELIVERY-scoped D1 fact the settlement replayer
+ * records instead of writing the head-wide key: a stale "1" claims a job that
+ * already failed, so a redelivery for that same delivery must enqueue a
+ * REPLACEMENT generation (`claimSettlementReplacement`), never the same
+ * delivery. `done` is never overridden — a completed review is not abandoned.
+ * A D1 read fault is conservative too: enqueue, and the D1 duplicate guard
+ * still holds.
  */
 export async function idempotencyHit(
   kv: KVNamespace,
@@ -101,25 +103,26 @@ export async function idempotencyHit(
   fields: WorkerEventLog,
   log: HandlerLog,
   abandoned?: { db: D1Database; deliveryKey: string },
-): Promise<boolean> {
+): Promise<{ hit: boolean; abandonedDelivery: boolean }> {
   let value: string | null;
   try {
     value = await kv.get(key);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
-    return false;
+    return { hit: false, abandonedDelivery: false };
   }
   // `done` outranks any abandonment: the review completed.
-  if (value === IDEM_DONE) return true;
-  if (value !== IDEM_ENQUEUED) return false;
-  if (abandoned === undefined) return true;
+  if (value === IDEM_DONE) return { hit: true, abandonedDelivery: false };
+  if (value !== IDEM_ENQUEUED) return { hit: false, abandonedDelivery: false };
+  if (abandoned === undefined) return { hit: true, abandonedDelivery: false };
   try {
-    return !(await hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey));
+    const delivered = await hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey);
+    return { hit: !delivered, abandonedDelivery: delivered };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `abandonment read failed — enqueueing anyway (D1 fallback): ${detail}`);
-    return false;
+    return { hit: false, abandonedDelivery: false };
   }
 }
 
@@ -157,6 +160,30 @@ async function runBeforeEnqueue(
     deps.log.warn(fields, `${onFailure}: ${detail}`);
     return payload;
   }
+}
+
+/**
+ * The abandoned delivery's replacement payload: the SAME delivery under its one
+ * replacement attachment id. A claim fault (or a vanished abandonment) MUST
+ * propagate — enqueueing the original payload would land on the abandoned
+ * `created` handoff and be acked without a replacement. The webhook then
+ * answers a retryable failure and GitHub's redelivery retries the claim.
+ */
+async function replacementDelivery(
+  payload: ReviewJobPayload,
+  deps: HandlerDeps,
+): Promise<ReviewJobPayload> {
+  const replacement = await claimSettlementReplacement(
+    deps.env.DB,
+    deliveryKeyOf(payload),
+    () => `replacement:${crypto.randomUUID()}`,
+  );
+  if (replacement === null) {
+    throw new Error(
+      "review admission: the delivery's abandonment is gone before its replacement was claimed — retrying instead of enqueueing the abandoned delivery",
+    );
+  }
+  return { ...payload, attachDeliveryId: replacement };
 }
 
 /**
@@ -320,13 +347,22 @@ export async function handleReviewJob(
       : null;
 
   if (key !== null) {
-    const alreadySeen = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
+    const decision = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
       db: deps.env.DB,
       deliveryKey: deliveryKeyOf(payload),
     });
-    if (alreadySeen) {
+    if (decision.hit) {
       deps.log.info(fields, "idempotency hit — skipping enqueue");
       return { kind: "skipped", reason: "idempotency hit" };
+    }
+    if (decision.abandonedDelivery) {
+      // The abandoned delivery's own replacement generation. Re-enqueueing its
+      // key would land on the abandoned handoff's `created` state and be acked
+      // without a start; a replacement attachment id names a DIFFERENT delivery,
+      // so `deliveryKeyOf` changes and the consumer starts one new attempt. The
+      // id is minted once and reused, so duplicate redeliveries name the same
+      // replacement and the consumer's `created` handoff stops a second start.
+      payload = await replacementDelivery(payload, deps);
     }
   }
 

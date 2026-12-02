@@ -298,6 +298,17 @@ assumed away, and three owners cover it in order — each named, none implied:
      the queued handoff, the replayer's abandonment and the redelivery. A fresh
      random id per invocation would name a delivery the redelivery can never
      look up.
+     The abandonment row also carries the delivery's ONE replacement generation
+     (`replacement_attach_delivery_id`). A redelivery over the stale `1` must
+     NOT re-enqueue the abandoned delivery's key: that key lands on the
+     abandoned handoff's `created` state and is acked without a replacement. So
+     admission atomically claims (or reads back) the replacement attachment id
+     and enqueues `{...payload, attachDeliveryId: replacement}` — a DIFFERENT
+     `deliveryKeyOf`, so the consumer starts one replacement attempt and stops
+     every duplicate on that handoff's `created` state. The first claimant mints
+     the id; later redeliveries reuse it. A claim fault is retryable (the
+     original payload is never enqueued under an abandonment): the webhook
+     answers a retryable failure and GitHub's redelivery retries the claim.
      The abandonment INSERT and the `claim-stamp` effect it certifies carry the
      SAME in-statement lane authority, and the effect additionally proves the
      matching abandonment row exists: the replayer's replay uses its own
@@ -434,7 +445,16 @@ assumed away, and three owners cover it in order — each named, none implied:
    `stagePublication`'s INSERT is refused if that attempt's settlement already
    started, settled, or was dead-lettered. Whichever write wins first owns the
    row — a staged journal blocks the promotion, a settlement start blocks the
-   journal. A full batch of older rows whose abandonment write keeps faulting
+   journal. That ownership refusal OUTRANKS an existing journal: a zero-change
+   INSERT on a settlement-owned attempt answers `null` even when another
+   attempt's immutable row exists for the same scope+head+kind, and that row is
+   never modified or adopted. A caller that loses the race yields without
+   publishing: collect returns settled, and the degraded notice treats the
+   refusal as a settlement-owned outcome — no Check conclusion, no publication
+   effect and no `IDEM_DEGRADED` claim, with its staging lease released in
+   `finally`. Only an eligible caller that hits a journal conflict keeps the
+   existing "immutable payload wins" behavior. A full batch of older rows whose
+   abandonment write keeps faulting
    therefore leaves the unpublished batch on the next sweep, and a younger
    healthy row gets its turn. The selector keeps a `failure-row`-without-
    `claim-stamp` row because that missing fact is recoverable work — any pass

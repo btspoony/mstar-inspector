@@ -1330,6 +1330,7 @@ function roundContextCoverage(discussion: Discussion): Coverage {
 type DegradedPublicationOutcome =
   | { phase: "confirmed"; publicationId: string }
   | { phase: "unknown"; publicationId: string }
+  | { phase: "settlement-owned" }
   | { phase: "failed"; reason: string; publicationClosed: boolean };
 
 function refusePublicationPastDeadline(deadlineMs: number): void {
@@ -1405,11 +1406,10 @@ async function publishDegradedPublication(input: {
     }
     const staged = await stagePublication(input.db, { id: publicationId, payload, nowMs: Date.now() });
     if (staged === null) {
-      return {
-        phase: "failed",
-        reason: "the attempt's settlement already started — the degraded notice was not staged",
-        publicationClosed: true,
-      };
+      // Another owner (the settlement lane) has this attempt. That is NOT a
+      // failed publication: this caller must write no Check conclusion, no
+      // publication effect and no KV claim — the settlement owns the outcome.
+      return { phase: "settlement-owned" };
     }
     if (staged.id !== publicationId) {
       return {
@@ -4178,6 +4178,18 @@ async function collectPhase(
       attemptId,
       notAfterMs: ref.deadlineMs,
     });
+    if (degradedOutcome.phase === "settlement-owned") {
+      // The settlement owns this attempt: no Check conclusion, no publication
+      // effect, no `IDEM_DEGRADED` claim. Return BEFORE every write so recovery
+      // remains the row's only owner and a later skip cannot treat this commit
+      // as degraded. The target lease is released by publishDegradedPublication's
+      // own `finally`.
+      deps.log.warn(
+        fields,
+        "review degraded: the attempt's settlement already started — no Check conclusion, no publication effect, no degraded claim; the settlement lane owns the outcome",
+      );
+      return { kind: "settled", outcome: { kind: "degraded" } };
+    }
     if (degradedOutcome.phase === "failed") {
       await check?.terminalize(null, "degraded-not-posted");
       await settleAttemptPublication(

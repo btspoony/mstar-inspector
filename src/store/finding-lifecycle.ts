@@ -289,6 +289,11 @@ export async function stagePublication(
     .run();
 
   if (insert.meta.changes === 0) {
+    // The named attempt's settlement refusal OUTRANKS an existing journal: the
+    // journal may belong to another attempt (immutable, preserved either way),
+    // but a settlement-owned attempt may not publish at all, so the caller must
+    // take the ownership path instead of reading the conflict as its own row.
+    if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
     const existing =
       (await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>()) ??
       (await db
@@ -302,7 +307,6 @@ export async function stagePublication(
     if (existing === null) {
       // Nothing was written and nothing already exists: the settlement fence
       // refused. Anything else is the unreadable-conflict fault it always was.
-      if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
       throw new Error("finding-lifecycle: staging conflict but the existing row is unreadable");
     }
     return publicationRowOf(existing);
