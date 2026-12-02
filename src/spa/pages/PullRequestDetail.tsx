@@ -33,6 +33,7 @@ import {
   readScopeKey,
   scopedPullRequestDetailUrl,
   scopedPullRequestRecordsUrl,
+  type PendingUnknownSettlement,
   type PullRequestDetail,
   type PullRequestRef,
   type ReadScope,
@@ -93,6 +94,8 @@ export type SectionState<K extends RecordSection> = {
   status: SectionStatus;
   page: RecordPage<RecordPageItems[K]> | null;
   newest: RecordPage<RecordPageItems[K]> | null;
+  /** The failures route's pending unknown settlements; absent on the other families. */
+  pending?: PendingUnknownSettlement[];
 };
 /** Every section's state, keyed by family. */
 export type RecordSections = { [K in RecordSection]: SectionState<K> };
@@ -134,6 +137,7 @@ function useRecordSection<K extends RecordSection>(
           history: request.history === true,
           status: page === null ? "error" : "ok",
           page: page ?? previous.page,
+          pending: page === null ? previous.pending : (page.pending ?? []),
           newest:
             previous.newest !== null ||
             page === null ||
@@ -379,7 +383,7 @@ export function PullRequestDetailView({
   const findingsPage = records.findings.page;
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
-  const pendingSettlements = records.failures.status === "error" ? [] : (failuresPage?.pending ?? []);
+  const pendingSettlements = records.failures.pending ?? [];
   const groups = severityGroups(locale, findingsPage?.items ?? []);
   const activeSeverity = records.findings.severity;
   const severityOption = SEVERITY_FILTER_OPTIONS.find((option) => option.key === activeSeverity);
@@ -643,29 +647,6 @@ export function PullRequestDetailView({
               </Select>
             </div>
           ) : null}
-          {family === "failures" ? (
-            <div data-slot="failure-scope" className="flex items-center gap-2">
-              <Select
-                value={records.failures.history === true ? "all" : "head"}
-                disabled={records.failures.status === "loading"}
-                onValueChange={(next) =>
-                  onLoadPage("failures", { offset: 0, history: next === "all" })
-                }
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="min-w-40 shrink-0"
-                  aria-label={t(locale, "pullRequests.failureScope")}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="head">{t(locale, "pullRequests.failureScopeHead")}</SelectItem>
-                  <SelectItem value="all">{t(locale, "pullRequests.failureScopeAll")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          ) : null}
         </div>
           <div data-slot="record-list" className="min-w-0 flex-1">
             <TabsContent value="findings">
@@ -920,32 +901,41 @@ export function PullRequestDetailView({
                   <h3 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--tone-warn-fg)">
                     {t(locale, "pullRequests.pendingSettlementsTitle")}
                   </h3>
-                  <p className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-secondary)">
-                    {t(locale, "pullRequests.pendingSettlementsHint")}
-                  </p>
                   <ul className="flex flex-col gap-2">
                     {pendingSettlements.map((settlement, index) => {
                       const settlementKey = `${settlement.attempt_id}-${index}`;
                       const outcome = copyOutcome[settlementKey];
+                      const held = settlement.capacity_held;
+                      const utc = t(locale, "pullRequests.pendingSettlementUtcLabel");
                       const launched =
                         settlement.launched_at_ms === null
                           ? t(locale, "common.time.unknown")
-                          : formatInstant(settlement.launched_at_ms);
+                          : `${formatInstant(settlement.launched_at_ms)} ${utc}`;
                       const deadline =
                         settlement.deadline_ms === null
                           ? t(locale, "common.time.unknown")
-                          : formatInstant(settlement.deadline_ms);
+                          : `${formatInstant(settlement.deadline_ms)} ${utc}`;
                       const eligible = settlement.settlement_eligible_at_ms;
+                      const eligibleTime =
+                        eligible === null ? null : `${formatInstant(eligible)} ${utc}`;
                       const eligibleLabel =
-                        eligible === null
+                        eligible === null || eligibleTime === null
                           ? t(locale, "pullRequests.pendingSettlementClockUnknown")
                           : eligible > Date.now()
-                            ? t(locale, "pullRequests.pendingSettlementEligibleAt", {
-                                time: formatInstant(eligible),
-                              })
-                            : t(locale, "pullRequests.pendingSettlementEligibleSince", {
-                                time: formatInstant(eligible),
-                              });
+                            ? t(
+                                locale,
+                                held
+                                  ? "pullRequests.pendingSettlementEligibleAtHeld"
+                                  : "pullRequests.pendingSettlementEligibleAtUnheld",
+                                { time: eligibleTime },
+                              )
+                            : t(
+                                locale,
+                                held
+                                  ? "pullRequests.pendingSettlementEligibleSinceHeld"
+                                  : "pullRequests.pendingSettlementEligibleSinceUnheld",
+                                { time: eligibleTime },
+                              );
                       const writeSettlement = (): void => {
                         const clipboard: Clipboard | undefined =
                           typeof navigator === "undefined" ? undefined : navigator.clipboard;
@@ -978,6 +968,17 @@ export function PullRequestDetailView({
                           data-slot="pending-settlement"
                           className="flex flex-col gap-1.5"
                         >
+                          <p
+                            data-slot="pending-settlement-hint"
+                            className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-secondary)"
+                          >
+                            {t(
+                              locale,
+                              held
+                                ? "pullRequests.pendingSettlementsHintHeld"
+                                : "pullRequests.pendingSettlementsHintUnheld",
+                            )}
+                          </p>
                           <div className="flex flex-wrap items-center gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)">
                             {settlement.observation_code === "" ? null : (
                               <span
@@ -1019,8 +1020,11 @@ export function PullRequestDetailView({
                             </p>
                           )}
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)">
-                            <span data-slot="pending-settlement-window">
-                              {t(locale, "pullRequests.pendingSettlementWindow", { launched, deadline })}
+                            <span data-slot="pending-settlement-launched">
+                              {t(locale, "pullRequests.pendingSettlementLaunchedLabel")} {launched}
+                            </span>
+                            <span data-slot="pending-settlement-deadline">
+                              {t(locale, "pullRequests.pendingSettlementDeadlineLabel")} {deadline}
                             </span>
                             <span data-slot="pending-settlement-eligible">{eligibleLabel}</span>
                           </div>
@@ -1030,6 +1034,29 @@ export function PullRequestDetailView({
                   </ul>
                 </section>
               )}
+              <div className="mb-(--spacing-4) flex justify-end">
+                <div data-slot="failure-scope" className="flex items-center gap-2">
+                  <Select
+                    value={records.failures.history === true ? "all" : "head"}
+                    disabled={records.failures.status === "loading"}
+                    onValueChange={(next) =>
+                      onLoadPage("failures", { offset: 0, history: next === "all" })
+                    }
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      className="min-w-40 shrink-0"
+                      aria-label={t(locale, "pullRequests.failureScope")}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="head">{t(locale, "pullRequests.failureScopeHead")}</SelectItem>
+                      <SelectItem value="all">{t(locale, "pullRequests.failureScopeAll")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
               {records.failures.status === "error" ? (
                 <ErrorState
                   locale={locale}
