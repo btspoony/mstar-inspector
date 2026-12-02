@@ -18,6 +18,7 @@ import {
   recordCheckObservation,
   releaseAttachedCheck,
   releaseCheckClaim,
+  releaseExpiredCheckClaim,
   clearTerminalDispatch,
   recordTerminalDispatch,
   rollbackCheckCreateDispatch,
@@ -41,6 +42,7 @@ import {
   recordTerminalizeOutcome,
 } from "../store/review-checks";
 import { claimPublicationLease, releasePublicationLease } from "../store/finding-lifecycle";
+import { isSettlementRecoveryOwned } from "../store/review-route-store";
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { boundedCheckDetail, redactSecrets } from "./redact";
 import { CHECK_UPDATE_DEFAULT } from "./check-budgets-reader";
@@ -232,6 +234,8 @@ export type ChecksAdapter = {
     checkRunId: number;
     desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
+    /** The settlement replayer concluding its own Check: no recovery fence. */
+    recovery?: boolean;
   }): Promise<
     | { kind: "completed"; remote: CheckRemote }
     | { kind: "unavailable"; reason: string; requests: number }
@@ -477,6 +481,7 @@ async function completeCheckWith(
     checkRunId: number;
     desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
+    recovery?: boolean;
   },
 ): Promise<{ kind: "completed"; remote: CheckRemote } | { kind: "unavailable"; reason: string; requests: number }> {
   const owned = await guardOwnership(deps, input.identity, input.lease, deps.nowMs());
@@ -523,6 +528,7 @@ async function terminalUpdate(
     lease: Lease;
     checkRunId: number;
     updateBudgetMs?: number;
+    recovery?: boolean;
   },
   frozen: { desired: CheckConclusion["desired"]; title: string; summary: string },
 ): Promise<{ kind: "completed"; remote: CheckRemote } | { kind: "unavailable"; reason: string; requests: number }> {
@@ -538,7 +544,7 @@ async function terminalUpdate(
   if (!(await fence.verify())) {
     return refused(`publication lease ${fence.actionKey} lapsed before the update request`);
   }
-  if (!(await recordTerminalDispatch(deps.db, identity.attemptId, input.lease, deps.nowMs()))) {
+  if (!(await recordTerminalDispatch(deps.db, identity.attemptId, input.lease, deps.nowMs(), { recovery: input.recovery }))) {
     return refused("a terminal update for this attempt was already dispatched — reconcile it by readback");
   }
   const { scope } = identity;
@@ -1426,6 +1432,8 @@ export function createCheckBeginLatch(): CheckBeginLatch & { abandon(): void } {
  */
 export type CheckLifecycleHandle = {
   attemptId: string;
+  /** The REVIEW attempt this Check belongs to (distinct from the Check row id). */
+  reviewAttemptId?: string;
   scope: Scope;
   githubAppId: number;
   headSha: string;
@@ -1480,6 +1488,11 @@ export type CheckLifecycle = {
     budgetExhaustion?: BudgetExhaustedOutcome;
     failureDetail?: string;
     updateBudgetMs?: number;
+    /**
+     * The settlement replayer concluding its OWN Check. It may pass the
+     * recovery-owned skip and the recovery fence; a live collector never may.
+     */
+    recovery?: boolean;
   }): Promise<void>;
   markInProgress(input: {
     handle: CheckLifecycleHandle;
@@ -1657,6 +1670,27 @@ const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 function retryableOverlap(attempt: CheckAttempt): boolean {
   return attempt.lease !== null && attempt.lease.holder.startsWith("delivery:") && attempt.desired === "in_progress";
+}
+
+/**
+ * The REVIEW attempt a Check row belongs to. `handle.attemptId` is the
+ * `review_checks.id` (a per-Check UUID), never the settlement's attempt id;
+ * the frozen `(attempt_key, generation)` pair is what links them to
+ * `review_launches`. The handle normally carries the id already (stamped by
+ * `createCheckSettlement`); this join is the fallback for a caller-built handle.
+ */
+async function reviewAttemptIdOfCheck(db: D1Like, checkId: string): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `SELECT l.attempt_id AS attemptId
+         FROM review_checks c
+         JOIN review_launches l
+           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+        WHERE c.id = ?`,
+    )
+    .bind(checkId)
+    .first<{ attemptId: string | null }>();
+  return row?.attemptId ?? null;
 }
 
 /**
@@ -2012,7 +2046,14 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         updateBudgetMs: input.updateBudgetMs,
       });
       if (completed.kind !== "completed") {
-        await releaseForRecovery(identity.attemptId, claimed.lease, completed.reason, completed.requests > 0);
+        if (completed.requests === 0) {
+          // The skip lane's completion never dispatched, so it must not spend a
+          // recovery attempt (spec §7.11.2 step 5, F-025).
+          const zeroFence = fenceFor(claimed.lease);
+          await releaseExpiredCheckClaim(deps.db, identity.attemptId, zeroFence.lease, zeroFence.nowMs);
+          return false;
+        }
+        await releaseForRecovery(identity.attemptId, claimed.lease, completed.reason, true);
         return false;
       }
       const observedFence = fenceFor(claimed.lease);
@@ -2060,6 +2101,15 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
 
     async terminalize(input) {
       const { handle } = input;
+      // A recovery pass owns this attempt's settlement: it alone may conclude
+      // the Check, so a live claimant that lost the row sends nothing. The LIVE
+      // settlement starts with `settling_ms` alone, never the recovery stamp,
+      // so its own inline terminalization keeps working. The guard reads the
+      // REVIEW attempt (`reviewAttemptId`), never the Check row's own id.
+      const reviewAttemptId = handle.reviewAttemptId ?? (await reviewAttemptIdOfCheck(deps.db, handle.attemptId));
+      // Only a LIVE caller yields to the recovery take; the replayer concluding
+      // its own Check (`recovery`) is the owner the take belongs to.
+      if (input.recovery !== true && reviewAttemptId !== null && (await isSettlementRecoveryOwned(deps.db, reviewAttemptId))) return;
       const ownPublicationId = input.publicationId ?? undefined;
       const readProof =
         input.outcome === "budget-exhausted" ||
@@ -2121,6 +2171,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         conclusion,
         proof !== null ? proof.publicationId : input.publicationId,
         intentFence.nowMs,
+        { recovery: input.recovery },
       );
       if (!frozen) return;
       const ownedFence = fenceFor(handle.lease);
@@ -2134,7 +2185,8 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
       }
       const adapter = deps.getAdapter(handle.scope);
       if (adapter === null) {
-        await releaseForRecovery(attemptId, fenceFor(handle.lease).lease, "no Checks surface for this App", true);
+        const zeroFence = fenceFor(handle.lease);
+        await releaseExpiredCheckClaim(deps.db, attemptId, zeroFence.lease, zeroFence.nowMs);
         return;
       }
       const completed = await adapter.completeCheck({
@@ -2143,6 +2195,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         checkRunId,
         desired: conclusion.desired,
         updateBudgetMs: input.updateBudgetMs,
+        recovery: input.recovery,
       });
       if (completed.kind === "completed") {
         const observedFence = fenceFor(handle.lease);
@@ -2152,7 +2205,16 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         });
         return;
       }
-      await releaseForRecovery(attemptId, fenceFor(handle.lease).lease, completed.reason, completed.requests > 0);
+      if (completed.requests === 0) {
+        // A proven zero-request refusal never dispatched, so it must not spend
+        // a recovery attempt: release the exact lease under its identity fence
+        // and leave every other column (attempts, due time, last_error) as it
+        // was (spec §7.11.2 step 5, F-023).
+        const zeroFence = fenceFor(handle.lease);
+        await releaseExpiredCheckClaim(deps.db, attemptId, zeroFence.lease, zeroFence.nowMs);
+        return;
+      }
+      await releaseForRecovery(attemptId, fenceFor(handle.lease).lease, completed.reason, true);
     },
 
     async abandonTerminalize(input) {

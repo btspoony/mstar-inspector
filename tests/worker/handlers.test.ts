@@ -3,6 +3,7 @@ import type { D1Database, KVNamespace, Queue } from "@cloudflare/workers-types";
 import { idemKey, IDEMPOTENCY_SECONDS } from "../../src/contracts/idem";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { claimIdempotency, handleReviewJob, idempotencyHit, type HandlerDeps, type HandlerLog } from "../../src/worker/handlers";
+import { deliveryKeyOf } from "../../src/store/review-route-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -83,6 +84,46 @@ function handlerEnv(
   return { IDEMPOTENCY_KV: kv, REVIEW_QUEUE: queue, DB: db };
 }
 
+/** A DB whose abandonment SELECT faults — the admission read must not pass. */
+function abandonmentFaultDb(db: D1Database): D1Database {
+  return {
+    prepare(query: string) {
+      if (query.includes("FROM review_settlement_abandonments")) {
+        throw new Error("d1 unavailable (test injection)");
+      }
+      return db.prepare(query);
+    },
+    batch: db.batch.bind(db),
+  } as unknown as D1Database;
+}
+
+/**
+ * A DB whose replacement-claim UPDATE COMMITS and then loses its reply: the
+ * replacement id is durable, the Worker never learns it (F-019).
+ */
+function replacementReplyLostDb(db: D1Database): D1Database {
+  return {
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      if (!query.includes("UPDATE review_settlement_abandonments SET replacement_attach_delivery_id")) {
+        return statement;
+      }
+      return {
+        bind: (...values: unknown[]) => {
+          const bound = statement.bind(...values);
+          return {
+            run: async () => {
+              await bound.run();
+              throw new Error("D1 reply lost after the replacement committed (test injection)");
+            },
+          };
+        },
+      };
+    },
+    batch: db.batch.bind(db),
+  } as unknown as D1Database;
+}
+
 type ClaimRow = { state: string; attempts: number; payload_json: string; queued_ms: number; consumed_ms: number | null };
 
 function claimRows(db: D1Database): ClaimRow[] {
@@ -109,7 +150,7 @@ describe("handleReviewJob — enqueue once", () => {
 
     const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue), log });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(1);
     expect(sent[0]).toEqual(prPayload());
     const key = idemKey({ installation_id: 12345, owner: "acme", repo: "inspector", pr_number: 42, head_sha: HEAD_SHA });
@@ -138,7 +179,7 @@ describe("handleReviewJob — enqueue once", () => {
       beforeEnqueue: async (payload) => ({ ...payload, attachDeliveryId: "delivery-uuid" }),
     });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(1);
     expect(sent[0]!.attachDeliveryId).toBe("delivery-uuid");
   });
@@ -168,7 +209,7 @@ describe("handleReviewJob — enqueue once", () => {
       { env: handlerEnv(kv, queue), log },
     );
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(2);
     expect(sent[1]?.head_sha).toBe("ffffffffffffffffffffffffffffffffffffffff");
   });
@@ -185,7 +226,7 @@ describe("handleReviewJob — a key that proves no review happened", () => {
 
       const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue), log });
 
-      expect(outcome).toEqual({ kind: "enqueued" });
+      expect(outcome.kind).toBe("enqueued");
       expect(sent).toHaveLength(1);
       expect(store.get(key)?.value).toBe("1");
     }
@@ -221,7 +262,7 @@ describe("handleReviewJob — durable comment-trigger claim (no head_sha)", () =
       log,
     });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(1);
     expect(sent).toHaveLength(1);
     expect(kv.get).not.toHaveBeenCalled();
@@ -329,7 +370,7 @@ describe("handleReviewJob — durable comment-trigger claim (no head_sha)", () =
 
     const outcome = await handleReviewJob(mentionPayload(), { env, log });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(2);
     expect(sent).toHaveLength(1);
     expect(claimRows(db)).toHaveLength(1);
@@ -345,7 +386,7 @@ describe("handleReviewJob — durable comment-trigger claim (no head_sha)", () =
     await handleReviewJob(mentionPayload(), { env, log });
     const outcome = await handleReviewJob(mentionPayload({ comment_id: COMMENT_ID + 1 }), { env, log });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(2);
     expect(sent[1]?.comment_id).toBe(COMMENT_ID + 1);
     expect(claimRows(db)).toHaveLength(2);
@@ -383,7 +424,7 @@ describe("handleReviewJob — send failure must not claim the KV key (C1)", () =
 
     const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue), log });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(2);
     expect(sent).toHaveLength(1);
     expect(store.size).toBe(1);
@@ -401,7 +442,7 @@ describe("handleReviewJob — empty head_sha (product lock, I1)", () => {
       log,
     });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(1);
     expect(sent[0]?.head_sha).toBe("");
     expect(kv.get).not.toHaveBeenCalled();
@@ -420,7 +461,7 @@ describe("handleReviewJob — empty head_sha (product lock, I1)", () => {
       log,
     });
 
-    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(outcome.kind).toBe("enqueued");
     expect(queue.send).toHaveBeenCalledTimes(2);
     expect(sent).toHaveLength(2);
   });
@@ -455,36 +496,237 @@ describe("payload hygiene — no secrets", () => {
   });
 });
 
+describe("handleReviewJob — a delivery-scoped abandonment governs admission", () => {
+  const key = idemKey({ installation_id: 12345, owner: "acme", repo: "inspector", pr_number: 42, head_sha: HEAD_SHA });
+
+  function seedAbandonment(db: D1Database, payload: ReviewJobPayload): void {
+    (db as unknown as TestD1).raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(payload), "attempt-abandoned", 1_000);
+  }
+
+  test("a stale queued claim plus an abandonment enqueues the replacement generation", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome.kind).toBe("enqueued");
+    expect(sent).toHaveLength(1);
+    // The abandoned delivery's OWN key would land on its `created` handoff and be
+    // acked without a start; the replacement id names a different delivery.
+    expect(sent[0]!.attachDeliveryId).toStartWith("replacement:");
+    expect(deliveryKeyOf(sent[0]!)).not.toBe(deliveryKeyOf(prPayload()));
+    expect(store.get(key)?.value).toBe("1");
+  });
+
+  test("every redelivery reuses the ONE replacement generation", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+    await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.attachDeliveryId).toBe(sent[0]!.attachDeliveryId);
+    expect(deliveryKeyOf(sent[1]!)).toBe(deliveryKeyOf(sent[0]!));
+  });
+
+  test("a completed claim is never overridden by an abandonment", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "done" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "idempotency hit" });
+    expect(sent).toHaveLength(0);
+    expect(store.get(key)?.value).toBe("done");
+    expect(kv.get).toHaveBeenCalledTimes(1);
+  });
+
+  test("an abandonment for another delivery of the same head leaves this claim skipped", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload({ action: "synchronize" }));
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "idempotency hit" });
+    expect(sent).toHaveLength(0);
+  });
+
+  // F-018/F-020: a stale `1` is not the only claim that can front an abandoned
+  // delivery — a missing/expired key, a landed failure/degraded claim and any
+  // other value must read the same delivery's abandonment.
+  const NON_DONE_CLAIMS: Array<{ label: string; value: string | null }> = [
+    { label: "a missing/expired key", value: null },
+    { label: "a failed claim", value: "failed" },
+    { label: "a degraded claim", value: "degraded" },
+    { label: "any other claim", value: "superseded" },
+  ];
+  for (const { label, value } of NON_DONE_CLAIMS) {
+    test(`${label} plus an abandonment enqueues one replacement generation`, async () => {
+      const { kv, store } = makeKvStub();
+      if (value !== null) store.set(key, { value });
+      const { queue, sent } = makeQueueStub();
+      const log = makeLog();
+      const db = createMigratedTestD1() as unknown as D1Database;
+      seedAbandonment(db, prPayload());
+
+      const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+      expect(outcome.kind).toBe("enqueued");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.attachDeliveryId).toStartWith("replacement:");
+      expect(deliveryKeyOf(sent[0]!)).not.toBe(deliveryKeyOf(prPayload()));
+    });
+  }
+
+  test("a KV read fault still selects the abandonment's replacement", async () => {
+    const { kv, store } = makeKvStub();
+    kv.get.mockRejectedValueOnce(new Error("kv down"));
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome.kind).toBe("enqueued");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachDeliveryId).toStartWith("replacement:");
+    // The miss still claims AFTER the successful enqueue.
+    expect(store.get(key)?.value).toBe("1");
+  });
+
+  test("an abandonment read fault sends nothing and answers a retry", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = abandonmentFaultDb(createMigratedTestD1() as unknown as D1Database);
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome).toEqual({ kind: "retry", reason: "abandonment read fault" });
+    expect(queue.send).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+    expect(log.warn.mock.calls[0]?.[1]).toContain("manual GitHub redelivery");
+  });
+
+  test("a replacement id committed before a lost reply is reused by the explicit redelivery", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+    // The claim UPDATE commits, then the send is lost: nothing is queued and
+    // the head-wide claim is never rewritten.
+    queue.send.mockRejectedValueOnce(new Error("queue unavailable (reply lost)"));
+
+    await expect(handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log })).rejects.toThrow(
+      "reply lost",
+    );
+    expect(store.get(key)?.value).toBe("1");
+    const persistedRow = (db as unknown as TestD1).raw
+      .prepare("SELECT replacement_attach_delivery_id FROM review_settlement_abandonments WHERE delivery_key = ?")
+      .get(deliveryKeyOf(prPayload()));
+    // bun:sqlite answers the SELECT's own shape; the query names the column.
+    const persisted = (persistedRow as { replacement_attach_delivery_id: string | null } | null)
+      ?.replacement_attach_delivery_id;
+    if (persisted === null || persisted === undefined) throw new Error("the replacement id was not persisted");
+    expect(persisted).toStartWith("replacement:");
+
+    // GitHub's explicit redelivery reuses the ONE persisted replacement.
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+    expect(outcome).toEqual({ kind: "enqueued", payload: sent[0]! });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachDeliveryId).toBe(persisted);
+  });
+
+  // F-019: the LOST REPLY is D1's, not the queue's — the replacement UPDATE
+  // commits and the Worker never sees its answer.
+  test("a replacement UPDATE that commits before its reply is lost answers retry, and the explicit redelivery reuses the persisted id", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    const outcome = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kv, queue, replacementReplyLostDb(db)),
+      log,
+    });
+
+    expect(outcome).toEqual({ kind: "retry", reason: "replacement claim fault" });
+    expect(queue.send).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+    expect(log.warn.mock.calls[0]?.[1]).toContain("manual GitHub redelivery");
+    const persistedRow = (db as unknown as TestD1).raw
+      .prepare("SELECT replacement_attach_delivery_id FROM review_settlement_abandonments WHERE delivery_key = ?")
+      .get(deliveryKeyOf(prPayload()));
+    const persisted = (persistedRow as { replacement_attach_delivery_id: string | null } | null)
+      ?.replacement_attach_delivery_id;
+    if (persisted === null || persisted === undefined) throw new Error("the replacement id was not persisted");
+
+    const redelivered = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+    expect(redelivered).toEqual({ kind: "enqueued", payload: sent[0]! });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachDeliveryId).toBe(persisted);
+    expect(deliveryKeyOf(sent[0]!)).not.toBe(deliveryKeyOf(prPayload()));
+  });
+});
+
 describe("idempotencyHit", () => {
-  test("returns true when the key already exists and never writes", async () => {
+  test("returns a hit when the key already exists and never writes", async () => {
     const { kv, store } = makeKvStub();
     store.set("idem:1:a/b:2:sha", { value: "1" });
     const log = makeLog();
 
     const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, log);
 
-    expect(result).toBe(true);
+    expect(result).toEqual({ hit: true, abandonedDelivery: false });
     expect(kv.put).not.toHaveBeenCalled();
   });
 
-  test("returns false when the key is absent", async () => {
+  test("returns a miss when the key is absent", async () => {
     const { kv } = makeKvStub();
     const log = makeLog();
 
     const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, log);
 
-    expect(result).toBe(false);
+    expect(result).toEqual({ hit: false, abandonedDelivery: false });
     expect(kv.put).not.toHaveBeenCalled();
   });
 
-  test("KV get failure returns false (conservative pass) and logs a warning", async () => {
+  test("KV get failure returns a miss (conservative pass) and logs a warning", async () => {
     const { kv } = makeKvStub();
     kv.get.mockRejectedValueOnce(new Error("kv down"));
     const log = makeLog();
 
     const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, log);
 
-    expect(result).toBe(false);
+    expect(result).toEqual({ hit: false, abandonedDelivery: false });
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.warn.mock.calls[0]?.[1]).toContain("D1 fallback");
   });

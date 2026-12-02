@@ -22,7 +22,7 @@ describe("incomplete settlements on review_attempt_handoffs (EXPLAIN QUERY PLAN)
     const detail = (db.raw.query(`EXPLAIN QUERY PLAN ${sql}`).all(0, 0) as Array<{ detail: string }>)
       .map(({ detail }) => detail)
       .join("\n");
-    expect(detail).toMatch(/SEARCH review_attempt_handoffs USING INDEX idx_review_attempt_handoffs_settling/);
+    expect(detail).toMatch(/SEARCH [^ ]+ USING INDEX idx_review_attempt_handoffs_settling/);
     expect(detail).not.toMatch(/^SCAN review_attempt_handoffs$/m);
   });
 

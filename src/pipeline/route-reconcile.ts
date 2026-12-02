@@ -1,10 +1,6 @@
 import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } from "@cloudflare/workers-types";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
-import {
-  IDEMPOTENCY_SECONDS,
-  kvClaimKey,
-} from "../contracts/idem";
 import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
@@ -14,15 +10,22 @@ import { settlementFailureRowStatement, type ReviewFailureInput } from "../store
 
 import {
   beginAttemptSettlementStatement,
-  closeUnownedSettlement,
+  beginUnpublishedSettlement,
+  canReplaySettlement,
+  clearRefusalPendingStatement,
+  clearRecheckDutyStatement,
+  deadLetterSettlement,
   landFailureEffect,
   recordLandedEffectStatement,
   revokeUnsettledLaunchStatement,
+  REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL,
+  REPLAY_ELIGIBLE_GUARD_SQL,
+  SETTLEMENT_OPEN_FOR_ATTEMPT_SQL,
+  recheckAttributionStatement,
+  recheckDutyStatement,
   settlementRecordInsertStatement,
   listCommentClaimsForRecovery,
   listHandoffsForRecovery,
-  clearRefusalPending,
-  clearRecheckDuty,
   listIncompleteSettlements,
   listLateObservedFailures,
   LOST_REPLY_FALLBACK_ERROR,
@@ -33,8 +36,6 @@ import {
   readRefusalPending,
   readRecheckAttribution,
   readRecheckDuty,
-  recordRecheckDuty,
-  recordRecheckAttribution,
   recheckRowExists,
   listOwedSuccessors,
   listUnpublishedLaunchSettlements,
@@ -42,7 +43,7 @@ import {
   recordSettlementAttempt,
   restoreCommentClaimForRecovery,
   settleAttemptIfDischarged,
-  stampOwedSettlementClaim,
+  settlementAbandonmentStatement,
   successorGeneration,
   syncSettledFailureRow,
   touchAttemptHandoff,
@@ -50,6 +51,7 @@ import {
   type AttemptObservation,
   type SettlementEffect,
 } from "../store/review-route-store";
+import type { D1StatementLike } from "../store/types";
 
 /** A handoff is retried only after this quiet period (a live delivery is still trying). */
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -242,8 +244,15 @@ async function landSettlementEffects(
    * nothing here may stamp the head.
    */
   created: boolean | null = null,
+  /**
+   * Whether every write here must re-evaluate the replayer's CURRENT
+   * eligibility (the incomplete lane's replay). A row that became a refused
+   * shape after the deciding read then lands neither the failure record nor the
+   * settlement mark (C-002). Other lanes keep their own launch shapes.
+   */
+  replayEligible = false,
 ): Promise<void> {
-  await ensureRecheckAccounting(env, handoff, nowMs);
+  await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
   if (!landed.has("failure-row")) {
     const recorded = await landFailureEffect(
@@ -252,34 +261,69 @@ async function landSettlementEffects(
         attemptId: handoff.attemptId,
         landed: [...landed],
         failure: await settlementFailureInput(env, handoff, detail, failure),
+        replayEligible,
       },
       nowMs,
     );
+    // A refused batch proves nothing: the guard no longer matched, so neither
+    // the record nor the mark was written. Stop HERE — adding `failure-row` to a
+    // plan nothing landed would let a later mark or dead letter certify a
+    // record that does not exist (F-005).
+    if (!recorded.landed) return;
     owned = recorded.owned;
     landed.add("failure-row");
   }
   if (!landed.has("claim-stamp") && handoff.payload.head_sha) {
-    // ONLY the pass that landed the record may move the head-wide key (a loser or a
-    // repair pass cannot prove its generation), and only a PROVEN write — or a
-    // proven `done` — is the stamped effect: an unreadable claim stays owed, so the
-    // head remains re-triggerable. A repair a non-owner could do is deliberately
-    // not attempted: KV has no compare-and-set, so it could overwrite a fresh
-    // delivery's claim. See `stampOwedSettlementClaim`'s residual note.
-    const stamped = await stampOwedSettlementClaim(env.DB, env.IDEMPOTENCY_KV, {
-      attemptId: handoff.attemptId,
-      key: kvClaimKey(handoff.payload, handoff.payload.head_sha),
-      ttlSeconds: IDEMPOTENCY_SECONDS,
-      owned,
-    });
-    if (stamped === "written" || stamped === "done") landed.add("claim-stamp");
+    // The delivery's OWN abandonment, never the head-wide claim key: KV has no
+    // compare-and-set, so a delayed pass writing the shared key could overwrite a
+    // newer delivery's `1` — or a completed `done` — for the same commit. This
+    // fact is scoped to one delivery and grants no ownership a generation could
+    // lose. The effect and the fact land in ONE batch, so no interruption can
+    // record one without the other; a refused or faulted write stops the pass
+    // before `claim-stamp` is certified, and the row stays owed.
+    //
+    // BOTH statements carry the SAME current lane authority, and the effect
+    // additionally proves THIS delivery's fact exists: a row another owner
+    // settled or dead-lettered after the deciding read then records neither the
+    // fact nor the effect. A zero-change UPDATE rolls nothing back, so an insert
+    // that matched a wider predicate would otherwise leave admission-visible
+    // evidence for an attempt this pass refused (F-014).
+    const laneGuard = replayEligible ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : SETTLEMENT_OPEN_FOR_ATTEMPT_SQL;
+    const [, recorded] = await env.DB.batch([
+      settlementAbandonmentStatement(
+        env.DB,
+        { deliveryKey: handoff.deliveryKey, attemptId: handoff.attemptId, replayEligible },
+        nowMs,
+      ),
+      recordLandedEffectStatement(
+        env.DB,
+        handoff.attemptId,
+        "claim-stamp",
+        `${laneGuard} AND EXISTS (
+           SELECT 1 FROM review_settlement_abandonments a
+            WHERE a.delivery_key = ?4 AND a.attempt_id = ?1
+         )`,
+        [handoff.deliveryKey],
+      ),
+    ] as D1PreparedStatement[]);
+    // A refused (or already-recorded-elsewhere) effect proves nothing HERE: the
+    // settlement may not continue to the mark or the dead letter with
+    // `claim-stamp` unmarked while the abandonment row exists.
+    if ((recorded?.meta.changes ?? 0) !== 1) return;
+    landed.add("claim-stamp");
   }
-  await settleAttemptIfDischarged(env.DB, { attemptId: handoff.attemptId, landed: [...landed] }, nowMs);
+  await settleAttemptIfDischarged(
+    env.DB,
+    { attemptId: handoff.attemptId, landed: [...landed], replayEligible },
+    nowMs,
+  );
   // A pass that could not land the record itself owns nothing here, and the one
-  // effect it may never write is the head-wide claim stamp. Once every other
-  // obligation has landed, leaving the settlement marker would keep this row in
-  // the incomplete lane for an effect no replay can own — so stop scheduling it
-  // and let the owed stamp stand as the recorded residual.
-  if (!owned) await closeUnownedSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed] });
+  // effect it may never write is the head-wide claim stamp. Name that dead letter
+  // so the row leaves the incomplete lane instead of taking a batch slot on every
+  // pass for an effect no replay can own; any other missing effect keeps it
+  // selected. The replayer's launch shape is this lane's guard only — the
+  // lost-reply lane reaches the same write over the `launched` launch it released.
+  await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
 }
 
 /**
@@ -289,6 +333,19 @@ async function landSettlementEffects(
  * is attempt+stage keyed, the attribution fact is keyed by attempt, and a delivery
  * that already emitted is not re-emitted once its fact exists.
  *
+ * Every write here is `replayEligible`-guarded in the recovery lane: the pass
+ * took the row, and a row that lost the replayer's shape must not gain a duty, a
+ * `:recheck` row, an attribution fact or a discharge afterwards. The duty and
+ * its row are one batch (so a crash cannot leave one without the other), and so
+ * are the attribution fact and the two discharges (a discharge is only valid
+ * once the fact is durable).
+ *
+ * The first batch's RESULT is then proven by reading the duty (and its owed
+ * `${attemptId}:recheck` row) back: renewed eligibility is not evidence that a
+ * guarded insert landed, so an unproven first phase stops the round before the
+ * attribution is emitted or anything is discharged. The duty and marker survive
+ * for a later sweep, which lands the real row.
+ *
  * A fault leaves the duty open; the row stays on the incomplete list and the next
  * pass retries.
  */
@@ -296,9 +353,11 @@ async function ensureRecheckAccounting(
   env: ReviewRouteEnv,
   handoff: AttemptHandoff,
   nowMs: number,
+  replayEligible: boolean,
 ): Promise<void> {
   if (!(await readRefusalPending(env.DB, handoff.attemptId))) return;
   let duty = await readRecheckDuty(env.DB, handoff.attemptId);
+  const owed: D1StatementLike[] = [];
   if (duty === null) {
     // The marker is all that survived: register the duty FIRST (so the row and
     // the main failure row this pass writes can never exist without it), owing
@@ -309,48 +368,62 @@ async function ensureRecheckAccounting(
       failureError: null,
       outcome: "absent",
     };
-    await recordRecheckDuty(env.DB, duty, nowMs);
+    owed.push(recheckDutyStatement(env.DB, duty, nowMs, replayEligible));
   }
   if (duty.failureError !== null && !(await recheckRowExists(env.DB, duty.attemptId))) {
-    await settlementFailureRowStatement(
-      env.DB,
-      {
-        target_id: handoff.payload.targetId,
-        installation_id: handoff.payload.installation_id,
-        owner: handoff.payload.owner,
-        repo: handoff.payload.repo,
-        pr_number: handoff.payload.pr_number,
-        head_sha: duty.headSha,
-        stage: "recheck",
-        code: "review.recheck.unaccounted",
-        trackId: handoff.attemptId,
-        message: FAILURE_SUMMARIES["review.recheck.unaccounted"],
-        error: duty.failureError,
-      },
-      `${duty.attemptId}:recheck`,
-    ).run();
+    owed.push(
+      settlementFailureRowStatement(
+        env.DB,
+        {
+          target_id: handoff.payload.targetId,
+          installation_id: handoff.payload.installation_id,
+          owner: handoff.payload.owner,
+          repo: handoff.payload.repo,
+          pr_number: handoff.payload.pr_number,
+          head_sha: duty.headSha,
+          stage: "recheck",
+          code: "review.recheck.unaccounted",
+          trackId: handoff.attemptId,
+          message: FAILURE_SUMMARIES["review.recheck.unaccounted"],
+          error: duty.failureError,
+        },
+        `${duty.attemptId}:recheck`,
+        replayEligible ? { guard: REPLAY_ELIGIBLE_GUARD_SQL, binds: [handoff.attemptId] } : undefined,
+      ),
+    );
   }
-  if (!(await readRecheckAttribution(env.DB, duty.attemptId))) {
+  if (owed.length > 0) await env.DB.batch(owed as D1PreparedStatement[]);
+  // The proof: this pass may only certify what a read-back shows durable.
+  const proven = await readRecheckDuty(env.DB, handoff.attemptId);
+  if (proven === null) return;
+  if (proven.failureError !== null && !(await recheckRowExists(env.DB, proven.attemptId))) return;
+  const attribution = await readRecheckAttribution(env.DB, proven.attemptId);
+  if (!attribution) {
     // At-least-once, like the live emission: log first, then the fact. A pass
     // with no sink cannot certify a line it never emitted, so the duty stays open.
     const sink = env.log?.info;
     if (sink === undefined) {
-      throw new Error(`recheck attribution cannot be replayed for ${duty.attemptId}: no log sink`);
+      throw new Error(`recheck attribution cannot be replayed for ${proven.attemptId}: no log sink`);
     }
     sink(
       {
         ...payloadIdentityFields(handoff.payload),
-        attempt_id: duty.attemptId,
-        head_sha: duty.headSha,
-        recheck_outcome: duty.outcome,
+        attempt_id: proven.attemptId,
+        head_sha: proven.headSha,
+        recheck_outcome: proven.outcome,
         recheck_replayed: true,
       },
       "recheck round accounted — replayed by the route recovery pass",
     );
-    await recordRecheckAttribution(env.DB, duty.attemptId, nowMs);
   }
-  await clearRecheckDuty(env.DB, duty.attemptId);
-  await clearRefusalPending(env.DB, duty.attemptId);
+  // The discharges re-check the attribution fact and the owed row inside their
+  // DELETEs, so a row that lost eligibility between the batches keeps its duty
+  // and marker for the next pass.
+  await env.DB.batch([
+    ...(attribution ? [] : [recheckAttributionStatement(env.DB, proven.attemptId, nowMs, replayEligible)]),
+    clearRecheckDutyStatement(env.DB, proven.attemptId, replayEligible),
+    clearRefusalPendingStatement(env.DB, proven.attemptId, replayEligible),
+  ] as D1PreparedStatement[]);
 }
 
 /**
@@ -470,6 +543,32 @@ async function settleLostReplies(
 
 
 /**
+ * Whether this pass must REFUSE a selected incomplete settlement. Decided before
+ * any write — the fairness stamp included — because a refused row was not this
+ * pass's attempt: mutating it would reorder a row someone else owns. The three
+ * refusals keep their existing owners: a landed `skip` belongs to the successor
+ * outbox; a `launched` launch with no outcome is an unknown paid state, and a
+ * `provisioned` or `abandoned` launch never failed. The last is the lane
+ * itself: a handoff row that no longer exists has nothing to plan. Every
+ * decision includes the failure row the replay would land, and that alone
+ * closes a lane, so the check is the handoff's existence and not a full effect
+ * plan read (C-006). A settlement that started before any launch row existed is
+ * NOT refused: it replays from the handoff's durable effects and the
+ * attempt-keyed failure row, its Check obligation empty because no pair is
+ * frozen.
+ */
+async function settlementRefusal(
+  env: ReviewRouteEnv,
+  handoff: AttemptHandoff,
+  landed: ReadonlySet<SettlementEffect>,
+): Promise<boolean> {
+  if (landed.has("skip")) return true;
+  const launch = await readReviewLaunch(env.DB, handoff.attemptId);
+  if (launch !== null && launch.state !== "failed" && launch.state !== "persisted") return true;
+  return !(await canReplaySettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed, "failure-row"] }));
+}
+
+/**
  * Deliver what the route owes. Per-row faults are isolated: one bad row never
  * stops the pass, and the row stays owed for the next one.
  */
@@ -498,24 +597,40 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     limit: ROUTE_RECOVERY_LIMIT,
   })) {
     try {
-      // The attempt stamp is the bounded-retry mark: this row's turn is spent
-      // even when the settlement below faults or skips, so on the next pass it
-      // yields to rows not yet attempted — and is retried after them, never
-      // dropped (docs/specs/architecture/review-budget.md, "What replays an
-      // incomplete settlement").
-      await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs);
       const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
-      if (landed.has("skip")) continue;
-      const launch = await readReviewLaunch(env.DB, handoff.attemptId);
-      if (launch === null || (launch.state !== "failed" && launch.state !== "persisted")) continue;
+      // Every refusal is decided BEFORE the fairness stamp: a refused row was not
+      // attempted, so it must not be mutated — its bounded-retry order included.
+      // A read fault while deciding is NOT a refusal: the row was this pass's
+      // attempt, so it spends the stamp and retries behind fresher work (I-000709).
+      let decision: "refuse" | "fault" | "accept";
+      try {
+        decision = (await settlementRefusal(env, handoff, landed)) ? "refuse" : "accept";
+      } catch {
+        decision = "fault";
+      }
+      if (decision === "refuse") continue;
+      // Accepted, or a deciding read faulted: TAKE the row with the same
+      // eligibility re-evaluated inside the write (launch state, landed
+      // `skip`, settled and dead-letter facts included), so a row that became
+      // a refused shape after the deciding read is not stamped and lands
+      // nothing. The mark is written BEFORE the settlement work, so a row that
+      // faults still yields to rows not yet attempted on the next pass — and
+      // is retried after them, never dropped
+      // (docs/specs/architecture/review-budget.md, "What replays an incomplete
+      // settlement").
+      if (!(await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs))) continue;
+      if (decision === "fault") continue;
       await landSettlementEffects(
         env,
         handoff,
         landed,
         `settlement replay: the attempt's settlement did not finish (landed: ${
           landed.size === 0 ? "nothing" : [...landed].join(", ")
-        }); the route's recovery pass recorded this failure and finished the settlement`,
+        }); the route's recovery pass recorded this failure in the attempt's settlement record`,
         nowMs,
+        {},
+        null,
+        true,
       );
     } catch {
     }
@@ -541,12 +656,24 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   }
   for (const handoff of unpublished) {
     try {
+      const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
+      // Accepted rows join the FAIR incomplete lane BEFORE any effect. The start
+      // and the fairness take are ONE guarded write that re-evaluates the
+      // selector's own ownership — its journal anti-join, `skip`, open/started
+      // state and persisted launch included — so a row that gained its own
+      // journal or a `skip` after this batch's selection is neither stamped nor
+      // diagnosed as unpublished. A no-match writes nothing at all: no
+      // `publication never started` failure for work the publication lane owns.
+      if (!(await beginUnpublishedSettlement(env.DB, handoff.deliveryKey, nowMs))) continue;
       await landSettlementEffects(
         env,
         handoff,
-        new Set<SettlementEffect>(handoff.settledEffects ?? []),
+        landed,
         `publication never started: the attempt persisted its paid result but no publication was staged for ${handoff.payload.head_sha} before its window closed; the route's recovery pass recorded this failure — re-trigger the review to publish it`,
         nowMs,
+        {},
+        null,
+        true,
       );
     } catch {
     }

@@ -225,7 +225,7 @@ the claim, the table says so; a narrower proof is never labelled a full one.
 | # | Recovery claim | Test | What the test demonstrates |
 |---|---|---|---|
 | 1 | A comment delivery whose claim was already consumed is still recoverable: a redelivery that finds an `owed`/`ambiguous`/`failed` handoff reaches create, and an interruption between consuming the claim and writing the handoff leaves a row the reconciler hands back. | `tests/pipeline/route-recovery-handoff.test.ts` — all four cases | The pre-handoff case is **exercised**: a normal queued claim is consumed by the real consumer, its handoff insert is made to hang (the host dies there), the test observes the state the code produced, then recovers through the reconciler and replays admission. Reverting the consumer to clearing the payload at consumption fails it. |
-| 2 | The settle-once mark proves **completion**, not entry: an interruption after the mark but before the failure row / Check terminal leaves the settlement replayable; the step survives one transient error. | `tests/pipeline/route-recovery-settlement.test.ts` — all ten cases | The mark records **which effects landed** (`settled_effects`) and completes only when the union of every execution's effects covers the settlement's obligation; two racing executions accumulate instead of overwriting. A lost claim stamp is recorded, not swallowed, and a **recovery pass finishes it** (see below). Two cases prove the pass's refusals — an unknown paid state and a skipped delivery are never written — and one proves the ordering directly: an open Check keeps the mark incomplete until the Check row is terminal. The retry is a model of the platform's policy, not the platform. |
+| 2 | The settle-once mark proves **completion**, not entry: an interruption after the mark but before the failure row / Check terminal leaves the settlement replayable; the step survives one transient error. | `tests/pipeline/route-recovery-settlement.test.ts` — the named settle-once, racing-execution, lost-stamp, refusal, ordering and dead-letter cases | The mark records **which effects landed** (`settled_effects`) and completes only when the union of every execution's effects covers the settlement's obligation; two racing executions accumulate instead of overwriting. A lost claim stamp is recorded, not swallowed, and the recovery pass either finishes it or leaves it as a named dead letter (see below). The refusal case drives all four refused shapes — an unknown paid state, a provisioned launch, an abandoned launch and a skipped delivery — and asserts none is stamped, written or dead-lettered; another proves the ordering directly: an open Check keeps the mark incomplete until the Check conclusion is remote-observed. The retry is a model of the platform's policy, not the platform. |
 | 3 | The successor outbox row exists **before** the moved-head settlement that terminalizes the old Check. | `tests/pipeline/route-recovery-successor.test.ts` — both claim-3 cases | The outbox is read **inside** the `terminalize` call; moving the record after terminalization fails the test. The second case kills the host before the successor step and recovers the owed row. |
 | 4 | The successor dedupe key fences sends and identifies its owner; the stored winning payload is what gets sent; a replay of one intent admits once. | `tests/pipeline/route-recovery-successor.test.ts` — both claim-4 cases | The first case drives the real workflow `recordSuccessor` against a competing stored winner: sending the locally built payload instead fails the test. The second covers a replay (one admission) and two independent origins on one head (separate keys, serialized by the guard). |
 | 5 | Error classification carries proof: a `TypeError` is not evidence a create did not land, and "already exists" is not evidence the same instance exists — this attempt's own instance id is read back, or the outcome is unknown. | `tests/pipeline/route-recovery-handoff.test.ts` — all three claim-5 cases | Lying errors are injected and the handoff state distinguishes ambiguous from confirmed. The platform's own `status()` semantics remain a gate item below. |
@@ -245,28 +245,276 @@ assumed away, and three owners cover it in order — each named, none implied:
    sweep) owns the settlement that outlived both — a persistent fault, or an
    instance the platform failed. It selects handoffs whose `settling_ms` is set
    and `settled_ms` is still NULL (quiet for `HANDOFF_RECOVERY_AFTER_MS` = 5
-   minutes, at most `ROUTE_RECOVERY_LIMIT` = 25 rows per pass), and it acts only
-   on evidence it can see:
-   - **a durable outcome on the launch row** — `failed` or `persisted`. A
-     `launched` row with no outcome is the unknown paid state (the container may
-     still be running) and nothing is written for it; a delivery that never
-     provisioned is not a failure either, and a settlement marked `skip` (a moved
-     head) is left to the successor outbox. All three are refused before any
-     write.
-   - **a concluded Check**. The one effect this pass cannot produce is the Check
-     conclusion, so it records `check` only when the attempt's Check row is
-     terminal (`terminal_ms` set) and otherwise leaves the mark incomplete. The
-     check reconciler (`reconcileReviewChecks`) closes that row at its lease, and
-     the next pass records the conclusion — **no mark completes over an open
-     Check**.
+   minutes, at most `ROUTE_RECOVERY_LIMIT` = 25 rows per pass), under six
+   rules — [decision record](../../../.agents/adr/implemented/architecture/2026-12-02-settlement-replayer-contract.md):
+   - **the effect allowlist.** The pass produces exactly `failure-row` (the
+     guarded settlement record insert, `settlementRecordInsertStatement`),
+     `recheck-row` and `recheck-attribution` (`ensureRecheckAccounting`), and
+     `claim-stamp` — the DELIVERY-scoped abandonment
+     (`review_settlement_abandonments`), recorded idempotently by ANY pass once
+     the failure record is durable. It records `check` and never produces a
+     Check conclusion; it never produces `skip` or `publication`. It refuses
+     before any write: a launch row in
+     `launched` with no outcome (the unknown paid state — the container may
+     still be running), a `provisioned` or `abandoned` launch row (a delivery
+     that never provisioned is not a failure), and a handoff whose
+     `settled_effects` carries `skip` (a moved head, left to the successor
+     outbox).
+     A write that affects no row is a REFUSAL, never a landed effect: the
+     guarded failure insert reports whether it wrote the record, found it
+     already durable, or no longer matched its guard, and a refused batch stops
+     the pass before `failure-row` enters its plan — so no later mark or
+     dead-letter computation can certify a record that was never written. The
+     refusal round's accounting (`ensureRecheckAccounting`) re-evaluates the
+     same guard inside EACH of its writes: the duty row and its
+     `${attemptId}:recheck` row are one guarded batch, and the attribution fact
+     plus both discharges are another. The first batch is then PROVEN by reading
+     the duty (and the owed row) back — renewed eligibility is not evidence that
+     a refused insert landed — and an unproven batch stops the round before the
+     attribution line is emitted or anything is discharged. The duty and marker
+     DELETEs require the durable attribution fact and the owed row inside their
+     own predicates, so a second batch can never discharge an obligation whose
+     `${attemptId}:recheck` row is missing. A replay that loses the row after the
+     take therefore lands no accounting at all; the row stays selected, keeps its
+     duty and marker, and the next pass finishes the round. (The attribution
+     LINE is at-least-once by contract — a line whose fact did not land is
+     re-emitted, never the reverse.)
+     The commit's claim is a DELIVERY-scoped D1 fact, never the head-wide KV
+     key: the pass records `review_settlement_abandonments(delivery_key,
+     attempt_id, created_ms)` in the SAME batch as the `claim-stamp` effect
+     (`ON CONFLICT(delivery_key) DO NOTHING`). KV has no compare-and-set, so a
+     delayed or overlapping pass writing the shared key could overwrite a newer
+     delivery's `1` — or a completed `done` — for the same commit; the replayer
+     therefore never writes that key at all. The fact grants no ownership (it
+     is scoped to one queue message), so any pass may record it, and a refused
+     or faulted D1 write stops the pass before `claim-stamp` is certified — the
+     row stays owed and a later pass finishes it. Admission reads the fact to
+     let a redelivery enqueue over a stale `1`, and NEVER overrides `done`.
+     Admission and the persisted handoff share ONE stable ingress identity: the
+     webhook stamps the payload's `attachDeliveryId` from GitHub's
+     `x-github-delivery` header (a random UUID only for a caller with no
+     delivery header) BEFORE `handleReviewJob` runs, and the pre-enqueue hook
+     reuses it, so `deliveryKeyOf` answers the same key for the first enqueue,
+     the queued handoff, the replayer's abandonment and the redelivery. A fresh
+     random id per invocation would name a delivery the redelivery can never
+     look up.
+     The abandonment row also carries the delivery's ONE replacement generation
+     (`replacement_attach_delivery_id`). A redelivery over the stale `1` must
+     NOT re-enqueue the abandoned delivery's key: that key lands on the
+     abandoned handoff's `created` state and is acked without a replacement. So
+     admission atomically claims (or reads back) the replacement attachment id
+     and enqueues `{...payload, attachDeliveryId: replacement}` — a DIFFERENT
+     `deliveryKeyOf`, so the consumer starts one replacement attempt and stops
+     every duplicate on that handoff's `created` state. The first claimant mints
+     the id; later redeliveries reuse it. A claim fault is retryable (the
+     original payload is never enqueued under an abandonment): the webhook
+     answers a retryable non-2xx and **manual GitHub redelivery** retries the
+     claim — GitHub does not retry a failed webhook delivery on its own.
+     The abandonment is read for EVERY non-`done` KV outcome — `1`,
+     missing/expired, `failed`, `degraded`, any other value, or a KV read fault
+     — because any of them can front an abandoned delivery; `done` alone
+     outranks it. A D1 fault on that read is NOT a conservative enqueue: the
+     webhook answers a retryable non-2xx with an actionable sentence and sends
+     nothing, because the abandoned payload must never be enqueued. The
+     supported recovery is **manual GitHub redelivery** — the operator
+     redelivers the event once D1 answers, and the redelivery reuses the
+     delivery's persisted replacement id (a claim UPDATE that committed before
+     a lost reply is read back, not re-minted). The Check-rerun delivery marker
+     stores the ADMITTED payload (versioned), not the request's freshly
+     resolved head, so a watermark fault or advance cannot make an abandoned
+     rerun look healthy: the guard reads THAT delivery's abandonment and only a
+     successful read that finds none allows the healthy-duplicate 200. A
+     faulting read or an unreadable marker answers the retryable non-2xx with
+     nothing sent — never a fall-through that could send a duplicate. A
+     supported version missing any identity field it needs to reconstruct the
+     delivery (`head_sha`, `attachDeliveryId`, `botRef.appId`, a positive
+     integer `rerun_check_run_id`) is unreadable under that same rule, and a
+     marker whose delivery scope (installation, owner, repo, PR,
+     `botRef.appId`, `targetId`, `rerun_check_run_id`) disagrees with the
+     redelivery is retried, not sent. The signed rerun id is what separates the
+     rerun's claim key from the ordinary head's, so a missing or a different id
+     must never be replayed against the ordinary key. A legacy bare marker uses the current request's key
+     with the SAME success-only rule: only a successful read that finds no
+     abandonment may skip, and a fault answers the retryable non-2xx so a
+     manual redelivery can still recover it. A recovery replays the admitted
+     head and attachment id but executes with the Bot selected for THIS
+     redelivery, because `botId` is not part of `deliveryKeyOf` and a stale
+     execution choice must not outlive a scope change.
+     The abandonment INSERT and the `claim-stamp` effect it certifies carry the
+     SAME in-statement lane authority, and the effect additionally proves the
+     matching abandonment row exists: the replayer's replay uses its own
+     eligibility predicate, every other lane the open-row one, so a row another
+     owner settled or dead-lettered at the batch records neither. Both
+     statements are in one D1 transaction, but a zero-change UPDATE rolls
+     nothing back — an INSERT evaluated against a wider predicate could leave
+     admission-visible evidence for an attempt the pass refused.
+     The `claim-stamp-unowned` dead-letter arm remains for a caller that cannot
+     record the abandonment; the route always can, so it records and continues.
+   - **Check proof.** The one effect this pass cannot produce is the Check
+     conclusion, so it records `check` only from the attempt's frozen
+     `(attempt_key, attempt_generation)` pair, read as a three-value proof
+     (`CheckProof`): a Check row with `terminal_ms` and
+     `recovery_state IN ('done','remote-unconfirmed')` is `remote-observed`;
+     `terminal_ms` with `recovery_state = 'local-error'` is `local-abandoned`
+     (the row was parked locally, not concluded); no pair, or `terminal_ms`
+     NULL, is `absent`. Only `remote-observed` lands `check`, and the proof is
+     read INSIDE the settlement UPDATE — never before it — so no
+     read-then-write window remains. A `check` stored by an EARLIER settlement
+     write, or supplied by a caller, is discarded before the proof is
+     re-derived: the current write's proof is authoritative, so a Check that
+     reopened or was parked locally after that write neither lands nor
+     certifies. The check reconciler
+     (`reconcileReviewChecks`) attempts to close that row at its lease; a later
+     pass records the conclusion only after it selects the row and its write
+     succeeds, and only once the proof is `remote-observed` — **no mark
+     completes over an open Check**, and none over a locally abandoned one.
+   - **the dead letter.** `deadLetterSettlement` leaves the lane by name only
+     on an exact missing-set match: the missing set is exactly `["check"]` and
+     the Check proof is `local-abandoned`, or it is exactly `["claim-stamp"]`
+     and this pass does not own the record. The stamp arm is preserved for a
+     caller that cannot record the delivery-scoped abandonment; the route always
+     can, so it records the fact and continues instead of naming the arm. The
+     write re-evaluates the row's
+     CURRENT missing set: its arm's own condition (`CHECK_REMOTE_OBSERVED_SQL`
+     for the stamp arm, `recovery_state = 'local-error'` for the check arm) and
+     the refusal fact the plan read — the `review_refusal_pending` marker's
+     exact presence or absence. A marker that was present at the read must
+     still be present AND owe nothing further: its attribution line and, when
+     its duty shipped a failure, the `${attemptId}:recheck` row must be
+     durable. A marker that appeared after the read may not have registered its
+     duty yet, so attribution presence alone never proves its obligations
+     durable. A marker already present at the read whose
+     `review_recheck_duties` row does not exist is not dead-letter eligible: the
+     recheck accounting owner (`ensureRecheckAccounting`) registers that duty
+     and finishes the round first, so the call writes nothing and the row stays
+     selected. A Check that reopened or concluded, or a refusal that started or
+     cleared, between the read and the UPDATE writes nothing and leaves the row
+     selected. It writes
+     `review_attempt_handoffs.settlement_dead_letter` (`TEXT NULL`,
+     CHECK-constrained to `'check-local-abandoned'` or `'claim-stamp-unowned'`,
+     and to NULL whenever `settled_ms` is set) together with
+     `settling_ms = NULL`; `settled_effects` keeps what landed, and
+     `settled_ms` stays NULL —
+     the report counts it under `unsettled`. The disposition is TERMINAL: the
+     row leaves both `listIncompleteSettlements` and
+     `listUnpublishedLaunchSettlements` (each excludes a named dead letter),
+     `beginAttemptSettlement` cannot re-open it (`settling_ms` is never written
+     on a named row), and the shared settlement statements never rewrite its
+     stored effects. A missing `check` whose proof is `absent`, any multi-effect
+     missing set and any other missing effect are never dead-lettered; that row
+     stays selected. The ROW guard is the LANE's shape, never the arm's: the
+     replayer's launch term applies to the incomplete lane only, because the
+     lost-reply lane reaches the same write over the `launched` launch it
+     releases, and borrowing the replayer's term there would refuse its
+     authorized arm.
+     `check-local-abandoned` has no authorized revival in this contract:
+     `reopenTerminalCorrection` reopens only `remote-unconfirmed`, never
+     `local-error`, so such a handoff stays dead-lettered until an owner acts.
+   - **launch-less replay.** A selected settlement whose attempt has no
+     `review_launches` row replays from the handoff's `settled_effects` (what
+     landed) and the attempt-keyed `review_failures` row (whether the failure is
+     already recorded); its Check obligation is empty because no pair is
+     frozen. The pass never writes a launch row.
+   - **settlement authority.** Post-deadline Check writes are authorized by
+     `settling_ms` (the settlement started) and by the recovery lease
+     (`review_checks.lease_until_ms = now + CHECK_LEASE_MS`, which lets this
+     holder write). `execution_deadline_ms` is never assigned by a settlement
+     claim. A recovery take (`settle_attempt_ms`) is a stronger fact: the
+     recovery pass owns the attempt, so a live claimant's Check terminalization
+     refuses to send. The guard reads the REVIEW attempt id, never the Check
+     row's own id; the live settlement's own claims carry no marker and keep
+     terminalizing inline. The terminal dispatch claim is ONE write: it
+     re-proves the exact Check lease is still live and, for a live caller, that
+     the named review attempt carries no take — a take that lands after the
+     early marker read still refuses the send. Live Check intent writes carry
+     the same predicate; the check reconciler declares itself `recovery` and is
+     never fenced.
+   - **liveness scope.** Fair ordering is the queue's only guarantee: a pass
+     stamps `settle_attempt_ms` only on the attempt it ACCEPTS, so an
+     already-attempted row yields to rows not yet attempted, and fresh work is
+     never starved behind it. The take re-evaluates the row's CURRENT shape
+     inside the write (settled, named dead letter, landed `skip`, launch
+     state), and the effects that follow carry the same guard: a row that
+     becomes a refused shape after the deciding read is neither stamped nor
+     written, and a deciding-read fault on a still-eligible row still spends
+     its stamp. A refused row (a landed `skip`, a `launched`,
+     `provisioned` or `abandoned` launch) is never stamped and the selector
+     excludes its shape, so it can neither reorder the queue nor take a batch
+     slot. A terminal disposition is guaranteed only when a selected row reaches
+     an effect plan, matches one of the two exact dead-letter arms, is not
+     refused for a refusal marker with no accounting duty, and its guarded
+     UPDATE writes; it then leaves the selection set on that pass and is never
+     selected again.
+     Refused rows (`launched`, `provisioned` or `abandoned`, or landed `skip`)
+     are excluded from this lane's selector while the refusal holds and stay
+     with their existing owners: this pass is not what moves them. A `skip` is
+     owed to the successor outbox; a `launched` row (`paid-unknown`) and a
+     `provisioned` or `abandoned` row (`never-paid`, `owned-by-cleanup`) belong
+     to the launch row's retention and cleanup owner. A missing `check` with
+     `absent` proof stays with the check reconciler, which attempts closure at
+     its lease but may not reach it; a refusal marker whose accounting duty is
+     not recorded yet stays with the recheck accounting owner, which registers
+     it. Those, a retryable fault inside the pass, and selection-budget delay
+     (25 rows per pass) leave an ACCEPTED but unresolved row selected with no
+     fixed completion bound. The cadence is the sweep's: each sweep is an opportunity to
+     select up to 25 eligible rows after the 5-minute quiet window, not a
+     guaranteed per-row reconsideration, and selection-budget delay is
+     unbounded. A later pass records a conclusion only after it selects the row
+     and its write succeeds; a persistent retryable fault can still prevent
+     recording. No fixed per-row completion interval is promised.
    It lands the effects that need no dead host's memory — the failure row, marked
-   `settlement replay: …`, and the commit's failed-claim stamp — and completes
+   `settlement replay: …`, and the delivery-scoped abandonment — and completes
    the mark only when the UNION of every execution's effects covers the
-   settlement's obligation (row, the Check when the attempt had one, the stamp
-   when the delivery names a commit).
-   The cadence is the sweep's, so an abandoned settlement is finished within one
-   sweep interval plus the 5-minute quiet window, and one Check lease for the
-   conclusion — not instantly, and not never.
+   settlement's obligation (row, the Check when the attempt had one, the claim
+   fact when the delivery names a commit). A completed settlement is immutable: the
+   statement's own predicate requires `settled_ms IS NULL`, so a later
+   execution can neither merge an effect into nor strip the stored
+   `settled_effects` of a row that already completed. A named dead letter is
+   fenced by the same statement (`settlement_dead_letter IS NULL`).
+
+   The persisted-but-unpublished lane (a paid result with no staged publication)
+   moves an accepted row into this FAIR lane BEFORE it writes effects: ONE
+   guarded transition writes `settling_ms` and `settle_attempt_ms` together and
+   re-evaluates the selector's own ownership at that boundary — still open and
+   never started, `state = 'created'`, a `persisted` launch, its frozen deadline
+   passed, no landed `skip`, no named dead letter and no journal of its own — so
+   a row that gained its own publication after selection is neither stamped nor
+   diagnosed. A no-match writes nothing at all: no `publication never started`
+   failure and no settlement for work the publication lane owns. The take's
+   `settle_attempt_ms` is the RECOVERY OWNERSHIP MARKER: a live consumer starts
+   a settlement with `settling_ms` alone and never stamps it, so only a
+   recovered take fences a live write. Staging is fenced from the other side:
+   when the payload names its attempt, `stagePublication`'s INSERT is refused
+   if that attempt was recovery-owned, settled, or dead-lettered — never on
+   `settling_ms` alone. That ownership recheck runs AGAIN after the existing
+   journal is read: a promotion can win between the INSERT's fence and the
+   conflict read, and a caller that then treated the foreign row as its own
+   would go on to write losing effects. Whichever write wins first owns the
+   row — a staged journal blocks the promotion, a recovery take blocks the
+   journal — and the ownership refusal OUTRANKS an existing journal: a
+   recovery-owned attempt answers `null` even when another attempt's immutable
+   row exists for the same scope+head+kind, and that row is never modified or
+   adopted. A caller that loses the race yields without publishing: collect
+   returns settled, and the degraded notice treats the refusal as a
+   settlement-owned outcome — no Check conclusion, no publication effect and no
+   `IDEM_DEGRADED` claim, with its staging lease released in `finally`. The
+   same marker fences the other writes a losing caller could attempt: the
+   degraded PRE-STAGE target-contention path answers `settlement-owned` when
+   recovery owns the attempt (otherwise it keeps the existing failed-publication
+   behavior), Check terminalization refuses to send for a recovery-owned review
+   attempt, the live publication settlement's write predicate requires
+   `settle_attempt_ms IS NULL`, and the final degraded KV claim is skipped when
+   the pre-read sees recovery ownership. That KV skip is BEST-EFFORT: KV has no
+   compare-and-set, so a value written after a later take is still safe —
+   admission reads the delivery's abandonment for every non-`done` outcome
+   (`degraded` included) and starts the replacement generation. Only an eligible
+   caller that hits a journal conflict keeps the existing "immutable payload
+   wins" behavior. A full batch of older
+   rows whose abandonment write keeps faulting therefore leaves the unpublished
+   batch on the next sweep, and a younger healthy row gets its turn. The
+   selector keeps a `failure-row`-without-`claim-stamp` row because that
+   missing fact is recoverable work — any pass may record it — not a reason to
+   hide the row.
 
 **The settlement record is one guarded insert.** A settlement record is the row
 keyed by the ATTEMPT itself, or — for a build before that key — a row carrying the
@@ -277,7 +525,7 @@ it, even when only its `track_id` names the attempt. The insert is guarded by th
 same existence predicate and evaluated inside the write, so existence is a fact of
 the batch — a concurrent settlement cannot slip a record in between the decision
 and the statement. Its `changes` is the only proof that THIS pass created the
-record, and hence the only proof the head-wide claim may rest on; `ON CONFLICT(id)`
+record; `ON CONFLICT(id)`
 keeps two simultaneous replays harmless. A retry under the SAME attempt id
 therefore adds no second record, while a retry under a NEW attempt id is a
 different attempt and legitimately gets its own.

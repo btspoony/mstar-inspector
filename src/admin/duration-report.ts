@@ -120,6 +120,7 @@ type DurationRow = {
   launch_state: string | null;
   check_key: string | null;
   check_terminal_ms: number | null;
+  check_recovery_state: string | null;
 };
 
 function executionEndOf(row: DurationRow): number | null {
@@ -139,7 +140,14 @@ function hasSettlementRecord(raw: string | null): boolean {
 
 function checkClosedAt(row: DurationRow, settledMs: number): boolean {
   if (row.check_key === null) return true;
-  return row.check_terminal_ms !== null && row.check_terminal_ms <= settledMs;
+  // The settlement's Check proof, read from the same facts: a locally abandoned
+  // row carries `terminal_ms` but was never concluded remotely.
+  return (
+    row.check_terminal_ms !== null &&
+    row.check_recovery_state !== null &&
+    (row.check_recovery_state === "done" || row.check_recovery_state === "remote-unconfirmed") &&
+    row.check_terminal_ms <= settledMs
+  );
 }
 
 /**
@@ -159,7 +167,7 @@ export async function readReviewDurationReport(
       `SELECT h.state AS handoff_state, h.enqueued_ms, h.created_ms, h.settling_ms, h.settled_ms,
               h.settled_effects,
               l.state AS launch_state, l.persisted_at_ms, l.attempt_key AS check_key,
-              c.terminal_ms AS check_terminal_ms
+              c.terminal_ms AS check_terminal_ms, c.recovery_state AS check_recovery_state
          FROM review_attempt_handoffs h
          LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
          LEFT JOIN review_checks c
