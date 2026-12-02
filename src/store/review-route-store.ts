@@ -13,6 +13,7 @@ import { IDEM_FAILED, putAbandonClaim, type AbandonClaimWrite } from "../contrac
 import { FAILURE_SUMMARIES, isFailureCode, type FailureCode } from "../contracts/failure-codes";
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
 import { assertFailureStage, type ReviewFailureInput } from "./failure-store";
+import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { D1Like, D1StatementLike } from "./types";
 
 export type AttemptHandoffState = "owed" | "ambiguous" | "created" | "failed";
@@ -85,6 +86,7 @@ export type AttemptHandoff = {
   settledEffects: SettlementEffect[] | null;
   settlingMs: number | null;
   observation: AttemptObservation | null;
+  knownStop: KnownStop | null;
   reviewedHeadSha: string | null;
 };
 
@@ -198,6 +200,7 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
   const {
     [OBSERVATION_KEY]: raw,
     [REVIEWED_HEAD_KEY]: reviewedHead,
+    [KNOWN_STOP_KEY]: storedKnownStop,
     ...payload
   } = JSON.parse(row.payload_json) as ReviewJobPayload & Record<string, unknown>;
   return {
@@ -212,6 +215,7 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
     settledEffects: row.settled_effects === null ? null : (JSON.parse(row.settled_effects) as SettlementEffect[]),
     settlingMs: row.settling_ms,
     observation: toObservation(raw),
+    knownStop: toKnownStop(storedKnownStop),
     reviewedHeadSha: typeof reviewedHead === "string" && reviewedHead !== "" ? reviewedHead : null,
   };
 }
@@ -222,6 +226,124 @@ function toObservation(value: unknown): AttemptObservation | null {
   if (!isFailureCode(code) || typeof message !== "string" || message === "") return null;
   if (cause !== undefined && typeof cause !== "string") return null;
   return { code, message, ...(cause === undefined ? {} : { cause }) };
+}
+
+/**
+ * The typed budget stop an attempt already decided: the failure code its
+ * settlement chose, the anchor verdict that limited the window, and the whole
+ * typed outcome. Carried as row state on the handoff (never queue payload), so
+ * the Check's reconcile reads the ONE stop fact instead of re-deriving a
+ * category from a window. First writer wins — a replay must not replace the
+ * fact the frozen Check pair already points at.
+ */
+export type KnownStop = {
+  code: "review.budget.preparation_spent" | "review.budget.runner_spent";
+  limitedBy: LimitedBy;
+  budgetOutcome: BudgetExhaustedOutcome;
+};
+
+const KNOWN_STOP_KEY = "knownStop";
+
+const KNOWN_STOP_CODES: Record<KnownStop["code"], true> = {
+  "review.budget.preparation_spent": true,
+  "review.budget.runner_spent": true,
+};
+
+/** The exact key set a stored outcome must carry; a partial shape reads as null. */
+const BUDGET_OUTCOME_KEYS = [
+  "kind",
+  "cause",
+  "budgetWindow",
+  "limitedBy",
+  "tier",
+  "budgetMs",
+  "seatsDispatched",
+  "seatsStopped",
+  "changedLines",
+] as const;
+
+function isBudgetOutcome(value: unknown): value is BudgetExhaustedOutcome {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record.kind !== "budget-exhausted") return false;
+  return BUDGET_OUTCOME_KEYS.every((key) => key in record);
+}
+
+/**
+ * Validate a stored leaf. Anything that is not this exact vocabulary reads as
+ * `null`: a row written by another build must leave the Check on its own
+ * fallback rather than name a category the facts do not prove.
+ */
+function toKnownStop(value: unknown): KnownStop | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { code, limitedBy, budgetOutcome } = value as Record<string, unknown>;
+  if (typeof code !== "string" || !(code in KNOWN_STOP_CODES) || !isFailureCode(code)) return null;
+  if (limitedBy !== "tier-ceiling" && limitedBy !== "derived-cap") return null;
+  if (!isBudgetOutcome(budgetOutcome)) return null;
+  return { code: code as KnownStop["code"], limitedBy, budgetOutcome };
+}
+
+/** `json_extract` hands an object leaf back as JSON text on both engines. */
+function parseStoredJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist the attempt's one typed stop. `false` means no handoff row carries
+ * this attempt (a delivery that never reached admission) or one is already
+ * recorded — the first writer wins, and the settlement never retries a write.
+ */
+export async function recordKnownStop(
+  db: D1Like,
+  input: { attemptId: string; stop: KnownStop; nowMs: number },
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET payload_json = json_set(payload_json, '$.${KNOWN_STOP_KEY}', json(?)),
+              updated_ms = ?
+        WHERE attempt_id = ?
+          AND json_extract(payload_json, '$.${KNOWN_STOP_KEY}') IS NULL`,
+    )
+    .bind(JSON.stringify(input.stop), input.nowMs, input.attemptId)
+    .run();
+  return written.meta.changes === 1;
+}
+
+export async function readKnownStop(db: D1Like, attemptId: string): Promise<KnownStop | null> {
+  const row = await db
+    .prepare(
+      `SELECT json_extract(payload_json, '$.${KNOWN_STOP_KEY}') AS known_stop
+         FROM review_attempt_handoffs WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<{ known_stop: unknown }>();
+  return row === null ? null : toKnownStop(parseStoredJson(row.known_stop));
+}
+
+/**
+ * Read the stop through a Check attempt id: the pair the Check froze at
+ * creation resolves the launch, and the launch names the attempt whose handoff
+ * carries the fact. An unfrozen pair (or any missing hop) answers `null`.
+ */
+export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string): Promise<KnownStop | null> {
+  const row = await db
+    .prepare(
+      `SELECT json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}') AS known_stop
+         FROM review_checks c
+         JOIN review_launches l
+           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+         JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+        WHERE c.id = ?`,
+    )
+    .bind(checkAttemptId)
+    .first<{ known_stop: unknown }>();
+  return row === null ? null : toKnownStop(parseStoredJson(row.known_stop));
 }
 
 /**

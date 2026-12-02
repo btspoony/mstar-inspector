@@ -42,6 +42,7 @@ const BUDGET_RECORD = {
   kind: "budget-exhausted" as const,
   cause: "runner-deadline" as const,
   budgetWindow: "runner" as const,
+  limitedBy: "tier-ceiling" as const,
   tier: "default" as const,
   budgetMs: 600_000,
   seatsDispatched: 3,
@@ -177,7 +178,19 @@ describe("every terminal path persists a category (or deliberately none)", () =>
         outcome: "budget-exhausted",
         gate: null,
         review: null,
-        budgetExhaustion: { ...BUDGET_RECORD, cause: "consumer-deadline", budgetWindow: "preparation" },
+        budgetExhaustion: { ...BUDGET_RECORD, cause: "consumer-deadline", budgetWindow: "preparation", limitedBy: "derived-cap" },
+      }),
+      status: "cap-stop",
+    },
+    {
+      path: "cap-stop: runner window capped by the derived limit",
+      decided: decideConclusion({
+        executor: null,
+        proof: null,
+        outcome: "budget-exhausted",
+        gate: null,
+        review: null,
+        budgetExhaustion: { ...BUDGET_RECORD, budgetWindow: "runner", limitedBy: "derived-cap" },
       }),
       status: "cap-stop",
     },
@@ -235,7 +248,7 @@ describe("every terminal path persists a category (or deliberately none)", () =>
         outcome: "budget-exhausted",
         gate: null,
         review: null,
-        budgetExhaustion: { ...BUDGET_RECORD, cause, budgetWindow: "preparation" },
+        budgetExhaustion: { ...BUDGET_RECORD, cause, budgetWindow: "preparation", limitedBy: "derived-cap" },
       });
       expect(decided.failureStatus).toBe("cap-stop");
       expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);

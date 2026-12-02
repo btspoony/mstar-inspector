@@ -18,6 +18,7 @@ import {
 } from "../contracts/idem";
 import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes } from "../review/schema";
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
+import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import { REVIEW_SEATS } from "../../packages/shared/src/runtime";
@@ -64,6 +65,7 @@ import {
   readRecheckAttribution,
   markRefusalPending,
   recordAttemptObservation,
+  recordKnownStop,
   recordReviewedHead,
   attemptFailureStoryExists,
   recordRecheckAttribution,
@@ -75,6 +77,7 @@ import {
   settlementStatementIfDischarged,
   successorIntentOf,
   type SettlementEffect,
+  type KnownStop,
 } from "../store/review-route-store";
 import {
   applyPublishedLifecycle,
@@ -1963,6 +1966,7 @@ export type PreparedAttempt = {
   runnerDeadlineMs: number;
   runnerRequestedMs: number;
   runnerEffectiveMs: number;
+  runnerLimitedBy: LimitedBy;
   budget: {
     requested_ms: number;
     effective_ms: number;
@@ -2687,6 +2691,8 @@ export type PhaseFailureContext = {
   runnerReturned: boolean;
   tier: ReviewLevel;
   budgetMs: number;
+  /** The anchor verdict: which limit set the runner window (defaults to the derived cap). */
+  limitedBy?: LimitedBy;
   changedLines: number | null;
   sendAttemptPublicationId: string | null;
   rateLimited?: "primary" | "secondary" | null;
@@ -2794,6 +2800,7 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
         cause: "consumer-deadline",
         tier: ctx.tier,
         budgetWindow: err.window,
+        limitedBy: err.window === "preparation" ? "derived-cap" : (ctx.limitedBy ?? "derived-cap"),
         budgetMs: ctx.budgetMs,
         seatsDispatched: 0,
         seatsStopped: 0,
@@ -3670,6 +3677,7 @@ async function preparePhase(
       runnerDeadlineMs: anchor.execDeadlineMs,
       runnerRequestedMs: anchor.requestedBudgetMs,
       runnerEffectiveMs: anchor.effectiveBudgetMs,
+      runnerLimitedBy: anchor.limitedBy,
       budget: {
         requested_ms: anchor.requestedBudgetMs,
         effective_ms: anchor.effectiveBudgetMs,
@@ -3815,6 +3823,7 @@ export async function reviewAttempt(
         requestedBudgetMs: prepared.runnerRequestedMs,
         effectiveBudgetMs: prepared.runnerEffectiveMs,
         execDeadlineMs: prepared.runnerDeadlineMs,
+        limitedBy: prepared.runnerLimitedBy,
       },
       observedChangedLines: prepared.observedChangedLines,
       seats: prepared.seatSelection?.seats,
@@ -3833,6 +3842,7 @@ export async function reviewAttempt(
         ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
         tier: ref.level,
         budgetMs: prepared.runnerEffectiveMs,
+        limitedBy: prepared.runnerLimitedBy,
         changedLines: prepared.observedChangedLines,
         sendAttemptPublicationId: null,
       },
@@ -3881,6 +3891,7 @@ export async function collectAttempt(
         ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
         tier: ref.level,
         budgetMs: prepared.runnerEffectiveMs,
+        limitedBy: prepared.runnerLimitedBy,
         changedLines: prepared.observedChangedLines,
         sendAttemptPublicationId: null,
       },
@@ -5078,6 +5089,27 @@ export async function settleAttemptFailure(
   let durableOutcome = false;
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
+    // The typed stop is persisted FIRST: the Check's reconcile reads it through
+    // the frozen pair, so it must exist before any Check write can terminalize.
+    try {
+      const recorded = await recordKnownStop(deps.env.DB, {
+        attemptId,
+        // `failure.class === "budget"` fixes the code to one of this pair.
+        stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
+        nowMs: Date.now(),
+      });
+      if (!recorded) {
+        deps.log.warn(
+          { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+          "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
+        );
+      }
+    } catch (recordErr) {
+      deps.log.warn(
+        { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+        `known stop write failed (the exhaustion settlement continues): ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`,
+      );
+    }
     if (
       deps.checks !== undefined &&
       check !== undefined &&
