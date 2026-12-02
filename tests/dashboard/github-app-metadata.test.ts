@@ -7,7 +7,7 @@
  *     iat backdated for clock drift, and the signature VERIFIABLE with the
  *     public key of the key whose PEM was handed in;
  *   - key formats: PKCS#8 and PKCS#1 PEMs both accepted (the
- *     normalizePrivateKey reuse — the lock-L1 copy's first src consumer);
+ *     normalizePrivateKey reuse from packages/shared/src/private-key.ts);
  *   - failure injection → structured `{ok:false}`, NEVER a throw: OpenSSH
  *     PEM, garbage/empty PEM, fetch rejection (network/abort), HTTP
  *     non-200, and an unexpected payload (missing name);
