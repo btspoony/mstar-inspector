@@ -7,6 +7,9 @@ import {
   LOST_REPLY_FALLBACK_ERROR,
   LOST_REPLY_FALLBACK_SHAPE,
   readAttemptHandoff,
+  readKnownStop,
+  readKnownStopForCheck,
+  recordKnownStop,
   recordReviewedHead,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
@@ -306,5 +309,184 @@ describe("attemptFailureStoryExists", () => {
       message: "the review was refused before it started",
     });
     expect(await attemptFailureStoryExists(db, ATTEMPT)).toBe(false);
+  });
+});
+/**
+ * The typed stop the attempt settled on: one fact on the handoff row, written
+ * once, read back through the Check pair the launch froze. A malformed or
+ * foreign leaf must never name a category the stored facts do not prove.
+ */
+describe("knownStop row state", () => {
+  const BOT = "bot-known-stop";
+  const ATTEMPT = "attempt-known-stop";
+  const CHECK_ID = "check-known-stop";
+  const KEY = "acme/widgets#7:created:issue_comment";
+
+  const STOP = {
+    code: "review.budget.runner_spent" as const,
+    limitedBy: "tier-ceiling" as const,
+    budgetOutcome: {
+      kind: "budget-exhausted" as const,
+      cause: "runner-deadline" as const,
+      budgetWindow: "runner" as const,
+      limitedBy: "tier-ceiling" as const,
+      tier: "default" as const,
+      budgetMs: 600_000,
+      seatsDispatched: 3,
+      seatsStopped: 2,
+      changedLines: 12,
+    },
+  };
+
+  const DERIVED = {
+    ...STOP,
+    limitedBy: "derived-cap" as const,
+    budgetOutcome: { ...STOP.budgetOutcome, limitedBy: "derived-cap" as const },
+  };
+
+  function seedCheckRow(db: TestD1, generation: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_checks
+           (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+            triggered_by, action, attempt_key, generation, external_id, create_state,
+            execution_deadline_ms, desired, observed, recovery_state, created_ms, updated_ms)
+         VALUES (?, ?, 424242, 123, 'acme', 'widgets', 7, ?, 'issue_comment', 'review', ?, ?, ?, 'known', 1000, 'in_progress', 'unknown', 'pending', 1000, 1000)`,
+      )
+      .run(CHECK_ID, BOT, "a".repeat(40), KEY, generation, `${CHECK_ID}:${generation}`);
+  }
+
+  function seedLaunchRow(db: TestD1, generation: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms)
+         VALUES (?, ?, ?, 'provisioned', 1000)`,
+      )
+      .run(ATTEMPT, KEY, generation);
+  }
+
+  test("a written stop round-trips and never enters the recovery payload", async () => {
+    const db = createMigratedTestD1();
+    const payload = await seedHandoff(db, ATTEMPT);
+
+    expect(await recordKnownStop(db, { attemptId: ATTEMPT, stop: STOP, nowMs: 2_000 })).toBe(true);
+    expect(await readKnownStop(db, ATTEMPT)).toEqual(STOP);
+
+    const handoff = await readAttemptHandoff(db, deliveryKeyOf(payload));
+    expect(handoff?.knownStop).toEqual(STOP);
+    expect(handoff?.payload).not.toHaveProperty("knownStop");
+  });
+
+  test("the first writer wins: a replay never replaces the fact", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+
+    expect(await recordKnownStop(db, { attemptId: ATTEMPT, stop: STOP, nowMs: 2_000 })).toBe(true);
+    expect(await recordKnownStop(db, { attemptId: ATTEMPT, stop: DERIVED, nowMs: 3_000 })).toBe(false);
+    expect(await readKnownStop(db, ATTEMPT)).toEqual(STOP);
+  });
+
+  test("the Check pair resolves the stop; an unfrozen pair answers null", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, BOT, 424242);
+    await seedHandoff(db, ATTEMPT);
+    seedCheckRow(db, 1);
+    seedLaunchRow(db, 1);
+    await recordKnownStop(db, { attemptId: ATTEMPT, stop: STOP, nowMs: 2_000 });
+
+    expect(await readKnownStopForCheck(db, CHECK_ID)).toEqual(STOP);
+
+    // A later generation is another attempt's row, never this Check's.
+    db.raw.prepare("UPDATE review_launches SET attempt_generation = 2 WHERE attempt_id = ?").run(ATTEMPT);
+    expect(await readKnownStopForCheck(db, CHECK_ID)).toBeNull();
+  });
+
+  test("a malformed stored value reads as null on both faces", async () => {
+    const db = createMigratedTestD1();
+    const payload = await seedHandoff(db, ATTEMPT);
+    await recordKnownStop(db, { attemptId: ATTEMPT, stop: STOP, nowMs: 2_000 });
+    db.raw.prepare(`UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownStop', json('{"code":"review.budget.runner_spent","limitedBy":"nope","budgetOutcome":{}}'))`).run();
+
+    expect(await readKnownStop(db, ATTEMPT)).toBeNull();
+    const handoff = await readAttemptHandoff(db, deliveryKeyOf(payload));
+    expect(handoff?.knownStop).toBeNull();
+  });
+
+  async function overwrite(db: TestD1, value: unknown): Promise<void> {
+    db.raw
+      .prepare(`UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownStop', json(?))`)
+      .run(JSON.stringify(value));
+  }
+
+  test("a fully keyed outcome with any broken value reads as null", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    const { budgetMs: _omitted, ...missingBudgetMs } = STOP.budgetOutcome;
+    const variants = [
+      missingBudgetMs,
+      { ...STOP.budgetOutcome, extra: true },
+      { ...STOP.budgetOutcome, tier: "huge" },
+      { ...STOP.budgetOutcome, cause: "retry" },
+      { ...STOP.budgetOutcome, budgetWindow: "seat" },
+      { ...STOP.budgetOutcome, budgetMs: -1 },
+      { ...STOP.budgetOutcome, budgetMs: Number.POSITIVE_INFINITY },
+      { ...STOP.budgetOutcome, seatsStopped: 4 },
+      { ...STOP.budgetOutcome, seatsDispatched: 1.5 },
+      { ...STOP.budgetOutcome, seatsDispatched: Number.MAX_SAFE_INTEGER + 1 },
+      { ...STOP.budgetOutcome, changedLines: -2 },
+    ];
+    for (const budgetOutcome of variants) {
+      await overwrite(db, { ...STOP, budgetOutcome });
+      expect({ budgetOutcome, knownStop: await readKnownStop(db, ATTEMPT) }).toEqual({
+        budgetOutcome,
+        knownStop: null,
+      });
+    }
+  });
+
+  test("contradictory outer verdict or code/window pair reads as null", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    const variants = [
+      { ...STOP, limitedBy: "derived-cap" },
+      { ...STOP, code: "review.budget.preparation_spent" },
+      { ...STOP, limitedBy: "derived-cap", budgetOutcome: DERIVED.budgetOutcome, code: "review.budget.preparation_spent" },
+    ];
+    for (const value of variants) {
+      await overwrite(db, value);
+      expect({ value, knownStop: await readKnownStop(db, ATTEMPT) }).toEqual({ value, knownStop: null });
+    }
+  });
+
+  test("a preparation window limited by the tier ceiling is contradictory", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    // Both the outer verdict and the persisted outcome claim the tier ceiling,
+    // yet a preparation stop happened before any allocation could reach it.
+    await overwrite(db, {
+      code: "review.budget.preparation_spent",
+      limitedBy: "tier-ceiling",
+      budgetOutcome: { ...STOP.budgetOutcome, budgetWindow: "preparation", limitedBy: "tier-ceiling" },
+    });
+    expect(await readKnownStop(db, ATTEMPT)).toBeNull();
+
+    // The legitimate preparation pair still reads back.
+    const legit = {
+      code: "review.budget.preparation_spent" as const,
+      limitedBy: "derived-cap" as const,
+      budgetOutcome: {
+        ...STOP.budgetOutcome,
+        budgetWindow: "preparation" as const,
+        limitedBy: "derived-cap" as const,
+      },
+    };
+    await overwrite(db, legit);
+    expect(await readKnownStop(db, ATTEMPT)).toEqual(legit);
+  });
+
+  test("no handoff row answers false and reads null", async () => {
+    const db = createMigratedTestD1();
+    expect(await recordKnownStop(db, { attemptId: "attempt-absent", stop: STOP, nowMs: 2_000 })).toBe(false);
+    expect(await readKnownStop(db, "attempt-absent")).toBeNull();
   });
 });

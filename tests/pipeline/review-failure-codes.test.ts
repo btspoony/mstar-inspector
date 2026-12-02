@@ -14,6 +14,8 @@ const BASE = {
 const BUDGET_OUTCOME = {
   kind: "budget-exhausted" as const,
   cause: "consumer-deadline" as const,
+  budgetWindow: "preparation" as const,
+  limitedBy: "derived-cap" as const,
   tier: "default" as const,
   budgetMs: 233_000,
   seatsDispatched: 0,
@@ -57,7 +59,7 @@ describe("failureCodeOf — the single classification point", () => {
       class: "budget",
       phase: "review",
       window: "runner",
-      outcome: { ...BUDGET_OUTCOME, budgetWindow: "runner", cause: "sandbox-kill" },
+      outcome: { ...BUDGET_OUTCOME, budgetWindow: "runner", limitedBy: "tier-ceiling", cause: "sandbox-kill" },
       sendAttemptPublicationId: null,
     };
     expect(failureCodeOf(runner)).toBe("review.budget.runner_spent");

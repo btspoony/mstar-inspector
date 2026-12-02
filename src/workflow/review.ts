@@ -153,6 +153,7 @@ export async function runReviewAttemptWorkflow(
               runnerReturned: transient?.runnerReturned ?? prepared !== null,
               tier: ref.level,
               budgetMs: prepared?.runnerEffectiveMs ?? 0,
+              ...(prepared === null ? {} : { limitedBy: prepared.runnerLimitedBy }),
               changedLines: prepared?.observedChangedLines ?? null,
               sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
             },
