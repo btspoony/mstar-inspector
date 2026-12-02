@@ -766,6 +766,43 @@ describe("pull request detail (mounted)", () => {
     }
   });
 
+  test("a failed refresh hides the stale pending block", async () => {
+    const sceneValue = failuresOnly();
+    const stub = detailFetch(() => sceneValue);
+    let failuresReads = 0;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (!String(input).includes("/failures?")) return stub.fetch(input);
+      failuresReads += 1;
+      if (failuresReads > 1) throw new Error("network down");
+      const body = (await (await stub.fetch(input)).json()) as Record<string, unknown>;
+      return jsonResponse({ ...body, pending: [SETTLEMENT] });
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: fetchImpl,
+    });
+    try {
+      expect(container.querySelector('[data-slot="pending-settlements"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
+
+      const scopeControl = container.querySelector<HTMLElement>(
+        '[data-slot="failure-scope"] [role="combobox"]',
+      );
+      await press(win, scopeControl);
+      const allOption = [...win.document.querySelectorAll('[role="option"]')].find(
+        (row) => row.textContent === t("en", "pullRequests.failureScopeAll"),
+      );
+      await press(win, allOption as unknown as Element);
+
+      expect(failuresReads).toBe(2);
+      expect(container.querySelector('[data-slot="pending-settlements"]')).toBeNull();
+      expect(container.querySelector('[data-slot="error-state"]')?.textContent).toContain(
+        t("en", "common.loadFailed"),
+      );
+    } finally {
+      await unmount();
+    }
+  });
+
   test("a clipboard write that throws synchronously reports the failure", async () => {
     const { container, win, unmount } = await mountDetailView(failuresOnly());
     Object.defineProperty(win.navigator, "clipboard", {

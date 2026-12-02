@@ -892,7 +892,7 @@ export function PullRequestDetailView({
               )}
             </TabsContent>
             <TabsContent value="failures">
-              {pendingSettlements.length === 0 ? null : (
+              {pendingSettlements.length === 0 || records.failures.status === "error" ? null : (
                 <section
                   data-slot="pending-settlements"
                   aria-label={t(locale, "pullRequests.pendingSettlementsTitle")}
