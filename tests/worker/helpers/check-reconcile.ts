@@ -153,6 +153,31 @@ export function frozenSummaryOf(db: TestD1, attemptId: string): string | null {
   return row?.desired_summary ?? null;
 }
 
+/**
+ * The frozen intent this attempt's row carries — what the real adapter ships.
+ * The narrowed `completeCheck` input names only `desired`; a script that
+ * inspects the sent text reads the persisted row, exactly as the adapter does.
+ */
+export function frozenIntentOf(
+  db: TestD1,
+  attemptId: string,
+  desired: CheckConclusion["desired"],
+): CheckConclusion {
+  const row = db.raw
+    .query("SELECT desired_title, desired_summary, terminal_failure_status FROM review_checks WHERE id = ?")
+    .get(attemptId) as {
+    desired_title: string | null;
+    desired_summary: string | null;
+    terminal_failure_status: CheckConclusion["failureStatus"] | null;
+  } | null;
+  return {
+    desired,
+    title: row?.desired_title ?? CHECK_NAME,
+    summary: row?.desired_summary ?? "",
+    ...(row?.terminal_failure_status == null ? {} : { failureStatus: row.terminal_failure_status }),
+  };
+}
+
 /** A self-consistent persisted publication proof for the attempt's scope/SHA. */
 export function proofFor(identity: CheckIdentity, kind: "review" | "degraded" = "review"): PublicationProof {
   return {
@@ -445,12 +470,12 @@ export function scriptedAdapter(db: TestD1, script: AdapterScript, transport: Ch
       if (fetched.kind !== "unavailable") return fetched;
       return { ...fetched, requests: fetched.requests ?? 1 };
     },
-    completeCheck: async ({ identity, checkRunId, conclusion }) => {
+    completeCheck: async ({ identity, checkRunId, desired }) => {
       if (!(await spend())) {
         return { kind: "unavailable", reason: "request budget refused before dispatch", requests: 0 };
       }
       if (script.complete === undefined) return { kind: "unavailable", reason: "no complete scripted", requests: 1 };
-      const completed = await script.complete(identity, checkRunId, conclusion);
+      const completed = await script.complete(identity, checkRunId, frozenIntentOf(db, identity.attemptId, desired));
       if (completed.kind !== "unavailable") return completed;
       return { ...completed, requests: completed.requests ?? 1 };
     },

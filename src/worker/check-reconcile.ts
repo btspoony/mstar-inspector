@@ -35,6 +35,7 @@ import {
   suspendCheckRecovery,
 } from "../store/review-checks";
 import type { CheckIdentity, CheckOwnership, Lease, PublicationProof, PublishedReview } from "../store/review-checks";
+import { readKnownStopForCheck, type KnownStop } from "../store/review-route-store";
 import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/finding-lifecycle";
 import {
   CHECK_SUMMARIES,
@@ -668,7 +669,11 @@ async function reconcileCheckAttempt(
   // answers `null` for it — the documented omission — so the sentence stays out
   // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
-  const conclusion = terminalConclusion(owned, proof, gate, review, executor);
+  const stop =
+    owned.desired === "in_progress" && proof === null
+      ? await readStopFact(db, attemptId, log)
+      : null;
+  const conclusion = terminalConclusion(owned, proof, gate, review, executor, stop);
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
@@ -911,7 +916,7 @@ async function reconcileCheckAttempt(
     identity: intent.identity,
     lease,
     checkRunId,
-    conclusion: frozen,
+    desired: frozen.desired,
   });
   if (budget.refused) {
     await releaseCheckClaim(db, attemptId, lease, now());
@@ -1191,15 +1196,50 @@ function deadlineCause(
   return "unproven";
 }
 
+/**
+ * The attempt's recorded stop, read through the frozen Check pair. A failed
+ * read is not evidence of a stop: it answers `null` so the row keeps today's
+ * `unknown-failure` conclusion, and the failure is reported.
+ */
+async function readStopFact(
+  db: D1Like,
+  attemptId: string,
+  log: CheckReconcileLog,
+): Promise<KnownStop | null> {
+  try {
+    return await readKnownStopForCheck(db, attemptId);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log.warn(
+      { event: "ops_check_stop_fact_unreadable", detail: `attempt=${attemptId} ${detail}` },
+      "the recorded stop could not be read — the row concludes from its own intent",
+    );
+    return null;
+  }
+}
+
 function terminalConclusion(
   owned: CheckOwnership,
   proof: PublicationProof | null,
   gate: ReviewGate | null,
   review: PublishedReview | null,
   executor: CheckExecutor | null,
+  stop: KnownStop | null,
 ): CheckConclusion {
   if (proof !== null) return decideConclusion({ proof, outcome: "expired", gate, review, executor });
   if (owned.desired === "in_progress") {
+    if (stop !== null) {
+      // The stop fact outranks the deadline's unconfirmed default: the live and
+      // recovery lanes map their category from this one typed record.
+      return decideConclusion({
+        proof: null,
+        outcome: "budget-exhausted",
+        gate,
+        review,
+        executor,
+        budgetExhaustion: stop.budgetOutcome,
+      });
+    }
     return decideConclusion({ proof: null, outcome: "expired", gate, review, executor });
   }
   return {

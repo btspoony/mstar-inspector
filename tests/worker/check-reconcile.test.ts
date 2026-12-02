@@ -49,6 +49,7 @@ import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
+import { recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 import {
@@ -67,6 +68,7 @@ import {
   UNCONFIRMED,
   agreeingScript,
   frozenSummaryOf,
+  frozenIntentOf,
   asEnv,
   claim,
   linkPublication,
@@ -121,7 +123,8 @@ function terminalizeHarness(
       adoptCheckRun: async () => ({ kind: "absent" }),
       beginCheck: async () => ({ kind: "unavailable", reason: "no create in this fixture", requests: 0 }),
       fetchCheckRun: async () => ({ kind: "absent" }),
-      completeCheck: async ({ identity, conclusion }) => {
+      completeCheck: async ({ identity, desired }) => {
+        const conclusion = frozenIntentOf(db, identity.attemptId, desired);
         sent.push(conclusion);
         return send === "completed"
           ? { kind: "completed", remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }) }
@@ -811,6 +814,66 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     }
     const row = await rawRow(db, attempt.identity.attemptId);
     expect(row.desired).toBe("failure");
+    expect(row.observed).toBe("failure");
+  });
+
+  test("an expired in_progress row whose attempt recorded a stop fact concludes that stop's category, never unknown", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-cap-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    const stop: KnownStop = {
+      code: "review.budget.runner_spent",
+      limitedBy: "derived-cap",
+      budgetOutcome: {
+        kind: "budget-exhausted",
+        cause: "runner-deadline",
+        budgetWindow: "runner",
+        limitedBy: "derived-cap",
+        tier: "default",
+        budgetMs: 600_000,
+        seatsDispatched: 3,
+        seatsStopped: 2,
+        changedLines: 420,
+      },
+    };
+    expect(await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop, nowMs: CLAIM_AT })).toBe(true);
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async (identity) => ({ kind: "ready", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+          fetch: async (identity) => ({ kind: "found", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+          complete: async (identity, _id, conclusion) => {
+            expect(conclusion.desired).toBe("failure");
+            expect(conclusion.failureStatus).toBe("cap-stop");
+            expect(conclusion.summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+            return { kind: "completed", remote: remoteFor(identity, { conclusion: "failure", summary: conclusion.summary }) };
+          },
+        }),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("cap-stop");
     expect(row.observed).toBe("failure");
   });
 

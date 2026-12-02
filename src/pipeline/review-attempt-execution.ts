@@ -47,15 +47,11 @@ import {
   CHECK_BACKOFF_MS,
   CHECK_LEASE_MS,
   attemptKey,
-  claimCheckRecovery,
   deferCheckRecovery,
-  getCheckAttempt,
   readCheckIdentity,
   readOpenCheckIdentityForKey,
   linkCheckPublication,
   recordTerminalizeOutcome,
-  releaseCheckClaim,
-  setCheckDesired,
 } from "../store/review-checks";
 import {
   beginAttemptSettlement,
@@ -205,7 +201,6 @@ import {
 import { createTargetsStore } from "../dashboard/targets-store";
 import {
   getRecheckAssignmentMaxBytes,
-  getReconcileSettings,
   getReviewSeatSettings,
   type SeatSettingsRead,
 } from "../dashboard/runtime-config-store";
@@ -213,7 +208,6 @@ import { type CustomProviderConsumerConfig } from "../dashboard/app-config-store
 import {
   CHECK_SUMMARIES,
   createCheckBeginLatch,
-  decideConclusion,
   type CheckBeginLatch,
   type CheckPromotion,
   type CheckTerminalOutcome,
@@ -2333,50 +2327,6 @@ function requireRunnerConfig(deps: ProcessDeps, payload: ReviewJobPayload): Runn
 
 function maybeSettlement(deps: ProcessDeps, attemptId: string): CheckSettlement | undefined {
   return deps.checkSettlements.get(attemptId);
-}
-
-async function freezeKnownStop(
-  deps: ProcessDeps,
-  payload: ReviewJobPayload,
-  attemptId: string,
-  budgetExhaustion: BudgetExhaustedOutcome,
-): Promise<void> {
-  const now = Date.now();
-  const line = { ...payloadIdentityFields(payload), attempt_id: attemptId };
-  try {
-    const attempt = await getCheckAttempt(deps.env.DB, attemptId);
-    if (attempt === null || attempt.desired !== "in_progress") return;
-    const settings = await getReconcileSettings(deps.env.DB);
-    if (settings.issue) {
-      deps.log.warn(
-        line,
-        `check stop settings unavailable — using defaults: ${JSON.stringify(settings.issue)}`,
-      );
-    }
-    const lease = await claimCheckRecovery(deps.env.DB, attemptId, `stop:${crypto.randomUUID()}`, now, settings.values.checkMaxAttempts);
-    if (lease === null) return;
-    const frozen = await setCheckDesired(
-      deps.env.DB,
-      attemptId,
-      lease,
-      decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion, executor: null }),
-      null,
-      now,
-    );
-    await releaseCheckClaim(deps.env.DB, attemptId, lease, Date.now());
-    deps.log.info(
-      { ...line, budget_outcome: budgetExhaustion },
-      frozen
-        ? "check attempt frozen with the stop's own category — the reconciler delivers it"
-        : "check attempt not frozen under the recovery lease — the reconciler concludes it",
-    );
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(
-      line,
-      `check stop category not recorded (the stop's durable record stands): ${detail}`,
-    );
-  }
 }
 
 async function settlementFor(
@@ -5179,8 +5129,6 @@ export async function settleAttemptFailure(
     }
     if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
-    const checkAttemptId = check?.handle?.attemptId;
-    if (checkAttemptId !== undefined) await freezeKnownStop(deps, payload, checkAttemptId, budgetOutcome);
     await markSettled(["failure-row"]);
     return { kind: "budget-exhausted", outcome: budgetOutcome };
   }

@@ -230,7 +230,7 @@ export type ChecksAdapter = {
     identity: CheckIdentity;
     lease: Lease;
     checkRunId: number;
-    conclusion: CheckConclusion;
+    desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
   }): Promise<
     | { kind: "completed"; remote: CheckRemote }
@@ -475,7 +475,7 @@ async function completeCheckWith(
     identity: CheckIdentity;
     lease: Lease;
     checkRunId: number;
-    conclusion: CheckConclusion;
+    desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
   },
 ): Promise<{ kind: "completed"; remote: CheckRemote } | { kind: "unavailable"; reason: string; requests: number }> {
@@ -495,7 +495,7 @@ async function completeCheckWith(
     title: frozenTitle,
     summary: frozenSummary,
   };
-  if (frozen.desired !== input.conclusion.desired) {
+  if (frozen.desired !== input.desired) {
     return refused("conclusion does not match the persisted terminal intent");
   }
   if (owned.data.checkRunId !== input.checkRunId) {
@@ -522,7 +522,6 @@ async function terminalUpdate(
   input: {
     lease: Lease;
     checkRunId: number;
-    conclusion: CheckConclusion;
     updateBudgetMs?: number;
   },
   frozen: { desired: CheckConclusion["desired"]; title: string; summary: string },
@@ -1942,7 +1941,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         identity: owned.identity,
         lease: claimed.lease,
         checkRunId: owned.checkRunId,
-        conclusion,
+        desired: conclusion.desired,
         updateBudgetMs: input.updateBudgetMs,
       });
       if (completed.kind !== "completed") {
@@ -2068,7 +2067,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         identity: owned.identity,
         lease: fenceFor(handle.lease).lease,
         checkRunId,
-        conclusion,
+        desired: conclusion.desired,
         updateBudgetMs: input.updateBudgetMs,
       });
       if (completed.kind === "completed") {

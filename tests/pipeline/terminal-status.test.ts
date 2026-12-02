@@ -1,4 +1,3 @@
-import { RECONCILE_DEFAULTS } from "../../src/contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
 import {
   TERMINAL_FAILURE_TEXT,
@@ -13,9 +12,7 @@ import {
   CHECK_LEASE_MS,
   CHECK_NAME,
   claimAttempt,
-  claimCheckRecovery,
   getCheckAttempt,
-  listCheckReconcileBatch,
   releaseCheckClaim,
   setCheckCreateState,
   setCheckDesired,
@@ -27,6 +24,7 @@ import {
   type Scope,
 } from "../../src/store/review-checks";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { readKnownStopForCheck, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
 const GITHUB_APP_ID = 1001;
@@ -456,33 +454,34 @@ describe("the category is frozen with the intent (migration 0087)", () => {
     expect(stored.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
-  test("an expired lease leaves the known category recoverable under the recovery claim", async () => {
+  test("an expired lease leaves the stop fact on the handoff row for the reconciler", async () => {
     const db = seededDb();
-    const { attemptId } = await claimed(db);
-    const later = DEADLINE + 1;
-    const recovery = await claimCheckRecovery(db, attemptId, "recovery:fixture", later, RECONCILE_DEFAULTS.checkMaxAttempts);
-    expect(recovery).not.toBeNull();
-    expect(
-      await setCheckDesired(
-        db,
-        attemptId,
-        recovery!,
-        {
-          desired: "failure",
-          title: CHECK_NAME,
-          summary: terminalFailureSummary("cap-stop", BUDGET_RECORD),
-          failureStatus: "cap-stop",
-        },
-        null,
-        later,
-      ),
-    ).toBe(true);
-    expect(await releaseCheckClaim(db, attemptId, recovery!, later)).toBe(true);
+    const { attemptId, lease } = await claimed(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, T0, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-stop-fact', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attemptId, T0, T0);
+    const stop: KnownStop = {
+      code: "review.budget.runner_spent",
+      limitedBy: "tier-ceiling",
+      budgetOutcome: BUDGET_RECORD,
+    };
+    expect(await recordKnownStop(db, { attemptId, stop, nowMs: T0 })).toBe(true);
 
-    const row = (await getCheckAttempt(db, attemptId))!;
-    expect(row.desired).toBe("failure");
-    expect(row.terminalFailureStatus).toBe("cap-stop");
-    const due = await listCheckReconcileBatch(db, later, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit);
-    expect(due.map((attempt) => attempt.identity.attemptId)).toContain(attemptId);
+    expect(await releaseCheckClaim(db, attemptId, lease, T0 + 1)).toBe(true);
+
+    expect(await readKnownStopForCheck(db, attemptId)).toEqual(stop);
+    expect((await getCheckAttempt(db, attemptId))!.desired).toBe("in_progress");
   });
 });
