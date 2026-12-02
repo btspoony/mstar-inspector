@@ -1767,31 +1767,36 @@ staging checks read from a flag-free `wrangler tail`.
 
 1. **Configured today.** `env.production` observability has logs enabled and
    persisted, sampling `1`, and invocation logs on (`wrangler.jsonc:294-302`).
-   No Logpush and no Tail Worker are configured. Workers Logs retention is
-   7 days (the platform limit); a log older than that is not retrievable by
-   any route below.
+   No Logpush and no Tail Worker are configured. Workers Logs retention is at
+   most 7 days (Cloudflare's documented maximum); a log older than that is not
+   retrievable by any route below.
 
 2. **Historical query — dashboard.** Open Workers & Pages →
-   `mstar-inspector-production` → Observability. Filter on the structured fields
-   the Worker already emits: `attempt_id = "<Workflow instance id>"` (the
-   instance id is the attempt id), or
-   `event IN (review_unresolved, sandbox_teardown_unproven)`. Access follows the
-   account role that grants Workers Observability in the dashboard.
+   `mstar-inspector-production` → Observability (Query Builder). Filter on the
+   structured fields the Worker already emits: `attempt_id = "<Workflow instance
+   id>"` (the instance id is the attempt id), or run one query per warning value
+   with `event = "review_unresolved"` / `event = "sandbox_teardown_unproven"`.
+   Dashboard access depends on the signed-in account's permissions; this runbook
+   does not establish a specific dashboard role.
 
 3. **Historical query — API.** Use
    `POST /accounts/{account_id}/workers/observability/telemetry/query` with
-   `view: "events"`, `dry: true`, and a bounded `timeframe`. Its documented
-   accepted permissions are `Observability Write` / `Workers Observability Write`.
-   Wrangler's OAuth login does not carry them, so
+   `dry: true`, a bounded `timeframe`, and `parameters.view: "events"`. Its
+   documented accepted permissions are `Observability Write` /
+   `Workers Observability Write`. Wrangler's OAuth login does not carry them, so
    `403 {"success":false,"errors":[{"message":"Forbidden"}]}` is the permission
    boundary, not missing application logging: do not retry, and do not create a
    credential during an incident without the account owner.
 
-4. **Live only (no history).** Use `wrangler tail --env production`; it streams
-   from the moment it starts and does not recover earlier events. The requested
-   `cf observability tail --worker mstar-inspector-production` route is
-   unavailable in the installed CLI (`Unknown command: tail`), so do not rely on
-   it.
+4. **Live only (no history).** Cloudflare documents
+   `cf observability tail --worker mstar-inspector-production` for Workers Logs.
+   It requires Workers Logs, streams only new events, allows one live tail per
+   Worker and one account-wide tail per user, and can drop messages under
+   high-volume sampling. The installed `cf` CLI does not expose that subcommand
+   (`Unknown command: tail`), so use `wrangler tail --env production` on this
+   workstation. That command also starts at the moment it runs, does not recover
+   earlier events, and can sample/drop messages at high volume. Check
+   `cf observability tail --help` before relying on it on another installation.
 
 5. **Durable substitutes when logs are unreachable.** Use the D1 handoff
    observation (`review_attempt_handoffs.payload_json.$.attemptObservation`),
@@ -1809,39 +1814,9 @@ staging checks read from a flag-free `wrangler tail`.
 7. **Verification record (2026-12-03).** Account identifiers and credentials
    are redacted.
 
-   - **(a)** `wrangler whoami` → exit `0`. Permission scopes observed:
-     ```text
-     user (read)
-     offline_access
-     k2.read
-     k2.write
-     account (read)
-     workers (write)
-     workers_kv (write)
-     workers_routes (write)
-     workers_scripts (write)
-     workers_tail (read)
-     d1 (write)
-     pages (write)
-     zone (read)
-     ssl_certs (write)
-     ai (write)
-     ai-search (write)
-     ai-search (run)
-     agent-memory (write)
-     queues (write)
-     pipelines (write)
-     secrets_store (write)
-     artifacts (write)
-     flagship (write)
-     containers (write)
-     cloudchamber (write)
-     connectivity (admin)
-     email_routing (write)
-     email_sending (write)
-     browser (write)
-     challenge-widgets.write
-     ```
+   - **(a)** `wrangler whoami` → exit `0`. Neither `Observability Write` nor
+     `Workers Observability Write` was present in the OAuth scopes, which is the
+     relevant permission boundary for the telemetry query in (b).
    - **(b)** One `dry: true` `events` query over a one-minute window, limited to
      one event and filtered to `$workers.scriptName = "mstar-inspector-production"`
      → HTTP `403`, body
