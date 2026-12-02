@@ -1315,30 +1315,36 @@ ON CONFLICT (key) DO UPDATE SET
   updated_by = excluded.updated_by;
 ```
 
-An App with
-`review_enabled=1` reviews for real on a live Worker, so pause any App that must
-not review yet (`review_enabled=0`) before deploying — or turn `review_global`
-off to hold every App at once. Either switch still answers 2xx with zero
-enqueue, and neither deletes work already queued.
+`github_apps.review_enabled = 1` means the App itself is not operationally
+paused. A delivery still enqueues only when `review_global` is on and the
+target's effective pause is on: `review_targets.review_enabled` when
+`follow_workspace_defaults = 0`, and `workspaces.default_review_enabled` when
+it is `1`. Any of those switches off still answers 2xx with zero enqueue, and
+none of them deletes work already queued. The dashboard Pause control writes
+the target, or the workspace default when the target follows it. No dashboard
+route writes `github_apps.review_enabled`.
 
-**Before deploying, list the Apps whose reviews you expect to stay paused** —
-the per-App switch is per row, and `review_global` only stops new enqueues:
+**Before deploying, list the App pause beside each live target's effective pause.**
+`review_global` only stops new enqueues:
 
 ```bash
 # staging (default environment)
 wrangler d1 execute mstar-inspector-db --remote --command \
-  "SELECT id, github_app_id, status, review_enabled FROM github_apps WHERE deleted_at IS NULL;"
+  "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.follow_workspace_defaults, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
 
 # production
 wrangler d1 execute mstar-inspector-prod-db --remote --env production --command \
-  "SELECT id, github_app_id, status, review_enabled FROM github_apps WHERE deleted_at IS NULL;"
+  "SELECT a.id, a.github_app_id, a.status, a.review_enabled AS app_review_enabled, t.repo_owner, t.repo_name, t.follow_workspace_defaults, t.review_enabled AS target_review_enabled, w.default_review_enabled FROM github_apps a LEFT JOIN review_targets t ON t.app_id = a.id AND t.deleted_at IS NULL LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL WHERE a.deleted_at IS NULL;"
 ```
 
-Every row reading `review_enabled = 1` is an App that will review on the next
-webhook after the deploy; pause it in the dashboard (or suspend it at GitHub)
-first if that is not what you want. A paused App still answers 2xx with zero
-enqueue, and its `webhook_deliveries` rows record `paused`/`ignored` rather
-than `ok`.
+`app_review_enabled = 1` does not by itself mean that App will review. A target
+reviews on the next webhook when the App row is `1`, `review_global` is on,
+and the effective pause is on (`default_review_enabled` when
+`follow_workspace_defaults = 1`, otherwise `target_review_enabled`). Pause
+that repository on its **Review settings** tab, or the workspace default on
+**All repositories**, before deploying when that repository must stay quiet.
+A paused delivery still answers 2xx with zero enqueue, and its
+`webhook_deliveries` row records `paused` rather than `ok`.
 
 #### GitHub App permissions (fresh-App contract)
 
@@ -1357,13 +1363,17 @@ and mirrored in `.env.example`:
 
 **What the Check means.** A review's Check terminalizes to `success` or
 `failure`; `neutral` survives only in historical rows and is never produced. A
-`success` conclusion records that the review **was published and met the App's
-review gate** — the applied review's verdict is one of the App's passing
-verdicts and its tally score is at least the App's floor. The gate is per-App
-configuration in the review gate section of that App's settings page
-(`/dashboard/apps/<appId>/settings`): the defaults are the verdict `ship it`
-and a floor of 60 (seeded from the workspace's default when the App is
-connected), and a change applies to the next Check with no deploy. A
+`success` conclusion records that the review **was published and met the target's
+effective review gate** — the applied review's verdict is one of the effective
+passing verdicts and its tally score is at least the effective floor. That gate
+is the target's effective `check_min_score` and `check_pass_verdicts`
+([Check gate, and the retired owner allowlist](#check-gate-and-the-retired-owner-allowlist)).
+A target that follows the workspace uses `workspaces.check_min_score` (NULL
+reads as 60) and the workspace passing verdicts (default `ship it`). A target
+that does not follow uses its own columns: the floor default is 80 and the
+verdict default is `["ship it"]`. Set it on the repository's **Review settings**
+tab, or on **All repositories** for the workspace default. A change applies to
+the next Check with no deploy. A
 confirmed degraded publication, an unconfirmed publication, an execution
 failure, or a published review that misses the gate is `failure`. It is not an
 approval, not a merge gate, and never a `REQUEST_CHANGES` equivalent; the app
@@ -3068,7 +3078,7 @@ It never re-runs a paid review:
 - **Conclusions come from persisted proof.** An attempt whose
   `desired = in_progress` expires at its execution deadline and is then
   terminalized from the publication journal (`success` only when the applied
-  review meets the App's review gate, `failure` for a missed gate or a
+  review meets the target's effective review gate, `failure` for a missed gate or a
   confirmed degraded publication) — `in_progress` is never passed to the
   completion API.
 - **Intent before send, observation after validation.** The frozen conclusion is
