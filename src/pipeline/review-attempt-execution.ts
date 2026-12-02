@@ -320,7 +320,7 @@ export type ConsumerLogFields = {
   required_bytes?: number;
   selected?: number;
   degraded_reason?: DegradedReason;
-  reason?: InflightRefusal | "superseded";
+  reason?: InflightRefusal | "superseded" | "sealed-secrets-unopenable";
   superseded_by_head_at?: string;
   system_cap?: number;
   workspace_cap?: number;
@@ -368,6 +368,8 @@ export type ConsumerLogFields = {
   error_code?: FailureCode;
   stderr_tail?: string;
   last_stage?: string;
+  phase?: AttemptPhase;
+  stage?: FailureStage;
 };
 
 export type ConsumerLog = {
@@ -4966,6 +4968,14 @@ async function publishPhase(
   return { kind: "ok" };
 }
 
+/**
+ * The fixed sentence an unopenable sealed set leaves behind. Nothing derived
+ * from the failure may be written there, so this text is the whole story: the
+ * reconciler quotes it after the window instead of guessing at a cause.
+ */
+export const SEALED_SETTLEMENT_OBSERVATION_MESSAGE =
+  "the sealed credential set could not be opened — the failure detail is withheld; the attempt stays unknown";
+
 async function sealedSecretValues(deps: ProcessDeps, attemptId: string): Promise<string[] | null> {
   const sealed = await readGateSecretsEnvelope(deps.env.DB, attemptId);
   if (sealed === null) return [];
@@ -5087,6 +5097,37 @@ export async function settleAttemptFailure(
   };
   const sanitizedMessage = await sanitize(failure.message);
   if (sanitizedMessage === null) {
+    // Nothing derived from the failure can be proven clean, so only fixed text
+    // is written: the operator sees why the attempt stays unknown, and the
+    // reconciler can say the same after the window. A storage fault here never
+    // changes the outcome — unknown is already the honest answer.
+    deps.log.warn(
+      {
+        ...payloadIdentityFields(payload),
+        attempt_id: attemptId,
+        event: "review_unresolved",
+        reason: "sealed-secrets-unopenable",
+        error_code: code,
+        phase: failure.phase,
+        stage: failure.stage,
+      },
+      "review unresolved: the sealed credential set could not be opened — the failure detail is withheld; nothing was concluded, destroyed or reclaimed",
+    );
+    try {
+      if (!(await attemptFailureStoryExists(deps.env.DB, attemptId))) {
+        await recordAttemptObservation(deps.env.DB, {
+          attemptId,
+          observation: { code, message: SEALED_SETTLEMENT_OBSERVATION_MESSAGE },
+          nowMs: Date.now(),
+        });
+      }
+    } catch (recordErr) {
+      const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
+      deps.log.warn(
+        { ...payloadIdentityFields(payload), attempt_id: attemptId, reason: "sealed-secrets-unopenable" },
+        `the sealed set's observation could not be recorded (the attempt stays unknown): ${recordDetail}`,
+      );
+    }
     return { kind: "unknown" };
   }
   const sanitizedErrorClass =

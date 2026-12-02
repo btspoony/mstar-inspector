@@ -73,6 +73,7 @@ const {
   prepareAttempt,
   publishAttempt,
   reviewAttempt,
+  SEALED_SETTLEMENT_OBSERVATION_MESSAGE,
   settleAttemptFailure,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -5480,11 +5481,13 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
     expect(concluded[0]!.failureDetail).not.toMatch(/ks{5,}/);
   });
 
-  test("an unopenable seal settles as unknown: no row, no observation, no raw byte anywhere", async () => {
+  test("an unopenable seal settles as unknown with fixed-text diagnostics: no row, a fixed observation, no raw byte anywhere", async () => {
     // The envelope exists but decryption cannot complete — a wrong key, a
-    // tampered row. The paid-state question must stay OPEN: nothing is written,
-    // because nothing derived from the raw message can be proven clean, and a
-    // conclusive "it failed" would be a worse answer than the original defect.
+    // tampered row. The paid-state question must stay OPEN: nothing derived
+    // from the raw message can be proven clean, and a conclusive "it failed"
+    // would be a worse answer than the original defect. What IS written is
+    // fixed text: an operator-visible warn and an observation that let the
+    // reconciler explain the unknown without naming a byte of the failure.
     const { deps, db } = await makeDeps();
     expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
     expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
@@ -5520,9 +5523,25 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
     // owns what happens next.
     expect(settlement).toEqual({ kind: "unknown" });
     expect(failureRows(db)).toHaveLength(0);
+    const warns = h.logLines.filter((line) => line.fields?.event === "review_unresolved");
+    expect(warns).toHaveLength(1);
+    expect(warns[0]!.fields).toMatchObject({
+      event: "review_unresolved",
+      reason: "sealed-secrets-unopenable",
+      attempt_id: ATTEMPT_ID,
+      error_code: "review.internal.unclassified",
+    });
     const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(ref.payload));
-    expect(handoff?.observation ?? null).toBeNull();
-    expect(JSON.stringify(handoff)).not.toContain("the raw detail that must never be persisted");
+    expect(handoff?.observation).toEqual({
+      code: "review.internal.unclassified",
+      message: SEALED_SETTLEMENT_OBSERVATION_MESSAGE,
+    });
+    // The whole diagnostic surface — fields, message text, the stored
+    // observation — carries no raw byte and none of the raw-shaped keys.
+    const captured = JSON.stringify({ handoff, warns });
+    expect(captured).not.toContain("the raw detail that must never be persisted");
+    expect(captured).not.toContain("errorClass");
+    expect(captured).not.toContain("lastStage");
   });
 
   test("an empty message says so instead of rendering a bare colon", async () => {
