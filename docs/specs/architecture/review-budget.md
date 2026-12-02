@@ -281,7 +281,11 @@ assumed away, and three owners cover it in order — each named, none implied:
      its duty shipped a failure, the `${attemptId}:recheck` row must be
      durable. A marker that appeared after the read may not have registered its
      duty yet, so attribution presence alone never proves its obligations
-     durable. A Check that reopened or concluded, or a refusal that started or
+     durable. A marker already present at the read whose
+     `review_recheck_duties` row does not exist is not dead-letter eligible: the
+     recheck accounting owner (`ensureRecheckAccounting`) registers that duty
+     and finishes the round first, so the call writes nothing and the row stays
+     selected. A Check that reopened or concluded, or a refusal that started or
      cleared, between the read and the UPDATE writes nothing and leaves the row
      selected. It writes
      `review_attempt_handoffs.settlement_dead_letter` (`TEXT NULL`,

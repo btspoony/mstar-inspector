@@ -4,6 +4,8 @@ import {
   attemptFailureStoryExists,
   deadLetterSettlement,
   deliveryKeyOf,
+  listIncompleteSettlements,
+  markRefusalPending,
   settlementRecordInsertStatement,
   LOST_REPLY_FALLBACK_ERROR,
   LOST_REPLY_FALLBACK_SHAPE,
@@ -12,6 +14,7 @@ import {
   readKnownStop,
   readKnownStopForCheck,
   recordKnownStop,
+  recordRecheckAttribution,
   recordReviewedHead,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
@@ -602,6 +605,29 @@ describe("deadLetterSettlement", () => {
       settling_ms: 2_000,
       settlement_dead_letter: null,
     });
+  });
+
+  test("a refusal marker whose duty is not recorded yet is not dead-lettered", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+    // note: The marker was already present when the plan read it, its
+    // attribution is durable, and no duty row exists yet — so the plan owes no
+    // recheck effect while the accounting owner still has to register one.
+    await markRefusalPending(db, ATTEMPT, NOW);
+    await recordRecheckAttribution(db, ATTEMPT, NOW);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+    expect(
+      (await listIncompleteSettlements(db, { settlingBeforeMs: NOW, limit: 25 })).map(
+        (handoff) => handoff.attemptId,
+      ),
+    ).toEqual([ATTEMPT]);
   });
 });
 

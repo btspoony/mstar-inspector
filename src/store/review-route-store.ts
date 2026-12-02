@@ -1023,6 +1023,8 @@ async function settlementPlan(
   required: SettlementEffect[];
   /** The refusal marker as THIS read saw it — the dead letter guards that exact fact. */
   refusalPending: boolean;
+  /** The marker is present but its accounting duty is not recorded yet. */
+  refusalDutyMissing: boolean;
 } | null> {
   const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
   if (handoff === null) return null;
@@ -1046,8 +1048,10 @@ async function settlementPlan(
     return null;
   }
   const refusalPending = required.includes("failure-row") && (await readRefusalPending(db, input.attemptId));
+  let refusalDutyMissing = false;
   if (refusalPending) {
     const duty = await readRecheckDuty(db, input.attemptId);
+    refusalDutyMissing = duty === null;
     if (duty !== null && duty.failureError !== null) {
       if (await recheckRowExists(db, input.attemptId)) landed.add("recheck-row");
       else required.push("recheck-row");
@@ -1055,7 +1059,7 @@ async function settlementPlan(
     if (await readRecheckAttribution(db, input.attemptId)) landed.add("recheck-attribution");
     else required.push("recheck-attribution");
   }
-  return { deliveryKey: handoff.deliveryKey, landed: [...landed], required, refusalPending };
+  return { deliveryKey: handoff.deliveryKey, landed: [...landed], required, refusalPending, refusalDutyMissing };
 }
 
 /**
@@ -1283,8 +1287,9 @@ function refusalGuardSql(refusalPending: boolean): string {
  * attempt and must not certify the missing effect.
  *
  * `null` means nothing was written: the handoff is settled (or already named),
- * no lane has closed, no arm matches, or the guarded write re-read a different
- * missing set.
+ * no lane has closed, the refusal marker has no accounting duty yet — the
+ * recheck accounting owner must register it and finish the round first — no
+ * arm matches, or the guarded write re-read a different missing set.
  */
 export async function deadLetterSettlement(
   db: D1Like,
@@ -1292,7 +1297,7 @@ export async function deadLetterSettlement(
   nowMs: number,
 ): Promise<SettlementDeadLetter | null> {
   const plan = await settlementPlan(db, input);
-  if (plan === null) return null;
+  if (plan === null || plan.refusalDutyMissing) return null;
   const checkRequired = plan.required.includes("check");
   // `check` is counted from the CURRENT proof, never from a stored or supplied
   // effect: an earlier write's `check` must not hide the obligation, and a
