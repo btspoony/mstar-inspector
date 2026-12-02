@@ -484,6 +484,15 @@ describe("knownStop row state", () => {
     expect(await readKnownStop(db, ATTEMPT)).toEqual(legit);
   });
 
+  test("a quoted-object string is not a typed stop", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    // A JSON string whose content is the stop's object text: an untyped
+    // `json_extract` would parse it into the object, but the type says `text`.
+    await overwrite(db, JSON.stringify(STOP));
+    expect(await readKnownStop(db, ATTEMPT)).toBeNull();
+  });
+
   test("an ambiguous frozen pair reads as null instead of an arbitrary row", async () => {
     const db = createMigratedTestD1();
     seedBot(db, BOT, 424242);

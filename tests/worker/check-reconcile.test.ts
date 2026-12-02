@@ -1125,13 +1125,14 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
       .run(deliveryKey, attemptId, CLAIM_AT, CLAIM_AT);
   }
 
-  test("stable numeric and boolean invalid leaves reach unknown-failure", async () => {
-    for (const literal of ["42", "true"] as const) {
+  test("stable scalar invalid leaves, including a wide integer, reach unknown-failure", async () => {
+    for (const literal of ["42", "true", "9007199254740993"] as const) {
       const db = seededDb();
       const { attempt } = await claim(db);
       seedFrozenPair(db, attempt.identity.attemptId, `delivery-invalid-${literal}`);
-      // A numeric/boolean leaf is invalid evidence, but it is STABLE: the
-      // snapshot preserves its SQLite type, so the fallback must still freeze.
+      // A scalar leaf (number, boolean, or a wide integer past the safe range)
+      // is invalid evidence, but it is STABLE: the snapshot carries the JSON
+      // text and type losslessly, so the fallback must still freeze.
       db.raw
         .prepare(
           `UPDATE review_attempt_handoffs
@@ -1157,6 +1158,38 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         summary: TERMINAL_FAILURE_TEXT["unknown-failure"],
       });
     }
+  });
+
+  test("a quoted-object string leaf permits unknown-failure", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-quoted-object");
+    // The leaf is a JSON STRING whose content is the object's text. Its
+    // json_extract form parses into a valid stop, but json_type says `text`,
+    // so it is not typed evidence and the fallback must freeze.
+    const quoted = JSON.stringify(JSON.stringify(CAP_STOP));
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET payload_json = json_set(payload_json, '$.knownStop', json(?))
+          WHERE attempt_id = ?`,
+      )
+      .run(quoted, attempt.identity.attemptId);
+
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("unknown-failure");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
   });
 
   test("a rival launch freezing the pair mid-read cannot attribute the stop", async () => {

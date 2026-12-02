@@ -1351,12 +1351,20 @@ function stopEvidenceGuard(snapshot: StopEvidenceSnapshot): { sql: string; value
      WHERE l.attempt_key = review_checks.attempt_key
        AND l.attempt_generation = review_checks.generation)`;
   if (snapshot.launches !== 1) return { sql: `${count} = ?`, values: [snapshot.launches] };
-  const leaf = `(SELECT json_extract(h.payload_json, '$.knownStop')
+  const leaf = `(SELECT h.payload_json -> '$.knownStop'
       FROM review_launches l
       JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
      WHERE l.attempt_key = review_checks.attempt_key
        AND l.attempt_generation = review_checks.generation)`;
-  return { sql: `${count} = ? AND ${leaf} IS ?`, values: [snapshot.launches, snapshot.leaf] };
+  const type = `(SELECT json_type(h.payload_json, '$.knownStop')
+      FROM review_launches l
+      JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  return {
+    sql: `${count} = ? AND ${leaf} IS ? AND ${type} IS ?`,
+    values: [snapshot.launches, snapshot.leaf, snapshot.type],
+  };
 }
 
 /**

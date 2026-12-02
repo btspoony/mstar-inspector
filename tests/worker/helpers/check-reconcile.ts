@@ -549,9 +549,9 @@ export function withFailingReads(db: TestD1, matcher: RegExp): TestD1 {
   } as TestD1;
 }
 
-/** The one evidence statement: launch cardinality and raw leaf together. */
+/** The one evidence statement: launch cardinality, lossless leaf and its type. */
 function isStopEvidenceSql(sql: string): boolean {
-  return sql.includes("AS launches") && sql.includes("json_extract");
+  return sql.includes("AS launches") && sql.includes("AS leaf_type");
 }
 
 /**
