@@ -387,7 +387,13 @@ export async function readKnownStop(db: D1Like, attemptId: string): Promise<Know
 /**
  * Read the stop through a Check attempt id: the pair the Check froze at
  * creation resolves the launch, and the launch names the attempt whose handoff
- * carries the fact. An unfrozen pair (or any missing hop) answers `null`.
+ * carries the fact. The pair is INDEXED, not unique on the launch side, so the
+ * read is deterministic by construction: it answers only when exactly one
+ * launch row froze that pair and that row carries a known stop. A shared pair
+ * (two attempts) is ambiguous — it answers `null`, never an arbitrary row; the
+ * Check then keeps its own fallback instead of naming a category that may
+ * belong to another attempt. An unfrozen pair (or any missing hop) answers
+ * `null` too.
  */
 export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string): Promise<KnownStop | null> {
   const row = await db
@@ -397,7 +403,12 @@ export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string):
          JOIN review_launches l
            ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
          JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
-        WHERE c.id = ?`,
+        WHERE c.id = ?
+          AND json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}') IS NOT NULL
+          AND (SELECT COUNT(*)
+                 FROM review_launches l2
+                WHERE l2.attempt_key = c.attempt_key
+                  AND l2.attempt_generation = c.generation) = 1`,
     )
     .bind(checkAttemptId)
     .first<{ known_stop: unknown }>();
