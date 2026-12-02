@@ -13,6 +13,8 @@ For a terminal review failure, one approved official-language status is persiste
 
 An anchored time-budget stop is an expected platform decision, not an unexpected fault, so it keeps the dedicated [exhaustion summary](../../../../docs/specs/architecture/review-budget.md#exhaustion-outcome) as a distinct approved category rather than falling back to “Something went wrong.”
 
+The category is selected by `limitedBy` — `tier-ceiling` → `budget-stop`, `derived-cap` → `cap-stop` — the verdict the one `min()` in `anchorRunnerBudget` already took. It is recorded as one lease-free stop fact on the attempt's handoff row before any Check write, so the live lane and the reconciler read the same record ([review-lifecycle.md § 7.9](../../../../docs/specs/feature/review-lifecycle.md#79-app-owned-check-attempt-fencing-and-conclusions)). Settlement authority is separate from the execution deadline: a settlement claim never assigns `execution_deadline_ms`.
+
 The wording does not promise automatic recovery or retry: the review does not re-run itself. Where the user can act, the one next step is to re-trigger the review through the [existing bot-mention comment path](../../../../docs/specs/feature/review-trigger-policy.md#3-bot-mention-comment-trigger-normative), creating a new attempt. A live Workflow that is still waiting keeps the Check in progress with no failure text, as required by the [two-tier lease decision](2026-11-21-two-tier-lease-for-long-review.md); a failure is not a pending state.
 
 ## Alternatives considered

@@ -6,7 +6,6 @@ import {
   CHECK_ATTACH_GRACE_MS,
   CHECK_ATTACH_WINDOW_MS,
   CHECK_BACKOFF_MS,
-  CHECK_LEASE_MS,
   CHECK_NAME,
   claimAttachedCheckForSettlement,
   claimAttempt,
@@ -1865,7 +1864,6 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         rerunCheckRunId: input.rerunCheckRunId,
         attachDeliveryId: input.attachDeliveryId,
         holder: `skip:${crypto.randomUUID()}`,
-        executionDeadlineMs: nowMs + CHECK_LEASE_MS,
         nowMs,
       });
       if (claimed === null) return false;

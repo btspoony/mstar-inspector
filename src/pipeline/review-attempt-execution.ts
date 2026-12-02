@@ -2247,9 +2247,9 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     const beginLatch = createCheckBeginLatch();
     let handle: CheckHandle | null;
     try {
-      const claimNowMs = Date.now();
-      const claimDeadlineMs =
-        expect === undefined && deadlineMs <= claimNowMs ? claimNowMs + CHECK_LEASE_MS : deadlineMs;
+      // The deadline is admission's frozen instant; a spent one claims nothing
+      // rather than minting a fresh settlement window over it.
+      if (expect === undefined && deadlineMs <= Date.now()) return null;
       handle = await withHookTimeout(
         deps.checks.begin({
           scope,
@@ -2258,7 +2258,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
-          executionDeadlineMs: claimDeadlineMs,
+          executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
           ...(expect === undefined ? {} : { expect }),

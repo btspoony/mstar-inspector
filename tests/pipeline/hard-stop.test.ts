@@ -335,28 +335,25 @@ describe("the frozen deadline survives a resume", () => {
     expect(row!.lease_until_ms).toBe(live);
   });
 
-  test("a claim after the attempt's hard stop opens a settlement window instead", async () => {
+  test("a claim after the attempt's hard stop claims nothing and never mints a window", async () => {
     const { deps } = await makeDeps();
-    const captured: number[] = [];
+    let begun = 0;
     deps.checks = {
-      begin: async (input) => {
-        captured.push(input.executionDeadlineMs);
+      begin: async () => {
+        begun += 1;
         return null;
       },
       terminalize: async () => {},
     };
-    const spent = Date.now() - 60_000;
     const settlement = createCheckSettlement({
       deps,
       payload: makePayload(),
       attemptId: ATTEMPT_ID,
       checkBudgets: null,
-      deadlineMs: spent,
+      deadlineMs: Date.now() - 60_000,
     });
-    await settlement.begin(SCOPE, 424242, SHA);
-    expect(captured).toHaveLength(1);
-    expect(captured[0]!).toBeGreaterThan(Date.now());
-    expect(captured[0]!).toBeLessThanOrEqual(Date.now() + CHECK_LEASE_MS);
+    expect(await settlement.begin(SCOPE, 424242, SHA)).toBeNull();
+    expect(begun).toBe(0);
   });
 });
 

@@ -893,6 +893,10 @@ export async function adoptReleasedCheckAttempt(
  * The candidate is SELECTed first only to learn its id; the UPDATE repeats
  * every predicate, so a row that stopped being claimable between the two
  * statements writes nothing.
+ *
+ * The settlement mark plus the recovery lease is the WHOLE write authority: the
+ * UPDATE never assigns `execution_deadline_ms`, so a delivery that settles
+ * after that frozen instant leaves it byte-identical.
  */
 export async function claimAttachedCheckForSettlement(
   db: D1Like,
@@ -904,7 +908,6 @@ export async function claimAttachedCheckForSettlement(
     rerunCheckRunId?: number;
     attachDeliveryId?: string;
     holder: string;
-    executionDeadlineMs: number;
     nowMs: number;
   },
 ): Promise<{ attempt: CheckAttempt; lease: Lease } | null> {
@@ -913,9 +916,6 @@ export async function claimAttachedCheckForSettlement(
   }
   if (input.attachDeliveryId === undefined || input.attachDeliveryId === null || input.attachDeliveryId.length === 0) {
     return null;
-  }
-  if (input.executionDeadlineMs <= input.nowMs) {
-    throw new Error("review-checks: execution deadline must be after the settlement time");
   }
   const key = attemptKey({
     appId: input.scope.appId,
@@ -932,7 +932,6 @@ export async function claimAttachedCheckForSettlement(
           AND create_state = 'known' AND check_run_id IS NOT NULL
           AND desired = 'in_progress'
           AND recovery_state IN ('pending','remote-unconfirmed')
-          AND execution_deadline_ms > ?
           AND (
             holder = ?
             OR (holder IS NULL AND lease_until_ms IS NULL AND attach_delivery_id = ?)
@@ -940,24 +939,21 @@ export async function claimAttachedCheckForSettlement(
   const ownHolder = `delivery:${input.attachDeliveryId}`;
   const candidate = await db
     .prepare(`SELECT id FROM review_checks WHERE attempt_key = ? AND ${claimable} ORDER BY generation DESC LIMIT 1`)
-    .bind(key, input.nowMs, ownHolder, input.attachDeliveryId)
+    .bind(key, ownHolder, input.attachDeliveryId)
     .first<{ id: string }>();
   if (candidate === null) return null;
   const claimed = await db
     .prepare(
       `UPDATE review_checks
-          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?,
-              execution_deadline_ms = ?, updated_ms = ?
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?
         WHERE id = ? AND attempt_key = ? AND ${claimable}`,
     )
     .bind(
       input.holder,
-      input.executionDeadlineMs,
-      input.executionDeadlineMs,
+      input.nowMs + CHECK_LEASE_MS,
       input.nowMs,
       candidate.id,
       key,
-      input.nowMs,
       ownHolder,
       input.attachDeliveryId,
     )

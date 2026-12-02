@@ -2663,6 +2663,10 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
     gate: ReviewGate | null = GATE,
   ): Promise<{ attemptId: string; row: Record<string, string | number | null> }> {
     const { attemptId, deliveryId } = await attachedAttempt(db, fake);
+    const admitted = (await db
+      .prepare("SELECT execution_deadline_ms FROM review_checks WHERE id = ?")
+      .bind(attemptId)
+      .first()) as { execution_deadline_ms: number };
     const lifecycle = createCheckLifecycle({
       db,
       nowMs: () => CLOCK,
@@ -2683,6 +2687,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
       string,
       string | number | null
     >;
+    expect(row.execution_deadline_ms).toBe(admitted.execution_deadline_ms);
     return { attemptId, row };
   }
 
@@ -3003,6 +3008,10 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
     CLOCK = T0;
     const fake = settlingFake();
     const { attemptId, deliveryId } = await attachedAttempt(db, fake);
+    const admitted = (await db
+      .prepare("SELECT execution_deadline_ms FROM review_checks WHERE id = ?")
+      .bind(attemptId)
+      .first()) as { execution_deadline_ms: number };
     const lifecycle = createCheckLifecycle({
       db,
       nowMs: () => CLOCK,
@@ -3031,6 +3040,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
     expect(row.observed).toBe("neutral");
     expect(row.terminal_ms).not.toBeNull();
     expect(row.recovery_state).toBe("done");
+    expect(row.execution_deadline_ms).toBe(admitted.execution_deadline_ms);
   });
 
   test("without a Checks surface the skip freezes the neutral intent for the reconciler", async () => {
