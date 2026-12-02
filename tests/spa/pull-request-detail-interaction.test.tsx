@@ -766,23 +766,34 @@ describe("pull request detail (mounted)", () => {
     }
   });
 
-  test("a failed refresh hides the stale pending block", async () => {
+  test("a failed refresh hides the stale pending block until a successful retry", async () => {
     const sceneValue = failuresOnly();
     const stub = detailFetch(() => sceneValue);
+    const okBody = async (input: RequestInfo | URL, pending: PendingUnknownSettlement[]) => {
+      const response = await stub.fetch(input);
+      const body = (await response.json()) as Record<string, unknown>;
+      return jsonResponse({ ...body, pending });
+    };
+    const FRESH: PendingUnknownSettlement = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000047",
+      observation_message: "The retried read observed the attempt.",
+    };
     let failuresReads = 0;
+    const retryGate = Promise.withResolvers<void>();
     const fetchImpl = (async (input: RequestInfo | URL) => {
       if (!String(input).includes("/failures?")) return stub.fetch(input);
       failuresReads += 1;
-      if (failuresReads > 1) throw new Error("network down");
-      const body = (await (await stub.fetch(input)).json()) as Record<string, unknown>;
-      return jsonResponse({ ...body, pending: [SETTLEMENT] });
+      if (failuresReads === 1) return okBody(input, [SETTLEMENT]);
+      if (failuresReads === 2) throw new Error("network down");
+      await retryGate.promise;
+      return okBody(input, [FRESH]);
     }) as unknown as typeof fetch;
     const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
       fetch: fetchImpl,
     });
     try {
       expect(container.querySelector('[data-slot="pending-settlements"]')).not.toBeNull();
-      expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
 
       const scopeControl = container.querySelector<HTMLElement>(
         '[data-slot="failure-scope"] [role="combobox"]',
@@ -798,6 +809,16 @@ describe("pull request detail (mounted)", () => {
       expect(container.querySelector('[data-slot="error-state"]')?.textContent).toContain(
         t("en", "common.loadFailed"),
       );
+
+      await press(win, container.querySelector('[data-slot="error-state"] button'));
+      expect(failuresReads).toBe(3);
+      expect(container.querySelector('[data-slot="pending-settlements"]')).toBeNull();
+
+      await act(async () => retryGate.resolve());
+      const restored = container.querySelector<HTMLElement>('[data-slot="pending-settlements"]');
+      expect(restored).not.toBeNull();
+      expect(restored?.textContent ?? "").toContain(FRESH.attempt_id);
+      expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
     } finally {
       await unmount();
     }
