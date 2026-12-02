@@ -466,6 +466,15 @@ export const en = {
     copyError: "Copy error",
     copyCopied: "Copied",
     copyFailed: "Copy failed",
+    pendingSettlementsTitle: "Pending unknown settlements",
+    pendingSettlementsHint:
+      "A paid review attempt whose outcome was not observed. It holds this pull request's review slot until the lost-reply sweep settles it; the sweep runs every 15 minutes.",
+    pendingSettlementWindow: "Launched {launched} · deadline {deadline}",
+    pendingSettlementEligibleAt:
+      "Eligible for the lost-reply sweep at {time}; capacity held until then",
+    pendingSettlementEligibleSince:
+      "Eligible since {time} — the next 15-minute sweep settles it; capacity held until then",
+    pendingSettlementClockUnknown: "The deadline is not recorded; the sweep decides",
     asideFacts: "Pull request",
     asideActivity: "Activity",
     factRepo: "Repo",

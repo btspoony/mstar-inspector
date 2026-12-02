@@ -574,6 +574,78 @@ describe("pull request detail (mounted)", () => {
     }
   });
 
+  test("the failures family lists a pending unknown settlement with its eligible instant and attempt id", async () => {
+    const attemptId = "9f2c1d4e-aaaa-bbbb-cccc-000000000042";
+    const settlement = {
+      attempt_id: attemptId,
+      observation_code: "review.terminal.unknown",
+      observation_message: "The review step ended without a classified result.",
+      observation_cause: "crash",
+      launched_at_ms: Date.UTC(2099, 0, 2, 3, 0, 0),
+      deadline_ms: Date.UTC(2099, 0, 2, 3, 4, 5),
+      settling_ms: Date.UTC(2099, 0, 2, 3, 4, 5),
+      settle_ms: 900_000,
+      settle_degraded: false,
+      settlement_eligible_at_ms: Date.UTC(2099, 0, 2, 3, 19, 5),
+      capacity_held: true,
+      inflight_expires_at: "2099-01-02 03:19:05",
+    };
+    const sceneValue = failuresOnly();
+    const stub = detailFetch(() => sceneValue);
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const response = await stub.fetch(input);
+      if (!String(input).includes("/failures?")) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return jsonResponse({ ...body, pending: [settlement] });
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: fetchImpl,
+    });
+    try {
+      const block = container.querySelector<HTMLElement>('[data-slot="pending-settlements"]');
+      expect(block?.querySelector("h3")?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsTitle"),
+      );
+      const rows = () => [
+        ...(block?.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]') ?? []),
+      ];
+      expect(rows()).toHaveLength(1);
+      const row = rows()[0]!;
+      expect(row.querySelector('[data-slot="pending-settlement-code"]')?.textContent).toBe(
+        settlement.observation_code,
+      );
+      expect(row.textContent ?? "").toContain(settlement.observation_message);
+      expect(row.querySelector('[data-slot="pending-settlement-attempt"]')?.textContent).toBe(
+        attemptId,
+      );
+      expect(row.querySelector('[data-slot="pending-settlement-window"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementWindow", {
+          launched: "2099-01-02 03:00:00",
+          deadline: "2099-01-02 03:04:05",
+        }),
+      );
+      expect(row.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementEligibleAt", { time: "2099-01-02 03:19:05" }),
+      );
+
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: (text: string) => {
+            written.push(text);
+            return Promise.resolve();
+          },
+        },
+      });
+      await press(win, row.querySelector('[data-slot="copy-pending"]'));
+      expect(written).toHaveLength(1);
+      expect(written[0]).toContain(attemptId);
+    } finally {
+      await unmount();
+    }
+  });
+
   test("a clipboard write that throws synchronously reports the failure", async () => {
     const { container, win, unmount } = await mountDetailView(failuresOnly());
     Object.defineProperty(win.navigator, "clipboard", {

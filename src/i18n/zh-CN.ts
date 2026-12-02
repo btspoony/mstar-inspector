@@ -427,6 +427,13 @@ export const zhCN: Dictionary = {
     copyError: "复制错误",
     copyCopied: "已复制",
     copyFailed: "复制失败",
+    pendingSettlementsTitle: "待定的未知结算",
+    pendingSettlementsHint:
+      "一次付费审查的结果未能被观测到。在失联回复清扫结算它之前，它会一直占用此拉取请求的审查槽位；清扫每 15 分钟运行一次。",
+    pendingSettlementWindow: "启动 {launched} · 截止 {deadline}",
+    pendingSettlementEligibleAt: "自 {time} 起可进入失联回复清扫；在此之前持续占用槽位",
+    pendingSettlementEligibleSince: "自 {time} 起已可清扫 — 下一次 15 分钟清扫会结算它；在此之前持续占用槽位",
+    pendingSettlementClockUnknown: "未记录截止时间；由清扫决定",
     asideFacts: "拉取请求",
     asideActivity: "活动",
     factRepo: "仓库",
