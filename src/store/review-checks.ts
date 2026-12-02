@@ -1656,7 +1656,10 @@ export async function recordTerminalizeOutcome(
  * A completed run is delivery only when it carries the persisted conclusion AND
  * the frozen summary: a conclusion-only match is what an earlier writer left
  * behind, so it is never an observation of this attempt. An in-progress payload
- * is recorded only while nothing terminal is observed yet. `false` means nothing
+ * is recorded only while nothing terminal is observed yet. A proven completion
+ * also ENDS the lease in the same statement: the conclusion the row now carries
+ * is the authority, not the writer's claim, and a settlement may have minted
+ * that lease after the attempt's own deadline. `false` means nothing
  * was written; the caller then records `remote-unconfirmed` through
  * `deferCheckRecovery`.
  */
@@ -1708,7 +1711,9 @@ export async function recordCheckObservation(
             last_error = CASE WHEN ? THEN NULL ELSE last_error END,
             correction_desired = CASE WHEN ? THEN NULL ELSE correction_desired END,
             correction_generation = CASE WHEN ? THEN NULL ELSE correction_generation END,
-            correction_dispatched_ms = CASE WHEN ? THEN NULL ELSE correction_dispatched_ms END`,
+            correction_dispatched_ms = CASE WHEN ? THEN NULL ELSE correction_dispatched_ms END,
+            holder = CASE WHEN ? THEN NULL ELSE holder END,
+            lease_until_ms = CASE WHEN ? THEN NULL ELSE lease_until_ms END`,
     [
       observed,
       remote.id,
@@ -1719,6 +1724,8 @@ export async function recordCheckObservation(
       agrees ? 1 : 0,
       agrees ? 1 : 0,
       agrees ? 1 : 0,
+      settles ? 1 : 0,
+      settles ? 1 : 0,
       settles ? 1 : 0,
       settles ? 1 : 0,
       settles ? 1 : 0,
