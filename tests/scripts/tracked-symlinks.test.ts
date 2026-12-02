@@ -6,7 +6,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 
 describe("tracked symlink portability", () => {
   test("tracked symlinks stay inside the repository", () => {
-    const proc = Bun.spawnSync(["git", "ls-files", "-s"], {
+    const proc = Bun.spawnSync(["git", "ls-files", "-s", "-z"], {
       cwd: REPO_ROOT,
       stdout: "pipe",
       stderr: "pipe",
@@ -15,7 +15,7 @@ describe("tracked symlink portability", () => {
 
     const links = proc.stdout
       .toString()
-      .split("\n")
+      .split("\0")
       .flatMap((line) => {
         const match = /^120000 [0-9a-f]+ 0\t(.+)$/.exec(line);
         return match === null ? [] : [match[1]!];
