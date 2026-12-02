@@ -1032,6 +1032,62 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     ).toEqual([attempt.attemptId]);
   });
 
+  /**
+   * The hole a pending marker's obligations leave open: attribution already
+   * exists and the duty is not recorded yet, so an obligations-only guard would
+   * read "nothing owed". The marker's own PRESENCE at plan read is the fact the
+   * write must still see.
+   */
+  test("a refusal that appears while attribution already exists keeps the dead letter out", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attempt = await claimForCheck(db, payload, "consumer:attempt-dead-letter-attribution");
+    const key = await startSettlementOverCheck(db, payload, attempt);
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_effects = ? WHERE delivery_key = ?")
+      .run('["check","failure-row"]', key);
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'remote-unconfirmed' WHERE id = ?")
+      .run(Date.now(), attempt.attemptId);
+    // note: The attribution line is already durable and NO duty exists yet — so
+    // the round looks fully accounted for until its marker appears.
+    db.raw
+      .prepare("INSERT INTO review_recheck_attributions (attempt_id, created_ms) VALUES (?, ?)")
+      .run(attempt.attemptId, 1_000);
+    const now = 1_000 + 5 * 60_000 + 1;
+    const env = await h.makeEnv({ DB: refusalAppearsAfterTheProofRead(db, attempt.attemptId, now) as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
+
+    // note: The new marker's duty may still be coming, so its obligations are
+    // not durable yet. Nothing is disposed of, and the row stays selected.
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending").get()).toEqual({ n: 1 });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_duties").get()).toEqual({ n: 0 });
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE delivery_key = ?`,
+      )
+      .get(key) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","failure-row"]',
+      settling_ms: 1_000,
+      settlement_dead_letter: null,
+    });
+    expect(
+      (await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT })).map(
+        (handoff) => handoff.attemptId,
+      ),
+    ).toEqual([attempt.attemptId]);
+  });
+
   test("one transient error inside the settlement is retried and completes", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();

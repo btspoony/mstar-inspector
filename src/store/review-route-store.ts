@@ -1017,7 +1017,13 @@ export type AttemptSettlementInput = {
 async function settlementPlan(
   db: D1Like,
   input: AttemptSettlementInput,
-): Promise<{ deliveryKey: string; landed: SettlementEffect[]; required: SettlementEffect[] } | null> {
+): Promise<{
+  deliveryKey: string;
+  landed: SettlementEffect[];
+  required: SettlementEffect[];
+  /** The refusal marker as THIS read saw it — the dead letter guards that exact fact. */
+  refusalPending: boolean;
+} | null> {
   const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
   if (handoff === null) return null;
   const landed = new Set<SettlementEffect>([...(handoff.settledEffects ?? []), ...input.landed]);
@@ -1039,7 +1045,8 @@ async function settlementPlan(
   } else {
     return null;
   }
-  if (required.includes("failure-row") && (await readRefusalPending(db, input.attemptId))) {
+  const refusalPending = required.includes("failure-row") && (await readRefusalPending(db, input.attemptId));
+  if (refusalPending) {
     const duty = await readRecheckDuty(db, input.attemptId);
     if (duty !== null && duty.failureError !== null) {
       if (await recheckRowExists(db, input.attemptId)) landed.add("recheck-row");
@@ -1048,7 +1055,7 @@ async function settlementPlan(
     if (await readRecheckAttribution(db, input.attemptId)) landed.add("recheck-attribution");
     else required.push("recheck-attribution");
   }
-  return { deliveryKey: handoff.deliveryKey, landed: [...landed], required };
+  return { deliveryKey: handoff.deliveryKey, landed: [...landed], required, refusalPending };
 }
 
 /**
@@ -1205,33 +1212,45 @@ const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
   SELECT 1 FROM json_each(COALESCE(settled_effects, '[]')) WHERE value = 'claim-stamp'
 )`;
 
+const REFUSAL_MARKER_PRESENT_SQL = `EXISTS (
+  SELECT 1 FROM review_refusal_pending m
+   WHERE m.attempt_id = review_attempt_handoffs.attempt_id
+)`;
+
+const REFUSAL_MARKER_ABSENT_SQL = `NOT ${REFUSAL_MARKER_PRESENT_SQL}`;
+
 /**
- * The refusal round's current accounting obligations are already satisfied (or
- * none is owed). The marker can appear AFTER the effect plan was read, and it
- * then owes the attribution line and, when the duty shipped a failure, the
- * `${attemptId}:recheck` row — so the arm's write must see the same facts the
- * next plan would.
+ * The refusal round's accounting obligations are already durable. It is only
+ * half the guard: the marker's presence/absence must still be the fact the plan
+ * read (a marker that appears later can register its duty afterwards, and one
+ * that clears stops owing anything).
  */
 const RECHECK_OBLIGATIONS_SETTLED_SQL = `(
-  NOT EXISTS (
-    SELECT 1 FROM review_refusal_pending m
-     WHERE m.attempt_id = review_attempt_handoffs.attempt_id
+  EXISTS (
+    SELECT 1 FROM review_recheck_attributions a
+     WHERE a.attempt_id = review_attempt_handoffs.attempt_id
   )
-  OR (
-    EXISTS (
-      SELECT 1 FROM review_recheck_attributions a
-       WHERE a.attempt_id = review_attempt_handoffs.attempt_id
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM review_recheck_duties d
-       WHERE d.attempt_id = review_attempt_handoffs.attempt_id
-         AND d.failure_error IS NOT NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM review_failures f WHERE f.id = d.attempt_id || ':recheck'
-         )
-    )
+  AND NOT EXISTS (
+    SELECT 1 FROM review_recheck_duties d
+     WHERE d.attempt_id = review_attempt_handoffs.attempt_id
+       AND d.failure_error IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM review_failures f WHERE f.id = d.attempt_id || ':recheck'
+       )
   )
 )`;
+
+/**
+ * The refusal fact the arm was decided on, re-evaluated at write time. A marker
+ * that appeared AFTER the read writes nothing — its duty may not exist yet, so
+ * attribution presence alone cannot prove its obligations durable — and a marker
+ * that CLEARED stops owing the recheck effects the plan may still carry.
+ */
+function refusalGuardSql(refusalPending: boolean): string {
+  return refusalPending
+    ? `${REFUSAL_MARKER_PRESENT_SQL} AND ${RECHECK_OBLIGATIONS_SETTLED_SQL}`
+    : REFUSAL_MARKER_ABSENT_SQL;
+}
 
 /**
  * Leave the incomplete lane BY NAME: the settlement owes exactly one effect no
@@ -1248,11 +1267,12 @@ const RECHECK_OBLIGATIONS_SETTLED_SQL = `(
  *
  * The disposition is not trusted from the read that chose the arm: each UPDATE
  * re-evaluates the row's CURRENT missing set — the Check proof, the claim
- * stamp's absence, and the refusal round's recheck obligations (a marker that
- * appeared after the plan read owes the attribution line and, when its duty
- * shipped a failure, the `${attemptId}:recheck` row) — so a Check that reopens
- * or concludes, or a refusal that starts, between that read and this write
- * leaves the row selected with nothing written. Any other missing effect keeps
+ * stamp's absence, and the refusal fact the plan read: the marker's exact
+ * presence/absence, plus (when it was present) its durable obligations. A
+ * marker that appeared after the read may not have registered its duty yet, so
+ * attribution presence alone never proves the new obligations durable. Any of
+ * these changing between the read and this write leaves the row selected with
+ * nothing written. Any other missing effect keeps
  * the row selected for its existing owner, and a missing `check` whose proof is
  * `absent` is still owed to the check reconciler.
  *
@@ -1288,12 +1308,12 @@ export async function deadLetterSettlement(
     reason = "claim-stamp-unowned";
     // The row may have lost its Check proof since the read: then `check` is
     // missing too, and this arm no longer names the whole missing set.
-    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${RECHECK_OBLIGATIONS_SETTLED_SQL}`;
+    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${refusalGuardSql(plan.refusalPending)}`;
   } else if (missing[0] === "check" && proof === "local-abandoned") {
     reason = "check-local-abandoned";
     // The row must still prove `local-abandoned`: a Check that concluded (or
     // reopened) since the read is not this arm's missing set any more.
-    guardSql = `${CHECK_LOCAL_ABANDONED_SQL} AND ${RECHECK_OBLIGATIONS_SETTLED_SQL}`;
+    guardSql = `${CHECK_LOCAL_ABANDONED_SQL} AND ${refusalGuardSql(plan.refusalPending)}`;
   } else {
     return null;
   }
