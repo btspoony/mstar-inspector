@@ -1,7 +1,7 @@
 ---
 module: review attempt lifecycle
 date: 2026-11-21
-last_updated: 2026-12-02
+last_updated: 2026-12-03
 problem_type: best_practice
 category: best-practices
 severity: high
@@ -89,3 +89,20 @@ Two rules fall out, both cheap to apply and expensive to skip:
 2. **A sentence must be derivable from the selection code.** If a claim needs a condition the code does not enforce, the sentence is wrong — not the code. "Where the attempt has a frozen Check" is honest; "every sample has a concluded Check" is not, even when most do.
 
 The failure mode this prevents is quiet: nothing errors, no test turns red, and an operator makes a costly decision on a number that was never true.
+
+## Settlement replay and admission boundaries
+
+The settlement replayer is a state machine over durable facts, not a retry loop over timestamps. The following invariants held across its dead-letter, admission, and publication-ownership bugs:
+
+1. **A terminal disposition is state, not a selector side effect.** Every selector and shared transition that can restart or rewrite the row must honor `settlement_dead_letter`; clearing one timestamp is not terminal if another lane can select the row again.
+2. **Current proof outranks stored effects.** A `check` written by an earlier pass is a historical claim. Strip it and re-derive the frozen `(attempt_key, generation)` proof inside the settlement UPDATE and its completeness check.
+3. **A preflight read is not a claim.** Re-evaluate launch, skip, settled, and dead-letter eligibility in the guarded transition that takes the row and in failure-changing writes. A no-match must stop before effects.
+4. **A transaction is not a shared predicate.** Every statement in a guarded batch needs the same current authority; a zero-row UPDATE does not roll back a preceding INSERT. The effect mark must also prove the fact it certifies exists.
+5. **Admission and the async handoff need one stable identity.** A fresh attachment UUID generated inside an enqueue hook cannot be found by the pre-hook admission check on redelivery. Reuse the ingress delivery id, and give an abandoned delivery one stable replacement generation so duplicates cannot pay twice.
+6. **Replay identity, not execution policy.** The replacement preserves the admitted delivery key and head but uses the bot selected for the redelivery. A dedupe marker must carry the original identity and every signed discriminator, including the rerun id.
+7. **Abandonment is delivery-scoped, not head-scoped.** The replayer records D1 abandonment and never mutates the head-wide KV claim. Worker admission lets `done` outrank abandonment and lets abandonment override a stale `1`; a late replayer write therefore cannot replace a newer claim.
+8. **One marker must mean one owner across every write.** `settle_attempt_ms` identifies recovery ownership for journal staging, live settlement, Check intent, and dispatch. The dispatch claim re-checks the marker and lease liveness in the same UPDATE; an early read is not a fence.
+9. **A zero-request pre-send refusal is not a failed attempt.** Release the exact lease without incrementing attempts, setting backoff, or writing a false dispatch reason. Apply this to terminalize, skip completion, and missing-adapter paths, or a one-attempt recovery budget is gone before recovery can send.
+10. **A failed webhook has no automatic redelivery.** When a D1 admission fault rejects the request, document manual GitHub redelivery as the recovery owner or implement a durable retry path; never claim the platform will retry it.
+
+These rules make the recovery boundary explicit: the store proves ownership, the write enforces it, and admission honors the durable fact rather than a timing assumption.
