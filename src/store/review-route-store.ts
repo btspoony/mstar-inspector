@@ -1021,6 +1021,19 @@ async function settlementPlan(
 }
 
 /**
+ * Whether a replay has an effect plan at all. `false` when no lane has closed for
+ * the attempt (or its handoff row is gone), so the route refuses the row BEFORE
+ * any write — the fairness stamp included. `landed` must carry the effects the
+ * pass may land, including the failure row `landFailureEffect` plans with.
+ */
+export async function canReplaySettlement(
+  db: D1Like,
+  input: AttemptSettlementInput,
+): Promise<boolean> {
+  return (await settlementPlan(db, input)) !== null;
+}
+
+/**
  * The settlement rule as a plain statement for the attempt's OWN handoff row —
  * the batchable form of `settleAttemptIfDischarged` (same plan, same union, same
  * completeness rule). `null` means no lane has closed (or no handoff row): there

@@ -542,56 +542,81 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     const db = await createSeededTestD1();
     const env = await h.makeEnv({ DB: db as never });
     const queue = { send: async () => {} };
+    const now = 1_000 + 5 * 60_000 + 1;
 
-    const unknownPayload = makePayload();
-    await reserveAttemptHandoff(db as never, {
-      deliveryKey: deliveryKeyOf(unknownPayload),
-      attemptId: "attempt-unknown",
-      payload: unknownPayload,
-      nowMs: 1_000,
-      createdMs: 1_000,
-      enqueuedMs: 0,
-      deadlineMs: Date.now() + 600_000,
-    });
-    db.raw
-      .prepare("UPDATE review_attempt_handoffs SET settling_ms = ? WHERE delivery_key = ?")
-      .run(1_000, deliveryKeyOf(unknownPayload));
+    /** A settlement the dead host STARTED, with the effects it already landed. */
+    async function seedRefused(attemptId: string, effects: string | null): Promise<void> {
+      const payload = makePayload({ head_sha: attemptId.padEnd(40, "0") });
+      await reserveAttemptHandoff(db as never, {
+        deliveryKey: deliveryKeyOf(payload),
+        attemptId,
+        payload,
+        nowMs: 1_000,
+        createdMs: 1_000,
+        enqueuedMs: 0,
+        deadlineMs: now + 600_000,
+      });
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET settling_ms = 1_000, settled_effects = ? WHERE attempt_id = ?")
+        .run(effects, attemptId);
+    }
+
+    // note: The four refusals the contract names: an unknown paid state (launched,
+    // no outcome), a delivery that never provisioned, an abandoned launch, and a
+    // landed `skip` that belongs to the successor outbox.
+    await seedRefused("attempt-unknown", null);
     db.raw
       .prepare(
         `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
          VALUES (?, 'launched', ?, ?)`,
       )
       .run("attempt-unknown", 900, 950);
-
-    const skipPayload = makePayload({ head_sha: "9999999999999999999999999999999999999999" });
-    await reserveAttemptHandoff(db as never, {
-      deliveryKey: deliveryKeyOf(skipPayload),
-      attemptId: "attempt-skip",
-      payload: skipPayload,
-      nowMs: 1_000,
-      createdMs: 1_000,
-      enqueuedMs: 0,
-      deadlineMs: Date.now() + 600_000,
-    });
-    db.raw
-      .prepare("UPDATE review_attempt_handoffs SET settling_ms = ? WHERE delivery_key = ?")
-      .run(1_000, deliveryKeyOf(skipPayload));
+    await seedRefused("attempt-provisioned", null);
     db.raw
       .prepare(
         `INSERT INTO review_launches (attempt_id, state, claimed_at_ms)
          VALUES (?, 'provisioned', ?)`,
       )
-      .run("attempt-skip", 900);
+      .run("attempt-provisioned", 900);
+    await seedRefused("attempt-abandoned", null);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, abandoned_at_ms)
+         VALUES (?, 'abandoned', ?, ?)`,
+      )
+      .run("attempt-abandoned", 900, 950);
+    await seedRefused("attempt-skip", '["skip"]');
 
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 1_000 + 5 * 60_000 + 1);
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
 
     expect(failureRows(db)).toHaveLength(0);
     expect(h.kvPuts).toHaveLength(0);
     const rows = db.raw
-      .query("SELECT settled_ms FROM review_attempt_handoffs ORDER BY created_ms")
-      .all() as Array<{ settled_ms: number | null }>;
-    expect(rows).toHaveLength(2);
-    expect(rows.every((row) => row.settled_ms === null)).toBe(true);
+      .query(
+        `SELECT settled_ms, settle_attempt_ms, settlement_dead_letter
+           FROM review_attempt_handoffs ORDER BY rowid`,
+      )
+      .all() as Array<{
+      settled_ms: number | null;
+      settle_attempt_ms: number | null;
+      settlement_dead_letter: string | null;
+    }>;
+    expect(rows).toHaveLength(4);
+    // note: Refusal happens BEFORE the fairness stamp: a refused row is not this
+    // pass's attempt, so it is neither reordered nor mutated by being selected.
+    for (const row of rows) {
+      expect(row).toEqual({ settled_ms: null, settle_attempt_ms: null, settlement_dead_letter: null });
+    }
+
+    // note: Refused rows stay eligible and unnamed — their existing owners remain
+    // responsible; only an accepted attempt spends a fairness stamp.
+    const selected = await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT });
+    expect(selected.map((row) => row.attemptId).sort()).toEqual([
+      "attempt-abandoned",
+      "attempt-provisioned",
+      "attempt-skip",
+      "attempt-unknown",
+    ]);
   });
 
   test("no mark completes over an open Check; the pass finishes it once the Check is terminal", async () => {

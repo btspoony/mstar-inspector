@@ -14,6 +14,7 @@ import { settlementFailureRowStatement, type ReviewFailureInput } from "../store
 
 import {
   beginAttemptSettlementStatement,
+  canReplaySettlement,
   deadLetterSettlement,
   landFailureEffect,
   recordLandedEffectStatement,
@@ -470,6 +471,31 @@ async function settleLostReplies(
 
 
 /**
+ * Whether this pass must REFUSE a selected incomplete settlement. Decided before
+ * any write — the fairness stamp included — because a refused row was not this
+ * pass's attempt: mutating it would reorder a row someone else owns. The three
+ * refusals keep their existing owners: a landed `skip` belongs to the successor
+ * outbox; a `launched` launch with no outcome is an unknown paid state, and a
+ * `provisioned` or `abandoned` launch never failed. The last is the effect plan:
+ * a row with no lane this pass may close has nothing to record. The plan is
+ * computed with the failure row the replay would land, the same union
+ * `landFailureEffect` plans with. A settlement that started before any launch
+ * row existed is NOT refused: it replays from the handoff's durable effects and
+ * the attempt-keyed failure row, its Check obligation empty because no pair is
+ * frozen.
+ */
+async function settlementRefusal(
+  env: ReviewRouteEnv,
+  handoff: AttemptHandoff,
+  landed: ReadonlySet<SettlementEffect>,
+): Promise<boolean> {
+  if (landed.has("skip")) return true;
+  const launch = await readReviewLaunch(env.DB, handoff.attemptId);
+  if (launch !== null && launch.state !== "failed" && launch.state !== "persisted") return true;
+  return !(await canReplaySettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed, "failure-row"] }));
+}
+
+/**
  * Deliver what the route owes. Per-row faults are isolated: one bad row never
  * stops the pass, and the row stays owed for the next one.
  */
@@ -498,22 +524,25 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
     limit: ROUTE_RECOVERY_LIMIT,
   })) {
     try {
-      // The attempt stamp is the bounded-retry mark: this row's turn is spent
-      // even when the settlement below faults or skips, so on the next pass it
-      // yields to rows not yet attempted — and is retried after them, never
-      // dropped (docs/specs/architecture/review-budget.md, "What replays an
-      // incomplete settlement").
-      await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs);
       const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
-      if (landed.has("skip")) continue;
-      const launch = await readReviewLaunch(env.DB, handoff.attemptId);
-      // A settlement that started before any launch row existed replays from the
-      // handoff's durable effects and the attempt-keyed failure row; its Check
-      // obligation is empty because no pair is frozen. The pass never writes a
-      // launch row. A launch row that is still `launched` (unknown paid state),
-      // `provisioned` or `abandoned` keeps its existing owner: refuse before any
-      // write.
-      if (launch !== null && launch.state !== "failed" && launch.state !== "persisted") continue;
+      // Every refusal is decided BEFORE the fairness stamp: a refused row was not
+      // attempted, so it must not be mutated — its bounded-retry order included.
+      // A read fault while deciding is NOT a refusal: the row was this pass's
+      // attempt, so it spends the stamp and retries behind fresher work (I-000709).
+      let decision: "refuse" | "fault" | "accept";
+      try {
+        decision = (await settlementRefusal(env, handoff, landed)) ? "refuse" : "accept";
+      } catch {
+        decision = "fault";
+      }
+      if (decision === "refuse") continue;
+      // Accepted, or a deciding read faulted: stamp the bounded-retry mark BEFORE
+      // the settlement work, so the row yields to rows not yet attempted on the
+      // next pass — and is retried after them, never dropped
+      // (docs/specs/architecture/review-budget.md, "What replays an incomplete
+      // settlement").
+      await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs);
+      if (decision === "fault") continue;
       await landSettlementEffects(
         env,
         handoff,
