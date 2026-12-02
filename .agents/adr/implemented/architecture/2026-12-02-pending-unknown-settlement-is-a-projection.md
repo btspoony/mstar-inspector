@@ -68,11 +68,20 @@ R-4 (medium), accepted by the plan rather than answered with an ops-only surface
 The row reports the observation (`code`, `message`, `cause`), the attempt id, the
 launch and deadline instants, the settle window it was read with (and whether
 that read degraded to the default), `settlement_eligible_at_ms = deadline_ms +
-settle_ms`, and `capacity_held`. The surface renders the eligible instant and the
-sweep cadence — "eligible for the lost-reply sweep at …" — because that is all
-the selection enforces. It never says a row "will settle at" a time: the sweep
-runs every 15 minutes, one pass settles what it reaches, and a legacy attempt
-with no frozen deadline has no eligible instant at all and says so.
+settle_ms`, and `capacity_held`. The surface renders the eligible instant, the
+sweep cadence (it runs every 15 minutes) and the condition the selection
+enforces — a pass settles an eligible row when it reaches and processes it —
+because nothing more is guaranteed: one pass selects at most 25 attempts, and a
+failed selection or a failed per-row batch leaves an eligible row pending. It
+never names a settlement instant or a "next sweep" that settles the row. A
+legacy attempt with no frozen deadline has no eligible instant at all and says
+so.
+
+A degraded window is labelled as such: when `settle_degraded` is true the
+rendered instant is marked an estimate, because `getLostReplySettleMs` fell back
+to the 15-minute default after a failed or invalid read while the sweep may be
+running with a different window. Capacity is stated as its own fact
+(`capacity_held`), never as a release time tied to eligibility.
 
 `capacity_held` is `inflight_expires_at !== null` on the row joined for THIS
 attempt. `ACQUIRE_SQL`'s `NOT EXISTS (paid unknown)` guard keeps any other
@@ -81,11 +90,14 @@ the one holding the slot.
 
 ### One batch, one bounded window
 
-`pullRequestRecordsRoute` reads the lost-reply window once with
-`getLostReplySettleMs` and adds the pending SELECT as the fourth statement of the
-failures section's existing `db.batch`, so the page costs no extra round trip.
-The projection is capped at 25 rows per PR: a pending settlement is not a record
-section and is never paged away by the failures pager.
+`pullRequestRecordsRoute` awaits `getLostReplySettleMs` first — one settings read
+— and then adds the pending SELECT as the fourth statement of the failures
+section's existing `db.batch`. The SELECT shares that batch and adds no round
+trip of its own; the settings read is one additional D1 call before it, and the
+SPA prefetches the failures family on every successful pull-request open, so it
+is on the normal page-load path. Neither cost was measured. The projection is
+capped at 25 rows per PR: a pending settlement is not a record section and is
+never paged away by the failures pager.
 
 ## Alternatives considered
 
@@ -119,9 +131,12 @@ section and is never paged away by the failures pager.
   its observation (code, message, cause), its launch and deadline instants, its
   eligible instant with the settle window's health, and that it holds the PR's
   slot. A surface that drops one of them no longer explains the hold.
-- **Wording rule.** The projection cannot promise a settlement time, so the
-  copy states eligibility plus the sweep cadence. Changing that sentence to a
-  future settlement instant would claim more than the selection proves.
+- **Wording rule.** The projection cannot promise a settlement instant or a
+  settlement pass, so the copy states eligibility, the 15-minute cadence and
+  that a pass settles an eligible row only when it reaches and processes it;
+  capacity is stated as its own fact and a degraded window is labelled an
+  estimate. Naming a settlement instant, or a "next sweep" that settles the row,
+  would claim more than the selection proves.
 - **Two predicates, one meaning.** `PAID_STATE_UNKNOWN`
   (`src/store/inflight-store.ts`) is exported as the named predicate; the
   projection writes the same two conditions against its joined `l` alias. A

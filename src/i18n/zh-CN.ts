@@ -429,16 +429,16 @@ export const zhCN: Dictionary = {
     copyFailed: "复制失败",
     pendingSettlementsTitle: "待定的未知结算",
     pendingSettlementsHintHeld:
-      "付费审查的结果未能被观测到。目前还不能下结论；失联回复清扫会结算它，在此之前该拉取请求的容量槽位保持占用。",
+      "付费审查的结果未能被观测到，因此目前还不能下结论。在该行结算之前，此拉取请求的容量槽位保持占用。",
     pendingSettlementsHintUnheld:
-      "付费审查的结果未能被观测到。目前还不能下结论；失联回复清扫会结算它。此尝试未占用容量槽位。",
-    pendingSettlementEligibleAtHeld: "自 {time} 起可进入失联回复清扫；在此之前容量保持占用",
-    pendingSettlementEligibleAtUnheld: "自 {time} 起可进入失联回复清扫；未占用容量槽位",
-    pendingSettlementEligibleSinceHeld:
-      "自 {time} 起已可清扫 — 下一次 15 分钟清扫会结算它；在此之前容量保持占用",
-    pendingSettlementEligibleSinceUnheld:
-      "自 {time} 起已可清扫 — 下一次 15 分钟清扫会结算它；未占用容量槽位",
-    pendingSettlementClockUnknown: "未记录截止时间；由清扫决定",
+      "付费审查的结果未能被观测到，因此目前还不能下结论。此尝试未占用容量槽位。",
+    pendingSettlementsCadence:
+      "失联回复清扫每 15 分钟运行一次；当某次清扫触达并处理到某行时，该行才会被结算。",
+    pendingSettlementEligibleAt: "自 {time} 起可进入失联回复清扫",
+    pendingSettlementEligibleSince: "自 {time} 起已可进入失联回复清扫",
+    pendingSettlementEstimate: "估算 — 未能读取失联回复窗口，可清扫时间按 15 分钟默认值计算",
+    pendingSettlementClockUnknown:
+      "未记录截止时间，因此没有可清扫的时间点；当某次清扫触达并处理到该行时才会结算",
     pendingSettlementUtcLabel: "UTC",
     pendingSettlementLaunchedLabel: "启动",
     pendingSettlementDeadlineLabel: "截止",

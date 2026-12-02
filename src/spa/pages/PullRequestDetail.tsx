@@ -901,9 +901,15 @@ export function PullRequestDetailView({
                   <h3 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--tone-warn-fg)">
                     {t(locale, "pullRequests.pendingSettlementsTitle")}
                   </h3>
+                  <p
+                    data-slot="pending-settlements-cadence"
+                    className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-secondary)"
+                  >
+                    {t(locale, "pullRequests.pendingSettlementsCadence")}
+                  </p>
                   <ul className="flex flex-col gap-2">
-                    {pendingSettlements.map((settlement, index) => {
-                      const settlementKey = `${settlement.attempt_id}-${index}`;
+                    {pendingSettlements.map((settlement) => {
+                      const settlementKey = settlement.attempt_id;
                       const outcome = copyOutcome[settlementKey];
                       const held = settlement.capacity_held;
                       const utc = t(locale, "pullRequests.pendingSettlementUtcLabel");
@@ -921,21 +927,13 @@ export function PullRequestDetailView({
                       const eligibleLabel =
                         eligible === null || eligibleTime === null
                           ? t(locale, "pullRequests.pendingSettlementClockUnknown")
-                          : eligible > Date.now()
-                            ? t(
-                                locale,
-                                held
-                                  ? "pullRequests.pendingSettlementEligibleAtHeld"
-                                  : "pullRequests.pendingSettlementEligibleAtUnheld",
-                                { time: eligibleTime },
-                              )
-                            : t(
-                                locale,
-                                held
-                                  ? "pullRequests.pendingSettlementEligibleSinceHeld"
-                                  : "pullRequests.pendingSettlementEligibleSinceUnheld",
-                                { time: eligibleTime },
-                              );
+                          : t(
+                              locale,
+                              eligible > Date.now()
+                                ? "pullRequests.pendingSettlementEligibleAt"
+                                : "pullRequests.pendingSettlementEligibleSince",
+                              { time: eligibleTime },
+                            );
                       const writeSettlement = (): void => {
                         const clipboard: Clipboard | undefined =
                           typeof navigator === "undefined" ? undefined : navigator.clipboard;
@@ -1027,6 +1025,14 @@ export function PullRequestDetailView({
                               {t(locale, "pullRequests.pendingSettlementDeadlineLabel")} {deadline}
                             </span>
                             <span data-slot="pending-settlement-eligible">{eligibleLabel}</span>
+                            {settlement.settle_degraded ? (
+                              <span
+                                data-slot="pending-settlement-estimate"
+                                className="text-(--tone-warn-fg)"
+                              >
+                                {t(locale, "pullRequests.pendingSettlementEstimate")}
+                              </span>
+                            ) : null}
                           </div>
                         </li>
                       );

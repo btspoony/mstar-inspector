@@ -468,18 +468,17 @@ export const en = {
     copyFailed: "Copy failed",
     pendingSettlementsTitle: "Pending unknown settlements",
     pendingSettlementsHintHeld:
-      "The paid outcome could not be observed. Nothing is concluded yet; the lost-reply sweep settles it, and the PR's capacity slot is held until then.",
+      "The paid outcome could not be observed, so nothing is concluded yet. This pull request's capacity slot stays held until the row settles.",
     pendingSettlementsHintUnheld:
-      "The paid outcome could not be observed. Nothing is concluded yet; the lost-reply sweep settles it. No capacity slot is held for this attempt.",
-    pendingSettlementEligibleAtHeld:
-      "Eligible for the lost-reply sweep at {time}; capacity held until then",
-    pendingSettlementEligibleAtUnheld:
-      "Eligible for the lost-reply sweep at {time}; no capacity slot is held",
-    pendingSettlementEligibleSinceHeld:
-      "Eligible since {time} — the next 15-minute sweep settles it; capacity held until then",
-    pendingSettlementEligibleSinceUnheld:
-      "Eligible since {time} — the next 15-minute sweep settles it; no capacity slot is held",
-    pendingSettlementClockUnknown: "The deadline is not recorded; the sweep decides",
+      "The paid outcome could not be observed, so nothing is concluded yet. This attempt holds no capacity slot.",
+    pendingSettlementsCadence:
+      "The lost-reply sweep runs every 15 minutes and settles an eligible row when a pass reaches and processes it.",
+    pendingSettlementEligibleAt: "Eligible for the lost-reply sweep at {time}",
+    pendingSettlementEligibleSince: "Eligible for the lost-reply sweep since {time}",
+    pendingSettlementEstimate:
+      "Estimate — the settle window could not be read, so eligibility uses the 15-minute default",
+    pendingSettlementClockUnknown:
+      "No deadline is recorded, so no eligibility instant is known; the sweep settles the row when a pass reaches and processes it",
     pendingSettlementUtcLabel: "UTC",
     pendingSettlementLaunchedLabel: "launched",
     pendingSettlementDeadlineLabel: "deadline",
