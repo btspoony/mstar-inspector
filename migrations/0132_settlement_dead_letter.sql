@@ -1,9 +1,8 @@
 -- 0132_settlement_dead_letter.sql — the replayer's named terminal disposition.
 --
 -- A settlement can owe exactly one effect no replay is allowed to write: the
--- commit's head-wide claim stamp, when the pass did not create the record
--- itself (KV has no compare-and-set, so a repair could overwrite a fresh
--- delivery's claim — see `stampOwedSettlementClaim`). Such a row leaves
+-- commit's claim, when the pass never recorded its delivery-scoped abandonment
+-- and the live settlement never wrote the head-wide KV claim. Such a row leaves
 -- `listIncompleteSettlements` by clearing `settling_ms`, which used to record
 -- no reason: nothing could say why it stopped, and nothing could select it
 -- again. `settlement_dead_letter` names the reason, closed to the two arms the

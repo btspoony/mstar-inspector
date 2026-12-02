@@ -250,9 +250,11 @@ assumed away, and three owners cover it in order — each named, none implied:
    - **the effect allowlist.** The pass produces exactly `failure-row` (the
      guarded settlement record insert, `settlementRecordInsertStatement`),
      `recheck-row` and `recheck-attribution` (`ensureRecheckAccounting`), and
-     `claim-stamp` only when its own insert created the record (`owned`). It
-     records `check` and never produces a Check conclusion; it never produces
-     `skip` or `publication`. It refuses before any write: a launch row in
+     `claim-stamp` — the DELIVERY-scoped abandonment
+     (`review_settlement_abandonments`), recorded idempotently by ANY pass once
+     the failure record is durable. It records `check` and never produces a
+     Check conclusion; it never produces `skip` or `publication`. It refuses
+     before any write: a launch row in
      `launched` with no outcome (the unknown paid state — the container may
      still be running), a `provisioned` or `abandoned` launch row (a delivery
      that never provisioned is not a failure), and a handoff whose
@@ -277,18 +279,19 @@ assumed away, and three owners cover it in order — each named, none implied:
      duty and marker, and the next pass finishes the round. (The attribution
      LINE is at-least-once by contract — a line whose fact did not land is
      re-emitted, never the reverse.)
-     The commit's failed-claim stamp is written only through a durable RECEIPT
-     (`review_settlement_stamp_intents`): the pass that created the record takes
-     it in one guarded D1 write — carrying the head-wide key, its TTL and a
-     token — performs the KV round trip inside it, and, on a proven
-     `written`/`done`, records `claim-stamp` and deletes that exact token in ONE
-     D1 batch. KV has no compare-and-set, so no read before the put can own the
-     window; the dead letter's stamp arm is what checks the receipt. The receipt
-     is not a timeout lock: a later pass RESUMES the same idempotent put (even
-     with `owned === false`) after verifying the durable record and matching
-     key, so a crash before the put is completed instead of being named missing.
-     A late duplicate put can only repeat a value, never create the first put
-     after a dead letter.
+     The commit's claim is a DELIVERY-scoped D1 fact, never the head-wide KV
+     key: the pass records `review_settlement_abandonments(delivery_key,
+     attempt_id, created_ms)` in the SAME batch as the `claim-stamp` effect
+     (`ON CONFLICT(delivery_key) DO NOTHING`). KV has no compare-and-set, so a
+     delayed or overlapping pass writing the shared key could overwrite a newer
+     delivery's `1` — or a completed `done` — for the same commit; the replayer
+     therefore never writes that key at all. The fact grants no ownership (it
+     is scoped to one queue message), so any pass may record it, and a refused
+     or faulted D1 write stops the pass before `claim-stamp` is certified — the
+     row stays owed and a later pass finishes it. Admission reads the fact to
+     let a redelivery enqueue over a stale `1`, and NEVER overrides `done`.
+     The `claim-stamp-unowned` dead-letter arm remains for a caller that cannot
+     record the abandonment; the route always can, so it records and continues.
    - **Check proof.** The one effect this pass cannot produce is the Check
      conclusion, so it records `check` only from the attempt's frozen
      `(attempt_key, attempt_generation)` pair, read as a three-value proof
@@ -310,7 +313,10 @@ assumed away, and three owners cover it in order — each named, none implied:
    - **the dead letter.** `deadLetterSettlement` leaves the lane by name only
      on an exact missing-set match: the missing set is exactly `["check"]` and
      the Check proof is `local-abandoned`, or it is exactly `["claim-stamp"]`
-     and this pass does not own the record. The write re-evaluates the row's
+     and this pass does not own the record. The stamp arm is preserved for a
+     caller that cannot record the delivery-scoped abandonment; the route always
+     can, so it records the fact and continues instead of naming the arm. The
+     write re-evaluates the row's
      CURRENT missing set: its arm's own condition (`CHECK_REMOTE_OBSERVED_SQL`
      for the stamp arm, `recovery_state = 'local-error'` for the check arm) and
      the refusal fact the plan read — the `review_refusal_pending` marker's
@@ -342,11 +348,7 @@ assumed away, and three owners cover it in order — each named, none implied:
      replayer's launch term applies to the incomplete lane only, because the
      lost-reply lane reaches the same write over the `launched` launch it
      releases, and borrowing the replayer's term there would refuse its
-     authorized arm. The stamp arm additionally requires that NO stamp receipt
-     exists for the row — at any age. An intent is the original owner's
-     already-authorized write, resumed by a later pass, and naming the arm under
-     it would let that put land after the name; its deletion rides the receipt,
-     so the fence ends exactly when the success is durable.
+     authorized arm.
      `check-local-abandoned` has no authorized revival in this contract:
      `reopenTerminalCorrection` reopens only `remote-unconfirmed`, never
      `local-error`, so such a handoff stays dead-lettered until an owner acts.
@@ -394,15 +396,24 @@ assumed away, and three owners cover it in order — each named, none implied:
      and its write succeeds; a persistent retryable fault can still prevent
      recording. No fixed per-row completion interval is promised.
    It lands the effects that need no dead host's memory — the failure row, marked
-   `settlement replay: …`, and the commit's failed-claim stamp, written through a
-   durable stamp receipt — and completes
+   `settlement replay: …`, and the delivery-scoped abandonment — and completes
    the mark only when the UNION of every execution's effects covers the
-   settlement's obligation (row, the Check when the attempt had one, the stamp
-   when the delivery names a commit). A completed settlement is immutable: the
+   settlement's obligation (row, the Check when the attempt had one, the claim
+   fact when the delivery names a commit). A completed settlement is immutable: the
    statement's own predicate requires `settled_ms IS NULL`, so a later
    execution can neither merge an effect into nor strip the stored
    `settled_effects` of a row that already completed. A named dead letter is
    fenced by the same statement (`settlement_dead_letter IS NULL`).
+
+   The persisted-but-unpublished lane (a paid result with no staged publication)
+   moves an accepted row into this FAIR lane BEFORE it writes effects: it calls
+   `beginAttemptSettlement` and the same `settle_attempt_ms` take, so
+   `settling_ms IS NOT NULL` and the bounded retry order owns every later
+   attempt. A full batch of older rows whose abandonment write keeps faulting
+   therefore leaves the unpublished batch on the next sweep, and a younger
+   healthy row gets its turn. The selector keeps a `failure-row`-without-
+   `claim-stamp` row because that missing fact is recoverable work — any pass
+   may record it — not a reason to hide the row.
 
 **The settlement record is one guarded insert.** A settlement record is the row
 keyed by the ATTEMPT itself, or — for a build before that key — a row carrying the
@@ -413,7 +424,7 @@ it, even when only its `track_id` names the attempt. The insert is guarded by th
 same existence predicate and evaluated inside the write, so existence is a fact of
 the batch — a concurrent settlement cannot slip a record in between the decision
 and the statement. Its `changes` is the only proof that THIS pass created the
-record, and hence the only proof the head-wide claim may rest on; `ON CONFLICT(id)`
+record; `ON CONFLICT(id)`
 keeps two simultaneous replays harmless. A retry under the SAME attempt id
 therefore adds no second record, while a retry under a NEW attempt id is a
 different attempt and legitimately gets its own.

@@ -1,5 +1,5 @@
 import type { D1Database, KVNamespace } from "@cloudflare/workers-types";
-import { idemCommentKey, kvClaimKey, IDEMPOTENCY_SECONDS, IDEM_ENQUEUED, isEnqueuedClaim } from "../contracts/idem";
+import { idemCommentKey, kvClaimKey, IDEMPOTENCY_SECONDS, IDEM_DONE, IDEM_ENQUEUED } from "../contracts/idem";
 import {
   ENTITLEMENT_UNREADABLE_SKIP_REASON,
   QUOTA_BOT_SKIP_REASON,
@@ -14,6 +14,7 @@ import type { SharedBotRefusal } from "../dashboard/entitlement";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
+import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
 
 /** Seven-field structured event log (along M0 gateway semantics). */
@@ -87,18 +88,37 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
  * false (conservative pass) and logs a warning — for commit jobs the D1
  * UNIQUE constraint is the durable duplicate guard, and a comment job has its
  * own `comment_trigger_claims` row regardless of KV.
+ *
+ * `abandoned` is the DELIVERY-scoped D1 fact the settlement replayer records
+ * instead of writing the head-wide key: a stale "1" claims a job that already
+ * failed, so a redelivery for that same delivery must enqueue. `done` is never
+ * overridden — a completed review is not abandoned. A D1 read fault is
+ * conservative too: enqueue, and the D1 duplicate guard still holds.
  */
 export async function idempotencyHit(
   kv: KVNamespace,
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
+  abandoned?: { db: D1Database; deliveryKey: string },
 ): Promise<boolean> {
+  let value: string | null;
   try {
-    return isEnqueuedClaim(await kv.get(key));
+    value = await kv.get(key);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
+    return false;
+  }
+  // `done` outranks any abandonment: the review completed.
+  if (value === IDEM_DONE) return true;
+  if (value !== IDEM_ENQUEUED) return false;
+  if (abandoned === undefined) return true;
+  try {
+    return !(await hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log.warn(fields, `abandonment read failed — enqueueing anyway (D1 fallback): ${detail}`);
     return false;
   }
 }
@@ -300,7 +320,10 @@ export async function handleReviewJob(
       : null;
 
   if (key !== null) {
-    const alreadySeen = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log);
+    const alreadySeen = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
+      db: deps.env.DB,
+      deliveryKey: deliveryKeyOf(payload),
+    });
     if (alreadySeen) {
       deps.log.info(fields, "idempotency hit — skipping enqueue");
       return { kind: "skipped", reason: "idempotency hit" };

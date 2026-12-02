@@ -3,6 +3,7 @@ import type { D1Database, KVNamespace, Queue } from "@cloudflare/workers-types";
 import { idemKey, IDEMPOTENCY_SECONDS } from "../../src/contracts/idem";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { claimIdempotency, handleReviewJob, idempotencyHit, type HandlerDeps, type HandlerLog } from "../../src/worker/handlers";
+import { deliveryKeyOf } from "../../src/store/review-route-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -452,6 +453,64 @@ describe("payload hygiene — no secrets", () => {
         expect(allowed[key], `unexpected payload key: ${key}`).toBe(true);
       }
     }
+  });
+});
+
+describe("handleReviewJob — a delivery-scoped abandonment overrides a stale queued claim", () => {
+  const key = idemKey({ installation_id: 12345, owner: "acme", repo: "inspector", pr_number: 42, head_sha: HEAD_SHA });
+
+  function seedAbandonment(db: D1Database, payload: ReviewJobPayload): void {
+    (db as unknown as TestD1).raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(payload), "attempt-abandoned", 1_000);
+  }
+
+  test("a stale queued claim plus an abandonment enqueues the redelivery", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome).toEqual({ kind: "enqueued" });
+    expect(sent).toHaveLength(1);
+    expect(store.get(key)?.value).toBe("1");
+  });
+
+  test("a completed claim is never overridden by an abandonment", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "done" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload());
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "idempotency hit" });
+    expect(sent).toHaveLength(0);
+    expect(store.get(key)?.value).toBe("done");
+    expect(kv.get).toHaveBeenCalledTimes(1);
+  });
+
+  test("an abandonment for another delivery of the same head leaves this claim skipped", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(key, { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    seedAbandonment(db, prPayload({ action: "synchronize" }));
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "idempotency hit" });
+    expect(sent).toHaveLength(0);
   });
 });
 

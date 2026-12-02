@@ -11,6 +11,7 @@ import { createTargetsStore } from "../../src/dashboard/targets-store";
 import {
   beginAttemptSettlement,
   beginAttemptSettlementStatement,
+  deadLetterSettlement,
   deliveryKeyOf,
   listIncompleteSettlements,
   listLostReplyLaunchSettlements,
@@ -21,7 +22,6 @@ import {
   recordReviewedHead,
   reserveAttemptHandoff,
   settlementRecordInsertStatement,
-  stampOwedSettlementClaim,
 } from "../../src/store/review-route-store";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { idemKey } from "../../src/contracts/idem";
@@ -55,11 +55,11 @@ beforeEach(() => {
   h = createConsumerHarness();
 });
 
-/** The durable stamp receipts one attempt still holds. */
-function stampIntentCount(db: TestD1, attemptId: string): number {
+/** The delivery-scoped abandonment rows one delivery holds (0 or 1). */
+function abandonmentCount(db: TestD1, deliveryKey: string): number {
   const row = db.raw
-    .prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents WHERE attempt_id = ?")
-    .get(attemptId) as { n: number };
+    .prepare("SELECT COUNT(*) AS n FROM review_settlement_abandonments WHERE delivery_key = ?")
+    .get(deliveryKey) as { n: number };
   return row.n;
 }
 
@@ -198,6 +198,45 @@ function markWriteFaults(db: TestD1): D1Like {
     raw: db.raw,
   } as unknown as D1Like;
 }
+/**
+ * A database whose delivery-abandonment write refuses when the batch executes —
+ * only that statement, so the failure record, the fairness take and the mark run
+ * normally and the fault is exercised from inside the settlement's own batch.
+ */
+function abandonmentWriteFaults(db: TestD1, attemptPrefix = ""): D1Like {
+  type Tagged = D1StatementLike & { abandonedAttempt?: string };
+  const wrap = (sql: string, st: D1StatementLike, attempt?: string): Tagged => ({
+    abandonedAttempt: attempt,
+    bind: (...values: unknown[]) => {
+      const bound =
+        sql.includes("INSERT INTO review_settlement_abandonments") ? String(values[0]) : attempt;
+      return wrap(sql, st.bind(...values), bound);
+    },
+    first: () => st.first(),
+    all: () => st.all(),
+    run: async () => {
+      if (attempt !== undefined && attempt.startsWith(attemptPrefix)) {
+        throw new Error("abandonment write failed");
+      }
+      return st.run();
+    },
+  });
+  return {
+    prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+    batch: async (statements: D1StatementLike[]) => {
+      if (
+        statements.some(
+          (statement) => (statement as Tagged).abandonedAttempt?.startsWith(attemptPrefix) === true,
+        )
+      ) {
+        throw new Error("abandonment write failed");
+      }
+      return db.batch(statements);
+    },
+    raw: db.raw,
+  } as unknown as D1Like;
+}
+
 function revokedAt(db: TestD1, attemptId: string): number | null {
   const row = db.raw
     .prepare("SELECT revoked_ms FROM review_launches WHERE attempt_id = ?")
@@ -390,7 +429,10 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 1_000 + 5 * 60_000 + 1);
     expect(failureRows(db)).toHaveLength(1);
     expect(String(failureRows(db)[0]!.error)).toContain("settlement replay");
-    expect(h.kvPuts.some((put) => put.value === "failed")).toBe(true);
+    // The claim obligation is the delivery-scoped D1 fact; no replayer writes
+    // the head-wide KV key.
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(abandonmentCount(db, key)).toBe(1);
     expect(settledMark(db)).toEqual(expect.any(Number));
     expect(settledEffects(db)).toEqual(["claim-stamp", "failure-row"]);
 
@@ -1011,10 +1053,16 @@ describe("claim 2 — the mark proves completion, not entry", () => {
       .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'remote-unconfirmed' WHERE id = ?")
       .run(Date.now(), attempt.attemptId);
     const now = 1_000 + 5 * 60_000 + 1;
-    const env = await h.makeEnv({ DB: refusalAppearsAfterTheProofRead(db, attempt.attemptId, now) as never });
-    const queue = { send: async () => {} };
-
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
+    // note: The arm is preserved for a caller that cannot record the delivery-scoped
+    // abandonment (the route itself now always can, and completes instead). The
+    // marker is inserted DURING the proof read, after the plan saw none.
+    expect(
+      await deadLetterSettlement(
+        refusalAppearsAfterTheProofRead(db, attempt.attemptId, now),
+        { attemptId: attempt.attemptId, landed: [], owned: false, replayEligible: true },
+        now,
+      ),
+    ).toBeNull();
 
     // note: The marker exists now, so the round also owes its attribution; the
     // stamp arm no longer names the whole missing set. Nothing is disposed of.
@@ -1066,10 +1114,15 @@ describe("claim 2 — the mark proves completion, not entry", () => {
       .prepare("INSERT INTO review_recheck_attributions (attempt_id, created_ms) VALUES (?, ?)")
       .run(attempt.attemptId, 1_000);
     const now = 1_000 + 5 * 60_000 + 1;
-    const env = await h.makeEnv({ DB: refusalAppearsAfterTheProofRead(db, attempt.attemptId, now) as never });
-    const queue = { send: async () => {} };
-
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
+    // note: The arm is preserved for a caller that cannot record the delivery-scoped
+    // abandonment; the route itself now completes instead of naming it.
+    expect(
+      await deadLetterSettlement(
+        refusalAppearsAfterTheProofRead(db, attempt.attemptId, now),
+        { attemptId: attempt.attemptId, landed: [], owned: false, replayEligible: true },
+        now,
+      ),
+    ).toBeNull();
 
     // note: The new marker's duty may still be coming, so its obligations are
     // not durable yet. Nothing is disposed of, and the row stays selected.
@@ -1283,7 +1336,10 @@ describe("the bounded incomplete-settlement lane", () => {
 
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_launches").get()).toEqual({ n: 0 });
     expect(failureRows(db)).toHaveLength(1);
-    expect(h.kvPuts.some((put) => put.value === "failed")).toBe(true);
+    // The claim obligation is the delivery-scoped D1 fact; a replayer never
+    // writes the head-wide KV key.
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(abandonmentCount(db, deliveryKeyOf(makePayload()))).toBe(1);
     expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
   });
@@ -1292,9 +1348,15 @@ describe("the bounded incomplete-settlement lane", () => {
     const db = await createSeededTestD1();
     const env = await h.makeEnv({ DB: db as never });
     const queue = { send: async () => {} };
-    // note: The stale row's record landed in an earlier pass that could not prove
-    // ownership of the head-wide claim stamp; only that stamp is still owed.
+    // note: A row an earlier pass named is terminal: it takes no slot on any
+    // later sweep.
     await seedIncomplete(db, STALE, makePayload({ head_sha: "a".repeat(40) }), '["failure-row"]');
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs SET settling_ms = NULL, settlement_dead_letter = 'check-local-abandoned'
+          WHERE attempt_id = ?`,
+      )
+      .run(STALE);
     await seedIncomplete(db, FRESH, makePayload({ head_sha: "b".repeat(40) }), null);
 
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
@@ -1302,7 +1364,7 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(settlementRow(db, STALE)).toMatchObject({
       settled_ms: null,
       settling_ms: null,
-      settlement_dead_letter: "claim-stamp-unowned",
+      settlement_dead_letter: "check-local-abandoned",
     });
     expect(JSON.parse(settlementRow(db, STALE).settled_effects!)).toEqual(["failure-row"]);
     const staleStamp = settlementRow(db, STALE).settle_attempt_ms;
@@ -1702,12 +1764,13 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(FRESH)).toEqual({ n: 0 });
   });
 
-  test("a crashed owner's intent is completed by the next pass in the incomplete lane", async () => {
+  test("a crashed pass's settlement is completed by the next pass in the incomplete lane", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
-    // note: The settlement STARTED and nothing else went wrong except the crash: the
-    // failure record and the receipt are durable, the KV put never ran, and the next
-    // pass is `owned: false` — it resumes the receipt instead of naming the stamp missing.
+    // note: The settlement STARTED and the failure record landed, then the pass died
+    // before it could record the delivery's abandonment. The next pass finds the row
+    // in the incomplete lane and records that fact itself — it grants no ownership,
+    // so no receipt has to survive the crash.
     await seedIncomplete(db, FRESH, payload, '["failure-row"]');
     db.raw
       .prepare(
@@ -1715,37 +1778,17 @@ describe("the bounded incomplete-settlement lane", () => {
          VALUES (?, ?, ?, ?, ?, ?, 'consumer', 'replay', ?)`,
       )
       .run(FRESH, payload.installation_id, payload.owner, payload.repo, payload.pr_number, payload.head_sha, FRESH);
-    db.raw
-      .prepare(
-        `INSERT INTO review_settlement_stamp_intents (attempt_id, token, claim_key, ttl_seconds, created_ms)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(
-        FRESH,
-        "crashed-token",
-        idemKey({
-          installation_id: payload.installation_id,
-          owner: payload.owner,
-          repo: payload.repo,
-          pr_number: payload.pr_number,
-          head_sha: payload.head_sha!,
-        }),
-        86_400,
-        1,
-      );
     const env = await h.makeEnv({ DB: db as never });
     const queue = { send: async () => {} };
 
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
 
-    expect(h.kvPuts.filter((put) => put.value === "failed")).toHaveLength(1);
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
     expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(
       expect.arrayContaining(["failure-row", "claim-stamp"]),
     );
     expect(settlementRow(db, FRESH)).toMatchObject({ settled_ms: expect.any(Number), settlement_dead_letter: null });
-    expect(
-      db.raw.prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents WHERE attempt_id = ?").get(FRESH),
-    ).toEqual({ n: 0 });
   });
 });
 
@@ -2018,7 +2061,7 @@ describe("a persisted launch that never staged a publication", () => {
         `INSERT INTO review_launches
            (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome,
             attempt_key, attempt_generation)
-         VALUES (?, 'persisted', ?, ?, ?, '{}', 'persisted', ?, ?)`,
+         VALUES (?, 'persisted', ?, ?, ?, '{"run":{"stdout":"","exitCode":0}}', 'persisted', ?, ?)`,
       )
       .run(
         attemptId,
@@ -2049,12 +2092,14 @@ describe("a persisted launch that never staged a publication", () => {
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
 
     // note: Visible and retryable instead of a paid result hidden behind a queued
-    // Check: the failure row carries the reason, the head's abandoned claim stops a
-    // silent re-pay, and the settle-once mark records the completion.
+    // Check: the failure row carries the reason, the delivery's abandonment lets a
+    // redelivery enqueue, and the settle-once mark records the completion.
     expect(failureRows(db)).toHaveLength(1);
     expect(String(failureRows(db)[0]!.error)).toContain("publication never started");
     expect(failureRows(db)[0]!.head_sha).toBe(payload.head_sha!);
-    expect(h.kvPuts.some((put) => put.value === "failed")).toBe(true);
+    // The head-wide KV claim is never written by a replayer: the fact is D1-only.
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
     expect(unpublishedSettlement(db).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
 
@@ -2106,34 +2151,48 @@ describe("a persisted launch that never staged a publication", () => {
     const env = await h.makeEnv({ DB: db as never });
     const queue = { send: async () => {} };
 
-    // note: The healthy OWNER pass lands the record and the head-wide claim stamp;
+    // note: The healthy pass lands the record and the delivery-scoped abandonment;
     // the open Check is the only obligation left, so nothing is certified yet.
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
     expect(failureRows(db)).toHaveLength(1);
     expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
     expect(unpublishedSettlement(db).settled_ms).toBeNull();
-    const stamps = h.kvPuts.filter((put) => put.value === "failed").length;
-    expect(stamps).toBe(1);
+    // A replayer never writes the head-wide KV key; the claim fact is D1-only.
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
 
-    // note: The row still owes the Check, so it stays in this lane: its landing
-    // stamp proves ownership, so nothing here is unrepairable. Excluding it would
-    // strand a settlement every remaining obligation is about to satisfy.
-    const selected = await listUnpublishedLaunchSettlements(db, { deadlineBeforeMs: WINDOW_CLOSED_AT, limit: 25 });
-    expect(selected.map((handoff) => handoff.attemptId)).toEqual([UNPUBLISHED_ATTEMPT]);
+    // note: The row has joined the FAIR incomplete lane: the unpublished batch owes
+    // it no further slot, and the lane keeps it selected until the Check concludes.
+    expect(
+      (await listUnpublishedLaunchSettlements(db, { deadlineBeforeMs: WINDOW_CLOSED_AT, limit: 25 })).map(
+        (handoff) => handoff.attemptId,
+      ),
+    ).toEqual([]);
+    expect(
+      (
+        await listIncompleteSettlements(db, {
+          settlingBeforeMs: WINDOW_CLOSED_AT + HANDOFF_RECOVERY_AFTER_MS,
+          limit: 25,
+        })
+      ).map((handoff) => handoff.attemptId),
+    ).toEqual([UNPUBLISHED_ATTEMPT]);
 
-    // note: The Check concludes; the next pass lands that fact from durable state
-    // and discharges the settlement. The stamp already landed, and only its owner
-    // may write it — so this pass must not touch the KV key again.
+    // note: The Check concludes; the fair lane lands that fact from durable state
+    // and discharges the settlement. The abandonment is already durable, so this
+    // pass records no second fact.
     concludeCheck(db, attemptId);
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT + HANDOFF_RECOVERY_AFTER_MS + 1,
+    );
 
     expect(unpublishedSettlement(db).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["check", "claim-stamp", "failure-row"]);
     expect(failureRows(db)).toHaveLength(1);
-    expect(h.kvPuts.filter((put) => put.value === "failed").length).toBe(stamps);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
   });
 
-  test("a settlement whose claim stamp never landed leaves the lane as a named dead letter", async () => {
+  test("a claim stamp that never landed is recovered through the delivery-scoped abandonment", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     const attemptId = await seedWithOpenCheck(db, payload);
@@ -2169,9 +2228,8 @@ describe("a persisted launch that never staged a publication", () => {
       .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
       .run(JSON.stringify({ run: { stdout: "", exitCode: 0 } }), UNPUBLISHED_ATTEMPT);
 
-    // note: The record landed but the host died BEFORE taking a stamp receipt, so no
-    // pass may write a first claim (KV has no compare-and-set). The open Check is still
-    // owed, so no dead letter is recorded yet.
+    // note: The record landed but the host died before the claim fact was written.
+    // The open Check is still owed, so the settlement cannot complete yet.
     db.raw
       .prepare(`UPDATE review_attempt_handoffs SET settled_effects = '["failure-row"]' WHERE attempt_id = ?`)
       .run(UNPUBLISHED_ATTEMPT);
@@ -2191,32 +2249,24 @@ describe("a persisted launch that never staged a publication", () => {
       );
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
     expect(failureRows(db)).toHaveLength(1);
+    // The missing claim is recoverable work, not a dead letter: the pass records
+    // the delivery's own abandonment and never writes the head-wide KV key.
     expect(row()).toMatchObject({
       settled_ms: null,
-      settled_effects: '["failure-row"]',
+      settled_effects: '["claim-stamp","failure-row"]',
       settlement_dead_letter: null,
     });
-    expect(stampIntentCount(db, UNPUBLISHED_ATTEMPT)).toBe(0);
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
 
-    // note: The Check concludes; the settlement can never be discharged, so the pass
-    // names the one effect it may not write and leaves the lane — `settled_ms` stays
-    // NULL because nothing was certified, and the reason is readable.
+    // note: The Check concludes; the settlement then completes — nothing here was
+    // ever unrepairable.
     concludeCheck(db, attemptId);
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 120_000);
     expect(failureRows(db)).toHaveLength(1);
-    expect(row()).toMatchObject({
-      settled_ms: null,
-      settled_effects: '["check","failure-row"]',
-      settling_ms: null,
-      settlement_dead_letter: "claim-stamp-unowned",
-    });
-    const namedStamp = row().settle_attempt_ms;
-
-    // note: The named row is no longer selected: a later pass takes no batch slot
-    // for it and writes nothing.
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 180_000);
-    expect(failureRows(db)).toHaveLength(1);
-    expect(row().settle_attempt_ms).toBe(namedStamp);
+    expect(row().settled_ms).toEqual(expect.any(Number));
+    expect(JSON.parse(row().settled_effects!)).toEqual(["check", "claim-stamp", "failure-row"]);
+    expect(row().settlement_dead_letter).toBeNull();
   });
 
   test("a check-local-abandoned dead letter leaves both recovery lanes and cannot be restarted", async () => {
@@ -2311,14 +2361,18 @@ describe("a persisted launch that never staged a publication", () => {
     // note: A later, healthy unpublished row behind the whole batch: it must still
     // receive its failure once the named rows have left both lanes.
     const healthyId = "attempt-lane-abandoned-healthy";
-    await seedUnpublished(db, makePayload({ head_sha: "h".repeat(40) }), { attemptId: healthyId });
+    const healthyPayload = makePayload({ head_sha: "h".repeat(40) });
+    await seedUnpublished(db, healthyPayload, { attemptId: healthyId });
 
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
 
     expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT + 1);
     expect(String(failureRows(db).at(-1)!.error)).toContain("publication never started");
     expect(laneRow(healthyId).settled_ms).toEqual(expect.any(Number));
-    expect(h.kvPuts.filter((put) => put.value === "failed")).toHaveLength(1);
+    // The healthy row's claim is the delivery-scoped D1 fact; no replayer writes
+    // the head-wide KV key.
+    expect(abandonmentCount(db, deliveryKeyOf(healthyPayload))).toBe(1);
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
     for (const attemptId of namedIds) {
       const row = laneRow(attemptId);
       expect(row).toMatchObject({
@@ -2344,7 +2398,8 @@ describe("a persisted launch that never staged a publication", () => {
     for (const at of [WINDOW_CLOSED_AT + 60_000, WINDOW_CLOSED_AT + 120_000]) {
       await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, at);
       expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT + 1);
-      expect(h.kvPuts.filter((put) => put.value === "failed")).toHaveLength(1);
+      expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+      expect(abandonmentCount(db, deliveryKeyOf(healthyPayload))).toBe(1);
       const incomplete = (await listIncompleteSettlements(db, { settlingBeforeMs: at, limit: 25 })).map(
         (handoff) => handoff.attemptId,
       );
@@ -2383,31 +2438,156 @@ describe("a persisted launch that never staged a publication", () => {
     });
   });
 
-  test("an interrupted retry resumes its receipt and leaves exactly one failure row", async () => {
+  test("a crash after the failure row but before the abandonment is finished by the next pass", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     await seedUnpublished(db, payload);
     const env = await h.makeEnv({ DB: db as never });
     const queue = { send: async () => {} };
 
-    // note: The failure row lands, then the claim write faults: the pass leaves the
-    // obligation open (no `settled_ms`) instead of certifying it. Its receipt is durable.
-    h.kvState.putError = new Error("KV write failed");
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
+    // note: The failure row lands, then the abandonment write faults. The pass leaves
+    // the effect owed (no `settled_ms`) instead of certifying it, and the accepted row
+    // has ALREADY joined the fair incomplete lane.
+    await reconcileReviewRoute(
+      { ...env, DB: abandonmentWriteFaults(db) as never, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT,
+    );
     expect(failureRows(db)).toHaveLength(1);
     expect(unpublishedSettlement(db).settled_ms).toBeNull();
-    expect(stampIntentCount(db, UNPUBLISHED_ATTEMPT)).toBe(1);
+    expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["failure-row"]);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(0);
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(
+      (
+        await listUnpublishedLaunchSettlements(db, {
+          deadlineBeforeMs: WINDOW_CLOSED_AT + 60_000,
+          limit: ROUTE_RECOVERY_LIMIT,
+        })
+      ).map((handoff) => handoff.attemptId),
+    ).toEqual([]);
+    expect(
+      (
+        await listIncompleteSettlements(db, {
+          settlingBeforeMs: WINDOW_CLOSED_AT + HANDOFF_RECOVERY_AFTER_MS,
+          limit: ROUTE_RECOVERY_LIMIT,
+        })
+      ).map((handoff) => handoff.attemptId),
+    ).toEqual([UNPUBLISHED_ATTEMPT]);
 
-    // note: Repeated passes never re-record the effect they can read back; a later pass
-    // resumes the receipt (the owning pass's already-authorized put) and completes it.
-    h.kvState.putError = undefined;
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
+    // note: The next real pass records the delivery's abandonment and completes the
+    // settlement; repeated passes never re-record the effect they can read back.
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT + HANDOFF_RECOVERY_AFTER_MS + 1,
+    );
     expect(failureRows(db)).toHaveLength(1);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
     expect(unpublishedSettlement(db).settled_ms).toEqual(expect.any(Number));
-    expect(stampIntentCount(db, UNPUBLISHED_ATTEMPT)).toBe(0);
+    expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
 
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 120_000);
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT + 2 * HANDOFF_RECOVERY_AFTER_MS,
+    );
     expect(failureRows(db)).toHaveLength(1);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
+  });
+
+  test("a full older batch of abandonment faults still lets a younger row through", async () => {
+    const db = await createSeededTestD1();
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    const laneRow = (
+      attemptId: string,
+    ): {
+      settled_ms: number | null;
+      settled_effects: string | null;
+      settling_ms: number | null;
+      settle_attempt_ms: number | null;
+      settlement_dead_letter: string | null;
+    } =>
+      db.raw
+        .prepare(
+          `SELECT settled_ms, settled_effects, settling_ms, settle_attempt_ms, settlement_dead_letter
+             FROM review_attempt_handoffs WHERE attempt_id = ?`,
+        )
+        .get(attemptId) as {
+        settled_ms: number | null;
+        settled_effects: string | null;
+        settling_ms: number | null;
+        settle_attempt_ms: number | null;
+        settlement_dead_letter: string | null;
+      };
+
+    // note: A full batch of OLDER rows whose abandonment write keeps faulting, and one
+    // younger healthy row behind them: the older rows must not monopolise the
+    // unpublished batch on every sweep.
+    const oldPayloads: ReviewJobPayload[] = [];
+    const oldIds: string[] = [];
+    for (let index = 0; index < ROUTE_RECOVERY_LIMIT; index++) {
+      const attemptId = `attempt-abandon-old-${index}`;
+      const payload = makePayload({ head_sha: `${index}`.padStart(2, "0").repeat(20) });
+      oldIds.push(attemptId);
+      oldPayloads.push(payload);
+      await seedUnpublished(db, payload, { attemptId });
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET deadline_ms = ? WHERE attempt_id = ?")
+        .run(WINDOW_CLOSED_AT - 100_000, attemptId);
+    }
+    const healthyId = "attempt-abandon-healthy";
+    const healthyPayload = makePayload({ head_sha: "y".repeat(40) });
+    await seedUnpublished(db, healthyPayload, { attemptId: healthyId });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET deadline_ms = ? WHERE attempt_id = ?")
+      .run(WINDOW_CLOSED_AT - 1, healthyId);
+
+    // Sweep 1: the older 25 take the whole batch and every abandonment write faults.
+    await reconcileReviewRoute(
+      { ...env, DB: abandonmentWriteFaults(db, "attempt-abandon-old-") as never, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT,
+    );
+    expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT);
+    for (let index = 0; index < oldIds.length; index++) {
+      const attemptId = oldIds[index]!;
+      expect(laneRow(attemptId)).toMatchObject({
+        settled_ms: null,
+        settled_effects: '["failure-row"]',
+        settling_ms: WINDOW_CLOSED_AT,
+        settlement_dead_letter: null,
+      });
+      expect(abandonmentCount(db, deliveryKeyOf(oldPayloads[index]!))).toBe(0);
+    }
+    expect(laneRow(healthyId)).toMatchObject({ settled_ms: null, settling_ms: null });
+
+    // Sweep 2: the faulted rows have LEFT the unpublished batch (the fair incomplete
+    // lane owns them now), so the younger healthy row gets its turn.
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT + 60_000,
+    );
+    expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT + 1);
+    expect(laneRow(healthyId).settled_ms).toEqual(expect.any(Number));
+    expect(abandonmentCount(db, deliveryKeyOf(healthyPayload))).toBe(1);
+    for (const attemptId of oldIds) expect(laneRow(attemptId).settled_ms).toBeNull();
+    const owed = (
+      await listIncompleteSettlements(db, {
+        settlingBeforeMs: WINDOW_CLOSED_AT + HANDOFF_RECOVERY_AFTER_MS,
+        limit: ROUTE_RECOVERY_LIMIT,
+      })
+    ).map((handoff) => handoff.attemptId);
+    expect(owed.sort()).toEqual([...oldIds].sort());
+
+    // Sweep 3: the fair lane retries them in bounded order and each one settles once
+    // its abandonment write succeeds.
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: queue as never },
+      WINDOW_CLOSED_AT + HANDOFF_RECOVERY_AFTER_MS + 1,
+    );
+    expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT + 1);
+    for (let index = 0; index < oldIds.length; index++) {
+      expect(laneRow(oldIds[index]!).settled_ms).toEqual(expect.any(Number));
+      expect(abandonmentCount(db, deliveryKeyOf(oldPayloads[index]!))).toBe(1);
+    }
   });
 
   test("a mark fault between the row and its fact lands neither, and the retry lands one", async () => {
@@ -3032,9 +3212,11 @@ describe("a launched attempt whose paid reply was lost", () => {
     const attemptId = "attempt-lost-reply-fault-after-batch";
     await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
     // note: The fault lands AFTER the guarded batch committed `failed`/revoked:
-    // the head-wide claim stamp is the first effect that writes KV.
-    h.kvState.putError = new Error("kv unavailable");
-    const env = await h.makeEnv({ DB: db as never });
+    // the delivery's abandonment is the first effect that writes after it.
+    const env = {
+      ...(await h.makeEnv({ DB: abandonmentWriteFaults(db) as never })),
+      log: h.testLog,
+    };
     const queue = { send: async () => {} };
     const before = h.logLines.length;
 
@@ -3045,7 +3227,7 @@ describe("a launched attempt whose paid reply was lost", () => {
     expect(launchRow(db, attemptId)).toEqual({ state: "failed", result_outcome: "failed" });
     const faultLine = h.logLines.slice(before).find((line) => line.fields.attempt_id === attemptId);
     expect(faultLine?.msg).toContain("incomplete-settlement lane owes the rest");
-    expect(faultLine?.fields.error_cause).toBe("kv unavailable");
+    expect(faultLine?.fields.error_cause).toBe("abandonment write failed");
     expect(faultLine?.fields.head_sha).toBe(payload.head_sha!);
   });
 
@@ -3446,7 +3628,11 @@ describe("a launched attempt whose paid reply was lost", () => {
     expect(JSON.parse(mark.settled_effects ?? "[]") as string[]).toEqual(
       expect.arrayContaining(["failure-row", "claim-stamp"]),
     );
-    expect(h.kvPuts.map((put) => put.value)).toContain("failed");
+    // Replayers record the delivery-scoped D1 fact, never the head-wide KV key.
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toEqual([]);
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_settlement_abandonments WHERE attempt_id = ?").get(attemptId),
+    ).toEqual({ n: 1 });
     expect(mark.settled_ms).toEqual(expect.any(Number));
 
     // A second pass writes nothing new.
@@ -4213,7 +4399,7 @@ describe("the recorded publication failure leaves the head re-triggerable", () =
       .prepare(
         `INSERT INTO review_launches
            (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
-         VALUES (?, 'persisted', ?, ?, ?, '{}', 'persisted')`,
+         VALUES (?, 'persisted', ?, ?, ?, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
       )
       .run("attempt-4d-retryable", 9_100_000, 9_200_000, 9_300_000);
     // note: A KV whose writes are readable, seeded with the claim the worker wrote when it
@@ -4242,9 +4428,10 @@ describe("the recorded publication failure leaves the head re-triggerable", () =
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 10_000_000);
 
     expect(failureRows(db)).toHaveLength(1);
-    // note: The pass replaced the enqueue marker with the abandon claim — "a commit that
-    // was NOT reviewed, so a redelivery must enqueue again" (`src/contracts/idem.ts`).
-    expect(kvStore.get(claimKey)).toBe("failed");
+    // note: The pass records the delivery-scoped abandonment in D1 and leaves the
+    // head-wide KV claim alone; a fresh delivery of the same head then runs.
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
+    expect(kvStore.get(claimKey)).toBe("1");
 
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(env, h.testLog, {
@@ -4267,43 +4454,6 @@ describe("the recorded publication failure leaves the head re-triggerable", () =
 // note: ---------------------------------------------------------------------------
 // QC findings on the publication-failure settlement (route pass)
 // ---------------------------------------------------------------------------
-
-/**
- * note: The same database that plays the overlapping-pass interleaving the moment a
- * stale pass re-reads its handoff: A's settlement lands and a fresh delivery re-claims
- * the head, BOTH before that pass decides whether to write the head-wide claim.
- */
-function settleDuringFenceRead(
-  db: TestD1,
-  input: { deliveryKey: string; claimKey: string; claims: Map<string, string>; nowMs: number },
-): TestD1 {
-  let fired = false;
-  const wrap = (statement: D1StatementLike): D1StatementLike => ({
-    bind: (...values: unknown[]) => wrap(statement.bind(...values)),
-    first: async () => {
-      fired = true;
-      await markAttemptSettled(
-        db as never,
-        input.deliveryKey,
-        ["claim-stamp", "failure-row"],
-        ["claim-stamp", "failure-row"],
-        input.nowMs,
-      );
-      input.claims.set(input.claimKey, "1");
-      return statement.first();
-    },
-    all: () => statement.all(),
-    run: () => statement.run(),
-  });
-  return {
-    prepare(sql: string) {
-      const statement = db.prepare(sql);
-      return fired || !/FROM review_attempt_handoffs WHERE attempt_id = \?/.test(sql) ? statement : wrap(statement);
-    },
-    batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
-    raw: db.raw,
-  } as TestD1;
-}
 
 describe("the publication-failure settlement under QC scrutiny", () => {
   const NOW = 10_000_000;
@@ -4347,7 +4497,7 @@ describe("the publication-failure settlement under QC scrutiny", () => {
       .prepare(
         `INSERT INTO review_launches
            (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
-         VALUES (?, 'persisted', ?, ?, ?, '{}', 'persisted')`,
+         VALUES (?, 'persisted', ?, ?, ?, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
       )
       .run(attemptId, NOW - 900_000, NOW - 800_000, NOW - 700_000);
   }
@@ -4358,181 +4508,7 @@ describe("the publication-failure settlement under QC scrutiny", () => {
       .get(attemptId) as { settled_ms: number | null; settled_effects: string | null };
   }
 
-  function stampIntents(db: TestD1, attemptId = "attempt-qc"): number {
-    const row = db.raw
-      .prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents WHERE attempt_id = ?")
-      .get(attemptId) as { n: number };
-    return row.n;
-  }
-
-  test("F-A: an unreadable claim is owed, not settled — and the next pass resumes its receipt", async () => {
-    const db = await createSeededTestD1();
-    const payload = makePayload();
-    await seed(db, payload);
-    const { claims, kv } = claimKv();
-    const claimKey = idemKey({
-      installation_id: payload.installation_id,
-      owner: payload.owner,
-      repo: payload.repo,
-      pr_number: payload.pr_number,
-      head_sha: payload.head_sha!,
-    });
-    claims.set(claimKey, "1");
-    let failReads = true;
-    const env = {
-      ...(await h.makeEnv({ DB: db as never })),
-      IDEMPOTENCY_KV: {
-        ...kv,
-        get: async (key: string) => {
-          if (failReads) throw new Error("KV read failed");
-          return kv.get(key);
-        },
-      } as never,
-    };
-    const queue = { send: async () => {} };
-
-    // note: The row and its fact land, but the claim could not be READ — so the stamp is
-    // not a fact and the settlement must stay owed. The owner's receipt is durable.
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
-    expect(failureRows(db)).toHaveLength(1);
-    expect(settlement(db).settled_ms).toBeNull();
-    expect(claims.get(claimKey)).toBe("1");
-    expect(stampIntents(db)).toBe(1);
-
-    // note: The receipt is not a timeout lock: a later pass RESUMES the original
-    // owner's already-authorized write (owned is false, the intent is the authority),
-    // and the receipt lands with it.
-    failReads = false;
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
-    expect(claims.get(claimKey)).toBe("failed");
-    expect(settlement(db).settled_ms).toEqual(expect.any(Number));
-    expect(failureRows(db)).toHaveLength(1);
-    expect(stampIntents(db)).toBe(0);
-  });
-
-  test("F-B: a completed settlement never acts on the head-wide claim", async () => {
-    const db = await createSeededTestD1();
-    const payload = makePayload();
-    await seed(db, payload);
-    const { claims, kv } = claimKv();
-    const claimKey = idemKey({
-      installation_id: payload.installation_id,
-      owner: payload.owner,
-      repo: payload.repo,
-      pr_number: payload.pr_number,
-      head_sha: payload.head_sha!,
-    });
-    claims.set(claimKey, "1");
-    const env = { ...(await h.makeEnv({ DB: db as never })), IDEMPOTENCY_KV: kv as never };
-    const queue = { send: async () => {} };
-
-    // note: A settles and a fresh delivery re-claims the head before this stale pass
-    // writes: it must leave the fresh claim alone.
-    const racing = settleDuringFenceRead(db, {
-      deliveryKey: deliveryKeyOf(payload),
-      claimKey,
-      claims,
-      nowMs: NOW,
-    });
-    await reconcileReviewRoute({ ...env, DB: racing as never, REVIEW_QUEUE: queue as never }, NOW);
-
-    expect(claims.get(claimKey)).toBe("1");
-    expect(failureRows(db)).toHaveLength(1);
-    expect(settlement(db).settled_ms).toEqual(expect.any(Number));
-  });
-
-  test("F-B3: only the pass that LANDED the record may abandon the head", async () => {
-    // note: KV has no compare-and-set and cannot tell one delivery's `1` from another's,
-    // so exclusivity is the rule: the insert winner writes, everyone else writes nothing.
-    const settleOnce = async (payload: ReviewJobPayload, effects: string[] | null): Promise<TestD1> => {
-      const db = await createSeededTestD1();
-      await seed(db, payload);
-      if (effects !== null) {
-        db.raw
-          .prepare(`UPDATE review_attempt_handoffs SET settled_effects = ? WHERE attempt_id = ?`)
-          .run(JSON.stringify(effects), "attempt-qc");
-      }
-      return db;
-    };
-    const keyOf = (payload: ReviewJobPayload) =>
-      idemKey({
-        installation_id: payload.installation_id,
-        owner: payload.owner,
-        repo: payload.repo,
-        pr_number: payload.pr_number,
-        head_sha: payload.head_sha!,
-      });
-
-    // (1) The interleaving both seats named: B lost the insert, A stamped and settled,
-    // and a fresh delivery re-claimed the head. B must write nothing.
-    const settledDb = await settleOnce(makePayload(), ["claim-stamp", "failure-row"]);
-    const settledKey = keyOf(makePayload());
-    await markAttemptSettled(
-      settledDb as never,
-      deliveryKeyOf(makePayload()),
-      ["claim-stamp", "failure-row"],
-      ["claim-stamp", "failure-row"],
-      NOW,
-    );
-    const settledKv = claimKv();
-    settledKv.claims.set(settledKey, "1");
-    expect(
-      await stampOwedSettlementClaim(settledDb as never, settledKv.kv as never, {
-        attemptId: "attempt-qc",
-        key: settledKey,
-        ttlSeconds: 1_800,
-        owned: false,
-      }),
-    ).toBeNull();
-    expect(settledKv.claims.get(settledKey)).toBe("1");
-
-    // (2) The insert-losing pass whose guard still reads "unstamped, unsettled": it still
-    // cannot prove its generation, so the head-wide key stays with the fresh delivery.
-    const loserDb = await settleOnce(makePayload(), ["failure-row"]);
-    const loserKey = keyOf(makePayload());
-    const loserKv = claimKv();
-    loserKv.claims.set(loserKey, "1");
-    expect(
-      await stampOwedSettlementClaim(loserDb as never, loserKv.kv as never, {
-        attemptId: "attempt-qc",
-        key: loserKey,
-        ttlSeconds: 1_800,
-        owned: false,
-      }),
-    ).toBeNull();
-    expect(loserKv.claims.get(loserKey)).toBe("1");
-
-    // (3) The insert WINNER does write — that is the pass the stamp exists for.
-    const ownerDb = await settleOnce(makePayload(), ["failure-row"]);
-    const ownerKey = keyOf(makePayload());
-    const ownerPayload = makePayload();
-    // The obligation is only ever taken after the failure record is durable.
-    ownerDb.raw
-      .prepare(
-        `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
-         VALUES ('attempt-qc', ?, ?, ?, ?, ?, 'consumer', 'replay', 'attempt-qc')`,
-      )
-      .run(
-        ownerPayload.installation_id,
-        ownerPayload.owner,
-        ownerPayload.repo,
-        ownerPayload.pr_number,
-        ownerPayload.head_sha,
-      );
-    const ownerKv = claimKv();
-    ownerKv.claims.set(ownerKey, "1");
-    expect(
-      await stampOwedSettlementClaim(ownerDb as never, ownerKv.kv as never, {
-        attemptId: "attempt-qc",
-        key: ownerKey,
-        ttlSeconds: 1_800,
-        owned: true,
-      }),
-    ).toBe("written");
-    expect(ownerKv.claims.get(ownerKey)).toBe("failed");
-  });
-
-  test("F-B3: an owner whose write faulted leaves the receipt to resume, and no loser writes a first stamp", async () => {
+  test("overlapping passes and a newer same-head claim leave KV untouched, and the abandonment is one row", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     await seed(db, payload);
@@ -4545,35 +4521,37 @@ describe("the publication-failure settlement under QC scrutiny", () => {
     });
     const { claims, kv } = claimKv();
     claims.set(claimKey, "1");
-    let failPut = true;
-    const env = {
-      ...(await h.makeEnv({ DB: db as never })),
-      IDEMPOTENCY_KV: {
-        ...kv,
-        put: async (key: string, value: string) => {
-          if (failPut) throw new Error("KV write failed");
-          claims.set(key, value);
-        },
-      } as never,
+    const writes: string[] = [];
+    const recordingKv = {
+      ...kv,
+      put: async (key: string, value: string) => {
+        writes.push(`${key}=${value}`);
+        claims.set(key, value);
+      },
     };
+    const env = { ...(await h.makeEnv({ DB: db as never })), IDEMPOTENCY_KV: recordingKv as never };
     const queue = { send: async () => {} };
 
-    // note: The owner's write faults: the record stands, the stamp is owed, and the
-    // receipt it took is durable — the KV throw never releases it.
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
-    expect(failureRows(db)).toHaveLength(1);
-    expect(settlement(db).settled_ms).toBeNull();
+    // note: Two overlapping passes over the same delivery, with a fresh same-head
+    // delivery's `1` in KV. Neither may write the generation-independent key, so the
+    // newer claim survives; the abandonment is a delivery-scoped fact, recorded once.
+    await Promise.all([
+      reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW),
+      reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 1),
+    ]);
+    expect(writes).toEqual([]);
     expect(claims.get(claimKey)).toBe("1");
-    expect(stampIntents(db)).toBe(1);
-
-    // note: The next pass is a non-owner, but it RESUMES the receipt the owner took and
-    // completes the same idempotent put — no separate ownership grant is needed.
-    failPut = false;
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
     expect(failureRows(db)).toHaveLength(1);
     expect(settlement(db).settled_ms).toEqual(expect.any(Number));
-    expect(claims.get(claimKey)).toBe("failed");
-    expect(stampIntents(db)).toBe(0);
+
+    // note: A newer same-head delivery COMPLETED the review. `done` is not a
+    // replayer's to overwrite; later sweeps write nothing at all.
+    claims.set(claimKey, "done");
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 120_000);
+    expect(writes).toEqual([]);
+    expect(claims.get(claimKey)).toBe("done");
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(1);
   });
 
   test("F-C2: a headless attempt's OWN staged journal keeps the publication ownership", async () => {

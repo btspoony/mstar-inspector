@@ -193,8 +193,8 @@ describe("the lost-reply selector", () => {
   });
 });
 
-describe("the unpublished-launch selector's failure-row exclusion", () => {
-  test("only a failure-row without a landed claim stamp leaves the lane", async () => {
+describe("the unpublished-launch selector's recoverable failure row", () => {
+  test("a failure row without the abandonment stays selected for the next pass", async () => {
     const db = createMigratedTestD1();
     seedBot(db, BOT_ID, 424242);
     seedTarget(db, BOT_ID, { id: TARGET_ID });
@@ -202,7 +202,7 @@ describe("the unpublished-launch selector's failure-row exclusion", () => {
     const livePayload = await seedWindow(db, "attempt-live");
     await seedWindow(db, "attempt-owed");
 
-    // The interrupted owner pass: the record landed, the claim write never did.
+    // The interrupted owner pass: the record landed, the abandonment never did.
     const recorded = await landFailureEffect(
       db,
       {
@@ -236,14 +236,19 @@ describe("the unpublished-launch selector's failure-row exclusion", () => {
       NOW,
     );
 
-    // The record landed but the head-wide claim stamp stays owed — and no later
-    // pass can ever write it — so the mark must stay open.
+    // The record landed but the abandonment is still owed. Any pass may record it
+    // (it grants no ownership), so hiding the row would strand exactly the
+    // crash-window settlement this lane exists to finish.
     expect(JSON.parse(effectsOf(db, "attempt-landed").settled_effects!)).toEqual(["failure-row"]);
     expect(effectsOf(db, "attempt-landed").settled_ms).toBeNull();
     expect(JSON.parse(effectsOf(db, "attempt-live").settled_effects!).sort()).toEqual(["claim-stamp", "failure-row"]);
     expect(effectsOf(db, "attempt-live").settled_ms).toBeNull();
 
     const selected = await listUnpublishedLaunchSettlements(db, { deadlineBeforeMs: NOW, limit: 25 });
-    expect(selected.map((handoff) => handoff.attemptId)).toEqual(["attempt-live", "attempt-owed"]);
+    expect(selected.map((handoff) => handoff.attemptId)).toEqual([
+      "attempt-landed",
+      "attempt-live",
+      "attempt-owed",
+    ]);
   });
 });

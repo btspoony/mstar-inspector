@@ -1,10 +1,6 @@
 import type { D1Database, D1PreparedStatement, D1Result, KVNamespace, Queue } from "@cloudflare/workers-types";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import type { ReviewJobPayload } from "../contracts/review-job";
-import {
-  IDEMPOTENCY_SECONDS,
-  kvClaimKey,
-} from "../contracts/idem";
 import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
@@ -13,6 +9,7 @@ import type { ConsumerLogFields } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 
 import {
+  beginAttemptSettlement,
   beginAttemptSettlementStatement,
   canReplaySettlement,
   clearRefusalPendingStatement,
@@ -21,6 +18,7 @@ import {
   landFailureEffect,
   recordLandedEffectStatement,
   revokeUnsettledLaunchStatement,
+  REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL,
   REPLAY_ELIGIBLE_GUARD_SQL,
   recheckAttributionStatement,
   recheckDutyStatement,
@@ -44,7 +42,7 @@ import {
   recordSettlementAttempt,
   restoreCommentClaimForRecovery,
   settleAttemptIfDischarged,
-  stampOwedSettlementClaim,
+  settlementAbandonmentStatement,
   successorGeneration,
   syncSettledFailureRow,
   touchAttemptHandoff,
@@ -275,20 +273,31 @@ async function landSettlementEffects(
     landed.add("failure-row");
   }
   if (!landed.has("claim-stamp") && handoff.payload.head_sha) {
-    // A FIRST write only from the pass that landed the record (a loser or a
-    // repair pass cannot prove its generation); every pass may RESUME an
-    // existing intent, which is the original owner's already-authorized write.
-    // Only a PROVEN write — or a proven `done` — is the stamped effect: an
-    // unreadable claim stays owed, so the head remains re-triggerable. The
-    // intent is receipted (effect + token deletion) before its fence can end.
-    const stamped = await stampOwedSettlementClaim(env.DB, env.IDEMPOTENCY_KV, {
-      attemptId: handoff.attemptId,
-      key: kvClaimKey(handoff.payload, handoff.payload.head_sha),
-      ttlSeconds: IDEMPOTENCY_SECONDS,
-      owned,
-      replayEligible,
-    });
-    if (stamped === "written" || stamped === "done") landed.add("claim-stamp");
+    // The delivery's OWN abandonment, never the head-wide claim key: KV has no
+    // compare-and-set, so a delayed pass writing the shared key could overwrite a
+    // newer delivery's `1` — or a completed `done` — for the same commit. This
+    // fact is scoped to one delivery and grants no ownership a generation could
+    // lose. The effect and the fact land in ONE batch, so no interruption can
+    // record one without the other; a refused or faulted write stops the pass
+    // before `claim-stamp` is certified, and the row stays owed.
+    const [, recorded] = await env.DB.batch([
+      settlementAbandonmentStatement(
+        env.DB,
+        { deliveryKey: handoff.deliveryKey, attemptId: handoff.attemptId },
+        nowMs,
+      ),
+      recordLandedEffectStatement(
+        env.DB,
+        handoff.attemptId,
+        "claim-stamp",
+        replayEligible ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : "",
+      ),
+    ] as D1PreparedStatement[]);
+    // A refused (or already-recorded-elsewhere) effect proves nothing HERE: the
+    // settlement may not continue to the mark or the dead letter with
+    // `claim-stamp` unmarked while the abandonment row exists.
+    if ((recorded?.meta.changes ?? 0) !== 1) return;
+    landed.add("claim-stamp");
   }
   await settleAttemptIfDischarged(
     env.DB,
@@ -634,12 +643,24 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   }
   for (const handoff of unpublished) {
     try {
+      const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
+      // Accepted rows join the FAIR incomplete lane BEFORE any effect: the
+      // settlement start and the fairness take re-evaluate the row's current
+      // shape inside their writes, so a row that became a refused shape after
+      // this batch's selection is neither stamped nor written. An accepted row
+      // that then faults yields to younger unpublished work on the next sweep
+      // instead of monopolising this slot.
+      await beginAttemptSettlement(env.DB, handoff.deliveryKey, nowMs);
+      if (!(await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs))) continue;
       await landSettlementEffects(
         env,
         handoff,
-        new Set<SettlementEffect>(handoff.settledEffects ?? []),
+        landed,
         `publication never started: the attempt persisted its paid result but no publication was staged for ${handoff.payload.head_sha} before its window closed; the route's recovery pass recorded this failure — re-trigger the review to publish it`,
         nowMs,
+        {},
+        null,
+        true,
       );
     } catch {
     }
