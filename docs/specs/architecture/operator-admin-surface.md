@@ -142,7 +142,7 @@ resolved in SQL, not N+1; the bot read is a single name-ordered join.
 
 - `GET /_internal_admin/api/support-grants` — active grants across workspaces.
 - `POST /_internal_admin/api/support-grants` — `{ workspaceId, operatorLogin,
-  reason, ttlHours }`; reuses `insertSupportGrant` and its validation.
+  reason, ttlHours }`; reuses `insertSupportGrantWithAudit` and its validation.
 - `DELETE /_internal_admin/api/support-grants/:id` — deletes the row; a grant is a
   time-boxed access aid, not history, so removal is a delete, not a tombstone.
 - Grant writes append to the existing `audit_events` table with the target

@@ -7,12 +7,12 @@ import {
   buildHoldCookie,
   buildHoldPayload,
   buildManifest,
-  createHoldValue,
   encryptHoldValue,
   exchangeManifestCode,
   readHoldValue,
   type ManifestHoldPayload,
 } from "../../src/dashboard/manifest";
+import { createHoldValue } from "../helpers/hold-value";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";

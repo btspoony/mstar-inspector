@@ -58,7 +58,7 @@ function bytesToBase64(bytes: Uint8Array): string {
  * `node:crypto` — so Bun and workerd behave identically. The output is
  * byte-identical to `openssl pkcs8 -topk8 -nocrypt` for RSA keys.
  */
-export function pkcs1ToPkcs8(pkcs1Pem: string): string {
+function pkcs1ToPkcs8(pkcs1Pem: string): string {
   const body = pkcs1Pem
     .replace(/-----BEGIN RSA PRIVATE KEY-----/, "")
     .replace(/-----END RSA PRIVATE KEY-----/, "")

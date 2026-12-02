@@ -2,16 +2,18 @@
  * Per-App GitHub metadata fetch — the dashboard-local `GET /app` face
  * (architect decision AD-531).
  *
- * Route-isolation red line (Q2 / AD-531): this module is dashboard-local —
- * it imports NOTHING from src/pipeline/, constructs NO createAppAuth, and
- * shares no module with the pipeline's octokit installation-token face (the
- * createAppAuth single-construction-point pin at src/pipeline/comment.ts
- * :1105 stays untouched; a raw JWT mint never enters that pin's scope).
+ * Route-isolation invariant (Q2 / AD-531): this module is dashboard-local — it
+ * imports NOTHING from src/pipeline/, constructs NO `createAppAuth`, and leaves
+ * the pipeline's single-construction-point pin on that strategy (the production
+ * commenter's `createAppAuth` call in src/pipeline/comment.ts) untouched; a raw
+ * JWT mint never enters that pin's scope. The one module the two faces share is
+ * the dependency-free PEM normalizer `normalizePrivateKey`
+ * (packages/shared/src/private-key.ts; PKCS#1 → PKCS#8 wrap happens there;
+ * PKCS#8 passes through; OpenSSH throws and is swallowed by the catch-all
+ * below) — the same implementation on both sides.
+ *
  * The JWT is minted with pure WebCrypto RS256 (`crypto.subtle`, the only
- * signature primitive workerd offers), reusing the lock-L1 reserved
- * `normalizePrivateKey` copy from src/dashboard/private-key.ts — this is
- * its first src consumer (PKCS#1 → PKCS#8 wrap happens here; PKCS#8 passes
- * through; OpenSSH throws and is swallowed by the catch-all below).
+ * signature primitive workerd offers).
  *
  * The same JWT answers the installation list (`GET /app/installations`) that
  * reconciles `bot_installations` against GitHub — see fetchAppInstallations.
@@ -59,7 +61,7 @@
  * encryption key, or any webhook secret, and never logs.
  */
 import { appAvatarUrl } from "../contracts/app-avatar";
-import { normalizePrivateKey } from "./private-key";
+import { normalizePrivateKey } from "../../packages/shared/src/private-key";
 import type { GithubAppMetadataInput } from "./apps-store";
 
 const GITHUB_APP_API_URL = "https://api.github.com/app";

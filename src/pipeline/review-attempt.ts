@@ -885,27 +885,6 @@ export async function deferCheckWithOwed(
 }
 
 /**
- * The attempts whose Check settlement is still owed, oldest first — the durable
- * handoff the recovery lane reads. It grants nothing on the Check row: the
- * obligation lives on the attempt row, and the lane decides from that row plus
- * the Check's own lease state.
- */
-export async function listCheckOwed(
-  db: D1Like,
-  limit: number,
-): Promise<Array<{ attemptId: string; owedMs: number }>> {
-  const { results } = await db
-    .prepare(
-      `SELECT attempt_id, check_owed_ms FROM review_launches
-       WHERE check_owed_ms IS NOT NULL
-       ORDER BY check_owed_ms, attempt_id LIMIT ?`,
-    )
-    .bind(limit)
-    .all<{ attempt_id: string; check_owed_ms: number }>();
-  return results.map((row) => ({ attemptId: row.attempt_id, owedMs: row.check_owed_ms }));
-}
-
-/**
  * The attempt's launch row, or null when it never prepared.
  *
  * The state is parsed as a UNION: every member is mapped explicitly (with the
