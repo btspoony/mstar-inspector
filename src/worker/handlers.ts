@@ -450,7 +450,14 @@ export async function handleReviewJob(
   try {
     await deps.env.REVIEW_QUEUE.send(outgoing);
   } catch (err) {
-    if (commentId !== undefined) {
+    // A HEALTHY delivery's failed send deletes the claim so GitHub's retry can
+    // insert it again. The abandoned delivery's replacement is different: its
+    // row is the terminal tombstone AND the only copy of the replacement
+    // payload, so deleting it would erase the dedupe proof and let a late
+    // redelivery re-insert and execute. Leave it `queued`: the outbox/orphan
+    // recovery lane re-sends it, and a redelivery reuses the same replacement
+    // id.
+    if (commentId !== undefined && !abandonedDelivery) {
       try {
         await deps.env.DB.prepare(
           `DELETE FROM comment_trigger_claims

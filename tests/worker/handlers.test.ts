@@ -592,6 +592,34 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     ]);
   });
 
+  test("a replacement send fault keeps the requeued claim and the next redelivery reuses its id", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const log = makeLog();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    insertClaim(db, "consumed");
+    seedAbandonment(db, mentionPayload());
+    const env = handlerEnv(kv, queue, db);
+    queue.send.mockRejectedValueOnce(new Error("queue down"));
+
+    await expect(handleReviewJob(mentionPayload(), { env, log })).rejects.toThrow("queue down");
+
+    // The tombstone is also the replacement's only payload copy, so the failed
+    // send leaves it `queued` for the outbox/orphan recovery lane.
+    const [row] = claimRows(db);
+    expect(row).toMatchObject({ state: "queued", attempts: 0, consumed_ms: null });
+    const persisted = JSON.parse(row!.payload_json) as ReviewJobPayload;
+    expect(persisted.attachDeliveryId).toStartWith("replacement:");
+    expect(sent).toHaveLength(0);
+
+    const outcome = await handleReviewJob(mentionPayload(), { env, log });
+
+    expect(outcome.kind).toBe("enqueued");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachDeliveryId).toBe(persisted.attachDeliveryId);
+    expect(claimRows(db)).toEqual([expect.objectContaining({ state: "queued", consumed_ms: null })]);
+  });
+
   test("a completed claim is never overridden by an abandonment", async () => {
     const { kv, store } = makeKvStub();
     store.set(key, { value: "done" });
