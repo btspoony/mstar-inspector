@@ -31,10 +31,16 @@ import {
   replaceCheckCorrection,
   reopenTerminalCorrection,
   setCheckDesired,
+  setCheckDesiredIfStopEvidenceUnchanged,
   suspendCheckForPause,
   suspendCheckRecovery,
 } from "../store/review-checks";
 import type { CheckIdentity, CheckOwnership, Lease, PublicationProof, PublishedReview } from "../store/review-checks";
+import {
+  readStopEvidenceForCheck,
+  type KnownStop,
+  type StopEvidenceSnapshot,
+} from "../store/review-route-store";
 import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/finding-lifecycle";
 import {
   CHECK_SUMMARIES,
@@ -668,7 +674,26 @@ async function reconcileCheckAttempt(
   // answers `null` for it — the documented omission — so the sentence stays out
   // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
-  const conclusion = terminalConclusion(owned, proof, gate, review, executor);
+  const stopDerived = proof === null && owned.desired === "in_progress";
+  let stopSnapshot: StopEvidenceSnapshot | null = null;
+  let conclusion: CheckConclusion;
+  if (stopDerived) {
+    const evidence = await readStopEvidence(db, attemptId, log);
+    if (evidence.kind === "unreadable") {
+      // Unvalidated evidence is not absence: leave the intent unfrozen and let
+      // the recovery lane retry rather than freeze a generic conclusion.
+      await releaseCheckClaim(db, attemptId, lease, now());
+      log.info(
+        { event: "check_recovery_stop_unreadable", attempt_id: attemptId },
+        "stop evidence unreadable — the open intent is left for a later pass",
+      );
+      return;
+    }
+    stopSnapshot = evidence.snapshot;
+    conclusion = terminalConclusion(owned, proof, gate, review, executor, evidence.stop);
+  } else {
+    conclusion = terminalConclusion(owned, proof, gate, review, executor, null);
+  }
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
@@ -709,7 +734,41 @@ async function reconcileCheckAttempt(
     );
   }
 
-  const intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, proof?.publicationId ?? null, now());
+  const intentPublicationId = proof?.publicationId ?? null;
+  let intentFrozen = false;
+  if (stopDerived) {
+    // The intent is derived from stop evidence: freeze it only while that
+    // exact evidence is unchanged, so a rival launch or a late fact wins.
+    intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
+      db,
+      attemptId,
+      lease,
+      conclusion,
+      intentPublicationId,
+      now(),
+      stopSnapshot,
+    );
+    if (!intentFrozen) {
+      // The storage boundary refused: the evidence changed between the read and
+      // the freeze. Re-evaluate under the SAME recovery lease; an unreadable
+      // re-read leaves the intent unfrozen for a later pass.
+      const late = await readStopEvidence(db, attemptId, log);
+      if (late.kind === "read") {
+        conclusion = terminalConclusion(owned, proof, gate, review, executor, late.stop);
+        intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
+          db,
+          attemptId,
+          lease,
+          conclusion,
+          intentPublicationId,
+          now(),
+          late.snapshot,
+        );
+      }
+    }
+  } else {
+    intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now());
+  }
   const intent = await getCheckOwnership(db, attemptId, lease, now());
   if (intent === null) return;
   if (intent.desired === "in_progress") {
@@ -911,7 +970,7 @@ async function reconcileCheckAttempt(
     identity: intent.identity,
     lease,
     checkRunId,
-    conclusion: frozen,
+    desired: frozen.desired,
   });
   if (budget.refused) {
     await releaseCheckClaim(db, attemptId, lease, now());
@@ -1191,15 +1250,55 @@ function deadlineCause(
   return "unproven";
 }
 
+/**
+ * The attempt's stop evidence, read through the frozen Check pair. A read
+ * failure is NOT validated absence: it is `unreadable`, so the caller leaves
+ * the intent unfrozen and retries on a later pass instead of freezing a
+ * generic conclusion over evidence it could not see.
+ */
+async function readStopEvidence(
+  db: D1Like,
+  attemptId: string,
+  log: CheckReconcileLog,
+): Promise<
+  | { kind: "read"; stop: KnownStop | null; snapshot: StopEvidenceSnapshot | null }
+  | { kind: "unreadable" }
+> {
+  try {
+    const evidence = await readStopEvidenceForCheck(db, attemptId);
+    return { kind: "read", stop: evidence.stop, snapshot: evidence.snapshot };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log.warn(
+      { event: "ops_check_stop_fact_unreadable", detail: `attempt=${attemptId} ${detail}` },
+      "the recorded stop could not be read — the row keeps its open intent for a later pass",
+    );
+    return { kind: "unreadable" };
+  }
+}
+
 function terminalConclusion(
   owned: CheckOwnership,
   proof: PublicationProof | null,
   gate: ReviewGate | null,
   review: PublishedReview | null,
   executor: CheckExecutor | null,
+  stop: KnownStop | null,
 ): CheckConclusion {
   if (proof !== null) return decideConclusion({ proof, outcome: "expired", gate, review, executor });
   if (owned.desired === "in_progress") {
+    if (stop !== null) {
+      // The stop fact outranks the deadline's unconfirmed default: the live and
+      // recovery lanes map their category from this one typed record.
+      return decideConclusion({
+        proof: null,
+        outcome: "budget-exhausted",
+        gate,
+        review,
+        executor,
+        budgetExhaustion: stop.budgetOutcome,
+      });
+    }
     return decideConclusion({ proof: null, outcome: "expired", gate, review, executor });
   }
   return {

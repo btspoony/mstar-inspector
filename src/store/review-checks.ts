@@ -3,6 +3,7 @@ import { CHECK_WINDOW_MS } from "../review-budget";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { isReviewCoverage, type ReviewCoverage } from "../../packages/shared/src/coverage-wire";
 import { suspensionCredentialOf, type Lease, type SuspensionKind } from "./finding-lifecycle";
+import type { StopEvidenceSnapshot } from "./review-route-store";
 import type { D1Like, ReviewCheckRow } from "./types";
 
 
@@ -893,6 +894,10 @@ export async function adoptReleasedCheckAttempt(
  * The candidate is SELECTed first only to learn its id; the UPDATE repeats
  * every predicate, so a row that stopped being claimable between the two
  * statements writes nothing.
+ *
+ * The settlement mark plus the recovery lease is the WHOLE write authority: the
+ * UPDATE never assigns `execution_deadline_ms`, so a delivery that settles
+ * after that frozen instant leaves it byte-identical.
  */
 export async function claimAttachedCheckForSettlement(
   db: D1Like,
@@ -904,7 +909,6 @@ export async function claimAttachedCheckForSettlement(
     rerunCheckRunId?: number;
     attachDeliveryId?: string;
     holder: string;
-    executionDeadlineMs: number;
     nowMs: number;
   },
 ): Promise<{ attempt: CheckAttempt; lease: Lease } | null> {
@@ -913,9 +917,6 @@ export async function claimAttachedCheckForSettlement(
   }
   if (input.attachDeliveryId === undefined || input.attachDeliveryId === null || input.attachDeliveryId.length === 0) {
     return null;
-  }
-  if (input.executionDeadlineMs <= input.nowMs) {
-    throw new Error("review-checks: execution deadline must be after the settlement time");
   }
   const key = attemptKey({
     appId: input.scope.appId,
@@ -932,7 +933,6 @@ export async function claimAttachedCheckForSettlement(
           AND create_state = 'known' AND check_run_id IS NOT NULL
           AND desired = 'in_progress'
           AND recovery_state IN ('pending','remote-unconfirmed')
-          AND execution_deadline_ms > ?
           AND (
             holder = ?
             OR (holder IS NULL AND lease_until_ms IS NULL AND attach_delivery_id = ?)
@@ -940,24 +940,21 @@ export async function claimAttachedCheckForSettlement(
   const ownHolder = `delivery:${input.attachDeliveryId}`;
   const candidate = await db
     .prepare(`SELECT id FROM review_checks WHERE attempt_key = ? AND ${claimable} ORDER BY generation DESC LIMIT 1`)
-    .bind(key, input.nowMs, ownHolder, input.attachDeliveryId)
+    .bind(key, ownHolder, input.attachDeliveryId)
     .first<{ id: string }>();
   if (candidate === null) return null;
   const claimed = await db
     .prepare(
       `UPDATE review_checks
-          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?,
-              execution_deadline_ms = ?, updated_ms = ?
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?
         WHERE id = ? AND attempt_key = ? AND ${claimable}`,
     )
     .bind(
       input.holder,
-      input.executionDeadlineMs,
-      input.executionDeadlineMs,
+      input.nowMs + CHECK_LEASE_MS,
       input.nowMs,
       candidate.id,
       key,
-      input.nowMs,
       ownHolder,
       input.attachDeliveryId,
     )
@@ -1345,6 +1342,67 @@ export async function setCheckDesired(
   publicationId: string | null,
   nowMs: CheckClock,
 ): Promise<boolean> {
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+}
+
+/** The evidence snapshot the fallback was decided from: unchanged means still no usable stop. */
+function stopEvidenceGuard(snapshot: StopEvidenceSnapshot): { sql: string; values: unknown[] } {
+  const count = `(SELECT COUNT(*) FROM review_launches l
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  if (snapshot.launches !== 1) return { sql: `${count} = ?`, values: [snapshot.launches] };
+  const leaf = `(SELECT h.payload_json -> '$.knownStop'
+      FROM review_launches l
+      JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  const type = `(SELECT json_type(h.payload_json, '$.knownStop')
+      FROM review_launches l
+      JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  return {
+    sql: `${count} = ? AND ${leaf} IS ? AND ${type} IS ?`,
+    values: [snapshot.launches, snapshot.leaf, snapshot.type],
+  };
+}
+
+/**
+ * The no-stop fallback's atomic write: the same intent as `setCheckDesired`,
+ * guarded at the STORAGE boundary by "the exact stop evidence this decision was
+ * read from has not changed". A caller that decided from the ABSENCE of a
+ * usable fact must not freeze a generic conclusion over a stop committed
+ * between its read and this write — but the guard mirrors the READER's
+ * eligibility: a stable invalid or ambiguous leaf is not usable evidence, so
+ * it no longer blocks the generic conclusion forever. Any change to the
+ * evidence (a newly committed valid stop, or a changed launch/leaf snapshot)
+ * refuses the write, and the caller re-evaluates under its existing lease.
+ * `snapshot === null` means no Check row existed to associate anything with.
+ */
+export async function setCheckDesiredIfStopEvidenceUnchanged(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  conclusion: CheckConclusion,
+  publicationId: string | null,
+  nowMs: CheckClock,
+  snapshot: StopEvidenceSnapshot | null,
+): Promise<boolean> {
+  if (snapshot === null) return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+  const guard = stopEvidenceGuard(snapshot);
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, guard.sql, guard.values);
+}
+
+async function writeCheckDesired(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  conclusion: CheckConclusion,
+  publicationId: string | null,
+  nowMs: CheckClock,
+  guard?: string,
+  guardValues: unknown[] = [],
+): Promise<boolean> {
   const current = await getCheckOwnership(db, id, lease, nowMs);
   if (current === null) return false;
   const was = current.desired;
@@ -1367,6 +1425,8 @@ export async function setCheckDesired(
               recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
       [publicationId],
       nowMs,
+      guard,
+      guardValues,
     );
   }
   const title = frozenTitle(conclusion.title);
@@ -1381,6 +1441,8 @@ export async function setCheckDesired(
             recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
     [conclusion.desired, title, summary, conclusion.failureStatus ?? null, publicationId, conclusion.desired, summary],
     nowMs,
+    guard,
+    guardValues,
   );
 }
 

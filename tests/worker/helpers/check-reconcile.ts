@@ -19,6 +19,7 @@ import {
   type CheckReconcileDeps,
   type CheckTransport,
 } from "../../../src/worker/check-reconcile";
+import { recordKnownStop, type KnownStop } from "../../../src/store/review-route-store";
 import type { ChecksAdapter } from "../../../src/pipeline/checks";
 import type { ScheduledEnv } from "../../../src/worker/env";
 import { syncSplitPair, createMigratedTestD1, type TestD1, syncReviewBotColumn } from "../../store/helpers";
@@ -151,6 +152,31 @@ export function frozenSummaryOf(db: TestD1, attemptId: string): string | null {
     | { desired_summary: string | null }
     | null;
   return row?.desired_summary ?? null;
+}
+
+/**
+ * The frozen intent this attempt's row carries — what the real adapter ships.
+ * The narrowed `completeCheck` input names only `desired`; a script that
+ * inspects the sent text reads the persisted row, exactly as the adapter does.
+ */
+export function frozenIntentOf(
+  db: TestD1,
+  attemptId: string,
+  desired: CheckConclusion["desired"],
+): CheckConclusion {
+  const row = db.raw
+    .query("SELECT desired_title, desired_summary, terminal_failure_status FROM review_checks WHERE id = ?")
+    .get(attemptId) as {
+    desired_title: string | null;
+    desired_summary: string | null;
+    terminal_failure_status: CheckConclusion["failureStatus"] | null;
+  } | null;
+  return {
+    desired,
+    title: row?.desired_title ?? CHECK_NAME,
+    summary: row?.desired_summary ?? "",
+    ...(row?.terminal_failure_status == null ? {} : { failureStatus: row.terminal_failure_status }),
+  };
 }
 
 /** A self-consistent persisted publication proof for the attempt's scope/SHA. */
@@ -445,12 +471,12 @@ export function scriptedAdapter(db: TestD1, script: AdapterScript, transport: Ch
       if (fetched.kind !== "unavailable") return fetched;
       return { ...fetched, requests: fetched.requests ?? 1 };
     },
-    completeCheck: async ({ identity, checkRunId, conclusion }) => {
+    completeCheck: async ({ identity, checkRunId, desired }) => {
       if (!(await spend())) {
         return { kind: "unavailable", reason: "request budget refused before dispatch", requests: 0 };
       }
       if (script.complete === undefined) return { kind: "unavailable", reason: "no complete scripted", requests: 1 };
-      const completed = await script.complete(identity, checkRunId, conclusion);
+      const completed = await script.complete(identity, checkRunId, frozenIntentOf(db, identity.attemptId, desired));
       if (completed.kind !== "unavailable") return completed;
       return { ...completed, requests: completed.requests ?? 1 };
     },
@@ -517,6 +543,94 @@ export function withFailingReads(db: TestD1, matcher: RegExp): TestD1 {
     prepare(sql: string) {
       if (matcher.test(sql)) throw new Error("d1 read failed");
       return db.prepare(sql);
+    },
+    batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    raw: db.raw,
+  } as TestD1;
+}
+
+/** The one evidence statement: launch cardinality, lossless leaf and its type. */
+function isStopEvidenceSql(sql: string): boolean {
+  return sql.includes("AS launches") && sql.includes("AS leaf_type");
+}
+
+/**
+ * Deterministic interleaving for the evidence-derived intent: the FIRST stop
+ * evidence SELECT computes its answer, then commits `stop` before handing that
+ * answer back. The recovery pass decides from the evidence it read and races
+ * the committed one only at its intent freeze. `failReread` makes every later
+ * evidence statement throw, so the guard-refusal re-read is unreadable.
+ */
+export function withStopCommittedOnRead(
+  db: TestD1,
+  attemptId: string,
+  stop: KnownStop,
+  nowMs: number,
+  options: { failReread?: boolean } = {},
+): TestD1 {
+  let reads = 0;
+  return {
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      if (!isStopEvidenceSql(sql)) return statement;
+      reads += 1;
+      const thisRead = reads;
+      if (thisRead > 1 && options.failReread === true) throw new Error("d1 read failed");
+      return {
+        bind: (...values: [string]) => {
+          const bound = statement.bind(...values);
+          return {
+            first: async () => {
+              const answer = await bound.first();
+              if (thisRead === 1) await recordKnownStop(db, { attemptId, stop, nowMs });
+              return answer;
+            },
+            all: () => bound.all(),
+            run: () => bound.run(),
+          };
+        },
+      };
+    },
+    batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    raw: db.raw,
+  } as TestD1;
+}
+
+/**
+ * The unique-to-ambiguous race: the FIRST evidence statement observes one
+ * launch, and a rival launch freezing the same pair is committed before its
+ * answer is handed back. The evidence decision was consistent when read; the
+ * guard must see the changed cardinality so the stop is never attributed.
+ */
+export function withRivalCommittedOnEvidenceRead(db: TestD1, rivalAttemptId: string): TestD1 {
+  let armed = true;
+  return {
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      if (!armed || !isStopEvidenceSql(sql)) return statement;
+      return {
+        bind: (...values: [string]) => {
+          const bound = statement.bind(...values);
+          return {
+            first: async () => {
+              const answer = await bound.first();
+              if (armed) {
+                armed = false;
+                db.raw
+                  .prepare(
+                    `INSERT INTO review_launches (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms)
+                     SELECT ?, attempt_key, generation, 'provisioned', 1000
+                       FROM review_checks WHERE id = ?`,
+                  )
+                  .run(rivalAttemptId, values[0]);
+              }
+              return answer;
+            },
+            all: () => bound.all(),
+            run: () => bound.run(),
+          };
+        },
+      };
     },
     batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
     raw: db.raw,
