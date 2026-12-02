@@ -547,6 +547,7 @@ export type CheckLifecycleHooks = {
     executionDeadlineMs: number;
     latch?: CheckBeginLatch;
     botId?: string;
+    noTerminal?: boolean;
   }): Promise<CheckHandle | null>;
   beginForSettlement?(input: {
     scope: Scope;
@@ -1878,6 +1879,14 @@ export type CheckSettlement = {
     githubAppId: number,
     headSha: string,
     expect?: AttemptIdentity,
+    options?: {
+      /**
+       * The late settlement's exclusive claim: the mint's own predicate refuses
+       * a TERMINAL generation, so a terminalization racing the read cannot be
+       * overwritten. Ordinary claims keep the rerun behavior.
+       */
+      noTerminal?: boolean;
+    },
   ): Promise<CheckHandle | null>;
   /**
    * Take the settlement lease a spent execution window leaves behind: this
@@ -2261,6 +2270,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     githubAppId: number,
     headSha: string,
     expect?: AttemptIdentity,
+    options?: { noTerminal?: boolean },
   ): Promise<CheckHandle | null> => {
     if (deps.checks === undefined) return null;
     settlement.promotionAbandoned = null;
@@ -2282,6 +2292,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           latch: beginLatch,
           botId: payload.botRef.botId,
           ...(expect === undefined ? {} : { expect }),
+          ...(options?.noTerminal === true ? { noTerminal: true } : {}),
         }),
         null,
         CHECK_HOOK_TIMEOUT_MS,
@@ -5135,11 +5146,13 @@ export async function settleAttemptFailure(
       return;
     }
     if (check.handle === null && !check.claimAttempted) {
-      // `claimAttempt` blocks only a NONTERMINAL row: minting over a terminal
-      // generation of this attempt key would publish a SECOND, user-visible
-      // Check for work that is already concluded. A terminal row this
-      // invocation minted would come with a handle, so the absence of one means
-      // there is nothing here to mint over.
+      // Minting over a TERMINAL generation of this attempt key would publish a
+      // SECOND, user-visible Check for work that is already concluded. The
+      // refusal is ATOMIC in the claim INSERT (`noTerminal`), so a
+      // terminalization racing this read cannot be overwritten; the read below
+      // is only the cheap early exit that skips a doomed mint. A terminal row
+      // this invocation minted comes with a handle, so the branch cannot see
+      // one.
       const key = checkKeyOf(payload, headSha);
       if (key !== null) {
         let latest: LatestCheckForKey | null;
@@ -5156,7 +5169,7 @@ export async function settleAttemptFailure(
         if (latest !== null && latest.terminalMs !== null) return;
       }
       check.claimAttempted = true;
-      await check.begin(lifecycleScope, githubAppId, headSha);
+      await check.begin(lifecycleScope, githubAppId, headSha, undefined, { noTerminal: true });
     }
     if (check.handle === null || check.handle.lease.untilMs <= Date.now()) {
       await check.beginForSettlement(lifecycleScope, githubAppId, headSha);

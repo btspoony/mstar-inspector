@@ -1446,6 +1446,12 @@ export type CheckLifecycle = {
     expect?: { key: string; generation: number };
     latch?: CheckBeginLatch;
     botId?: string;
+    /**
+     * Refuse to mint over a TERMINAL generation of this attempt key (the late
+     * settlement's exclusive claim). Enforced in the claim INSERT itself; every
+     * other caller keeps the ordinary rerun behavior.
+     */
+    noTerminal?: boolean;
   }): Promise<CheckLifecycleHandle | null>;
   /**
    * The post-deadline claim (spec §7.9): the execution lease is capped at the
@@ -1761,6 +1767,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         nowMs: deps.nowMs(),
         executionDeadlineMs: input.executionDeadlineMs,
         ...(input.expect === undefined ? {} : { expect: input.expect }),
+        ...(input.noTerminal === true ? { noTerminal: true } : {}),
       });
       if (input.expect !== undefined && claim.kind !== "absent") {
         const ownsFrozenPair =
