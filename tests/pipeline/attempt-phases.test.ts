@@ -4218,6 +4218,153 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     });
   });
 
+  test("a settlement never mints a second generation over a terminal Check", async () => {
+    // `claimAttempt` blocks only a NONTERMINAL row, so a settlement that never
+    // claimed would otherwise open generation N+1 over a row the reconciler (or
+    // an earlier attempt) already concluded — a second, user-visible Check.
+    await withFrozenClock(async (clock) => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      const scope = {
+        appId: TEST_APP_ID,
+        installationId: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        prNumber: payload.pr_number,
+      };
+      const first = await claimAttempt(db as never, {
+        scope,
+        githubAppId: 424242,
+        headSha: SHA,
+        triggeredBy: "pull_request",
+        action: "opened",
+        holder: "consumer:earlier",
+        nowMs: clock.now,
+        executionDeadlineMs: clock.now + 60_000,
+      });
+      if (first.kind !== "claimed") throw new Error(`fixture: the check claim was refused (${first.kind})`);
+      // Generation 1 already answers for this attempt key; no publication exists
+      // for it, so only the terminal mark separates this from a nullable key.
+      db.raw
+        .prepare(
+          `UPDATE review_checks
+              SET desired = 'failure', desired_title = ?, desired_summary = ?,
+                  observed = 'failure', recovery_state = 'done', terminal_ms = ?
+            WHERE id = ?`,
+        )
+        .run(CHECK_NAME, TERMINAL_FAILURE_TEXT["unknown-failure"], clock.now, first.attempt.identity.attemptId);
+
+      let checkRequests = 0;
+      const octokit: ChecksOctokit = {
+        rest: {
+          checks: {
+            create: async () => {
+              checkRequests += 1;
+              throw new Error("a second Check must never be created");
+            },
+            update: async () => {
+              checkRequests += 1;
+              throw new Error("a second Check must never be sent");
+            },
+            get: async () => {
+              throw new Error("no get expected");
+            },
+            listForRef: async () => {
+              throw new Error("no list expected");
+            },
+          },
+        },
+      } as ChecksOctokit;
+      const adapter = createChecksAdapter({ db: db as never, nowMs: () => clock.now, getOctokit: async () => octokit });
+      deps.checks = createCheckLifecycle({
+        db: db as never,
+        nowMs: () => clock.now,
+        getAdapter: () => adapter,
+        getCheckGate: async () => ({ minScore: 0, passVerdicts: ["needs fixes"] }),
+      });
+      // Prepare stopped before its claim, so this settlement holds no handle and
+      // the window below is still open: only the guard can stop the mint.
+      deps.checkSettlements.set(
+        ATTEMPT_ID,
+        createCheckSettlement({ deps, payload, attemptId: ATTEMPT_ID, checkBudgets: null, deadlineMs: clock.now + 60_000 }),
+      );
+      const ref = { ...makeRef(payload), budgetStartMs: clock.now - 300_000, deadlineMs: clock.now + 60_000 };
+      const outcome = await settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "failure",
+          phase: "prepare",
+          stage: "pipeline",
+          headSha: SHA,
+          runnerReturned: false,
+          message: "the runner input write failed: exit 3",
+          errorClass: "TypeError",
+          sendAttemptPublicationId: null,
+        },
+        null,
+      );
+      expect(outcome.kind).not.toBe("unknown");
+      const rows = db.raw.query("SELECT id, generation, desired, terminal_ms FROM review_checks ORDER BY generation").all() as Array<{
+        id: string;
+        generation: number;
+        desired: string;
+        terminal_ms: number | null;
+      }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.id).toBe(first.attempt.identity.attemptId);
+      expect(rows[0]!.generation).toBe(1);
+      expect(rows[0]!.desired).toBe("failure");
+      expect(rows[0]!.terminal_ms).not.toBeNull();
+      expect(checkRequests).toBe(0);
+    });
+  });
+
+  test("a settlement still claims a missing Check exactly once", async () => {
+    const { deps, db } = await makeDeps();
+    const ref = makeRef(makePayload());
+    let begins = 0;
+    let settlementClaims = 0;
+    let terminalizes = 0;
+    deps.checks = {
+      begin: async () => {
+        begins += 1;
+        return HANDLE;
+      },
+      beginForSettlement: async () => {
+        settlementClaims += 1;
+        return null;
+      },
+      terminalize: async () => {
+        terminalizes += 1;
+      },
+    };
+    deps.checkSettlements.set(
+      ATTEMPT_ID,
+      createCheckSettlement({ deps, payload: ref.payload, attemptId: ATTEMPT_ID, checkBudgets: null, deadlineMs: Date.now() + 900_000 }),
+    );
+    const outcome = await settleAttemptFailure(
+      deps,
+      ref,
+      {
+        class: "failure",
+        phase: "prepare",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        message: "the runner input write failed: exit 3",
+        errorClass: "TypeError",
+        sendAttemptPublicationId: null,
+      },
+      null,
+    );
+    expect(outcome.kind).not.toBe("unknown");
+    expect(begins).toBe(1);
+    expect(terminalizes).toBe(1);
+    expect(settlementClaims).toBe(0);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_checks").get()).toEqual({ n: 0 });
+  });
+
   test("a container lost after the claim is named apart from one lost before it", async () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());

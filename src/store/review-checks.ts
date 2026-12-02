@@ -684,6 +684,30 @@ export async function readOpenCheckIdentityForKey(
   return row === null ? null : { key, generation: row.generation };
 }
 
+/** The latest generation of one attempt key, and whether it already ended. */
+export type LatestCheckForKey = { attemptId: string; generation: number; terminalMs: number | null };
+
+/**
+ * The LATEST Check row of one attempt KEY, with its terminal mark. A settlement
+ * about to mint reads this first: `claimAttempt` blocks only a NONTERMINAL row,
+ * so a mint over a terminal generation would publish a SECOND, user-visible
+ * Check for the same attempt key.
+ */
+export async function readLatestCheckForKey(
+  db: D1Like,
+  key: string,
+): Promise<LatestCheckForKey | null> {
+  const row = await db
+    .prepare(
+      `SELECT id, generation, terminal_ms FROM review_checks
+        WHERE attempt_key = ?
+        ORDER BY generation DESC LIMIT 1`,
+    )
+    .bind(key)
+    .first<{ id: string; generation: number; terminal_ms: number | null }>();
+  return row === null ? null : { attemptId: row.id, generation: row.generation, terminalMs: row.terminal_ms };
+}
+
 /**
  * The `check_run.rerequested` lookup (webhook route): which attempt a remote
  * check run id names, scoped to the GitHub App id — a run another App
