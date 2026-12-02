@@ -1787,9 +1787,11 @@ staging checks read from a flag-free `wrangler tail`.
    boundary, not missing application logging: do not retry, and do not create a
    credential during an incident without the account owner.
 
-4. **Live only (no history).** `wrangler tail --env production` and
-   `cf observability tail --worker mstar-inspector-production` both stream from
-   the moment they start; neither recovers earlier events.
+4. **Live only (no history).** Use `wrangler tail --env production`; it streams
+   from the moment it starts and does not recover earlier events. The requested
+   `cf observability tail --worker mstar-inspector-production` route is
+   unavailable in the installed CLI (`Unknown command: tail`), so do not rely on
+   it.
 
 5. **Durable substitutes when logs are unreachable.** Use the D1 handoff
    observation (`review_attempt_handoffs.payload_json.$.attemptObservation`),
@@ -1847,7 +1849,8 @@ staging checks read from a flag-free `wrangler tail`.
    - **(c)** `timeout 60s cf observability tail --worker mstar-inspector-production`
      → not run — the installed `cf observability` command has no `tail`
      subcommand (exit `1`, `Unknown command: tail`). Its help/error output was
-     not Worker log output; no Worker lines arrived.
+     not Worker log output; no Worker lines arrived. Use
+     `wrangler tail --env production` for the supported live route.
 
 ## Multi-App go-live
 
