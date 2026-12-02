@@ -47,15 +47,11 @@ import {
   CHECK_BACKOFF_MS,
   CHECK_LEASE_MS,
   attemptKey,
-  claimCheckRecovery,
   deferCheckRecovery,
-  getCheckAttempt,
   readCheckIdentity,
   readOpenCheckIdentityForKey,
   linkCheckPublication,
   recordTerminalizeOutcome,
-  releaseCheckClaim,
-  setCheckDesired,
 } from "../store/review-checks";
 import {
   beginAttemptSettlement,
@@ -205,7 +201,6 @@ import {
 import { createTargetsStore } from "../dashboard/targets-store";
 import {
   getRecheckAssignmentMaxBytes,
-  getReconcileSettings,
   getReviewSeatSettings,
   type SeatSettingsRead,
 } from "../dashboard/runtime-config-store";
@@ -213,7 +208,6 @@ import { type CustomProviderConsumerConfig } from "../dashboard/app-config-store
 import {
   CHECK_SUMMARIES,
   createCheckBeginLatch,
-  decideConclusion,
   type CheckBeginLatch,
   type CheckPromotion,
   type CheckTerminalOutcome,
@@ -2253,9 +2247,9 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     const beginLatch = createCheckBeginLatch();
     let handle: CheckHandle | null;
     try {
-      const claimNowMs = Date.now();
-      const claimDeadlineMs =
-        expect === undefined && deadlineMs <= claimNowMs ? claimNowMs + CHECK_LEASE_MS : deadlineMs;
+      // The deadline is admission's frozen instant; a spent one claims nothing
+      // rather than minting a fresh settlement window over it.
+      if (expect === undefined && deadlineMs <= Date.now()) return null;
       handle = await withHookTimeout(
         deps.checks.begin({
           scope,
@@ -2264,7 +2258,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
-          executionDeadlineMs: claimDeadlineMs,
+          executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
           ...(expect === undefined ? {} : { expect }),
@@ -2335,48 +2329,33 @@ function maybeSettlement(deps: ProcessDeps, attemptId: string): CheckSettlement 
   return deps.checkSettlements.get(attemptId);
 }
 
-async function freezeKnownStop(
+/**
+ * Ensure the stop fact will be readable through THIS attempt's exact Check:
+ * recovery joins the Check row to the launch on the frozen
+ * `(attempt_key, generation)` pair, while the fact itself is keyed by attempt
+ * id. When settlement owns a Check, its own row identity is the exact
+ * association (never a head SHA or "the latest generation") and it is frozen
+ * with the same CAS every other writer uses, so a losing writer can never
+ * overwrite another call's pair. Without an owned Check, an already frozen pair
+ * is the only association there is. `false` means the fact must not be relied
+ * on: writing it would attribute the stop to a Check this attempt does not own.
+ */
+async function establishStopAssociation(
   deps: ProcessDeps,
-  payload: ReviewJobPayload,
   attemptId: string,
-  budgetExhaustion: BudgetExhaustedOutcome,
-): Promise<void> {
-  const now = Date.now();
-  const line = { ...payloadIdentityFields(payload), attempt_id: attemptId };
-  try {
-    const attempt = await getCheckAttempt(deps.env.DB, attemptId);
-    if (attempt === null || attempt.desired !== "in_progress") return;
-    const settings = await getReconcileSettings(deps.env.DB);
-    if (settings.issue) {
-      deps.log.warn(
-        line,
-        `check stop settings unavailable — using defaults: ${JSON.stringify(settings.issue)}`,
-      );
-    }
-    const lease = await claimCheckRecovery(deps.env.DB, attemptId, `stop:${crypto.randomUUID()}`, now, settings.values.checkMaxAttempts);
-    if (lease === null) return;
-    const frozen = await setCheckDesired(
-      deps.env.DB,
-      attemptId,
-      lease,
-      decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion, executor: null }),
-      null,
-      now,
-    );
-    await releaseCheckClaim(deps.env.DB, attemptId, lease, Date.now());
-    deps.log.info(
-      { ...line, budget_outcome: budgetExhaustion },
-      frozen
-        ? "check attempt frozen with the stop's own category — the reconciler delivers it"
-        : "check attempt not frozen under the recovery lease — the reconciler concludes it",
-    );
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(
-      line,
-      `check stop category not recorded (the stop's durable record stands): ${detail}`,
-    );
+  check: CheckSettlement | undefined,
+): Promise<boolean> {
+  const owned = check?.handle ?? null;
+  if (owned === null) return (await readAttemptIdentity(deps.env.DB, attemptId)) !== null;
+  const identity = await readCheckIdentity(deps.env.DB, owned.attemptId);
+  if (identity === null) return false;
+  const frozen = await readAttemptIdentity(deps.env.DB, attemptId);
+  if (frozen !== null) {
+    return frozen.key === identity.key && frozen.generation === identity.generation;
   }
+  if (await freezeAttemptIdentity(deps.env.DB, attemptId, identity)) return true;
+  const winner = await readAttemptIdentity(deps.env.DB, attemptId);
+  return winner !== null && winner.key === identity.key && winner.generation === identity.generation;
 }
 
 async function settlementFor(
@@ -5089,21 +5068,10 @@ export async function settleAttemptFailure(
   let durableOutcome = false;
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
-    // The typed stop is persisted FIRST: the Check's reconcile reads it through
-    // the frozen pair, so a failed write must stop this settlement BEFORE any
-    // Check write. Only "already recorded" / "no row" continues (false).
-    const recorded = await recordKnownStop(deps.env.DB, {
-      attemptId,
-      // `failure.class === "budget"` fixes the code to one of this pair.
-      stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
-      nowMs: Date.now(),
-    });
-    if (!recorded) {
-      deps.log.warn(
-        { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
-        "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
-      );
-    }
+    // A preparation stop can exhaust the budget before any Check was claimed
+    // (a spent window with no attach claim). Claim it FIRST, so the typed fact
+    // below has an exact Check to be read through; then freeze that Check's own
+    // pair and persist the fact BEFORE the live terminalization.
     if (
       deps.checks !== undefined &&
       check !== undefined &&
@@ -5114,6 +5082,30 @@ export async function settleAttemptFailure(
     ) {
       check.claimAttempted = true;
       await check.begin(lifecycleScope, githubAppId, headSha);
+    }
+    // The typed stop is persisted before the failure row and the Check's live
+    // conclusion: recovery reads it through the frozen pair, so a failed write
+    // must stop this settlement at that point. Only "already recorded" / "no
+    // row" continues (false); no exact association means the fact is not
+    // attributable and is not written.
+    if (await establishStopAssociation(deps, attemptId, check)) {
+      const recorded = await recordKnownStop(deps.env.DB, {
+        attemptId,
+        // `failure.class === "budget"` fixes the code to one of this pair.
+        stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
+        nowMs: Date.now(),
+      });
+      if (!recorded) {
+        deps.log.warn(
+          { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+          "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
+        );
+      }
+    } else {
+      deps.log.warn(
+        { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+        "known stop not recorded: this attempt owns no Check row and has no frozen Check pair to attribute it to",
+      );
     }
     const budgetDetail = `budget-exhausted: ${JSON.stringify(budgetOutcome)} — ${detail}`;
     deps.log.error(
@@ -5179,8 +5171,6 @@ export async function settleAttemptFailure(
     }
     if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
-    const checkAttemptId = check?.handle?.attemptId;
-    if (checkAttemptId !== undefined) await freezeKnownStop(deps, payload, checkAttemptId, budgetOutcome);
     await markSettled(["failure-row"]);
     return { kind: "budget-exhausted", outcome: budgetOutcome };
   }

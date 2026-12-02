@@ -490,6 +490,38 @@ describe("knownStop row state", () => {
     expect(await readKnownStop(db, ATTEMPT)).toEqual(legit);
   });
 
+  test("a quoted-object string is not a typed stop", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    // A JSON string whose content is the stop's object text: an untyped
+    // `json_extract` would parse it into the object, but the type says `text`.
+    await overwrite(db, JSON.stringify(STOP));
+    expect(await readKnownStop(db, ATTEMPT)).toBeNull();
+  });
+
+  test("an ambiguous frozen pair reads as null instead of an arbitrary row", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, BOT, 424242);
+    await seedHandoff(db, ATTEMPT);
+    seedCheckRow(db, 1);
+    seedLaunchRow(db, 1);
+    await recordKnownStop(db, { attemptId: ATTEMPT, stop: STOP, nowMs: 2_000 });
+
+    // The launch-side pair is INDEXED, not unique: a second attempt froze the
+    // same (key, generation). The Check row cannot say which attempt the stop
+    // belongs to, so the read must not pick one.
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms)
+         VALUES ('attempt-known-stop-rival', ?, ?, 'provisioned', 1000)`,
+      )
+      .run(KEY, 1);
+    expect(await readKnownStopForCheck(db, CHECK_ID)).toBeNull();
+
+    // The fact itself is intact on its own attempt row.
+    expect(await readKnownStop(db, ATTEMPT)).toEqual(STOP);
+  });
+
   test("no handoff row answers false and reads null", async () => {
     const db = createMigratedTestD1();
     expect(await recordKnownStop(db, { attemptId: "attempt-absent", stop: STOP, nowMs: 2_000 })).toBe(false);

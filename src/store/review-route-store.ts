@@ -379,32 +379,89 @@ export async function recordKnownStop(
 export async function readKnownStop(db: D1Like, attemptId: string): Promise<KnownStop | null> {
   const row = await db
     .prepare(
-      `SELECT json_extract(payload_json, '$.${KNOWN_STOP_KEY}') AS known_stop
+      `SELECT payload_json -> '$.${KNOWN_STOP_KEY}' AS leaf,
+              json_type(payload_json, '$.${KNOWN_STOP_KEY}') AS leaf_type
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
-    .first<{ known_stop: unknown }>();
-  return row === null ? null : toKnownStop(parseStoredJson(row.known_stop));
+    .first<{ leaf: string | null; leaf_type: string | null }>();
+  // Same rule as the evidence read: only a JSON OBJECT is decoded; a JSON
+  // string that merely contains an object's text is not a typed stop.
+  if (row === null || row.leaf === null || row.leaf_type !== "object") return null;
+  return toKnownStop(parseStoredJson(row.leaf));
 }
 
+/** The exact stop evidence a read was computed from — what a fallback guard compares. */
+export type StopEvidenceSnapshot = {
+  /** `payload_json -> '$.knownStop'` — JSON-preserving text, lossless for wide integers. */
+  leaf: string | null;
+  /** `json_type(...)` — distinguishes an object from a JSON string of that object's text. */
+  type: string | null;
+  launches: number;
+};
+
 /**
- * Read the stop through a Check attempt id: the pair the Check froze at
- * creation resolves the launch, and the launch names the attempt whose handoff
- * carries the fact. An unfrozen pair (or any missing hop) answers `null`.
+ * Read the stop through a Check attempt id, together with the EVIDENCE the
+ * answer was computed from. The pair the Check froze at creation resolves the
+ * launch, and the launch names the attempt whose handoff carries the fact.
+ *
+ * ONE statement observes the launch cardinality, the JSON-preserving leaf text
+ * (`->`) and its `json_type`, so all three facts are from the same SQLite
+ * snapshot: a rival launch that freezes the pair mid-pass either appears in
+ * `launches` (no usable stop) or commits after the statement (the guard then
+ * sees changed evidence). `->` keeps wide integers lossless (they never pass
+ * through a JS `Number`), and `json_type` is what lets a JSON OBJECT be
+ * decoded while a JSON STRING that merely contains an object's text is not.
+ * The pair is INDEXED, not unique on the launch side, so `stop` is answered
+ * only when that same statement observed exactly one launch and the leaf is a
+ * valid object stop. An unfrozen pair (or any missing hop) answers `null` too.
+ *
+ * `snapshot` is `null` only when the Check row itself does not exist (nothing
+ * can be associated with it yet).
  */
-export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string): Promise<KnownStop | null> {
+export async function readStopEvidenceForCheck(
+  db: D1Like,
+  checkAttemptId: string,
+): Promise<{ stop: KnownStop | null; snapshot: StopEvidenceSnapshot | null }> {
   const row = await db
     .prepare(
-      `SELECT json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}') AS known_stop
+      `SELECT
+         (SELECT COUNT(*) FROM review_launches l
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS launches,
+         (SELECT h.payload_json -> '$.${KNOWN_STOP_KEY}'
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf,
+         (SELECT json_type(h.payload_json, '$.${KNOWN_STOP_KEY}')
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf_type
          FROM review_checks c
-         JOIN review_launches l
-           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
-         JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
         WHERE c.id = ?`,
     )
     .bind(checkAttemptId)
-    .first<{ known_stop: unknown }>();
-  return row === null ? null : toKnownStop(parseStoredJson(row.known_stop));
+    .first<{ launches: number; leaf: string | null; leaf_type: string | null }>();
+  if (row === null) return { stop: null, snapshot: null };
+  const launches = row.launches ?? 0;
+  const snapshot: StopEvidenceSnapshot = {
+    leaf: row.leaf ?? null,
+    type: row.leaf_type ?? null,
+    launches,
+  };
+  // Decode ONLY after the type confirms a JSON object: a JSON string holding
+  // the same characters is text, never a typed stop.
+  if (launches !== 1 || snapshot.type !== "object" || snapshot.leaf === null) {
+    return { stop: null, snapshot };
+  }
+  return { stop: toKnownStop(parseStoredJson(snapshot.leaf)), snapshot };
+}
+
+/** The stop alone, for callers that do not guard a fallback against it. */
+export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string): Promise<KnownStop | null> {
+  return (await readStopEvidenceForCheck(db, checkAttemptId)).stop;
 }
 
 /**

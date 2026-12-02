@@ -1074,7 +1074,6 @@ describe("the settlement claim follows the delivery identity (spec §7.9)", () =
       action: "review",
       attachDeliveryId,
       holder: "skip:settler",
-      executionDeadlineMs: T0 + CHECK_LEASE_MS,
       nowMs: T0,
     });
 
@@ -1091,6 +1090,40 @@ describe("the settlement claim follows the delivery identity (spec §7.9)", () =
     expect(taken).not.toBeNull();
     expect(taken!.lease.holder).toBe("skip:settler");
     expect(taken!.lease.epoch).toBe(2);
+  });
+
+  test("the settlement claim takes this delivery's attached row after its window closed and leaves the frozen instant untouched", async () => {
+    const db = seededDb();
+    const closed = T0 - 3_600_000;
+    const { attempt, lease } = await claim(db, {
+      holder: "delivery:mine",
+      attachDeliveryId: "mine",
+      executionDeadlineMs: T0 + CHECK_ATTACH_WINDOW_MS,
+    });
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    db.raw.prepare("UPDATE review_checks SET execution_deadline_ms = ? WHERE id = ?").run(closed, id);
+
+    const taken = await settleAs(db, "mine");
+    expect(taken).not.toBeNull();
+    expect(taken!.lease.untilMs).toBe(T0 + CHECK_LEASE_MS);
+    const frozen = (await db
+      .prepare("SELECT execution_deadline_ms FROM review_checks WHERE id = ?")
+      .bind(id)
+      .first()) as { execution_deadline_ms: number };
+    expect(frozen.execution_deadline_ms).toBe(closed);
+
+    const sibling = seededDb();
+    const other = await claim(sibling, {
+      holder: "delivery:other",
+      attachDeliveryId: "other",
+      executionDeadlineMs: T0 + CHECK_ATTACH_WINDOW_MS,
+    });
+    await attachRun(sibling, other.attempt.identity.attemptId, other.lease);
+    sibling.raw
+      .prepare("UPDATE review_checks SET execution_deadline_ms = ? WHERE id = ?")
+      .run(closed, other.attempt.identity.attemptId);
+    expect(await settleAs(sibling, "mine")).toBeNull();
   });
 
   test("ANOTHER delivery's holder is never taken, fresh or stale", async () => {

@@ -1,6 +1,7 @@
 ---
 module: review attempt lifecycle
 date: 2026-11-21
+last_updated: 2026-12-02
 problem_type: best_practice
 category: best-practices
 severity: high
@@ -59,6 +60,18 @@ The first production framing was "we need more than 900 s". The actual defect wa
 - A stranded container has no verified absolute reclamation bound.
 - Exact-value redaction misses a transformed echo; a shape pass corrupts the envelope.
 - A settlement replayer grown under review pressure needs a design pass, not another patch.
+
+## Terminal status and settlement evidence
+
+Terminal failure and settlement recovery apply the same rule at a narrower boundary:
+
+- **Persist the limiting clock before the side effect.** A stop fact records whether the tier ceiling or the derived cap limited the attempt; the Check category is a pure mapping from that fact, not from the phase window or whichever writer arrives first.
+- **Bind the fact to the exact owned Check.** An early or late Check claim must freeze its own `(attempt_key, generation)` before the stop is recorded. Head SHA and “latest generation” are not ownership proofs.
+- **A read used to justify a write must be lossless and atomic with its guard.** Read launch cardinality and the raw JSON leaf in one statement, preserve JSON text/type through the snapshot, and treat unreadable evidence as unknown rather than absent.
+- **Only current proof discharges a current obligation.** A previously stored `check` effect cannot satisfy completeness after the Check reopens; the settlement write re-evaluates proof.
+- **A terminal disposition needs an exact missing set.** Dead-lettering re-checks proof, refusal-marker presence, and recheck obligations in the same UPDATE. A marker or obligation that appears after the plan read leaves the row selected.
+
+These rules turn recovery from “retry until something sticks” into a bounded state machine: usable evidence wins, stable unusable evidence permits the generic fallback, and unreadable evidence defers.
 
 ## Corollary: a surface may not claim more than its evidence
 

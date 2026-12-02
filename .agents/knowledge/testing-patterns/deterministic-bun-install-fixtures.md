@@ -23,10 +23,10 @@ A test that creates a scratch manifest with registry dependencies still resolves
 
 ## Guidance
 
-- Pack every registry dependency used by the scratch tree into a local tarball and override it with a `file:` dependency.
+- Pack every registry dependency used by the scratch tree into a local tarball and point its `file:` mapping at it from `overrides`, leaving the version pin in `dependencies` intact.
 - Parameterize tarball helpers by package name and give each package its own build directory.
 - Give every install-spawning test an explicit timeout budget; do not rely on the runner default.
-- Verify the target test with an empty `BUN_INSTALL_CACHE_DIR`. Initialize the cache variable in a separate statement so an empty expansion cannot silently select the default cache.
+- Verify the target test with a fresh empty cache directory: point `BUN_INSTALL_CACHE_DIR` at a new `mkdtempSync` dir. Initialize the cache variable in a separate statement so an empty expansion cannot silently select the default cache.
 
 ```ts
 const cache = mkdtempSync(join(tmpdir(), "bun-install-cache-"));
@@ -61,6 +61,10 @@ Local tarballs remove registry metadata and network latency from the test's cont
 ```json
 {
   "dependencies": {
+    "@mstar-harness/engine": "4.7.3",
+    "@mstar-harness/cli": "4.7.3"
+  },
+  "overrides": {
     "@mstar-harness/engine": "file:../../fixtures/mstar-harness-engine.tgz",
     "@mstar-harness/cli": "file:../../fixtures/mstar-harness-cli.tgz"
   }
