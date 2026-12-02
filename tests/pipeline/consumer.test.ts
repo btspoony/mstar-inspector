@@ -11,6 +11,8 @@ import { acquireInflight } from "../../src/store/inflight-store";
 import { claimPublication, recordPublicationProof } from "../../src/store/finding-lifecycle";
 import { computeFindingFingerprint } from "../../src/store/fingerprint";
 import { idemKey, IDEMPOTENCY_SECONDS } from "../../src/contracts/idem";
+import { handleReviewJob } from "../../src/worker/handlers";
+import { deliveryKeyOf } from "../../src/store/review-route-store";
 import { quotaMonth } from "../../src/store/quota-store";
 import { sumMonthlyRp } from "../../src/store/usage-store";
 import { DEFAULT_CHECK_MIN_SCORE } from "../../src/contracts/review-gate";
@@ -9980,7 +9982,7 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
     db: TestD1,
     payload: ReviewJobPayload,
     commentId: number,
-    state: "queued" | "expired",
+    state: "queued" | "consumed" | "expired",
   ): void {
     db.raw
       .prepare(
@@ -10033,25 +10035,51 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
   test("a requeued replacement claim is consumed by its own delivery and starts once", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
-    const payload = makePayload({
+    const original = makePayload({
       head_sha: null,
       action: "created",
       triggered_by: "issue_comment",
       comment_id: 9101,
-      attachDeliveryId: "replacement:abandoned-9101",
     });
-    seedClaim(db, payload, 9101, "queued");
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+    // The abandoned delivery left a terminal tombstone behind.
+    seedClaim(db, original, 9101, "consumed");
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(original), "attempt-abandoned-9101", 1);
 
-    await consumer(h.makeBatch(payload));
+    const env = await h.makeEnv({ DB: db as never });
+    const sent: ReviewJobPayload[] = [];
+    const outcome = await handleReviewJob(original, {
+      env: {
+        DB: db as never,
+        IDEMPOTENCY_KV: env.IDEMPOTENCY_KV,
+        REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
+      },
+      log: { info: () => {}, warn: () => {} },
+    });
+    if (outcome.kind !== "enqueued") throw new Error(`expected an enqueued replacement, got ${outcome.kind}`);
+    const replacement = outcome.payload;
+    expect(sent).toHaveLength(1);
+    expect(replacement.attachDeliveryId).toStartWith("replacement:");
 
-    // The requeued row is the abandoned delivery's replacement: its own
-    // delivery key consumes it instead of acking the OLD delivery's tombstone.
+    // handleReviewJob requeued the SAME unique comment row: consumption keys
+    // off the comment primary key plus `state = 'queued'`, never the delivery
+    // key or the payload's shape.
+    const requeued = claimRows(db)[0]!;
+    expect(requeued.state).toBe("queued");
+    expect(JSON.parse(requeued.payload_json!)).toEqual(replacement);
+
+    const consumer = createReviewConsumer(env, h.testLog, h.overrides);
+    await consumer(h.makeBatch(replacement));
+
     expect(reviewCount(db)).toBe(1);
     expect(claimRows(db)).toEqual([{ state: "consumed", consumed_ms: expect.any(Number), payload_json: null }]);
 
     const sandboxCalls = h.sandbox.calls.length;
-    await consumer(h.makeBatch(payload));
+    await consumer(h.makeBatch(replacement));
 
     expect(reviewCount(db)).toBe(1);
     expect(h.sandbox.calls).toHaveLength(sandboxCalls);
