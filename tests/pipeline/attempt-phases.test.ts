@@ -3941,6 +3941,87 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     expect(stop?.budgetOutcome.budgetWindow).toBe("preparation");
   });
 
+  test("a late-claimed Check at a preparation stop freezes its exact pair and records the fact", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    const ref = makeRef(payload); // no attach claim: nothing is claimed before the budget is spent
+    const claimed = await claimAttempt(db as never, {
+      scope: SCOPE,
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: `consumer:${ATTEMPT_ID}`,
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 600_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`seed failed: ${claimed.kind}`);
+    const row = db.raw
+      .prepare("SELECT id, attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(claimed.attempt.identity.attemptId) as { id: string; attempt_key: string; generation: number };
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: ref.roundStartedAt,
+      enqueuedMs: 0,
+      deadlineMs: Date.now() + 900_000,
+    });
+    let begins = 0;
+    const handle = { ...HANDLE, attemptId: row.id };
+    deps.checks = {
+      begin: async () => {
+        begins += 1;
+        return handle;
+      },
+      terminalize: async () => {},
+    };
+    deps.checkSettlements.set(
+      ATTEMPT_ID,
+      createCheckSettlement({ deps, payload, attemptId: ATTEMPT_ID, checkBudgets: null, deadlineMs: ref.deadlineMs }),
+    );
+
+    const settlement = await settleAttemptFailure(
+      deps,
+      ref,
+      {
+        class: "budget",
+        phase: "prepare",
+        stage: "pipeline",
+        headSha: SHA,
+        runnerReturned: false,
+        message: "round budget spent during preparation",
+        window: "preparation",
+        outcome: {
+          kind: "budget-exhausted",
+          cause: "consumer-deadline",
+          budgetWindow: "preparation",
+          limitedBy: "derived-cap",
+          tier: "default",
+          budgetMs: 233_000,
+          seatsDispatched: 0,
+          seatsStopped: 0,
+          changedLines: null,
+        },
+        sendAttemptPublicationId: null,
+      },
+      null,
+    );
+    expect(settlement).toMatchObject({ kind: "budget-exhausted" });
+    // The late claim happened, and the pair is the claimed row's own identity.
+    expect(begins).toBe(1);
+    const frozen = db.raw
+      .prepare("SELECT attempt_key, attempt_generation FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { attempt_key: string; attempt_generation: number };
+    expect(frozen).toEqual({ attempt_key: row.attempt_key, attempt_generation: row.generation });
+
+    const stop = await readKnownStopForCheck(db as never, row.id);
+    expect(stop?.code).toBe("review.budget.preparation_spent");
+    expect(stop?.limitedBy).toBe("derived-cap");
+  });
+
   test("an unclassified ordinary failure reports its phase, class and bounded message, never the bare sentence", async () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());

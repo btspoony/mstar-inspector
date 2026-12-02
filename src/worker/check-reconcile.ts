@@ -31,12 +31,17 @@ import {
   replaceCheckCorrection,
   reopenTerminalCorrection,
   setCheckDesired,
-  setCheckDesiredIfNoKnownStop,
+  setCheckDesiredIfStopEvidenceUnchanged,
   suspendCheckForPause,
   suspendCheckRecovery,
 } from "../store/review-checks";
 import type { CheckIdentity, CheckOwnership, Lease, PublicationProof, PublishedReview } from "../store/review-checks";
-import { readKnownStopForCheck, type KnownStop } from "../store/review-route-store";
+import {
+  readKnownStopForCheck,
+  readStopEvidenceForCheck,
+  type KnownStop,
+  type StopEvidenceSnapshot,
+} from "../store/review-route-store";
 import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/finding-lifecycle";
 import {
   CHECK_SUMMARIES,
@@ -670,10 +675,13 @@ async function reconcileCheckAttempt(
   // answers `null` for it — the documented omission — so the sentence stays out
   // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
-  let stop =
-    owned.desired === "in_progress" && proof === null
-      ? await readStopFact(db, attemptId, log)
-      : null;
+  let stop: KnownStop | null = null;
+  let stopSnapshot: StopEvidenceSnapshot | null = null;
+  if (owned.desired === "in_progress" && proof === null) {
+    const evidence = await readStopEvidence(db, attemptId, log);
+    stop = evidence.stop;
+    stopSnapshot = evidence.snapshot;
+  }
   let conclusion = terminalConclusion(owned, proof, gate, review, executor, stop);
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
@@ -718,16 +726,25 @@ async function reconcileCheckAttempt(
   const intentPublicationId = proof?.publicationId ?? null;
   let intentFrozen =
     proof === null && owned.desired === "in_progress" && stop === null
-      ? await setCheckDesiredIfNoKnownStop(db, attemptId, lease, conclusion, intentPublicationId, now())
+      ? await setCheckDesiredIfStopEvidenceUnchanged(
+          db,
+          attemptId,
+          lease,
+          conclusion,
+          intentPublicationId,
+          now(),
+          stopSnapshot,
+        )
       : await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now());
   if (!intentFrozen && proof === null && owned.desired === "in_progress" && stop === null) {
-    // The storage boundary refused the no-stop fallback: an exact stop may have
-    // been committed between the absence read and this write. Re-evaluate under
-    // the SAME recovery lease; the typed fact wins when it exists.
-    const late = await readStopFact(db, attemptId, log);
-    if (late !== null) {
-      stop = late;
-      conclusion = terminalConclusion(owned, proof, gate, review, executor, late);
+    // The storage boundary refused the fallback: the stop evidence changed
+    // between the read and the freeze. Re-evaluate under the SAME recovery
+    // lease — a newly committed usable stop wins; otherwise the fresh snapshot
+    // permits one more attempt at the generic conclusion.
+    const late = await readStopEvidence(db, attemptId, log);
+    if (late.stop !== null) {
+      stop = late.stop;
+      conclusion = terminalConclusion(owned, proof, gate, review, executor, late.stop);
       intentFrozen = await setCheckDesired(
         db,
         attemptId,
@@ -735,6 +752,16 @@ async function reconcileCheckAttempt(
         conclusion,
         intentPublicationId,
         now(),
+      );
+    } else {
+      intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
+        db,
+        attemptId,
+        lease,
+        conclusion,
+        intentPublicationId,
+        now(),
+        late.snapshot,
       );
     }
   }
@@ -1220,24 +1247,24 @@ function deadlineCause(
 }
 
 /**
- * The attempt's recorded stop, read through the frozen Check pair. A failed
- * read is not evidence of a stop: it answers `null` so the row keeps today's
- * `unknown-failure` conclusion, and the failure is reported.
+ * The attempt's stop evidence, read through the frozen Check pair. A failed
+ * read is not evidence of a stop: it answers no stop with no snapshot, so the
+ * row keeps the generic conclusion and the failure is reported.
  */
-async function readStopFact(
+async function readStopEvidence(
   db: D1Like,
   attemptId: string,
   log: CheckReconcileLog,
-): Promise<KnownStop | null> {
+): Promise<{ stop: KnownStop | null; snapshot: StopEvidenceSnapshot | null }> {
   try {
-    return await readKnownStopForCheck(db, attemptId);
+    return await readStopEvidenceForCheck(db, attemptId);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(
       { event: "ops_check_stop_fact_unreadable", detail: `attempt=${attemptId} ${detail}` },
       "the recorded stop could not be read — the row concludes from its own intent",
     );
-    return null;
+    return { stop: null, snapshot: null };
   }
 }
 

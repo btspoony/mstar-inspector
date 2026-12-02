@@ -5068,9 +5068,26 @@ export async function settleAttemptFailure(
   let durableOutcome = false;
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
-    // The typed stop is persisted FIRST: the Check's reconcile reads it through
-    // the frozen pair, so a failed write must stop this settlement BEFORE any
-    // Check write. Only "already recorded" / "no row" continues (false).
+    // A preparation stop can exhaust the budget before any Check was claimed
+    // (a spent window with no attach claim). Claim it FIRST, so the typed fact
+    // below has an exact Check to be read through; then freeze that Check's own
+    // pair and persist the fact BEFORE the live terminalization.
+    if (
+      deps.checks !== undefined &&
+      check !== undefined &&
+      check.handle === null &&
+      !check.claimAttempted &&
+      lifecycleScope !== undefined &&
+      headSha !== null
+    ) {
+      check.claimAttempted = true;
+      await check.begin(lifecycleScope, githubAppId, headSha);
+    }
+    // The typed stop is persisted before the failure row and the Check's live
+    // conclusion: recovery reads it through the frozen pair, so a failed write
+    // must stop this settlement at that point. Only "already recorded" / "no
+    // row" continues (false); no exact association means the fact is not
+    // attributable and is not written.
     if (await establishStopAssociation(deps, attemptId, check)) {
       const recorded = await recordKnownStop(deps.env.DB, {
         attemptId,
@@ -5089,17 +5106,6 @@ export async function settleAttemptFailure(
         { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
         "known stop not recorded: this attempt owns no Check row and has no frozen Check pair to attribute it to",
       );
-    }
-    if (
-      deps.checks !== undefined &&
-      check !== undefined &&
-      check.handle === null &&
-      !check.claimAttempted &&
-      lifecycleScope !== undefined &&
-      headSha !== null
-    ) {
-      check.claimAttempted = true;
-      await check.begin(lifecycleScope, githubAppId, headSha);
     }
     const budgetDetail = `budget-exhausted: ${JSON.stringify(budgetOutcome)} — ${detail}`;
     deps.log.error(

@@ -384,35 +384,63 @@ export async function readKnownStop(db: D1Like, attemptId: string): Promise<Know
   return row === null ? null : toKnownStop(parseStoredJson(row.known_stop));
 }
 
+/** The exact stop evidence a read was computed from — what a fallback guard compares. */
+export type StopEvidenceSnapshot = { leaf: string | null; launches: number };
+
 /**
- * Read the stop through a Check attempt id: the pair the Check froze at
- * creation resolves the launch, and the launch names the attempt whose handoff
- * carries the fact. The pair is INDEXED, not unique on the launch side, so the
- * read is deterministic by construction: it answers only when exactly one
- * launch row froze that pair and that row carries a known stop. A shared pair
- * (two attempts) is ambiguous — it answers `null`, never an arbitrary row; the
- * Check then keeps its own fallback instead of naming a category that may
- * belong to another attempt. An unfrozen pair (or any missing hop) answers
- * `null` too.
+ * Read the stop through a Check attempt id, together with the EVIDENCE the
+ * answer was computed from. The pair the Check froze at creation resolves the
+ * launch, and the launch names the attempt whose handoff carries the fact. The
+ * pair is INDEXED, not unique on the launch side, so the read is deterministic
+ * by construction: `stop` is answered only when exactly one launch row froze
+ * that pair and that row carries a valid stop. A shared pair (two attempts) is
+ * ambiguous and reads `null`, never an arbitrary row; the Check then keeps its
+ * own fallback instead of naming a category that may belong to another attempt.
+ * An unfrozen pair (or any missing hop) answers `null` too.
+ *
+ * `snapshot` is the evidence itself, so a caller that decided from a `null`
+ * stop can freeze its fallback only while that evidence is unchanged. A stable
+ * invalid or ambiguous leaf therefore still permits the generic conclusion,
+ * while a newly committed valid unambiguous stop changes the evidence and wins.
+ * `snapshot` is `null` only when the Check row itself does not exist (nothing
+ * can be associated with it yet).
  */
-export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string): Promise<KnownStop | null> {
+export async function readStopEvidenceForCheck(
+  db: D1Like,
+  checkAttemptId: string,
+): Promise<{ stop: KnownStop | null; snapshot: StopEvidenceSnapshot | null }> {
+  const pair = await db
+    .prepare(`SELECT attempt_key, generation FROM review_checks WHERE id = ?`)
+    .bind(checkAttemptId)
+    .first<{ attempt_key: string; generation: number }>();
+  if (pair === null) return { stop: null, snapshot: null };
+  const counted = await db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM review_launches
+        WHERE attempt_key = ? AND attempt_generation = ?`,
+    )
+    .bind(pair.attempt_key, pair.generation)
+    .first<{ n: number }>();
+  const launches = counted?.n ?? 0;
+  if (launches !== 1) return { stop: null, snapshot: { leaf: null, launches } };
+
   const row = await db
     .prepare(
       `SELECT json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}') AS known_stop
-         FROM review_checks c
-         JOIN review_launches l
-           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+         FROM review_launches l
          JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
-        WHERE c.id = ?
-          AND json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}') IS NOT NULL
-          AND (SELECT COUNT(*)
-                 FROM review_launches l2
-                WHERE l2.attempt_key = c.attempt_key
-                  AND l2.attempt_generation = c.generation) = 1`,
+        WHERE l.attempt_key = ? AND l.attempt_generation = ?`,
     )
-    .bind(checkAttemptId)
+    .bind(pair.attempt_key, pair.generation)
     .first<{ known_stop: unknown }>();
-  return row === null ? null : toKnownStop(parseStoredJson(row.known_stop));
+  const raw = row?.known_stop ?? null;
+  const leaf = raw === null ? null : String(raw);
+  return { stop: toKnownStop(parseStoredJson(raw)), snapshot: { leaf, launches } };
+}
+
+/** The stop alone, for callers that do not guard a fallback against it. */
+export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string): Promise<KnownStop | null> {
+  return (await readStopEvidenceForCheck(db, checkAttemptId)).stop;
 }
 
 /**

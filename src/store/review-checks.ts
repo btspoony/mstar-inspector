@@ -3,6 +3,7 @@ import { CHECK_WINDOW_MS } from "../review-budget";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { isReviewCoverage, type ReviewCoverage } from "../../packages/shared/src/coverage-wire";
 import { suspensionCredentialOf, type Lease, type SuspensionKind } from "./finding-lifecycle";
+import type { StopEvidenceSnapshot } from "./review-route-store";
 import type { D1Like, ReviewCheckRow } from "./types";
 
 
@@ -1344,34 +1345,44 @@ export async function setCheckDesired(
   return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
 }
 
-/** The absence of any exact stop fact for this Check row's frozen pair. */
-const NO_KNOWN_STOP_GUARD = `NOT EXISTS (
-  SELECT 1
-    FROM review_launches l
-    JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
-   WHERE l.attempt_key = review_checks.attempt_key
-     AND l.attempt_generation = review_checks.generation
-     AND json_extract(h.payload_json, '$.knownStop') IS NOT NULL
-)`;
+/** The evidence snapshot the fallback was decided from: unchanged means still no usable stop. */
+function stopEvidenceGuard(snapshot: StopEvidenceSnapshot): { sql: string; values: unknown[] } {
+  const count = `(SELECT COUNT(*) FROM review_launches l
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  if (snapshot.launches !== 1) return { sql: `${count} = ?`, values: [snapshot.launches] };
+  const leaf = `(SELECT json_extract(h.payload_json, '$.knownStop')
+      FROM review_launches l
+      JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  return { sql: `${count} = ? AND ${leaf} IS ?`, values: [snapshot.launches, snapshot.leaf] };
+}
 
 /**
  * The no-stop fallback's atomic write: the same intent as `setCheckDesired`,
- * guarded at the STORAGE boundary by "no exact stop fact exists for this
- * Check's frozen pair". A caller that decided from the ABSENCE of the fact must
- * not freeze a generic conclusion over a stop the settlement commits between
- * its read and this write: the guard lives in the UPDATE, so the exact typed
- * fact wins regardless of interleaving. `false` means the guard (or the lease
- * fence) refused; the caller re-evaluates under its existing lease.
+ * guarded at the STORAGE boundary by "the exact stop evidence this decision was
+ * read from has not changed". A caller that decided from the ABSENCE of a
+ * usable fact must not freeze a generic conclusion over a stop committed
+ * between its read and this write — but the guard mirrors the READER's
+ * eligibility: a stable invalid or ambiguous leaf is not usable evidence, so
+ * it no longer blocks the generic conclusion forever. Any change to the
+ * evidence (a newly committed valid stop, or a changed launch/leaf snapshot)
+ * refuses the write, and the caller re-evaluates under its existing lease.
+ * `snapshot === null` means no Check row existed to associate anything with.
  */
-export async function setCheckDesiredIfNoKnownStop(
+export async function setCheckDesiredIfStopEvidenceUnchanged(
   db: D1Like,
   id: string,
   lease: Lease,
   conclusion: CheckConclusion,
   publicationId: string | null,
   nowMs: CheckClock,
+  snapshot: StopEvidenceSnapshot | null,
 ): Promise<boolean> {
-  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, NO_KNOWN_STOP_GUARD);
+  if (snapshot === null) return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+  const guard = stopEvidenceGuard(snapshot);
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, guard.sql, guard.values);
 }
 
 async function writeCheckDesired(
@@ -1382,6 +1393,7 @@ async function writeCheckDesired(
   publicationId: string | null,
   nowMs: CheckClock,
   guard?: string,
+  guardValues: unknown[] = [],
 ): Promise<boolean> {
   const current = await getCheckOwnership(db, id, lease, nowMs);
   if (current === null) return false;
@@ -1406,6 +1418,7 @@ async function writeCheckDesired(
       [publicationId],
       nowMs,
       guard,
+      guardValues,
     );
   }
   const title = frozenTitle(conclusion.title);
@@ -1421,6 +1434,7 @@ async function writeCheckDesired(
     [conclusion.desired, title, summary, conclusion.failureStatus ?? null, publicationId, conclusion.desired, summary],
     nowMs,
     guard,
+    guardValues,
   );
 }
 
