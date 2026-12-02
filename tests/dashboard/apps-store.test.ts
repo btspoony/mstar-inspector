@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createMigratedTestD1, seedWorkspaceMember } from "../store/helpers";
+import { createMigratedTestD1, seedBot, seedTarget, seedWorkspaceMember } from "../store/helpers";
 import {
   AppPlanRefusedError,
   createReviewBotsStore,
@@ -1506,6 +1506,128 @@ describe("failure attribution follows the ledger head", () => {
         history: true,
       }))!.total,
     ).toBe(3);
+  });
+});
+
+describe("pending unknown settlements", () => {
+  const scope = { kind: "workspace", workspaceId: WS } as const;
+  const query = { nowMs: 1_800_000, settleMs: 900_000, settleDegraded: false, limit: 25 };
+
+  function pendingWorld() {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-pending", 9911);
+    seedTarget(db, "bot-pending", { workspaceId: WS, repoOwner: "acme", repoName: "widgets" });
+    return { db, store: createReviewBotsStore(db) };
+  }
+
+  function seedPendingAttempt(
+    db: TestD1,
+    attemptId: string,
+    options: {
+      deadlineMs?: number | null;
+      settlingMs?: number | null;
+      settledMs?: number | null;
+      launch?: "launched" | "failed";
+      observation?: { code: string; message: string };
+      inflightExpiresAt?: string;
+    } = {},
+  ): void {
+    const payload = {
+      installation_id: 42,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 7,
+      head_sha: "sha-1",
+      botRef: { appId: "bot-pending" },
+      ...(options.observation === undefined ? {} : { attemptObservation: options.observation }),
+    };
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms, settling_ms, settled_ms)
+         VALUES (?, ?, ?, 'owed', 1000, 1500, ?, ?, ?)`,
+      )
+      .run(
+        `key-${attemptId}`,
+        attemptId,
+        JSON.stringify(payload),
+        options.deadlineMs === undefined ? 2_000 : options.deadlineMs,
+        options.settlingMs === undefined ? 1_500 : options.settlingMs,
+        options.settledMs ?? null,
+      );
+    db.raw
+      .prepare(
+        (options.launch ?? "launched") === "launched"
+          ? `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+             VALUES (?, 'launched', 900, 1000)`
+          : `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome)
+             VALUES (?, 'failed', 900, 1000, 1500, 'failed')`,
+      )
+      .run(attemptId);
+    if (options.inflightExpiresAt !== undefined) {
+      db.raw
+        .prepare(
+          `INSERT INTO review_inflight
+             (installation_id, owner, repo, pr_number, workspace_id, attempt_id, acquired_at, expires_at)
+           VALUES (42, 'acme', 'widgets', 7, ?, ?, '2026-01-01T00:00:00.000Z', ?)`,
+        )
+        .run(WS, attemptId, options.inflightExpiresAt);
+    }
+  }
+
+  test("a pending unknown settlement is listed with its observation, deadline, eligible instant and held capacity", async () => {
+    const { db, store } = pendingWorld();
+    seedPendingAttempt(db, "attempt-pending", {
+      observation: { code: "review.internal.unclassified", message: "Attempt failed due to internal workflows error" },
+      inflightExpiresAt: "2026-01-01T00:10:00.000Z",
+    });
+
+    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([
+      {
+        attempt_id: "attempt-pending",
+        observation_code: "review.internal.unclassified",
+        observation_message: "Attempt failed due to internal workflows error",
+        observation_cause: null,
+        launched_at_ms: 1000,
+        deadline_ms: 2000,
+        settling_ms: 1500,
+        settle_ms: 900_000,
+        settle_degraded: false,
+        settlement_eligible_at_ms: 902_000,
+        capacity_held: true,
+        inflight_expires_at: "2026-01-01T00:10:00.000Z",
+      },
+    ]);
+  });
+
+  test("a healthy in-flight attempt and a settled failure are not pending", async () => {
+    const { db, store } = pendingWorld();
+    seedPendingAttempt(db, "attempt-healthy", { settlingMs: null });
+    seedPendingAttempt(db, "attempt-settled", { launch: "failed", settledMs: 1_600_000 });
+
+    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
+  });
+
+  test("a legacy unanchored row reports no eligible instant", async () => {
+    const { db, store } = pendingWorld();
+    seedPendingAttempt(db, "attempt-legacy", { deadlineMs: null });
+
+    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([
+      {
+        attempt_id: "attempt-legacy",
+        observation_code: "",
+        observation_message: "",
+        observation_cause: null,
+        launched_at_ms: 1000,
+        deadline_ms: null,
+        settling_ms: 1500,
+        settle_ms: 900_000,
+        settle_degraded: false,
+        settlement_eligible_at_ms: null,
+        capacity_held: false,
+        inflight_expires_at: null,
+      },
+    ]);
   });
 });
 

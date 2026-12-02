@@ -1,0 +1,127 @@
+# ADR: A pending unknown settlement is a read projection
+
+Status: implemented — shipped with the pending-settlement block on the pull-request failures surface
+Spec: docs/specs/feature/review-lifecycle.md § 7.7 Publication journal, complete payload and crash recovery
+
+## Problem
+
+A paid review attempt whose outcome could not be observed settles `unknown`:
+the launch row stays `launched` with no `result_outcome`, an observation and one
+`review_unresolved` warning are recorded, and nothing else is written. The PR's
+slot stays held by `PAID_STATE_UNKNOWN` past the admission lease's expiry, and
+only the lost-reply lane — the `*/15` sweep, once `now − review.lostReply.settle_ms
+≥ deadline_ms` — can settle it. Until then the operator saw nothing: the failures
+surface lists recorded `review_failures` rows, and this attempt has none by
+design. A terminally failed paid attempt stayed invisible for 43 minutes while
+holding the PR's slot, and the head's `reviewing` badge kept reading `live`
+because an inflight row existed, so the surface implied work in progress that
+nothing was doing.
+
+Every fact the operator needs was already durable — the handoff row's observation
+and `settling_ms`, the launch row's state and `launched_at_ms`, the handoff's
+`deadline_ms`, and the inflight row's expiry — but no read named them together as
+one attempt's state.
+
+## Decision
+
+The pending unknown settlement is a projection over durable rows, read on the
+pull-request failures surface. Nothing is written earlier than today.
+
+### One projection, selected by the settlement's own predicate
+
+`listPendingUnknownSettlements` (`src/dashboard/apps-store.ts`) is one SELECT over
+`review_attempt_handoffs h JOIN review_launches l ON l.attempt_id = h.attempt_id
+LEFT JOIN review_inflight i` (installation / lower-cased owner / lower-cased repo
+/ `pr_number` from `json_extract(h.payload_json, …)`, AND `i.attempt_id =
+h.attempt_id`). Selection is exactly the shape the settlement left behind: the
+`PAID_STATE_UNKNOWN` predicate (`l.state = 'launched' AND l.result_outcome IS
+NULL`), `h.settling_ms IS NOT NULL AND h.settled_ms IS NULL`, and the addressed
+PR's identity from `payload_json`. Nothing about an observation's class, an
+error's text or a filename is read: a row is pending because its rows say so.
+
+The predicated pair is byte-identical to the replayer's own refusal predicate, so
+the surface and the lane that settles the row cannot disagree about what "pending
+unknown" means.
+
+### Scope is resolved through the target identity
+
+Handoffs carry no `target_id`. The projection joins `review_targets` on the
+identity the payload names — `app_id` from `$.botRef.appId`, and lower-cased
+`repo_owner` / `repo_name` against `$.owner` / `$.repo` — and applies the same
+workspace-or-target arm `ledgerScopeSql` expresses for a ledger row, with
+`deleted_at IS NULL`. A handoff whose target is gone reads nothing rather than
+leaking into the addressed tenant.
+
+### The page states eligibility and the cadence, never a settlement instant
+
+The row reports the observation (`code`, `message`, `cause`), the attempt id, the
+launch and deadline instants, the settle window it was read with (and whether
+that read degraded to the default), `settlement_eligible_at_ms = deadline_ms +
+settle_ms`, and `capacity_held`. The surface renders the eligible instant and the
+sweep cadence — "eligible for the lost-reply sweep at …" — because that is all
+the selection enforces. It never says a row "will settle at" a time: the sweep
+runs every 15 minutes, one pass settles what it reaches, and a legacy attempt
+with no frozen deadline has no eligible instant at all and says so.
+
+`capacity_held` is `inflight_expires_at !== null` on the row joined for THIS
+attempt. `ACQUIRE_SQL`'s `NOT EXISTS (paid unknown)` guard keeps any other
+attempt from replacing that row while the launch row holds, so the joined row is
+the one holding the slot.
+
+### One batch, one bounded window
+
+`pullRequestRecordsRoute` reads the lost-reply window once with
+`getLostReplySettleMs` and adds the pending SELECT as the fourth statement of the
+failures section's existing `db.batch`, so the page costs no extra round trip.
+The projection is capped at 25 rows per PR: a pending settlement is not a record
+section and is never paged away by the failures pager.
+
+## Alternatives considered
+
+- **Write an early `review_failures` row at settlement.** Rejected: settlement
+  records are attempt-keyed guarded inserts, so a row written early suppresses
+  the real settlement's record; and it would name an attempted effect as an
+  observed one, which is the distinction the whole failure-class contract is
+  built on.
+- **Add a status column or a pending-settlements table.** Rejected: no confirmed
+  requirement needs one. Every fact the surface shows is already durable on the
+  handoff, launch and inflight rows; a second copy needs a writer in the
+  settlement path, a migration, and a reconciliation duty the projection does
+  not have.
+- **Show it only as a head badge.** Rejected: a badge states that something is
+  off but not which attempt, what was observed, when it launched, when it became
+  eligible, or that the slot is still held — the five facts an operator needs to
+  decide whether to wait for the sweep.
+- **Compute eligibility in the sweep or on the server clock.** Rejected: the
+  sweep's cadence and the operator's clock are different instants. The page
+  states the eligible instant the selection code enforces and leaves the
+  comparison to the reader's clock.
+
+## Consequences
+
+- **Five operator facts, one row.** Each pending attempt shows its attempt id,
+  its observation (code, message, cause), its launch and deadline instants, its
+  eligible instant with the settle window's health, and that it holds the PR's
+  slot. A surface that drops one of them no longer explains the hold.
+- **Wording rule.** The projection cannot promise a settlement time, so the
+  copy states eligibility plus the sweep cadence. Changing that sentence to a
+  future settlement instant would claim more than the selection proves.
+- **Two predicates, one meaning.** `PAID_STATE_UNKNOWN`
+  (`src/store/inflight-store.ts`) is exported as the named predicate; the
+  projection writes the same two conditions against its joined `l` alias. A
+  change to either is a change to what "pending unknown" means for both the
+  surface and the lost-reply lane.
+- **Residual R-1.** The PR head's `reviewing` badge still reads `live` while a
+  pending unknown settlement holds the slot, because an inflight row exists. The
+  pending block is what explains the hold; the badge itself stays as-is.
+- **Evidence.** `tests/dashboard/apps-store.test.ts`, "a pending unknown
+  settlement is listed with its observation, deadline, eligible instant and held
+  capacity" and "a healthy in-flight attempt and a settled failure are not
+  pending"; `tests/dashboard/workspace-scope-routes.test.ts` and
+  `tests/dashboard/target-scope-routes.test.ts`, "the failures page carries
+  pending unknown settlements, never another scope's"; the SPA interaction case,
+  `tests/spa/pull-request-detail-interaction.test.tsx`, "the failures family
+  lists a pending unknown settlement with its eligible instant and attempt id".
+- **No migration, no new writer.** The projection adds a read and a response
+  field only; a future change that makes it a write belongs to the settlement
+  lane, not to this surface.

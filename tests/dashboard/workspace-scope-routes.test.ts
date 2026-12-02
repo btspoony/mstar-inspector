@@ -85,6 +85,54 @@ function seedPullRequest(
   );
 }
 
+/** A pending unknown settlement: launch `launched` with no outcome, the
+ * settlement started, and the PR's slot held. */
+function seedPendingAttempt(
+  db: TestD1,
+  attemptId: string,
+  botId: string,
+  owner: string,
+  repo: string,
+  number: number,
+  installationId: number,
+  inflightExpiresAt = "2026-01-01T00:10:00.000Z",
+): void {
+  seed(
+    db,
+    `INSERT INTO review_attempt_handoffs
+       (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms, settling_ms)
+     VALUES (?, ?, ?, 'owed', 1000, 1500, 2000, 1500)`,
+    `key-${attemptId}`,
+    attemptId,
+    JSON.stringify({
+      installation_id: installationId,
+      owner,
+      repo,
+      pr_number: number,
+      head_sha: "sha",
+      botRef: { appId: botId },
+    }),
+  );
+  seed(
+    db,
+    `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+     VALUES (?, 'launched', 900, 1000)`,
+    attemptId,
+  );
+  seed(
+    db,
+    `INSERT INTO review_inflight
+       (installation_id, owner, repo, pr_number, workspace_id, attempt_id, acquired_at, expires_at)
+     VALUES (?, ?, ?, ?, 'ws-two', ?, '2026-01-01T00:00:00.000Z', ?)`,
+    installationId,
+    owner,
+    repo,
+    number,
+    attemptId,
+    inflightExpiresAt,
+  );
+}
+
 async function get(db: TestD1, path: string, login: string): Promise<Response> {
   return worker.fetch(
     new Request(`https://worker.local/dashboard/${path}`, {
@@ -195,6 +243,40 @@ describe("GET /dashboard/<ref>/api/pull-requests/:owner/:repo/:number (workspace
     };
     expect(detail.pull_request).toMatchObject({ number: 1, owner: "acme", repo: "widgets" });
     expect(detail.counts.reviews).toBe(1);
+  });
+
+  test("the failures page carries pending unknown settlements, never another scope's", async () => {
+    const db = fixture();
+    seedPendingAttempt(db, "attempt-own", "bot-one", "acme", "widgets", 1, 1);
+    seedBot(db, "bot-empty", 9401);
+    const other = seedTarget(db, "bot-empty", {
+      workspaceId: "ws-empty",
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    seedPullRequest(db, other, "bot-empty", "acme", "widgets", 1);
+    seedPendingAttempt(db, "attempt-other", "bot-empty", "acme", "widgets", 1, 2);
+
+    const res = await get(db, "ws-two/api/pull-requests/acme/widgets/1/failures", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      items: unknown[];
+      total: number;
+      pending: Array<{
+        attempt_id: string;
+        settlement_eligible_at_ms: number;
+        capacity_held: boolean;
+        settle_degraded: boolean;
+      }>;
+    };
+    expect(body.items).toEqual([]);
+    expect(body.total).toBe(0);
+    expect(body.pending.map((row) => row.attempt_id)).toEqual(["attempt-own"]);
+    expect(body.pending[0]).toMatchObject({
+      settlement_eligible_at_ms: 2_000 + 900_000,
+      capacity_held: true,
+      settle_degraded: false,
+    });
   });
 
   test("a foreign workspace's PR is a 404, never another tenant's row", async () => {
