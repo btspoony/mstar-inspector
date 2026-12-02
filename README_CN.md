@@ -22,7 +22,7 @@ findings 落入 D1 供后续分析。
 - **隔离执行** —— 每次审查运行在一次性 Cloudflare Sandbox 容器中（clone → review → 销毁），镜像内零密钥
 - **结构化结果** —— 审查产出 `mstar.review/v1` envelope（verdict + 分级 findings）持久化到 D1，为后续去重、复现统计和健康分析提供数据层
 - **findings 生命周期跨轮保留** —— 未解决的 findings 跨轮存续：每轮将它们对照当前代码与讨论重新验证，结果呈现在同一条总体评论中，且只自动 resolve 那些 Inspector 能证明属于自己、且被积极修复的 review thread（finding 的 *addressed* 处置从不等同于 *resolved* 的 GitHub thread）
-- **按 App 的触发模式** —— 每个 App 在 settings 页选择审查何时自动启动：`open`（仅首次打开）、`every_push`（默认——打开、push、重新打开）或 `manual`（从不自动审查）；任何模式下，PR 作者或仓库所有者在 PR 评论中 @提及 App 的 bot（`@your-app-slug`）即可（重新）启动一次审查；由 bot 账号（登录名以 `[bot]` 结尾）创建的 PR 两种触发面都不会审查
+- **按仓库的触发模式** —— 在仓库的 **评审配置** 页设置 **审查触发**，工作区默认在 **所有仓库**：`open`（`opened` 与 `ready_for_review`）、`every_push`（默认——再加上 `synchronize` 与 `reopened`）或 `manual`（从不自动审查）；任何模式下，PR 作者或仓库所有者在 PR 评论中 @提及 App 的 bot（`@your-app-slug`）即可（重新）启动一次审查；由 bot 账号（登录名以 `[bot]` 结尾）创建的 PR 两种触发面都不会审查
 - **设计上 fail-closed** —— 暂停的 App 不再启动新的审查（包括其模型运行）、发布与行内评论创建；只有有界的[恢复例外](docs/deploy.md#lifecycle-recovery-7111)可以完成已授权的工作，且仅限仍处于活跃状态的 App。每个 App 必须自带 provider key 与模型链：配置缺失的 App 审查会大声失败，绝不动用别人的凭据
 
 ## 架构
@@ -112,7 +112,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 8. **添加仓库** —— 打开 **仓库**，选择 **添加仓库**。选中 App、确认安装，然后添加要评审的仓库。新仓库跟随工作区默认值（审查开启，触发模式 `every_push`）。尚未添加的仓库里的 PR 会得到 `200`，且不会开始审查：不入队，也不写 PR 台账行。
 
-9. **提交 PR** —— 在该仓库开一个（或更新一个）PR。设为 `manual` 时开 PR 不会触发审查，但 PR 作者或仓库 owner 在 PR 评论中 @提及 App 仍会触发：
+9. **提交 PR** —— 在该仓库开一个（或更新一个）PR。**审查触发**在该仓库的 **评审配置** 页修改，工作区默认在 **所有仓库**。设为 `manual` 时开 PR 不会触发审查，但 PR 作者或仓库 owner 在 PR 评论中 @提及 App 仍会触发：
 
    审查在 sandbox 容器内运行，结果以单条评论出现在 PR 上（upsert——force-push 不会产生评论刷屏）。
 

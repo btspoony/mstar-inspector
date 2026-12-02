@@ -24,7 +24,7 @@ later analysis.
 - **Isolated execution** — every review runs in a one-shot Cloudflare Sandbox container (clone → review → destroy), with no secrets baked into the image
 - **Structured results** — reviews emit a `mstar.review/v1` envelope (verdict + classified findings) stored in D1, so dedup, recurrence, and health analytics are possible later
 - **Retained finding lifecycle** — unresolved findings survive across rounds: each round re-verifies them against the current code and discussion, reports the outcome in the same overall comment, and automatically resolves only the Inspector-owned review threads it can prove are its own and positively fixed (a finding's *addressed* disposition is never equated with a *resolved* GitHub thread)
-- **Per-App trigger modes** — each App picks when reviews auto-start on its settings page: `open` (first open only), `every_push` (default — open, push, reopen) or `manual` (never auto); in every mode a PR comment that @mentions the App's bot (`@your-app-slug`) from the PR author or the repo owner (re-)starts a review; a PR opened by a bot account — any login ending in `[bot]` — is never reviewed on either face
+- **Per-repository trigger modes** — set **Review trigger** on the repository's **Review settings** tab, or on **All repositories** for the workspace default: `open` (`opened` and `ready_for_review`), `every_push` (default — those plus `synchronize` and `reopened`) or `manual` (never auto); in every mode a PR comment that @mentions the App's bot (`@your-app-slug`) from the PR author or the repo owner (re-)starts a review; a PR opened by a bot account — any login ending in `[bot]` — is never reviewed on either face
 - **Fail-closed by design** — a paused App blocks new reviews (including their model runs), publications and line-comment creation; only the bounded [recovery exceptions](docs/deploy.md#lifecycle-recovery-7111) may still finish already-authorized work, and only for an otherwise active App. Every App must bring its own provider keys and model chain: a misconfigured App's reviews fail loudly, never on someone else's credentials
 
 ## Architecture
@@ -115,7 +115,7 @@ Deploy a pinned release to your own Cloudflare account:
 
 8. **Add a repository** — open **Repositories** and choose **Add repository**. Pick the App, confirm its installation, and add the repository to review. A new repository follows the workspace defaults (reviews on, trigger mode `every_push`). A pull request in a repository you have not added is answered `200` and starts no review: nothing is enqueued and no pull-request ledger row is written.
 
-9. **Open a PR** — open or update a pull request in that repository. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
+9. **Open a PR** — open or update a pull request in that repository. Change **Review trigger** on that repository's **Review settings** tab, or on **All repositories** for the workspace default. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
 
    The review runs in a sandbox container and its result appears as one comment on the PR (upserted — no comment spam across force-pushes).
 
