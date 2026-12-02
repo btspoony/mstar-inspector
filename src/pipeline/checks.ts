@@ -44,7 +44,7 @@ import { claimPublicationLease, releasePublicationLease } from "../store/finding
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { boundedCheckDetail, redactSecrets } from "./redact";
 import { CHECK_UPDATE_DEFAULT } from "./check-budgets-reader";
-import type { BudgetExhaustedOutcome } from "../../packages/shared/src/budget-exhausted-wire";
+import type { BudgetExhaustedOutcome, LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 
 
@@ -1137,9 +1137,9 @@ function terminalFailure(status: CheckFailureStatus, budgetExhaustion?: BudgetEx
   };
 }
 
-const STOP_CATEGORY: Record<BudgetExhaustedOutcome["budgetWindow"], CheckFailureStatus> = {
-  preparation: "cap-stop",
-  runner: "budget-stop",
+const STOP_CATEGORY: Record<LimitedBy, CheckFailureStatus> = {
+  "derived-cap": "cap-stop",
+  "tier-ceiling": "budget-stop",
 };
 
 const BUDGET_EXHAUSTED_CAUSE_TEXT: Record<BudgetExhaustedOutcome["cause"], string> = {
@@ -1276,7 +1276,7 @@ export function decideConclusion(input: {
         'decideConclusion: outcome "budget-exhausted" requires the resolved budgetExhaustion record',
       );
     }
-    return terminalFailure(STOP_CATEGORY[input.budgetExhaustion.budgetWindow], input.budgetExhaustion);
+    return terminalFailure(STOP_CATEGORY[input.budgetExhaustion.limitedBy], input.budgetExhaustion);
   }
   if (proof !== null) {
     if (proof.kind === "degraded") return terminalFailure("unknown-failure");

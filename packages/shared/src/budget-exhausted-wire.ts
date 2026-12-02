@@ -21,6 +21,13 @@ export type ReviewBudgetExhaustedSignal = {
 };
 
 /**
+ * The limit that stopped the reviewed window: the tier's own ceiling when the
+ * whole maximum was granted, or the derived cap when the round's clock granted
+ * less than the tier maximum. Derived once, at the single `min()`.
+ */
+export type LimitedBy = "tier-ceiling" | "derived-cap";
+
+/**
  * The typed budget-exhausted outcome — ONE vocabulary for every way a wall
  * clock can end a review attempt before it produced an envelope:
  *   - `cause` — whose clock stopped the attempt: the in-image runner's own
@@ -42,6 +49,8 @@ export type BudgetExhaustedOutcome = {
   kind: "budget-exhausted";
   cause: "runner-deadline" | "consumer-deadline" | "sandbox-kill";
   budgetWindow: "runner" | "preparation";
+  /** Which limit set the stopped window: the tier's own ceiling, or the derived cap. */
+  limitedBy: LimitedBy;
   tier: ReviewLevel;
   budgetMs: number;
   seatsDispatched: number | null;
