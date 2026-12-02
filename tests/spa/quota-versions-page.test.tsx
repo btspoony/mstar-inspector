@@ -3,7 +3,6 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window } from "happy-dom";
 import { t } from "../../src/i18n";
-import { quotaStartsOn } from "../../src/store/quota-store";
 import { QuotaVersionsPage } from "../../src/spa/admin/QuotaVersionsPage";
 import { installDom } from "./dom";
 
@@ -153,16 +152,17 @@ describe("console quota versions page", () => {
   });
 
   test("the preview posts the candidate numbers and shows the count and the first judging 1st", async () => {
-    const effectiveFrom = new Date().toISOString().slice(0, 10);
-    const startsOn = quotaStartsOn(`${effectiveFrom}T00:00:00.000Z`);
     const surface = await mount((request) =>
-      request.url.endsWith("/quota-versions/preview") ? json({ ...IMPACT, startsOn }) : json(DATA),
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
     );
+    // A mid-month effective-from judges from the next month's 1st. The literal
+    // is the rule's result, not a call to the helper the page renders with.
+    await surface.type("#quota-effective-from", "2027-03-18");
     await surface.click(previewButton(surface));
 
     const preview = surface.sent.find((request) => request.url.endsWith("/quota-versions/preview"));
     expect(preview?.body).toMatchObject({
-      effectiveFrom,
+      effectiveFrom: "2027-03-18",
       base: { quick: 1, default: 2, deep: 6 },
       rpPerCredit: 20,
       monthlyRp: { free: 2000, pro: 20000, unlimited: null },
@@ -171,9 +171,11 @@ describe("console quota versions page", () => {
       t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
     );
     expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.previewStartsOn", { date: startsOn }),
+      t("en", "admin.quotaVersions.previewStartsOn", { date: "2026-12-01" }),
     );
-    expect(surface.text()).toContain(t("en", "admin.quotaVersions.effectiveFromJudges", { date: startsOn }));
+    expect(surface.text()).toContain(
+      t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
+    );
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
     await surface.close();
   });
