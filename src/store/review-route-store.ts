@@ -1177,10 +1177,33 @@ export async function settlementStatementIfDischarged(
   );
 }
 
-const DEAD_LETTER_SETTLEMENT_SQL = `
-UPDATE review_attempt_handoffs
-   SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
- WHERE attempt_id = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL`;
+/**
+ * The dead letter as ONE guarded statement: the arm's own condition is
+ * re-evaluated against the row at write time, so a proof read that went stale
+ * (or a missing set that changed) writes nothing and leaves the row selected.
+ */
+function deadLetterStatement(db: D1Like, guardSql: string): D1StatementLike {
+  return db.prepare(
+    `UPDATE review_attempt_handoffs
+        SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
+      WHERE attempt_id = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+        AND ${guardSql}`,
+  );
+}
+
+/** The `check` obligation still unsatisfied: a locally parked, terminal Check. */
+const CHECK_LOCAL_ABANDONED_SQL = `EXISTS (
+  SELECT 1 FROM review_launches l
+    JOIN review_checks c
+      ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
+   WHERE l.attempt_id = review_attempt_handoffs.attempt_id
+     AND c.terminal_ms IS NOT NULL
+     AND c.recovery_state = 'local-error'
+)`;
+
+const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
+  SELECT 1 FROM json_each(COALESCE(settled_effects, '[]')) WHERE value = 'claim-stamp'
+)`;
 
 /**
  * Leave the incomplete lane BY NAME: the settlement owes exactly one effect no
@@ -1195,8 +1218,14 @@ UPDATE review_attempt_handoffs
  *   (`owned === false`): KV has no compare-and-set and a repair could overwrite a
  *   fresh delivery's claim (see `stampOwedSettlementClaim`'s residual).
  *
- * Any other missing effect keeps the row selected for its existing owner, and a
- * missing `check` whose proof is `absent` is still owed to the check reconciler.
+ * The disposition is not trusted from the read that chose the arm: each UPDATE
+ * re-evaluates its arm's condition against the row (the Check proof for the
+ * stamp arm, and the abandoned proof plus the claim-stamp's absence for the
+ * check arm), so a Check that reopens — or concludes — between that read and
+ * this write leaves the row selected with nothing written. Any other missing
+ * effect keeps the row selected for its existing owner, and a missing `check`
+ * whose proof is `absent` is still owed to the check reconciler.
+ *
  * Clearing the settlement-start marker is the disposition:
  * `listIncompleteSettlements` stops selecting the row, which would otherwise take
  * a bounded batch slot on every pass for an effect it can never land and starve
@@ -1204,7 +1233,8 @@ UPDATE review_attempt_handoffs
  * attempt and must not certify the missing effect.
  *
  * `null` means nothing was written: the handoff is settled (or already named),
- * no lane has closed, or no arm matches.
+ * no lane has closed, no arm matches, or the guarded write re-read a different
+ * missing set.
  */
 export async function deadLetterSettlement(
   db: D1Like,
@@ -1213,26 +1243,31 @@ export async function deadLetterSettlement(
 ): Promise<SettlementDeadLetter | null> {
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
+  const checkRequired = plan.required.includes("check");
   // `check` is counted from the CURRENT proof, never from a stored or supplied
   // effect: an earlier write's `check` must not hide the obligation, and a
   // remote observation that landed now must satisfy it.
-  const proof = plan.required.includes("check") ? await readAttemptCheckProof(db, input.attemptId) : "absent";
+  const proof = checkRequired ? await readAttemptCheckProof(db, input.attemptId) : "absent";
   const missing = plan.required.filter((effect) =>
     effect === "check" ? proof !== "remote-observed" : !plan.landed.includes(effect),
   );
   if (missing.length !== 1) return null;
   let reason: SettlementDeadLetter;
+  let guardSql: string;
   if (missing[0] === "claim-stamp" && !input.owned) {
     reason = "claim-stamp-unowned";
+    // The row may have lost its Check proof since the read: then `check` is
+    // missing too, and this arm no longer names the whole missing set.
+    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL}`;
   } else if (missing[0] === "check" && proof === "local-abandoned") {
     reason = "check-local-abandoned";
+    // The row must still prove `local-abandoned`: a Check that concluded (or
+    // reopened) since the read is not this arm's missing set any more.
+    guardSql = CHECK_LOCAL_ABANDONED_SQL;
   } else {
     return null;
   }
-  const written = await db
-    .prepare(DEAD_LETTER_SETTLEMENT_SQL)
-    .bind(reason, nowMs, input.attemptId)
-    .run();
+  const written = await deadLetterStatement(db, guardSql).bind(reason, nowMs, input.attemptId).run();
   return written.meta.changes === 1 ? reason : null;
 }
 

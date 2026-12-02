@@ -870,6 +870,87 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     expect(row).toEqual({ settling_ms: 1_000, settlement_dead_letter: null });
   });
 
+  /**
+   * The dead letter is a disposition about a missing set, so it cannot trust the
+   * read that chose the arm: the write itself re-evaluates the arm's condition.
+   * Here the Check reopens between that read and the guarded UPDATE.
+   */
+  function checkReopensAfterTheProofRead(db: TestD1): D1Like {
+    let reopened = false;
+    const reopen = (): void => {
+      if (reopened) return;
+      reopened = true;
+      db.raw
+        .prepare("UPDATE review_checks SET terminal_ms = NULL, recovery_state = 'pending' WHERE attempt_key IS NOT NULL")
+        .run();
+    };
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => {
+        const row = await statement.first<T>();
+        if (sql.includes("END AS proof")) reopen();
+        return row;
+      },
+      all: async <T = Record<string, unknown>>() => {
+        const rows = await statement.all<T>();
+        if (sql.includes("END AS proof")) reopen();
+        return rows;
+      },
+      run: () => statement.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a Check that reopens between the proof read and the dead letter writes nothing", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attempt = await claimForCheck(db, payload, "consumer:attempt-dead-letter-race");
+    const key = await startSettlementOverCheck(db, payload, attempt);
+    // note: The settlement already landed `check` (the Check was observed), and
+    // only the head-wide stamp it may not own is still missing.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_effects = ? WHERE delivery_key = ?")
+      .run('["check","failure-row"]', key);
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'remote-unconfirmed' WHERE id = ?")
+      .run(Date.now(), attempt.attemptId);
+    const env = await h.makeEnv({ DB: checkReopensAfterTheProofRead(db) as never });
+    const queue = { send: async () => {} };
+    const now = 1_000 + 5 * 60_000 + 1;
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
+
+    // note: The proof read said `remote-observed`, so the stamp arm was chosen;
+    // the Check reopened before the UPDATE, so the arm no longer names the whole
+    // missing set. Nothing is disposed of, and the row stays selected.
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE delivery_key = ?`,
+      )
+      .get(key) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","failure-row"]',
+      settling_ms: 1_000,
+      settlement_dead_letter: null,
+    });
+    expect(
+      (await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT })).map(
+        (handoff) => handoff.attemptId,
+      ),
+    ).toEqual([attempt.attemptId]);
+  });
+
   test("one transient error inside the settlement is retried and completes", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();

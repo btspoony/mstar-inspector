@@ -16,6 +16,7 @@ import {
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
 /**
@@ -706,6 +707,90 @@ describe("Check proof", () => {
       settled_effects: '["check","claim-stamp","failure-row"]',
       settling_ms: null,
       settlement_dead_letter: "check-local-abandoned",
+    });
+  });
+
+  /**
+   * The check arm's guarded write: the proof read may go stale before the
+   * UPDATE, so the statement re-evaluates `local-abandoned` itself.
+   */
+  function checkFlipsAfterTheProofRead(db: TestD1, recoveryState: string): D1Like {
+    let flipped = false;
+    const flip = (): void => {
+      if (flipped) return;
+      flipped = true;
+      db.raw
+        .prepare("UPDATE review_checks SET recovery_state = ? WHERE attempt_key IS NOT NULL")
+        .run(recoveryState);
+    };
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => {
+        const row = await statement.first<T>();
+        if (sql.includes("END AS proof")) flip();
+        return row;
+      },
+      all: async <T = Record<string, unknown>>() => {
+        const rows = await statement.all<T>();
+        if (sql.includes("END AS proof")) flip();
+        return rows;
+      },
+      run: () => statement.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a Check that concludes between the proof read and the dead letter writes nothing", async () => {
+    const db = createMigratedTestD1();
+    seedFrozenPair(db);
+    seedCheck(db, "concludes-after-read", 2_000, "local-error");
+    const payload: ReviewJobPayload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = '["check","claim-stamp","failure-row"]'
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    // note: The proof read sees `local-abandoned`; the write runs after the Check
+    // became remotely observed, so `check` is no longer missing.
+    expect(
+      await deadLetterSettlement(
+        checkFlipsAfterTheProofRead(db, "remote-unconfirmed"),
+        { attemptId: ATTEMPT, landed: [], owned: false },
+        5_000,
+      ),
+    ).toBeNull();
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(ATTEMPT) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","claim-stamp","failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
     });
   });
 });
