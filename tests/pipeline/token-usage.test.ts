@@ -129,6 +129,7 @@ function executionInput(
       requestedBudgetMs: 600_000,
       effectiveBudgetMs: 600_000,
       execDeadlineMs: Date.now() + 600_000,
+      limitedBy: "tier-ceiling" as const,
     },
     observedChangedLines: null,
     progress: {

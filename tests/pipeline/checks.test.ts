@@ -432,7 +432,7 @@ describe("beginCheck — the create contract", () => {
       identity: { ...attempt.identity, attemptId: "11111111-2222-3333-4444-666666666666" },
       lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
 
     for (const lane of [noClient, bareSurface, stale, alreadyAttached, unowned]) {
@@ -576,7 +576,7 @@ describe("the live-lease send fence (spec §7.9)", () => {
       identity: attempt.identity,
       lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(result.kind).toBe("unavailable");
     expect(fake.updates).toHaveLength(0);
@@ -792,7 +792,7 @@ describe("completeCheck — the terminal send", () => {
       identity: attempt.identity,
       lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(result.kind).toBe("completed");
     expect(fake.updates).toHaveLength(1);
@@ -827,7 +827,7 @@ describe("completeCheck — the terminal send", () => {
       identity: attempt.identity,
       lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(result.kind).toBe("unavailable");
     expect(fake.updates).toHaveLength(0);
@@ -843,7 +843,7 @@ describe("completeCheck — the terminal send", () => {
       identity: attempt.identity,
       lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(result.kind).toBe("unavailable");
     expect(result.kind === "unavailable" && result.reason).toMatch(/no callable update/);
@@ -859,7 +859,7 @@ describe("completeCheck — the terminal send", () => {
       identity: attempt.identity,
       lease,
       checkRunId: 9999,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(result.kind).toBe("unavailable");
     expect(fake.updates).toHaveLength(0);
@@ -871,7 +871,7 @@ describe("completeCheck — the terminal send", () => {
     await setCheckDesired(db, attempt.identity.attemptId, lease, SUCCESS, null, T0);
     const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "success" }) });
     expect(
-      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 12345, conclusion: SUCCESS })).kind,
+      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 12345, desired: SUCCESS.desired })).kind,
     ).toBe("unavailable");
     expect(fake.updates).toHaveLength(0);
   });
@@ -885,7 +885,7 @@ describe("completeCheck — the terminal send", () => {
       identity: attempt.identity,
       lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(result.kind).toBe("unavailable");
     if (result.kind === "unavailable") expect(result.reason).toMatch(/never persisted|terminal intent/);
@@ -899,20 +899,7 @@ describe("completeCheck — the terminal send", () => {
     await setCheckDesired(db, attempt.identity.attemptId, lease, { ...SUCCESS, desired: "neutral" }, null, T0);
     const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "success" }) });
     expect(
-      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 4242, conclusion: SUCCESS })).kind,
-    ).toBe("unavailable");
-    expect(fake.updates).toHaveLength(0);
-  });
-
-  test("in_progress can never reach the wire", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await attachedRun(db, attempt, lease, 4242);
-    await setCheckDesired(db, attempt.identity.attemptId, lease, SUCCESS, null, T0);
-    const fake = fakeChecks({ update: () => runPayload(attempt.identity) });
-    const notTerminal = { desired: "in_progress", title: CHECK_NAME, summary: "s" } as unknown as CheckConclusion;
-    expect(
-      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 4242, conclusion: notTerminal })).kind,
+      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 4242, desired: SUCCESS.desired })).kind,
     ).toBe("unavailable");
     expect(fake.updates).toHaveLength(0);
   });
@@ -925,7 +912,7 @@ describe("completeCheck — the terminal send", () => {
     const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "success" }) });
     const taken = { ...lease, epoch: lease.epoch + 1 };
     expect(
-      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease: taken, checkRunId: 4242, conclusion: SUCCESS })).kind,
+      (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease: taken, checkRunId: 4242, desired: SUCCESS.desired })).kind,
     ).toBe("unavailable");
     expect(fake.updates).toHaveLength(0);
   });
@@ -942,7 +929,7 @@ describe("completeCheck — the terminal send", () => {
     ]) {
       const fake = fakeChecks({ update: () => echo });
       expect(
-        (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 4242, conclusion: SUCCESS })).kind,
+        (await adapterFor(db, fake.octokit).completeCheck({ identity: attempt.identity, lease, checkRunId: 4242, desired: SUCCESS.desired })).kind,
       ).toBe("unavailable");
     }
   });
@@ -962,7 +949,7 @@ describe("completeCheck — the terminal send", () => {
         identity: attempt.identity,
         lease,
         checkRunId: 4242,
-        conclusion: SUCCESS,
+        desired: SUCCESS.desired,
       });
       expect(result.kind).toBe("unavailable");
       if (result.kind === "unavailable") expect(result.reason).toMatch(/check update/);
@@ -988,7 +975,7 @@ describe("completeCheck — the terminal send", () => {
       identity: first.attempt.identity,
       lease: first.lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(timedOut.kind).toBe("unavailable");
@@ -1033,7 +1020,7 @@ describe("completeCheck — the terminal send", () => {
       identity: first.attempt.identity,
       lease: first.lease,
       checkRunId: 4242,
-      conclusion: SUCCESS,
+      desired: SUCCESS.desired,
     });
     expect(unproven.kind).toBe("unavailable");
     if (unproven.kind === "unavailable") {
@@ -1079,29 +1066,6 @@ describe("completeCheck — the terminal send", () => {
 });
 
 describe("frozen terminal intent (spec §7.9)", () => {
-  test("the update ships the PERSISTED text, not the caller's copies", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    const id = attempt.identity.attemptId;
-    await attachedRun(db, attempt, lease, 4242);
-    expect(await setCheckDesired(db, id, lease, SUCCESS, null, T0)).toBe(true);
-    const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "success" }) });
-
-    const result = await adapterFor(db, fake.octokit).completeCheck({
-      identity: attempt.identity,
-      lease,
-      checkRunId: 4242,
-      conclusion: { desired: "success", title: "hijacked", summary: "x".repeat(5_000) },
-    });
-    expect(result.kind).toBe("completed");
-    expect(fake.updates).toHaveLength(1);
-    const raw = fake.updates[0]!.raw;
-    const output = raw.output as { title: string; summary: string };
-    expect(output.title).toBe(CHECK_NAME);
-    expect(output.summary).toBe(SUCCESS.summary);
-    expect(output.summary).not.toContain("xxxx");
-  });
-
   test("an oversized or multi-line intent is bounded at persistence", async () => {
     const db = await seededDb();
     const { attempt, lease } = await claimedAttempt(db);
@@ -1118,22 +1082,6 @@ describe("frozen terminal intent (spec §7.9)", () => {
     expect((row.desired_title as string).length).toBeLessThanOrEqual(120);
     expect((row.desired_summary as string).length).toBeLessThanOrEqual(2_000);
     expect(row.desired_summary).not.toContain("\n");
-  });
-
-  test("a divergent conclusion enum is still refused before any request", async () => {
-    const db = await seededDb();
-    const { attempt, lease } = await claimedAttempt(db);
-    await attachedRun(db, attempt, lease, 4242);
-    expect(await setCheckDesired(db, attempt.identity.attemptId, lease, SUCCESS, null, T0)).toBe(true);
-    const fake = fakeChecks({ update: () => runPayload(attempt.identity, { status: "completed", conclusion: "failure" }) });
-    const result = await adapterFor(db, fake.octokit).completeCheck({
-      identity: attempt.identity,
-      lease,
-      checkRunId: 4242,
-      conclusion: { desired: "failure", title: CHECK_NAME, summary: "different" },
-    });
-    expect(result.kind).toBe("unavailable");
-    expect(fake.updates).toHaveLength(0);
   });
 });
 
@@ -1894,6 +1842,7 @@ describe("terminalize reads only this attempt's own publication (spec §7.9)", (
       kind: "budget-exhausted" as const,
       cause: "runner-deadline" as const,
       budgetWindow: "runner" as const,
+      limitedBy: "tier-ceiling" as const,
       tier: "default" as const,
       budgetMs: 600_000,
       seatsDispatched: 5,
@@ -2149,7 +2098,7 @@ describe("credential boundary (spec §7.6 / §7.9)", () => {
     expect((await adapterFor(db, partial).beginCheck({ identity: attempt.identity, lease })).kind).toBe("unavailable");
     expect((await adapterFor(db, partial).adoptCheckRun({ identity: attempt.identity })).kind).toBe("incomplete");
     expect(
-      (await adapterFor(db, partial).completeCheck({ identity: attempt.identity, lease, checkRunId: 1, conclusion: SUCCESS })).kind,
+      (await adapterFor(db, partial).completeCheck({ identity: attempt.identity, lease, checkRunId: 1, desired: SUCCESS.desired })).kind,
     ).toBe("unavailable");
   });
 
@@ -2714,6 +2663,10 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
     gate: ReviewGate | null = GATE,
   ): Promise<{ attemptId: string; row: Record<string, string | number | null> }> {
     const { attemptId, deliveryId } = await attachedAttempt(db, fake);
+    const admitted = (await db
+      .prepare("SELECT execution_deadline_ms FROM review_checks WHERE id = ?")
+      .bind(attemptId)
+      .first()) as { execution_deadline_ms: number };
     const lifecycle = createCheckLifecycle({
       db,
       nowMs: () => CLOCK,
@@ -2734,6 +2687,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
       string,
       string | number | null
     >;
+    expect(row.execution_deadline_ms).toBe(admitted.execution_deadline_ms);
     return { attemptId, row };
   }
 
@@ -3054,6 +3008,10 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
     CLOCK = T0;
     const fake = settlingFake();
     const { attemptId, deliveryId } = await attachedAttempt(db, fake);
+    const admitted = (await db
+      .prepare("SELECT execution_deadline_ms FROM review_checks WHERE id = ?")
+      .bind(attemptId)
+      .first()) as { execution_deadline_ms: number };
     const lifecycle = createCheckLifecycle({
       db,
       nowMs: () => CLOCK,
@@ -3082,6 +3040,7 @@ describe("skip settlement (spec §7.9 / RL-10)", () => {
     expect(row.observed).toBe("neutral");
     expect(row.terminal_ms).not.toBeNull();
     expect(row.recovery_state).toBe("done");
+    expect(row.execution_deadline_ms).toBe(admitted.execution_deadline_ms);
   });
 
   test("without a Checks surface the skip freezes the neutral intent for the reconciler", async () => {
@@ -3707,6 +3666,7 @@ describe("budget-exhausted Check vocabulary", () => {
       kind: "budget-exhausted",
       cause: "runner-deadline",
       budgetWindow: "runner",
+      limitedBy: "tier-ceiling" as const,
       tier: "default",
       budgetMs: 600_000,
       seatsDispatched: 5,
@@ -3723,6 +3683,7 @@ describe("budget-exhausted Check vocabulary", () => {
       kind: "budget-exhausted",
       cause: "consumer-deadline",
       budgetWindow: "preparation",
+      limitedBy: "derived-cap" as const,
       tier: "quick",
       budgetMs: 12_500,
       seatsDispatched: 0,
@@ -3739,6 +3700,7 @@ describe("budget-exhausted Check vocabulary", () => {
         kind: "budget-exhausted",
         cause: "consumer-deadline",
         budgetWindow: "preparation",
+        limitedBy: "derived-cap" as const,
         tier: "quick",
         budgetMs,
         seatsDispatched: null,
@@ -3753,6 +3715,7 @@ describe("budget-exhausted Check vocabulary", () => {
       kind: "budget-exhausted",
       cause: "consumer-deadline",
       budgetWindow: "preparation",
+      limitedBy: "derived-cap" as const,
       tier: "quick",
       budgetMs: 46_500,
       seatsDispatched: null,
@@ -3769,6 +3732,7 @@ describe("budget-exhausted Check vocabulary", () => {
       kind: "budget-exhausted",
       cause: "sandbox-kill",
       budgetWindow: "runner",
+      limitedBy: "tier-ceiling" as const,
       tier: "deep",
       budgetMs: 900_000,
       seatsDispatched: null,
@@ -3785,6 +3749,7 @@ describe("budget-exhausted Check vocabulary", () => {
       kind: "budget-exhausted" as const,
       cause: "runner-deadline" as const,
       budgetWindow: "runner" as const,
+      limitedBy: "tier-ceiling" as const,
       tier: "default" as const,
       budgetMs: 600_000,
       seatsDispatched: 5,
@@ -3809,6 +3774,7 @@ describe("budget-exhausted Check vocabulary", () => {
       kind: "budget-exhausted" as const,
       cause: "runner-deadline" as const,
       budgetWindow: "runner" as const,
+      limitedBy: "tier-ceiling" as const,
       tier: "default" as const,
       budgetMs: 600_000,
       seatsDispatched: 5,
@@ -4183,6 +4149,7 @@ describe("decideConclusion's executor key is required (§7.9 sentence contract)"
         kind: "budget-exhausted",
         cause: "runner-deadline",
         budgetWindow: "runner",
+        limitedBy: "tier-ceiling" as const,
         tier: "default",
         budgetMs: 600_000,
         seatsDispatched: 5,
@@ -4195,6 +4162,7 @@ describe("decideConclusion's executor key is required (§7.9 sentence contract)"
       kind: "budget-exhausted",
       cause: "runner-deadline",
       budgetWindow: "runner",
+      limitedBy: "tier-ceiling" as const,
       tier: "default",
       budgetMs: 600_000,
       seatsDispatched: 5,

@@ -3,6 +3,7 @@ import { CHECK_WINDOW_MS } from "../review-budget";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { isReviewCoverage, type ReviewCoverage } from "../../packages/shared/src/coverage-wire";
 import { suspensionCredentialOf, type Lease, type SuspensionKind } from "./finding-lifecycle";
+import type { StopEvidenceSnapshot } from "./review-route-store";
 import type { D1Like, ReviewCheckRow } from "./types";
 
 
@@ -546,6 +547,14 @@ export async function claimAttempt(
     executionDeadlineMs: number;
     attachDeliveryId?: string;
     expect?: { key: string; generation: number };
+    /**
+     * The late settlement's exclusive mint: refuse to claim when a TERMINAL
+     * generation already answers for this key. The predicate rides the INSERT
+     * itself, so a terminalization landing between a caller's read and this
+     * write cannot be overwritten by a new generation. Ordinary claims keep the
+     * rerun behavior — a fresh attempt may supersede a concluded one.
+     */
+    noTerminal?: boolean;
   },
 ): Promise<ClaimAttemptResult> {
   if (input.holder.length === 0) {
@@ -586,6 +595,17 @@ export async function claimAttempt(
       WHERE p.attempt_key = ? AND p.observed = 'success') = 0
     AND ${provenPublication} = 0
   )`;
+  // The settlement's exclusive mint: a concluded Check is immutable BY THE
+  // INSERT, not by a caller's read, so a terminalization that lands between the
+  // two cannot be overwritten by a new generation.
+  const noTerminal =
+    input.noTerminal === true
+      ? `
+          AND NOT EXISTS (
+            SELECT 1 FROM review_checks t
+             WHERE t.attempt_key = ? AND t.terminal_ms IS NOT NULL
+          )`
+      : "";
   const insert = db
     .prepare(
       `INSERT INTO review_checks
@@ -603,7 +623,7 @@ export async function claimAttempt(
               'pending', NULL, 0, NULL, NULL, NULL, ?, ?, ?
          FROM (SELECT 1) AS seed
         WHERE NOT EXISTS (SELECT 1 FROM review_checks o WHERE o.attempt_key = ? AND ${NONTERMINAL_WHERE})
-          AND ${noProvenPublication}`,
+          AND ${noProvenPublication}${noTerminal}`,
     )
     .bind(
       attemptId, scope.appId, input.githubAppId, scope.installationId,
@@ -616,6 +636,7 @@ export async function claimAttempt(
       key,
       key,
       key,
+      ...(input.noTerminal === true ? [key] : []),
     );
 
   try {
@@ -681,6 +702,30 @@ export async function readOpenCheckIdentityForKey(
     .bind(key)
     .first<{ generation: number }>();
   return row === null ? null : { key, generation: row.generation };
+}
+
+/** The latest generation of one attempt key, and whether it already ended. */
+export type LatestCheckForKey = { attemptId: string; generation: number; terminalMs: number | null };
+
+/**
+ * The LATEST Check row of one attempt KEY, with its terminal mark. A settlement
+ * about to mint reads this first: `claimAttempt` blocks only a NONTERMINAL row,
+ * so a mint over a terminal generation would publish a SECOND, user-visible
+ * Check for the same attempt key.
+ */
+export async function readLatestCheckForKey(
+  db: D1Like,
+  key: string,
+): Promise<LatestCheckForKey | null> {
+  const row = await db
+    .prepare(
+      `SELECT id, generation, terminal_ms FROM review_checks
+        WHERE attempt_key = ?
+        ORDER BY generation DESC LIMIT 1`,
+    )
+    .bind(key)
+    .first<{ id: string; generation: number; terminal_ms: number | null }>();
+  return row === null ? null : { attemptId: row.id, generation: row.generation, terminalMs: row.terminal_ms };
 }
 
 /**
@@ -893,6 +938,10 @@ export async function adoptReleasedCheckAttempt(
  * The candidate is SELECTed first only to learn its id; the UPDATE repeats
  * every predicate, so a row that stopped being claimable between the two
  * statements writes nothing.
+ *
+ * The settlement mark plus the recovery lease is the WHOLE write authority: the
+ * UPDATE never assigns `execution_deadline_ms`, so a delivery that settles
+ * after that frozen instant leaves it byte-identical.
  */
 export async function claimAttachedCheckForSettlement(
   db: D1Like,
@@ -904,7 +953,6 @@ export async function claimAttachedCheckForSettlement(
     rerunCheckRunId?: number;
     attachDeliveryId?: string;
     holder: string;
-    executionDeadlineMs: number;
     nowMs: number;
   },
 ): Promise<{ attempt: CheckAttempt; lease: Lease } | null> {
@@ -913,9 +961,6 @@ export async function claimAttachedCheckForSettlement(
   }
   if (input.attachDeliveryId === undefined || input.attachDeliveryId === null || input.attachDeliveryId.length === 0) {
     return null;
-  }
-  if (input.executionDeadlineMs <= input.nowMs) {
-    throw new Error("review-checks: execution deadline must be after the settlement time");
   }
   const key = attemptKey({
     appId: input.scope.appId,
@@ -932,7 +977,6 @@ export async function claimAttachedCheckForSettlement(
           AND create_state = 'known' AND check_run_id IS NOT NULL
           AND desired = 'in_progress'
           AND recovery_state IN ('pending','remote-unconfirmed')
-          AND execution_deadline_ms > ?
           AND (
             holder = ?
             OR (holder IS NULL AND lease_until_ms IS NULL AND attach_delivery_id = ?)
@@ -940,24 +984,21 @@ export async function claimAttachedCheckForSettlement(
   const ownHolder = `delivery:${input.attachDeliveryId}`;
   const candidate = await db
     .prepare(`SELECT id FROM review_checks WHERE attempt_key = ? AND ${claimable} ORDER BY generation DESC LIMIT 1`)
-    .bind(key, input.nowMs, ownHolder, input.attachDeliveryId)
+    .bind(key, ownHolder, input.attachDeliveryId)
     .first<{ id: string }>();
   if (candidate === null) return null;
   const claimed = await db
     .prepare(
       `UPDATE review_checks
-          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?,
-              execution_deadline_ms = ?, updated_ms = ?
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?
         WHERE id = ? AND attempt_key = ? AND ${claimable}`,
     )
     .bind(
       input.holder,
-      input.executionDeadlineMs,
-      input.executionDeadlineMs,
+      input.nowMs + CHECK_LEASE_MS,
       input.nowMs,
       candidate.id,
       key,
-      input.nowMs,
       ownHolder,
       input.attachDeliveryId,
     )
@@ -969,6 +1010,55 @@ export async function claimAttachedCheckForSettlement(
     attempt: attemptOf(row),
     lease: { holder: input.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms },
   };
+}
+
+/**
+ * Exchange this attempt's OWN spent claim for a settlement lease (spec §7.9).
+ * The claim writes `lease_until_ms = execution_deadline_ms`, so the instant
+ * that deadline passes the row is still exactly this attempt's but every fenced
+ * write is refused — the lease triple is the proof, and it has to be taken back
+ * with a fresh window before a typed stop can freeze and deliver its Check.
+ *
+ * The fence is that same triple: any other writer's touch (holder, epoch or
+ * lease) loses the claim. Only an EXPIRED, still-`in_progress` known-run claim
+ * is taken — a live lease needs no exchange, and a frozen intent belongs to
+ * whoever wrote it. `execution_deadline_ms` is never assigned: the settlement
+ * lease is the whole post-deadline write authority.
+ */
+export async function reclaimExpiredCheckForSettlement(
+  db: D1Like,
+  input: { attemptId: string; lease: Lease; holder: string; nowMs: number },
+): Promise<Lease | null> {
+  if (input.holder.length === 0) {
+    throw new Error("review-checks: settlement requires a nonblank holder identity");
+  }
+  const claimed = await db
+    .prepare(
+      `UPDATE review_checks
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ? AND lease_until_ms = ?
+          AND lease_until_ms <= ? AND ${NONTERMINAL_WHERE}
+          AND desired = 'in_progress'
+          AND create_state = 'known' AND check_run_id IS NOT NULL`,
+    )
+    .bind(
+      input.holder,
+      input.nowMs + CHECK_LEASE_MS,
+      input.nowMs,
+      input.attemptId,
+      input.lease.holder,
+      input.lease.epoch,
+      input.lease.untilMs,
+      input.nowMs,
+    )
+    .run();
+  if (claimed.meta.changes !== 1) return null;
+  const row = await db
+    .prepare(`SELECT holder, lease_epoch, lease_until_ms FROM review_checks WHERE id = ?`)
+    .bind(input.attemptId)
+    .first<Pick<ReviewCheckRow, "holder" | "lease_epoch" | "lease_until_ms">>();
+  if (row === null || row.holder !== input.holder || row.lease_until_ms === null) return null;
+  return { holder: input.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms };
 }
 
 /**
@@ -1345,6 +1435,67 @@ export async function setCheckDesired(
   publicationId: string | null,
   nowMs: CheckClock,
 ): Promise<boolean> {
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+}
+
+/** The evidence snapshot the fallback was decided from: unchanged means still no usable stop. */
+function stopEvidenceGuard(snapshot: StopEvidenceSnapshot): { sql: string; values: unknown[] } {
+  const count = `(SELECT COUNT(*) FROM review_launches l
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  if (snapshot.launches !== 1) return { sql: `${count} = ?`, values: [snapshot.launches] };
+  const leaf = `(SELECT h.payload_json -> '$.knownStop'
+      FROM review_launches l
+      JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  const type = `(SELECT json_type(h.payload_json, '$.knownStop')
+      FROM review_launches l
+      JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+     WHERE l.attempt_key = review_checks.attempt_key
+       AND l.attempt_generation = review_checks.generation)`;
+  return {
+    sql: `${count} = ? AND ${leaf} IS ? AND ${type} IS ?`,
+    values: [snapshot.launches, snapshot.leaf, snapshot.type],
+  };
+}
+
+/**
+ * The no-stop fallback's atomic write: the same intent as `setCheckDesired`,
+ * guarded at the STORAGE boundary by "the exact stop evidence this decision was
+ * read from has not changed". A caller that decided from the ABSENCE of a
+ * usable fact must not freeze a generic conclusion over a stop committed
+ * between its read and this write — but the guard mirrors the READER's
+ * eligibility: a stable invalid or ambiguous leaf is not usable evidence, so
+ * it no longer blocks the generic conclusion forever. Any change to the
+ * evidence (a newly committed valid stop, or a changed launch/leaf snapshot)
+ * refuses the write, and the caller re-evaluates under its existing lease.
+ * `snapshot === null` means no Check row existed to associate anything with.
+ */
+export async function setCheckDesiredIfStopEvidenceUnchanged(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  conclusion: CheckConclusion,
+  publicationId: string | null,
+  nowMs: CheckClock,
+  snapshot: StopEvidenceSnapshot | null,
+): Promise<boolean> {
+  if (snapshot === null) return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+  const guard = stopEvidenceGuard(snapshot);
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, guard.sql, guard.values);
+}
+
+async function writeCheckDesired(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  conclusion: CheckConclusion,
+  publicationId: string | null,
+  nowMs: CheckClock,
+  guard?: string,
+  guardValues: unknown[] = [],
+): Promise<boolean> {
   const current = await getCheckOwnership(db, id, lease, nowMs);
   if (current === null) return false;
   const was = current.desired;
@@ -1367,6 +1518,8 @@ export async function setCheckDesired(
               recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
       [publicationId],
       nowMs,
+      guard,
+      guardValues,
     );
   }
   const title = frozenTitle(conclusion.title);
@@ -1381,6 +1534,8 @@ export async function setCheckDesired(
             recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
     [conclusion.desired, title, summary, conclusion.failureStatus ?? null, publicationId, conclusion.desired, summary],
     nowMs,
+    guard,
+    guardValues,
   );
 }
 
@@ -1545,9 +1700,16 @@ export async function recordTerminalizeOutcome(
  * A completed run is delivery only when it carries the persisted conclusion AND
  * the frozen summary: a conclusion-only match is what an earlier writer left
  * behind, so it is never an observation of this attempt. An in-progress payload
- * is recorded only while nothing terminal is observed yet. `false` means nothing
- * was written; the caller then records `remote-unconfirmed` through
+ * is recorded only while nothing terminal is observed yet. `false` means
+ * nothing was written; the caller then records `remote-unconfirmed` through
  * `deferCheckRecovery`.
+ *
+ * `endLease` lets the WRITER decide what a settled conclusion does to its own
+ * claim, because the two lanes answer differently: the consumer/settlement lane
+ * gives the claim back (a settlement may have minted it after the deadline, and
+ * the conclusion is now the authority), while the recovery lane KEEPS its claim
+ * as the record of which pass concluded the row. It only ever applies to a
+ * SETTLED observation — an owed correction must leave the row claimable.
  */
 export async function recordCheckObservation(
   db: D1Like,
@@ -1555,7 +1717,7 @@ export async function recordCheckObservation(
   lease: Lease,
   remote: CheckRemote,
   nowMs: CheckClock,
-  options?: { conclusionUnproven?: boolean },
+  options?: { conclusionUnproven?: boolean; endLease?: boolean },
 ): Promise<boolean> {
   const owned = await getCheckOwnership(db, id, lease, nowMs);
   if (owned === null) return false;
@@ -1583,6 +1745,7 @@ export async function recordCheckObservation(
     (owned.correctionDesired === owned.desired &&
       owned.correctionGeneration === owned.identity.generation);
   const settles = agrees && debtSettled;
+  const leaseEnd = options?.endLease === true && settles ? `, holder = NULL, lease_until_ms = NULL` : ``;
   return runFenced(
     db,
     id,
@@ -1597,7 +1760,7 @@ export async function recordCheckObservation(
             last_error = CASE WHEN ? THEN NULL ELSE last_error END,
             correction_desired = CASE WHEN ? THEN NULL ELSE correction_desired END,
             correction_generation = CASE WHEN ? THEN NULL ELSE correction_generation END,
-            correction_dispatched_ms = CASE WHEN ? THEN NULL ELSE correction_dispatched_ms END`,
+            correction_dispatched_ms = CASE WHEN ? THEN NULL ELSE correction_dispatched_ms END` + leaseEnd,
     [
       observed,
       remote.id,

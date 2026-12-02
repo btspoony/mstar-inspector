@@ -49,6 +49,7 @@ import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
+import { recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 import {
@@ -67,6 +68,7 @@ import {
   UNCONFIRMED,
   agreeingScript,
   frozenSummaryOf,
+  frozenIntentOf,
   asEnv,
   claim,
   linkPublication,
@@ -86,6 +88,8 @@ import {
   OFFLINE_FETCH,
   stubFetch,
   withFailingReads,
+  withRivalCommittedOnEvidenceRead,
+  withStopCommittedOnRead,
 } from "./helpers/check-reconcile";
 import type { AdapterScript, AdoptOutcome, BeginOutcome, CompleteOutcome, FetchOutcome } from "./helpers/check-reconcile";
 
@@ -121,7 +125,8 @@ function terminalizeHarness(
       adoptCheckRun: async () => ({ kind: "absent" }),
       beginCheck: async () => ({ kind: "unavailable", reason: "no create in this fixture", requests: 0 }),
       fetchCheckRun: async () => ({ kind: "absent" }),
-      completeCheck: async ({ identity, conclusion }) => {
+      completeCheck: async ({ identity, desired }) => {
+        const conclusion = frozenIntentOf(db, identity.attemptId, desired);
         sent.push(conclusion);
         return send === "completed"
           ? { kind: "completed", remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }) }
@@ -812,6 +817,456 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     const row = await rawRow(db, attempt.identity.attemptId);
     expect(row.desired).toBe("failure");
     expect(row.observed).toBe("failure");
+  });
+
+  test("an expired in_progress row whose attempt recorded a stop fact concludes that stop's category, never unknown", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-cap-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    const stop: KnownStop = {
+      code: "review.budget.runner_spent",
+      limitedBy: "derived-cap",
+      budgetOutcome: {
+        kind: "budget-exhausted",
+        cause: "runner-deadline",
+        budgetWindow: "runner",
+        limitedBy: "derived-cap",
+        tier: "default",
+        budgetMs: 600_000,
+        seatsDispatched: 3,
+        seatsStopped: 2,
+        changedLines: 420,
+      },
+    };
+    expect(await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop, nowMs: CLAIM_AT })).toBe(true);
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async (identity) => ({ kind: "ready", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+          fetch: async (identity) => ({ kind: "found", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+          complete: async (identity, _id, conclusion) => {
+            expect(conclusion.desired).toBe("failure");
+            expect(conclusion.failureStatus).toBe("cap-stop");
+            expect(conclusion.summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+            return { kind: "completed", remote: remoteFor(identity, { conclusion: "failure", summary: conclusion.summary }) };
+          },
+        }),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("cap-stop");
+    expect(row.observed).toBe("failure");
+  });
+
+  const CAP_STOP: KnownStop = {
+    code: "review.budget.preparation_spent",
+    limitedBy: "derived-cap",
+    budgetOutcome: {
+      kind: "budget-exhausted",
+      cause: "consumer-deadline",
+      budgetWindow: "preparation",
+      limitedBy: "derived-cap",
+      tier: "default",
+      budgetMs: 233_000,
+      seatsDispatched: 0,
+      seatsStopped: 0,
+      changedLines: null,
+    },
+  };
+
+  test("an early attached-Check stop is recovered as cap-stop when the live send is unavailable", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    // The exact post-settlement state: the pair frozen from the OWNED Check row
+    // and the typed stop on the attempt's handoff (the fixed settlement writes both).
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-early-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          // The live create is unavailable, so nothing can be sent this pass.
+          begin: async () => ({ kind: "unavailable", reason: "network" }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("cap-stop");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+  });
+
+  test("deterministic interleaving: a stop committed between the absence read and the fallback freeze wins", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-cas-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+
+    const interleaved = withStopCommittedOnRead(db, attempt.identity.attemptId, CAP_STOP, T0);
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(interleaved, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("cap-stop");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+  });
+
+  test("an ambiguous pair with one valid stop concludes unknown-failure at the boundary", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    // A rival attempt froze the same pair: the evidence is ambiguous, even
+    // though exactly one launch carries a valid typed stop.
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(`${attempt.identity.attemptId}-rival`, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-ambiguous-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("unknown-failure");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+  });
+
+  test("a unique launch with an invalid stop concludes unknown-failure", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-invalid-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    // A stable, fully keyed but INVALID stop: the reader refuses it, and the
+    // fallback must still be able to freeze (it may not block forever).
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET payload_json = json_set(payload_json, '$.knownStop', json('{"code":"review.budget.runner_spent","limitedBy":"derived-cap","budgetOutcome":{}}'))
+          WHERE attempt_id = ?`,
+      )
+      .run(attempt.identity.attemptId);
+
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("unknown-failure");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+  });
+
+  test("a late-claimed Check's preparation stop recovers as cap-stop on an unavailable send", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    // The state the late-claim settlement leaves: the pair frozen from the
+    // Check it claimed and the typed fact on the attempt's handoff.
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-late-claim-stop', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async () => ({ kind: "unavailable", reason: "network" }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("cap-stop");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+  });
+
+  /** Freeze the Check's own pair on one launch row and give it a handoff row. */
+  function seedFrozenPair(db: TestD1, attemptId: string, deliveryKey: string): void {
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES (?, ?, '{}', 'created', ?, ?)`,
+      )
+      .run(deliveryKey, attemptId, CLAIM_AT, CLAIM_AT);
+  }
+
+  test("stable scalar invalid leaves, including a wide integer, reach unknown-failure", async () => {
+    for (const literal of ["42", "true", "9007199254740993"] as const) {
+      const db = seededDb();
+      const { attempt } = await claim(db);
+      seedFrozenPair(db, attempt.identity.attemptId, `delivery-invalid-${literal}`);
+      // A scalar leaf (number, boolean, or a wide integer past the safe range)
+      // is invalid evidence, but it is STABLE: the snapshot carries the JSON
+      // text and type losslessly, so the fallback must still freeze.
+      db.raw
+        .prepare(
+          `UPDATE review_attempt_handoffs
+              SET payload_json = json_set(payload_json, '$.knownStop', json(?))
+            WHERE attempt_id = ?`,
+        )
+        .run(literal, attempt.identity.attemptId);
+
+      const fetchStub = stubFetch();
+      try {
+        const summary = await run(db, {
+          now: () => T0,
+          credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+        });
+        expect({ literal, completed: summary.completed }).toEqual({ literal, completed: 1 });
+      } finally {
+        fetchStub.restore();
+      }
+      const row = await rawRow(db, attempt.identity.attemptId);
+      expect({ literal, status: row.terminal_failure_status }).toEqual({ literal, status: "unknown-failure" });
+      expect({ literal, summary: row.desired_summary }).toEqual({
+        literal,
+        summary: TERMINAL_FAILURE_TEXT["unknown-failure"],
+      });
+    }
+  });
+
+  test("a quoted-object string leaf permits unknown-failure", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-quoted-object");
+    // The leaf is a JSON STRING whose content is the object's text. Its
+    // json_extract form parses into a valid stop, but json_type says `text`,
+    // so it is not typed evidence and the fallback must freeze.
+    const quoted = JSON.stringify(JSON.stringify(CAP_STOP));
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET payload_json = json_set(payload_json, '$.knownStop', json(?))
+          WHERE attempt_id = ?`,
+      )
+      .run(quoted, attempt.identity.attemptId);
+
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("unknown-failure");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+  });
+
+  test("a rival launch freezing the pair mid-read cannot attribute the stop", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-rival-race");
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    // The evidence statement observed ONE launch and a valid stop; the rival
+    // freezes the pair before the answer is handed back. The guard sees the
+    // changed cardinality, so the stop is never attributed.
+    const interleaved = withRivalCommittedOnEvidenceRead(db, `${attempt.identity.attemptId}-rival`);
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(interleaved, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("unknown-failure");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+  });
+
+  test("a failed evidence read with a valid stop leaves the intent unfrozen", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-unreadable-stop");
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    const failing = withFailingReads(db, /AS launches/);
+    const fetchStub = stubFetch();
+    try {
+      await run(failing, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("in_progress");
+    expect(row.terminal_failure_status).toBeNull();
+    expect(row.desired_summary).toBeNull();
+  });
+
+  test("a failed reread after the guard refuses leaves the intent unfrozen", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-reread-failure");
+
+    // The first evidence read answers absence, then commits the stop; the guard
+    // refuses, and the re-read that would resolve it throws.
+    const interleaved = withStopCommittedOnRead(db, attempt.identity.attemptId, CAP_STOP, T0, {
+      failReread: true,
+    });
+    const fetchStub = stubFetch();
+    try {
+      await run(interleaved, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("in_progress");
+    expect(row.terminal_failure_status).toBeNull();
+    expect(row.desired_summary).toBeNull();
   });
 
   test("an expired attempt with NO journal row concludes the approved failure wording", async () => {

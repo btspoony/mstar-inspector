@@ -671,6 +671,7 @@ describe("claim 2 — the mark proves completion, not entry", () => {
       promotionAbandoned: null,
       terminalized: false,
       begin: async () => null,
+      beginForSettlement: async () => null,
       abandon: async () => true,
       terminalize: async () => {
         terminalizeCalls += 1;
@@ -841,6 +842,7 @@ describe("a rejection is not an observation", () => {
         cause: "runner-deadline",
         tier: "default",
         budgetWindow: "runner",
+        limitedBy: "tier-ceiling",
         budgetMs: 600_000,
         seatsDispatched: 1,
         seatsStopped: 1,
@@ -878,6 +880,7 @@ describe("a rejection is not an observation", () => {
         cause: "runner-deadline",
         tier: "default",
         budgetWindow: "runner",
+        limitedBy: "tier-ceiling",
         budgetMs: 600_000,
         seatsDispatched: 1,
         seatsStopped: 1,

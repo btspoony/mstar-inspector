@@ -181,7 +181,7 @@ describe("Check send — the publication lease of check:complete", () => {
     const fake = fakeChecks(identity);
     const adapter = createChecksAdapter({ db, nowMs: () => CLOCK, getOctokit: async () => fake.octokit });
 
-    const result = await adapter.completeCheck({ identity, lease, checkRunId: RUN_ID, conclusion: SUCCESS });
+    const result = await adapter.completeCheck({ identity, lease, checkRunId: RUN_ID, desired: SUCCESS.desired });
 
     expect(result.kind).toBe("unavailable");
     expect(result.kind === "unavailable" && result.reason).toMatch(/publication lease for check:complete is held by another holder/);
@@ -203,7 +203,7 @@ describe("Check send — the publication lease of check:complete", () => {
       },
     });
 
-    const result = await adapter.completeCheck({ identity, lease, checkRunId: RUN_ID, conclusion: SUCCESS });
+    const result = await adapter.completeCheck({ identity, lease, checkRunId: RUN_ID, desired: SUCCESS.desired });
 
     expect(result.kind).toBe("unavailable");
     expect(result.kind === "unavailable" && result.reason).toMatch(
@@ -220,7 +220,7 @@ describe("Check send — the publication lease of check:complete", () => {
     const fake = fakeChecks(identity);
     const adapter = createChecksAdapter({ db, nowMs: () => CLOCK, getOctokit: async () => fake.octokit });
 
-    expect((await adapter.completeCheck({ identity, lease, checkRunId: RUN_ID, conclusion: SUCCESS })).kind).toBe("completed");
+    expect((await adapter.completeCheck({ identity, lease, checkRunId: RUN_ID, desired: SUCCESS.desired })).kind).toBe("completed");
     expect(fake.updates).toHaveLength(1);
 
     const released = await publicationRow(db, attemptId, PUBLICATION_ACTION_CHECK_COMPLETE);

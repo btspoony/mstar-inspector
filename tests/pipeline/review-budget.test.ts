@@ -86,6 +86,7 @@ describe("allocation: one min(), one absolute deadline", () => {
       expect(anchor.requestedBudgetMs).toBe(RUNNER_MAX_BUDGET_MS[level]);
       expect(anchor.effectiveBudgetMs).toBe(RUNNER_MAX_BUDGET_MS[level]);
       expect(anchor.execDeadlineMs).toBe(ROUND_START + RUNNER_MAX_BUDGET_MS[level]);
+      expect(anchor.limitedBy).toBe("tier-ceiling");
       expect(anchor.execDeadlineMs + budget.reserveMs).toBeLessThanOrEqual(budget.roundEndMs);
     }
   });
@@ -96,6 +97,7 @@ describe("allocation: one min(), one absolute deadline", () => {
     expect(anchor.kind).toBe("allocated");
     if (anchor.kind !== "allocated") return;
     expect(anchor.effectiveBudgetMs).toBe(616_000);
+    expect(anchor.limitedBy).toBe("derived-cap");
     expect(anchor.execDeadlineMs).toBe(ROUND_START + 350_000 + 616_000);
     expect(anchor.execDeadlineMs + budget.reserveMs).toBe(budget.roundEndMs);
   });
@@ -107,6 +109,7 @@ describe("allocation: one min(), one absolute deadline", () => {
     expect(anchor.kind).toBe("allocated");
     if (anchor.kind !== "allocated") return;
     expect(anchor.effectiveBudgetMs).toBe(10_000);
+    expect(anchor.limitedBy).toBe("derived-cap");
     expect(anchor.execDeadlineMs).toBe(cutoff);
   });
 

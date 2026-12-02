@@ -18,6 +18,7 @@ import {
 } from "../contracts/idem";
 import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes } from "../review/schema";
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
+import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import { REVIEW_SEATS } from "../../packages/shared/src/runtime";
@@ -46,15 +47,13 @@ import {
   CHECK_BACKOFF_MS,
   CHECK_LEASE_MS,
   attemptKey,
-  claimCheckRecovery,
   deferCheckRecovery,
-  getCheckAttempt,
   readCheckIdentity,
+  readLatestCheckForKey,
   readOpenCheckIdentityForKey,
   linkCheckPublication,
   recordTerminalizeOutcome,
-  releaseCheckClaim,
-  setCheckDesired,
+  type LatestCheckForKey,
 } from "../store/review-checks";
 import {
   beginAttemptSettlement,
@@ -64,6 +63,7 @@ import {
   readRecheckAttribution,
   markRefusalPending,
   recordAttemptObservation,
+  recordKnownStop,
   recordReviewedHead,
   attemptFailureStoryExists,
   recordRecheckAttribution,
@@ -75,6 +75,7 @@ import {
   settlementStatementIfDischarged,
   successorIntentOf,
   type SettlementEffect,
+  type KnownStop,
 } from "../store/review-route-store";
 import {
   applyPublishedLifecycle,
@@ -202,7 +203,6 @@ import {
 import { createTargetsStore } from "../dashboard/targets-store";
 import {
   getRecheckAssignmentMaxBytes,
-  getReconcileSettings,
   getReviewSeatSettings,
   type SeatSettingsRead,
 } from "../dashboard/runtime-config-store";
@@ -210,7 +210,6 @@ import { type CustomProviderConsumerConfig } from "../dashboard/app-config-store
 import {
   CHECK_SUMMARIES,
   createCheckBeginLatch,
-  decideConclusion,
   type CheckBeginLatch,
   type CheckPromotion,
   type CheckTerminalOutcome,
@@ -547,6 +546,18 @@ export type CheckLifecycleHooks = {
     rerunCheckRunId?: number;
     executionDeadlineMs: number;
     latch?: CheckBeginLatch;
+    botId?: string;
+    noTerminal?: boolean;
+  }): Promise<CheckHandle | null>;
+  beginForSettlement?(input: {
+    scope: Scope;
+    githubAppId: number;
+    headSha: string;
+    triggeredBy: string;
+    action: string;
+    rerunCheckRunId?: number;
+    owned?: { attemptId: string; lease: Lease };
+    attachDeliveryId?: string;
     botId?: string;
   }): Promise<CheckHandle | null>;
   markInProgress?(input: {
@@ -1868,7 +1879,22 @@ export type CheckSettlement = {
     githubAppId: number,
     headSha: string,
     expect?: AttemptIdentity,
+    options?: {
+      /**
+       * The late settlement's exclusive claim: the mint's own predicate refuses
+       * a TERMINAL generation, so a terminalization racing the read cannot be
+       * overwritten. Ordinary claims keep the rerun behavior.
+       */
+      noTerminal?: boolean;
+    },
   ): Promise<CheckHandle | null>;
+  /**
+   * Take the settlement lease a spent execution window leaves behind: this
+   * attempt's own claim (its lease IS the frozen deadline) or, before any
+   * claim, the row this delivery attached. `null` when the deadline is still
+   * open or nothing settlement-shaped is available.
+   */
+  beginForSettlement(scope: Scope, githubAppId: number, headSha: string): Promise<CheckHandle | null>;
   abandon(
     handle: CheckHandle,
     reason: string,
@@ -1963,6 +1989,7 @@ export type PreparedAttempt = {
   runnerDeadlineMs: number;
   runnerRequestedMs: number;
   runnerEffectiveMs: number;
+  runnerLimitedBy: LimitedBy;
   budget: {
     requested_ms: number;
     effective_ms: number;
@@ -2243,15 +2270,16 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     githubAppId: number,
     headSha: string,
     expect?: AttemptIdentity,
+    options?: { noTerminal?: boolean },
   ): Promise<CheckHandle | null> => {
     if (deps.checks === undefined) return null;
     settlement.promotionAbandoned = null;
     const beginLatch = createCheckBeginLatch();
     let handle: CheckHandle | null;
     try {
-      const claimNowMs = Date.now();
-      const claimDeadlineMs =
-        expect === undefined && deadlineMs <= claimNowMs ? claimNowMs + CHECK_LEASE_MS : deadlineMs;
+      // The deadline is admission's frozen instant; a spent one claims nothing
+      // rather than minting a fresh settlement window over it.
+      if (expect === undefined && deadlineMs <= Date.now()) return null;
       handle = await withHookTimeout(
         deps.checks.begin({
           scope,
@@ -2260,10 +2288,11 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
-          executionDeadlineMs: claimDeadlineMs,
+          executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
           ...(expect === undefined ? {} : { expect }),
+          ...(options?.noTerminal === true ? { noTerminal: true } : {}),
         }),
         null,
         CHECK_HOOK_TIMEOUT_MS,
@@ -2285,6 +2314,40 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     }
     return handle;
   };
+  const beginForSettlementCheck = async (
+    scope: Scope,
+    githubAppId: number,
+    headSha: string,
+  ): Promise<CheckHandle | null> => {
+    const hook = deps.checks?.beginForSettlement;
+    // An open execution window still owns its claim; the settlement claim is
+    // for the instant the attempt's frozen deadline has already spent.
+    if (hook === undefined || deadlineMs > Date.now()) return null;
+    const owned = settlement.handle;
+    try {
+      const handle = await withHookTimeout(
+        hook({
+          scope,
+          githubAppId,
+          headSha,
+          triggeredBy: payload.triggered_by,
+          action: payload.action,
+          rerunCheckRunId: payload.rerun_check_run_id,
+          ...(owned === null ? {} : { owned: { attemptId: owned.attemptId, lease: owned.lease } }),
+          ...(payload.attachDeliveryId === undefined ? {} : { attachDeliveryId: payload.attachDeliveryId }),
+          botId: payload.botRef.botId,
+        }),
+        null,
+        CHECK_HOOK_TIMEOUT_MS,
+      );
+      if (handle !== null) settlement.handle = handle;
+      return handle;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(roundLog(), `check settlement claim failed (isolated): ${detail}`);
+      return null;
+    }
+  };
   const settlement: CheckSettlement = {
     handle: null,
     claimAttempted: false,
@@ -2292,6 +2355,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     promotionAbandoned: null,
     terminalized: false,
     begin: beginCheck,
+    beginForSettlement: beginForSettlementCheck,
     abandon: abandonCheck,
     terminalize: terminalizeCheck,
   };
@@ -2331,48 +2395,33 @@ function maybeSettlement(deps: ProcessDeps, attemptId: string): CheckSettlement 
   return deps.checkSettlements.get(attemptId);
 }
 
-async function freezeKnownStop(
+/**
+ * Ensure the stop fact will be readable through THIS attempt's exact Check:
+ * recovery joins the Check row to the launch on the frozen
+ * `(attempt_key, generation)` pair, while the fact itself is keyed by attempt
+ * id. When settlement owns a Check, its own row identity is the exact
+ * association (never a head SHA or "the latest generation") and it is frozen
+ * with the same CAS every other writer uses, so a losing writer can never
+ * overwrite another call's pair. Without an owned Check, an already frozen pair
+ * is the only association there is. `false` means the fact must not be relied
+ * on: writing it would attribute the stop to a Check this attempt does not own.
+ */
+async function establishStopAssociation(
   deps: ProcessDeps,
-  payload: ReviewJobPayload,
   attemptId: string,
-  budgetExhaustion: BudgetExhaustedOutcome,
-): Promise<void> {
-  const now = Date.now();
-  const line = { ...payloadIdentityFields(payload), attempt_id: attemptId };
-  try {
-    const attempt = await getCheckAttempt(deps.env.DB, attemptId);
-    if (attempt === null || attempt.desired !== "in_progress") return;
-    const settings = await getReconcileSettings(deps.env.DB);
-    if (settings.issue) {
-      deps.log.warn(
-        line,
-        `check stop settings unavailable — using defaults: ${JSON.stringify(settings.issue)}`,
-      );
-    }
-    const lease = await claimCheckRecovery(deps.env.DB, attemptId, `stop:${crypto.randomUUID()}`, now, settings.values.checkMaxAttempts);
-    if (lease === null) return;
-    const frozen = await setCheckDesired(
-      deps.env.DB,
-      attemptId,
-      lease,
-      decideConclusion({ proof: null, outcome: "budget-exhausted", gate: null, review: null, budgetExhaustion, executor: null }),
-      null,
-      now,
-    );
-    await releaseCheckClaim(deps.env.DB, attemptId, lease, Date.now());
-    deps.log.info(
-      { ...line, budget_outcome: budgetExhaustion },
-      frozen
-        ? "check attempt frozen with the stop's own category — the reconciler delivers it"
-        : "check attempt not frozen under the recovery lease — the reconciler concludes it",
-    );
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(
-      line,
-      `check stop category not recorded (the stop's durable record stands): ${detail}`,
-    );
+  check: CheckSettlement | undefined,
+): Promise<boolean> {
+  const owned = check?.handle ?? null;
+  if (owned === null) return (await readAttemptIdentity(deps.env.DB, attemptId)) !== null;
+  const identity = await readCheckIdentity(deps.env.DB, owned.attemptId);
+  if (identity === null) return false;
+  const frozen = await readAttemptIdentity(deps.env.DB, attemptId);
+  if (frozen !== null) {
+    return frozen.key === identity.key && frozen.generation === identity.generation;
   }
+  if (await freezeAttemptIdentity(deps.env.DB, attemptId, identity)) return true;
+  const winner = await readAttemptIdentity(deps.env.DB, attemptId);
+  return winner !== null && winner.key === identity.key && winner.generation === identity.generation;
 }
 
 async function settlementFor(
@@ -2687,6 +2736,8 @@ export type PhaseFailureContext = {
   runnerReturned: boolean;
   tier: ReviewLevel;
   budgetMs: number;
+  /** The anchor verdict: which limit set the runner window (defaults to the derived cap). */
+  limitedBy?: LimitedBy;
   changedLines: number | null;
   sendAttemptPublicationId: string | null;
   rateLimited?: "primary" | "secondary" | null;
@@ -2794,6 +2845,7 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
         cause: "consumer-deadline",
         tier: ctx.tier,
         budgetWindow: err.window,
+        limitedBy: err.window === "preparation" ? "derived-cap" : (ctx.limitedBy ?? "derived-cap"),
         budgetMs: ctx.budgetMs,
         seatsDispatched: 0,
         seatsStopped: 0,
@@ -3670,6 +3722,7 @@ async function preparePhase(
       runnerDeadlineMs: anchor.execDeadlineMs,
       runnerRequestedMs: anchor.requestedBudgetMs,
       runnerEffectiveMs: anchor.effectiveBudgetMs,
+      runnerLimitedBy: anchor.limitedBy,
       budget: {
         requested_ms: anchor.requestedBudgetMs,
         effective_ms: anchor.effectiveBudgetMs,
@@ -3815,6 +3868,7 @@ export async function reviewAttempt(
         requestedBudgetMs: prepared.runnerRequestedMs,
         effectiveBudgetMs: prepared.runnerEffectiveMs,
         execDeadlineMs: prepared.runnerDeadlineMs,
+        limitedBy: prepared.runnerLimitedBy,
       },
       observedChangedLines: prepared.observedChangedLines,
       seats: prepared.seatSelection?.seats,
@@ -3833,6 +3887,7 @@ export async function reviewAttempt(
         ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
         tier: ref.level,
         budgetMs: prepared.runnerEffectiveMs,
+        limitedBy: prepared.runnerLimitedBy,
         changedLines: prepared.observedChangedLines,
         sendAttemptPublicationId: null,
       },
@@ -3881,6 +3936,7 @@ export async function collectAttempt(
         ...(progress.lastStage === undefined ? {} : { lastStage: progress.lastStage }),
         tier: ref.level,
         budgetMs: prepared.runnerEffectiveMs,
+        limitedBy: prepared.runnerLimitedBy,
         changedLines: prepared.observedChangedLines,
         sendAttemptPublicationId: null,
       },
@@ -5076,18 +5132,79 @@ export async function settleAttemptFailure(
     return { kind: "unknown" };
   }
   let durableOutcome = false;
+  /**
+   * Give this invocation the Check authority its conclusion needs. A claim made
+   * inside the attempt's frozen deadline holds a lease capped AT that instant,
+   * so past it every fenced write is refused: the settlement exchange (or, when
+   * nothing was claimed yet, the row this delivery attached) is what lets the
+   * Check carry this attempt's own category instead of waiting for a generic
+   * close. Applies to every failure class that owes a conclusion, not to the
+   * budget stop alone.
+   */
+  const claimCheckForConclusion = async (): Promise<void> => {
+    if (deps.checks === undefined || check === undefined || lifecycleScope === undefined || headSha === null) {
+      return;
+    }
+    if (check.handle === null && !check.claimAttempted) {
+      // Minting over a TERMINAL generation of this attempt key would publish a
+      // SECOND, user-visible Check for work that is already concluded. The
+      // refusal is ATOMIC in the claim INSERT (`noTerminal`), so a
+      // terminalization racing this read cannot be overwritten; the read below
+      // is only the cheap early exit that skips a doomed mint. A terminal row
+      // this invocation minted comes with a handle, so the branch cannot see
+      // one.
+      const key = checkKeyOf(payload, headSha);
+      if (key !== null) {
+        let latest: LatestCheckForKey | null;
+        try {
+          latest = await readLatestCheckForKey(deps.env.DB, key);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(
+            { ...(fields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
+            `check generation read failed (nothing is claimed over an unknown terminal state): ${detail}`,
+          );
+          return;
+        }
+        if (latest !== null && latest.terminalMs !== null) return;
+      }
+      check.claimAttempted = true;
+      await check.begin(lifecycleScope, githubAppId, headSha, undefined, { noTerminal: true });
+    }
+    if (check.handle === null || check.handle.lease.untilMs <= Date.now()) {
+      await check.beginForSettlement(lifecycleScope, githubAppId, headSha);
+    }
+  };
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
-    if (
-      deps.checks !== undefined &&
-      check !== undefined &&
-      check.handle === null &&
-      !check.claimAttempted &&
-      lifecycleScope !== undefined &&
-      headSha !== null
-    ) {
-      check.claimAttempted = true;
-      await check.begin(lifecycleScope, githubAppId, headSha);
+    // A preparation stop can land after its own claim's lease died (or before
+    // any claim at all). The Check authority comes FIRST, so the typed fact
+    // below has an exact Check to be read through; then freeze that Check's own
+    // pair and persist the fact BEFORE the live terminalization.
+    await claimCheckForConclusion();
+    // The typed stop is persisted before the failure row and the Check's live
+    // conclusion: recovery reads it through the frozen pair, so a failed write
+    // must stop this settlement at that point. Only "already recorded" / "no
+    // row" continues (false); no exact association means the fact is not
+    // attributable and is not written.
+    if (await establishStopAssociation(deps, attemptId, check)) {
+      const recorded = await recordKnownStop(deps.env.DB, {
+        attemptId,
+        // `failure.class === "budget"` fixes the code to one of this pair.
+        stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
+        nowMs: Date.now(),
+      });
+      if (!recorded) {
+        deps.log.warn(
+          { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+          "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
+        );
+      }
+    } else {
+      deps.log.warn(
+        { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+        "known stop not recorded: this attempt owns no Check row and has no frozen Check pair to attribute it to",
+      );
     }
     const budgetDetail = `budget-exhausted: ${JSON.stringify(budgetOutcome)} — ${detail}`;
     deps.log.error(
@@ -5153,8 +5270,6 @@ export async function settleAttemptFailure(
     }
     if (paidStateObserved) await releaseLaunch();
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
-    const checkAttemptId = check?.handle?.attemptId;
-    if (checkAttemptId !== undefined) await freezeKnownStop(deps, payload, checkAttemptId, budgetOutcome);
     await markSettled(["failure-row"]);
     return { kind: "budget-exhausted", outcome: budgetOutcome };
   }
@@ -5262,6 +5377,7 @@ export async function settleAttemptFailure(
           attemptId,
         })
       : undefined;
+  await claimCheckForConclusion();
   if (sendAttempt !== null) {
     await check?.terminalize(sendAttempt.publicationId, "publication-unknown", undefined, undefined, failureDetail);
   } else {

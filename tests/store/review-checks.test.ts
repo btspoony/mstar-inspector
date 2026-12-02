@@ -520,6 +520,47 @@ describe("fenced mutations (spec §7.9)", () => {
     expect(after?.checkRunId).toBe(4242);
   });
 
+  test("a settlement claim refuses a terminal row in its own mint predicate", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db);
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    await setCheckDesired(db, id, lease, FAILURE, null, T0);
+    expect(
+      await recordCheckObservation(db, id, lease, remoteFor(attempt, { summary: FAILURE.summary }, "failure"), T0),
+    ).toBe(true);
+
+    const refused = await claimAttempt(
+      db,
+      claimInput({ holder: "settlement:late", nowMs: T0 + 1_000, noTerminal: true }),
+    );
+    expect(refused.kind).toBe("terminal");
+    const rows = db.raw
+      .query("SELECT generation, terminal_ms FROM review_checks ORDER BY generation")
+      .all() as Array<{ generation: number; terminal_ms: number | null }>;
+    expect(rows.map((row) => row.generation)).toEqual([1]);
+    expect(rows[0]!.terminal_ms).not.toBeNull();
+  });
+
+  test("an ordinary claim still supersedes a terminal row (rerun behavior is unchanged)", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db);
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    await setCheckDesired(db, id, lease, FAILURE, null, T0);
+    expect(
+      await recordCheckObservation(db, id, lease, remoteFor(attempt, { summary: FAILURE.summary }, "failure"), T0),
+    ).toBe(true);
+
+    const rerun = await claimAttempt(db, claimInput({ holder: "run-b", nowMs: T0 + 1_000 }));
+    expect(rerun.kind).toBe("claimed");
+    expect(attemptOfClaim(rerun).identity.generation).toBe(2);
+    const rows = db.raw.query("SELECT generation FROM review_checks ORDER BY generation").all() as Array<{
+      generation: number;
+    }>;
+    expect(rows.map((row) => row.generation)).toEqual([1, 2]);
+  });
+
   test("an attached remote id is never replaced, and re-attaching the same id is idempotent", async () => {
     const db = seededDb();
     const { attempt, lease } = await claim(db);
@@ -1074,7 +1115,6 @@ describe("the settlement claim follows the delivery identity (spec §7.9)", () =
       action: "review",
       attachDeliveryId,
       holder: "skip:settler",
-      executionDeadlineMs: T0 + CHECK_LEASE_MS,
       nowMs: T0,
     });
 
@@ -1091,6 +1131,40 @@ describe("the settlement claim follows the delivery identity (spec §7.9)", () =
     expect(taken).not.toBeNull();
     expect(taken!.lease.holder).toBe("skip:settler");
     expect(taken!.lease.epoch).toBe(2);
+  });
+
+  test("the settlement claim takes this delivery's attached row after its window closed and leaves the frozen instant untouched", async () => {
+    const db = seededDb();
+    const closed = T0 - 3_600_000;
+    const { attempt, lease } = await claim(db, {
+      holder: "delivery:mine",
+      attachDeliveryId: "mine",
+      executionDeadlineMs: T0 + CHECK_ATTACH_WINDOW_MS,
+    });
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    db.raw.prepare("UPDATE review_checks SET execution_deadline_ms = ? WHERE id = ?").run(closed, id);
+
+    const taken = await settleAs(db, "mine");
+    expect(taken).not.toBeNull();
+    expect(taken!.lease.untilMs).toBe(T0 + CHECK_LEASE_MS);
+    const frozen = (await db
+      .prepare("SELECT execution_deadline_ms FROM review_checks WHERE id = ?")
+      .bind(id)
+      .first()) as { execution_deadline_ms: number };
+    expect(frozen.execution_deadline_ms).toBe(closed);
+
+    const sibling = seededDb();
+    const other = await claim(sibling, {
+      holder: "delivery:other",
+      attachDeliveryId: "other",
+      executionDeadlineMs: T0 + CHECK_ATTACH_WINDOW_MS,
+    });
+    await attachRun(sibling, other.attempt.identity.attemptId, other.lease);
+    sibling.raw
+      .prepare("UPDATE review_checks SET execution_deadline_ms = ? WHERE id = ?")
+      .run(closed, other.attempt.identity.attemptId);
+    expect(await settleAs(sibling, "mine")).toBeNull();
   });
 
   test("ANOTHER delivery's holder is never taken, fresh or stale", async () => {

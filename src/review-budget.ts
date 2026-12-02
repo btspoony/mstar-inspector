@@ -5,6 +5,7 @@ import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine";
 import { getReviewAttemptCap, type DegradedReason } from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
+import type { LimitedBy } from "../packages/shared/src/budget-exhausted-wire";
 
 /**
  * The one warn a degraded cap read owes. Its fields are this module's payload,
@@ -205,6 +206,7 @@ export type RunnerBudgetAnchor = {
   requestedBudgetMs: number;
   effectiveBudgetMs: number;
   execDeadlineMs: number;
+  limitedBy: LimitedBy;
 };
 
 /** A spent cutoff: the exhausted window, never a fabricated positive timeout. */
@@ -423,5 +425,6 @@ export function anchorRunnerBudget(
     requestedBudgetMs,
     effectiveBudgetMs,
     execDeadlineMs: anchorMs + effectiveBudgetMs,
+    limitedBy: effectiveBudgetMs < requestedBudgetMs ? "derived-cap" : "tier-ceiling",
   };
 }

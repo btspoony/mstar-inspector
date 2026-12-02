@@ -155,9 +155,16 @@ A wall-clock stop is a terminal execution outcome, **outside** the review verdic
 | `kind` | `"budget-exhausted"` |
 | `cause` | `runner-deadline` \| `consumer-deadline` \| `sandbox-kill` |
 | `budgetWindow` | `runner` \| `preparation` |
+| `limitedBy` | `tier-ceiling` \| `derived-cap` — decided by the one `min()` in `anchorRunnerBudget`; selects the Check category |
 | `tier`, `budgetMs` | Always present, from this attempt's derivation |
 | `seatsDispatched`, `seatsStopped` | Required keys, nullable; only actual primary review seats and deadline stops are counted |
 | `changedLines` | Required key, nullable; from the round's textual numstat, never the allocator's work units |
+
+A runner stop's Check category is a pure map from `limitedBy`: a `derived-cap` runner stop is a
+`cap-stop` (the platform's maximum review duration), a `tier-ceiling` runner stop a `budget-stop`
+(the tier's own ceiling). The outcome travels as one lease-free stop fact on the attempt's handoff
+row before any Check write, so the live lane and the reconciler derive the same category from the
+same record.
 
 The runner reports, the Worker publishes:
 
