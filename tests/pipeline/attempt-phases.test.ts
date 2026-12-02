@@ -41,6 +41,7 @@ import {
   deliveryKeyOf,
   listIncompleteSettlements,
   readAttemptHandoff,
+  readKnownStopForCheck,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
 import { CHECK_NAME, attachCheckRunId, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
@@ -3765,6 +3766,20 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const ref = makeRef(makePayload());
     const began: string[] = [];
     const concluded: string[] = [];
+    // An exact association must exist for the write to be attempted at all: the
+    // owned Check's own row supplies it once the launch row is claimed unfrozen.
+    const claimed = await claimAttempt(db as never, {
+      scope: SCOPE,
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: `consumer:${ATTEMPT_ID}`,
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 600_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`seed failed: ${claimed.kind}`);
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
     deps.checks = {
       begin: async () => {
         began.push("begin");
@@ -3774,12 +3789,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         concluded.push(input.outcome);
       },
     };
-    // The Check this attempt would have opened; `begin` is the FIRST Check write
-    // the budget branch can make, so "never called" is the proof the fact write
-    // came first and its failure propagated.
     deps.checkSettlements.set(ATTEMPT_ID, {
-      handle: null,
-      claimAttempted: false,
+      handle: { ...HANDLE, attemptId: claimed.attempt.identity.attemptId },
+      claimAttempted: true,
       promotionAbandoned: null,
       terminalized: false,
       begin: async () => {
@@ -3787,7 +3799,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         return HANDLE;
       },
       abandon: async () => false,
-      terminalize: async () => {},
+      terminalize: async () => {
+        concluded.push("terminalize");
+      },
     } as never);
 
     const real = deps.env.DB as {
@@ -3843,6 +3857,88 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     expect(began).toHaveLength(0);
     expect(concluded).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(0);
+  });
+
+  test("an early attached-Check preparation stop freezes the exact pair and becomes readable", async () => {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    const ref = makeRef(payload);
+    // The webhook-time claim: this attempt owns the Check BEFORE its checkout
+    // proved a head, so the launch row carries no frozen pair yet.
+    const claimed = await claimAttempt(db as never, {
+      scope: SCOPE,
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: `consumer:${ATTEMPT_ID}`,
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 600_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`seed failed: ${claimed.kind}`);
+    const row = db.raw
+      .prepare("SELECT id, attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(claimed.attempt.identity.attemptId) as { id: string; attempt_key: string; generation: number };
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null)).toBe("claimed");
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: ref.roundStartedAt,
+      enqueuedMs: 0,
+      deadlineMs: Date.now() + 900_000,
+    });
+    deps.checks = { begin: async () => null, terminalize: async () => {} };
+    deps.checkSettlements.set(ATTEMPT_ID, {
+      handle: { ...HANDLE, attemptId: row.id },
+      claimAttempted: true,
+      promotionAbandoned: null,
+      terminalized: false,
+      begin: async () => null,
+      abandon: async () => false,
+      terminalize: async () => {},
+    } as never);
+
+    const settlement = await settleAttemptFailure(
+      deps,
+      ref,
+      {
+        class: "budget",
+        phase: "prepare",
+        stage: "sandbox",
+        headSha: null,
+        runnerReturned: false,
+        message: "round budget spent during preparation",
+        window: "preparation",
+        outcome: {
+          kind: "budget-exhausted",
+          cause: "consumer-deadline",
+          budgetWindow: "preparation",
+          limitedBy: "derived-cap",
+          tier: "default",
+          budgetMs: 233_000,
+          seatsDispatched: 0,
+          seatsStopped: 0,
+          changedLines: null,
+        },
+        sendAttemptPublicationId: null,
+      },
+      null,
+    );
+    expect(settlement).toMatchObject({ kind: "budget-exhausted" });
+
+    // The pair is the OWNED CHECK's own identity — never the head or a latest row.
+    const frozen = db.raw
+      .prepare("SELECT attempt_key, attempt_generation FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { attempt_key: string; attempt_generation: number };
+    expect(frozen).toEqual({ attempt_key: row.attempt_key, attempt_generation: row.generation });
+
+    // Recovery's own read (the frozen pair join) now sees the one typed fact.
+    const stop = await readKnownStopForCheck(db as never, row.id);
+    expect(stop?.code).toBe("review.budget.preparation_spent");
+    expect(stop?.limitedBy).toBe("derived-cap");
+    expect(stop?.budgetOutcome.budgetWindow).toBe("preparation");
   });
 
   test("an unclassified ordinary failure reports its phase, class and bounded message, never the bare sentence", async () => {

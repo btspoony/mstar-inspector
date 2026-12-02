@@ -2329,6 +2329,35 @@ function maybeSettlement(deps: ProcessDeps, attemptId: string): CheckSettlement 
   return deps.checkSettlements.get(attemptId);
 }
 
+/**
+ * Ensure the stop fact will be readable through THIS attempt's exact Check:
+ * recovery joins the Check row to the launch on the frozen
+ * `(attempt_key, generation)` pair, while the fact itself is keyed by attempt
+ * id. When settlement owns a Check, its own row identity is the exact
+ * association (never a head SHA or "the latest generation") and it is frozen
+ * with the same CAS every other writer uses, so a losing writer can never
+ * overwrite another call's pair. Without an owned Check, an already frozen pair
+ * is the only association there is. `false` means the fact must not be relied
+ * on: writing it would attribute the stop to a Check this attempt does not own.
+ */
+async function establishStopAssociation(
+  deps: ProcessDeps,
+  attemptId: string,
+  check: CheckSettlement | undefined,
+): Promise<boolean> {
+  const owned = check?.handle ?? null;
+  if (owned === null) return (await readAttemptIdentity(deps.env.DB, attemptId)) !== null;
+  const identity = await readCheckIdentity(deps.env.DB, owned.attemptId);
+  if (identity === null) return false;
+  const frozen = await readAttemptIdentity(deps.env.DB, attemptId);
+  if (frozen !== null) {
+    return frozen.key === identity.key && frozen.generation === identity.generation;
+  }
+  if (await freezeAttemptIdentity(deps.env.DB, attemptId, identity)) return true;
+  const winner = await readAttemptIdentity(deps.env.DB, attemptId);
+  return winner !== null && winner.key === identity.key && winner.generation === identity.generation;
+}
+
 async function settlementFor(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -5042,16 +5071,23 @@ export async function settleAttemptFailure(
     // The typed stop is persisted FIRST: the Check's reconcile reads it through
     // the frozen pair, so a failed write must stop this settlement BEFORE any
     // Check write. Only "already recorded" / "no row" continues (false).
-    const recorded = await recordKnownStop(deps.env.DB, {
-      attemptId,
-      // `failure.class === "budget"` fixes the code to one of this pair.
-      stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
-      nowMs: Date.now(),
-    });
-    if (!recorded) {
+    if (await establishStopAssociation(deps, attemptId, check)) {
+      const recorded = await recordKnownStop(deps.env.DB, {
+        attemptId,
+        // `failure.class === "budget"` fixes the code to one of this pair.
+        stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
+        nowMs: Date.now(),
+      });
+      if (!recorded) {
+        deps.log.warn(
+          { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
+          "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
+        );
+      }
+    } else {
       deps.log.warn(
         { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
-        "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
+        "known stop not recorded: this attempt owns no Check row and has no frozen Check pair to attribute it to",
       );
     }
     if (

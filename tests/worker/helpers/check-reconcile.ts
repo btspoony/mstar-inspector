@@ -19,6 +19,7 @@ import {
   type CheckReconcileDeps,
   type CheckTransport,
 } from "../../../src/worker/check-reconcile";
+import { recordKnownStop, type KnownStop } from "../../../src/store/review-route-store";
 import type { ChecksAdapter } from "../../../src/pipeline/checks";
 import type { ScheduledEnv } from "../../../src/worker/env";
 import { syncSplitPair, createMigratedTestD1, type TestD1, syncReviewBotColumn } from "../../store/helpers";
@@ -542,6 +543,42 @@ export function withFailingReads(db: TestD1, matcher: RegExp): TestD1 {
     prepare(sql: string) {
       if (matcher.test(sql)) throw new Error("d1 read failed");
       return db.prepare(sql);
+    },
+    batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    raw: db.raw,
+  } as TestD1;
+}
+
+/**
+ * Deterministic interleaving for the no-stop fallback: the FIRST stop-fact
+ * SELECT computes its answer (the absence), then commits `stop` before handing
+ * that answer back. The recovery pass therefore decides from the absent fact
+ * and races a committed one only at its intent freeze — exactly the order the
+ * storage guard must survive. Every later read sees the real row.
+ */
+export function withStopCommittedOnRead(db: TestD1, attemptId: string, stop: KnownStop, nowMs: number): TestD1 {
+  let armed = true;
+  return {
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      if (!armed || !sql.startsWith("SELECT json_extract(h.payload_json")) return statement;
+      return {
+        bind: (...values: unknown[]) => {
+          const bound = statement.bind(...values);
+          return {
+            first: async () => {
+              const answer = await bound.first();
+              if (armed) {
+                armed = false;
+                await recordKnownStop(db, { attemptId, stop, nowMs });
+              }
+              return answer;
+            },
+            all: () => bound.all(),
+            run: () => bound.run(),
+          };
+        },
+      };
     },
     batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
     raw: db.raw,

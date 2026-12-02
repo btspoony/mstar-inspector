@@ -1341,6 +1341,48 @@ export async function setCheckDesired(
   publicationId: string | null,
   nowMs: CheckClock,
 ): Promise<boolean> {
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs);
+}
+
+/** The absence of any exact stop fact for this Check row's frozen pair. */
+const NO_KNOWN_STOP_GUARD = `NOT EXISTS (
+  SELECT 1
+    FROM review_launches l
+    JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+   WHERE l.attempt_key = review_checks.attempt_key
+     AND l.attempt_generation = review_checks.generation
+     AND json_extract(h.payload_json, '$.knownStop') IS NOT NULL
+)`;
+
+/**
+ * The no-stop fallback's atomic write: the same intent as `setCheckDesired`,
+ * guarded at the STORAGE boundary by "no exact stop fact exists for this
+ * Check's frozen pair". A caller that decided from the ABSENCE of the fact must
+ * not freeze a generic conclusion over a stop the settlement commits between
+ * its read and this write: the guard lives in the UPDATE, so the exact typed
+ * fact wins regardless of interleaving. `false` means the guard (or the lease
+ * fence) refused; the caller re-evaluates under its existing lease.
+ */
+export async function setCheckDesiredIfNoKnownStop(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  conclusion: CheckConclusion,
+  publicationId: string | null,
+  nowMs: CheckClock,
+): Promise<boolean> {
+  return writeCheckDesired(db, id, lease, conclusion, publicationId, nowMs, NO_KNOWN_STOP_GUARD);
+}
+
+async function writeCheckDesired(
+  db: D1Like,
+  id: string,
+  lease: Lease,
+  conclusion: CheckConclusion,
+  publicationId: string | null,
+  nowMs: CheckClock,
+  guard?: string,
+): Promise<boolean> {
   const current = await getCheckOwnership(db, id, lease, nowMs);
   if (current === null) return false;
   const was = current.desired;
@@ -1363,6 +1405,7 @@ export async function setCheckDesired(
               recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
       [publicationId],
       nowMs,
+      guard,
     );
   }
   const title = frozenTitle(conclusion.title);
@@ -1377,6 +1420,7 @@ export async function setCheckDesired(
             recovery_state = 'pending', next_attempt_ms = NULL, last_error = NULL`,
     [conclusion.desired, title, summary, conclusion.failureStatus ?? null, publicationId, conclusion.desired, summary],
     nowMs,
+    guard,
   );
 }
 

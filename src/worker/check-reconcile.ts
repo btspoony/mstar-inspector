@@ -31,6 +31,7 @@ import {
   replaceCheckCorrection,
   reopenTerminalCorrection,
   setCheckDesired,
+  setCheckDesiredIfNoKnownStop,
   suspendCheckForPause,
   suspendCheckRecovery,
 } from "../store/review-checks";
@@ -669,11 +670,11 @@ async function reconcileCheckAttempt(
   // answers `null` for it — the documented omission — so the sentence stays out
   // instead of printing "unknown".
   const executor = await readCheckExecutor(db, scope, owned.executorBotId);
-  const stop =
+  let stop =
     owned.desired === "in_progress" && proof === null
       ? await readStopFact(db, attemptId, log)
       : null;
-  const conclusion = terminalConclusion(owned, proof, gate, review, executor, stop);
+  let conclusion = terminalConclusion(owned, proof, gate, review, executor, stop);
   let authorizedReplacement = false;
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
@@ -714,7 +715,29 @@ async function reconcileCheckAttempt(
     );
   }
 
-  const intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, proof?.publicationId ?? null, now());
+  const intentPublicationId = proof?.publicationId ?? null;
+  let intentFrozen =
+    proof === null && owned.desired === "in_progress" && stop === null
+      ? await setCheckDesiredIfNoKnownStop(db, attemptId, lease, conclusion, intentPublicationId, now())
+      : await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now());
+  if (!intentFrozen && proof === null && owned.desired === "in_progress" && stop === null) {
+    // The storage boundary refused the no-stop fallback: an exact stop may have
+    // been committed between the absence read and this write. Re-evaluate under
+    // the SAME recovery lease; the typed fact wins when it exists.
+    const late = await readStopFact(db, attemptId, log);
+    if (late !== null) {
+      stop = late;
+      conclusion = terminalConclusion(owned, proof, gate, review, executor, late);
+      intentFrozen = await setCheckDesired(
+        db,
+        attemptId,
+        lease,
+        conclusion,
+        intentPublicationId,
+        now(),
+      );
+    }
+  }
   const intent = await getCheckOwnership(db, attemptId, lease, now());
   if (intent === null) return;
   if (intent.desired === "in_progress") {
