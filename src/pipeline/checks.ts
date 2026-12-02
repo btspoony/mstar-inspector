@@ -14,6 +14,7 @@ import {
   readInheritedReview,
   readPublicationProof,
   readPublishedReview,
+  reclaimExpiredCheckForSettlement,
   recordCheckObservation,
   releaseAttachedCheck,
   releaseCheckClaim,
@@ -1453,6 +1454,31 @@ export type CheckLifecycle = {
     expect?: { key: string; generation: number };
     latch?: CheckBeginLatch;
     botId?: string;
+    /**
+     * Refuse to mint over a TERMINAL generation of this attempt key (the late
+     * settlement's exclusive claim). Enforced in the claim INSERT itself; every
+     * other caller keeps the ordinary rerun behavior.
+     */
+    noTerminal?: boolean;
+  }): Promise<CheckLifecycleHandle | null>;
+  /**
+   * The post-deadline claim (spec §7.9): the execution lease is capped at the
+   * attempt's frozen deadline, so after that instant the settlement exchanges
+   * its OWN spent claim for the settlement lease — or, when the stop came
+   * before any claim, takes the row this delivery attached. Never assigns
+   * `execution_deadline_ms`; `null` means no settlement authority was available
+   * and the row stays with the recovery lane.
+   */
+  beginForSettlement(input: {
+    scope: Scope;
+    githubAppId: number;
+    headSha: string;
+    triggeredBy: string;
+    action: string;
+    rerunCheckRunId?: number;
+    owned?: { attemptId: string; lease: Lease };
+    attachDeliveryId?: string;
+    botId?: string;
   }): Promise<CheckLifecycleHandle | null>;
   terminalize(input: {
     handle: CheckLifecycleHandle;
@@ -1775,6 +1801,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         nowMs: deps.nowMs(),
         executionDeadlineMs: input.executionDeadlineMs,
         ...(input.expect === undefined ? {} : { expect: input.expect }),
+        ...(input.noTerminal === true ? { noTerminal: true } : {}),
       });
       if (input.expect !== undefined && claim.kind !== "absent") {
         const ownsFrozenPair =
@@ -1863,6 +1890,48 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         headSha: identity.headSha,
         lease: claim.lease,
         executorBotId,
+      };
+    },
+
+    async beginForSettlement(input) {
+      const adapter = deps.getAdapter(input.scope);
+      if (adapter === null) return null;
+      const nowMs = deps.nowMs();
+      const holder = `settlement:${crypto.randomUUID()}`;
+      let attempt: CheckAttempt | null = null;
+      let lease: Lease | null = null;
+      if (input.owned === undefined) {
+        const claimed = await claimAttachedCheckForSettlement(deps.db, {
+          scope: input.scope,
+          headSha: input.headSha,
+          triggeredBy: input.triggeredBy,
+          action: input.action,
+          rerunCheckRunId: input.rerunCheckRunId,
+          attachDeliveryId: input.attachDeliveryId,
+          holder,
+          nowMs,
+        });
+        if (claimed !== null) {
+          attempt = claimed.attempt;
+          lease = claimed.lease;
+        }
+      } else {
+        lease = await reclaimExpiredCheckForSettlement(deps.db, {
+          attemptId: input.owned.attemptId,
+          lease: input.owned.lease,
+          holder,
+          nowMs,
+        });
+        if (lease !== null) attempt = await getCheckAttempt(deps.db, input.owned.attemptId);
+      }
+      if (attempt === null || lease === null) return null;
+      return {
+        attemptId: attempt.identity.attemptId,
+        scope: attempt.identity.scope,
+        githubAppId: attempt.identity.githubAppId,
+        headSha: attempt.identity.headSha,
+        lease,
+        executorBotId: attempt.executorBotId,
       };
     },
 
@@ -1988,7 +2057,14 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         return false;
       }
       const observedFence = fenceFor(claimed.lease);
-      return recordCheckObservation(deps.db, identity.attemptId, observedFence.lease, completed.remote, observedFence.nowMs);
+      return recordCheckObservation(
+        deps.db,
+        identity.attemptId,
+        observedFence.lease,
+        completed.remote,
+        observedFence.nowMs,
+        { endLease: true },
+      );
     },
 
     async markQueuedBehindInflight(input) {
@@ -2125,6 +2201,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         const observedFence = fenceFor(handle.lease);
         await recordCheckObservation(deps.db, attemptId, observedFence.lease, completed.remote, observedFence.nowMs, {
           conclusionUnproven: proof === null,
+          endLease: true,
         });
         return;
       }

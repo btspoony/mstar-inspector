@@ -547,6 +547,14 @@ export async function claimAttempt(
     executionDeadlineMs: number;
     attachDeliveryId?: string;
     expect?: { key: string; generation: number };
+    /**
+     * The late settlement's exclusive mint: refuse to claim when a TERMINAL
+     * generation already answers for this key. The predicate rides the INSERT
+     * itself, so a terminalization landing between a caller's read and this
+     * write cannot be overwritten by a new generation. Ordinary claims keep the
+     * rerun behavior — a fresh attempt may supersede a concluded one.
+     */
+    noTerminal?: boolean;
   },
 ): Promise<ClaimAttemptResult> {
   if (input.holder.length === 0) {
@@ -587,6 +595,17 @@ export async function claimAttempt(
       WHERE p.attempt_key = ? AND p.observed = 'success') = 0
     AND ${provenPublication} = 0
   )`;
+  // The settlement's exclusive mint: a concluded Check is immutable BY THE
+  // INSERT, not by a caller's read, so a terminalization that lands between the
+  // two cannot be overwritten by a new generation.
+  const noTerminal =
+    input.noTerminal === true
+      ? `
+          AND NOT EXISTS (
+            SELECT 1 FROM review_checks t
+             WHERE t.attempt_key = ? AND t.terminal_ms IS NOT NULL
+          )`
+      : "";
   const insert = db
     .prepare(
       `INSERT INTO review_checks
@@ -604,7 +623,7 @@ export async function claimAttempt(
               'pending', NULL, 0, NULL, NULL, NULL, ?, ?, ?
          FROM (SELECT 1) AS seed
         WHERE NOT EXISTS (SELECT 1 FROM review_checks o WHERE o.attempt_key = ? AND ${NONTERMINAL_WHERE})
-          AND ${noProvenPublication}`,
+          AND ${noProvenPublication}${noTerminal}`,
     )
     .bind(
       attemptId, scope.appId, input.githubAppId, scope.installationId,
@@ -617,6 +636,7 @@ export async function claimAttempt(
       key,
       key,
       key,
+      ...(input.noTerminal === true ? [key] : []),
     );
 
   try {
@@ -682,6 +702,30 @@ export async function readOpenCheckIdentityForKey(
     .bind(key)
     .first<{ generation: number }>();
   return row === null ? null : { key, generation: row.generation };
+}
+
+/** The latest generation of one attempt key, and whether it already ended. */
+export type LatestCheckForKey = { attemptId: string; generation: number; terminalMs: number | null };
+
+/**
+ * The LATEST Check row of one attempt KEY, with its terminal mark. A settlement
+ * about to mint reads this first: `claimAttempt` blocks only a NONTERMINAL row,
+ * so a mint over a terminal generation would publish a SECOND, user-visible
+ * Check for the same attempt key.
+ */
+export async function readLatestCheckForKey(
+  db: D1Like,
+  key: string,
+): Promise<LatestCheckForKey | null> {
+  const row = await db
+    .prepare(
+      `SELECT id, generation, terminal_ms FROM review_checks
+        WHERE attempt_key = ?
+        ORDER BY generation DESC LIMIT 1`,
+    )
+    .bind(key)
+    .first<{ id: string; generation: number; terminal_ms: number | null }>();
+  return row === null ? null : { attemptId: row.id, generation: row.generation, terminalMs: row.terminal_ms };
 }
 
 /**
@@ -966,6 +1010,55 @@ export async function claimAttachedCheckForSettlement(
     attempt: attemptOf(row),
     lease: { holder: input.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms },
   };
+}
+
+/**
+ * Exchange this attempt's OWN spent claim for a settlement lease (spec §7.9).
+ * The claim writes `lease_until_ms = execution_deadline_ms`, so the instant
+ * that deadline passes the row is still exactly this attempt's but every fenced
+ * write is refused — the lease triple is the proof, and it has to be taken back
+ * with a fresh window before a typed stop can freeze and deliver its Check.
+ *
+ * The fence is that same triple: any other writer's touch (holder, epoch or
+ * lease) loses the claim. Only an EXPIRED, still-`in_progress` known-run claim
+ * is taken — a live lease needs no exchange, and a frozen intent belongs to
+ * whoever wrote it. `execution_deadline_ms` is never assigned: the settlement
+ * lease is the whole post-deadline write authority.
+ */
+export async function reclaimExpiredCheckForSettlement(
+  db: D1Like,
+  input: { attemptId: string; lease: Lease; holder: string; nowMs: number },
+): Promise<Lease | null> {
+  if (input.holder.length === 0) {
+    throw new Error("review-checks: settlement requires a nonblank holder identity");
+  }
+  const claimed = await db
+    .prepare(
+      `UPDATE review_checks
+          SET holder = ?, lease_epoch = lease_epoch + 1, lease_until_ms = ?, updated_ms = ?
+        WHERE id = ? AND holder = ? AND lease_epoch = ? AND lease_until_ms = ?
+          AND lease_until_ms <= ? AND ${NONTERMINAL_WHERE}
+          AND desired = 'in_progress'
+          AND create_state = 'known' AND check_run_id IS NOT NULL`,
+    )
+    .bind(
+      input.holder,
+      input.nowMs + CHECK_LEASE_MS,
+      input.nowMs,
+      input.attemptId,
+      input.lease.holder,
+      input.lease.epoch,
+      input.lease.untilMs,
+      input.nowMs,
+    )
+    .run();
+  if (claimed.meta.changes !== 1) return null;
+  const row = await db
+    .prepare(`SELECT holder, lease_epoch, lease_until_ms FROM review_checks WHERE id = ?`)
+    .bind(input.attemptId)
+    .first<Pick<ReviewCheckRow, "holder" | "lease_epoch" | "lease_until_ms">>();
+  if (row === null || row.holder !== input.holder || row.lease_until_ms === null) return null;
+  return { holder: input.holder, epoch: row.lease_epoch, untilMs: row.lease_until_ms };
 }
 
 /**
@@ -1638,9 +1731,16 @@ export async function recordTerminalizeOutcome(
  * A completed run is delivery only when it carries the persisted conclusion AND
  * the frozen summary: a conclusion-only match is what an earlier writer left
  * behind, so it is never an observation of this attempt. An in-progress payload
- * is recorded only while nothing terminal is observed yet. `false` means nothing
- * was written; the caller then records `remote-unconfirmed` through
+ * is recorded only while nothing terminal is observed yet. `false` means
+ * nothing was written; the caller then records `remote-unconfirmed` through
  * `deferCheckRecovery`.
+ *
+ * `endLease` lets the WRITER decide what a settled conclusion does to its own
+ * claim, because the two lanes answer differently: the consumer/settlement lane
+ * gives the claim back (a settlement may have minted it after the deadline, and
+ * the conclusion is now the authority), while the recovery lane KEEPS its claim
+ * as the record of which pass concluded the row. It only ever applies to a
+ * SETTLED observation — an owed correction must leave the row claimable.
  */
 export async function recordCheckObservation(
   db: D1Like,
@@ -1648,7 +1748,7 @@ export async function recordCheckObservation(
   lease: Lease,
   remote: CheckRemote,
   nowMs: CheckClock,
-  options?: { conclusionUnproven?: boolean },
+  options?: { conclusionUnproven?: boolean; endLease?: boolean },
 ): Promise<boolean> {
   const owned = await getCheckOwnership(db, id, lease, nowMs);
   if (owned === null) return false;
@@ -1676,6 +1776,7 @@ export async function recordCheckObservation(
     (owned.correctionDesired === owned.desired &&
       owned.correctionGeneration === owned.identity.generation);
   const settles = agrees && debtSettled;
+  const leaseEnd = options?.endLease === true && settles ? `, holder = NULL, lease_until_ms = NULL` : ``;
   return runFenced(
     db,
     id,
@@ -1690,7 +1791,7 @@ export async function recordCheckObservation(
             last_error = CASE WHEN ? THEN NULL ELSE last_error END,
             correction_desired = CASE WHEN ? THEN NULL ELSE correction_desired END,
             correction_generation = CASE WHEN ? THEN NULL ELSE correction_generation END,
-            correction_dispatched_ms = CASE WHEN ? THEN NULL ELSE correction_dispatched_ms END`,
+            correction_dispatched_ms = CASE WHEN ? THEN NULL ELSE correction_dispatched_ms END` + leaseEnd,
     [
       observed,
       remote.id,

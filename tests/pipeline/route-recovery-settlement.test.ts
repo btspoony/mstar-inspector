@@ -1164,6 +1164,7 @@ describe("claim 2 — the mark proves completion, not entry", () => {
       promotionAbandoned: null,
       terminalized: false,
       begin: async () => null,
+      beginForSettlement: async () => null,
       abandon: async () => true,
       terminalize: async () => {
         terminalizeCalls += 1;

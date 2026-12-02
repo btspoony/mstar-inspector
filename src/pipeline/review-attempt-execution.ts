@@ -49,9 +49,11 @@ import {
   attemptKey,
   deferCheckRecovery,
   readCheckIdentity,
+  readLatestCheckForKey,
   readOpenCheckIdentityForKey,
   linkCheckPublication,
   recordTerminalizeOutcome,
+  type LatestCheckForKey,
 } from "../store/review-checks";
 import {
   beginAttemptSettlement,
@@ -545,6 +547,18 @@ export type CheckLifecycleHooks = {
     rerunCheckRunId?: number;
     executionDeadlineMs: number;
     latch?: CheckBeginLatch;
+    botId?: string;
+    noTerminal?: boolean;
+  }): Promise<CheckHandle | null>;
+  beginForSettlement?(input: {
+    scope: Scope;
+    githubAppId: number;
+    headSha: string;
+    triggeredBy: string;
+    action: string;
+    rerunCheckRunId?: number;
+    owned?: { attemptId: string; lease: Lease };
+    attachDeliveryId?: string;
     botId?: string;
   }): Promise<CheckHandle | null>;
   markInProgress?(input: {
@@ -1880,7 +1894,22 @@ export type CheckSettlement = {
     githubAppId: number,
     headSha: string,
     expect?: AttemptIdentity,
+    options?: {
+      /**
+       * The late settlement's exclusive claim: the mint's own predicate refuses
+       * a TERMINAL generation, so a terminalization racing the read cannot be
+       * overwritten. Ordinary claims keep the rerun behavior.
+       */
+      noTerminal?: boolean;
+    },
   ): Promise<CheckHandle | null>;
+  /**
+   * Take the settlement lease a spent execution window leaves behind: this
+   * attempt's own claim (its lease IS the frozen deadline) or, before any
+   * claim, the row this delivery attached. `null` when the deadline is still
+   * open or nothing settlement-shaped is available.
+   */
+  beginForSettlement(scope: Scope, githubAppId: number, headSha: string): Promise<CheckHandle | null>;
   abandon(
     handle: CheckHandle,
     reason: string,
@@ -2256,6 +2285,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     githubAppId: number,
     headSha: string,
     expect?: AttemptIdentity,
+    options?: { noTerminal?: boolean },
   ): Promise<CheckHandle | null> => {
     if (deps.checks === undefined) return null;
     settlement.promotionAbandoned = null;
@@ -2277,6 +2307,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           latch: beginLatch,
           botId: payload.botRef.botId,
           ...(expect === undefined ? {} : { expect }),
+          ...(options?.noTerminal === true ? { noTerminal: true } : {}),
         }),
         null,
         CHECK_HOOK_TIMEOUT_MS,
@@ -2301,6 +2332,40 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     }
     return handle;
   };
+  const beginForSettlementCheck = async (
+    scope: Scope,
+    githubAppId: number,
+    headSha: string,
+  ): Promise<CheckHandle | null> => {
+    const hook = deps.checks?.beginForSettlement;
+    // An open execution window still owns its claim; the settlement claim is
+    // for the instant the attempt's frozen deadline has already spent.
+    if (hook === undefined || deadlineMs > Date.now()) return null;
+    const owned = settlement.handle;
+    try {
+      const handle = await withHookTimeout(
+        hook({
+          scope,
+          githubAppId,
+          headSha,
+          triggeredBy: payload.triggered_by,
+          action: payload.action,
+          rerunCheckRunId: payload.rerun_check_run_id,
+          ...(owned === null ? {} : { owned: { attemptId: owned.attemptId, lease: owned.lease } }),
+          ...(payload.attachDeliveryId === undefined ? {} : { attachDeliveryId: payload.attachDeliveryId }),
+          botId: payload.botRef.botId,
+        }),
+        null,
+        CHECK_HOOK_TIMEOUT_MS,
+      );
+      if (handle !== null) settlement.handle = handle;
+      return handle;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(roundLog(), `check settlement claim failed (isolated): ${detail}`);
+      return null;
+    }
+  };
   const settlement: CheckSettlement = {
     handle: null,
     claimAttempted: false,
@@ -2308,6 +2373,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     promotionAbandoned: null,
     terminalized: false,
     begin: beginCheck,
+    beginForSettlement: beginForSettlementCheck,
     abandon: abandonCheck,
     terminalize: terminalizeCheck,
   };
@@ -5120,23 +5186,56 @@ export async function settleAttemptFailure(
     return { kind: "unknown" };
   }
   let durableOutcome = false;
+  /**
+   * Give this invocation the Check authority its conclusion needs. A claim made
+   * inside the attempt's frozen deadline holds a lease capped AT that instant,
+   * so past it every fenced write is refused: the settlement exchange (or, when
+   * nothing was claimed yet, the row this delivery attached) is what lets the
+   * Check carry this attempt's own category instead of waiting for a generic
+   * close. Applies to every failure class that owes a conclusion, not to the
+   * budget stop alone.
+   */
+  const claimCheckForConclusion = async (): Promise<void> => {
+    if (deps.checks === undefined || check === undefined || lifecycleScope === undefined || headSha === null) {
+      return;
+    }
+    if (check.handle === null && !check.claimAttempted) {
+      // Minting over a TERMINAL generation of this attempt key would publish a
+      // SECOND, user-visible Check for work that is already concluded. The
+      // refusal is ATOMIC in the claim INSERT (`noTerminal`), so a
+      // terminalization racing this read cannot be overwritten; the read below
+      // is only the cheap early exit that skips a doomed mint. A terminal row
+      // this invocation minted comes with a handle, so the branch cannot see
+      // one.
+      const key = checkKeyOf(payload, headSha);
+      if (key !== null) {
+        let latest: LatestCheckForKey | null;
+        try {
+          latest = await readLatestCheckForKey(deps.env.DB, key);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(
+            { ...(fields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
+            `check generation read failed (nothing is claimed over an unknown terminal state): ${detail}`,
+          );
+          return;
+        }
+        if (latest !== null && latest.terminalMs !== null) return;
+      }
+      check.claimAttempted = true;
+      await check.begin(lifecycleScope, githubAppId, headSha, undefined, { noTerminal: true });
+    }
+    if (check.handle === null || check.handle.lease.untilMs <= Date.now()) {
+      await check.beginForSettlement(lifecycleScope, githubAppId, headSha);
+    }
+  };
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
-    // A preparation stop can exhaust the budget before any Check was claimed
-    // (a spent window with no attach claim). Claim it FIRST, so the typed fact
+    // A preparation stop can land after its own claim's lease died (or before
+    // any claim at all). The Check authority comes FIRST, so the typed fact
     // below has an exact Check to be read through; then freeze that Check's own
     // pair and persist the fact BEFORE the live terminalization.
-    if (
-      deps.checks !== undefined &&
-      check !== undefined &&
-      check.handle === null &&
-      !check.claimAttempted &&
-      lifecycleScope !== undefined &&
-      headSha !== null
-    ) {
-      check.claimAttempted = true;
-      await check.begin(lifecycleScope, githubAppId, headSha);
-    }
+    await claimCheckForConclusion();
     // The typed stop is persisted before the failure row and the Check's live
     // conclusion: recovery reads it through the frozen pair, so a failed write
     // must stop this settlement at that point. Only "already recorded" / "no
@@ -5332,6 +5431,7 @@ export async function settleAttemptFailure(
           attemptId,
         })
       : undefined;
+  await claimCheckForConclusion();
   if (sendAttempt !== null) {
     await check?.terminalize(sendAttempt.publicationId, "publication-unknown", undefined, undefined, failureDetail);
   } else {
