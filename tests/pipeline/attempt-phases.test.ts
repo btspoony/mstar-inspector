@@ -3760,6 +3760,91 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     expect(h.sandbox.calls).toHaveLength(0);
   });
 
+  test("a failed stop-fact write stops the settlement before any Check write", async () => {
+    const { deps, db } = await makeDeps();
+    const ref = makeRef(makePayload());
+    const began: string[] = [];
+    const concluded: string[] = [];
+    deps.checks = {
+      begin: async () => {
+        began.push("begin");
+        return HANDLE;
+      },
+      terminalize: async (input: { outcome: string }) => {
+        concluded.push(input.outcome);
+      },
+    };
+    // The Check this attempt would have opened; `begin` is the FIRST Check write
+    // the budget branch can make, so "never called" is the proof the fact write
+    // came first and its failure propagated.
+    deps.checkSettlements.set(ATTEMPT_ID, {
+      handle: null,
+      claimAttempted: false,
+      promotionAbandoned: null,
+      terminalized: false,
+      begin: async () => {
+        began.push("begin");
+        return HANDLE;
+      },
+      abandon: async () => false,
+      terminalize: async () => {},
+    } as never);
+
+    const real = deps.env.DB as {
+      prepare(query: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
+    };
+    deps.env = {
+      ...deps.env,
+      DB: {
+        prepare(query: string) {
+          const statement = real.prepare(query);
+          if (!query.includes("$.knownStop")) return statement;
+          return {
+            bind: () => ({
+              run: async () => {
+                throw new Error("known-stop store fault");
+              },
+            }),
+          };
+        },
+      } as never,
+    };
+
+    await expect(
+      settleAttemptFailure(
+        deps,
+        ref,
+        {
+          class: "budget",
+          phase: "review",
+          stage: "runner",
+          headSha: SHA,
+          runnerReturned: true,
+          message: "runner signalled budget exhaustion",
+          window: "runner",
+          outcome: {
+            kind: "budget-exhausted",
+            cause: "runner-deadline",
+            budgetWindow: "runner",
+            limitedBy: "tier-ceiling",
+            tier: "default",
+            budgetMs: 600_000,
+            seatsDispatched: 1,
+            seatsStopped: 1,
+            changedLines: null,
+          },
+          sendAttemptPublicationId: null,
+        },
+        null,
+      ),
+    ).rejects.toThrow(/known-stop store fault/);
+
+    // The settlement stopped AT the fact write: no Check write, no failure row.
+    expect(began).toHaveLength(0);
+    expect(concluded).toHaveLength(0);
+    expect(failureRows(db)).toHaveLength(0);
+  });
+
   test("an unclassified ordinary failure reports its phase, class and bounded message, never the bare sentence", async () => {
     const { deps, db } = await makeDeps();
     const ref = makeRef(makePayload());

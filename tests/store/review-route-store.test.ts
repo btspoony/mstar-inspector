@@ -412,6 +412,51 @@ describe("knownStop row state", () => {
     expect(handoff?.knownStop).toBeNull();
   });
 
+  async function overwrite(db: TestD1, value: unknown): Promise<void> {
+    db.raw
+      .prepare(`UPDATE review_attempt_handoffs SET payload_json = json_set(payload_json, '$.knownStop', json(?))`)
+      .run(JSON.stringify(value));
+  }
+
+  test("a fully keyed outcome with any broken value reads as null", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    const { budgetMs: _omitted, ...missingBudgetMs } = STOP.budgetOutcome;
+    const variants = [
+      missingBudgetMs,
+      { ...STOP.budgetOutcome, extra: true },
+      { ...STOP.budgetOutcome, tier: "huge" },
+      { ...STOP.budgetOutcome, cause: "retry" },
+      { ...STOP.budgetOutcome, budgetWindow: "seat" },
+      { ...STOP.budgetOutcome, budgetMs: -1 },
+      { ...STOP.budgetOutcome, budgetMs: Number.POSITIVE_INFINITY },
+      { ...STOP.budgetOutcome, seatsStopped: 4 },
+      { ...STOP.budgetOutcome, seatsDispatched: 1.5 },
+      { ...STOP.budgetOutcome, changedLines: -2 },
+    ];
+    for (const budgetOutcome of variants) {
+      await overwrite(db, { ...STOP, budgetOutcome });
+      expect({ budgetOutcome, knownStop: await readKnownStop(db, ATTEMPT) }).toEqual({
+        budgetOutcome,
+        knownStop: null,
+      });
+    }
+  });
+
+  test("contradictory outer verdict or code/window pair reads as null", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    const variants = [
+      { ...STOP, limitedBy: "derived-cap" },
+      { ...STOP, code: "review.budget.preparation_spent" },
+      { ...STOP, limitedBy: "derived-cap", budgetOutcome: DERIVED.budgetOutcome, code: "review.budget.preparation_spent" },
+    ];
+    for (const value of variants) {
+      await overwrite(db, value);
+      expect({ value, knownStop: await readKnownStop(db, ATTEMPT) }).toEqual({ value, knownStop: null });
+    }
+  });
+
   test("no handoff row answers false and reads null", async () => {
     const db = createMigratedTestD1();
     expect(await recordKnownStop(db, { attemptId: "attempt-absent", stop: STOP, nowMs: 2_000 })).toBe(false);

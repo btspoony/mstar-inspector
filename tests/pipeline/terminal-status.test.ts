@@ -227,31 +227,38 @@ describe("every terminal path persists a category (or deliberately none)", () =>
   });
 
   test("one spent instant maps to one category, whoever observed it", () => {
-    const sameInstant = (["runner-deadline", "sandbox-kill", "consumer-deadline"] as const).map((cause) =>
-      decideConclusion({
-        executor: null,
-        proof: null,
-        outcome: "budget-exhausted",
-        gate: null,
-        review: null,
-        budgetExhaustion: { ...BUDGET_RECORD, cause, budgetWindow: "runner" },
-      }),
-    );
-    for (const decided of sameInstant) {
-      expect(decided.failureStatus).toBe("budget-stop");
-      expect(decided.summary).toBe(terminalFailureSummary("budget-stop", BUDGET_RECORD));
-    }
-    for (const cause of ["consumer-deadline", "sandbox-kill"] as const) {
-      const decided = decideConclusion({
-        executor: null,
-        proof: null,
-        outcome: "budget-exhausted",
-        gate: null,
-        review: null,
-        budgetExhaustion: { ...BUDGET_RECORD, cause, budgetWindow: "preparation", limitedBy: "derived-cap" },
-      });
-      expect(decided.failureStatus).toBe("cap-stop");
-      expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+    // The category is a property of the LIMITING CLOCK alone: every cause is
+    // exercised under both verdicts, and the window is deliberately crossed so
+    // the two facts are never read as one.
+    const causes = ["runner-deadline", "sandbox-kill", "consumer-deadline"] as const;
+    const windows = ["runner", "preparation"] as const;
+    for (const limitedBy of ["tier-ceiling", "derived-cap"] as const) {
+      for (const cause of causes) {
+        for (const window of windows) {
+          const record = { ...BUDGET_RECORD, cause, budgetWindow: window, limitedBy };
+          const decided = decideConclusion({
+            executor: null,
+            proof: null,
+            outcome: "budget-exhausted",
+            gate: null,
+            review: null,
+            budgetExhaustion: record,
+          });
+          const status: CheckFailureStatus = limitedBy === "tier-ceiling" ? "budget-stop" : "cap-stop";
+          expect({ limitedBy, cause, window, status: decided.failureStatus }).toEqual({
+            limitedBy,
+            cause,
+            window,
+            status,
+          });
+          expect({ limitedBy, cause, window, summary: decided.summary }).toEqual({
+            limitedBy,
+            cause,
+            window,
+            summary: terminalFailureSummary(status, record),
+          });
+        }
+      }
     }
   });
 });

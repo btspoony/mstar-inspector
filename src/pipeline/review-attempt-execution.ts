@@ -5090,24 +5090,18 @@ export async function settleAttemptFailure(
   if (failure.class === "budget") {
     const budgetOutcome = failure.outcome;
     // The typed stop is persisted FIRST: the Check's reconcile reads it through
-    // the frozen pair, so it must exist before any Check write can terminalize.
-    try {
-      const recorded = await recordKnownStop(deps.env.DB, {
-        attemptId,
-        // `failure.class === "budget"` fixes the code to one of this pair.
-        stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
-        nowMs: Date.now(),
-      });
-      if (!recorded) {
-        deps.log.warn(
-          { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
-          "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
-        );
-      }
-    } catch (recordErr) {
+    // the frozen pair, so a failed write must stop this settlement BEFORE any
+    // Check write. Only "already recorded" / "no row" continues (false).
+    const recorded = await recordKnownStop(deps.env.DB, {
+      attemptId,
+      // `failure.class === "budget"` fixes the code to one of this pair.
+      stop: { code: code as KnownStop["code"], limitedBy: budgetOutcome.limitedBy, budgetOutcome },
+      nowMs: Date.now(),
+    });
+    if (!recorded) {
       deps.log.warn(
         { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
-        `known stop write failed (the exhaustion settlement continues): ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`,
+        "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
       );
     }
     if (

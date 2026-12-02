@@ -244,12 +244,12 @@ export type KnownStop = {
 
 const KNOWN_STOP_KEY = "knownStop";
 
-const KNOWN_STOP_CODES: Record<KnownStop["code"], true> = {
-  "review.budget.preparation_spent": true,
-  "review.budget.runner_spent": true,
+/** The window each stop code must name; the two halves cannot contradict. */
+const KNOWN_STOP_WINDOW: Record<KnownStop["code"], BudgetExhaustedOutcome["budgetWindow"]> = {
+  "review.budget.preparation_spent": "preparation",
+  "review.budget.runner_spent": "runner",
 };
 
-/** The exact key set a stored outcome must carry; a partial shape reads as null. */
 const BUDGET_OUTCOME_KEYS = [
   "kind",
   "cause",
@@ -262,11 +262,62 @@ const BUDGET_OUTCOME_KEYS = [
   "changedLines",
 ] as const;
 
+const BUDGET_CAUSES: Record<BudgetExhaustedOutcome["cause"], true> = {
+  "runner-deadline": true,
+  "consumer-deadline": true,
+  "sandbox-kill": true,
+};
+
+const BUDGET_WINDOWS: Record<BudgetExhaustedOutcome["budgetWindow"], true> = {
+  runner: true,
+  preparation: true,
+};
+
+const BUDGET_TIERS: Record<BudgetExhaustedOutcome["tier"], true> = {
+  quick: true,
+  default: true,
+  deep: true,
+};
+
+const BUDGET_LIMITS: Record<LimitedBy, true> = {
+  "tier-ceiling": true,
+  "derived-cap": true,
+};
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isCountOrNull(value: unknown): value is number | null {
+  return value === null || isCount(value);
+}
+
+/**
+ * The whole stored outcome: the exact key set, every enum in its vocabulary,
+ * a finite non-negative window, non-negative integer counters (stop ≤ dispatch)
+ * and changed lines. A fully keyed document that breaks any of these is not a
+ * fact this build can name a category from.
+ */
 function isBudgetOutcome(value: unknown): value is BudgetExhaustedOutcome {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
+  if (Object.keys(record).length !== BUDGET_OUTCOME_KEYS.length) return false;
+  if (!BUDGET_OUTCOME_KEYS.every((key) => Object.hasOwn(record, key))) return false;
   if (record.kind !== "budget-exhausted") return false;
-  return BUDGET_OUTCOME_KEYS.every((key) => key in record);
+  if (typeof record.cause !== "string" || !Object.hasOwn(BUDGET_CAUSES, record.cause)) return false;
+  if (typeof record.budgetWindow !== "string" || !Object.hasOwn(BUDGET_WINDOWS, record.budgetWindow)) return false;
+  if (typeof record.limitedBy !== "string" || !Object.hasOwn(BUDGET_LIMITS, record.limitedBy)) return false;
+  if (typeof record.tier !== "string" || !Object.hasOwn(BUDGET_TIERS, record.tier)) return false;
+  if (typeof record.budgetMs !== "number" || !Number.isFinite(record.budgetMs) || record.budgetMs < 0) return false;
+  if (!isCountOrNull(record.seatsDispatched) || !isCountOrNull(record.seatsStopped)) return false;
+  if (
+    record.seatsDispatched !== null &&
+    record.seatsStopped !== null &&
+    record.seatsStopped > record.seatsDispatched
+  ) {
+    return false;
+  }
+  return isCountOrNull(record.changedLines);
 }
 
 /**
@@ -277,9 +328,13 @@ function isBudgetOutcome(value: unknown): value is BudgetExhaustedOutcome {
 function toKnownStop(value: unknown): KnownStop | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const { code, limitedBy, budgetOutcome } = value as Record<string, unknown>;
-  if (typeof code !== "string" || !(code in KNOWN_STOP_CODES) || !isFailureCode(code)) return null;
+  if (typeof code !== "string" || !Object.hasOwn(KNOWN_STOP_WINDOW, code) || !isFailureCode(code)) return null;
   if (limitedBy !== "tier-ceiling" && limitedBy !== "derived-cap") return null;
   if (!isBudgetOutcome(budgetOutcome)) return null;
+  // The outer verdict and the persisted outcome are one fact; so are the code
+  // and the window it names. Either disagreement answers null.
+  if (limitedBy !== budgetOutcome.limitedBy) return null;
+  if (KNOWN_STOP_WINDOW[code as KnownStop["code"]] !== budgetOutcome.budgetWindow) return null;
   return { code: code as KnownStop["code"], limitedBy, budgetOutcome };
 }
 
