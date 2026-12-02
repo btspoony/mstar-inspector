@@ -4,9 +4,11 @@ Every non-secret parameter that changes review behaviour without a code change,
 with the layer that owns it and the value an absent row (or NULL column) reads
 as. Two rules hold across the whole inventory:
 
-- **One layer per parameter.** A value is either a system row, a workspace
-  column, an App column or deploy-time config. Nothing is configured twice, and
-  no parameter is a Worker plain var.
+- **One effective layer per parameter.** A value is a system row, a workspace
+  column, a `review_targets` column, a `review_bots` column, or deploy-time
+  config. A target with `follow_workspace_defaults = 1` reads the workspace
+  columns at the decision point and does not keep a second live copy. Nothing
+  here is a Worker plain var.
 - **The read is per decision point.** No KV, no request cache: a change applies
   to the next queue message (or the next request) without a redeploy. A
   present-but-untrusted value degrades to a conservative answer, never throws,
@@ -28,20 +30,56 @@ writes one parameter, and every accepted write lands with its
 | Key | Absent-row default | Accepted values | Read by | Effect |
 |---|---|---|---|---|
 | `review.concurrency.system` | `256` | integer `1..256` | `getSystemConcurrency` / `getEffectiveConcurrency` (`src/dashboard/runtime-config-store.ts`, called from `src/pipeline/concurrency-reader.ts`) | Platform-wide admission quota; combined with the workspace cap as `min(system, workspace)` |
-| `review.level.default` | `default` | `quick` \| `default` \| `deep` (`REVIEW_LEVELS`) | `readDefaultReviewLevel` (`src/pipeline/consumer.ts`, only when `github_apps.review_level` is NULL) | The review depth every App without its own choice inherits |
+| `review.level.default` | `default` | `quick` \| `default` \| `deep` (`REVIEW_LEVELS`) | `readDefaultReviewLevel` (`src/pipeline/consumer.ts`, only when the effective target level is null — `review_targets.review_level`, or `workspaces.default_review_level` when `follow_workspace_defaults = 1`) | The review depth a target with no stored level inherits |
 | `review.check.terminalize_timeout_ms` | `10000` | integer `1000..30000` | `getCheckBudgets` (`src/pipeline/consumer.ts` terminalize wait) | Bound on the inline terminalize hook |
 | `review.check.update_timeout_ms` | `5000` | integer `500..15000` | `getCheckBudgets` (`src/pipeline/checks.ts`, `src/pipeline/comment.ts`, `src/worker/check-reconcile.ts`) | Bound on the one terminal `checks.update` |
 | `review.recheck.assignment_max_bytes` | `65536` | integer `8192..262144` | `getRecheckAssignmentMaxBytes` (`src/pipeline/consumer.ts`, one read per recheck round; passed to the seat as the runner input's `recheckAssignmentMaxBytes`) | UTF-8 bytes of assignment the prior-findings seat may be asked with — every prior finding and the discussion always ride, evidence slices ride until the budget is spent |
 | `review.attempt.duration_cap_ms` | `1200000` (20 minutes) | integer `900000..3600000` | `getReviewAttemptCap` (`src/dashboard/runtime-config-store.ts`) through `readReviewAttemptCapMs` (`src/review-budget.ts`, once per attempt at admission) | The attempt's one end-to-end cap: the original Queue send stamp plus this value freezes the attempt's absolute deadline, which every execution step and the Check row carry |
 | `review.route.workflow` | `off` | `on` \| `off` (exact; not trimmed) | `getReviewRouteWorkflowGate` (`src/dashboard/runtime-config-store.ts`, called from the queue handler in `src/worker/index.ts` per batch) | Admits a queue delivery to a Workflow instance. `off` refuses every delivery and leaves nothing enqueued; an absent, untrusted or unreadable row all read `off` |
 | `review.lostReply.settle_ms` | `900000` (15 minutes) | integer `180000..3600000` | `getLostReplySettleMs` (`src/dashboard/runtime-config-store.ts`, called once per scheduled pass from `src/pipeline/route-reconcile.ts`) | The post-deadline grace: how long a launch row may stay `launched` with no recorded outcome past its attempt deadline before the recovery pass settles it as a lost reply (`review.paid.reply_lost`), releases its capacity slot and lets its Check conclude. The deadline already covers the runner budget, so the floor only needs to cover the post-runner reads plus the settlement's own hand-off latency |
+| `review.comment_claim.retry_ms` | `300000` | integer `30000..3600000` | `getCommentClaimSettings` | How long a queued comment-claim waits before the sweep resends it |
+| `review.comment_claim.max_attempts` | `3` | integer `1..10` | `getCommentClaimSettings` | Outbox attempts before a comment claim expires |
+| `review.comment_claim.outbox_cap` | `20` | integer `1..100` | `getCommentClaimSettings` | Claims resent per sweep |
+| `review.seats.smallDiffMaxLines` | `120` | integer `1..20000` | `getReviewSeatSettings` | Changed-line threshold at or under which a diff takes the small-diff seat count |
+| `review.seats.smallDiffSeats` | `1` | integer `1..2` (at most the largest `REVIEW_SEATS` fan-out) | `getReviewSeatSettings` | Seat count a small diff gets; selection still clamps it to the level's own count |
+| `platform.sweep.failure_threshold` | `7` (`QUEUE_MAX_ATTEMPTS + 1`) | integer `1..10000` | `getSweepSettings` | `review_failures` in the window that raise the ops sweep alert |
+| `platform.sweep.window_hours` | `24` | integer `1..168` | `getSweepSettings` | Trailing window the failure count covers |
+| `platform.sweep.webhook_timeout_ms` | `3000` | integer `100..15000` | `getSweepSettings` | Budget of the optional alert POST |
+| `platform.sweep.retention_days` | `30` | integer `1..365` | `getSweepSettings` | Age after which the sweep's retention lane may delete |
+| `platform.sweep.retention_cap` | `500` | integer `1..500` | `getSweepSettings` | Rows that retention lane deletes per pass |
+| `platform.sweep.invite_lapse_cap` | `500` | integer `1..500` | `getSweepSettings` | Lapsed invites the sweep retires per pass |
+| `platform.sweep.pull_request_retention_days` | `90` | integer `1..365` | `getSweepSettings` | Age after which pull-request retention may delete |
+| `platform.sweep.pull_request_retention_cap` | `500` | integer `1..500` | `getSweepSettings` | Pull-request rows that lane deletes per pass |
+| `platform.reconcile.lifecycle.max_requests` | `80` | integer `14..100` | `getReconcileSettings` | GitHub requests one lifecycle reconcile pass may dispatch |
+| `platform.reconcile.lifecycle.run_budget_ms` | `45000` | integer `7000..60000` | `getReconcileSettings` | Wall clock of one lifecycle reconcile pass |
+| `platform.reconcile.lifecycle.per_request_ms` | `5000` | integer `500..15000` | `getReconcileSettings` | Per-request budget inside that pass; must be ≤ the run budget |
+| `platform.reconcile.lifecycle.thread_operation_requests` | `15` | integer `9..100` | `getReconcileSettings` | Requests one thread operation may spend |
+| `platform.reconcile.lifecycle.publication_lane_max_requests` | `40` | integer `5..100` | `getReconcileSettings` | Requests the publication lane may spend. Lane + thread operation must be ≤ the lifecycle request total |
+| `platform.reconcile.lifecycle.select_limit` | `10` | integer `1..100` | `getReconcileSettings` | Lifecycle rows selected per pass |
+| `platform.reconcile.lifecycle.max_attempts` | `5` | integer `1..10` | `getReconcileSettings` | Attempts before a lifecycle row is given up |
+| `platform.reconcile.check.max_requests` | `100` | integer `6..100` | `getReconcileSettings` | GitHub requests one Check reconcile pass may dispatch |
+| `platform.reconcile.check.run_budget_ms` | `60000` | integer `3000..60000` | `getReconcileSettings` | Wall clock of one Check reconcile pass |
+| `platform.reconcile.check.per_request_ms` | `5000` | integer `500..15000` | `getReconcileSettings` | Per-request budget inside that pass; must be ≤ the run budget |
+| `platform.reconcile.check.row_max_requests` | `6` | integer `6..100` | `getReconcileSettings` | Requests one Check row may spend; must be ≤ the Check request total |
+| `platform.reconcile.check.select_limit` | `25` | integer `1..100` | `getReconcileSettings` | Check rows selected per pass |
+| `platform.reconcile.check.max_attempts` | `5` | integer `1..10` | `getReconcileSettings` | Attempts before a Check row is given up |
+| `platform.pro_app_limit` | `5` | integer `1..100` | `getProAppLimit` | How many Apps a Pro workspace may own |
+| `platform.official_workspace_id` | absent = no official workspace | a live workspace id the setter admits | `readOfficialWorkspaceId` | The tenant whose bots may be offered platform-wide. `null` clears it |
+| `platform.maintenance.enabled` | absent = off (`'0'`) | `'1'` \| `'0'` | `getMaintenanceMode` | `'1'` closes the platform. An unreadable read is closed, not open |
+| `platform.maintenance.reason` | absent | text, kept only while the window is on | `getMaintenanceMode` | The reason the operator typed. Disabling deletes the row |
+| `platform.maintenance.since` | absent | ISO-8601 UTC, kept only while the window is on | `getMaintenanceMode` | When the window opened. Disabling deletes the row |
+
+The comment-claim trio is one save (`commentClaim`), the two seat keys are one save (`seatSettings`), the sweep keys are one save (`sweep`), and the reconcile keys are one save (`reconcile`). Reconcile floors are the request estimates in `src/contracts/reconcile-settings.ts` (`RECONCILE_RULES`): a value inside its own range still refuses the save when per-request exceeds the run budget, the publication lane plus the thread operation exceeds the lifecycle request total, or the Check row budget exceeds the Check request total. Maintenance is `{ enabled, reason? }`. `proAppLimit` is the integer itself.
 
 Degraded reads: an untrusted concurrency value answers `1` (serial) with
 `degraded: true`; an untrusted level answers `default` with `degraded: true`; an
 untrusted Check budget answers its default with `degraded: true`; an untrusted
 recheck assignment budget answers the seat's documented default (`65536`) with
 `degraded: true`; an untrusted route switch (`ON`, `on `, `1`, …) answers `off`
-with `degraded: true` and names the raw value in `rejected`. The Check
+with `degraded: true` and names the raw value in `rejected`. An untrusted
+comment-claim, seat, sweep, reconcile, or Pro App cap row answers that group's
+documented defaults. A maintenance read that throws answers `unreadable`, and
+every gate treats the window as closed. The Check
 budgets are saved as a pair (`checkBudgets: {terminalizeMs, updateMs}`) because
 one operator action defines both.
 
@@ -67,73 +105,95 @@ in `docs/deploy.md` § Secrets and vars inventory).
 
 ## Workspace layer — `workspaces` columns
 
-The tenant cap, read together with the system cap in one statement. Both
-workspace reads filter `deleted_at IS NULL`, so a retired workspace falls back
-to the default instead of pinning a value nobody can change.
+The tenant cap, read together with the system cap in one statement, and the
+review defaults a following target inherits. Workspace reads filter
+`deleted_at IS NULL`, so a retired workspace falls back to the default instead
+of pinning a value nobody can change.
 
 | Column | Absent (NULL) default | Accepted values | Changed by | Effect |
 |---|---|---|---|---|
 | `max_concurrent_reviews` (migration `0040`; bounded by `0043_workspace_concurrency_bound.sql`) | `32` | integer `1..32` (an above-maximum stored value is clamped to `32` on read) | workspace owner/admin — dashboard Settings, `PUT /<workspaceRef>/api/settings/concurrency` | This workspace's share of the admission quota; the tenant face never sees or writes the system value |
-| `check_min_score` (migration `0049_workspace_check_min_score.sql`) | `60` (`DEFAULT_CHECK_MIN_SCORE`, `src/contracts/review-gate.ts`) | integer `0..100` | workspace owner/admin — dashboard Settings, `PUT /<workspaceRef>/api/settings/check-min-score` | The floor a NEW App of this workspace starts at; `createApp` seeds the App row from it, and an existing App keeps its own stored floor |
+| `check_min_score` (migration `0049_workspace_check_min_score.sql`) | `60` (`DEFAULT_CHECK_MIN_SCORE`, `src/contracts/review-gate.ts`) | integer `0..100` | workspace owner/admin — `POST /<workspaceRef>/api/targets/defaults`, and the legacy `PUT /<workspaceRef>/api/settings/check-min-score` (both call `setWorkspaceReviewDefaults`) | The Check floor a following target inherits. It does not seed a `github_apps` row |
+| `default_review_trigger_mode` (migration `0067_repo_target_identity.sql`) | `every_push` | `open` \| `every_push` \| `manual` | `POST /<workspaceRef>/api/targets/defaults` | Trigger mode a following target inherits |
+| `default_review_level` (migration `0067_repo_target_identity.sql`) | `NULL` = follow `review.level.default` | `quick` \| `default` \| `deep`, or `NULL` | `POST /<workspaceRef>/api/targets/defaults` | Review depth a following target inherits |
+| `default_check_pass_verdicts` (migration `0067_repo_target_identity.sql`) | `["ship it"]` | JSON array of `PR_VERDICTS` spellings | `POST /<workspaceRef>/api/targets/defaults` | Passing verdicts a following target inherits. An empty set fails closed |
+| `default_review_drafts` (migration `0108_workspace_admission_defaults.sql`) | `1` | `0` \| `1` | `POST /<workspaceRef>/api/targets/defaults` | Whether a following target reviews draft pull requests |
+| `default_review_enabled` (migration `0108_workspace_admission_defaults.sql`) | `1` | `0` \| `1` | `POST /<workspaceRef>/api/targets/defaults` | Business pause a following target inherits. `0` pauses; queued work is untouched |
 
-## Per-App layer — `github_apps` columns and their tables
+## Target layer — `review_targets`
 
-Read per delivery, so a change applies to the next webhook or the next queue
-message. The parameters sit at three distinct decision points:
+`0057_review_targets.sql` moved trigger mode, depth, the Check gate, and the
+business pause off the bot row. `0067_repo_target_identity.sql` then dropped
+`allowlist_enabled` and `target_owner_allowlist`; there is no owner allowlist
+to tune. A new target is inserted with `follow_workspace_defaults = 1`
+(`CREATE_TARGET_SQL`), so it answers the workspace columns above until a
+repository save sets the flag to `0`.
 
-- **Webhook classification and enqueue.** `review_trigger_mode` is read by the
-  webhook route and gates only the `pull_request` auto face (`open` →
-  `opened`; `every_push` → every whitelisted action; `manual` → none — a bot
-  mention is then the only trigger). The mention target is the row's
-  `github_slug`, not the mode. `allowlist_enabled` is read there too — a
-  refused review-triggering delivery is answered before any ledger write or
-  enqueue. Neither gates the consumer.
-- **Consumer, before admission.** `review_enabled` (the paused gate) and
-  `review_level` (the seat split, runner budget and guard TTL) ride the
-  per-message row read. `sandbox_image_id` is resolved on its own App-row read
-  immediately after — still before the in-flight guard and sandbox creation, so
-  an unknown or disabled image never starts a container.
-- **After the review.** `check_min_score` and `check_pass_verdicts` are evaluated
-  when the review's Check is reconciled. `github_visibility` is a UI hint only
-  and never gates anything.
+`readEffectiveTargetSettings` (`src/dashboard/targets-store.ts`) is the read
+the webhook, the consumer, and Check reconciliation share:
 
-Values are validated at the write face and again in the store; the DDL `CHECK`
-is the last line.
+- **Webhook classification.** The effective `review_trigger_mode` gates the
+  `pull_request` auto face. The auto face only considers `opened`,
+  `synchronize`, `reopened`, and `ready_for_review` (`PULL_REQUEST_ACTIONS`).
+  `every_push` admits all four; `open` admits `opened` and `ready_for_review`;
+  `manual` admits none — a bot mention is then the only trigger. The mention
+  target is the App row's `github_slug`.
+- **Consumer, before admission.** The effective `review_enabled` is the
+  business pause. The effective `review_level` selects seats, runner wall
+  clock, and guard TTL; null falls through to `review.level.default`. The
+  enqueue-time bot picker in `src/worker/index.ts` reads
+  `review_targets.review_level` itself and uses the operator default when that
+  column is null, including when the target is following a workspace level
+  stored only on `workspaces.default_review_level`.
+- **After the review.** The effective `check_min_score` and
+  `check_pass_verdicts` are the Check gate.
+
+`github_apps.review_enabled` (migration `0008`, reset to `1` by `0057`) is
+still read. The webhook and the consumer treat `0` as paused in addition to
+the target's business pause. It is not the dashboard Pause control: that
+control writes the target column, or `default_review_enabled` when the target
+follows the workspace.
+
+| Column | Own-row default | Accepted values | Changed by | Effect |
+|---|---|---|---|---|
+| `follow_workspace_defaults` (migration `0067`) | `0` in the DDL; `1` on create | `0` \| `1` | `POST /<workspaceRef>/api/targets/:targetId` | `1` reads the workspace defaults; `0` reads this row |
+| `review_level` (moved by `0057`; vocabulary from `0047_review_level_per_app.sql`) | `NULL` = follow `review.level.default` when this row is the effective one | `quick` \| `default` \| `deep`, or `NULL` | the same target route (a policy field clears follow) | Review depth when the target does not follow the workspace |
+| `review_enabled` (moved by `0057`) | `1` | `0` \| `1` | the same target route | Business pause when the target does not follow the workspace |
+| `review_trigger_mode` (moved by `0057`; vocabulary from `0022`) | `every_push` | `open` \| `every_push` \| `manual` | the same target route | Which PR events auto-enqueue a review when the target does not follow the workspace |
+| `review_drafts` (migration `0070_draft_review_gate.sql`) | `1` | `0` \| `1` | the same target route | `0` holds a draft until it is marked ready, when the target does not follow the workspace |
+| `check_min_score` (moved by `0057`; the column DDL default remains the historical `80`) | `80` on the column; ignored while following | integer `0..100` | the same target route | Score floor when the target does not follow the workspace. A following target uses the workspace floor (`60` when that column is NULL), not this `80` |
+| `check_pass_verdicts` (moved by `0057`) | `["ship it"]` | JSON array of `PR_VERDICTS` spellings | the same target route | Verdicts that satisfy the gate when the target does not follow the workspace. An empty set fails closed |
+
+## Bot layer — `review_bots`
+
+`0116_github_apps_sandbox_image_drop.sql` copied `sandbox_image_id` onto the
+bot and dropped it from `github_apps`. Model chains live on the bot as well
+(`bot_model_chains`, `bot_model_chain_seats`; migration `0017`, rebuilt onto
+`review_bots` by `0115_app_bot_split.sql`).
+
+| Column or row | Default | Accepted values | Changed by | Effect |
+|---|---|---|---|---|
+| `review_bots.sandbox_image_id` | `omp` (`DEFAULT_SANDBOX_IMAGE_ID`) | an enabled id from the sandbox image registry | dashboard bot Settings, `save-sandbox-image` (`setSandboxImage`) | Which runtime image runs the review. Resolved before the in-flight guard and sandbox creation, so an unknown or disabled image never starts a container |
+| `bot_model_chains`, reserved name `default` | no row = no chain: that bot's reviews fail closed (`per-App config incomplete: app <id>: missing model chain`) | ≥1 comma-separated provider/model selectors, stored verbatim | dashboard bot Settings, `save-chain` (empty clears the row) | The chain every seat without its own reference runs |
+| `bot_model_chains`, named rows | only the `default` row exists | a non-reserved chain name + selectors, stored verbatim | dashboard bot Settings, `add-chain` / `remove-chain` | Per-seat alternative chains; removing one deletes its seat references in the same batch |
+| `bot_model_chain_seats` | no row = the seat uses the `default` chain | `(role, chain name)` for the audit seats, naming an existing chain | dashboard bot Settings, `save-roles` (blank = the default chain) | Routes one seat to a named chain; a reference to a missing chain fails that bot's reviews closed |
+
+## App columns that remain
 
 | Column | Default | Accepted values | Changed by | Effect |
 |---|---|---|---|---|
-| `review_level` (migration `0047_review_level_per_app.sql`) | `NULL` = follow `review.level.default` | `quick` \| `default` \| `deep` | dashboard App Settings, `save-review-level` (the "follow the operator default" choice writes `NULL` back) | Review depth: seats, runner wall clock and guard TTL (see below) |
-| `review_enabled` (migration `0008`) | `1` | `0` \| `1` | dashboard Pause/Resume (`POST /apps/:appId/pause` \| `/resume`) | `0` acks new work without reviewing; queued work is untouched |
-| `review_trigger_mode` (migration `0022`) | `every_push` | `open` \| `every_push` \| `manual` | dashboard App Settings, `POST /apps/:appId/review-trigger-mode` | Which PR events auto-enqueue a review |
-| `sandbox_image_id` (migration `0018`) | `omp` | an enabled id from the sandbox image registry | dashboard App Settings, `save-sandbox-image` | Which runtime image runs the review |
-| `check_min_score` (migration `0045`; seeded on creation from the workspace default, `0049_workspace_check_min_score.sql`) | `60` via the create path | integer `0..100` | dashboard App Settings, `save-check-gate` | Score floor for a passing review Check. The column's own DDL default (80) is the historical 0045 value: `createApp` writes the workspace's default (platform default 60) explicitly, so it applies only to rows 0045 materialized on Apps that already existed — those keep 80 until their settings page writes a new floor |
-| `check_pass_verdicts` (migration `0045`) | `["ship it"]` | JSON array of `PR_VERDICTS` spellings | dashboard App Settings, `save-check-gate` | Verdicts that satisfy the gate (an empty set fails closed: nothing can pass) |
-| `allowlist_enabled` (migration `0045`) | `0` | `0` \| `1` | dashboard App Settings, `save-allowlist` | Owner allowlist switch; on with an empty list refuses every owner |
-| `github_visibility` (migration `0045`) | `NULL` = `unknown` | `public` \| `private` \| `unknown` | the App metadata refresh's anonymous probe (not operator-editable) | UI hint only; never gates admission |
+| `github_apps.review_enabled` (migration `0008`) | `1` | `0` \| `1` | no dashboard route writes it; `0057` reset every row to `1` when the business pause moved | Operational pause. `0` still acks new work without reviewing, in addition to the target's business pause. Queued work is untouched |
+| `github_apps.github_visibility` (migration `0045`) | `NULL` = `unknown` | `public` \| `private` \| `unknown` | the App metadata refresh's anonymous probe (not operator-editable) | UI hint only; never gates admission |
 
-`app_owner_allowlist` (migration `0045`) holds the owner logins the switch
-enforces — one row per `(app_id, owner_login)`, replaced atomically by
-`save-allowlist`.
-
-Model selection is per-App configuration, not a credential: the chains are
-stored as plaintext TEXT in two App tables (migration `0017`) and are read on
-every message, with no deployment-level fallback.
-
-| Row | Absent default | Accepted values | Changed by | Effect |
-|---|---|---|---|---|
-| `app_model_chains`, reserved name `default` | no row = no chain: that App's reviews fail closed (`per-App config incomplete: app <id>: missing model chain`) | ≥1 comma-separated provider/model selectors, stored verbatim | dashboard App Settings, `save-chain` (empty clears the row) | The chain every seat without its own reference runs |
-| `app_model_chains`, named rows | only the `default` row exists | a non-reserved chain name + selectors, stored verbatim | dashboard App Settings, `add-chain` / `remove-chain` | Per-seat alternative chains; removing one deletes its seat references in the same batch |
-| `app_model_chain_seats` | no row = the seat uses the `default` chain | `(role, chain name)` for the audit seats, naming an existing chain | dashboard App Settings, `save-roles` (blank = the default chain) | Routes one seat to a named chain; a reference to a missing chain fails that App's reviews closed |
-
-Per-App credentials and provider keys are the App rows that ARE encrypted in D1
-rather than Worker secrets; they stay out of this inventory because they are not
-tuning parameters (see `.env.example`).
+App credentials and bot provider keys are encrypted in D1 rather than Worker
+secrets; they stay out of this inventory because they are not tuning parameters
+(see `.env.example`).
 
 ### Review depth
 
-`review_level` (and its operator default) selects three bounds — the runner
-budget and the guard TTL derived in `src/review-budget.ts`, and the retry
-schedule in `src/pipeline/consumer.ts`:
+The effective `review_level` (and the operator default it falls through to)
+selects three bounds — the runner budget and the guard TTL derived in
+`src/review-budget.ts`, and the retry schedule in `src/pipeline/consumer.ts`:
 
 | Level | Tenant label | Orchestration | Runner budget | `review_inflight` TTL |
 |---|---|---|---|---|
@@ -158,7 +218,7 @@ business quota except as a hard upper bound.
 |---|---|---|
 | `queues.consumers[…].max_concurrency` (top level **and** `env.production`) | `250` | Cloudflare Queues' hard limit on concurrent consumer invocations — the blast-radius ceiling, not the quota |
 | `queues.consumers[…].max_batch_size` | `1` | One review per batch, so one message owns one round |
-| `queues.consumers[…].max_retries` | `3` | One initial delivery + three retries, then the DLQ (the guard-held path uses per-message `message.retry`, not these) |
+| `queues.consumers[…].max_retries` (top level **and** `env.production`) | `5` | Five retries after the first delivery, so six deliveries (`QUEUE_MAX_ATTEMPTS` in `src/store/failure-store.ts`). Every `message.retry`, including a guard-held delay, spends one. `tests/pipeline/queue-config-contract.test.ts` locks this to `QUEUE_MAX_ATTEMPTS - 1` |
 | `queues.consumers[…].dead_letter_queue` | `review-dlq` (staging) / `review-dlq-prod` (production) | Terminal failures |
 | `vars.DEPLOYMENT_MODE` | `self-hosted` top level, `saas` in `env.production`; both workflows also pass `--var DEPLOYMENT_MODE:saas` | Deployment shape; no code default — unset/invalid fails loud |
 | `PLATFORM_OPERATORS` (Worker var, not declared in `wrangler.jsonc`) | unset = no operators | Bound on every deploy from the GitHub repository variable `vars.PLATFORM_OPERATORS` via `--var` |
@@ -209,7 +269,7 @@ and `PLATFORM_OPERATORS` is a plain var — neither belongs on the secret store.
   deployed version before assuming a Worker is clean (Cloudflare dashboard →
   Worker → Settings, or `wrangler versions view <version-id>`), and note that a
   plain var set from a dashboard does not survive the next deploy anyway.
-- **Deployed level resolution after migration `0047_review_level_per_app.sql`.**
-  Per-App and operator defaults are covered by unit tests only; no live
-  deployment receipt exists in this repository. The first live review after the
-  deploy is the evidence.
+- **Deployed level resolution.** Effective target level, workspace default, and
+  `review.level.default` are covered by unit tests only; no live deployment
+  receipt exists in this repository. The first live review after a deploy is
+  the evidence.

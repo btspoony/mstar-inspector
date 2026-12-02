@@ -441,14 +441,18 @@ var is not durable on staging.
 
 **No review control is a plain var, and nothing here changes review
 behaviour.** Every review setting is a D1 row read per decision point, so the
-var wipe costs nothing: per-App `github_apps.review_level` (dashboard Settings
-— Quick / Standard / Deep / follow the operator default) with the operator
-default `review_runtime_settings` key `review.level.default`; per-App
-`github_apps.review_enabled` (dashboard Pause/Resume), `review_trigger_mode`,
-`check_min_score` / `check_pass_verdicts`, `sandbox_image_id` and the owner
-allowlist; the `review_global` server flag; and the system/workspace
-concurrency caps. `docs/runtime-configuration.md` is the inventory. There is
-no deployment-wide review depth and no deployment-level brake *var* — do not
+var wipe costs nothing. Trigger mode, depth, the Check gate, draft review,
+and the business pause live on `review_targets` (a target with
+`follow_workspace_defaults = 1` reads the workspace defaults, including
+`workspaces.default_review_level` and `workspaces.check_min_score`). A null
+effective level falls through to `review.level.default`. The runtime image is
+`review_bots.sandbox_image_id`. `github_apps.review_enabled` remains an
+operational pause the webhook and the consumer still honor; the dashboard
+pause writes the target (or `workspaces.default_review_enabled` when the
+target follows the workspace). `0067` dropped the owner allowlist. The
+`review_global` server flag and the system/workspace concurrency caps are
+unchanged. `docs/runtime-configuration.md` is the inventory. There is no
+deployment-wide review depth and no deployment-level brake *var* — do not
 introduce one (`.env.example`).
 
 Sign-in itself needs no plain var: it is open to any GitHub login (§ 6).
@@ -1086,11 +1090,11 @@ take the snapshot **before pushing the merge** that carries `0024`/`0025`
 | `0015_provider_verification` | per-App key `verified_at`/`verified_status` + `app_provider_models` cache |
 | `0016_users_login_nocase_unique` | NOCASE unique index on `users.github_login` — case-insensitive membership uniqueness (QC W-1) |
 | `0017_app_model_chains` | default + named model chains (`app_model_chains` + `app_model_chain_seats`), backfilled from `app_model_config`/`app_model_roles` |
-| `0018_app_sandbox_images` | `github_apps.sandbox_image_id` NOT NULL DEFAULT 'omp' — backfills live AND soft-deleted rows, so no manager visit is needed after deploy |
+| `0018_app_sandbox_images` | `github_apps.sandbox_image_id` NOT NULL DEFAULT 'omp' — backfills live AND soft-deleted rows, so no manager visit is needed after deploy. `0116` copies the value onto `review_bots.sandbox_image_id` and drops the App column; the live write is the bot row |
 | `0019_github_apps_metadata` | five metadata-only ADD COLUMNs caching the App's public GitHub profile (`github_name`/`github_description`/`github_html_url`/`github_avatar_url`/`github_metadata_synced_at`) for the settings info card — all nullable, safe over a live DB |
 | `0020_finding_lifecycle` | the finding-lifecycle and private pre-publication journal tables (`review_publications`, `review_findings`, `review_finding_rounds`, `review_threads`) — publication proof, closure and thread-resolution state (spec §7.1) |
 | `0021_review_checks` | the per-attempt Check registry (`review_checks`) behind the advisory Check Runs, with `UNIQUE(attempt_key, generation)` and the partial unique index keeping at most one nonterminal generation per attempt key (spec §7.1/§7.9) |
-| `0022_app_trigger_mode` | `github_apps.review_trigger_mode` TEXT NOT NULL DEFAULT 'every_push' CHECK (review_trigger_mode IN ('open','every_push','manual')) — the per-App review trigger mode (spec `review-trigger-policy.md` §2); metadata-only ADD COLUMN, existing rows (live and soft-deleted) materialize to the `every_push` default, no manager visit needed |
+| `0022_app_trigger_mode` | `github_apps.review_trigger_mode` TEXT NOT NULL DEFAULT 'every_push' CHECK (review_trigger_mode IN ('open','every_push','manual')) — the per-App review trigger mode (spec `review-trigger-policy.md` §2); metadata-only ADD COLUMN, existing rows (live and soft-deleted) materialize to the `every_push` default, no manager visit needed. `0057` moves the column onto `review_targets`; a following target reads `workspaces.default_review_trigger_mode` (`0067`) |
 | `0023_removed_logins` | `removed_logins` — removal tombstones: the key is `github_login` with the same NOCASE comparison as `users.github_login` (0016 parity), `removed_at` is required, `removed_by` is the acting operator's login (NULL when no actor was in scope). Written in the SAME transaction as the `users` row delete by the deployment-operator removal path, so `signInDashboardUser` denies a removed login on every later sign-in — the removal outranks the open sign-in — while `createUser` clears the record on a deliberate re-admission. A workspace membership removal never writes it |
 | `0024_provider_multi_key` | `app_provider_keys` moves to the per-key pool primary key `(app_id, provider, key_id)`, and the new `app_custom_provider_keys` table takes over the custom-provider key material `app_custom_providers` no longer holds. SQLite cannot change a primary key in place, so both tables are rebuilt (create → copy → drop → rename); existing rows are carried across verbatim under the empty-string `key_id` sentinel and the store promotes each row on its first touch. Forward-only: a rollback means reverting the deploy AND restoring the pre-apply snapshot taken before the apply (§ Rollback). Must apply after `0004`/`0006`/`0012`/`0015` |
 | `0025_provider_model_evidence` | `app_provider_models` moves to the per-key primary key `(app_id, provider, key_id)` — one EVIDENCE row per key instead of one aggregate row per provider, and the store recomputes the models the settings faces offer as the intersection over the current pool's keys on every read. Rebuilt (create → copy → drop → rename) with a deliberately EMPTY copy: the pre-`0025` rows are un-attributable aggregates, and this is a rebuildable derived cache, so an affected provider shows the probe-only face until EVERY current key of that provider has been re-verified: the offered set is recomputed on read as the intersection over the current pool's per-key reports, so re-verifying only ONE key of a multi-key pool still leaves it empty — each key needs its own report, and those reports must share at least one model, because that shared model is what becomes offerable. Key material, envelopes and chains are untouched. Forward-only: a rollback means reverting the deploy AND restoring the same pre-apply snapshot `0024` needs (§ Rollback). Must apply after `0004` and `0015` |
@@ -1290,10 +1294,13 @@ Plain vars — `wrangler.jsonc` `vars` / `env.production.vars`; redeploy to chan
 |---|---|---|
 | `DEPLOYMENT_MODE` | `self-hosted` at top level, `saas` in `env.production` | deployment shape (`self-hosted` \| `saas`); no default — unset/invalid fails loud. Both deploy workflows pass `saas` through `--var`, which also overrides the top-level value on a manual staging deploy |
 
-Review control is never a plain var, and it is two switches over D1.
-`github_apps.review_enabled` (dashboard Pause/Resume) gates one App, and the
-`review_global` server flag gates the enqueue face for every App (absent row =
-enabled). Both are D1 rows, so neither is subject to `keep_vars`. On a `saas`
+Review control is never a plain var. The business pause is the target's
+effective `review_enabled` (the target row, or `workspaces.default_review_enabled`
+when the target follows the workspace). `github_apps.review_enabled` is still
+read and still pauses that App when it is `0`; `0057` reset it to `1` and no
+dashboard route writes it. The `review_global` server flag gates the enqueue
+face for every App (absent row = enabled). All of these are D1 rows, so none
+is subject to `keep_vars`. On a `saas`
 deployment the console's flags page (`/_internal_admin`) sets `review_global`;
 a `self-hosted` deployment mounts no admin console (`/_internal_admin` is a
 404 there), so the operator writes that row directly — the same statement the
@@ -2036,7 +2043,7 @@ or when deliveries look dead):
 
 | Check | Where | Healthy state |
 |---|---|---|
-| Review switch | Dashboard App settings / `github_apps.review_enabled` | On (`1`) for an App that should review. A paused App (`0`) ignores every verified delivery with 2xx and records `paused`/`ignored` rather than `ok`. The per-App switch gates one App; the `review_global` server flag closes the enqueue face for every App (absent row = enabled, records `paused` too) |
+| Review switch | Repository target settings (`review_targets.review_enabled`, or `workspaces.default_review_enabled` when the target follows the workspace) | On (`1`) for a target that should review. A paused target (`0`) ignores every verified delivery with 2xx and records `paused`/`ignored` rather than `ok`. `github_apps.review_enabled = 0` still pauses that App as well. The `review_global` server flag closes the enqueue face for every App (absent row = enabled, records `paused` too) |
 | Webhook URL | GitHub App settings → Webhook | `https://<worker-host>/webhook/<workspace_id>/<app_id>` — the per-App route (both segments must match the App's settings card) |
 | Webhook secret | GitHub App settings → Webhook | A secret is set (masked). The manifest flow's GitHub-generated secret is stored encrypted in the dashboard; changing it on GitHub without updating the dashboard breaks signature verification → `rejected` (401) deliveries |
 | Active | GitHub App settings → Webhook | The **Active** checkbox is on and the App is not suspended; the dashboard row's status is `active` (a disabled row 404s the per-App route) |
@@ -2173,11 +2180,12 @@ Operationally that means:
   deploy. That costs nothing: the only plain vars the Worker reads are
   `DEPLOYMENT_MODE` and `PLATFORM_OPERATORS`, and both workflows supply them
   on every deploy (§ `env.production.vars` is the plain-var roster). Review
-  control is D1 rows — per-App `github_apps.review_level` (with the operator
-  default `review.level.default`), per-App `review_enabled` and trigger mode,
-  the per-App Check gate, the `review_global` server flag, and the
-  system/workspace concurrency caps — so no deploy-time variable changes how a
-  review runs (`docs/runtime-configuration.md`).
+  control is D1 rows — the target's effective depth (with the operator default
+  `review.level.default`), the target's effective pause and trigger mode, the
+  target's effective Check gate, `review_bots.sandbox_image_id`, the
+  `review_global` server flag, and the system/workspace concurrency caps — so
+  no deploy-time variable changes how a review runs
+  (`docs/runtime-configuration.md`).
 
 ## Rollback
 
@@ -2533,22 +2541,26 @@ Deployed image record (DOCS-01 baseline):
 ## Ops config
 
 `docs/runtime-configuration.md` is the inventory of every non-secret runtime
-parameter — its layer (system / workspace / per-App / deploy-time), where it is
-stored, and the value an absent row reads as — plus the secrets that stay on
-the secret store. The sections below describe how the review-related ones
+parameter — its layer (system / workspace / target / bot / deploy-time), where
+it is stored, and the value an absent row reads as — plus the secrets that stay
+on the secret store. The sections below describe how the review-related ones
 behave.
 
-### Review triggers (per App)
+### Review triggers (per target)
 
-Each App chooses when its reviews auto-start — the `review_trigger_mode`
-column (migration `0022`), set on the App's dashboard Settings page
-alongside the pause switch:
+Each repository target chooses when its reviews auto-start. The effective
+`review_trigger_mode` is `review_targets.review_trigger_mode`, or
+`workspaces.default_review_trigger_mode` when `follow_workspace_defaults = 1`
+(`0057` moved the column off the bot; `0067` added the workspace default).
+Set it on the repository's review settings (`POST /<workspaceRef>/api/targets/:targetId`)
+or on the workspace defaults (`POST /<workspaceRef>/api/targets/defaults`).
+The auto face only considers `opened`, `synchronize`, `reopened`, and
+`ready_for_review`:
 
-- `every_push` (default) — review on `opened`, `synchronize` and
-  `reopened` (the historical behavior, preserved exactly for human-authored
-  PRs — a bot-authored PR is skipped, see below).
-- `open` — the PR's first `opened` event only; pushes and reopens never
-  auto-trigger.
+- `every_push` (default) — all four of those actions (a bot-authored PR is
+  skipped, see below).
+- `open` — `opened` and `ready_for_review`. Pushes (`synchronize`) and
+  `reopened` do not auto-trigger.
 - `manual` — never auto-reviews.
 
 A PR opened by a bot account is **never** reviewed, on either face
@@ -2566,9 +2578,10 @@ In every mode, a PR comment that @mentions the App's bot — `@<slug>` or
 the canonical `@<slug>[bot]`, matched as a standalone token —
 (re-)starts a review when the commenter is the PR author or the
 repository owner (bot-sender comments are ignored; anyone else gets a
-structured warn). Two operator switches also gate every trigger path: the per-App
-pause (`review_enabled`) gates one App, and the server flag `review_global`
-closes the enqueue face for every App (absent row = enabled). In `saas` the
+structured warn). The effective target pause (`review_enabled`) gates that
+target, `github_apps.review_enabled = 0` still pauses the App, and the server
+flag `review_global` closes the enqueue face for every App (absent row =
+enabled). In `saas` the
 console's flags page (`/_internal_admin`) sets `review_global`; `self-hosted`
 mounts no admin console, so the operator writes the `server_flags` row for
 `review_global` directly (the `INSERT … ON CONFLICT` in § Secrets and vars
@@ -2581,31 +2594,37 @@ Contract:
 [`docs/specs/feature/review-trigger-policy.md`](./specs/feature/review-trigger-policy.md)
 (§2.1 classification matrix, §3 mention grammar).
 
-### Review depth (per App, with an operator default)
+### Review depth (per target, with an operator default)
 
-Each App chooses how thoroughly its reviews run — `github_apps.review_level`
-(migration `0047_review_level_per_app.sql`), set on the App's dashboard Settings page:
+Each repository target chooses how thoroughly its reviews run. The effective
+level is `review_targets.review_level`, or `workspaces.default_review_level`
+when the target follows the workspace. Both columns are null to follow the
+operator default. `0047` added the vocabulary on the old App row; `0057` moved
+the column onto the target.
 
 | Stored | Tenant label | What the consumer runs |
 |---|---|---|
-| `quick` | Quick | Bun fan-out, one seat; 10 min runner budget |
-| `default` | Standard | Bun fan-out, two seats; 10 min runner budget |
-| `deep` | Deep | one parent session (no seat split); 14 min runner budget |
-| `NULL` | Follow operator default (the resolved tier is named in the option) | the operator default below |
+| `quick` | Quick | Bun fan-out, one seat; 480 s runner budget |
+| `default` | Standard | Bun fan-out, two seats; 600 s runner budget |
+| `deep` | Deep | one parent session (no seat split); 646 s runner budget |
+| `NULL` | Follow operator default | the operator default below |
 
-The consumer reads the column on the per-message App-row read it already makes
-and resolves the tier once, before admission: `NULL` falls back to the
-`review_runtime_settings` row `review.level.default`, whose own absent-row value
-is `default`. The resolved tier rides the `guard-held` outcome, so the retry
-path never re-reads it. A stored value off the `REVIEW_LEVELS` vocabulary is
-treated as absent, never a throw — a review must still run.
+The consumer resolves the tier from `readEffectiveTargetSettings` before
+admission: a null effective level falls back to the `review_runtime_settings`
+row `review.level.default`, whose own absent-row value is `default`. The
+resolved tier rides the `guard-held` outcome, so the retry path never re-reads
+it. A stored value off the `REVIEW_LEVELS` vocabulary is treated as absent,
+never a throw — a review must still run. The enqueue-time bot picker reads
+`review_targets.review_level` itself, so a target that follows a non-null
+workspace level still selects its bot from the operator default while that
+target column is null.
 
 The operator default sits on the `/_internal_admin` runtime page, on the same
 call as the caps: `PATCH /_internal_admin/api/runtime` with
 `{"reviewLevel": {"value": "quick" | "default" | "deep"}}` (one save writes one
 parameter). The body takes the same `reviewLevel` group the GET reports, so the
-read result is a valid save body. It applies only to Apps that have not chosen a
-depth of their own.
+read result is a valid save body. It applies only where the effective level is
+null.
 
 The tier decides three bounds: the runner budget and the guard TTL are
 derived in `src/review-budget.ts` — `runnerTimeoutMs` (480 s / 600 s / 646 s)
@@ -2616,92 +2635,25 @@ review's Check is bounded separately: `CHECK_WINDOW_MS` (the round budget,
 each claim's or adoption's own begin instant rather than from one invocation,
 so a claim may outlive the invocation that opened it. None of it is a
 deploy-time var: a change applies to the next message with no redeploy, so one
-deployment can run two Apps at two depths.
+deployment can run two targets at two depths.
 
-### Owner allowlist and App visibility (per App)
+### Check gate, and the retired owner allowlist
 
-An App can restrict review work to a set of repository owners — the
-`allowlist_enabled` switch on `github_apps` plus the `app_owner_allowlist`
-table (migration `0045`), edited per App on the dashboard page's **Installed**
-tab (the owners arrive through that App's installations, so the control sits
-next to them). `0045` is additive: four `ADD COLUMN`s whose NOT NULL columns
-carry defaults — an existing row materializes the allowlist off, the gate at
-80 points on the verdict `ship it` — plus the new table, so the apply needs no
-backfill and no settings visit. Migration `0049_workspace_check_min_score.sql`
-adds a nullable workspace default floor (`workspaces.check_min_score`); Apps
-connected afterwards start at it (platform default 60) and existing Apps keep
-their stored floor.
+The Check floor and the passing verdicts are the target's effective
+`check_min_score` and `check_pass_verdicts`. The workspace floor is
+`workspaces.check_min_score` (migration `0049`; NULL reads as 60). A following
+target uses that floor. A target that does not follow uses its own column,
+whose DDL default is still the historical 80 from the move in `0057`.
 
-- **Off by default: no owner is filtered.** Every owner is reviewed as before.
-  What the switch does not govern is the read itself: admission reads the
-  allowlist row for every classified delivery that carries a repository owner,
-  on and off alike, so the failed read below applies while the switch is off
-  too — a `500` and a GitHub retry where nothing used to be read at all.
-- **On:** a delivery is admitted only when its `repository.owner.login` is
-  listed, on the `pull_request` trigger and the `issue_comment` mention alike.
-  Logins compare case-insensitively; the stored list keeps the operator's case.
-- **A refused delivery is answered `200` and writes nothing.** "Nothing" is
-  exact: no `webhook_deliveries` row, no PR ledger row, no `last_webhook_at`
-  touch and no enqueued job. `200` is deliberate — a refusal is a policy
-  outcome, not a retryable error, and GitHub redelivers non-2xx responses. The
-  only trace is one structured warn whose `event` is `owner_not_allowlisted`;
-  its `detail` carries `workspace_id=`, `app_id=` and the refused `owner=`.
-  Grep it with `wrangler tail`. Refusals never reach the delivery ledger, so
-  that line is the only evidence a delivery was refused rather than lost.
-- **Enabled with an empty list refuses every owner** (fail closed). The form
-  warns before saving and the save still lands — an empty list is a deliberate,
-  legal state.
-- **Scope:** the gate is per App and applies to that App's own installs. One
-  App's list never changes another App's deliveries.
-- **Visibility never gates admission.** The allowlist applies for every cached
-  `github_visibility` value: `private` only adds a note under the allowlist
-  control, so a stale `private` cache can never leave the gate inert.
+`0057` moved `allowlist_enabled` and the owner list onto the target.
+`0067_repo_target_identity.sql` dropped `allowlist_enabled` and
+`target_owner_allowlist` and did not copy the rows. There is no owner
+allowlist to enable, and a delivery is not refused for an owner login.
 
-**Visibility is probed, not read.** Whether an App is public or private has no
-authenticated API field, so the dashboard probes it anonymously — `GET
-https://api.github.com/apps/{slug}` with no credentials (3-second budget, no
-retries). The probe must stay unauthenticated: an App JWT makes a private App
-answer `200` and erases the distinction.
-
-| Probe answer | Result |
-|---|---|
-| `200` | stored as `public` |
-| `404` | stored as `private` |
-| any other status, or a timeout | keep the stored value, on the metadata-refresh path and on an allowlist enable alike |
-| never probed (NULL column) | reads as `unknown` |
-
-The probe runs during the App's metadata refresh and again whenever the owner
-allowlist is switched on, so an answered probe, not a stale cache, drives the
-note the Settings page shows. An inconclusive answer keeps the previously
-stored value on both paths: admission never reads the cache, so a no-answer
-invalidates nothing. A `404` is ambiguous (a missing
-or renamed slug answers the same), so a stored `private` is a UI hint, never
-proof and never an enforcement switch:
-
-- Every App renders the allowlist control on its Installed tab, whatever the
-  cached visibility; a cached `private` only adds a note under it that the
-  stored list still applies. Admission never reads the cache, so the list is
-  enforced either way.
-- No cached value changes admission: `public`, `private` and `unknown` all
-  enforce the list alike.
-- Caching visibility writes that column only; `updated_at` stays the
-  operator-mutation timestamp.
-
-**Read failures on the admission path fail closed.** A failed allowlist read —
-a thrown store read, or a null on a row that was read moments earlier — refuses
-the delivery with `500` and writes nothing: no `webhook_deliveries` row, no PR
-ledger row, no `last_webhook_at` touch and no enqueue. GitHub then retries the
-delivery. It logs `owner_allowlist_read_failed` or
-`owner_allowlist_row_vanished`; grep them with `wrangler tail`. The direction
-is deliberate:
-
-- the read IS the gate, so "cannot read" must not mean "admit every owner";
-- a degraded D1 costs delayed deliveries (GitHub redelivers 5xx), never
-  silently admitted work;
-- an App row or review row that cannot be read concludes the Check `failure`
-  for the same reason: a pass would assert a review bar that was never
-  evaluated. A `500` GitHub retries and a Check conclusion a human reads are
-  two surfaces of one rule — an unreadable input refuses to pass.
+`github_apps.github_visibility` remains a UI hint. The metadata refresh probes
+`GET https://api.github.com/apps/{slug}` with no credentials: `200` stores
+`public`, `404` stores `private`, and any other answer keeps the stored value.
+NULL reads as `unknown`. The cache never gates admission.
 
 ### Queue consumer concurrency — deploy-time ceiling and runtime caps
 

@@ -110,7 +110,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 7. **配置 App** —— 在该 App 的 dashboard Settings 页添加审查模型所需的 provider API key（BYOK，加密落
    D1）和模型链。缺这些的 App 审查会 fail-closed——见 [Per-App 配置](#per-app-配置)。
 
-8. **开启审查并提交 PR** —— 审查默认按 App 开启（dashboard 的 Pause/Resume 与 App 的**审查触发**模式共同构成审查开关，默认 `every_push`；不存在部署级总闸），在安装了该 App 的仓库里开一个（或更新一个）PR。设为 `manual` 时开 PR 不会触发审查，但 PR 作者或仓库 owner 在 PR 评论中 @提及 App 仍会触发：
+8. **开启审查并提交 PR** —— 审查默认按仓库目标开启（目标的暂停与**审查触发**模式；默认 `every_push`，跟随工作区的目标使用工作区默认值；不存在部署级总闸），在已有目标的仓库里开一个（或更新一个）PR。设为 `manual` 时开 PR 不会触发审查，但 PR 作者或仓库 owner 在 PR 评论中 @提及 App 仍会触发：
 
    审查在 sandbox 容器内运行，结果以单条评论出现在 PR 上（upsert——force-push 不会产生评论刷屏）。
 
@@ -118,8 +118,8 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 - **Per-App 路由**：GitHub 把 webhook 送到 `POST /webhook/:webhookPath`。Worker 解析该 webhook 路径、用该 App
   解密出的 secret 验签，入队一条带 App 身份的审查任务。审查没有其他入口。
-- **所有者允许名单（按 App）**：App 的 dashboard 页面上「已安装」标签页带有一个所有者允许名单开关（即该 App 的 `allowlist_enabled` 设置，由迁移 `0045` 引入）。它**默认关闭**，关闭时不筛选任何所有者——所有所有者都照旧被审查。开启后，该 App 只审查其列出的仓库所有者发来的投递——`pull_request` 触发与 `issue_comment` 提及皆然。来自未列出所有者的投递会得到 `200`，且**不留任何痕迹**：没有 `webhook_deliveries` 行、没有 PR 台账行、不更新 `last_webhook_at`、也不入队任务——唯一的记录是一条结构化的 worker 日志行（event 为 `owner_not_allowlisted`）。开关开启而名单为空时会拒绝所有所有者；页面在保存前会给出警告。该门禁按 App 生效，只作用于该 App 自己的安装，且从不读取缓存的 visibility——`private` 的 App 与其公开时一样强制执行自己的名单。允许名单读取失败则是相反的情形，走 **fail-closed**，且开关并不豁免它：凡携带仓库所有者的投递，无论开关开启还是关闭都会读取允许名单行，因此该投递会得到 `500`，其余写入同样为零（没有 delivery 行、没有 PR 台账行、不更新 `last_webhook_at`、不入队），由 GitHub 重投，而不是让投递越过一个从未生效的门禁。
-- **GitHub App 可见性（visibility）**：App 是公开还是私有并没有 API 字段，因此 dashboard 以匿名方式探测（`GET /apps/{slug}`：`200` 为公开，`404` 为私有；其它任何响应在两条路径上都保留已存的值（元数据刷新与开启允许名单时的强制探测）；从未探测过的 App 读作 `unknown`），并把结果缓存为 `github_visibility`。`404` 也可能是 slug 缺失或改名所致，因此 `private` 只是界面提示，而非执行开关：无论缓存值为何，「已安装」标签页都会显示允许名单控件，缓存为 `private` 时只是多出一行说明，指出已存储的名单仍然生效，而准入从不读取该缓存。保存一个开启的允许名单时，只要该 App 有 slug 就会强制重新探测，因此驱动这行说明的是探测到的答案，而非陈旧缓存（无应答时保留已存值）；而 slug 从未同步成功的 App 无从探测，保留已存的值。允许名单读取失败会以 `500` 拒绝该投递——与 Check 路径在配置不可读时的方向一致。准入顺序、日志与探测结果对照表见 [`docs/deploy.md` § Owner allowlist and App visibility](docs/deploy.md#owner-allowlist-and-app-visibility-per-app)。
+- **所有者允许名单**：已退役。`0057` 把它挪到目标上，`0067` 删除了 `allowlist_enabled` 与 `target_owner_allowlist`。投递不再因仓库所有者被拒绝。见 [`docs/deploy.md` § Check gate, and the retired owner allowlist](docs/deploy.md#check-gate-and-the-retired-owner-allowlist)。
+- **GitHub App 可见性（visibility）**：App 是公开还是私有并没有 API 字段，因此元数据刷新以匿名方式探测（`GET /apps/{slug}`：`200` 为公开，`404` 为私有；其它响应保留已存值；从未探测过的 App 读作 `unknown`），并把结果缓存为 `github_visibility`。`404` 也可能是 slug 缺失或改名所致，因此 `private` 只是界面提示。准入从不读取该缓存。
 - **Queue → Sandbox**：Cloudflare Queue consumer 在一次性 Sandbox 容器里 clone PR 并运行多席位 agent 会话——见 [Agent 运行时](#agent-运行时)。
 - **用途受限的凭据**：Worker 从单一认证点铸造两份 installation grant，各自限定在一个仓库。Sandbox
   总是拿到 `sandbox-read` grant（`contents: read`、`metadata: read`、`pull_requests: read`——最后一项
@@ -132,11 +132,8 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
   `checks: write` 仅为 advisory review Check Run 存在。
 - **Advisory Check runs**：符合条件的审查会在被审 commit 上先出现一个进行中的 Check Run
   （名为 `mstar-inspector review`），随后终态化为 `success` 或 `failure`。`success` 的含义是审查
-  **已发布且满足该 App 的审查门禁**——其 verdict 属于 App 的通过 verdict 集合，且 tally 分数不低于
-  App 的分数下限。门禁是该 App 在 Settings 页上的逐 App 配置；从此以后接入的 App 以所属工作区的默认分数下限
-  起始（平台默认 60），而在此变更之前就已存在的 App 保留自己已存储的下限。在门禁列加入时就已存在的 App 带着迁移
-  `0045` 物化的默认值 80，除非其 Settings 页此后写入了别的下限；若该页写入的正是 80，则与从未改写过的 App
-  无法区分，系统不会自动改写任何下限。只有 verdict 属于该 App 的通过集合（默认 `ship it`）且分数达到该 App 下限的
+  **已发布且满足该目标的审查门禁**——其 verdict 属于目标的通过 verdict 集合，且 tally 分数不低于
+  目标的分数下限。门禁是目标的有效 `check_min_score` 与 `check_pass_verdicts`（目标跟随工作区时用工作区默认值；工作区下限为 NULL 时读作 60）。不跟随的目标使用自己的下限，列默认值仍是历史的 80。只有 verdict 属于通过集合（默认 `ship it`）且分数达到该下限的
   审查，才能通过门禁。确认的降级发布、发布未确认、
   执行失败，或已发布但未达门禁的审查，均为 `failure`。结论**绝不是**批准、merge 门禁或
   `REQUEST_CHANGES` 等价物，App 也从不请求这些。结论由持久化的发布证据加上已应用的 review 决定，
@@ -186,7 +183,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 ## 运维
 
-- **审查控制**：per-App `review_enabled`（dashboard 的 Pause/Resume）与 App 的审查触发模式（首次打开 / 每次推送 / 仅手动）共同决定审查是否启动——不存在部署级总闸。暂停的 App 仍返回 2xx 且零入队，webhook 保持健康。
+- **审查控制**：目标的有效 `review_enabled` 是 dashboard 暂停（目标跟随工作区时用工作区默认值）。`github_apps.review_enabled = 0` 仍会暂停该 App。不存在部署级总闸变量。暂停仍返回 2xx 且零入队，webhook 保持健康。清单见 [`docs/runtime-configuration.md`](docs/runtime-configuration.md)。
 - **失败语义、回滚、secrets 清单、完整 Multi-App go-live checklist** → [`docs/deploy.md`](docs/deploy.md)。
 - **切定版发版** → [`docs/release.md`](docs/release.md) 与 [Releases 页面](https://github.com/btspoony/mstar-inspector/releases)。
 
