@@ -285,7 +285,7 @@ const BUDGET_LIMITS: Record<LimitedBy, true> = {
 };
 
 function isCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isCountOrNull(value: unknown): value is number | null {
@@ -308,6 +308,9 @@ function isBudgetOutcome(value: unknown): value is BudgetExhaustedOutcome {
   if (typeof record.budgetWindow !== "string" || !Object.hasOwn(BUDGET_WINDOWS, record.budgetWindow)) return false;
   if (typeof record.limitedBy !== "string" || !Object.hasOwn(BUDGET_LIMITS, record.limitedBy)) return false;
   if (typeof record.tier !== "string" || !Object.hasOwn(BUDGET_TIERS, record.tier)) return false;
+  // A preparation stop happens before runner allocation: it is derived-cap by
+  // definition, so a tier ceiling in that window is a contradictory fact.
+  if (record.budgetWindow === "preparation" && record.limitedBy === "tier-ceiling") return false;
   if (typeof record.budgetMs !== "number" || !Number.isFinite(record.budgetMs) || record.budgetMs < 0) return false;
   if (!isCountOrNull(record.seatsDispatched) || !isCountOrNull(record.seatsStopped)) return false;
   if (

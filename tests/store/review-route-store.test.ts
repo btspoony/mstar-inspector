@@ -432,6 +432,7 @@ describe("knownStop row state", () => {
       { ...STOP.budgetOutcome, budgetMs: Number.POSITIVE_INFINITY },
       { ...STOP.budgetOutcome, seatsStopped: 4 },
       { ...STOP.budgetOutcome, seatsDispatched: 1.5 },
+      { ...STOP.budgetOutcome, seatsDispatched: Number.MAX_SAFE_INTEGER + 1 },
       { ...STOP.budgetOutcome, changedLines: -2 },
     ];
     for (const budgetOutcome of variants) {
@@ -455,6 +456,32 @@ describe("knownStop row state", () => {
       await overwrite(db, value);
       expect({ value, knownStop: await readKnownStop(db, ATTEMPT) }).toEqual({ value, knownStop: null });
     }
+  });
+
+  test("a preparation window limited by the tier ceiling is contradictory", async () => {
+    const db = createMigratedTestD1();
+    await seedHandoff(db, ATTEMPT);
+    // Both the outer verdict and the persisted outcome claim the tier ceiling,
+    // yet a preparation stop happened before any allocation could reach it.
+    await overwrite(db, {
+      code: "review.budget.preparation_spent",
+      limitedBy: "tier-ceiling",
+      budgetOutcome: { ...STOP.budgetOutcome, budgetWindow: "preparation", limitedBy: "tier-ceiling" },
+    });
+    expect(await readKnownStop(db, ATTEMPT)).toBeNull();
+
+    // The legitimate preparation pair still reads back.
+    const legit = {
+      code: "review.budget.preparation_spent" as const,
+      limitedBy: "derived-cap" as const,
+      budgetOutcome: {
+        ...STOP.budgetOutcome,
+        budgetWindow: "preparation" as const,
+        limitedBy: "derived-cap" as const,
+      },
+    };
+    await overwrite(db, legit);
+    expect(await readKnownStop(db, ATTEMPT)).toEqual(legit);
   });
 
   test("no handoff row answers false and reads null", async () => {
