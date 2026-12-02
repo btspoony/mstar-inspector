@@ -266,16 +266,29 @@ assumed away, and three owners cover it in order — each named, none implied:
      refusal round's accounting (`ensureRecheckAccounting`) re-evaluates the
      same guard inside EACH of its writes: the duty row and its
      `${attemptId}:recheck` row are one guarded batch, and the attribution fact
-     plus both discharges are another. A replay that loses the row after the
-     take therefore lands no accounting at all; the row stays selected and the
-     next pass finishes the round. (The attribution LINE is at-least-once by
-     contract — a line whose fact did not land is re-emitted, never the
-     reverse.)
-     The commit's failed-claim stamp is written only through a durable INTENT
-     (`review_settlement_stamp_intents`): the owning pass takes the window in
-     one guarded D1 write, performs the KV round trip inside it, and releases
-     it. KV has no compare-and-set, so no read before the put can own the
-     window; the dead letter's stamp arm is what checks the intent.
+     plus both discharges are another. The first batch is then PROVEN by reading
+     the duty (and the owed row) back — renewed eligibility is not evidence that
+     a refused insert landed — and an unproven batch stops the round before the
+     attribution line is emitted or anything is discharged. The duty and marker
+     DELETEs require the durable attribution fact and the owed row inside their
+     own predicates, so a second batch can never discharge an obligation whose
+     `${attemptId}:recheck` row is missing. A replay that loses the row after the
+     take therefore lands no accounting at all; the row stays selected, keeps its
+     duty and marker, and the next pass finishes the round. (The attribution
+     LINE is at-least-once by contract — a line whose fact did not land is
+     re-emitted, never the reverse.)
+     The commit's failed-claim stamp is written only through a durable RECEIPT
+     (`review_settlement_stamp_intents`): the pass that created the record takes
+     it in one guarded D1 write — carrying the head-wide key, its TTL and a
+     token — performs the KV round trip inside it, and, on a proven
+     `written`/`done`, records `claim-stamp` and deletes that exact token in ONE
+     D1 batch. KV has no compare-and-set, so no read before the put can own the
+     window; the dead letter's stamp arm is what checks the receipt. The receipt
+     is not a timeout lock: a later pass RESUMES the same idempotent put (even
+     with `owned === false`) after verifying the durable record and matching
+     key, so a crash before the put is completed instead of being named missing.
+     A late duplicate put can only repeat a value, never create the first put
+     after a dead letter.
    - **Check proof.** The one effect this pass cannot produce is the Check
      conclusion, so it records `check` only from the attempt's frozen
      `(attempt_key, attempt_generation)` pair, read as a three-value proof
@@ -329,11 +342,11 @@ assumed away, and three owners cover it in order — each named, none implied:
      replayer's launch term applies to the incomplete lane only, because the
      lost-reply lane reaches the same write over the `launched` launch it
      releases, and borrowing the replayer's term there would refuse its
-     authorized arm. The stamp arm additionally requires that no live stamp
-     intent exists for the row — an owning pass holds that window through its KV
-     write, and naming the arm under it would let the put land after the name; an
-     intent older than `STAMP_INTENT_STALE_MS` (the route's own recovery window)
-     is ignored, so a dead holder cannot block the name forever.
+     authorized arm. The stamp arm additionally requires that NO stamp receipt
+     exists for the row — at any age. An intent is the original owner's
+     already-authorized write, resumed by a later pass, and naming the arm under
+     it would let that put land after the name; its deletion rides the receipt,
+     so the fence ends exactly when the success is durable.
      `check-local-abandoned` has no authorized revival in this contract:
      `reopenTerminalCorrection` reopens only `remote-unconfirmed`, never
      `local-error`, so such a handoff stays dead-lettered until an owner acts.
@@ -381,8 +394,8 @@ assumed away, and three owners cover it in order — each named, none implied:
      and its write succeeds; a persistent retryable fault can still prevent
      recording. No fixed per-row completion interval is promised.
    It lands the effects that need no dead host's memory — the failure row, marked
-   `settlement replay: …`, and the commit's failed-claim stamp, written inside a
-   durable stamp intent — and completes
+   `settlement replay: …`, and the commit's failed-claim stamp, written through a
+   durable stamp receipt — and completes
    the mark only when the UNION of every execution's effects covers the
    settlement's obligation (row, the Check when the attempt had one, the stamp
    when the delivery names a commit). A completed settlement is immutable: the

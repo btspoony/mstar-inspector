@@ -55,6 +55,14 @@ beforeEach(() => {
   h = createConsumerHarness();
 });
 
+/** The durable stamp receipts one attempt still holds. */
+function stampIntentCount(db: TestD1, attemptId: string): number {
+  const row = db.raw
+    .prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents WHERE attempt_id = ?")
+    .get(attemptId) as { n: number };
+  return row.n;
+}
+
 function makeRef(payload: ReturnType<typeof makePayload>): AttemptRef {
   return {
     attemptId: ATTEMPT_ID,
@@ -1605,6 +1613,140 @@ describe("the bounded incomplete-settlement lane", () => {
       settlement_dead_letter: null,
     });
   });
+
+  test("a refused recheck insert whose eligibility returns cannot discharge the duty without its row", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedIncomplete(db, FRESH, payload, "[]");
+    // note: The dead host's refusal round: the marker, a duty that SHIPPED a failure,
+    // no `:recheck` row and no attribution.
+    db.raw
+      .prepare(`INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)`)
+      .run(FRESH, 1_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+         VALUES (?, ?, ?, 'failed', ?)`,
+      )
+      .run(FRESH, payload.head_sha, "the recheck round threw", 1_000);
+    let armed = false;
+    let restored = false;
+    const racingDb: D1Like = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        // The round's `${attempt}:recheck` failure row: the accounting batch.
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("quota_scope")) armed = true;
+        return statement;
+      },
+      batch: async (statements: D1StatementLike[]) => {
+        const refused = armed && !restored;
+        if (refused) {
+          armed = false;
+          // A concurrent delivery's unknown paid state refuses the batch...
+          db.raw
+            .prepare(
+              `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+               VALUES (?, 'launched', 890, 895)`,
+            )
+            .run(FRESH);
+        }
+        const results = await db.batch(statements);
+        if (refused) {
+          // ...and eligibility RETURNS before any discharge could run.
+          restored = true;
+          db.raw
+            .prepare(
+              `UPDATE review_launches SET state = 'failed', failed_at_ms = ?, result_outcome = 'failed'
+                WHERE attempt_id = ?`,
+            )
+            .run(NOW, FRESH);
+        }
+        return results;
+      },
+      raw: db.raw,
+    } as D1Like;
+    const env = { ...(await h.makeEnv({ DB: racingDb as never })), log: h.testLog };
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    // note: Renewed eligibility is not proof the refused insert landed. The proof read
+    // stops the round: no `${attempt}:recheck` row, no attribution fact, no accounted
+    // line, and the duty + marker survive for a later sweep.
+    expect(restored).toBe(true);
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(`${FRESH}:recheck`),
+    ).toEqual({ n: 0 });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_attributions").get()).toEqual({ n: 0 });
+    expect(h.logLines.some((line) => line.msg.includes("recheck round accounted"))).toBe(false);
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(FRESH)).toEqual({
+      n: 1,
+    });
+    expect(db.raw.prepare("SELECT failure_error FROM review_recheck_duties WHERE attempt_id = ?").get(FRESH)).toEqual({
+      failure_error: "the recheck round threw",
+    });
+    expect(settlementRow(db, FRESH)).toMatchObject({
+      settled_ms: null,
+      settlement_dead_letter: null,
+    });
+
+    // note: A later clean pass lands the real row, then emits attribution and discharges.
+    await reconcileReviewRoute({ ...env, DB: db as never, REVIEW_QUEUE: queue as never }, NOW + 60_000);
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(`${FRESH}:recheck`),
+    ).toEqual({ n: 1 });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_attributions WHERE attempt_id = ?").get(FRESH)).toEqual({
+      n: 1,
+    });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_duties WHERE attempt_id = ?").get(FRESH)).toEqual({ n: 0 });
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(FRESH)).toEqual({ n: 0 });
+  });
+
+  test("a crashed owner's intent is completed by the next pass in the incomplete lane", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    // note: The settlement STARTED and nothing else went wrong except the crash: the
+    // failure record and the receipt are durable, the KV put never ran, and the next
+    // pass is `owned: false` — it resumes the receipt instead of naming the stamp missing.
+    await seedIncomplete(db, FRESH, payload, '["failure-row"]');
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'consumer', 'replay', ?)`,
+      )
+      .run(FRESH, payload.installation_id, payload.owner, payload.repo, payload.pr_number, payload.head_sha, FRESH);
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_stamp_intents (attempt_id, token, claim_key, ttl_seconds, created_ms)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        FRESH,
+        "crashed-token",
+        idemKey({
+          installation_id: payload.installation_id,
+          owner: payload.owner,
+          repo: payload.repo,
+          pr_number: payload.pr_number,
+          head_sha: payload.head_sha!,
+        }),
+        86_400,
+        1,
+      );
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toHaveLength(1);
+    expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(
+      expect.arrayContaining(["failure-row", "claim-stamp"]),
+    );
+    expect(settlementRow(db, FRESH)).toMatchObject({ settled_ms: expect.any(Number), settlement_dead_letter: null });
+    expect(
+      db.raw.prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents WHERE attempt_id = ?").get(FRESH),
+    ).toEqual({ n: 0 });
+  });
 });
 
 describe("a rejection is not an observation", () => {
@@ -2027,25 +2169,34 @@ describe("a persisted launch that never staged a publication", () => {
       .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
       .run(JSON.stringify({ run: { stdout: "", exitCode: 0 } }), UNPUBLISHED_ATTEMPT);
 
-    // note: Pass 1 is INTERRUPTED after the row and its fact landed: the claim write
-    // faults, so the obligation stays open (no `settled_ms`).
-    h.kvState.putError = new Error("KV write failed");
+    // note: The record landed but the host died BEFORE taking a stamp receipt, so no
+    // pass may write a first claim (KV has no compare-and-set). The open Check is still
+    // owed, so no dead letter is recorded yet.
+    db.raw
+      .prepare(`UPDATE review_attempt_handoffs SET settled_effects = '["failure-row"]' WHERE attempt_id = ?`)
+      .run(UNPUBLISHED_ATTEMPT);
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'consumer', 'replay', ?)`,
+      )
+      .run(
+        UNPUBLISHED_ATTEMPT,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        UNPUBLISHED_ATTEMPT,
+      );
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
-    expect(failureRows(db)).toHaveLength(1);
-    expect(row()).toMatchObject({ settled_ms: null, settlement_dead_letter: null });
-    expect(JSON.parse(row().settled_effects!)).toEqual(["failure-row"]);
-
-    // note: A clean pass cannot prove ownership of the stamp (KV has no
-    // compare-and-set), so it writes nothing — but the open Check is still owed, so
-    // no dead letter is recorded yet.
-    h.kvState.putError = undefined;
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
     expect(failureRows(db)).toHaveLength(1);
     expect(row()).toMatchObject({
       settled_ms: null,
       settled_effects: '["failure-row"]',
       settlement_dead_letter: null,
     });
+    expect(stampIntentCount(db, UNPUBLISHED_ATTEMPT)).toBe(0);
 
     // note: The Check concludes; the settlement can never be discharged, so the pass
     // names the one effect it may not write and leaves the lane — `settled_ms` stays
@@ -2232,7 +2383,7 @@ describe("a persisted launch that never staged a publication", () => {
     });
   });
 
-  test("an interrupted retry leaves exactly one failure row", async () => {
+  test("an interrupted retry resumes its receipt and leaves exactly one failure row", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     await seedUnpublished(db, payload);
@@ -2240,19 +2391,20 @@ describe("a persisted launch that never staged a publication", () => {
     const queue = { send: async () => {} };
 
     // note: The failure row lands, then the claim write faults: the pass leaves the
-    // obligation open (no `settled_ms`) instead of certifying it.
+    // obligation open (no `settled_ms`) instead of certifying it. Its receipt is durable.
     h.kvState.putError = new Error("KV write failed");
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
     expect(failureRows(db)).toHaveLength(1);
     expect(unpublishedSettlement(db).settled_ms).toBeNull();
+    expect(stampIntentCount(db, UNPUBLISHED_ATTEMPT)).toBe(1);
 
-    // note: Repeated passes never re-record the effect they can read back. The stamp is
-    // owed and unrepairable by a non-owner (KV has no compare-and-set), so the settlement
-    // stays incomplete — no duplicate failure row, no false completion.
+    // note: Repeated passes never re-record the effect they can read back; a later pass
+    // resumes the receipt (the owning pass's already-authorized put) and completes it.
     h.kvState.putError = undefined;
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
     expect(failureRows(db)).toHaveLength(1);
-    expect(unpublishedSettlement(db).settled_ms).toBeNull();
+    expect(unpublishedSettlement(db).settled_ms).toEqual(expect.any(Number));
+    expect(stampIntentCount(db, UNPUBLISHED_ATTEMPT)).toBe(0);
 
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 120_000);
     expect(failureRows(db)).toHaveLength(1);
@@ -4206,7 +4358,14 @@ describe("the publication-failure settlement under QC scrutiny", () => {
       .get(attemptId) as { settled_ms: number | null; settled_effects: string | null };
   }
 
-  test("F-A: an unreadable claim is owed, not settled — and no non-owner repairs it", async () => {
+  function stampIntents(db: TestD1, attemptId = "attempt-qc"): number {
+    const row = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents WHERE attempt_id = ?")
+      .get(attemptId) as { n: number };
+    return row.n;
+  }
+
+  test("F-A: an unreadable claim is owed, not settled — and the next pass resumes its receipt", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     await seed(db, payload);
@@ -4233,20 +4392,22 @@ describe("the publication-failure settlement under QC scrutiny", () => {
     const queue = { send: async () => {} };
 
     // note: The row and its fact land, but the claim could not be READ — so the stamp is
-    // not a fact and the settlement must stay owed.
+    // not a fact and the settlement must stay owed. The owner's receipt is durable.
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
     expect(failureRows(db)).toHaveLength(1);
     expect(settlement(db).settled_ms).toBeNull();
     expect(claims.get(claimKey)).toBe("1");
+    expect(stampIntents(db)).toBe(1);
 
-    // residual: the owner's write faulted, so the stamp stays owed. A later pass cannot
-    // prove it owns the settlement (KV has no compare-and-set), so no repair is attempted:
-    // the head's stale sentinel remains, and exactly one failure row stands.
+    // note: The receipt is not a timeout lock: a later pass RESUMES the original
+    // owner's already-authorized write (owned is false, the intent is the authority),
+    // and the receipt lands with it.
     failReads = false;
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
-    expect(claims.get(claimKey)).toBe("1");
-    expect(settlement(db).settled_ms).toBeNull();
+    expect(claims.get(claimKey)).toBe("failed");
+    expect(settlement(db).settled_ms).toEqual(expect.any(Number));
     expect(failureRows(db)).toHaveLength(1);
+    expect(stampIntents(db)).toBe(0);
   });
 
   test("F-B: a completed settlement never acts on the head-wide claim", async () => {
@@ -4321,7 +4482,6 @@ describe("the publication-failure settlement under QC scrutiny", () => {
         key: settledKey,
         ttlSeconds: 1_800,
         owned: false,
-        nowMs: NOW,
       }),
     ).toBeNull();
     expect(settledKv.claims.get(settledKey)).toBe("1");
@@ -4338,7 +4498,6 @@ describe("the publication-failure settlement under QC scrutiny", () => {
         key: loserKey,
         ttlSeconds: 1_800,
         owned: false,
-        nowMs: NOW,
       }),
     ).toBeNull();
     expect(loserKv.claims.get(loserKey)).toBe("1");
@@ -4346,6 +4505,20 @@ describe("the publication-failure settlement under QC scrutiny", () => {
     // (3) The insert WINNER does write — that is the pass the stamp exists for.
     const ownerDb = await settleOnce(makePayload(), ["failure-row"]);
     const ownerKey = keyOf(makePayload());
+    const ownerPayload = makePayload();
+    // The obligation is only ever taken after the failure record is durable.
+    ownerDb.raw
+      .prepare(
+        `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
+         VALUES ('attempt-qc', ?, ?, ?, ?, ?, 'consumer', 'replay', 'attempt-qc')`,
+      )
+      .run(
+        ownerPayload.installation_id,
+        ownerPayload.owner,
+        ownerPayload.repo,
+        ownerPayload.pr_number,
+        ownerPayload.head_sha,
+      );
     const ownerKv = claimKv();
     ownerKv.claims.set(ownerKey, "1");
     expect(
@@ -4354,13 +4527,12 @@ describe("the publication-failure settlement under QC scrutiny", () => {
         key: ownerKey,
         ttlSeconds: 1_800,
         owned: true,
-        nowMs: NOW,
       }),
     ).toBe("written");
     expect(ownerKv.claims.get(ownerKey)).toBe("failed");
   });
 
-  test("F-B3: an owner whose write faulted leaves the settlement owed, and no loser writes", async () => {
+  test("F-B3: an owner whose write faulted leaves the receipt to resume, and no loser writes a first stamp", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     await seed(db, payload);
@@ -4386,18 +4558,22 @@ describe("the publication-failure settlement under QC scrutiny", () => {
     };
     const queue = { send: async () => {} };
 
-    // note: The owner's write faults: the record stands, the stamp is owed.
+    // note: The owner's write faults: the record stands, the stamp is owed, and the
+    // receipt it took is durable — the KV throw never releases it.
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
-    failPut = false;
     expect(failureRows(db)).toHaveLength(1);
     expect(settlement(db).settled_ms).toBeNull();
     expect(claims.get(claimKey)).toBe("1");
+    expect(stampIntents(db)).toBe(1);
 
-    // note: Every later pass is a non-owner: it may not repair the stamp (KV has no CAS).
+    // note: The next pass is a non-owner, but it RESUMES the receipt the owner took and
+    // completes the same idempotent put — no separate ownership grant is needed.
+    failPut = false;
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
     expect(failureRows(db)).toHaveLength(1);
-    expect(settlement(db).settled_ms).toBeNull();
-    expect(claims.get(claimKey)).toBe("1");
+    expect(settlement(db).settled_ms).toEqual(expect.any(Number));
+    expect(claims.get(claimKey)).toBe("failed");
+    expect(stampIntents(db)).toBe(0);
   });
 
   test("F-C2: a headless attempt's OWN staged journal keeps the publication ownership", async () => {

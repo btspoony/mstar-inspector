@@ -10,7 +10,6 @@ import {
   markRefusalPending,
   settlementRecordInsertStatement,
   stampOwedSettlementClaim,
-  STAMP_INTENT_STALE_MS,
   LOST_REPLY_FALLBACK_ERROR,
   LOST_REPLY_FALLBACK_SHAPE,
   readAttemptCheckProof,
@@ -704,12 +703,14 @@ describe("deadLetterSettlement", () => {
 
 /**
  * The head-wide claim stamp is a KV put, and KV has no compare-and-set: the
- * owner's window has to be durable in D1, or a dead letter named during the
- * awaited round trip is followed by a late `failed` put.
+ * owner's obligation has to be durable in D1, its success receipted there in the
+ * same batch, and a crash has to be resumable — otherwise a dead letter named
+ * during the awaited round trip (or after it) can never be undone.
  */
 describe("stamp ownership", () => {
   const NOW = 5_000;
   const ATTEMPT = "attempt-stamp-ownership";
+  const KEY = "head-claim";
 
   async function seedOpen(db: TestD1, effects = '["failure-row"]'): Promise<void> {
     const payload = { ...payloadFor(), head_sha: "e".repeat(40) };
@@ -725,80 +726,258 @@ describe("stamp ownership", () => {
     db.raw
       .prepare(`UPDATE review_attempt_handoffs SET settling_ms = 2_000, settled_effects = ? WHERE attempt_id = ?`)
       .run(effects, ATTEMPT);
+    // The obligation is only ever taken after the failure record is durable.
+    db.raw
+      .prepare(
+        `INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, track_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'consumer', 'replay', ?)`,
+      )
+      .run(
+        ATTEMPT,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        ATTEMPT,
+      );
   }
 
-  function intentRows(db: TestD1): number {
-    // bun:sqlite's `.get()` is untyped; this query always answers one COUNT row.
-    const row = db.raw.prepare("SELECT COUNT(*) AS n FROM review_settlement_stamp_intents").get() as { n: number };
-    return row.n;
+  function seedIntent(db: TestD1, token: string, claimKey = KEY, createdMs = NOW): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_stamp_intents (attempt_id, token, claim_key, ttl_seconds, created_ms)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(ATTEMPT, token, claimKey, 1_800, createdMs);
   }
 
-  test("a dead letter cannot be named under a live intent", async () => {
-    const db = createMigratedTestD1();
-    await seedOpen(db);
-    // note: The replay's chance is the awaited KV round trip: it names the unowned
-    // stamp there. The owner's intent must already be durable, or the name is
-    // written first and the `failed` put lands after it.
-    let named: unknown = "not-read";
-    const puts: string[] = [];
-    const kv = {
+  function intentTokens(db: TestD1): string[] {
+    return (
+      db.raw
+        .prepare("SELECT token FROM review_settlement_stamp_intents WHERE attempt_id = ?")
+        .all(ATTEMPT) as Array<{ token: string }>
+    ).map((row) => row.token);
+  }
+
+  function effects(db: TestD1): string[] {
+    const row = db.raw
+      .prepare("SELECT settled_effects AS effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT) as { effects: string | null };
+    return JSON.parse(row.effects ?? "[]") as string[];
+  }
+
+  function recordingKv(puts: string[], onGet: () => Promise<void> = async () => {}) {
+    return {
       get: async () => {
-        named = await deadLetterSettlement(
-          db,
-          { attemptId: ATTEMPT, landed: ["failure-row"], owned: false, replayEligible: true },
-          NOW,
-        );
+        await onGet();
         return null;
       },
       put: async (_key: string, value: string) => {
         puts.push(value);
       },
     } as unknown as KVNamespace;
+  }
 
-    expect(
-      await stampOwedSettlementClaim(db, kv, {
-        attemptId: ATTEMPT,
-        key: "head-claim",
-        ttlSeconds: 1_800,
-        owned: true,
-        replayEligible: true,
-        nowMs: NOW,
-      }),
-    ).toBe("written");
-    expect(named).toBeNull();
-    expect(puts).toEqual(["failed"]);
-    // The window is released, so the owed stamp is nameable only AFTER the put.
-    expect(intentRows(db)).toBe(0);
-    expect(
-      await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: ["failure-row"], owned: false, replayEligible: true }, NOW),
-    ).toBe("claim-stamp-unowned");
-  });
-
-  test("an intent left by a dead pass blocks until the stale window and is then taken over", async () => {
+  test("a dead letter cannot be named under an unfinished intent, and the receipt ends the fence", async () => {
     const db = createMigratedTestD1();
     await seedOpen(db);
-    db.raw
-      .prepare(`INSERT INTO review_settlement_stamp_intents (attempt_id, created_ms) VALUES (?, ?)`)
-      .run(ATTEMPT, NOW - STAMP_INTENT_STALE_MS + 1);
+    // note: The replay's chance is the awaited KV round trip: it names the unowned
+    // stamp there. The owner's intent must already be durable, or the name is
+    // written first and the `failed` put lands after it.
+    let named: unknown = "not-read";
+    let seen: unknown = null;
+    const puts: string[] = [];
+    const kv = recordingKv(puts, async () => {
+      seen = intentTokens(db);
+      named = await deadLetterSettlement(
+        db,
+        { attemptId: ATTEMPT, landed: ["failure-row"], owned: false, replayEligible: true },
+        NOW,
+      );
+    });
+
+    const result = await stampOwedSettlementClaim(db, kv, {
+      attemptId: ATTEMPT,
+      key: KEY,
+      ttlSeconds: 1_800,
+      owned: true,
+      replayEligible: true,
+    });
+    expect(seen).toHaveLength(1);
+    expect(named).toBeNull();
+    expect(result).toBe("written");
+    expect(puts).toEqual(["failed"]);
+    // note: The put's success is now durable BEFORE its fence ends: the receipt
+    // landed the effect and deleted the token in one batch, so the dead-letter arm
+    // can no longer classify the stamp as missing.
+    expect(intentTokens(db)).toEqual([]);
+    expect(effects(db)).toContain("claim-stamp");
+    expect(
+      await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: ["failure-row"], owned: false, replayEligible: true }, NOW),
+    ).toBeNull();
+  });
+
+  test("an intent of any age still fences the dead letter, and the resume receipts it", async () => {
+    const db = createMigratedTestD1();
+    await seedOpen(db);
+    // note: `created_ms` is operational metadata only. An old intent is a receipt a
+    // later pass resumes, so naming the stamp missing under it could be followed by
+    // the resumed put — the fence has no age.
+    seedIntent(db, "old-token", KEY, 0);
+    expect(
+      await deadLetterSettlement(
+        db,
+        { attemptId: ATTEMPT, landed: ["failure-row"], owned: false, replayEligible: true },
+        NOW,
+      ),
+    ).toBeNull();
+
+    const puts: string[] = [];
+    expect(
+      await stampOwedSettlementClaim(db, recordingKv(puts), {
+        attemptId: ATTEMPT,
+        key: KEY,
+        ttlSeconds: 1_800,
+        owned: false,
+        replayEligible: true,
+      }),
+    ).toBe("written");
+    expect(puts).toEqual(["failed"]);
+    expect(intentTokens(db)).toEqual([]);
+    expect(effects(db)).toContain("claim-stamp");
+  });
+
+  test("a second sweep cannot name the stamp missing after the KV acknowledgement", async () => {
+    const db = createMigratedTestD1();
+    await seedOpen(db);
+    // note: The put resolved, but the D1 receipt has not run yet. The fence must still
+    // hold: naming the arm here would leave the successor's receipt refused forever.
+    let named: unknown = "not-read";
     const puts: string[] = [];
     const kv = {
       get: async () => null,
       put: async (_key: string, value: string) => {
         puts.push(value);
+        named = await deadLetterSettlement(
+          db,
+          { attemptId: ATTEMPT, landed: ["failure-row"], owned: false, replayEligible: true },
+          NOW,
+        );
       },
     } as unknown as KVNamespace;
-    const input = { attemptId: ATTEMPT, key: "head-claim", ttlSeconds: 1_800, owned: true, replayEligible: true };
 
-    // note: Live intent: this pass writes nothing, and the row keeps the window.
-    expect(await stampOwedSettlementClaim(db, kv, { ...input, nowMs: NOW })).toBeNull();
-    expect(puts).toEqual([]);
-    expect(intentRows(db)).toBe(1);
+    const result = await stampOwedSettlementClaim(db, kv, {
+      attemptId: ATTEMPT,
+      key: KEY,
+      ttlSeconds: 1_800,
+      owned: true,
+      replayEligible: true,
+    });
+    expect(named).toBeNull();
+    expect(result).toBe("written");
+    expect(intentTokens(db)).toEqual([]);
+    expect(effects(db)).toContain("claim-stamp");
+  });
 
-    // note: Past the window the holder is dead, so the next pass takes the intent over
-    // and completes the write — crash recovery needs no repair path.
-    expect(await stampOwedSettlementClaim(db, kv, { ...input, nowMs: NOW + STAMP_INTENT_STALE_MS })).toBe("written");
+  test("a crashed owner's intent is resumed by a non-owner, receipted atomically", async () => {
+    const db = createMigratedTestD1();
+    await seedOpen(db);
+    // note: The record's owner crashed after taking the receipt and before any KV
+    // action. A later pass is `owned: false`, but the intent is the original
+    // owner's already-authorized write, so it RESUMES it instead of naming the
+    // stamp missing.
+    seedIntent(db, "crashed-token");
+    const puts: string[] = [];
+
+    expect(
+      await stampOwedSettlementClaim(db, recordingKv(puts), {
+        attemptId: ATTEMPT,
+        key: KEY,
+        ttlSeconds: 1_800,
+        owned: false,
+        replayEligible: true,
+      }),
+    ).toBe("written");
     expect(puts).toEqual(["failed"]);
-    expect(intentRows(db)).toBe(0);
+    expect(intentTokens(db)).toEqual([]);
+    expect(effects(db)).toContain("claim-stamp");
+  });
+
+  test("an unreadable KV outcome keeps the intent, and the retry repeats the put", async () => {
+    const db = createMigratedTestD1();
+    await seedOpen(db);
+    seedIntent(db, "retry-token");
+    const puts: string[] = [];
+    let unreadable = true;
+    const kv = {
+      get: async () => {
+        if (unreadable) throw new Error("KV read failed");
+        return null;
+      },
+      put: async (_key: string, value: string) => {
+        puts.push(value);
+      },
+    } as unknown as KVNamespace;
+    const input = { attemptId: ATTEMPT, key: KEY, ttlSeconds: 1_800, owned: false, replayEligible: true };
+
+    expect(await stampOwedSettlementClaim(db, kv, input)).toBeNull();
+    expect(puts).toEqual([]);
+    expect(intentTokens(db)).toEqual(["retry-token"]);
+    expect(effects(db)).not.toContain("claim-stamp");
+
+    unreadable = false;
+    expect(await stampOwedSettlementClaim(db, kv, input)).toBe("written");
+    expect(puts).toEqual(["failed"]);
+    expect(intentTokens(db)).toEqual([]);
+    expect(effects(db)).toContain("claim-stamp");
+  });
+
+  test("a receipt for a superseded token cannot delete its successor", async () => {
+    const db = createMigratedTestD1();
+    await seedOpen(db);
+    seedIntent(db, "old-token");
+    const puts: string[] = [];
+    // note: The window the receipt read is gone: a successor row replaced the
+    // token between the read and the batch. The old holder's delete is scoped to
+    // the token IT acquired, so the successor survives.
+    const kv = recordingKv(puts, async () => {
+      db.raw
+        .prepare(`UPDATE review_settlement_stamp_intents SET token = ? WHERE attempt_id = ?`)
+        .run("successor-token", ATTEMPT);
+    });
+
+    expect(
+      await stampOwedSettlementClaim(db, kv, {
+        attemptId: ATTEMPT,
+        key: KEY,
+        ttlSeconds: 1_800,
+        owned: false,
+        replayEligible: true,
+      }),
+    ).toBeNull();
+    expect(puts).toEqual(["failed"]);
+    expect(intentTokens(db)).toEqual(["successor-token"]);
+    expect(effects(db)).not.toContain("claim-stamp");
+  });
+
+  test("an intent for another head's claim key is not resumed", async () => {
+    const db = createMigratedTestD1();
+    await seedOpen(db);
+    seedIntent(db, "other-token", "another-head");
+    const puts: string[] = [];
+
+    expect(
+      await stampOwedSettlementClaim(db, recordingKv(puts), {
+        attemptId: ATTEMPT,
+        key: KEY,
+        ttlSeconds: 1_800,
+        owned: false,
+        replayEligible: true,
+      }),
+    ).toBeNull();
+    expect(puts).toEqual([]);
+    expect(intentTokens(db)).toEqual(["other-token"]);
   });
 });
 

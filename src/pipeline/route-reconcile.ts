@@ -275,19 +275,18 @@ async function landSettlementEffects(
     landed.add("failure-row");
   }
   if (!landed.has("claim-stamp") && handoff.payload.head_sha) {
-    // ONLY the pass that landed the record may move the head-wide key (a loser or a
-    // repair pass cannot prove its generation), and only a PROVEN write — or a
-    // proven `done` — is the stamped effect: an unreadable claim stays owed, so the
-    // head remains re-triggerable. A repair a non-owner could do is deliberately
-    // not attempted: KV has no compare-and-set, so it could overwrite a fresh
-    // delivery's claim. See `stampOwedSettlementClaim`'s residual note.
+    // A FIRST write only from the pass that landed the record (a loser or a
+    // repair pass cannot prove its generation); every pass may RESUME an
+    // existing intent, which is the original owner's already-authorized write.
+    // Only a PROVEN write — or a proven `done` — is the stamped effect: an
+    // unreadable claim stays owed, so the head remains re-triggerable. The
+    // intent is receipted (effect + token deletion) before its fence can end.
     const stamped = await stampOwedSettlementClaim(env.DB, env.IDEMPOTENCY_KV, {
       attemptId: handoff.attemptId,
       key: kvClaimKey(handoff.payload, handoff.payload.head_sha),
       ttlSeconds: IDEMPOTENCY_SECONDS,
       owned,
       replayEligible,
-      nowMs,
     });
     if (stamped === "written" || stamped === "done") landed.add("claim-stamp");
   }
@@ -318,6 +317,12 @@ async function landSettlementEffects(
  * its row are one batch (so a crash cannot leave one without the other), and so
  * are the attribution fact and the two discharges (a discharge is only valid
  * once the fact is durable).
+ *
+ * The first batch's RESULT is then proven by reading the duty (and its owed
+ * `${attemptId}:recheck` row) back: renewed eligibility is not evidence that a
+ * guarded insert landed, so an unproven first phase stops the round before the
+ * attribution is emitted or anything is discharged. The duty and marker survive
+ * for a later sweep, which lands the real row.
  *
  * A fault leaves the duty open; the row stays on the incomplete list and the next
  * pass retries.
@@ -366,29 +371,36 @@ async function ensureRecheckAccounting(
     );
   }
   if (owed.length > 0) await env.DB.batch(owed as D1PreparedStatement[]);
-  const attribution = await readRecheckAttribution(env.DB, duty.attemptId);
+  // The proof: this pass may only certify what a read-back shows durable.
+  const proven = await readRecheckDuty(env.DB, handoff.attemptId);
+  if (proven === null) return;
+  if (proven.failureError !== null && !(await recheckRowExists(env.DB, proven.attemptId))) return;
+  const attribution = await readRecheckAttribution(env.DB, proven.attemptId);
   if (!attribution) {
     // At-least-once, like the live emission: log first, then the fact. A pass
     // with no sink cannot certify a line it never emitted, so the duty stays open.
     const sink = env.log?.info;
     if (sink === undefined) {
-      throw new Error(`recheck attribution cannot be replayed for ${duty.attemptId}: no log sink`);
+      throw new Error(`recheck attribution cannot be replayed for ${proven.attemptId}: no log sink`);
     }
     sink(
       {
         ...payloadIdentityFields(handoff.payload),
-        attempt_id: duty.attemptId,
-        head_sha: duty.headSha,
-        recheck_outcome: duty.outcome,
+        attempt_id: proven.attemptId,
+        head_sha: proven.headSha,
+        recheck_outcome: proven.outcome,
         recheck_replayed: true,
       },
       "recheck round accounted — replayed by the route recovery pass",
     );
   }
+  // The discharges re-check the attribution fact and the owed row inside their
+  // DELETEs, so a row that lost eligibility between the batches keeps its duty
+  // and marker for the next pass.
   await env.DB.batch([
-    ...(attribution ? [] : [recheckAttributionStatement(env.DB, duty.attemptId, nowMs, replayEligible)]),
-    clearRecheckDutyStatement(env.DB, duty.attemptId, replayEligible),
-    clearRefusalPendingStatement(env.DB, duty.attemptId, replayEligible),
+    ...(attribution ? [] : [recheckAttributionStatement(env.DB, proven.attemptId, nowMs, replayEligible)]),
+    clearRecheckDutyStatement(env.DB, proven.attemptId, replayEligible),
+    clearRefusalPendingStatement(env.DB, proven.attemptId, replayEligible),
   ] as D1PreparedStatement[]);
 }
 

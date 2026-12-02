@@ -798,7 +798,26 @@ ON CONFLICT(attempt_id) DO NOTHING
 const READ_RECHECK_DUTY_SQL = `
 SELECT attempt_id, head_sha, failure_error, outcome FROM review_recheck_duties WHERE attempt_id = ?
 `;
-const CLEAR_RECHECK_DUTY_SQL = `DELETE FROM review_recheck_duties WHERE attempt_id = ?`;
+/**
+ * The round's accounting is DISCHARGED for `alias`: its attribution fact is
+ * durable, and no duty still owes a `${attemptId}:recheck` row. Both discharges
+ * re-evaluate this inside their DELETE, so a discharge can never outrun the
+ * evidence it certifies — renewed eligibility is not proof that a refused
+ * insert landed, and the marker's durable obligations are exactly this fact.
+ */
+function accountingDischargedSql(alias: string): string {
+  return `EXISTS (
+    SELECT 1 FROM review_recheck_attributions a WHERE a.attempt_id = ${alias}.attempt_id
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM review_recheck_duties d
+     WHERE d.attempt_id = ${alias}.attempt_id
+       AND d.failure_error IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM review_failures f WHERE f.id = d.attempt_id || ':recheck')
+  )`;
+}
+const CLEAR_RECHECK_DUTY_SQL = `DELETE FROM review_recheck_duties AS d WHERE d.attempt_id = ?1
+  AND ${accountingDischargedSql("d")}`;
 const RECORD_RECHECK_ATTRIBUTION_SQL = `
 INSERT INTO review_recheck_attributions (attempt_id, created_ms) VALUES (?, ?)
 ON CONFLICT(attempt_id) DO NOTHING
@@ -903,6 +922,7 @@ export function recordLandedEffectStatement(
   attemptId: string,
   effect: SettlementEffect,
   extraGuard = "",
+  extraBinds: readonly unknown[] = [],
 ): D1StatementLike {
   return db
     .prepare(
@@ -916,7 +936,7 @@ export function recordLandedEffectStatement(
               )
         WHERE attempt_id = ?1 AND ${SETTLEMENT_RECORD_PRESENT}${extraGuard === "" ? "" : ` AND ${extraGuard}`}`,
     )
-    .bind(attemptId, subRecordPattern(attemptId), effect);
+    .bind(attemptId, subRecordPattern(attemptId), effect, ...extraBinds);
 }
 /**
  * See `docs/specs/architecture/review-budget.md` § The settlement record is one
@@ -968,7 +988,8 @@ INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)
 ON CONFLICT(attempt_id) DO NOTHING
 `;
 const READ_REFUSAL_PENDING_SQL = `SELECT 1 AS present FROM review_refusal_pending WHERE attempt_id = ?`;
-const CLEAR_REFUSAL_PENDING_SQL = `DELETE FROM review_refusal_pending WHERE attempt_id = ?`;
+const CLEAR_REFUSAL_PENDING_SQL = `DELETE FROM review_refusal_pending AS m WHERE m.attempt_id = ?1
+  AND ${accountingDischargedSql("m")}`;
 
 /**
  * Record the refusal INTENT, before any accounting effect. Its presence — not
@@ -1050,7 +1071,11 @@ export async function readRecheckDuty(db: D1Like, attemptId: string): Promise<Re
   };
 }
 
-/** Discharge the duty — BOTH its effects are durable. */
+/**
+ * Discharge the duty — its attribution fact is durable and, when it shipped a
+ * failure, its `${attemptId}:recheck` row is too. Refused while either is
+ * missing: the duty and its marker survive for a later pass.
+ */
 export function clearRecheckDutyStatement(db: D1Like, attemptId: string, replayEligible = false): D1StatementLike {
   const guard = replayEligible ? ` AND ${REPLAY_ELIGIBLE_GUARD_SQL}` : "";
   return db
@@ -1301,33 +1326,28 @@ async function settlementRecordIsDurable(db: D1Like, attemptId: string): Promise
 }
 
 /**
- * Stamp the head's abandoned claim — the head-wide key — ONLY from the pass that
- * provably owns this attempt's settlement, i.e. the pass whose own insert landed
- * the failure record (`owned`). KV has no compare-and-set and the value cannot
- * tell one delivery's `1` from another's, so exclusivity is the only safe rule: a
- * pass that lost the insert race — or that is only repairing an earlier pass's
- * unlanded stamp — cannot prove its generation and writes NOTHING. The head may
- * already have been re-claimed by a fresh delivery, and the row's failure record
- * stands without this write.
+ * Stamp the head's abandoned claim — the head-wide key.
  *
- * Ownership must also survive the external write. The eligibility check cannot
- * be a read before `kv.get`/`kv.put`: a concurrent replay can name the row's
- * dead letter in that window and the late put would land after it. So this pass
- * takes a durable STAMP INTENT (`review_settlement_stamp_intents`) in one
- * guarded D1 write — eligibility evaluated inside it — and the dead letter's
- * `claim-stamp-unowned` arm refuses to run while a live intent exists. The KV
- * write then happens inside the window that intent owns, and the intent is
- * released afterwards. A crash leaves the intent behind; it stops blocking the
- * dead letter once it is older than `STAMP_INTENT_STALE_MS`, and a later pass
- * takes it over, so recovery needs no repair path.
+ * KV has no compare-and-set and the value cannot tell one delivery's `1` from
+ * another's, so a FIRST write is exclusive: only the pass whose own insert
+ * landed the failure record (`owned`) may take the stamp. Ownership must also
+ * survive the external write, so the record's owner takes a durable INTENT
+ * (`review_settlement_stamp_intents`) in one guarded D1 write — eligibility and
+ * the durable record evaluated inside it — and the dead letter's
+ * `claim-stamp-unowned` arm refuses to name the row while ANY intent exists.
+ * The intent carries the exact key, TTL and a token, so it is a RECEIPT, not a
+ * timeout: a later pass RESUMES the original owner's already-authorized write
+ * (same key, idempotent value) even when its own `owned` flag is false.
  *
- * residual: an owner whose KV write never resumed leaves the stamp owed forever;
- * no later pass can prove ownership, so no repair is attempted. Closing that
- * needs a compare-and-set (or a generation-scoped key) this platform does not
- * offer.
+ * A proven `written`/`done` is receipted — the `claim-stamp` effect and the
+ * token's deletion in one D1 batch — so the dead-letter fence ends only after
+ * the success is durable. An `unreadable`/unknown outcome leaves the intent for
+ * a later idempotent retry. A late duplicate put can therefore only repeat a
+ * value, never create the first put after a dead letter.
  *
- * `null` means nothing was written. The write's own proof is the caller's to
- * judge (`written`/`done` are facts, `unreadable` is still owed).
+ * `null` means nothing was written by this call (not an owner without an
+ * intent, a refused acquisition, an identity mismatch, or an unreadable KV
+ * proof). `written`/`done` are facts the caller may land.
  */
 export async function stampOwedSettlementClaim(
   db: D1Like,
@@ -1338,54 +1358,123 @@ export async function stampOwedSettlementClaim(
     ttlSeconds: number;
     owned: boolean;
     replayEligible?: boolean;
-    nowMs: number;
   },
 ): Promise<AbandonClaimWrite | null> {
-  if (!input.owned) return null;
-  if (!(await takeStampIntent(db, input))) return null;
-  try {
-    const written = await putAbandonClaim(kv, input.key, IDEM_FAILED, input.ttlSeconds);
-    return written === "unreadable" ? null : written;
-  } finally {
-    await releaseStampIntent(db, input.attemptId).catch(() => {});
+  const existing = await readStampIntent(db, input.attemptId);
+  if (existing !== null) {
+    // The durable record is the receipt's precondition; the key is its identity.
+    if (existing.claimKey !== input.key) return null;
+    if (!(await settlementRecordIsDurable(db, input.attemptId))) return null;
+    return finishStampIntent(db, kv, existing);
   }
+  if (!input.owned) return null;
+  const acquired = await takeStampIntent(db, input);
+  return acquired === null ? null : finishStampIntent(db, kv, acquired);
+}
+
+/** One attempt's durable stamp obligation, or `null` when it owes none. */
+type StampIntent = {
+  attemptId: string;
+  token: string;
+  claimKey: string;
+  ttlSeconds: number;
+  /** Acquisition time — operational metadata, never a correctness fence. */
+  createdMs: number;
+};
+
+async function readStampIntent(db: D1Like, attemptId: string): Promise<StampIntent | null> {
+  const row = await db
+    .prepare(
+      `SELECT attempt_id, token, claim_key, ttl_seconds, created_ms
+         FROM review_settlement_stamp_intents WHERE attempt_id = ?`,
+    )
+    .bind(attemptId)
+    .first<{ attempt_id: string; token: string; claim_key: string; ttl_seconds: number; created_ms: number }>();
+  if (row === null) return null;
+  return {
+    attemptId: row.attempt_id,
+    token: row.token,
+    claimKey: row.claim_key,
+    ttlSeconds: row.ttl_seconds,
+    createdMs: row.created_ms,
+  };
 }
 
 /**
- * How long a stamp intent is trusted. It is the route's own recovery window
- * (`HANDOFF_RECOVERY_AFTER_MS`): a pass that has not completed the KV write
- * within it is treated as dead, so the intent neither blocks a dead letter nor a
- * takeover forever.
- */
-export const STAMP_INTENT_STALE_MS = 5 * 60_000;
-
-/**
- * Take the stamp window, or learn that this pass may not write. The eligibility
- * guard (the replay's own shape, or just an open settlement row for the lanes
- * that keep their launch shape) is evaluated INSIDE the write, so a row that
- * became refused receives no intent and no put. A stale intent is taken over;
- * a live one makes this pass write nothing.
+ * Take the stamp obligation, or learn that this pass may not write. The
+ * eligibility guard (the replay's own shape, or just an open settlement row for
+ * the lanes that keep their launch shape) AND the durable failure record are
+ * evaluated INSIDE the write, so a row without its record receives no intent.
+ * The clock is the acquisition instant, never the sweep's start.
  */
 async function takeStampIntent(
   db: D1Like,
-  input: { attemptId: string; replayEligible?: boolean; nowMs: number },
-): Promise<boolean> {
+  input: { attemptId: string; key: string; ttlSeconds: number; replayEligible?: boolean },
+): Promise<StampIntent | null> {
   const rowOpen = input.replayEligible ? replayEligibleSql("h") : settlementOpenSql("h");
+  const intent: StampIntent = {
+    attemptId: input.attemptId,
+    token: crypto.randomUUID(),
+    claimKey: input.key,
+    ttlSeconds: input.ttlSeconds,
+    createdMs: Date.now(),
+  };
   const written = await db
     .prepare(
-      `INSERT INTO review_settlement_stamp_intents (attempt_id, created_ms)
-       SELECT ?1, ?2
-        WHERE EXISTS (SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ?1 AND ${rowOpen})
-       ON CONFLICT(attempt_id) DO UPDATE SET created_ms = excluded.created_ms
-        WHERE review_settlement_stamp_intents.created_ms <= ?3`,
+      `INSERT INTO review_settlement_stamp_intents (attempt_id, token, claim_key, ttl_seconds, created_ms)
+       SELECT ?1, ?3, ?4, ?5, ?6
+         FROM review_attempt_handoffs h
+        WHERE h.attempt_id = ?1 AND ${SETTLEMENT_RECORD_PRESENT} AND ${rowOpen}
+       ON CONFLICT(attempt_id) DO NOTHING`,
     )
-    .bind(input.attemptId, input.nowMs, input.nowMs - STAMP_INTENT_STALE_MS)
+    .bind(
+      intent.attemptId,
+      subRecordPattern(intent.attemptId),
+      intent.token,
+      intent.claimKey,
+      intent.ttlSeconds,
+      intent.createdMs,
+    )
     .run();
-  return written.meta.changes === 1;
+  return written.meta.changes === 1 ? intent : null;
 }
 
-async function releaseStampIntent(db: D1Like, attemptId: string): Promise<void> {
-  await db.prepare(`DELETE FROM review_settlement_stamp_intents WHERE attempt_id = ?`).bind(attemptId).run();
+/**
+ * Perform the intent's put and, on a proven outcome, receipt it: the
+ * `claim-stamp` effect and the token's deletion land in ONE D1 batch. The
+ * effect write is guarded by the token itself, so an intent a concurrent resume
+ * already receipted cannot be re-marked; the delete is token-scoped, so it can
+ * never remove a successor's row. An unreadable outcome keeps the intent, and
+ * the retry repeats the same idempotent put.
+ */
+async function finishStampIntent(
+  db: D1Like,
+  kv: KVNamespace,
+  intent: StampIntent,
+): Promise<AbandonClaimWrite | null> {
+  const written = await putAbandonClaim(kv, intent.claimKey, IDEM_FAILED, intent.ttlSeconds);
+  if (written === "unreadable") return null;
+  const [receipt] = await db.batch([
+    recordLandedEffectStatement(
+      db,
+      intent.attemptId,
+      "claim-stamp",
+      `EXISTS (
+         SELECT 1 FROM review_settlement_stamp_intents i
+          WHERE i.attempt_id = review_attempt_handoffs.attempt_id AND i.token = ?4
+       )
+       AND review_attempt_handoffs.settled_ms IS NULL
+       AND review_attempt_handoffs.settlement_dead_letter IS NULL`,
+      [intent.token],
+    ),
+    db
+      .prepare(`DELETE FROM review_settlement_stamp_intents WHERE attempt_id = ? AND token = ?`)
+      .bind(intent.attemptId, intent.token),
+  ]);
+  // A refused receipt (another holder already receipted, or a successor token
+  // replaced this one) proves nothing: report no effect, and leave that holder's
+  // intent alone.
+  return (receipt?.meta.changes ?? 0) === 1 ? written : null;
 }
 
 /**
@@ -1464,14 +1553,14 @@ const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
 )`;
 
 /**
- * The stamp window nobody is holding. A live intent means an owning pass is
- * inside its KV write right now (`stampOwedSettlementClaim`); naming the arm
- * under it would let the put land after the name. A stale intent is treated as
- * absent: its holder is dead, and the dead letter must not be blocked forever.
+ * No stamp obligation is open for the row. ANY intent — however old — means an
+ * owning pass's already-authorized KV write can still complete (a crash is
+ * RESUMED, never reaped), plus its receipt and token deletion. Naming the arm
+ * under it would let that put land after the name, so the fence has no age.
  */
-const STAMP_INTENT_LIVE_SQL = `NOT EXISTS (
+const STAMP_INTENT_ABSENT_SQL = `NOT EXISTS (
   SELECT 1 FROM review_settlement_stamp_intents i
-   WHERE i.attempt_id = review_attempt_handoffs.attempt_id AND i.created_ms > ?
+   WHERE i.attempt_id = review_attempt_handoffs.attempt_id
 )`;
 
 const REFUSAL_MARKER_PRESENT_SQL = `EXISTS (
@@ -1487,20 +1576,7 @@ const REFUSAL_MARKER_ABSENT_SQL = `NOT ${REFUSAL_MARKER_PRESENT_SQL}`;
  * read (a marker that appears later can register its duty afterwards, and one
  * that clears stops owing anything).
  */
-const RECHECK_OBLIGATIONS_SETTLED_SQL = `(
-  EXISTS (
-    SELECT 1 FROM review_recheck_attributions a
-     WHERE a.attempt_id = review_attempt_handoffs.attempt_id
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM review_recheck_duties d
-     WHERE d.attempt_id = review_attempt_handoffs.attempt_id
-       AND d.failure_error IS NOT NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM review_failures f WHERE f.id = d.attempt_id || ':recheck'
-       )
-  )
-)`;
+const RECHECK_OBLIGATIONS_SETTLED_SQL = `(${accountingDischargedSql("review_attempt_handoffs")})`;
 
 /**
  * The refusal fact the arm was decided on, re-evaluated at write time. A marker
@@ -1524,10 +1600,11 @@ function refusalGuardSql(refusalPending: boolean): string {
  *   parked by a local error, not concluded remotely, and `reopenTerminalCorrection`
  *   only revives `remote-unconfirmed` — no later pass can land it.
  * - `missing == ["claim-stamp"]` and this pass does not own the record
- *   (`owned === false`): KV has no compare-and-set and a repair could overwrite a
- *   fresh delivery's claim (see `stampOwedSettlementClaim`'s residual). No live
- *   stamp intent may exist either: an owning pass that hold the window through
- *   its KV write owns the stamp, and naming the arm under it would race the put.
+ *   (`owned === false`): KV has no compare-and-set and a first write must not
+ *   overwrite a fresh delivery's claim (see `stampOwedSettlementClaim`). No
+ *   stamp intent may exist either, at any age: an intent is a receipt a later
+ *   pass resumes, so naming the arm under it would let that put land after the
+ *   name.
  *
  * The disposition is not trusted from the read that chose the arm: each UPDATE
  * re-evaluates the row's CURRENT missing set — the Check proof, the claim
@@ -1574,13 +1651,11 @@ export async function deadLetterSettlement(
   if (missing.length !== 1) return null;
   let reason: SettlementDeadLetter;
   let guardSql: string;
-  let guardBinds: number[] = [];
   if (missing[0] === "claim-stamp" && !input.owned) {
     reason = "claim-stamp-unowned";
     // The row may have lost its Check proof since the read: then `check` is
     // missing too, and this arm no longer names the whole missing set.
-    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${refusalGuardSql(plan.refusalPending)} AND ${STAMP_INTENT_LIVE_SQL}`;
-    guardBinds = [nowMs - STAMP_INTENT_STALE_MS];
+    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${refusalGuardSql(plan.refusalPending)} AND ${STAMP_INTENT_ABSENT_SQL}`;
   } else if (missing[0] === "check" && proof === "local-abandoned") {
     reason = "check-local-abandoned";
     // The row must still prove `local-abandoned`: a Check that concluded (or
@@ -1590,7 +1665,7 @@ export async function deadLetterSettlement(
     return null;
   }
   const written = await deadLetterStatement(db, guardSql, input.replayEligible === true)
-    .bind(reason, nowMs, input.attemptId, ...guardBinds)
+    .bind(reason, nowMs, input.attemptId)
     .run();
   return written.meta.changes === 1 ? reason : null;
 }
@@ -1805,14 +1880,17 @@ export async function recordSettlementAttempt(
  * convention and without a claim write.
  *
  * A row whose durable effects carry `failure-row` but NOT `claim-stamp` has LEFT
- * this lane: the record landed, the head-wide claim stamp never did, and the
- * owner-exclusive rule lets no later pass write it (`owned === false`), so such
- * a row can never discharge and re-selecting it every pass would let those rows
- * monopolize the bounded oldest-first batch; its residual sentinel decays on its
- * own TTL (I-000688). A row whose stamp landed TOO keeps a live obligation (the
- * Check, while it is still open), so it stays selected and its settlement
- * completes once that obligation clears — and the landed stamp means no second
- * claim write is attempted.
+ * this lane UNLESS it holds a stamp intent: the record landed, the head-wide
+ * claim stamp never did, and the owner-exclusive rule lets no later pass write a
+ * FIRST claim, so such a row can never discharge and re-selecting it every pass
+ * would let those rows monopolize the bounded oldest-first batch; its residual
+ * sentinel decays on its own TTL (I-000688). An intent is the exception — it is
+ * a receipt a later pass RESUMES, so the row stays selectable until that pass
+ * completes the receipted write and removes the intent, which bounds the intent
+ * table instead of accumulating rows outside both lanes. A row whose stamp
+ * landed TOO keeps a live obligation (the Check, while it is still open), so it
+ * stays selected and its settlement completes once that obligation clears — and
+ * the landed stamp means no second claim write is attempted.
  */
 export async function listUnpublishedLaunchSettlements(
   db: D1Like,
@@ -1836,6 +1914,9 @@ export async function listUnpublishedLaunchSettlements(
             AND NOT EXISTS (
               SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]'))
                WHERE value = 'claim-stamp'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM review_settlement_stamp_intents i WHERE i.attempt_id = h.attempt_id
             )
           )
           AND NOT EXISTS (
