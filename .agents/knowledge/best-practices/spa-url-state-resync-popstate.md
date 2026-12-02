@@ -1,7 +1,7 @@
 ---
 module: dashboard / SPA URL-derived page state (router popstate contract)
 date: 2026-09-07
-last_updated: 2026-09-07
+last_updated: 2026-12-02
 problem_type: best_practice
 category: best-practices
 severity: medium
@@ -29,7 +29,7 @@ The dashboard SPA (`src/spa/`) has a hand-rolled router (`router.tsx`) and sever
 
 **Therefore, for any page with URL-derived state:**
 
-- Derive initial state from the URL via a **shared module-scope pure function** (e.g. `insightsSearchFromLocation()` built on the pinned `parseInsightsSearch`/`insightsWindow` helpers) — used both as the `useState` initializer and inside the listener, so mount and re-sync cannot drift.
+- Derive initial state from the URL via a **shared module-scope pure function** (e.g. `parseAppDetailSearch`, which reads `parseInsightsSearch` and keeps `window` only when it is one of `INSIGHTS_WINDOWS`, else `"30"`) — used both as the `useState` initializer and inside the listener, so mount and re-sync cannot drift.
 - Add one `[]`-mounted `popstate` listener that **re-derives state from `location`** (state := URL), with `removeEventListener` cleanup.
 - Keep all state→URL writes on `replaceState` (`commitSearch`) — URL := state, loop-free by contract.
 - Do **not** reach for a `key={location.search}` remount: it is inert for same-route pushes (bail-out above) and, even if wired up, trades a cheap re-derive for a full unmount/refetch flash.
