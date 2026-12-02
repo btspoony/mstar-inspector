@@ -4,7 +4,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
-import { AppsPage, appCreateBlockFor, canCreateAppFor, canManageWorkspaceFor, loadApps } from "../../src/spa/pages/AppsPage";
+import { AppsPage, appCreateBlockFor, canManageWorkspaceFor, loadApps } from "../../src/spa/pages/AppsPage";
 import { BotsPage } from "../../src/spa/pages/BotsPage";
 import { parseApps } from "../../src/spa/pages/data";
 import { workspaceRefOf } from "../../src/spa/routes";
@@ -66,34 +66,34 @@ describe("AppsPage create eligibility — addressed workspace", () => {
   test("navigating from workspace A (owner) to workspace B (member) flips Create off", () => {
     const refA = workspaceRefOf("/dashboard/acme/apps");
     const refB = workspaceRefOf("/dashboard/beta/apps");
-    expect(canCreateAppFor(boot, refA)).toBe(true);
-    expect(canCreateAppFor(boot, refB)).toBe(false);
+    expect(appCreateBlockFor(boot, refA)).toBeNull();
+    expect(appCreateBlockFor(boot, refB)).toBe("role");
   });
 
   test("a membership matches the addressed ref on either identifier (id or slug)", () => {
-    expect(canCreateAppFor(boot, "ws_a")).toBe(true);
-    expect(canCreateAppFor(boot, "acme")).toBe(true);
-    expect(canCreateAppFor(boot, "ws_b")).toBe(false);
+    expect(appCreateBlockFor(boot, "ws_a")).toBeNull();
+    expect(appCreateBlockFor(boot, "acme")).toBeNull();
+    expect(appCreateBlockFor(boot, "ws_b")).toBe("role");
   });
 
   test("a ref no membership names keeps the boot snapshot (nothing better is known)", () => {
-    expect(canCreateAppFor(boot, "unknown")).toBe(true);
-    expect(canCreateAppFor({ ...boot, canCreateApp: false }, "unknown")).toBe(false);
+    expect(appCreateBlockFor(boot, "unknown")).toBeNull();
+    expect(appCreateBlockFor({ ...boot, canCreateApp: false }, "unknown")).toBe("role");
   });
 
   test("no addressed workspace (the legacy mount) keeps the boot snapshot", () => {
-    expect(canCreateAppFor(boot, null)).toBe(true);
-    expect(canCreateAppFor({ ...boot, canCreateApp: false }, null)).toBe(false);
+    expect(appCreateBlockFor(boot, null)).toBeNull();
+    expect(appCreateBlockFor({ ...boot, canCreateApp: false }, null)).toBe("role");
   });
 
   test("workspaceRequired disables creation only where no membership row answers", () => {
     // No ref, or a ref this login does not list: the deployment cannot say which
     // workspace an App would join.
-    expect(canCreateAppFor({ ...boot, workspaceRequired: true }, null)).toBe(false);
-    expect(canCreateAppFor({ ...boot, workspaceRequired: true }, "ghost")).toBe(false);
+    expect(appCreateBlockFor({ ...boot, workspaceRequired: true }, null)).toBe("workspace");
+    expect(appCreateBlockFor({ ...boot, workspaceRequired: true }, "ghost")).toBe("workspace");
     // A ref the login DOES list is a real workspace, and its own row outranks
     // the stale document snapshot the shell booted with.
-    expect(canCreateAppFor({ ...boot, workspaceRequired: true }, "acme")).toBe(true);
+    expect(appCreateBlockFor({ ...boot, workspaceRequired: true }, "acme")).toBeNull();
   });
 
   test("the read follows the addressed workspace after the switch", async () => {
@@ -165,7 +165,7 @@ describe("role-only management eligibility", () => {
   test("a Free manager may still create Review Bots and browse shared Apps", () => {
     expect(canManageWorkspaceFor(freeManagerBoot, "acme")).toBe(true);
     // App creation itself stays plan-blocked.
-    expect(canCreateAppFor(freeManagerBoot, "acme")).toBe(false);
+    expect(appCreateBlockFor(freeManagerBoot, "acme")).toBe("plan");
   });
 
   test("a member is blocked on every plan", () => {
@@ -182,7 +182,6 @@ describe("role-only management eligibility", () => {
 describe("AppsPage create eligibility — plan arm", () => {
   test("a Free manager is blocked by the plan, not by their role", () => {
     expect(appCreateBlockFor(freeManagerBoot, "acme")).toBe("plan");
-    expect(canCreateAppFor(freeManagerBoot, "acme")).toBe(false);
   });
 
   test("a Free member is blocked by the role, not the plan", () => {
@@ -191,7 +190,6 @@ describe("AppsPage create eligibility — plan arm", () => {
       memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
     };
     expect(appCreateBlockFor(member, "acme")).toBe("role");
-    expect(canCreateAppFor(member, "acme")).toBe(false);
   });
 
   test("a member on a Pro workspace reads the role reason; the owner there is unblocked", () => {
