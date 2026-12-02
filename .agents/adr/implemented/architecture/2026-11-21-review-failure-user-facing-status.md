@@ -31,6 +31,7 @@ The wording does not promise automatic recovery or retry: the review does not re
 - A failed or unconfirmed update belongs to the reconciler, not reported complete — `check-summary-wording.test.ts`, "a lost reply plus a matching read is reconciliation, not a resend" and "a reply without the frozen text is not delivery".
 - No user-visible surface renders the raw cause — `check-summary-wording.test.ts`, "a conclusion-only match on a concluded run is never rewritten" and "a run finished with a DIFFERENT conclusion is reported, never overwritten".
 - A live waiting attempt keeps no failure text — `check-summary-wording.test.ts`, "a waiting attempt keeps no failure text and is never examined".
+- A late settlement never mints a second Check generation — the shared conclusion-claim helper reads the latest generation for the exact attempt key and refuses an already terminal row before either claim path; `attempt-phases.test.ts`, "a settlement never mints a second generation over a terminal Check". A post-deadline conclusion uses the settlement lease and never assigns `execution_deadline_ms`.
 
 ## Risks
 
