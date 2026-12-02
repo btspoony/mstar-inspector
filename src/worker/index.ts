@@ -805,12 +805,18 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       ...settled.payload,
       botRef: { appId: row.id, botId: selectedBotIdOrRefused ?? row.id },
       targetId: target!.id,
+      // The STABLE ingress identity: GitHub's delivery header is the same value on
+      // every redelivery of one event, so admission (`deliveryKeyOf`), the queued
+      // handoff and the abandonment all name the same delivery. A random id here
+      // would be generated after admission had already looked the delivery up.
+      // Non-webhook callers keep the hook's UUID fallback (below).
+      attachDeliveryId: githubDeliveryId ?? undefined,
     },
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
     beforeEnqueue: async (payload) => {
-      const attachDeliveryId = crypto.randomUUID();
+      const attachDeliveryId = payload.attachDeliveryId ?? crypto.randomUUID();
       const attach = attachCheckOnAcceptance({ db, env: c.env, row, payload, deliveryId: attachDeliveryId });
       const headSha = payload.head_sha;
       const work =

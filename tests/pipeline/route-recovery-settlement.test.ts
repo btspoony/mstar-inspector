@@ -2651,6 +2651,200 @@ describe("a persisted launch that never staged a publication", () => {
     expect(failureRows(db)).toHaveLength(0);
     expect(unpublishedSettlement(db).settled_ms).toBeNull();
   });
+
+  /**
+   * The abandonment batch's seam: when the batch carrying the delivery's fact
+   * is about to execute, another owner has ALREADY settled (or dead-lettered)
+   * the row. A successful INSERT followed by a refused UPDATE must therefore
+   * leave neither — a zero-change UPDATE rolls nothing back.
+   */
+  function beforeAbandonmentBatch(db: TestD1, hook: () => void): D1Like {
+    type Tagged = D1StatementLike & { ownsAbandonment?: boolean };
+    const wrap = (sql: string, st: D1StatementLike, tag = false): Tagged => ({
+      ownsAbandonment: tag || sql.includes("INSERT INTO review_settlement_abandonments"),
+      bind: (...values: unknown[]) =>
+        wrap(sql, st.bind(...values), tag || sql.includes("INSERT INTO review_settlement_abandonments")),
+      first: () => st.first(),
+      all: () => st.all(),
+      run: () => st.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: async (statements: D1StatementLike[]) => {
+        if (statements.some((statement) => (statement as Tagged).ownsAbandonment === true)) hook();
+        return db.batch(statements);
+      },
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  /**
+   * The unpublished selector's own seam: `afterSelection` runs on the first
+   * statement the pass prepares after that selector answered — the window
+   * between its snapshot and the guarded transition.
+   */
+  function withUnpublishedRace(db: TestD1, afterSelection: () => void): D1Like {
+    let selected = false;
+    return {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        const isSelector = sql.includes("FROM review_attempt_handoffs h") && sql.includes("ORDER BY h.deadline_ms");
+        if (!isSelector) {
+          if (selected) {
+            selected = false;
+            afterSelection();
+          }
+          return statement;
+        }
+        let bound = statement;
+        const racing: D1StatementLike = {
+          bind: (...values: unknown[]) => {
+            bound = bound.bind(...values);
+            return racing;
+          },
+          first: <T = Record<string, unknown>>() => bound.first<T>(),
+          run: <T = Record<string, unknown>>() => bound.run<T>(),
+          all: async <T = Record<string, unknown>>() => {
+            const answer = await bound.all<T>();
+            selected = true;
+            return answer;
+          },
+        };
+        return racing;
+      },
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+    } as unknown as D1Like;
+  }
+
+  /** This attempt's OWN journal, as `collect` would have staged it. */
+  function stageOwnJournal(db: TestD1, payload: ReviewJobPayload, attemptId: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, proof_json, attempts, recovery_state, created_ms, updated_ms)
+         VALUES ('pub-race', ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, NULL, 0, 'pending', ?, ?)`,
+      )
+      .run(
+        payload.botRef!.appId,
+        payload.installation_id,
+        payload.owner,
+        payload.repo,
+        payload.pr_number,
+        payload.head_sha,
+        JSON.stringify({ admittedAttemptId: attemptId }),
+        WINDOW_CLOSED_AT - 1,
+        WINDOW_CLOSED_AT - 1,
+      );
+  }
+
+  function handoffRow(
+    db: TestD1,
+    attemptId = UNPUBLISHED_ATTEMPT,
+  ): {
+    settled_ms: number | null;
+    settled_effects: string | null;
+    settling_ms: number | null;
+    settle_attempt_ms: number | null;
+    settlement_dead_letter: string | null;
+  } {
+    return db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settle_attempt_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(attemptId) as never;
+  }
+
+  test("a row another owner settles before the abandonment batch records no admission fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedUnpublished(db, payload);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    const competingAt = WINDOW_CLOSED_AT + 7;
+
+    // note: The competing owner finishes the attempt between this pass's failure
+    // row and its abandonment batch. Its terminal facts must stand untouched, and
+    // the refused effect must take the preceding INSERT down with it: an
+    // admission-visible fact for a row the pass no longer owns would let a
+    // redelivery run a settled attempt.
+    const racing = beforeAbandonmentBatch(db, () => {
+      db.raw
+        .prepare(
+          `UPDATE review_attempt_handoffs
+              SET settled_ms = ?, settled_effects = '["failure-row","claim-stamp"]', settling_ms = NULL
+            WHERE attempt_id = ?`,
+        )
+        .run(competingAt, UNPUBLISHED_ATTEMPT);
+    });
+
+    await reconcileReviewRoute({ ...env, DB: racing as never, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
+
+    expect(handoffRow(db)).toEqual({
+      settled_ms: competingAt,
+      settled_effects: '["failure-row","claim-stamp"]',
+      settling_ms: null,
+      settle_attempt_ms: WINDOW_CLOSED_AT,
+      settlement_dead_letter: null,
+    });
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(0);
+  });
+
+  test("a journal staged for this attempt after selection is never diagnosed as never-started", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedUnpublished(db, payload);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    // note: The same attempt's journal lands between the selector's snapshot and
+    // the guarded promotion. Whichever write wins first owns the row: the
+    // publication lane does, so this pass stages nothing, writes no failure and
+    // records no abandonment.
+    await reconcileReviewRoute(
+      {
+        ...env,
+        DB: withUnpublishedRace(db, () => stageOwnJournal(db, payload, UNPUBLISHED_ATTEMPT)) as never,
+        REVIEW_QUEUE: queue as never,
+      },
+      WINDOW_CLOSED_AT,
+    );
+
+    expect(failureRows(db)).toHaveLength(0);
+    expect(unpublishedSettlement(db)).toEqual({ settled_ms: null, settled_effects: null });
+    expect(handoffRow(db).settling_ms).toBeNull();
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(0);
+  });
+
+  test("a skip recorded after selection is not promoted into the fair lane", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedUnpublished(db, payload);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+
+    // note: A landed `skip` means the delivery belongs to the successor outbox.
+    // The guarded transition re-evaluates it, so this pass writes no start, no
+    // failure and no settlement for work another owner took.
+    await reconcileReviewRoute(
+      {
+        ...env,
+        DB: withUnpublishedRace(db, () => {
+          db.raw
+            .prepare(`UPDATE review_attempt_handoffs SET settled_effects = '["skip"]' WHERE attempt_id = ?`)
+            .run(UNPUBLISHED_ATTEMPT);
+        }) as never,
+        REVIEW_QUEUE: queue as never,
+      },
+      WINDOW_CLOSED_AT,
+    );
+
+    expect(failureRows(db)).toHaveLength(0);
+    expect(unpublishedSettlement(db)).toEqual({ settled_ms: null, settled_effects: '["skip"]' });
+    expect(handoffRow(db).settling_ms).toBeNull();
+    expect(abandonmentCount(db, deliveryKeyOf(payload))).toBe(0);
+  });
 });
 
 // note: ---------------------------------------------------------------------------

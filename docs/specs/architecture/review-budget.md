@@ -290,6 +290,22 @@ assumed away, and three owners cover it in order — each named, none implied:
      or faulted D1 write stops the pass before `claim-stamp` is certified — the
      row stays owed and a later pass finishes it. Admission reads the fact to
      let a redelivery enqueue over a stale `1`, and NEVER overrides `done`.
+     Admission and the persisted handoff share ONE stable ingress identity: the
+     webhook stamps the payload's `attachDeliveryId` from GitHub's
+     `x-github-delivery` header (a random UUID only for a caller with no
+     delivery header) BEFORE `handleReviewJob` runs, and the pre-enqueue hook
+     reuses it, so `deliveryKeyOf` answers the same key for the first enqueue,
+     the queued handoff, the replayer's abandonment and the redelivery. A fresh
+     random id per invocation would name a delivery the redelivery can never
+     look up.
+     The abandonment INSERT and the `claim-stamp` effect it certifies carry the
+     SAME in-statement lane authority, and the effect additionally proves the
+     matching abandonment row exists: the replayer's replay uses its own
+     eligibility predicate, every other lane the open-row one, so a row another
+     owner settled or dead-lettered at the batch records neither. Both
+     statements are in one D1 transaction, but a zero-change UPDATE rolls
+     nothing back — an INSERT evaluated against a wider predicate could leave
+     admission-visible evidence for an attempt the pass refused.
      The `claim-stamp-unowned` dead-letter arm remains for a caller that cannot
      record the abandonment; the route always can, so it records and continues.
    - **Check proof.** The one effect this pass cannot produce is the Check
@@ -406,10 +422,19 @@ assumed away, and three owners cover it in order — each named, none implied:
    fenced by the same statement (`settlement_dead_letter IS NULL`).
 
    The persisted-but-unpublished lane (a paid result with no staged publication)
-   moves an accepted row into this FAIR lane BEFORE it writes effects: it calls
-   `beginAttemptSettlement` and the same `settle_attempt_ms` take, so
-   `settling_ms IS NOT NULL` and the bounded retry order owns every later
-   attempt. A full batch of older rows whose abandonment write keeps faulting
+   moves an accepted row into this FAIR lane BEFORE it writes effects: ONE
+   guarded transition writes `settling_ms` and `settle_attempt_ms` together and
+   re-evaluates the selector's own ownership at that boundary — still open and
+   never started, `state = 'created'`, a `persisted` launch, its frozen deadline
+   passed, no landed `skip`, no named dead letter and no journal of its own — so
+   a row that gained its own publication after selection is neither stamped nor
+   diagnosed. A no-match writes nothing at all: no `publication never started`
+   failure and no settlement for work the publication lane owns. Staging is
+   fenced from the other side: when the payload names its attempt,
+   `stagePublication`'s INSERT is refused if that attempt's settlement already
+   started, settled, or was dead-lettered. Whichever write wins first owns the
+   row — a staged journal blocks the promotion, a settlement start blocks the
+   journal. A full batch of older rows whose abandonment write keeps faulting
    therefore leaves the unpublished batch on the next sweep, and a younger
    healthy row gets its turn. The selector keeps a `failure-row`-without-
    `claim-stamp` row because that missing fact is recoverable work — any pass

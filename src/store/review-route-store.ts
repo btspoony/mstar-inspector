@@ -1251,6 +1251,15 @@ function replayEligibleForAttemptSql(bind: string): string {
 }
 export const REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL = replayEligibleForAttemptSql("?1");
 /**
+ * The same CURRENT authority for the lanes that are not the replayer's replay:
+ * the row is still open (no completed settlement, no named dead letter). Both
+ * settlement writes of one batch and the delivery's abandonment use it, so the
+ * fact and the effect it certifies can never stand on different row shapes.
+ */
+export const SETTLEMENT_OPEN_FOR_ATTEMPT_SQL = `EXISTS (
+    SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ?1 AND ${settlementOpenSql("h")}
+  )`;
+/**
  * The replay's write-time eligibility for a statement that binds positionally:
  * its guard takes one bind, the attempt id, placed after the statement's own.
  */
@@ -1336,17 +1345,27 @@ async function settlementRecordIsDurable(db: D1Like, attemptId: string): Promise
  * The record's existence is evaluated inside the insert, so a pass that has not
  * yet landed the failure row records nothing. `changes === 0` on an existing key
  * is the same durable fact, not a refusal.
+ *
+ * The insert carries the SAME current lane authority as the `claim-stamp` effect
+ * it is batched with, re-evaluated here rather than at the earlier read: a row
+ * another owner settled or dead-lettered in between then records neither the
+ * fact nor the effect. A successful INSERT followed by a refused UPDATE would
+ * leave admission-visible evidence for an attempt this pass does not own, and a
+ * zero-change UPDATE does not roll its batch back.
  */
 export function settlementAbandonmentStatement(
   db: D1Like,
-  input: { deliveryKey: string; attemptId: string },
+  input: { deliveryKey: string; attemptId: string; replayEligible?: boolean },
   nowMs: number,
 ): D1StatementLike {
+  const laneGuard =
+    input.replayEligible === true ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : SETTLEMENT_OPEN_FOR_ATTEMPT_SQL;
   return db
     .prepare(
       `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
        SELECT ?3, ?1, ?4
         WHERE EXISTS (SELECT 1 FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS})
+          AND ${laneGuard}
        ON CONFLICT(delivery_key) DO NOTHING`,
     )
     .bind(input.attemptId, subRecordPattern(input.attemptId), input.deliveryKey, nowMs);
@@ -1771,52 +1790,93 @@ export async function listUnpublishedLaunchSettlements(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
               h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
-         JOIN review_launches l ON l.attempt_id = h.attempt_id
-        WHERE h.settled_ms IS NULL AND h.settling_ms IS NULL AND h.state = 'created'
-          AND h.settlement_dead_letter IS NULL
-          AND l.state = 'persisted'
-          AND h.deadline_ms IS NOT NULL AND h.deadline_ms <= ?
-          AND NOT EXISTS (
-            SELECT 1 FROM review_publications p
-             WHERE (
-               -- OWNERSHIP FIRST, head-independent: a journal this attempt staged is
-               -- its own body (a headless delivery's checkout head, or a resolved head
-               -- that differs from the payload) and the publication lane owns it. The
-               -- tenant scope leads so the expression index (0101) seeks by prefix and
-               -- an unrelated tenant's history is never touched.
-               p.app_id = json_extract(h.payload_json, '$.botRef.appId')
-               AND p.installation_id = json_extract(h.payload_json, '$.installation_id')
-               AND p.owner = json_extract(h.payload_json, '$.owner')
-               AND p.repo = json_extract(h.payload_json, '$.repo')
-               AND p.pr_number = json_extract(h.payload_json, '$.pr_number')
-               AND COALESCE(
-                 json_extract(p.payload_json, '$.admittedAttemptId'),
-                 json_extract(p.payload_json, '$.attemptId')
-               ) = h.attempt_id
-             )
-             OR (
-               -- Legacy rows carry no identity: keep the old conservative scope/head
-               -- rule. A headless delivery has no head to match, so it never lands
-               -- here (no migration invents an identity).
-               COALESCE(
-                 json_extract(p.payload_json, '$.admittedAttemptId'),
-                 json_extract(p.payload_json, '$.attemptId')
-               ) IS NULL
-               AND json_extract(h.payload_json, '$.head_sha') IS NOT NULL
-               AND p.app_id = json_extract(h.payload_json, '$.botRef.appId')
-               AND p.installation_id = json_extract(h.payload_json, '$.installation_id')
-               AND p.owner = json_extract(h.payload_json, '$.owner')
-               AND p.repo = json_extract(h.payload_json, '$.repo')
-               AND p.pr_number = json_extract(h.payload_json, '$.pr_number')
-               AND p.head_sha = json_extract(h.payload_json, '$.head_sha')
-             )
-          )
+        WHERE ${unpublishedOwnershipSql("h", "?1")}
         ORDER BY h.deadline_ms, h.delivery_key
-        LIMIT ?`,
+        LIMIT ?2`,
     )
     .bind(input.deadlineBeforeMs, input.limit)
     .all<HandoffRow>();
   return rows.results.map(toHandoff);
+}
+
+/**
+ * The unpublished lane's ownership predicate — the ONE definition the selector
+ * and the guarded transition below share. A row is the lane's only while
+ * nothing else took it: still open and never started, `state = 'created'`, a
+ * `persisted` launch, its frozen deadline passed, no landed `skip`, no named
+ * dead letter and no journal of its own.
+ *
+ * Evaluating it INSIDE the transition's UPDATE is what keeps the promotion and
+ * journal staging mutually exclusive: a journal staged after selection now
+ * blocks the settlement start (and its failure diagnosis), while a settlement
+ * start blocks that journal's INSERT at `stagePublication` (F-015).
+ */
+function unpublishedOwnershipSql(alias: string, nowBind: string): string {
+  return `${alias}.settled_ms IS NULL AND ${alias}.settling_ms IS NULL
+    AND ${alias}.state = 'created'
+    AND ${alias}.settlement_dead_letter IS NULL
+    AND EXISTS (SELECT 1 FROM review_launches l WHERE l.attempt_id = ${alias}.attempt_id AND l.state = 'persisted')
+    AND ${alias}.deadline_ms IS NOT NULL AND ${alias}.deadline_ms <= ${nowBind}
+    AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
+    AND NOT EXISTS (
+      SELECT 1 FROM review_publications p
+       WHERE (
+         -- OWNERSHIP FIRST, head-independent: a journal this attempt staged is
+         -- its own body (a headless delivery's checkout head, or a resolved head
+         -- that differs from the payload) and the publication lane owns it. The
+         -- tenant scope leads so the expression index (0101) seeks by prefix and
+         -- an unrelated tenant's history is never touched.
+         p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+         AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+         AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+         AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+         AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+         AND COALESCE(
+           json_extract(p.payload_json, '$.admittedAttemptId'),
+           json_extract(p.payload_json, '$.attemptId')
+         ) = ${alias}.attempt_id
+       )
+       OR (
+         -- Legacy rows carry no identity: keep the old conservative scope/head
+         -- rule. A headless delivery has no head to match, so it never lands
+         -- here (no migration invents an identity).
+         COALESCE(
+           json_extract(p.payload_json, '$.admittedAttemptId'),
+           json_extract(p.payload_json, '$.attemptId')
+         ) IS NULL
+         AND json_extract(${alias}.payload_json, '$.head_sha') IS NOT NULL
+         AND p.app_id = json_extract(${alias}.payload_json, '$.botRef.appId')
+         AND p.installation_id = json_extract(${alias}.payload_json, '$.installation_id')
+         AND p.owner = json_extract(${alias}.payload_json, '$.owner')
+         AND p.repo = json_extract(${alias}.payload_json, '$.repo')
+         AND p.pr_number = json_extract(${alias}.payload_json, '$.pr_number')
+         AND p.head_sha = json_extract(${alias}.payload_json, '$.head_sha')
+       )
+    )`;
+}
+
+/**
+ * Take an unpublished row into the FAIR incomplete lane: the settlement start
+ * (`settling_ms`) and the fairness take (`settle_attempt_ms`) in ONE guarded
+ * write, re-evaluating the selector's ownership at the write boundary. A row
+ * that gained its own journal, a landed `skip`, or another owner's terminal
+ * move after selection is neither stamped nor diagnosed: `false` means this
+ * pass writes NOTHING for it — no failure row, no abandonment, no mark.
+ */
+export async function beginUnpublishedSettlement(
+  db: D1Like,
+  deliveryKey: string,
+  nowMs: number,
+): Promise<boolean> {
+  const written = await db
+    .prepare(
+      `UPDATE review_attempt_handoffs
+          SET settling_ms = ?1, settle_attempt_ms = ?1
+        WHERE delivery_key = ?2 AND ${unpublishedOwnershipSql("review_attempt_handoffs", "?1")}`,
+    )
+    .bind(nowMs, deliveryKey)
+    .run();
+  return written.meta.changes === 1;
 }
 
 /**

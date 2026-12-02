@@ -32,6 +32,9 @@ import { seedDefaultMemberships, syncSplitPair, createMigratedTestD1, type TestD
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { idemKey } from "../../src/contracts/idem";
+import { deliveryKeyOf, reserveAttemptHandoff } from "../../src/store/review-route-store";
+import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 const SESSION_SECRET = ["test", "webhook", "session", "secret", "32-by"].join("-");
@@ -3545,5 +3548,86 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
       .query("SELECT event_name, outcome FROM webhook_deliveries WHERE app_id = ?")
       .get(appRow.id) as { event_name: string; outcome: string };
     expect(delivery).toEqual({ event_name: "check_run", outcome: "ignored" });
+  });
+});
+
+describe("webhook ingress identity — a redelivery reads its own abandonment (F-013)", () => {
+  test("the delivery header is the key admission and the queued handoff share", async () => {
+    const db = createMigratedTestD1();
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { kv, store } = makeKv();
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never, IDEMPOTENCY_KV: kv as never });
+    const body = JSON.stringify(PR_PAYLOAD);
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "pull_request",
+      "x-github-delivery": "delivery-1",
+    };
+    const claimKey = idemKey({
+      installation_id: 123,
+      owner: "test-owner",
+      repo: "test-repo",
+      pr_number: 42,
+      head_sha: "abc123",
+    });
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(first.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    // The hook does NOT mint a fresh UUID for a webhook: the queued identity is
+    // the delivery id GitHub will send again on a redelivery.
+    expect(sent[0]!.attachDeliveryId).toBe("delivery-1");
+    expect(store.get(claimKey)).toBe("1");
+
+    // The delivery's attempt is frozen from THAT queue body, then abandoned: its
+    // settlement started and its host died before the effects landed.
+    const attemptId = "attempt-ingress";
+    const queued = sent[0]!;
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(queued),
+      attemptId,
+      payload: queued,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 2_000,
+    });
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settling_ms = 3000 WHERE attempt_id = ?").run(attemptId);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome)
+         VALUES (?, 'persisted', 1000, 2000, 2500, '{"run":{"stdout":"","exitCode":0}}', 'persisted')`,
+      )
+      .run(attemptId);
+    const routeQueue = { send: async () => {} };
+    await reconcileReviewRoute({ ...env, DB: db as never, REVIEW_QUEUE: routeQueue as never }, 3_000 + 5 * 60_000 + 1);
+
+    const abandonment = db.raw
+      .query("SELECT COUNT(*) AS n FROM review_settlement_abandonments WHERE delivery_key = ?")
+      .get(deliveryKeyOf(queued)) as { n: number };
+    expect(abandonment.n).toBe(1);
+    expect(store.get(claimKey)).toBe("1");
+
+    // GitHub redelivers the SAME event over the stale `1`: the abandonment is the
+    // delivery's own, so admission lets it through.
+    const second = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(second.status).toBe(200);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.attachDeliveryId).toBe("delivery-1");
+
+    // An UNRELATED delivery of the same head carries a different id: its key has
+    // no abandonment, so the stale claim still skips it.
+    const unrelated = { ...headers, "x-github-delivery": "delivery-2" };
+    const third = await postWebhook("/webhook/default/app-x", body, unrelated, env);
+    expect(third.status).toBe(200);
+    expect(sent).toHaveLength(2);
+
+    // `done` still outranks any abandonment: a completed review is never re-run.
+    store.set(claimKey, "done");
+    const done = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(done.status).toBe(200);
+    expect(sent).toHaveLength(2);
   });
 });

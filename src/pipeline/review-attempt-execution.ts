@@ -1404,6 +1404,13 @@ async function publishDegradedPublication(input: {
       }
     }
     const staged = await stagePublication(input.db, { id: publicationId, payload, nowMs: Date.now() });
+    if (staged === null) {
+      return {
+        phase: "failed",
+        reason: "the attempt's settlement already started — the degraded notice was not staged",
+        publicationClosed: true,
+      };
+    }
     if (staged.id !== publicationId) {
       return {
         phase: "failed",
@@ -4383,6 +4390,17 @@ async function collectPhase(
     seatCoverage,
   };
   const staged = await stagePublication(deps.env.DB, { id: publicationId, payload: payloadDoc, nowMs: Date.now() });
+  if (staged === null) {
+    // The settlement lane already owns this attempt (its window closed and its
+    // guarded promotion started). Staging now would mint a journal the lane's
+    // own anti-join must never see; the paid result stays with the settlement's
+    // failure record, and nothing here concludes the Check — the owner does.
+    deps.log.warn(
+      fields,
+      "the attempt's settlement already started — the collected result was not staged; the settlement lane owns the outcome",
+    );
+    return { kind: "settled", outcome: { kind: "ok" } };
+  }
   if (staged.id !== publicationId) {
     deps.log.warn(
       fields,

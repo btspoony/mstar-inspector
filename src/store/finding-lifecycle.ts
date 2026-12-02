@@ -241,11 +241,18 @@ export async function countRecheckableFindings(db: D1Like, scope: Scope): Promis
  * id) returns the EXISTING immutable payload — a prepared/confirmed
  * publication is never overwritten with a second model result. Rows stage
  * as phase `prepared`, `recovery_state='pending'`, attempts 0.
+ *
+ * When the payload NAMES the attempt that produced it, the INSERT is fenced
+ * against that attempt's settlement: a handoff whose settlement already
+ * started, settled, or was dead-lettered refuses it, and the function answers
+ * `null`. Whichever write wins first owns the row — a staged journal blocks the
+ * unpublished lane's guarded promotion, and a settlement start blocks this
+ * journal (F-015).
  */
 export async function stagePublication(
   db: D1Like,
   input: { id: string; payload: PublicationPayload; nowMs: number },
-): Promise<PublicationRow> {
+): Promise<PublicationRow | null> {
   const payloadJson = JSON.stringify(input.payload);
   const bytes = new TextEncoder().encode(payloadJson).length;
   if (bytes > PUBLICATION_MAX_BYTES) {
@@ -254,18 +261,30 @@ export async function stagePublication(
     );
   }
   const scope = input.payload.scope;
+  // A payload naming no attempt (a legacy/degraded caller) binds NULL: `attempt_id
+  // = NULL` never matches, so only a named attempt is fenced.
+  const attemptId = input.payload.admittedAttemptId ?? input.payload.attemptId ?? null;
   const insert = await db
     .prepare(
       `INSERT INTO review_publications
          (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
           payload_json, created_ms, updated_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', ?9, ?10, ?11
+        WHERE NOT EXISTS (
+          SELECT 1 FROM review_attempt_handoffs h
+           WHERE h.attempt_id = ?12
+             AND (
+               h.settling_ms IS NOT NULL
+               OR h.settled_ms IS NOT NULL
+               OR h.settlement_dead_letter IS NOT NULL
+             )
+        )
        ON CONFLICT DO NOTHING`,
     )
     .bind(
       input.id, scope.appId, scope.installationId, scope.owner, scope.repo,
       scope.prNumber, input.payload.headSha, input.payload.kind,
-      payloadJson, input.nowMs, input.nowMs,
+      payloadJson, input.nowMs, input.nowMs, attemptId,
     )
     .run();
 
@@ -281,6 +300,9 @@ export async function stagePublication(
         .bind(scope.appId, scope.installationId, scope.owner, scope.repo, scope.prNumber, input.payload.headSha, input.payload.kind)
         .first<ReviewPublicationRow>());
     if (existing === null) {
+      // Nothing was written and nothing already exists: the settlement fence
+      // refused. Anything else is the unreadable-conflict fault it always was.
+      if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
       throw new Error("finding-lifecycle: staging conflict but the existing row is unreadable");
     }
     return publicationRowOf(existing);
@@ -289,6 +311,19 @@ export async function stagePublication(
   const row = await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>();
   if (row === null) throw new Error("finding-lifecycle: staged publication row disappeared immediately after insert");
   return publicationRowOf(row);
+}
+
+/** Whether the attempt's settlement already owns it — the fence's refusal proof. */
+async function attemptSettlementOwned(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_attempt_handoffs h
+        WHERE h.attempt_id = ?
+          AND (h.settling_ms IS NOT NULL OR h.settled_ms IS NOT NULL OR h.settlement_dead_letter IS NOT NULL)`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
 }
 
 /**

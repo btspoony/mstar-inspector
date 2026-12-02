@@ -9,8 +9,8 @@ import type { ConsumerLogFields } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 
 import {
-  beginAttemptSettlement,
   beginAttemptSettlementStatement,
+  beginUnpublishedSettlement,
   canReplaySettlement,
   clearRefusalPendingStatement,
   clearRecheckDutyStatement,
@@ -20,6 +20,7 @@ import {
   revokeUnsettledLaunchStatement,
   REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL,
   REPLAY_ELIGIBLE_GUARD_SQL,
+  SETTLEMENT_OPEN_FOR_ATTEMPT_SQL,
   recheckAttributionStatement,
   recheckDutyStatement,
   settlementRecordInsertStatement,
@@ -280,17 +281,29 @@ async function landSettlementEffects(
     // lose. The effect and the fact land in ONE batch, so no interruption can
     // record one without the other; a refused or faulted write stops the pass
     // before `claim-stamp` is certified, and the row stays owed.
+    //
+    // BOTH statements carry the SAME current lane authority, and the effect
+    // additionally proves THIS delivery's fact exists: a row another owner
+    // settled or dead-lettered after the deciding read then records neither the
+    // fact nor the effect. A zero-change UPDATE rolls nothing back, so an insert
+    // that matched a wider predicate would otherwise leave admission-visible
+    // evidence for an attempt this pass refused (F-014).
+    const laneGuard = replayEligible ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : SETTLEMENT_OPEN_FOR_ATTEMPT_SQL;
     const [, recorded] = await env.DB.batch([
       settlementAbandonmentStatement(
         env.DB,
-        { deliveryKey: handoff.deliveryKey, attemptId: handoff.attemptId },
+        { deliveryKey: handoff.deliveryKey, attemptId: handoff.attemptId, replayEligible },
         nowMs,
       ),
       recordLandedEffectStatement(
         env.DB,
         handoff.attemptId,
         "claim-stamp",
-        replayEligible ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : "",
+        `${laneGuard} AND EXISTS (
+           SELECT 1 FROM review_settlement_abandonments a
+            WHERE a.delivery_key = ?4 AND a.attempt_id = ?1
+         )`,
+        [handoff.deliveryKey],
       ),
     ] as D1PreparedStatement[]);
     // A refused (or already-recorded-elsewhere) effect proves nothing HERE: the
@@ -644,14 +657,14 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   for (const handoff of unpublished) {
     try {
       const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
-      // Accepted rows join the FAIR incomplete lane BEFORE any effect: the
-      // settlement start and the fairness take re-evaluate the row's current
-      // shape inside their writes, so a row that became a refused shape after
-      // this batch's selection is neither stamped nor written. An accepted row
-      // that then faults yields to younger unpublished work on the next sweep
-      // instead of monopolising this slot.
-      await beginAttemptSettlement(env.DB, handoff.deliveryKey, nowMs);
-      if (!(await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs))) continue;
+      // Accepted rows join the FAIR incomplete lane BEFORE any effect. The start
+      // and the fairness take are ONE guarded write that re-evaluates the
+      // selector's own ownership — its journal anti-join, `skip`, open/started
+      // state and persisted launch included — so a row that gained its own
+      // journal or a `skip` after this batch's selection is neither stamped nor
+      // diagnosed as unpublished. A no-match writes nothing at all: no
+      // `publication never started` failure for work the publication lane owns.
+      if (!(await beginUnpublishedSettlement(env.DB, handoff.deliveryKey, nowMs))) continue;
       await landSettlementEffects(
         env,
         handoff,

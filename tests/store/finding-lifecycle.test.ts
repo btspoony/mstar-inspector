@@ -36,6 +36,8 @@ import { createArtifactStore, type ReviewArtifactDoc } from "../../src/store/art
 import { idemKey } from "../../src/contracts/idem";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { syncSplitPair, syncReviewBotColumn, createMigratedTestD1, seedTarget, type TestD1 } from "./helpers";
+import { deliveryKeyOf, reserveAttemptHandoff } from "../../src/store/review-route-store";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
 const OTHER_APP_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -194,7 +196,7 @@ describe("stagePublication (spec §7.7 staging)", () => {
   test("round-trips the complete payload as a prepared, pending, unleased row", async () => {
     const db = createSeededTestD1();
     const pay = payload();
-    const row = await stagePublication(db, { id: "pub-1", payload: pay, nowMs: 1000 });
+    const row = (await stagePublication(db, { id: "pub-1", payload: pay, nowMs: 1000 }))!;
 
     expect(row.id).toBe("pub-1");
     expect(row.phase).toBe("prepared");
@@ -211,8 +213,8 @@ describe("stagePublication (spec §7.7 staging)", () => {
 
   test("an insert conflict returns the existing IMMUTABLE payload (same id)", async () => {
     const db = createSeededTestD1();
-    const first = await stagePublication(db, { id: "pub-1", payload: payload({ body: "first body" }), nowMs: 1000 });
-    const second = await stagePublication(db, { id: "pub-1", payload: payload({ body: "second body" }), nowMs: 2000 });
+    const first = (await stagePublication(db, { id: "pub-1", payload: payload({ body: "first body" }), nowMs: 1000 }))!;
+    const second = (await stagePublication(db, { id: "pub-1", payload: payload({ body: "second body" }), nowMs: 2000 }))!;
 
     expect(second.id).toBe("pub-1");
     expect(second.payload.body).toBe("first body");
@@ -222,7 +224,7 @@ describe("stagePublication (spec §7.7 staging)", () => {
   test("a second model result for the same scope+SHA+kind under a new id never overwrites", async () => {
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-1", payload: payload({ body: "first body" }), nowMs: 1000 });
-    const second = await stagePublication(db, { id: "pub-2", payload: payload({ body: "second body" }), nowMs: 2000 });
+    const second = (await stagePublication(db, { id: "pub-2", payload: payload({ body: "second body" }), nowMs: 2000 }))!;
 
     expect(second.id).toBe("pub-1");
     expect(second.payload.body).toBe("first body");
@@ -234,6 +236,65 @@ describe("stagePublication (spec §7.7 staging)", () => {
     await expect(stagePublication(db, { id: "pub-big", payload: oversized, nowMs: 1000 })).rejects.toThrow(/journal cap/);
     const count = db.raw.query("SELECT COUNT(*) AS n FROM review_publications").get() as { n: number };
     expect(count.n).toBe(0);
+  });
+
+  test("a settlement that owns the attempt first refuses the journal", async () => {
+    const db = createSeededTestD1();
+    // The three shapes the fence must honor: settlement started, settled, or
+    // dead-lettered. Whichever write wins first owns the attempt.
+    const owned = [
+      "settling_ms = 5",
+      "settled_ms = 6, settling_ms = NULL",
+      "settlement_dead_letter = 'claim-stamp-unowned', settling_ms = NULL",
+    ];
+    for (const [index, state] of owned.entries()) {
+      const attemptId = `attempt-fence-${index}`;
+      const headSha = String(index).padStart(40, "0");
+      const queued: ReviewJobPayload = {
+        installation_id: SCOPE.installationId,
+        owner: SCOPE.owner,
+        repo: SCOPE.repo,
+        pr_number: SCOPE.prNumber,
+        head_sha: headSha,
+        action: "opened",
+        triggered_by: "pull_request",
+        botRef: { appId: SCOPE.appId, botId: SCOPE.appId },
+        targetId: "target-fence",
+        attachDeliveryId: `delivery-fence-${index}`,
+      };
+      // One scope/head/kind per case: the immutable journal is unique on that
+      // triple, so the refusal must not be read as a conflict.
+      await reserveAttemptHandoff(db, {
+        deliveryKey: deliveryKeyOf(queued),
+        attemptId,
+        payload: queued,
+        nowMs: 1_000,
+        createdMs: 1_000,
+        enqueuedMs: 0,
+        deadlineMs: 900_000,
+      });
+      db.raw.prepare(`UPDATE review_attempt_handoffs SET ${state} WHERE attempt_id = ?`).run(attemptId);
+
+      const refused = await stagePublication(db, {
+        id: `pub-fence-${index}`,
+        payload: payload({ admittedAttemptId: attemptId, headSha }),
+        nowMs: 1_000,
+      });
+      expect(refused).toBeNull();
+    }
+    const count = db.raw.query("SELECT COUNT(*) AS n FROM review_publications").get() as { n: number };
+    expect(count.n).toBe(0);
+
+    // The reverse order: nothing took the last attempt, so its journal stages.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settlement_dead_letter = NULL WHERE attempt_id = ?")
+      .run("attempt-fence-2");
+    const staged = await stagePublication(db, {
+      id: "pub-fence-open",
+      payload: payload({ admittedAttemptId: "attempt-fence-2", headSha: "0".repeat(39) + "2" }),
+      nowMs: 2_000,
+    });
+    expect(staged?.id).toBe("pub-fence-open");
   });
 });
 
