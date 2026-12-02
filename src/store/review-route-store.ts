@@ -1021,6 +1021,11 @@ async function settlementPlan(
   const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
   if (handoff === null) return null;
   const landed = new Set<SettlementEffect>([...(handoff.settledEffects ?? []), ...input.landed]);
+  // `check` is never "landed": a stored one is an earlier write's claim, and the
+  // statement re-derives it from the row's CURRENT proof. Keeping it here would
+  // let a Check that reopened or was locally abandoned cover its own obligation
+  // — in the completeness check and in the dead-letter missing set alike.
+  landed.delete("check");
   const checkInvolved = (await readAttemptCheckKey(db, input.attemptId)) !== null;
 
   let required: SettlementEffect[];
@@ -1208,12 +1213,18 @@ export async function deadLetterSettlement(
 ): Promise<SettlementDeadLetter | null> {
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
-  const missing = plan.required.filter((effect) => !plan.landed.includes(effect));
+  // `check` is counted from the CURRENT proof, never from a stored or supplied
+  // effect: an earlier write's `check` must not hide the obligation, and a
+  // remote observation that landed now must satisfy it.
+  const proof = plan.required.includes("check") ? await readAttemptCheckProof(db, input.attemptId) : "absent";
+  const missing = plan.required.filter((effect) =>
+    effect === "check" ? proof !== "remote-observed" : !plan.landed.includes(effect),
+  );
   if (missing.length !== 1) return null;
   let reason: SettlementDeadLetter;
   if (missing[0] === "claim-stamp" && !input.owned) {
     reason = "claim-stamp-unowned";
-  } else if (missing[0] === "check" && (await readAttemptCheckProof(db, input.attemptId)) === "local-abandoned") {
+  } else if (missing[0] === "check" && proof === "local-abandoned") {
     reason = "check-local-abandoned";
   } else {
     return null;
@@ -1226,11 +1237,13 @@ export async function deadLetterSettlement(
 }
 
 /**
- * The settlement rule as ONE statement, so the Check proof is read by the write
- * itself. `check` is never bound in `landed`: it is unioned in only where the
- * row's own frozen Check is remotely observed, in the effects merge AND in the
- * completeness check — an unserialized read cannot certify a conclusion, and a
- * Check that reopens before this statement runs lands nothing.
+ * The settlement rule as ONE statement, so the current Check proof is read by
+ * the write itself. A stored or caller-supplied `check` is stripped first — it
+ * records what an EARLIER write observed, not what the row proves now — and
+ * `check` is then unioned in only where the row's own frozen Check is remotely
+ * observed, in the effects merge AND in the completeness check. A Check that
+ * reopened or was parked locally after an earlier write therefore lands
+ * nothing and certifies nothing.
  */
 function settlementStatement(
   db: D1Like,
@@ -1245,9 +1258,9 @@ function settlementStatement(
       `UPDATE review_attempt_handoffs
          SET settled_effects = (
                SELECT json_group_array(value) FROM (
-                 SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
+                 SELECT value FROM json_each(COALESCE(settled_effects, '[]')) WHERE value <> 'check'
                  UNION
-                 SELECT value FROM json_each(?)
+                 SELECT value FROM json_each(?) WHERE value <> 'check'
                  UNION
                  SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
                )
@@ -1257,9 +1270,9 @@ function settlementStatement(
                WHEN NOT EXISTS (
                  SELECT 1 FROM json_each(?) req
                   WHERE req.value NOT IN (
-                    SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
+                    SELECT value FROM json_each(COALESCE(settled_effects, '[]')) WHERE value <> 'check'
                     UNION
-                    SELECT value FROM json_each(?)
+                    SELECT value FROM json_each(?) WHERE value <> 'check'
                     UNION
                     SELECT 'check' WHERE ${CHECK_REMOTE_OBSERVED_SQL}
                   )

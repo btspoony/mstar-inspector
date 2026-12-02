@@ -260,7 +260,11 @@ assumed away, and three owners cover it in order — each named, none implied:
      (the row was parked locally, not concluded); no pair, or `terminal_ms`
      NULL, is `absent`. Only `remote-observed` lands `check`, and the proof is
      read INSIDE the settlement UPDATE — never before it — so no
-     read-then-write window remains. The check reconciler
+     read-then-write window remains. A `check` stored by an EARLIER settlement
+     write, or supplied by a caller, is discarded before the proof is
+     re-derived: the current write's proof is authoritative, so a Check that
+     reopened or was parked locally after that write neither lands nor
+     certifies. The check reconciler
      (`reconcileReviewChecks`) attempts to close that row at its lease; a later
      pass records the conclusion only after it selects the row and its write
      succeeds, and only once the proof is `remote-observed` — **no mark

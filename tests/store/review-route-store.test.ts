@@ -661,4 +661,51 @@ describe("Check proof", () => {
 
     expect(await readAttemptCheckProof(db, ATTEMPT)).toBe("absent");
   });
+
+  test("a stored check the current proof does not back is missing, not landed", async () => {
+    const db = createMigratedTestD1();
+    seedFrozenPair(db);
+    seedCheck(db, "stored-local-error", 2_000, "local-error");
+    const payload: ReviewJobPayload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    // note: An EARLIER settlement write landed `check`; the Check was parked
+    // locally afterwards, so that stored value proves nothing about now.
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = '["check","claim-stamp","failure-row"]'
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, 5_000)).toBe(
+      "check-local-abandoned",
+    );
+    // bun:sqlite raw read of the row the call just wrote.
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(ATTEMPT) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","claim-stamp","failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "check-local-abandoned",
+    });
+  });
 });

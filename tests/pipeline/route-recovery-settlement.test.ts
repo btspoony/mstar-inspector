@@ -835,6 +835,41 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     expect(settlementOf(db, key).settled_ms).toBeNull();
   });
 
+  /**
+   * The regression the earlier case cannot reach: a settlement that already
+   * STORED `check` while another effect was still owed, then lost its proof.
+   * The stored value is an earlier write's claim, so the current write must
+   * discard it before re-deriving the proof.
+   */
+  test("a Check that reopens after its earlier settlement write is not certified", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attempt = await claimForCheck(db, payload, "consumer:attempt-stored-check-reopened");
+    const key = await startSettlementOverCheck(db, payload, attempt);
+    // note: A prior settlement write landed `check` while the claim stamp was
+    // still owed; the Check was remotely observed then and reopens now.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_effects = ? WHERE delivery_key = ?")
+      .run('["check"]', key);
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'done', observed = desired WHERE id = ?")
+      .run(Date.now(), attempt.attemptId);
+    const env = await h.makeEnv({ DB: checkReopensAfterThePlanRead(db) as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, 1_000 + 5 * 60_000 + 1);
+
+    // note: The remaining effects land, but `check` is neither carried over from
+    // the earlier write nor re-observed: the settlement cannot complete.
+    expect(settlementOf(db, key).settled_ms).toBeNull();
+    expect(JSON.parse(settlementOf(db, key).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
+    const row = db.raw
+      .prepare("SELECT settling_ms, settlement_dead_letter FROM review_attempt_handoffs WHERE delivery_key = ?")
+      .get(key) as { settling_ms: number | null; settlement_dead_letter: string | null };
+    // note: `absent` proof has no dead-letter arm: the check reconciler still owns it.
+    expect(row).toEqual({ settling_ms: 1_000, settlement_dead_letter: null });
+  });
+
   test("one transient error inside the settlement is retried and completes", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
