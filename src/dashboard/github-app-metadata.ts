@@ -8,10 +8,10 @@
  * createAppAuth single-construction-point pin at src/pipeline/comment.ts
  * :1105 stays untouched; a raw JWT mint never enters that pin's scope).
  * The JWT is minted with pure WebCrypto RS256 (`crypto.subtle`, the only
- * signature primitive workerd offers), reusing the lock-L1 reserved
- * `normalizePrivateKey` copy from src/dashboard/private-key.ts — this is
- * its first src consumer (PKCS#1 → PKCS#8 wrap happens here; PKCS#8 passes
- * through; OpenSSH throws and is swallowed by the catch-all below).
+ * signature primitive workerd offers), reusing the shared
+ * `normalizePrivateKey` (packages/shared/src/private-key.ts; PKCS#1 → PKCS#8
+ * wrap happens there; PKCS#8 passes through; OpenSSH throws and is swallowed
+ * by the catch-all below).
  *
  * The same JWT answers the installation list (`GET /app/installations`) that
  * reconciles `bot_installations` against GitHub — see fetchAppInstallations.
@@ -59,7 +59,7 @@
  * encryption key, or any webhook secret, and never logs.
  */
 import { appAvatarUrl } from "../contracts/app-avatar";
-import { normalizePrivateKey } from "./private-key";
+import { normalizePrivateKey } from "../../packages/shared/src/private-key";
 import type { GithubAppMetadataInput } from "./apps-store";
 
 const GITHUB_APP_API_URL = "https://api.github.com/app";

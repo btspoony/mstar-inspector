@@ -53,8 +53,7 @@ import {
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { applyMigration as applyMigrationShared, migrationNumber, migrationsAfter, syncReviewBotColumn } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
-import { normalizePrivateKey } from "../../src/dashboard/private-key";
-import { normalizePrivateKey as pipelineNormalizePrivateKey } from "../../src/pipeline/comment";
+import { normalizePrivateKey } from "../../packages/shared/src/private-key";
 import { LOCALE_COOKIE, t } from "../../src/i18n";
 import { SPA_BOOT_MARKER, htmlGet, withSpaAssets } from "../helpers/spa";
 import { SPA_POST_FORM_HEADER, SPA_POST_FORM_VALUE } from "../../src/spa/post-form-headers";
@@ -1750,10 +1749,9 @@ describe("/dashboard confirm resume (Bugbot: confirm step must be resumable)", (
   });
 });
 
-describe("dashboard private-key normalization (private-key.ts)", () => {
-  test("PKCS#1 wraps to PKCS#8, byte-identical to the pipeline implementation", () => {
+describe("shared private-key normalization (packages/shared/src/private-key.ts)", () => {
+  test("PKCS#1 wraps to PKCS#8", () => {
     const wrapped = normalizePrivateKey(FAKE_PEM);
-    expect(wrapped).toBe(pipelineNormalizePrivateKey(FAKE_PEM));
     expect(wrapped.startsWith(pemBanner("BEGIN", "PRIVATE KEY") + "\n")).toBe(true);
     expect(wrapped).not.toContain("RSA PRIVATE KEY");
   });
