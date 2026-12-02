@@ -385,57 +385,55 @@ export async function readKnownStop(db: D1Like, attemptId: string): Promise<Know
 }
 
 /** The exact stop evidence a read was computed from — what a fallback guard compares. */
-export type StopEvidenceSnapshot = { leaf: string | null; launches: number };
+export type StopEvidenceSnapshot = { leaf: string | number | null; launches: number };
 
 /**
  * Read the stop through a Check attempt id, together with the EVIDENCE the
  * answer was computed from. The pair the Check froze at creation resolves the
- * launch, and the launch names the attempt whose handoff carries the fact. The
- * pair is INDEXED, not unique on the launch side, so the read is deterministic
- * by construction: `stop` is answered only when exactly one launch row froze
- * that pair and that row carries a valid stop. A shared pair (two attempts) is
- * ambiguous and reads `null`, never an arbitrary row; the Check then keeps its
- * own fallback instead of naming a category that may belong to another attempt.
- * An unfrozen pair (or any missing hop) answers `null` too.
+ * launch, and the launch names the attempt whose handoff carries the fact.
  *
- * `snapshot` is the evidence itself, so a caller that decided from a `null`
- * stop can freeze its fallback only while that evidence is unchanged. A stable
- * invalid or ambiguous leaf therefore still permits the generic conclusion,
- * while a newly committed valid unambiguous stop changes the evidence and wins.
- * `snapshot` is `null` only when the Check row itself does not exist (nothing
- * can be associated with it yet).
+ * ONE statement observes both the launch cardinality and the raw leaf, so the
+ * two facts are always from the same SQLite snapshot: a rival launch that
+ * freezes the pair mid-pass either appears in `launches` (no usable stop) or
+ * commits after the statement (the guard then sees changed evidence). The pair
+ * is INDEXED, not unique on the launch side, so `stop` is answered only when
+ * that same statement observed exactly one launch and its leaf is valid. A
+ * shared pair (two attempts) is ambiguous and reads `null`, never an arbitrary
+ * row; the Check then keeps its own fallback instead of naming a category that
+ * may belong to another attempt. An unfrozen pair (or any missing hop) answers
+ * `null` too.
+ *
+ * `snapshot` preserves the SQLite value type of the leaf (string, number or
+ * null) — a numeric/boolean invalid leaf must compare unchanged, not as a
+ * stringified proxy. `snapshot` is `null` only when the Check row itself does
+ * not exist (nothing can be associated with it yet).
  */
 export async function readStopEvidenceForCheck(
   db: D1Like,
   checkAttemptId: string,
 ): Promise<{ stop: KnownStop | null; snapshot: StopEvidenceSnapshot | null }> {
-  const pair = await db
-    .prepare(`SELECT attempt_key, generation FROM review_checks WHERE id = ?`)
-    .bind(checkAttemptId)
-    .first<{ attempt_key: string; generation: number }>();
-  if (pair === null) return { stop: null, snapshot: null };
-  const counted = await db
-    .prepare(
-      `SELECT COUNT(*) AS n FROM review_launches
-        WHERE attempt_key = ? AND attempt_generation = ?`,
-    )
-    .bind(pair.attempt_key, pair.generation)
-    .first<{ n: number }>();
-  const launches = counted?.n ?? 0;
-  if (launches !== 1) return { stop: null, snapshot: { leaf: null, launches } };
-
   const row = await db
     .prepare(
-      `SELECT json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}') AS known_stop
-         FROM review_launches l
-         JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
-        WHERE l.attempt_key = ? AND l.attempt_generation = ?`,
+      `SELECT
+         (SELECT COUNT(*) FROM review_launches l
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS launches,
+         (SELECT json_extract(h.payload_json, '$.${KNOWN_STOP_KEY}')
+            FROM review_launches l
+            JOIN review_attempt_handoffs h ON h.attempt_id = l.attempt_id
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS leaf
+         FROM review_checks c
+        WHERE c.id = ?`,
     )
-    .bind(pair.attempt_key, pair.generation)
-    .first<{ known_stop: unknown }>();
-  const raw = row?.known_stop ?? null;
-  const leaf = raw === null ? null : String(raw);
-  return { stop: toKnownStop(parseStoredJson(raw)), snapshot: { leaf, launches } };
+    .bind(checkAttemptId)
+    .first<{ launches: number; leaf: string | number | null }>();
+  if (row === null) return { stop: null, snapshot: null };
+  const launches = row.launches ?? 0;
+  const leaf = row.leaf ?? null;
+  const snapshot: StopEvidenceSnapshot = { leaf, launches };
+  if (launches !== 1) return { stop: null, snapshot };
+  return { stop: toKnownStop(parseStoredJson(leaf)), snapshot };
 }
 
 /** The stop alone, for callers that do not guard a fallback against it. */

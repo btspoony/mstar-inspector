@@ -549,28 +549,80 @@ export function withFailingReads(db: TestD1, matcher: RegExp): TestD1 {
   } as TestD1;
 }
 
+/** The one evidence statement: launch cardinality and raw leaf together. */
+function isStopEvidenceSql(sql: string): boolean {
+  return sql.includes("AS launches") && sql.includes("json_extract");
+}
+
 /**
- * Deterministic interleaving for the no-stop fallback: the FIRST stop-fact
- * SELECT computes its answer (the absence), then commits `stop` before handing
- * that answer back. The recovery pass therefore decides from the absent fact
- * and races a committed one only at its intent freeze — exactly the order the
- * storage guard must survive. Every later read sees the real row.
+ * Deterministic interleaving for the evidence-derived intent: the FIRST stop
+ * evidence SELECT computes its answer, then commits `stop` before handing that
+ * answer back. The recovery pass decides from the evidence it read and races
+ * the committed one only at its intent freeze. `failReread` makes every later
+ * evidence statement throw, so the guard-refusal re-read is unreadable.
  */
-export function withStopCommittedOnRead(db: TestD1, attemptId: string, stop: KnownStop, nowMs: number): TestD1 {
+export function withStopCommittedOnRead(
+  db: TestD1,
+  attemptId: string,
+  stop: KnownStop,
+  nowMs: number,
+  options: { failReread?: boolean } = {},
+): TestD1 {
+  let reads = 0;
+  return {
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      if (!isStopEvidenceSql(sql)) return statement;
+      reads += 1;
+      const thisRead = reads;
+      if (thisRead > 1 && options.failReread === true) throw new Error("d1 read failed");
+      return {
+        bind: (...values: [string]) => {
+          const bound = statement.bind(...values);
+          return {
+            first: async () => {
+              const answer = await bound.first();
+              if (thisRead === 1) await recordKnownStop(db, { attemptId, stop, nowMs });
+              return answer;
+            },
+            all: () => bound.all(),
+            run: () => bound.run(),
+          };
+        },
+      };
+    },
+    batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    raw: db.raw,
+  } as TestD1;
+}
+
+/**
+ * The unique-to-ambiguous race: the FIRST evidence statement observes one
+ * launch, and a rival launch freezing the same pair is committed before its
+ * answer is handed back. The evidence decision was consistent when read; the
+ * guard must see the changed cardinality so the stop is never attributed.
+ */
+export function withRivalCommittedOnEvidenceRead(db: TestD1, rivalAttemptId: string): TestD1 {
   let armed = true;
   return {
     prepare(sql: string) {
       const statement = db.prepare(sql);
-      if (!armed || !sql.startsWith("SELECT json_extract(h.payload_json")) return statement;
+      if (!armed || !isStopEvidenceSql(sql)) return statement;
       return {
-        bind: (...values: unknown[]) => {
+        bind: (...values: [string]) => {
           const bound = statement.bind(...values);
           return {
             first: async () => {
               const answer = await bound.first();
               if (armed) {
                 armed = false;
-                await recordKnownStop(db, { attemptId, stop, nowMs });
+                db.raw
+                  .prepare(
+                    `INSERT INTO review_launches (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms)
+                     SELECT ?, attempt_key, generation, 'provisioned', 1000
+                       FROM review_checks WHERE id = ?`,
+                  )
+                  .run(rivalAttemptId, values[0]);
               }
               return answer;
             },

@@ -88,6 +88,7 @@ import {
   OFFLINE_FETCH,
   stubFetch,
   withFailingReads,
+  withRivalCommittedOnEvidenceRead,
   withStopCommittedOnRead,
 } from "./helpers/check-reconcile";
 import type { AdapterScript, AdoptOutcome, BeginOutcome, CompleteOutcome, FetchOutcome } from "./helpers/check-reconcile";
@@ -1103,6 +1104,136 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     expect(row.desired).toBe("failure");
     expect(row.terminal_failure_status).toBe("cap-stop");
     expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["cap-stop"]);
+  });
+
+  /** Freeze the Check's own pair on one launch row and give it a handoff row. */
+  function seedFrozenPair(db: TestD1, attemptId: string, deliveryKey: string): void {
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES (?, ?, '{}', 'created', ?, ?)`,
+      )
+      .run(deliveryKey, attemptId, CLAIM_AT, CLAIM_AT);
+  }
+
+  test("stable numeric and boolean invalid leaves reach unknown-failure", async () => {
+    for (const literal of ["42", "true"] as const) {
+      const db = seededDb();
+      const { attempt } = await claim(db);
+      seedFrozenPair(db, attempt.identity.attemptId, `delivery-invalid-${literal}`);
+      // A numeric/boolean leaf is invalid evidence, but it is STABLE: the
+      // snapshot preserves its SQLite type, so the fallback must still freeze.
+      db.raw
+        .prepare(
+          `UPDATE review_attempt_handoffs
+              SET payload_json = json_set(payload_json, '$.knownStop', json(?))
+            WHERE attempt_id = ?`,
+        )
+        .run(literal, attempt.identity.attemptId);
+
+      const fetchStub = stubFetch();
+      try {
+        const summary = await run(db, {
+          now: () => T0,
+          credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+        });
+        expect({ literal, completed: summary.completed }).toEqual({ literal, completed: 1 });
+      } finally {
+        fetchStub.restore();
+      }
+      const row = await rawRow(db, attempt.identity.attemptId);
+      expect({ literal, status: row.terminal_failure_status }).toEqual({ literal, status: "unknown-failure" });
+      expect({ literal, summary: row.desired_summary }).toEqual({
+        literal,
+        summary: TERMINAL_FAILURE_TEXT["unknown-failure"],
+      });
+    }
+  });
+
+  test("a rival launch freezing the pair mid-read cannot attribute the stop", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-rival-race");
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    // The evidence statement observed ONE launch and a valid stop; the rival
+    // freezes the pair before the answer is handed back. The guard sees the
+    // changed cardinality, so the stop is never attributed.
+    const interleaved = withRivalCommittedOnEvidenceRead(db, `${attempt.identity.attemptId}-rival`);
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(interleaved, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("failure");
+    expect(row.terminal_failure_status).toBe("unknown-failure");
+    expect(row.desired_summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+  });
+
+  test("a failed evidence read with a valid stop leaves the intent unfrozen", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-unreadable-stop");
+    expect(
+      await recordKnownStop(db, { attemptId: attempt.identity.attemptId, stop: CAP_STOP, nowMs: CLAIM_AT }),
+    ).toBe(true);
+
+    const failing = withFailingReads(db, /AS launches/);
+    const fetchStub = stubFetch();
+    try {
+      await run(failing, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("in_progress");
+    expect(row.terminal_failure_status).toBeNull();
+    expect(row.desired_summary).toBeNull();
+  });
+
+  test("a failed reread after the guard refuses leaves the intent unfrozen", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    seedFrozenPair(db, attempt.identity.attemptId, "delivery-reread-failure");
+
+    // The first evidence read answers absence, then commits the stop; the guard
+    // refuses, and the re-read that would resolve it throws.
+    const interleaved = withStopCommittedOnRead(db, attempt.identity.attemptId, CAP_STOP, T0, {
+      failReread: true,
+    });
+    const fetchStub = stubFetch();
+    try {
+      await run(interleaved, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.desired).toBe("in_progress");
+    expect(row.terminal_failure_status).toBeNull();
+    expect(row.desired_summary).toBeNull();
   });
 
   test("an expired attempt with NO journal row concludes the approved failure wording", async () => {
