@@ -430,14 +430,15 @@ assumed away, and three owners cover it in order — each named, none implied:
      the same predicate; the check reconciler declares itself `recovery` and is
      never fenced.
    - **liveness scope.** Fair ordering is the queue's only guarantee: a pass
-     stamps `settle_attempt_ms` only on the attempt it ACCEPTS, so an
-     already-attempted row yields to rows not yet attempted, and fresh work is
-     never starved behind it. The take re-evaluates the row's CURRENT shape
-     inside the write (settled, named dead letter, landed `skip`, launch
-     state), and the effects that follow carry the same guard: a row that
-     becomes a refused shape after the deciding read is neither stamped nor
-     written, and a deciding-read fault on a still-eligible row still spends
-     its stamp. A refused row (a landed `skip`, a `launched`,
+     stamps `settle_attempt_ms` on the attempt it ACCEPTS, and on a
+     still-eligible attempt whose deciding read faulted — the fault spends the
+     stamp so the row is retried behind fresher work rather than dropped, while
+     a refused row is never stamped — so an already-attempted row yields to rows
+     not yet attempted, and fresh work is never starved behind it. The take
+     re-evaluates the row's CURRENT shape inside the write (settled, named dead
+     letter, landed `skip`, launch state), and the effects that follow carry
+     the same guard: a row that becomes a refused shape after the deciding
+     read is neither stamped nor written. A refused row (a landed `skip`, a `launched`,
      `provisioned` or `abandoned` launch) is never stamped and the selector
      excludes its shape, so it can neither reorder the queue nor take a batch
      slot. A terminal disposition is guaranteed only when a selected row reaches
