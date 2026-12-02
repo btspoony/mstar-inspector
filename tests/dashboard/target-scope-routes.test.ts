@@ -77,11 +77,11 @@ function seedPullRequest(db: TestD1, targetId: string, botId: string, repo: stri
   );
 }
 
-/** A pending unknown settlement: launch `launched` with no outcome, the
- * settlement started, and the PR's slot held. */
+/** A pending unknown settlement bound to the target it was admitted under. */
 function seedPendingAttempt(
   db: TestD1,
   attemptId: string,
+  targetId: string,
   botId: string,
   repo: string,
   number: number,
@@ -101,6 +101,7 @@ function seedPendingAttempt(
       pr_number: number,
       head_sha: "sha",
       botRef: { appId: botId },
+      targetId,
     }),
   );
   seed(
@@ -231,9 +232,15 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/pull-requests", () => {
   });
 
   test("the failures page carries pending unknown settlements, never another scope's", async () => {
-    const { db } = fixture();
-    seedPendingAttempt(db, "attempt-widgets", "bot-one", "widgets", 1, 1);
-    seedPendingAttempt(db, "attempt-portal", "bot-two", "portal", 2, 2);
+    const { db, widgets, portal } = fixture();
+    seedPendingAttempt(db, "attempt-widgets", widgets, "bot-one", "widgets", 1, 1);
+
+    // The re-add shape: ws-two's portal target is soft-deleted while its attempt
+    // is still pending, then the same App and repository are added under ws-foreign.
+    seedPendingAttempt(db, "attempt-readded", portal, "bot-two", "portal", 2, 2);
+    seed(db, "UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?", portal);
+    const readded = seedTarget(db, "bot-two", { id: "t-readded", workspaceId: "ws-foreign", repoName: "portal" });
+    seedPullRequest(db, readded, "bot-two", "portal", 2);
 
     const res = await get(db, "ws-two/api/targets/t-widgets/pull-requests/acme/widgets/1/failures", "dana");
     expect(res.status).toBe(200);
@@ -247,6 +254,14 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/pull-requests", () => {
       settlement_eligible_at_ms: 2_000 + 900_000,
       capacity_held: true,
     });
+
+    const readdedPage = await get(
+      db,
+      "ws-foreign/api/targets/t-readded/pull-requests/acme/portal/2/failures",
+      "frank",
+    );
+    expect(readdedPage.status).toBe(200);
+    expect(((await readdedPage.json()) as { pending: unknown[] }).pending).toEqual([]);
   });
 
   test("a foreign target's ledger is a 404, never an empty 200", async () => {

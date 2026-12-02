@@ -43,14 +43,25 @@ The predicated pair is byte-identical to the replayer's own refusal predicate, s
 the surface and the lane that settles the row cannot disagree about what "pending
 unknown" means.
 
-### Scope is resolved through the target identity
+### Scope is bound to the payload's original target
 
-Handoffs carry no `target_id`. The projection joins `review_targets` on the
-identity the payload names — `app_id` from `$.botRef.appId`, and lower-cased
-`repo_owner` / `repo_name` against `$.owner` / `$.repo` — and applies the same
-workspace-or-target arm `ledgerScopeSql` expresses for a ledger row, with
-`deleted_at IS NULL`. A handoff whose target is gone reads nothing rather than
-leaking into the addressed tenant.
+Handoffs carry no `target_id`, so the projection joins `review_targets` on
+`t.id = json_extract(h.payload_json, '$.targetId')`: the target that owned the
+review at admission. The workspace-or-target arm `ledgerScopeSql` expresses for a
+ledger row is then applied to THAT row (`t.workspace_id = ?` for a workspace,
+`t.id = ? AND t.workspace_id = ?` for a target), with `deleted_at IS NULL`.
+
+The owner of a handoff is never resolved by matching the current `app_id`,
+`installation_id`, `owner` and `repo`: that shape answers publication ownership,
+and used for authorization it lets a soft-deleted target re-added under another
+workspace inherit the old pending observation and the capacity hold. A
+soft-deleted target keeps its own workspace from listing its pending row, exactly
+as every other ledger surface does.
+
+A payload without `targetId` — a genuinely target-less legacy handoff — joins
+nothing and is excluded under every scope. It never infers authorization from a
+target created afterwards, so those rows stay invisible on this surface: residual
+R-4 (medium), accepted by the plan rather than answered with an ops-only surface.
 
 ### The page states eligibility and the cadence, never a settlement instant
 
@@ -92,6 +103,11 @@ section and is never paged away by the failures pager.
   off but not which attempt, what was observed, when it launched, when it became
   eligible, or that the slot is still held — the five facts an operator needs to
   decide whether to wait for the sweep.
+- **Resolve the handoff's owner through the current App + installation +
+  repository identity.** Rejected: that answers publication ownership, not
+  tenancy. A target soft-deleted while its attempt is pending, then re-added
+  under another workspace, matches the same App and repository names, so the old
+  pending observation and capacity hold would appear in the new tenant's page.
 - **Compute eligibility in the sweep or on the server clock.** Rejected: the
   sweep's cadence and the operator's clock are different instants. The page
   states the eligible instant the selection code enforces and leaves the
@@ -114,11 +130,23 @@ section and is never paged away by the failures pager.
 - **Residual R-1.** The PR head's `reviewing` badge still reads `live` while a
   pending unknown settlement holds the slot, because an inflight row exists. The
   pending block is what explains the hold; the badge itself stays as-is.
+- **Residual R-4.** A genuinely target-less legacy handoff — a payload with no
+  `targetId` — can never be listed, because authorizing it would need the
+  current-target inference this record rejects. Its attempt is still settled by
+  the lost-reply lane; only this surface stays silent about it. No ops-only
+  surface answers it in this plan.
+- **Binding is original-target only.** A future reader that wants to resolve the
+  handoff's owner must use `payload_json.$.targetId`. Matching the current App and
+  repository names instead would move one workspace's pending observation and
+  capacity hold into another workspace after a soft-delete and re-add.
 - **Evidence.** `tests/dashboard/apps-store.test.ts`, "a pending unknown
   settlement is listed with its observation, deadline, eligible instant and held
-  capacity" and "a healthy in-flight attempt and a settled failure are not
-  pending"; `tests/dashboard/workspace-scope-routes.test.ts` and
-  `tests/dashboard/target-scope-routes.test.ts`, "the failures page carries
+  capacity", "a healthy in-flight attempt and a settled failure are not pending",
+  "a legacy unanchored pending row with an original target reports no eligible
+  instant", "a target-less legacy handoff is excluded from the workspace-scoped
+  pending projection" and "a soft-deleted target re-added under another workspace
+  does not leak its pending row"; `tests/dashboard/workspace-scope-routes.test.ts`
+  and `tests/dashboard/target-scope-routes.test.ts`, "the failures page carries
   pending unknown settlements, never another scope's"; the SPA interaction case,
   `tests/spa/pull-request-detail-interaction.test.tsx`, "the failures family
   lists a pending unknown settlement with its eligible instant and attempt id".

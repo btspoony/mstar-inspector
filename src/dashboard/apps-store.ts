@@ -405,13 +405,18 @@ type PendingUnknownSettlementRow = {
 };
 
 /**
- * Handoffs carry no `target_id`, so the tenant is resolved through the target
- * whose identity the payload names — the App and the repository — and the scope
- * predicate is the same pair `ledgerScopeSql` expresses for a ledger row.
+ * Handoffs carry no `target_id`, so the payload's `targetId` — the target that
+ * owned the review at admission — binds the row and the scope predicate is
+ * applied to THAT target. Never the current App/repository identity: a
+ * soft-deleted target re-added under another workspace would inherit the old
+ * pending observation and capacity hold. A payload without `targetId` (legacy)
+ * joins nothing and is excluded under every scope.
  */
 function pendingUnknownSettlementsSql(scope: LedgerScope): string {
   const targetScope =
-    scope.kind === "workspace" ? "t.workspace_id = ?" : "t.id = ? AND t.workspace_id = ?";
+    scope.kind === "workspace"
+      ? "t.workspace_id = ? AND t.deleted_at IS NULL"
+      : "t.id = ? AND t.workspace_id = ? AND t.deleted_at IS NULL";
   return `SELECT h.attempt_id,
                  json_extract(h.payload_json, '$.attemptObservation.code') AS observation_code,
                  json_extract(h.payload_json, '$.attemptObservation.message') AS observation_message,
@@ -422,10 +427,7 @@ function pendingUnknownSettlementsSql(scope: LedgerScope): string {
                  i.expires_at AS inflight_expires_at
             FROM review_attempt_handoffs h
             JOIN review_launches l ON l.attempt_id = h.attempt_id
-            JOIN review_targets t
-              ON t.app_id = json_extract(h.payload_json, '$.botRef.appId')
-             AND lower(t.repo_owner) = lower(json_extract(h.payload_json, '$.owner'))
-             AND lower(t.repo_name) = lower(json_extract(h.payload_json, '$.repo'))
+            JOIN review_targets t ON t.id = json_extract(h.payload_json, '$.targetId')
             LEFT JOIN review_inflight i
               ON i.installation_id = json_extract(h.payload_json, '$.installation_id')
              AND lower(i.owner) = lower(json_extract(h.payload_json, '$.owner'))
@@ -437,7 +439,6 @@ function pendingUnknownSettlementsSql(scope: LedgerScope): string {
              AND json_extract(h.payload_json, '$.owner') = ?
              AND json_extract(h.payload_json, '$.repo') = ?
              AND json_extract(h.payload_json, '$.pr_number') = ?
-             AND t.deleted_at IS NULL
              AND ${targetScope}
            ORDER BY h.deadline_ms, h.attempt_id
            LIMIT ?`;

@@ -85,11 +85,11 @@ function seedPullRequest(
   );
 }
 
-/** A pending unknown settlement: launch `launched` with no outcome, the
- * settlement started, and the PR's slot held. */
+/** A pending unknown settlement bound to the target it was admitted under. */
 function seedPendingAttempt(
   db: TestD1,
   attemptId: string,
+  targetId: string,
   botId: string,
   owner: string,
   repo: string,
@@ -111,6 +111,7 @@ function seedPendingAttempt(
       pr_number: number,
       head_sha: "sha",
       botRef: { appId: botId },
+      targetId,
     }),
   );
   seed(
@@ -131,6 +132,15 @@ function seedPendingAttempt(
     attemptId,
     inflightExpiresAt,
   );
+}
+
+function targetIdOf(db: TestD1, workspaceId: string, repoName: string): string {
+  // The fixture reads its own row: uniqueness is a property of the seed, not of this read.
+  const row = db.raw
+    .query("SELECT id FROM review_targets WHERE workspace_id = ? AND repo_name = ?")
+    .get(workspaceId, repoName) as { id: string } | null;
+  if (row === null) throw new Error(`no target for ${workspaceId}/${repoName}`);
+  return row.id;
 }
 
 async function get(db: TestD1, path: string, login: string): Promise<Response> {
@@ -247,15 +257,16 @@ describe("GET /dashboard/<ref>/api/pull-requests/:owner/:repo/:number (workspace
 
   test("the failures page carries pending unknown settlements, never another scope's", async () => {
     const db = fixture();
-    seedPendingAttempt(db, "attempt-own", "bot-one", "acme", "widgets", 1, 1);
-    seedBot(db, "bot-empty", 9401);
-    const other = seedTarget(db, "bot-empty", {
-      workspaceId: "ws-empty",
-      repoOwner: "acme",
-      repoName: "widgets",
-    });
-    seedPullRequest(db, other, "bot-empty", "acme", "widgets", 1);
-    seedPendingAttempt(db, "attempt-other", "bot-empty", "acme", "widgets", 1, 2);
+    const widgets = targetIdOf(db, "ws-two", "widgets");
+    seedPendingAttempt(db, "attempt-own", widgets, "bot-one", "acme", "widgets", 1, 1);
+
+    // The re-add shape: ws-two's portal target is soft-deleted while its attempt
+    // is still pending, then the same App and repository are added under ws-empty.
+    const portal = targetIdOf(db, "ws-two", "portal");
+    seedPendingAttempt(db, "attempt-readded", portal, "bot-two", "acme", "portal", 2, 2);
+    seed(db, "UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?", portal);
+    const readded = seedTarget(db, "bot-two", { workspaceId: "ws-empty", repoOwner: "acme", repoName: "portal" });
+    seedPullRequest(db, readded, "bot-two", "acme", "portal", 2);
 
     const res = await get(db, "ws-two/api/pull-requests/acme/widgets/1/failures", "dana");
     expect(res.status).toBe(200);
@@ -277,6 +288,15 @@ describe("GET /dashboard/<ref>/api/pull-requests/:owner/:repo/:number (workspace
       capacity_held: true,
       settle_degraded: false,
     });
+
+    const readdedPage = await get(db, "ws-empty/api/pull-requests/acme/portal/2/failures", "erin");
+    expect(readdedPage.status).toBe(200);
+    expect(((await readdedPage.json()) as { pending: unknown[] }).pending).toEqual([]);
+
+    // Its own workspace lists nothing either: the target it was admitted under is gone.
+    const ownPage = await get(db, "ws-two/api/pull-requests/acme/portal/2/failures", "dana");
+    expect(ownPage.status).toBe(404);
+    expect(await ownPage.json()).toEqual({ error: "unknown pull request" });
   });
 
   test("a foreign workspace's PR is a 404, never another tenant's row", async () => {

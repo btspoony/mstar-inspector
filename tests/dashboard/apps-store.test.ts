@@ -1516,13 +1516,18 @@ describe("pending unknown settlements", () => {
   function pendingWorld() {
     const db = createMigratedTestD1();
     seedBot(db, "bot-pending", 9911);
-    seedTarget(db, "bot-pending", { workspaceId: WS, repoOwner: "acme", repoName: "widgets" });
-    return { db, store: createReviewBotsStore(db) };
+    const targetId = seedTarget(db, "bot-pending", {
+      workspaceId: WS,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    return { db, store: createReviewBotsStore(db), targetId };
   }
 
   function seedPendingAttempt(
     db: TestD1,
     attemptId: string,
+    targetId: string | null,
     options: {
       deadlineMs?: number | null;
       settlingMs?: number | null;
@@ -1530,6 +1535,7 @@ describe("pending unknown settlements", () => {
       launch?: "launched" | "failed";
       observation?: { code: string; message: string };
       inflightExpiresAt?: string;
+      botId?: string;
     } = {},
   ): void {
     const payload = {
@@ -1538,7 +1544,8 @@ describe("pending unknown settlements", () => {
       repo: "widgets",
       pr_number: 7,
       head_sha: "sha-1",
-      botRef: { appId: "bot-pending" },
+      botRef: { appId: options.botId ?? "bot-pending" },
+      ...(targetId === null ? {} : { targetId }),
       ...(options.observation === undefined ? {} : { attemptObservation: options.observation }),
     };
     db.raw
@@ -1575,9 +1582,17 @@ describe("pending unknown settlements", () => {
     }
   }
 
+  function seedWorkspace(db: TestD1, id: string): void {
+    db.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, '2026-10-01T00:00:00.000Z', NULL)",
+      )
+      .run(id, id, id);
+  }
+
   test("a pending unknown settlement is listed with its observation, deadline, eligible instant and held capacity", async () => {
-    const { db, store } = pendingWorld();
-    seedPendingAttempt(db, "attempt-pending", {
+    const { db, store, targetId } = pendingWorld();
+    seedPendingAttempt(db, "attempt-pending", targetId, {
       observation: { code: "review.internal.unclassified", message: "Attempt failed due to internal workflows error" },
       inflightExpiresAt: "2026-01-01T00:10:00.000Z",
     });
@@ -1601,16 +1616,16 @@ describe("pending unknown settlements", () => {
   });
 
   test("a healthy in-flight attempt and a settled failure are not pending", async () => {
-    const { db, store } = pendingWorld();
-    seedPendingAttempt(db, "attempt-healthy", { settlingMs: null });
-    seedPendingAttempt(db, "attempt-settled", { launch: "failed", settledMs: 1_600_000 });
+    const { db, store, targetId } = pendingWorld();
+    seedPendingAttempt(db, "attempt-healthy", targetId, { settlingMs: null });
+    seedPendingAttempt(db, "attempt-settled", targetId, { launch: "failed", settledMs: 1_600_000 });
 
     expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
   });
 
-  test("a legacy unanchored row reports no eligible instant", async () => {
-    const { db, store } = pendingWorld();
-    seedPendingAttempt(db, "attempt-legacy", { deadlineMs: null });
+  test("a legacy unanchored pending row with an original target reports no eligible instant", async () => {
+    const { db, store, targetId } = pendingWorld();
+    seedPendingAttempt(db, "attempt-legacy", targetId, { deadlineMs: null });
 
     expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([
       {
@@ -1628,6 +1643,63 @@ describe("pending unknown settlements", () => {
         inflight_expires_at: null,
       },
     ]);
+  });
+
+  test("a target-less legacy handoff is excluded from the workspace-scoped pending projection", async () => {
+    const { db, store } = pendingWorld();
+    seedPendingAttempt(db, "attempt-targetless", null);
+
+    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
+
+    // A target created afterwards carries the same App and repository names, and
+    // still may not authorize the old row: only the payload's own target can.
+    seedTarget(db, "bot-pending", { workspaceId: WS, repoOwner: "acme", repoName: "widgets" });
+    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
+  });
+
+  test("a soft-deleted target re-added under another workspace does not leak its pending row", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-a");
+    seedWorkspace(db, "ws-b");
+    seedBot(db, "bot-shared", 9922);
+    const original = seedTarget(db, "bot-shared", {
+      workspaceId: "ws-a",
+      repoId: 7001,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    seedPendingAttempt(db, "attempt-readded", original, {
+      inflightExpiresAt: "2026-01-01T00:10:00.000Z",
+      botId: "bot-shared",
+    });
+
+    db.raw
+      .prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?")
+      .run(original);
+    const readded = seedTarget(db, "bot-shared", {
+      workspaceId: "ws-b",
+      repoId: 7001,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+
+    const store = createReviewBotsStore(db);
+    expect(
+      await store.listPendingUnknownSettlements({ kind: "workspace", workspaceId: "ws-b" }, "acme", "widgets", 7, query),
+    ).toEqual([]);
+    expect(
+      await store.listPendingUnknownSettlements(
+        { kind: "target", targetId: readded, workspaceId: "ws-b" },
+        "acme",
+        "widgets",
+        7,
+        query,
+      ),
+    ).toEqual([]);
+    // Its own workspace lists nothing either: the target it was admitted under is gone.
+    expect(
+      await store.listPendingUnknownSettlements({ kind: "workspace", workspaceId: "ws-a" }, "acme", "widgets", 7, query),
+    ).toEqual([]);
   });
 });
 
