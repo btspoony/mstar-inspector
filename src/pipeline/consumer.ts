@@ -20,7 +20,7 @@
  * the App's own per-App config (AL-24-5 zero global fallback: an App missing
  * its model chain or a chain provider's key fails closed after App
  * resolution via the F-001 channel — review failed log + review_failures
- * row + rethrow → retry×3 → DLQ); GH_TOKEN rides ONLY the git/gh step
+ * row + rethrow → 5 retries → DLQ); GH_TOKEN rides ONLY the git/gh step
  * envs) → parse
  * the mstar.review/v1 envelope → (spec §7.7 FROZEN ORDER) dedup +
  * publication-journal handoff read BEFORE model work → pending confirmed
@@ -51,7 +51,8 @@
  * degraded publication is terminal and never blocks a legitimate re-run).
  * Three typed outcomes never throw: the in-flight
  * guard (bugbot BB-3) — guard-held schedules a per-message delayed retry
- * (60s/120s/240s) and finally acks with a warning instead of DLQing — a
+ * (`guardRetryDelaysSeconds`, five rungs; default [60, 300, 300, 900, 900])
+ * and finally acks with a warning instead of DLQing — a
  * PAUSED App's message (review_enabled=0), which acks
  * immediately with ZERO side effects (no guard, no sandbox, no token
  * mint, no app-config read, no GitHub write, no retry, no DLQ) — and the
