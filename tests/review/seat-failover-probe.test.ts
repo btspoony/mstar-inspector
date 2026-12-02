@@ -10,7 +10,46 @@
  * used.
  */
 import { describe, expect, test } from "bun:test";
-import { probeSeatFailover } from "../../packages/runner/src/seat-failover-probe";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { CapabilityHost, CustomProviderDeclaration } from "../../packages/shared/src/runtime";
+import { writePerReviewModelsYaml } from "../../packages/runner/src/models-synthesis";
+import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
+import { parseModelSelectors } from "../../packages/runner/src/runtime-omp";
+import { walkSeatGates, type ProbeSelectorVerdict } from "../../packages/runner/src/seat-failover-probe";
+
+/**
+ * why: The probe composition lives HERE, not in the runner: it builds a
+ * throwaway `agentDir`, seeds the in-memory pool with the SAME
+ * `{type:"api_key", source:"login"}` rows the runner loads, and resolves every
+ * selector through `walkSeatGates` — the runtime's own gate walk.
+ */
+async function probeSeatFailover(input: {
+  chain: string;
+  capabilityHosts: readonly CapabilityHost[];
+  customProviders?: readonly CustomProviderDeclaration[];
+  pool: Record<string, readonly string[]>;
+  retryContextTokens: number;
+}): Promise<{ selectors: ProbeSelectorVerdict[]; droppedCandidate: ProbeSelectorVerdict | null }> {
+  const chain = parseModelSelectors(input.chain);
+  const agentDir = await writePerReviewModelsYaml(input.capabilityHosts, input.customProviders ?? []);
+  const authStorage = await createInMemoryAuthStorage();
+  try {
+    for (const [providerId, keys] of Object.entries(input.pool)) {
+      await authStorage.credentials.set(
+        providerId,
+        keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
+      );
+    }
+    const registry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
+    const selectors = walkSeatGates({ registry, chain, retryContextTokens: input.retryContextTokens });
+    return { selectors, droppedCandidate: selectors.find((verdict) => verdict.gate !== "eligible") ?? null };
+  } finally {
+    authStorage.close();
+    await rm(agentDir, { recursive: true, force: true });
+  }
+}
 
 const HOSTS = [
   {

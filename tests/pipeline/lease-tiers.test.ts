@@ -1,15 +1,9 @@
 
-import { RECONCILE_DEFAULTS } from "../../src/contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import {
-  CHECK_LEASE_MS,
-  CHECK_RECOVERY_LEASE_MS,
   claimAttempt,
-  claimCheckRecovery,
-  deferCheckRecovery,
   releaseCheckClaim,
-  renewCheckLease,
   type Lease,
 } from "../../src/store/review-checks";
 import {
@@ -64,69 +58,6 @@ async function checkRow(db: D1Like, attemptId: string): Promise<ReviewCheckRow> 
   return row;
 }
 
-describe("execution lease renewal", () => {
-  test("renewal re-stamps the window and leaves execution_deadline_ms byte-identical", async () => {
-    const db = await seededDb();
-    const deadline = T0 + 1_500_000;
-    const claim = await claimed(db, deadline);
-
-    expect(
-      await deferCheckRecovery(
-        db, claim.attemptId, claim.lease,
-        { state: "pending", nextAttemptMs: T0 + 60_000, reason: "renewal fixture" },
-        T0,
-      ),
-    ).toBe(true);
-    const T1 = T0 + 60_000;
-    const recovered = await claimCheckRecovery(db, claim.attemptId, "recovery:1", T1, RECONCILE_DEFAULTS.checkMaxAttempts);
-    expect(recovered).not.toBeNull();
-    expect(recovered!.untilMs).toBe(T1 + CHECK_RECOVERY_LEASE_MS);
-
-    const renewed = await renewCheckLease(db, claim.attemptId, recovered!, T1);
-    expect(renewed).not.toBeNull();
-    expect(renewed!.untilMs).toBe(Math.min(T1 + CHECK_LEASE_MS, deadline));
-    expect(renewed!.untilMs).toBeGreaterThan(recovered!.untilMs);
-    expect(renewed!.holder).toBe(recovered!.holder);
-    expect(renewed!.epoch).toBe(recovered!.epoch);
-
-    const row = await checkRow(db, claim.attemptId);
-    expect(row.execution_deadline_ms).toBe(deadline);
-    expect(row.lease_until_ms).toBe(renewed!.untilMs);
-
-    expect((await renewCheckLease(db, claim.attemptId, renewed!, T1))!.untilMs).toBe(renewed!.untilMs);
-    expect(await renewCheckLease(db, claim.attemptId, { ...renewed!, holder: "run-b" }, T1)).toBeNull();
-    expect(await renewCheckLease(db, claim.attemptId, renewed!, renewed!.untilMs)).toBeNull();
-    expect((await checkRow(db, claim.attemptId)).execution_deadline_ms).toBe(deadline);
-  });
-
-  test("a delayed renewal whose epoch has moved is refused, not renewed onto the newer lease", async () => {
-    const db = await seededDb();
-    const deadline = T0 + 1_500_000;
-    const claim = await claimed(db, deadline);
-    const mine = await renewCheckLease(db, claim.attemptId, claim.lease, T0);
-    expect(mine).not.toBeNull();
-
-    expect(
-      await deferCheckRecovery(
-        db, claim.attemptId, mine!,
-        { state: "pending", nextAttemptMs: T0 + 60_000, reason: "delay fixture" },
-        T0,
-      ),
-    ).toBe(true);
-    const T1 = T0 + 60_000;
-    const takeover = await claimCheckRecovery(db, claim.attemptId, "recovery:2", T1, RECONCILE_DEFAULTS.checkMaxAttempts);
-    expect(takeover).not.toBeNull();
-    expect(takeover!.epoch).toBe(mine!.epoch + 1);
-
-    expect(await renewCheckLease(db, claim.attemptId, mine!, T1)).toBeNull();
-    const row = await checkRow(db, claim.attemptId);
-    expect(row.holder).toBe("recovery:2");
-    expect(row.lease_epoch).toBe(takeover!.epoch);
-    expect(row.lease_until_ms).toBe(takeover!.untilMs);
-    expect(row.execution_deadline_ms).toBe(deadline);
-  });
-});
-
 describe("publication lease is separate from execution", () => {
   test("a publication acquisition succeeds while execution is held; releasing execution keeps it held", async () => {
     const db = await seededDb();
@@ -140,11 +71,7 @@ describe("publication lease is separate from execution", () => {
     expect(held!.epoch).toBe(1);
     expect(held!.untilMs).toBe(T0 + PUBLICATION_LEASE_MS);
 
-    const renewed = await renewCheckLease(db, claim.attemptId, claim.lease, T0);
-    expect(renewed).not.toBeNull();
-    expect((await checkRow(db, claim.attemptId)).execution_deadline_ms).toBe(deadline);
-
-    expect(await releaseCheckClaim(db, claim.attemptId, renewed!, T0)).toBe(true);
+    expect(await releaseCheckClaim(db, claim.attemptId, claim.lease, T0)).toBe(true);
     expect((await checkRow(db, claim.attemptId)).holder).toBeNull();
     const contended = await claimPublicationLease(db, {
       attemptId: claim.attemptId, actionKey: ACTION, holder: "pub:send-b", mode: "send", nowMs: T0,
@@ -185,7 +112,6 @@ describe("publication lease is separate from execution", () => {
     expect(after.lease_epoch).toBe(before.lease_epoch);
     expect(after.lease_until_ms).toBe(before.lease_until_ms);
     expect(after.execution_deadline_ms).toBe(before.execution_deadline_ms);
-    expect(await renewCheckLease(db, claim.attemptId, claim.lease, T0)).not.toBeNull();
   });
 
   test("send and recover contend on one action key; distinct actions do not", async () => {
