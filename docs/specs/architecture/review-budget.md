@@ -262,7 +262,8 @@ assumed away, and three owners cover it in order — each named, none implied:
      read INSIDE the settlement UPDATE — never before it — so no
      read-then-write window remains. The check reconciler
      (`reconcileReviewChecks`) attempts to close that row at its lease; a later
-     pass records the conclusion once it is `remote-observed` — **no mark
+     pass records the conclusion only after it selects the row and its write
+     succeeds, and only once the proof is `remote-observed` — **no mark
      completes over an open Check**, and none over a locally abandoned one.
    - **the dead letter.** `deadLetterSettlement` leaves the lane by name only
      on an exact missing-set match: the missing set is exactly `["check"]` and
@@ -297,15 +298,18 @@ assumed away, and three owners cover it in order — each named, none implied:
      Refused rows (`launched`, `provisioned` or `abandoned`, or landed `skip`),
      a missing `check` with `absent` proof, retryable faults inside the pass,
      and selection-budget delay (25 rows per pass) have no fixed completion
-     bound: the row stays selected and may be selected again on every later
-     pass. This pass is not what moves the refused ones: a `skip` is owed to
-     the successor outbox; a `launched` row (`paid-unknown`) and a
-     `provisioned` or `abandoned` row (`never-paid`, `owned-by-cleanup`) belong
-     to the launch row's retention and cleanup owner; an `absent` Check belongs
-     to the check reconciler, which attempts closure at its lease but may not
-     reach it. The cadence is the sweep's: a row is reconsidered on every sweep
-     after the 5-minute quiet window — not instantly. No fixed interval is
-     promised for a row that has not yet reached its terminal disposition.
+     bound: the row stays eligible for selection. This pass is not what moves
+     the refused ones: a `skip` is owed to the successor outbox; a `launched`
+     row (`paid-unknown`) and a `provisioned` or `abandoned` row
+     (`never-paid`, `owned-by-cleanup`) belong to the launch row's retention
+     and cleanup owner; an `absent` Check belongs to the check reconciler,
+     which attempts closure at its lease but may not reach it. The cadence is
+     the sweep's: each sweep is an opportunity to select up to 25 eligible rows
+     after the 5-minute quiet window, not a guaranteed per-row
+     reconsideration, and selection-budget delay is unbounded. A later pass
+     records a conclusion only after it selects the row and its write
+     succeeds; a persistent retryable fault can still prevent recording. No
+     fixed per-row completion interval is promised.
    It lands the effects that need no dead host's memory — the failure row, marked
    `settlement replay: …`, and the commit's failed-claim stamp — and completes
    the mark only when the UNION of every execution's effects covers the
