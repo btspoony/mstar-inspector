@@ -11,11 +11,11 @@ import {
   MANIFEST_HOLD_COOKIE,
   MANIFEST_STATE_COOKIE,
   buildHoldPayload,
-  createHoldValue,
   createManifestStateValue,
   encryptHoldValue,
   readManifestStateValue,
 } from "../../src/dashboard/manifest";
+import { createHoldValue } from "../helpers/hold-value";
 import { apiBase } from "../../src/spa/workspace-base";
 import { buildWorkspaceSwitcherModel } from "../../src/spa/shell";
 import type { SpaBoot } from "../../src/spa/boot";

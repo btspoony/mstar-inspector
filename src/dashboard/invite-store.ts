@@ -315,27 +315,6 @@ export async function getPendingInviteByLogin(
 }
 
 /**
- * The login's live pending invites across every workspace — the invitee's
- * discovery read (SPA boot payload / empty state). Case-insensitive, because
- * a GitHub display-case change must not orphan an invite.
- */
-export async function listInvitesForLogin(
-  db: InviteStoreD1,
-  login: string,
-  now: string,
-): Promise<WorkspaceInviteRow[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT ${INVITE_COLUMNS} FROM workspace_invites
-        WHERE github_login = ? COLLATE NOCASE AND ${LIVE}
-        ORDER BY created_at ASC, id ASC`,
-    )
-    .bind(login, now)
-    .all<WorkspaceInviteRow>();
-  return results;
-}
-
-/**
  * One invite of THIS workspace by id, or null — the accept route's pre-read.
  * Workspace-scoped like `revokeInvite`, so an invite id from another workspace
  * cannot be consumed through this workspace's path (the accept path names the

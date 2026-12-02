@@ -5,7 +5,6 @@ import {
   acceptInvite,
   createInvite,
   getPendingInviteByLogin,
-  listInvitesForLogin,
   listPendingInvites,
   revokeInvite,
 } from "../../src/dashboard/invite-store";
@@ -96,8 +95,6 @@ describe("workspace_invites store", () => {
     expect(pending[0]!.id).toBe(created.id);
     expect(pending[0]!.role).toBe("member");
 
-    const discovered = await listInvitesForLogin(db, "octocat", NOW);
-    expect(discovered.map((row) => row.id)).toEqual([created.id]);
     expect(await getPendingInviteByLogin(db, WORKSPACE, "octocat", NOW)).not.toBeNull();
     expect(await getPendingInviteByLogin(db, WORKSPACE, "someone-else", NOW)).toBeNull();
   });
@@ -215,9 +212,6 @@ describe("workspace_invites store", () => {
     const created = await invite(db, "OctoCat");
 
     expect(await getPendingInviteByLogin(db, WORKSPACE, "octocat", NOW)).not.toBeNull();
-    expect((await listInvitesForLogin(db, "OCTOCAT", NOW)).map((row) => row.id)).toEqual([
-      created.id,
-    ]);
     expect(await acceptInvite(db, created.id, "octocat", NOW, "saas")).toMatchObject({ kind: "accepted" });
     expect(membershipCount(db, "OctoCat")).toBe(1);
 
