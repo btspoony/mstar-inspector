@@ -36,11 +36,11 @@ import {
   MANIFEST_HOLD_MAX_AGE_SEC,
   MANIFEST_STATE_COOKIE,
   buildAppName,
-  createHoldValue,
   createManifestStateValue,
   exchangeManifestCode,
   readHoldValue,
 } from "../../src/dashboard/manifest";
+import { createHoldValue } from "../helpers/hold-value";
 import {
   errorPage,
   forbiddenPage,
