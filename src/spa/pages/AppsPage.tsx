@@ -93,10 +93,6 @@ export function appCreateBlockFor(
   if (boot.workspaceRequired === true) return "workspace";
   return boot.canCreateApp === false ? "role" : null;
 }
-/** The boolean spelling the create controls consume: nothing blocks creation. */
-export function canCreateAppFor(boot: SpaBoot, addressedRef: string | null): boolean {
-  return appCreateBlockFor(boot, addressedRef) === null;
-}
 /**
  * Role-only management eligibility: the plan never blocks it. Creating a
  * Review Bot and browsing/installing a shared App stay open to a Free owner or

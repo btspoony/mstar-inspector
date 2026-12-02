@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createInsightsStore } from "../../src/dashboard/insights-store";
-import { reviewedAt, mondayOf, dayGrid, weekGrid } from "../../src/dashboard/insights-dates";
+import { dayGrid, weekGrid } from "../../src/dashboard/insights-dates";
+import { mondayOf, reviewedAt } from "../helpers/insights-dates";
 import { computeFindingFingerprint } from "../../src/store/fingerprint";
 import { createMigratedTestD1, type TestD1, syncReviewBotColumn } from "../store/helpers";
 

@@ -1247,36 +1247,6 @@ export function parseInsights(data: unknown): InsightsSummary | null {
  */
 export const INSIGHTS_WINDOWS = ["7", "30", "90"] as const;
 export type InsightsWindow = (typeof INSIGHTS_WINDOWS)[number];
-/**
- * URL window → segment: the `window` param when it is one of
- * INSIGHTS_WINDOWS, else the default 30. Arbitrary integer windows stay
- * legal on the API, but the records page only offers the segmented set, so
- * off-set values resolve to the default instead of leaving the control
- * without an active segment. The page rewrites the URL on mount when an
- * off-set value is normalized (QC F-002), so the address bar
- * reflects the applied filter.
- */
-export function insightsWindow(search: string): InsightsWindow {
-  const raw = parseInsightsSearch(search).window;
-  return (INSIGHTS_WINDOWS as readonly string[]).includes(raw) ? (raw as InsightsWindow) : "30";
-}
-/**
- * The search string with an off-set window normalized to the default
- * segment (e.g. "?window=60" → "" since 30 is the default, or
- * "?window=60&repo=acme/web" → "?repo=acme%2Fweb"). Returns the input
- * unchanged when the window is already a segment. Used on mount to rewrite
- * the URL so it reflects the applied filter (QC F-002).
- */
-export function normalizeWindowSearch(search: string): string {
-  const raw = parseInsightsSearch(search);
-  const window = insightsWindow(search);
-  if (raw.window === window) return search;
-  const params = new URLSearchParams();
-  if (window !== "30") params.set("window", window);
-  if (raw.repo !== "") params.set("repo", raw.repo);
-  const query = params.toString();
-  return query === "" ? "" : `?${query}`;
-}
 /** One-line verdict distribution for the summary card. */
 export function verdictLine(data: InsightsSummary): string {
   return data.verdict_distribution.map((row) => `${row.verdict} ${row.count}`).join(" · ");

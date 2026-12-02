@@ -367,18 +367,6 @@ export async function encryptHoldValue(payload: ManifestHoldPayload, secret: str
   return base64urlEncode(value);
 }
 
-/** Cookie string for a fresh conversion (signature kept for tests/callers). */
-export async function createHoldValue(
-  conversion: ManifestConversion,
-  login: string,
-  secret: string,
-  appId: string,
-  workspaceId: string,
-  nowMs = Date.now(),
-): Promise<string> {
-  return encryptHoldValue(buildHoldPayload(conversion, login, appId, workspaceId, nowMs), secret);
-}
-
 /**
  * The hold cookie exactly as the callback sends it, with the browser budget
  * checked on the COMPLETE `Set-Cookie` value: name, encrypted payload and

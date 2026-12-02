@@ -1,11 +1,5 @@
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import { DEFAULT_COMPACTION_SETTINGS, resolveBudgetReserveTokens } from "@oh-my-pi/pi-agent-core/compaction";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
-import { writePerReviewModelsYaml } from "./models-synthesis";
-import { createInMemoryAuthStorage } from "./runner";
-import { parseModelSelectors } from "./runtime-omp";
-import type { CapabilityHost, CustomProviderDeclaration } from "../../shared/src/runtime";
 
 /** The runtime's gates, in the order the retry walk applies them. */
 export type ProbeGate = "registry" | "pool_key" | "context" | "eligible";
@@ -38,20 +32,6 @@ export type ProbeSelectorVerdict = {
   };
 };
 
-export type ProbeReport = {
-  chain: readonly string[];
-  selectors: readonly ProbeSelectorVerdict[];
-  droppedCandidate: ProbeSelectorVerdict | null;
-};
-
-export type ProbeInput = {
-  chain: string;
-  capabilityHosts: readonly CapabilityHost[];
-  customProviders?: readonly CustomProviderDeclaration[];
-  pool: Record<string, readonly string[]>;
-  retryContextTokens: number;
-};
-
 function splitSelector(selector: string): { provider: string; modelId: string; literalThenBase: string[] } {
   const slash = selector.indexOf("/");
   if (slash <= 0) return { provider: selector, modelId: "", literalThenBase: [""] };
@@ -78,9 +58,8 @@ function contextFit(
 
 /**
  * why: The runtime's gate walk, over an ALREADY-BUILT registry — the ONE place the
- * three rules are spelled. The one-shot probe (below) and the runner's failure
- * attribution both call this, so an attribution can never drift from the
- * diagnostic.
+ * three rules are spelled. The runner's failure attribution calls this, so an
+ * attribution can never drift from the diagnostic.
  */
 export function walkSeatGates(opts: {
   registry: ModelRegistry;
@@ -133,32 +112,6 @@ export function walkSeatGates(opts: {
     });
   }
   return selectors;
-}
-
-/**
- * Run the probe. Builds a throwaway `agentDir`, seeds the in-memory pool with
- * the SAME `{type:"api_key", source:"login"}` rows the runner loads, resolves
- * every selector through the session's registry, and returns one verdict per
- * selector. The `agentDir` is removed before returning (success or throw).
- */
-export async function probeSeatFailover(input: ProbeInput): Promise<ProbeReport> {
-  const chain = parseModelSelectors(input.chain);
-  const agentDir = await writePerReviewModelsYaml(input.capabilityHosts, input.customProviders ?? []);
-  const authStorage = await createInMemoryAuthStorage();
-  try {
-    for (const [providerId, keys] of Object.entries(input.pool)) {
-      await authStorage.credentials.set(
-        providerId,
-        keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
-      );
-    }
-    const registry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
-    const selectors = walkSeatGates({ registry, chain, retryContextTokens: input.retryContextTokens });
-    return { chain, selectors, droppedCandidate: selectors.find((verdict) => verdict.gate !== "eligible") ?? null };
-  } finally {
-    authStorage.close();
-    await rm(agentDir, { recursive: true, force: true });
-  }
 }
 
 /** One CONFIGURED chain selector, as the failed round's attribution reports it. */
@@ -304,22 +257,4 @@ export function formatFailureAttribution(
     if (candidate.length <= budgetChars) return candidate;
   }
   return assemble(0);
-}
-
-/** One line per selector: the verdict, then the evidence that produced it. */
-export function formatProbeReport(report: ProbeReport): string {
-  const lines = report.selectors.map((verdict) => {
-    const meta = verdict.registry.metadata;
-    return [
-      `${verdict.selector} → ${verdict.gate.toUpperCase()}`,
-      `  resolved: ${verdict.registry.resolved ? `${meta?.provider}/${meta?.id}` : "(unresolved)"}`,
-      meta === null
-        ? "  metadata: (none)"
-        : `  metadata: contextWindow=${meta.contextWindow} maxTokens=${meta.maxTokens} name=${JSON.stringify(meta.name)} reasoning=${meta.reasoning} input=[${meta.input.join(", ")}] baseUrl=${meta.baseUrl}`,
-      `  pool_key: ${verdict.poolKey.configured ? "configured" : "MISSING"}`,
-      `  context: retry=${verdict.context.retryContextTokens} window=${verdict.context.contextWindow ?? "(n/a)"} fitBudget=${verdict.context.fitBudget ?? "(n/a)"} fits=${verdict.context.fits}`,
-    ].join("\n");
-  });
-  lines.push(`DROPPED_BY=${report.droppedCandidate?.gate ?? "none"}`);
-  return lines.join("\n");
 }

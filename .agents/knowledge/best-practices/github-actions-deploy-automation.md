@@ -37,7 +37,7 @@ mstar-inspector 的 live 部署从手动 runbook（`docs/deploy.md`：D1 migrati
 - 命令名是 **`wrangler secret bulk`**（单数；v0.4 的 API 端点 `secrets-bulk` 是另一回事）。
 - **`secret bulk` 的 JSON `null` 值 = 删除语义**——缺 env 会得到 null 而非空串，必须先非空断言：`: "${VAR:?required}"`。
 - jq 从 env 构造 JSON（值不经 argv、payload 不落盘）：`jq -n '{NAME: env.NAME}' | bunx wrangler secret bulk`。
-- 可选 secret（如 `ALERT_WEBHOOK_URL`）：GitHub Actions 的 `if:` 不能用 `secrets` context → job 级 env 映射后 `if: env.ALERT_WEBHOOK_URL != ''`；**缺失时显式删除**（`jq -n '{NAME: null}' | wrangler secret bulk`）以匹配「unset = 关闭」语义（QC2 F-003）。
+- Optional secrets (for example `ALERT_WEBHOOK_URL`) must be declared only in the consuming step's `env:`. GitHub Actions' `if:` cannot read the `secrets` context, so handle absence inside that step with `if [ -n "$ALERT_WEBHOOK_URL" ]; then ... else ... fi`. Never map secrets at job level: every `uses:` step inherits that environment. Delete explicitly when unset (`jq -n '{NAME: null}' | wrangler secret bulk`) to preserve the "unset = disabled" semantics (QC2 F-003).
 - 账户校验：repo variable `vars.CLOUDFLARE_ACCOUNT_ID` 声明部署账户（不硬编码进 workflow），`test -n` 空值 fail-closed + `test "$CLOUDFLARE_ACCOUNT_ID" = "${{ vars.CLOUDFLARE_ACCOUNT_ID }}"` stale-env trap（knowledge `runtime-errors/wrangler-stale-account-id.md`）。
 
 ### 部署序列与失败语义
@@ -55,7 +55,7 @@ mstar-inspector 的 live 部署从手动 runbook（`docs/deploy.md`：D1 migrati
 ### Digest 记录（DOCS-01 基线）
 
 - **digest 是操作状态，不是文档**——2026-09-01 修订：不再写回 `docs/deploy.md`（分支保护 `pull_request` 规则拒绝 bot 直接 push，且每次部署一个 doc PR 是噪音）。
-- 部署后写入 **run summary**（`$GITHUB_STEP_SUMMARY`：digest + Worker version + run 链接）+ `deploy-evidence` artifact（deploy.log / version_id.txt / image_digest.txt，`actions/upload-artifact@v4`，`if: always()` 保留失败现场）。GitHub Environments → staging 页有部署历史。
+- 部署后写入 **run summary**（`$GITHUB_STEP_SUMMARY`：digest + Worker version + run 链接）+ `deploy-evidence` artifact（deploy.log / version_id.txt / image_digest.txt，使用 SHA-pinned 的 `actions/upload-artifact`，`if: always()` 保留失败现场）。GitHub Environments → staging 页有部署历史。
 - **GITHUB_TOKEN 无法访问 Actions variables API**——`gh variable set` 报 `HTTP 403: Resource not accessible by integration`（即使 `actions: write` 权限；integration token 的已知限制）。不要用 GITHUB_TOKEN 写 variables/secrets；用 run summary + artifacts 替代（零 API）。
 - **live 真相（2026-10-13 修订）**：容器镜像 digest 以 deploy 输出为**部署时基线**（见上条），run summary 记录之；DOCS-01 漂移检查 = 「该基线」 vs 后续部署的 digest。`wrangler containers list --json` 仍可用于**应用状态**（`state` / `instances` / `version` / 应用名），但 durable_object 应用不从中返回镜像 digest —— 不要再用它做 digest 漂移比对。
 - `paths-ignore` 保留（doc-only push 无需重部署），但不再承担防递归职责。

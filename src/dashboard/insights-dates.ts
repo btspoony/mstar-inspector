@@ -1,21 +1,10 @@
 
 /**
- * UTC datetime string N days before now, hour forced to 12:00 UTC — the
- * same `YYYY-MM-DD HH:MM:SS` format SQLite datetime('now') writes. The
- * fixed hour keeps the date part stable across the test's runtime.
- */
-export function reviewedAt(daysAgo: number): string {
-  const d = new Date(Date.now() - daysAgo * 86_400_000);
-  d.setUTCHours(12, 0, 0, 0);
-  return d.toISOString().slice(0, 19).replace("T", " ");
-}
-
-/**
  * Monday-anchored week start (UTC, YYYY-MM-DD) for a SQLite datetime
- * string — a JS mirror of the store's bucketing expression, so expected
- * values are computed from the SAME seeded timestamps (no clock race).
+ * string — a JS mirror of the store's bucketing expression, so weekGrid
+ * anchors on the SAME week definition as the weekly_trend SQL.
  */
-export function mondayOf(dt: string): string {
+function mondayOf(dt: string): string {
   const [y, m, d] = dt.split(" ")[0]!.split("-").map(Number);
   const dow = new Date(Date.UTC(y!, m! - 1, d!)).getUTCDay();
   const daysToMonday = (dow + 6) % 7;

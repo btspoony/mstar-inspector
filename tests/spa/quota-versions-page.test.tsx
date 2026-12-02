@@ -155,11 +155,14 @@ describe("console quota versions page", () => {
     const surface = await mount((request) =>
       request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
     );
+    // A mid-month effective-from judges from the next month's 1st. The literal
+    // is the rule's result, not a call to the helper the page renders with.
+    await surface.type("#quota-effective-from", "2027-03-18");
     await surface.click(previewButton(surface));
 
     const preview = surface.sent.find((request) => request.url.endsWith("/quota-versions/preview"));
     expect(preview?.body).toMatchObject({
-      effectiveFrom: new Date().toISOString().slice(0, 10),
+      effectiveFrom: "2027-03-18",
       base: { quick: 1, default: 2, deep: 6 },
       rpPerCredit: 20,
       monthlyRp: { free: 2000, pro: 20000, unlimited: null },
@@ -170,7 +173,9 @@ describe("console quota versions page", () => {
     expect(surface.text()).toContain(
       t("en", "admin.quotaVersions.previewStartsOn", { date: "2026-12-01" }),
     );
-    expect(surface.text()).toContain(t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2026-12-01" }));
+    expect(surface.text()).toContain(
+      t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
+    );
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
     await surface.close();
   });

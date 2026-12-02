@@ -3,7 +3,7 @@ import worker from "../../src/worker/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedTarget, type TestD1 } from "../store/helpers";
-import { insertSupportGrant } from "../../src/dashboard/operator-store";
+import { seedSupportGrant } from "../helpers/support-grants";
 import { createInvite } from "../../src/dashboard/invite-store";
 import { withSpaAssets } from "../helpers/spa";
 import type { SpaBoot } from "../../src/spa/boot";
@@ -138,7 +138,7 @@ function fixture() {
 
 function grant(db: TestD1, workspaceId: string, login: string, ttlMs: number): void {
   const now = Date.now();
-  return void insertSupportGrant(db, {
+  return void seedSupportGrant(db, {
     workspaceId,
     operatorLogin: login,
     reason: "tenant-reported incident",
