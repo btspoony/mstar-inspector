@@ -232,6 +232,8 @@ export type ChecksAdapter = {
     checkRunId: number;
     desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
+    /** The settlement replayer concluding its own Check: no recovery fence. */
+    recovery?: boolean;
   }): Promise<
     | { kind: "completed"; remote: CheckRemote }
     | { kind: "unavailable"; reason: string; requests: number }
@@ -477,6 +479,7 @@ async function completeCheckWith(
     checkRunId: number;
     desired: CheckConclusion["desired"];
     updateBudgetMs?: number;
+    recovery?: boolean;
   },
 ): Promise<{ kind: "completed"; remote: CheckRemote } | { kind: "unavailable"; reason: string; requests: number }> {
   const owned = await guardOwnership(deps, input.identity, input.lease, deps.nowMs());
@@ -523,6 +526,7 @@ async function terminalUpdate(
     lease: Lease;
     checkRunId: number;
     updateBudgetMs?: number;
+    recovery?: boolean;
   },
   frozen: { desired: CheckConclusion["desired"]; title: string; summary: string },
 ): Promise<{ kind: "completed"; remote: CheckRemote } | { kind: "unavailable"; reason: string; requests: number }> {
@@ -538,7 +542,7 @@ async function terminalUpdate(
   if (!(await fence.verify())) {
     return refused(`publication lease ${fence.actionKey} lapsed before the update request`);
   }
-  if (!(await recordTerminalDispatch(deps.db, identity.attemptId, input.lease, deps.nowMs()))) {
+  if (!(await recordTerminalDispatch(deps.db, identity.attemptId, input.lease, deps.nowMs(), { recovery: input.recovery }))) {
     return refused("a terminal update for this attempt was already dispatched — reconcile it by readback");
   }
   const { scope } = identity;
@@ -1457,6 +1461,11 @@ export type CheckLifecycle = {
     budgetExhaustion?: BudgetExhaustedOutcome;
     failureDetail?: string;
     updateBudgetMs?: number;
+    /**
+     * The settlement replayer concluding its OWN Check. It may pass the
+     * recovery-owned skip and the recovery fence; a live collector never may.
+     */
+    recovery?: boolean;
   }): Promise<void>;
   markInProgress(input: {
     handle: CheckLifecycleHandle;
@@ -2014,7 +2023,9 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
       // so its own inline terminalization keeps working. The guard reads the
       // REVIEW attempt (`reviewAttemptId`), never the Check row's own id.
       const reviewAttemptId = handle.reviewAttemptId ?? (await reviewAttemptIdOfCheck(deps.db, handle.attemptId));
-      if (reviewAttemptId !== null && (await isSettlementRecoveryOwned(deps.db, reviewAttemptId))) return;
+      // Only a LIVE caller yields to the recovery take; the replayer concluding
+      // its own Check (`recovery`) is the owner the take belongs to.
+      if (input.recovery !== true && reviewAttemptId !== null && (await isSettlementRecoveryOwned(deps.db, reviewAttemptId))) return;
       const ownPublicationId = input.publicationId ?? undefined;
       const readProof =
         input.outcome === "budget-exhausted" ||
@@ -2076,6 +2087,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         conclusion,
         proof !== null ? proof.publicationId : input.publicationId,
         intentFence.nowMs,
+        { recovery: input.recovery },
       );
       if (!frozen) return;
       const ownedFence = fenceFor(handle.lease);
@@ -2098,6 +2110,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         checkRunId,
         desired: conclusion.desired,
         updateBudgetMs: input.updateBudgetMs,
+        recovery: input.recovery,
       });
       if (completed.kind === "completed") {
         const observedFence = fenceFor(handle.lease);

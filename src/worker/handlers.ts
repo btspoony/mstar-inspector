@@ -54,7 +54,8 @@ export type HandlerDeps = {
 };
 
 export type HandleOutcome =
-  | { kind: "enqueued" }
+  /** The payload the queue accepted — the delivery's FINAL admitted identity. */
+  | { kind: "enqueued"; payload: ReviewJobPayload }
   | { kind: "skipped"; reason: string }
   /** A retryable admission fault: answer non-2xx, send nothing. */
   | { kind: "retry"; reason: string };
@@ -451,5 +452,5 @@ export async function handleReviewJob(
     await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log);
   }
   deps.log.info(fields, "review job enqueued");
-  return { kind: "enqueued" };
+  return { kind: "enqueued", payload: outgoing };
 }

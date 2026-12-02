@@ -615,7 +615,9 @@ describe("a launch whose paid result is durable but whose Check is still open (I
       expect(afterFirst.terminal_ms).toBeNull();
       // note: What the real Checks adapter leaves behind a dispatched update: the durable
       // marker (the scripted double does not write it), under the row's own lease.
-      const fixtureLease = { holder: "fixture-dispatch", epoch: Number(afterFirst.lease_epoch), untilMs: T0 + 1_000 };
+      // A live Check lease at the dispatch instant: the claim now re-proves
+      // liveness inside its own UPDATE.
+      const fixtureLease = { holder: "fixture-dispatch", epoch: Number(afterFirst.lease_epoch), untilMs: T0 + 2_000 };
       db.raw
         .prepare(`UPDATE review_checks SET holder = ?, lease_until_ms = ? WHERE id = ?`)
         .run(fixtureLease.holder, fixtureLease.untilMs, attempt.identity.attemptId);

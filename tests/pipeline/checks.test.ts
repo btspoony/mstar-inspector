@@ -17,6 +17,7 @@ import {
   releaseCheckClaim,
   setCheckCreateState,
   setCheckDesired,
+  setCheckFallbackDesired,
   setCheckExecutorBot,
   type CheckAttempt,
   type CheckConclusion,
@@ -1129,6 +1130,123 @@ describe("terminalize — recovery ownership", () => {
     const row = await rowOf(db, attempt);
     expect(row.desired).toBe("in_progress");
     expect(row.recovery_state).toBe("pending");
+  });
+});
+
+/** The settlement replayer's take on this Check's review attempt. */
+function seedRecoveryTake(db: TestD1, attempt: CheckAttempt, reviewAttemptId: string): void {
+  const own = db.raw
+    .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+    .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+  db.raw
+    .prepare(
+      `INSERT INTO review_launches (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms)
+       VALUES (?, ?, ?, 'launched', ?, ?)`,
+    )
+    .run(reviewAttemptId, own.attempt_key, own.generation, T0, T0);
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+       VALUES (?, ?, '{}', 'created', ?, ?)`,
+    )
+    .run(`delivery-${reviewAttemptId}`, reviewAttemptId, T0, T0);
+  db.raw
+    .prepare("UPDATE review_attempt_handoffs SET settle_attempt_ms = ? WHERE attempt_id = ?")
+    .run(T0, reviewAttemptId);
+}
+
+describe("terminal dispatch — the recovery take fences live writers", () => {
+  test("a take between the early marker read and the dispatch claim sends nothing and records no dispatch", async () => {
+    const db = await seededDb();
+    CLOCK = T0;
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    const fake = fakeChecks({
+      update: () => runPayload(attempt.identity, { status: "completed", conclusion: "failure" }),
+    });
+    const base = adapterFor(db, fake.octokit);
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => ({
+        ...base,
+        completeCheck: async (input) => {
+          // The recovery take lands AFTER the early ownership read and BEFORE
+          // the dispatch claim (the ordering QC3 F-021 describes).
+          seedRecoveryTake(db, attempt, "review-attempt-dispatch-race");
+          return base.completeCheck(input);
+        },
+      }),
+      getCheckGate: async () => GATE,
+    });
+
+    await lifecycle.terminalize({
+      handle: {
+        attemptId: attempt.identity.attemptId,
+        scope: attempt.identity.scope,
+        githubAppId: attempt.identity.githubAppId,
+        headSha: SHA,
+        lease,
+      },
+      publicationId: null,
+      outcome: "publication-unknown",
+    });
+
+    expect(fake.updates).toHaveLength(0);
+    const row = await rowOf(db, attempt);
+    expect(row.terminal_dispatch_ms).toBeNull();
+    expect(row.observed).toBe("unknown");
+  });
+
+  test("the replayer concluding its own Check still dispatches and records the mark", async () => {
+    const db = await seededDb();
+    CLOCK = T0;
+    const { attempt, lease } = await claimedAttempt(db);
+    await attachedRun(db, attempt, lease, 4242);
+    seedRecoveryTake(db, attempt, "review-attempt-recovery-owned");
+    const fake = fakeChecks({
+      update: () => runPayload(attempt.identity, { status: "completed", conclusion: "failure" }),
+    });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+
+    await lifecycle.terminalize({
+      handle: {
+        attemptId: attempt.identity.attemptId,
+        reviewAttemptId: "review-attempt-recovery-owned",
+        scope: attempt.identity.scope,
+        githubAppId: attempt.identity.githubAppId,
+        headSha: SHA,
+        lease,
+      },
+      publicationId: null,
+      outcome: "publication-unknown",
+      recovery: true,
+    });
+
+    expect(fake.updates).toHaveLength(1);
+    // A validated response RESOLVES the dispatch mark and records the terminal
+    // observation — the mark existed and cleared, which is the green sibling.
+    const row = await rowOf(db, attempt);
+    expect(row.observed).toBe("failure");
+    expect(row.terminal_ms).not.toBeNull();
+  });
+
+  test("live intent writes are refused once recovery owns the attempt; the replayer's own write is not", async () => {
+    const db = await seededDb();
+    const { attempt, lease } = await claimedAttempt(db);
+    const id = attempt.identity.attemptId;
+    seedRecoveryTake(db, attempt, "review-attempt-intent-owned");
+
+    expect(await setCheckFallbackDesired(db, id, lease, SUCCESS, T0)).toBe(false);
+    expect(await setCheckDesired(db, id, lease, SUCCESS, null, T0)).toBe(false);
+    expect((await rowOf(db, attempt)).desired).toBe("in_progress");
+    expect(await setCheckDesired(db, id, lease, SUCCESS, null, T0, { recovery: true })).toBe(true);
+    expect((await rowOf(db, attempt)).desired).toBe("success");
   });
 });
 

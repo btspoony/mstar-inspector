@@ -236,6 +236,47 @@ function failingDb(db: TestD1, match: (query: string) => boolean): TestD1 {
   } as unknown as TestD1;
 }
 
+/** A DB whose FIRST matching prepare faults and whose later calls delegate. */
+function onceFailingDb(db: TestD1, match: (query: string) => boolean): TestD1 {
+  let fired = false;
+  return {
+    raw: db.raw,
+    batch: db.batch.bind(db),
+    prepare(query: string) {
+      if (!fired && match(query)) {
+        fired = true;
+        throw new Error("d1 unavailable (one-shot injection)");
+      }
+      return db.prepare(query);
+    },
+  } as unknown as TestD1;
+}
+
+/** A DB whose replacement-claim UPDATE commits and then loses its reply. */
+function replyLostDb(db: TestD1): TestD1 {
+  return {
+    raw: db.raw,
+    batch: db.batch.bind(db),
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      if (!query.includes("UPDATE review_settlement_abandonments SET replacement_attach_delivery_id")) {
+        return statement;
+      }
+      return {
+        bind: (...values: unknown[]) => {
+          const bound = statement.bind(...values);
+          return {
+            run: async () => {
+              await bound.run();
+              throw new Error("d1 reply lost after the replacement committed (test injection)");
+            },
+          };
+        },
+      };
+    },
+  } as unknown as TestD1;
+}
+
 function captureWarn(): { warn: ReturnType<typeof mock<(msg: unknown) => void>>; stop: () => void } {
   const warn = mock((_msg: unknown) => {});
   const origWarn = console.warn;
@@ -3487,6 +3528,192 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
     const second = await postWebhook("/webhook/default/app-x", body, headers, faulty);
     expect(second.status).toBe(503);
     expect(sent).toHaveLength(1);
+  });
+
+  // F-021: the marker, not the request's freshly resolved head, names the
+  // delivery that was admitted.
+  test("an abandoned rerun redelivered under a watermark fault recovers the admitted head", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const NEWER_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests (id, app_id, target_id, owner, repo, pr_number, state, head_sha, head_at)
+         VALUES ('pr-rerun-head-b', ?, ?, ?, ?, 42, 'open', ?, '2099-01-01T00:00:00.000Z')`,
+      )
+      .run(appRow.id, appRow.targetId, FIXTURE_REPO.owner, FIXTURE_REPO.name, NEWER_HEAD);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-head-b",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent[0]).toMatchObject({ head_sha: NEWER_HEAD });
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(sent[0]!), "attempt-rerun-head-b", 1_000);
+
+    // The redelivery cannot read the watermark and falls back to the run's own
+    // head (A): the admitted head B is still the abandoned delivery.
+    const faulty: RouteEnv = {
+      ...env,
+      DB: failingDb(db, (query) => query.includes("SELECT head_sha, head_at FROM pull_requests")) as never,
+    };
+    const second = await postWebhook("/webhook/default/app-x", body, headers, faulty);
+
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe("accepted");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.head_sha).toBe(NEWER_HEAD);
+    expect(sent[1]!.attachDeliveryId).toStartWith("replacement:");
+  });
+
+  test("an abandoned rerun redelivered after the watermark advances recovers the admitted head, and the replacement then skips", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const NEWER_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+    const ADVANCED_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests (id, app_id, target_id, owner, repo, pr_number, state, head_sha, head_at)
+         VALUES ('pr-rerun-advance', ?, ?, ?, ?, 42, 'open', ?, '2099-01-01T00:00:00.000Z')`,
+      )
+      .run(appRow.id, appRow.targetId, FIXTURE_REPO.owner, FIXTURE_REPO.name, NEWER_HEAD);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-advance",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent[0]).toMatchObject({ head_sha: NEWER_HEAD });
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(sent[0]!), "attempt-rerun-advance", 1_000);
+    db.raw
+      .prepare("UPDATE pull_requests SET head_sha = ? WHERE target_id = ? AND pr_number = 42")
+      .run(ADVANCED_HEAD, appRow.targetId);
+
+    const second = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe("accepted");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.head_sha).toBe(NEWER_HEAD);
+    expect(sent[1]!.attachDeliveryId).toStartWith("replacement:");
+
+    // The marker now names the replacement generation; a healthy redelivery of
+    // it skips instead of minting another.
+    const third = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(third.status).toBe(200);
+    expect(await third.text()).toBe("ignored");
+    expect(sent).toHaveLength(2);
+  });
+
+  // F-022: a one-shot D1 fault must not let a signed healthy duplicate send.
+  test("a one-shot rerun guard read fault sends nothing and answers 503", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const kvStore = new Map<string, string>();
+    const env: RouteEnv = {
+      IDEMPOTENCY_KV: {
+        get: async (key: string) => kvStore.get(key) ?? null,
+        put: async (key: string, value: string) => {
+          kvStore.set(key, value);
+        },
+      } as never,
+      REVIEW_QUEUE: queue as never,
+      DB: db as never,
+      DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
+      DEPLOYMENT_MODE: "self-hosted",
+    };
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-one-shot",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    // The head-wide claim is gone; only the rerun marker remains, and its one
+    // abandonment read faults.
+    for (const key of [...kvStore.keys()]) {
+      if (!key.startsWith("check-rerun-delivery:")) kvStore.delete(key);
+    }
+    const faulty: RouteEnv = {
+      ...env,
+      DB: onceFailingDb(db, (query) => query.includes("FROM review_settlement_abandonments")) as never,
+    };
+
+    const second = await postWebhook("/webhook/default/app-x", body, headers, faulty);
+
+    expect(second.status).toBe(503);
+    expect(await second.text()).toContain("redeliver");
+    expect(sent).toHaveLength(1);
+  });
+
+  // F-019: the replacement UPDATE commits, its reply is lost, and the manual
+  // redelivery must reuse the persisted id.
+  test("a replacement UPDATE whose reply is lost answers 503, and the redelivery reuses the persisted id", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-reply-lost",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(sent[0]!), "attempt-rerun-reply-lost", 1_000);
+
+    const faulty: RouteEnv = { ...env, DB: replyLostDb(db) as never };
+    const second = await postWebhook("/webhook/default/app-x", body, headers, faulty);
+
+    expect(second.status).toBe(503);
+    expect(await second.text()).toContain("redeliver");
+    expect(sent).toHaveLength(1);
+    const persistedRow = db.raw
+      .prepare("SELECT replacement_attach_delivery_id FROM review_settlement_abandonments WHERE delivery_key = ?")
+      .get(deliveryKeyOf(sent[0]!)) as { replacement_attach_delivery_id: string | null } | null;
+    const persisted = persistedRow?.replacement_attach_delivery_id;
+    if (persisted === null || persisted === undefined) throw new Error("the replacement id was not persisted");
+
+    const third = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(third.status).toBe(200);
+    expect(await third.text()).toBe("accepted");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.attachDeliveryId).toBe(persisted);
   });
 
   test("a rerun of a renamed repository enqueues under the delivery's current owner/repo", async () => {

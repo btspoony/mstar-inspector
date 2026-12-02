@@ -319,11 +319,15 @@ assumed away, and three owners cover it in order — each named, none implied:
      supported recovery is **manual GitHub redelivery** — the operator
      redelivers the event once D1 answers, and the redelivery reuses the
      delivery's persisted replacement id (a claim UPDATE that committed before
-     a lost reply is read back, not re-minted). The Check-rerun header guard
-     reads the SAME delivery's abandonment before it may skip: only a
-     successful read that finds none allows the healthy-duplicate 200, so an
-     abandoned rerun reaches settlement-aware admission and a guard read fault
-     falls through to admission's retryable answer.
+     a lost reply is read back, not re-minted). The Check-rerun delivery marker
+     stores the ADMITTED payload (versioned), not the request's freshly
+     resolved head, so a watermark fault or advance cannot make an abandoned
+     rerun look healthy: the guard reads THAT delivery's abandonment and only a
+     successful read that finds none allows the healthy-duplicate 200. A
+     faulting read or an unreadable marker answers the retryable non-2xx with
+     nothing sent — never a fall-through that could send a duplicate — while a
+     legacy bare marker keeps the previous best-effort current-key check so a
+     manual redelivery can still recover it.
      The abandonment INSERT and the `claim-stamp` effect it certifies carry the
      SAME in-statement lane authority, and the effect additionally proves the
      matching abandonment row exists: the replayer's replay uses its own
@@ -407,7 +411,12 @@ assumed away, and three owners cover it in order — each named, none implied:
      recovery pass owns the attempt, so a live claimant's Check terminalization
      refuses to send. The guard reads the REVIEW attempt id, never the Check
      row's own id; the live settlement's own claims carry no marker and keep
-     terminalizing inline.
+     terminalizing inline. The terminal dispatch claim is ONE write: it
+     re-proves the exact Check lease is still live and, for a live caller, that
+     the named review attempt carries no take — a take that lands after the
+     early marker read still refuses the send. Live Check intent writes carry
+     the same predicate; the check reconciler declares itself `recovery` and is
+     never fenced.
    - **liveness scope.** Fair ordering is the queue's only guarantee: a pass
      stamps `settle_attempt_ms` only on the attempt it ACCEPTS, so an
      already-attempted row yields to rows not yet attempted, and fresh work is

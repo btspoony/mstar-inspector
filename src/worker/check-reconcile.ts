@@ -747,6 +747,7 @@ async function reconcileCheckAttempt(
       intentPublicationId,
       now(),
       stopSnapshot,
+      { recovery: true },
     );
     if (!intentFrozen) {
       // The storage boundary refused: the evidence changed between the read and
@@ -763,11 +764,12 @@ async function reconcileCheckAttempt(
           intentPublicationId,
           now(),
           late.snapshot,
+          { recovery: true },
         );
       }
     }
   } else {
-    intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now());
+    intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now(), { recovery: true });
   }
   const intent = await getCheckOwnership(db, attemptId, lease, now());
   if (intent === null) return;
@@ -971,6 +973,9 @@ async function reconcileCheckAttempt(
     lease,
     checkRunId,
     desired: frozen.desired,
+    // The Check lane concludes its own row; the settlement replayer's take
+    // fences LIVE collectors, never this reconciler.
+    recovery: true,
   });
   if (budget.refused) {
     await releaseCheckClaim(db, attemptId, lease, now());
