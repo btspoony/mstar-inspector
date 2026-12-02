@@ -3,12 +3,14 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
 
 import type { WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
-import { TEST_APP_ID, TEST_OWNER, TEST_PR_NUMBER, TEST_REPO, createSeededTestD1 } from "../helpers/consumer-fixtures";
+import { TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_PR_NUMBER, TEST_REPO, createSeededTestD1 } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore, type FailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import {
+  beginAttemptSettlement,
+  beginAttemptSettlementStatement,
   deliveryKeyOf,
   listIncompleteSettlements,
   listLostReplyLaunchSettlements,
@@ -18,6 +20,7 @@ import {
   recordAttemptObservation,
   recordReviewedHead,
   reserveAttemptHandoff,
+  settlementRecordInsertStatement,
   stampOwedSettlementClaim,
 } from "../../src/store/review-route-store";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
@@ -1412,6 +1415,64 @@ describe("the bounded incomplete-settlement lane", () => {
       settlement_dead_letter: null,
     });
   });
+
+  test("a launch that appears after the deciding read receives no fairness stamp and no effects", async () => {
+    const db = await createSeededTestD1();
+    // note: Launch-less when the route decides (the selector and the defensive
+    // read both see no launch row). The launch then appears in the window the
+    // pre-C-002 code left open: after the deciding read, before the take. The
+    // take's own guard must see it, write no fairness stamp and land nothing.
+    await seedIncomplete(db, FRESH, makePayload(), null);
+    let fired = false;
+    const racingDb: D1Like = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        if (!sql.includes("SET settle_attempt_ms = ?")) return statement;
+        return {
+          bind: (...values: unknown[]) => {
+            const bound = statement.bind(...values);
+            const racing: D1StatementLike = {
+              bind: () => racing,
+              first: bound.first.bind(bound),
+              all: bound.all.bind(bound),
+              run: async () => {
+                if (!fired) {
+                  fired = true;
+                  db.raw
+                    .prepare(
+                      `INSERT INTO review_launches (attempt_id, state, claimed_at_ms)
+                       VALUES (?, 'provisioned', 890)`,
+                    )
+                    .run(FRESH);
+                }
+                return bound.run();
+              },
+            } as D1StatementLike;
+            return racing;
+          },
+          first: statement.first.bind(statement),
+          all: statement.all.bind(statement),
+          run: statement.run.bind(statement),
+        } as D1StatementLike;
+      },
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as D1Like;
+    const env = await h.makeEnv({ DB: racingDb as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    expect(fired).toBe(true);
+    expect(failureRows(db)).toHaveLength(0);
+    expect(h.kvPuts).toHaveLength(0);
+    expect(settlementRow(db, FRESH)).toMatchObject({
+      settled_ms: null,
+      settling_ms: 1_000,
+      settle_attempt_ms: null,
+      settlement_dead_letter: null,
+    });
+  });
 });
 
 describe("a rejection is not an observation", () => {
@@ -1873,6 +1934,170 @@ describe("a persisted launch that never staged a publication", () => {
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 180_000);
     expect(failureRows(db)).toHaveLength(1);
     expect(row().settle_attempt_ms).toBe(namedStamp);
+  });
+
+  test("a check-local-abandoned dead letter leaves both recovery lanes and cannot be restarted", async () => {
+    const db = await createSeededTestD1();
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    interface LaneRow {
+      settled_ms: number | null;
+      settled_effects: string | null;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+      settle_attempt_ms: number | null;
+    }
+    const laneRow = (attemptId: string): LaneRow =>
+      db.raw
+        .prepare(
+          `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
+             FROM review_attempt_handoffs WHERE attempt_id = ?`,
+        )
+        .get(attemptId) as LaneRow;
+    const insertLocalAbandonedCheck = (input: {
+      attemptId: string;
+      attemptKey: string;
+      headSha: string;
+    }): void => {
+      db.raw
+        .prepare(
+          `INSERT INTO review_checks
+             (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+              triggered_by, action, attempt_key, generation, external_id, create_state,
+              execution_deadline_ms, desired, observed, recovery_state, attempts, terminal_ms,
+              created_ms, updated_ms)
+           VALUES (?, ?, 424242, ?, ?, ?, ?, ?, 'settlement', 'review', ?, 1, ?, 'not-sent',
+                   900_000, 'in_progress', 'unknown', 'local-error', 0, ?, 1_000, 1_000)`,
+        )
+        .run(
+          `check-${input.attemptId}`,
+          TEST_APP_ID,
+          TEST_INSTALLATION_ID,
+          TEST_OWNER,
+          TEST_REPO,
+          TEST_PR_NUMBER,
+          input.headSha,
+          input.attemptKey,
+          `ext-${input.attemptId}`,
+          WINDOW_CLOSED_AT - 700_000,
+        );
+    };
+
+    // note: A full older batch of the reported shape: expired, persisted, headed,
+    // unpublished launches whose only outstanding effect is a locally abandoned
+    // Check. Their failure row and claim stamp already landed, so the incomplete
+    // lane names them; the unpublished lane must never take them again.
+    const namedPayloads: ReviewJobPayload[] = [];
+    const namedIds: string[] = [];
+    for (let index = 0; index < ROUTE_RECOVERY_LIMIT; index++) {
+      const attemptId = `attempt-lane-abandoned-${index}`;
+      const payload = makePayload({ head_sha: String(index).padStart(2, "0").repeat(20) });
+      const attemptKey = `lane-check-key-${index}`;
+      namedIds.push(attemptId);
+      namedPayloads.push(payload);
+      await seedUnpublished(db, payload, { attemptId, check: { attempt_key: attemptKey, generation: 1 } });
+      // note: The persisted launch's paid result must be readable: the deciding
+      // launch read throws on a `persisted` row whose result cannot be read back.
+      db.raw
+        .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
+        .run(JSON.stringify({ run: { stdout: "", exitCode: 0 } }), attemptId);
+      insertLocalAbandonedCheck({ attemptId, attemptKey, headSha: payload.head_sha! });
+      await settlementRecordInsertStatement(
+        db as never,
+        {
+          target_id: payload.targetId,
+          installation_id: payload.installation_id,
+          owner: payload.owner,
+          repo: payload.repo,
+          pr_number: payload.pr_number,
+          head_sha: payload.head_sha!,
+          stage: "pipeline",
+          code: "review.internal.unclassified",
+          trackId: attemptId,
+          message: "the review failed",
+          error: "runner exited 1",
+        },
+        attemptId,
+      ).run();
+      db.raw
+        .prepare(
+          "UPDATE review_attempt_handoffs SET settling_ms = ?, settled_effects = ? WHERE attempt_id = ?",
+        )
+        .run(WINDOW_CLOSED_AT - 600_000, '["failure-row","claim-stamp"]', attemptId);
+    }
+    // note: A later, healthy unpublished row behind the whole batch: it must still
+    // receive its failure once the named rows have left both lanes.
+    const healthyId = "attempt-lane-abandoned-healthy";
+    await seedUnpublished(db, makePayload({ head_sha: "h".repeat(40) }), { attemptId: healthyId });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
+
+    expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT + 1);
+    expect(String(failureRows(db).at(-1)!.error)).toContain("publication never started");
+    expect(laneRow(healthyId).settled_ms).toEqual(expect.any(Number));
+    expect(h.kvPuts.filter((put) => put.value === "failed")).toHaveLength(1);
+    for (const attemptId of namedIds) {
+      const row = laneRow(attemptId);
+      expect(row).toMatchObject({
+        settled_ms: null,
+        settling_ms: null,
+        settlement_dead_letter: "check-local-abandoned",
+      });
+      expect(new Set(JSON.parse(row.settled_effects!) as string[])).toEqual(
+        new Set(["failure-row", "claim-stamp"]),
+      );
+      expect(row.settle_attempt_ms).toEqual(expect.any(Number));
+    }
+    const namedStamps: Record<string, number | null> = Object.fromEntries(
+      namedIds.map((attemptId) => [attemptId, laneRow(attemptId).settle_attempt_ms]),
+    );
+    const namedEffects: Record<string, string | null> = Object.fromEntries(
+      namedIds.map((attemptId) => [attemptId, laneRow(attemptId).settled_effects]),
+    );
+
+    // note: Successive sweeps neither re-select the named rows nor rewrite them:
+    // both lanes exclude the disposition, so no slot, stamp, failure row or claim
+    // write is spent on them again.
+    for (const at of [WINDOW_CLOSED_AT + 60_000, WINDOW_CLOSED_AT + 120_000]) {
+      await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, at);
+      expect(failureRows(db)).toHaveLength(ROUTE_RECOVERY_LIMIT + 1);
+      expect(h.kvPuts.filter((put) => put.value === "failed")).toHaveLength(1);
+      const incomplete = (await listIncompleteSettlements(db, { settlingBeforeMs: at, limit: 25 })).map(
+        (handoff) => handoff.attemptId,
+      );
+      const unpublished = (
+        await listUnpublishedLaunchSettlements(db, { deadlineBeforeMs: at, limit: 25 })
+      ).map((handoff) => handoff.attemptId);
+      for (const attemptId of namedIds) {
+        expect(incomplete).not.toContain(attemptId);
+        expect(unpublished).not.toContain(attemptId);
+        expect(laneRow(attemptId).settle_attempt_ms).toBe(namedStamps[attemptId]!);
+        expect(laneRow(attemptId).settled_effects).toBe(namedEffects[attemptId]!);
+      }
+    }
+
+    // note: The disposition is terminal against the shared writers too: neither
+    // begin re-opens `settling_ms`, and no settlement statement rewrites it.
+    const named = namedIds[0]!;
+    const namedDeliveryKey = deliveryKeyOf(namedPayloads[0]!);
+    const at = WINDOW_CLOSED_AT + 180_000;
+    await beginAttemptSettlement(db as never, namedDeliveryKey, at);
+    expect(laneRow(named).settling_ms).toBeNull();
+    await db.batch([
+      db
+        .prepare("UPDATE review_attempt_handoffs SET updated_ms = updated_ms WHERE attempt_id = ?")
+        .bind(named),
+      beginAttemptSettlementStatement(db as never, namedDeliveryKey, at),
+    ]);
+    expect(laneRow(named).settling_ms).toBeNull();
+    expect(await markAttemptSettled(db as never, namedDeliveryKey, ["failure-row"], ["failure-row"], at)).toBe(
+      false,
+    );
+    expect(laneRow(named)).toMatchObject({
+      settled_ms: null,
+      settled_effects: namedEffects[named]!,
+      settlement_dead_letter: "check-local-abandoned",
+    });
   });
 
   test("an interrupted retry leaves exactly one failure row", async () => {

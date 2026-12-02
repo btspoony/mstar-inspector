@@ -1069,6 +1069,13 @@ export async function markAttemptSettled(
 export type AttemptSettlementInput = {
   attemptId: string;
   landed: readonly SettlementEffect[];
+  /**
+   * Re-evaluate the replayer's current eligibility INSIDE the writes this input
+   * plans: the route's take and every effect it lands (C-002). Only the
+   * incomplete lane sets it — live and publication settlements keep their own
+   * launch shapes.
+   */
+  replayEligible?: boolean;
 };
 
 async function settlementPlan(
@@ -1120,17 +1127,44 @@ async function settlementPlan(
 }
 
 /**
- * Whether a replay has an effect plan at all. `false` when no lane has closed for
- * the attempt (or its handoff row is gone), so the route refuses the row BEFORE
- * any write — the fairness stamp included. `landed` must carry the effects the
- * pass may land, including the failure row `landFailureEffect` plans with.
+ * Whether a replay has an effect plan at all — the route refuses BEFORE any
+ * write (the fairness stamp included) when it does not. Every refusal decision
+ * passes `failure-row`, and a landing carrying `skip`, `failure-row` or
+ * `publication` always closes a lane, so only the handoff's own existence can
+ * answer no; the full plan read this used to make added nothing but D1 round
+ * trips before another plan read persisted the settlement (C-006).
  */
 export async function canReplaySettlement(
   db: D1Like,
   input: AttemptSettlementInput,
 ): Promise<boolean> {
-  return (await settlementPlan(db, input)) !== null;
+  const laneClosed =
+    input.landed.includes("skip") ||
+    input.landed.includes("failure-row") ||
+    input.landed.includes("publication");
+  return laneClosed && (await readAttemptHandoffByAttempt(db, input.attemptId)) !== null;
 }
+
+/**
+ * The replayer's write-time eligibility — the same shape the incomplete selector
+ * requires, re-evaluated by every write the route makes so a row that becomes a
+ * refused shape after the deciding read takes no fairness stamp and lands no
+ * effect (C-002). `alias` is the handoff row's name at the call site; the text
+ * is assembled from module constants only, like the dead letter's guards.
+ */
+function replayEligibleSql(alias: string): string {
+  return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL
+    AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(${alias}.settled_effects, '[]')) WHERE value = 'skip')
+    AND NOT EXISTS (
+      SELECT 1 FROM review_launches l
+       WHERE l.attempt_id = ${alias}.attempt_id AND l.state NOT IN ('failed', 'persisted')
+    )`;
+}
+const REPLAY_ELIGIBLE_SQL = replayEligibleSql("review_attempt_handoffs");
+/** The same predicate on an INSERT's `?1` attempt bind, for a write to another table. */
+const REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL = `EXISTS (
+  SELECT 1 FROM review_attempt_handoffs h WHERE h.attempt_id = ?1 AND ${replayEligibleSql("h")}
+)`;
 
 /**
  * The settlement rule as a plain statement for the attempt's OWN handoff row —
@@ -1145,7 +1179,8 @@ export async function settlementStatementForEffects(
 ): Promise<D1StatementLike | null> {
   const plan = await settlementPlan(db, input);
   if (plan === null) return null;
-  return settlementStatement(db, "attempt_id = ?", [input.attemptId], plan.landed, plan.required, nowMs);
+  const whereSql = `attempt_id = ?${input.replayEligible ? ` AND ${REPLAY_ELIGIBLE_SQL}` : ""}`;
+  return settlementStatement(db, whereSql, [input.attemptId], plan.landed, plan.required, nowMs);
 }
 
 /**
@@ -1170,9 +1205,17 @@ export async function landFailureEffect(
   const landed: SettlementEffect[] = input.landed.includes("failure-row")
     ? [...input.landed]
     : [...input.landed, "failure-row"];
-  const mark = await settlementStatementForEffects(db, { attemptId: input.attemptId, landed }, nowMs);
+  const mark = await settlementStatementForEffects(db, { ...input, landed }, nowMs);
   if (mark === null) return { landed: false, owned: false };
-  const results = await db.batch([settlementRecordInsertStatement(db, input.failure, input.attemptId), mark]);
+  const results = await db.batch([
+    settlementRecordInsertStatement(
+      db,
+      input.failure,
+      input.attemptId,
+      input.replayEligible ? REPLAY_ELIGIBLE_FOR_ATTEMPT_SQL : "",
+    ),
+    mark,
+  ]);
   const insert = results[results.length - 2];
   return { landed: true, owned: (insert?.meta.changes ?? 0) === 1 };
 }
@@ -1197,12 +1240,24 @@ export async function landFailureEffect(
 export async function stampOwedSettlementClaim(
   db: D1Like,
   kv: KVNamespace,
-  input: { attemptId: string; key: string; ttlSeconds: number; owned: boolean },
+  input: { attemptId: string; key: string; ttlSeconds: number; owned: boolean; replayEligible?: boolean },
 ): Promise<AbandonClaimWrite | null> {
   if (!input.owned) return null;
   const handoff = await readAttemptHandoffByAttempt(db, input.attemptId);
   if (handoff === null || handoff.settledMs !== null) return null;
+  // The replay's last window between its take and this write: a row that became
+  // a refused shape now must not receive the head-wide stamp either (C-002).
+  if (input.replayEligible && !(await replayEligibleNow(db, input.attemptId))) return null;
   return putAbandonClaim(kv, input.key, IDEM_FAILED, input.ttlSeconds);
+}
+
+/** Whether the attempt's handoff still has the replayer's shape, read NOW. */
+async function replayEligibleNow(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS ok FROM review_attempt_handoffs WHERE attempt_id = ? AND ${REPLAY_ELIGIBLE_SQL}`)
+    .bind(attemptId)
+    .first<{ ok: number }>();
+  return row !== null;
 }
 
 /**
@@ -1215,9 +1270,9 @@ export async function settleAttemptIfDischarged(
   input: AttemptSettlementInput,
   nowMs: number,
 ): Promise<boolean> {
-  const plan = await settlementPlan(db, input);
-  if (plan === null) return false;
-  return markAttemptSettled(db, plan.deliveryKey, plan.landed, plan.required, nowMs);
+  const mark = await settlementStatementForEffects(db, input, nowMs);
+  if (mark === null) return false;
+  return (await mark.run()).meta.changes === 1;
 }
 
 /**
@@ -1254,7 +1309,7 @@ function deadLetterStatement(db: D1Like, guardSql: string): D1StatementLike {
   return db.prepare(
     `UPDATE review_attempt_handoffs
         SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
-      WHERE attempt_id = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL
+      WHERE attempt_id = ? AND ${REPLAY_ELIGIBLE_SQL}
         AND ${guardSql}`,
   );
 }
@@ -1391,6 +1446,10 @@ export async function deadLetterSettlement(
  * observed, in the effects merge AND in the completeness check. A Check that
  * reopened or was parked locally after an earlier write therefore lands
  * nothing and certifies nothing.
+ *
+ * The WHERE also fences the row's terminal facts: a completed settlement's
+ * stored effects are immutable, and a named dead letter can never be rewritten
+ * into a settlement (C-001/C-005).
  */
 function settlementStatement(
   db: D1Like,
@@ -1413,7 +1472,6 @@ function settlementStatement(
                )
              ),
              settled_ms = CASE
-               WHEN settled_ms IS NOT NULL THEN settled_ms
                WHEN NOT EXISTS (
                  SELECT 1 FROM json_each(?) req
                   WHERE req.value NOT IN (
@@ -1426,7 +1484,7 @@ function settlementStatement(
                ) THEN ?
                ELSE NULL
              END
-        WHERE ${whereSql}`,
+        WHERE (${whereSql}) AND settled_ms IS NULL AND settlement_dead_letter IS NULL`,
     )
     .bind(
       JSON.stringify(landed),
@@ -1446,7 +1504,8 @@ export async function beginAttemptSettlement(db: D1Like, deliveryKey: string, no
   await db.prepare(BEGIN_SETTLEMENT_SQL).bind(nowMs, deliveryKey).run();
 }
 
-const BEGIN_SETTLEMENT_SQL = `UPDATE review_attempt_handoffs SET settling_ms = COALESCE(settling_ms, ?) WHERE delivery_key = ?`;
+const BEGIN_SETTLEMENT_SQL = `UPDATE review_attempt_handoffs SET settling_ms = COALESCE(settling_ms, ?)
+  WHERE delivery_key = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL`;
 
 /**
  * The settlement-start mark as a batchable statement. `changes() > 0` reads the
@@ -1521,6 +1580,7 @@ export async function listIncompleteSettlements(
          FROM review_attempt_handoffs h
          LEFT JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE h.settled_ms IS NULL AND h.settling_ms IS NOT NULL AND h.settling_ms <= ?
+          AND h.settlement_dead_letter IS NULL
           AND (l.attempt_id IS NULL OR l.state IN ('failed', 'persisted'))
           AND NOT EXISTS (
             SELECT 1 FROM json_each(COALESCE(h.settled_effects, '[]')) WHERE value = 'skip'
@@ -1540,16 +1600,27 @@ export async function listIncompleteSettlements(
  * still yields to unattempted rows on the next pass and takes its own next
  * turn after them. Rows settled in between are not re-stamped: the mark
  * describes an attempt the lane owes, and a settled row owes nothing.
+ *
+ * The take is also the route's write-boundary eligibility check (C-002): the
+ * UPDATE re-evaluates the row's CURRENT shape — settled, named dead letter,
+ * landed `skip`, launch state — so a row that became a refused shape after the
+ * deciding read is not stamped and `false` tells the route to leave all its
+ * effects unwritten.
  */
-export async function recordSettlementAttempt(db: D1Like, deliveryKey: string, nowMs: number): Promise<void> {
-  await db
+export async function recordSettlementAttempt(
+  db: D1Like,
+  deliveryKey: string,
+  nowMs: number,
+): Promise<boolean> {
+  const written = await db
     .prepare(
       `UPDATE review_attempt_handoffs
           SET settle_attempt_ms = ?
-        WHERE delivery_key = ? AND settled_ms IS NULL AND settling_ms IS NOT NULL`,
+        WHERE delivery_key = ? AND settling_ms IS NOT NULL AND ${REPLAY_ELIGIBLE_SQL}`,
     )
     .bind(nowMs, deliveryKey)
     .run();
+  return written.meta.changes === 1;
 }
 
 /**
@@ -1597,6 +1668,7 @@ export async function listUnpublishedLaunchSettlements(
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE h.settled_ms IS NULL AND h.settling_ms IS NULL AND h.state = 'created'
+          AND h.settlement_dead_letter IS NULL
           AND l.state = 'persisted'
           AND h.deadline_ms IS NOT NULL AND h.deadline_ms <= ?
           AND NOT (

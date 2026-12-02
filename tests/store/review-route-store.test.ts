@@ -5,6 +5,7 @@ import {
   deadLetterSettlement,
   deliveryKeyOf,
   listIncompleteSettlements,
+  markAttemptSettled,
   markRefusalPending,
   settlementRecordInsertStatement,
   LOST_REPLY_FALLBACK_ERROR,
@@ -660,6 +661,50 @@ describe("deadLetterSettlement", () => {
         (handoff) => handoff.attemptId,
       ),
     ).toEqual([ATTEMPT]);
+  });
+});
+
+/**
+ * A completed settlement is immutable: `settled_ms` certifies the effects it
+ * records, so no later statement may merge an effect in or strip one out.
+ */
+describe("a completed settlement", () => {
+  const ATTEMPT = "attempt-settled-immutable";
+
+  test("a later settlement statement cannot rewrite its stored effects", async () => {
+    const db = createMigratedTestD1();
+    const payload = { ...payloadFor(), head_sha: "c".repeat(40) };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    // note: A row settled by an earlier build whose stored `check` no current
+    // proof backs. The statement below re-derives `check` from the proof and
+    // would strip it — but the completed row must not be written at all.
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = '["check","claim-stamp","failure-row"]',
+                settled_ms = 3_000
+          WHERE attempt_id = ?`,
+      )
+      .run(ATTEMPT);
+
+    expect(
+      await markAttemptSettled(db, deliveryKeyOf(payload), [], ["failure-row", "claim-stamp"], 4_000),
+    ).toBe(false);
+    const row = db.raw
+      .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT);
+    expect(row).toEqual({
+      settled_ms: 3_000,
+      settled_effects: '["check","claim-stamp","failure-row"]',
+    });
   });
 });
 

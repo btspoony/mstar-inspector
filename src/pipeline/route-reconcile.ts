@@ -243,6 +243,13 @@ async function landSettlementEffects(
    * nothing here may stamp the head.
    */
   created: boolean | null = null,
+  /**
+   * Whether every write here must re-evaluate the replayer's CURRENT
+   * eligibility (the incomplete lane's replay). A row that became a refused
+   * shape after the deciding read then lands neither the failure record nor the
+   * settlement mark (C-002). Other lanes keep their own launch shapes.
+   */
+  replayEligible = false,
 ): Promise<void> {
   await ensureRecheckAccounting(env, handoff, nowMs);
   let owned = created === true;
@@ -253,6 +260,7 @@ async function landSettlementEffects(
         attemptId: handoff.attemptId,
         landed: [...landed],
         failure: await settlementFailureInput(env, handoff, detail, failure),
+        replayEligible,
       },
       nowMs,
     );
@@ -271,10 +279,15 @@ async function landSettlementEffects(
       key: kvClaimKey(handoff.payload, handoff.payload.head_sha),
       ttlSeconds: IDEMPOTENCY_SECONDS,
       owned,
+      replayEligible,
     });
     if (stamped === "written" || stamped === "done") landed.add("claim-stamp");
   }
-  await settleAttemptIfDischarged(env.DB, { attemptId: handoff.attemptId, landed: [...landed] }, nowMs);
+  await settleAttemptIfDischarged(
+    env.DB,
+    { attemptId: handoff.attemptId, landed: [...landed], replayEligible },
+    nowMs,
+  );
   // A pass that could not land the record itself owns nothing here, and the one
   // effect it may never write is the head-wide claim stamp. Name that dead letter
   // so the row leaves the incomplete lane instead of taking a batch slot on every
@@ -476,12 +489,13 @@ async function settleLostReplies(
  * pass's attempt: mutating it would reorder a row someone else owns. The three
  * refusals keep their existing owners: a landed `skip` belongs to the successor
  * outbox; a `launched` launch with no outcome is an unknown paid state, and a
- * `provisioned` or `abandoned` launch never failed. The last is the effect plan:
- * a row with no lane this pass may close has nothing to record. The plan is
- * computed with the failure row the replay would land, the same union
- * `landFailureEffect` plans with. A settlement that started before any launch
- * row existed is NOT refused: it replays from the handoff's durable effects and
- * the attempt-keyed failure row, its Check obligation empty because no pair is
+ * `provisioned` or `abandoned` launch never failed. The last is the lane
+ * itself: a handoff row that no longer exists has nothing to plan. Every
+ * decision includes the failure row the replay would land, and that alone
+ * closes a lane, so the check is the handoff's existence and not a full effect
+ * plan read (C-006). A settlement that started before any launch row existed is
+ * NOT refused: it replays from the handoff's durable effects and the
+ * attempt-keyed failure row, its Check obligation empty because no pair is
  * frozen.
  */
 async function settlementRefusal(
@@ -536,12 +550,16 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         decision = "fault";
       }
       if (decision === "refuse") continue;
-      // Accepted, or a deciding read faulted: stamp the bounded-retry mark BEFORE
-      // the settlement work, so the row yields to rows not yet attempted on the
-      // next pass — and is retried after them, never dropped
+      // Accepted, or a deciding read faulted: TAKE the row with the same
+      // eligibility re-evaluated inside the write (launch state, landed
+      // `skip`, settled and dead-letter facts included), so a row that became
+      // a refused shape after the deciding read is not stamped and lands
+      // nothing. The mark is written BEFORE the settlement work, so a row that
+      // faults still yields to rows not yet attempted on the next pass — and
+      // is retried after them, never dropped
       // (docs/specs/architecture/review-budget.md, "What replays an incomplete
       // settlement").
-      await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs);
+      if (!(await recordSettlementAttempt(env.DB, handoff.deliveryKey, nowMs))) continue;
       if (decision === "fault") continue;
       await landSettlementEffects(
         env,
@@ -549,8 +567,11 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         landed,
         `settlement replay: the attempt's settlement did not finish (landed: ${
           landed.size === 0 ? "nothing" : [...landed].join(", ")
-        }); the route's recovery pass recorded this failure and finished the settlement`,
+        }); the route's recovery pass recorded this failure in the attempt's settlement record`,
         nowMs,
+        {},
+        null,
+        true,
       );
     } catch {
     }
