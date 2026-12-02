@@ -776,6 +776,108 @@ function unreadableLaunchDb(db: TestD1): D1Like {
   };
 }
 
+// note: ---------------------------------------------------------------------------
+// The bounded incomplete-settlement lane (I-000665)
+// ---------------------------------------------------------------------------
+
+describe("the bounded incomplete-settlement lane", () => {
+  const STALE = "attempt-stale-dead-letter";
+  const FRESH = "attempt-fresh-liveness";
+  const NOW = 1_000 + 5 * 60_000 + 1;
+
+  function settlementRow(
+    db: TestD1,
+    attemptId: string,
+  ): {
+    settled_ms: number | null;
+    settled_effects: string | null;
+    settling_ms: number | null;
+    settlement_dead_letter: string | null;
+    settle_attempt_ms: number | null;
+  } {
+    return db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(attemptId) as {
+      settled_ms: number | null;
+      settled_effects: string | null;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+      settle_attempt_ms: number | null;
+    };
+  }
+
+  /** A settlement the dead host STARTED (`settling_ms`) and left partial. */
+  async function seedIncomplete(
+    db: TestD1,
+    attemptId: string,
+    payload: ReviewJobPayload,
+    effects: string | null,
+  ): Promise<void> {
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: NOW + 600_000,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = 1_000, settled_effects = ? WHERE attempt_id = ?")
+      .run(effects, attemptId);
+  }
+
+  test("a pre-launch partial settlement replays without a launch row", async () => {
+    const db = await createSeededTestD1();
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    await seedIncomplete(db, FRESH, makePayload(), "[]");
+
+    // note: The settlement started before any launch row existed. Its obligations are
+    // the handoff's effects and its own failure record; with no frozen Check pair its
+    // Check obligation is empty, so this pass can complete it.
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_launches").get()).toEqual({ n: 0 });
+    expect(failureRows(db)).toHaveLength(1);
+    expect(h.kvPuts.some((put) => put.value === "failed")).toBe(true);
+    expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
+    expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
+  });
+
+  test("a dead-lettered row stops competing with fresh work", async () => {
+    const db = await createSeededTestD1();
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    // note: The stale row's record landed in an earlier pass that could not prove
+    // ownership of the head-wide claim stamp; only that stamp is still owed.
+    await seedIncomplete(db, STALE, makePayload({ head_sha: "a".repeat(40) }), '["failure-row"]');
+    await seedIncomplete(db, FRESH, makePayload({ head_sha: "b".repeat(40) }), null);
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW);
+    expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
+    expect(settlementRow(db, STALE)).toMatchObject({
+      settled_ms: null,
+      settling_ms: null,
+      settlement_dead_letter: "claim-stamp-unowned",
+    });
+    expect(JSON.parse(settlementRow(db, STALE).settled_effects!)).toEqual(["failure-row"]);
+    const staleStamp = settlementRow(db, STALE).settle_attempt_ms;
+
+    // note: The dead letter cleared the settlement marker: the next pass does not
+    // select the stale row (its attempt stamp never moves), so fresh work keeps the
+    // whole bounded batch for itself.
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, NOW + 60_000);
+    expect(settlementRow(db, STALE).settle_attempt_ms).toBe(staleStamp);
+    expect(await listIncompleteSettlements(db, { settlingBeforeMs: NOW + 60_000, limit: ROUTE_RECOVERY_LIMIT })).toEqual(
+      [],
+    );
+  });
+});
+
 describe("a rejection is not an observation", () => {
   async function launchedAttempt(db: TestD1): Promise<void> {
     const now = Date.now();
@@ -1160,37 +1262,81 @@ describe("a persisted launch that never staged a publication", () => {
     expect(h.kvPuts.filter((put) => put.value === "failed").length).toBe(stamps);
   });
 
-  test("a settlement whose claim stamp never landed leaves the lane", async () => {
+  test("a settlement whose claim stamp never landed leaves the lane as a named dead letter", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     const attemptId = await seedWithOpenCheck(db, payload);
     const env = await h.makeEnv({ DB: db as never });
     const queue = { send: async () => {} };
+    const row = (): {
+      settled_ms: number | null;
+      settled_effects: string | null;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+      settle_attempt_ms: number | null;
+    } =>
+      db.raw
+        .prepare(
+          `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
+             FROM review_attempt_handoffs WHERE attempt_id = ?`,
+        )
+        .get(UNPUBLISHED_ATTEMPT) as {
+        settled_ms: number | null;
+        settled_effects: string | null;
+        settling_ms: number | null;
+        settlement_dead_letter: string | null;
+        settle_attempt_ms: number | null;
+      };
+
+    // note: A LIVE settlement started (settling_ms) on this handoff before any
+    // publication was staged, then the host died.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = ? WHERE attempt_id = ?")
+      .run(WINDOW_CLOSED_AT - 600_000, UNPUBLISHED_ATTEMPT);
+    // note: A committed `persisted` launch carries the paid result the pass reads back.
+    db.raw
+      .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
+      .run(JSON.stringify({ run: { stdout: "", exitCode: 0 } }), UNPUBLISHED_ATTEMPT);
 
     // note: Pass 1 is INTERRUPTED after the row and its fact landed: the claim write
     // faults, so the obligation stays open (no `settled_ms`).
     h.kvState.putError = new Error("KV write failed");
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT);
     expect(failureRows(db)).toHaveLength(1);
-    expect(unpublishedSettlement(db).settled_ms).toBeNull();
-    expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["failure-row"]);
+    expect(row()).toMatchObject({ settled_ms: null, settlement_dead_letter: null });
+    expect(JSON.parse(row().settled_effects!)).toEqual(["failure-row"]);
 
     // note: A clean pass cannot prove ownership of the stamp (KV has no
-    // compare-and-set), so it writes nothing — and the row leaves the lane: only
-    // the unwritable stamp is left. Its residual sentinel decays on its own TTL.
+    // compare-and-set), so it writes nothing — but the open Check is still owed, so
+    // no dead letter is recorded yet.
     h.kvState.putError = undefined;
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
     expect(failureRows(db)).toHaveLength(1);
-    expect(unpublishedSettlement(db).settled_ms).toBeNull();
-    expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["failure-row"]);
+    expect(row()).toMatchObject({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settlement_dead_letter: null,
+    });
 
-    // note: The Check concluding changes nothing: the settlement can never be
-    // discharged, so recording its fact would only buy this batch another pass.
+    // note: The Check concludes; the settlement can never be discharged, so the pass
+    // names the one effect it may not write and leaves the lane — `settled_ms` stays
+    // NULL because nothing was certified, and the reason is readable.
     concludeCheck(db, attemptId);
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 120_000);
     expect(failureRows(db)).toHaveLength(1);
-    expect(unpublishedSettlement(db).settled_ms).toBeNull();
-    expect(JSON.parse(unpublishedSettlement(db).settled_effects!)).toEqual(["failure-row"]);
+    expect(row()).toMatchObject({
+      settled_ms: null,
+      settled_effects: '["check","failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "claim-stamp-unowned",
+    });
+    const namedStamp = row().settle_attempt_ms;
+
+    // note: The named row is no longer selected: a later pass takes no batch slot
+    // for it and writes nothing.
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 180_000);
+    expect(failureRows(db)).toHaveLength(1);
+    expect(row().settle_attempt_ms).toBe(namedStamp);
   });
 
   test("an interrupted retry leaves exactly one failure row", async () => {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "./helpers";
 import {
   attemptFailureStoryExists,
+  deadLetterSettlement,
   deliveryKeyOf,
   settlementRecordInsertStatement,
   LOST_REPLY_FALLBACK_ERROR,
@@ -488,5 +489,116 @@ describe("knownStop row state", () => {
     const db = createMigratedTestD1();
     expect(await recordKnownStop(db, { attemptId: "attempt-absent", stop: STOP, nowMs: 2_000 })).toBe(false);
     expect(await readKnownStop(db, "attempt-absent")).toBeNull();
+  });
+});
+
+describe("deadLetterSettlement", () => {
+  const NOW = 5_000;
+  const ATTEMPT = "attempt-dead-letter";
+
+  /** A payload that names a head, so the claim stamp is one of its obligations. */
+  function payloadWithHead(): ReviewJobPayload {
+    return { ...payloadFor(), head_sha: "c".repeat(40) };
+  }
+
+  async function seedSettlement(
+    db: TestD1,
+    effects: string | null,
+    settledMs: number | null,
+    attemptId = ATTEMPT,
+  ): Promise<void> {
+    const payload = payloadWithHead();
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId,
+      payload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+    db.raw
+      .prepare(
+        `UPDATE review_attempt_handoffs
+            SET settling_ms = 2_000, settled_effects = ?, settled_ms = ?
+          WHERE attempt_id = ?`,
+      )
+      .run(effects, settledMs, attemptId);
+  }
+
+  function settlementRow(
+    db: TestD1,
+    attemptId = ATTEMPT,
+  ): {
+    settled_ms: number | null;
+    settled_effects: string | null;
+    settling_ms: number | null;
+    settlement_dead_letter: string | null;
+  } {
+    return db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE attempt_id = ?`,
+      )
+      .get(attemptId) as {
+      settled_ms: number | null;
+      settled_effects: string | null;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+  }
+
+  test("an unowned settlement missing only the claim stamp leaves a named dead letter", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBe(
+      "claim-stamp-unowned",
+    );
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: null,
+      settlement_dead_letter: "claim-stamp-unowned",
+    });
+  });
+
+  test("an owned settlement answers null and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["failure-row"]', null);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: true }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+  });
+
+  test("a handoff with no closed lane still owing its failure row answers null", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["claim-stamp"]', null);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: null,
+      settled_effects: '["claim-stamp"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
+  });
+
+  test("a settled settlement answers null and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    await seedSettlement(db, '["claim-stamp", "failure-row"]', 3_000);
+
+    expect(await deadLetterSettlement(db, { attemptId: ATTEMPT, landed: [], owned: false }, NOW)).toBeNull();
+    expect(settlementRow(db)).toEqual({
+      settled_ms: 3_000,
+      settled_effects: '["claim-stamp", "failure-row"]',
+      settling_ms: 2_000,
+      settlement_dead_letter: null,
+    });
   });
 });

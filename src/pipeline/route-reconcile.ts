@@ -14,7 +14,7 @@ import { settlementFailureRowStatement, type ReviewFailureInput } from "../store
 
 import {
   beginAttemptSettlementStatement,
-  closeUnownedSettlement,
+  deadLetterSettlement,
   landFailureEffect,
   recordLandedEffectStatement,
   revokeUnsettledLaunchStatement,
@@ -275,11 +275,11 @@ async function landSettlementEffects(
   }
   await settleAttemptIfDischarged(env.DB, { attemptId: handoff.attemptId, landed: [...landed] }, nowMs);
   // A pass that could not land the record itself owns nothing here, and the one
-  // effect it may never write is the head-wide claim stamp. Once every other
-  // obligation has landed, leaving the settlement marker would keep this row in
-  // the incomplete lane for an effect no replay can own — so stop scheduling it
-  // and let the owed stamp stand as the recorded residual.
-  if (!owned) await closeUnownedSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed] });
+  // effect it may never write is the head-wide claim stamp. Name that dead letter
+  // so the row leaves the incomplete lane instead of taking a batch slot on every
+  // pass for an effect no replay can own; any other missing effect keeps it
+  // selected.
+  await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned }, nowMs);
 }
 
 /**
@@ -507,7 +507,13 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
       const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
       if (landed.has("skip")) continue;
       const launch = await readReviewLaunch(env.DB, handoff.attemptId);
-      if (launch === null || (launch.state !== "failed" && launch.state !== "persisted")) continue;
+      // A settlement that started before any launch row existed replays from the
+      // handoff's durable effects and the attempt-keyed failure row; its Check
+      // obligation is empty because no pair is frozen. The pass never writes a
+      // launch row. A launch row that is still `launched` (unknown paid state),
+      // `provisioned` or `abandoned` keeps its existing owner: refuse before any
+      // write.
+      if (launch !== null && launch.state !== "failed" && launch.state !== "persisted") continue;
       await landSettlementEffects(
         env,
         handoff,

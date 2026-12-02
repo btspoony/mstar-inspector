@@ -85,6 +85,7 @@ export type AttemptHandoff = {
   settledMs: number | null;
   settledEffects: SettlementEffect[] | null;
   settlingMs: number | null;
+  settlementDeadLetter: SettlementDeadLetter | null;
   observation: AttemptObservation | null;
   knownStop: KnownStop | null;
   reviewedHeadSha: string | null;
@@ -193,6 +194,7 @@ type HandoffRow = {
   settled_ms: number | null;
   settled_effects: string | null;
   settling_ms: number | null;
+  settlement_dead_letter: SettlementDeadLetter | null;
   settle_attempt_ms: number | null;
 };
 
@@ -214,6 +216,7 @@ function toHandoff(row: HandoffRow): AttemptHandoff {
     settledMs: row.settled_ms,
     settledEffects: row.settled_effects === null ? null : (JSON.parse(row.settled_effects) as SettlementEffect[]),
     settlingMs: row.settling_ms,
+    settlementDeadLetter: row.settlement_dead_letter,
     observation: toObservation(raw),
     knownStop: toKnownStop(storedKnownStop),
     reviewedHeadSha: typeof reviewedHead === "string" && reviewedHead !== "" ? reviewedHead : null,
@@ -493,7 +496,7 @@ export async function listLateObservedFailures(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_failures f ON f.id = h.attempt_id
         WHERE json_extract(h.payload_json, '$.${OBSERVATION_KEY}.message') IS NOT NULL
@@ -532,7 +535,7 @@ export async function syncSettledFailureRow(
 export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs WHERE delivery_key = ?`,
     )
     .bind(deliveryKey)
@@ -548,7 +551,7 @@ export async function readAttemptHandoff(db: D1Like, deliveryKey: string): Promi
 export async function readAttemptHandoffByAttempt(db: D1Like, attemptId: string): Promise<AttemptHandoff | null> {
   const row = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs WHERE attempt_id = ?`,
     )
     .bind(attemptId)
@@ -681,6 +684,14 @@ export type SettlementEffect =
   | "publication"
   | "recheck-row"
   | "recheck-attribution";
+
+/**
+ * The reason a settlement left the incomplete lane without settling. Exactly two
+ * arms exist (contract: `docs/specs/architecture/review-budget.md` § What replays
+ * an incomplete settlement): a locally abandoned Check, and a claim stamp this
+ * pass may not write because it did not create the record.
+ */
+export type SettlementDeadLetter = "check-local-abandoned" | "claim-stamp-unowned";
 
 /** The seat's own round outcome — the vocabulary the attribution line reports. */
 export type RecheckOutcome = "ok" | "failed" | "absent" | "skipped";
@@ -1122,38 +1133,43 @@ export async function settlementStatementIfDischarged(
   );
 }
 
-const CLOSE_SETTLEMENT_SQL = `
-UPDATE review_attempt_handoffs SET settling_ms = NULL
- WHERE attempt_id = ? AND settled_ms IS NULL AND settling_ms IS NOT NULL`;
+const DEAD_LETTER_SETTLEMENT_SQL = `
+UPDATE review_attempt_handoffs
+   SET settling_ms = NULL, settlement_dead_letter = ?, updated_ms = ?
+ WHERE attempt_id = ? AND settled_ms IS NULL AND settlement_dead_letter IS NULL`;
 
 /**
- * Stop scheduling a settlement only an owner could finish. Called by a pass that
- * could NOT land the record itself (`owned === false`), once every other effect
- * has landed: the only thing still owed is the head-wide claim stamp, which no
- * non-owner may write (KV has no compare-and-set, so a repair could overwrite a
- * fresh delivery's claim — see `stampOwedSettlementClaim`'s residual).
+ * Leave the incomplete lane BY NAME: the settlement owes exactly one effect no
+ * replay is allowed to write — the head-wide claim stamp when this pass did not
+ * create the record itself (`owned === false`, because KV has no compare-and-set
+ * and a repair could overwrite a fresh delivery's claim — see
+ * `stampOwedSettlementClaim`'s residual).
  *
- * The disposition is the settlement-start marker: clearing it takes the row out
- * of `listIncompleteSettlements`, which would otherwise select it on every pass
- * for an effect it can never land and starve the bounded oldest-first batch.
- * `settled_ms` stays NULL on purpose — this pass did NOT settle the attempt and
- * must not certify the missing effect (I-000688 leaves the same residue for the
- * unpublished lane).
+ * The arm is an exact missing-set match; any other missing effect keeps the row
+ * selected for its existing owner. Clearing the settlement-start marker is the
+ * disposition: `listIncompleteSettlements` stops selecting the row, which would
+ * otherwise take a bounded batch slot on every pass for an effect it can never
+ * land and starve fresh work. `settled_ms` stays NULL on purpose — this pass did
+ * NOT settle the attempt and must not certify the missing effect.
  *
- * `false` keeps the row scheduled: recoverable work is still owed (a Check that
- * has not concluded, the refused round's accounting), or the marker is already
- * gone.
+ * `null` means nothing was written: the handoff is settled (or already named),
+ * no lane has closed, or the missing set is not exactly `["claim-stamp"]` for an
+ * unowned pass.
  */
-export async function closeUnownedSettlement(
+export async function deadLetterSettlement(
   db: D1Like,
-  input: AttemptSettlementInput,
-): Promise<boolean> {
+  input: AttemptSettlementInput & { owned: boolean },
+  nowMs: number,
+): Promise<SettlementDeadLetter | null> {
   const plan = await settlementPlan(db, input);
-  if (plan === null) return false;
+  if (plan === null) return null;
   const missing = plan.required.filter((effect) => !plan.landed.includes(effect));
-  if (missing.length !== 1 || missing[0] !== "claim-stamp") return false;
-  await db.prepare(CLOSE_SETTLEMENT_SQL).bind(input.attemptId).run();
-  return true;
+  if (input.owned || missing.length !== 1 || missing[0] !== "claim-stamp") return null;
+  const written = await db
+    .prepare(DEAD_LETTER_SETTLEMENT_SQL)
+    .bind("claim-stamp-unowned", nowMs, input.attemptId)
+    .run();
+  return written.meta.changes === 1 ? "claim-stamp-unowned" : null;
 }
 
 function settlementStatement(
@@ -1269,7 +1285,7 @@ export async function listIncompleteSettlements(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs
         WHERE settled_ms IS NULL AND settling_ms IS NOT NULL AND settling_ms <= ?
         ORDER BY (settle_attempt_ms IS NOT NULL), COALESCE(settle_attempt_ms, settling_ms), delivery_key
@@ -1340,7 +1356,7 @@ export async function listUnpublishedLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE h.settled_ms IS NULL AND h.settling_ms IS NULL AND h.state = 'created'
@@ -1450,7 +1466,7 @@ export async function listLostReplyLaunchSettlements(
   const rows = await db
     .prepare(
       `SELECT h.delivery_key, h.attempt_id, h.payload_json, h.state, h.deadline_ms,
-              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settle_attempt_ms
+              h.enqueued_ms, h.created_ms, h.settled_ms, h.settled_effects, h.settling_ms, h.settlement_dead_letter, h.settle_attempt_ms
          FROM review_attempt_handoffs h
          JOIN review_launches l ON l.attempt_id = h.attempt_id
         WHERE l.state = 'launched' AND l.result_outcome IS NULL
@@ -1481,7 +1497,7 @@ export async function listHandoffsForRecovery(
 ): Promise<AttemptHandoff[]> {
   const rows = await db
     .prepare(
-      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settle_attempt_ms
+      `SELECT delivery_key, attempt_id, payload_json, state, deadline_ms, enqueued_ms, created_ms, settled_ms, settled_effects, settling_ms, settlement_dead_letter, settle_attempt_ms
          FROM review_attempt_handoffs
         WHERE state IN ('owed', 'ambiguous') AND updated_ms <= ?
         ORDER BY updated_ms
