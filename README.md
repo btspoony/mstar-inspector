@@ -113,7 +113,9 @@ Deploy a pinned release to your own Cloudflare account:
 
 7. **Configure the App** — on the dashboard Settings page for the App, add the provider API key(s) the review model needs (BYOK, encrypted in D1) and a model chain. An App without these fails its reviews closed — see [Per-App configuration](#per-app-configuration).
 
-8. **Enable reviews and open a PR** — reviews are on per repository target by default (the target's pause and **Review trigger** mode; `every_push` is the default, and a target that follows the workspace uses the workspace defaults), then open or update a PR in a repo that has a target. On `manual` the PR alone starts nothing; a PR comment by the PR author or a repo owner that @mentions the App still does.
+8. **Add a repository** — open **Repositories** and choose **Add repository**. Pick the App, confirm its installation, and add the repository to review. A new repository follows the workspace defaults (reviews on, trigger mode `every_push`). A pull request in a repository you have not added is answered `200` and starts no review: nothing is enqueued and no pull-request ledger row is written.
+
+9. **Open a PR** — open or update a pull request in that repository. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
 
    The review runs in a sandbox container and its result appears as one comment on the PR (upserted — no comment spam across force-pushes).
 
