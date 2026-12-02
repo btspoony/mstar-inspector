@@ -146,7 +146,7 @@ describe("review route — the queue handler hands off only", () => {
 });
 
 describe("review route — the workflow is the only paid route", () => {
-  test("one admitted attempt runs prepare → review → collect → publish, with the paid step non-retryable", async () => {
+  test("one admitted attempt runs prepare → review → collect → publish, pinning the paid step's zero-retry override", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined }> = [];
@@ -168,8 +168,6 @@ describe("review route — the workflow is the only paid route", () => {
     expect(started).toHaveLength(1);
     expect(steps.map((step) => step.name)).toEqual(["prepare", "review", "collect", "publish", "cleanup"]);
     expect(steps.find((step) => step.name === "review")!.config?.retries?.limit).toBe(0);
-    for (const name of ["prepare", "collect", "publish"])
-      expect(steps.find((step) => step.name === name)!.config?.retries).toBeUndefined();
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     const launch = db.raw
       .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")

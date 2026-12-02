@@ -8,7 +8,7 @@ symptoms:
   - "A pull request's review Workflow instance shows `WorkflowInternalError` on the `review` step with no second attempt"
   - "No `review_failures` row appears, the Check stays open, `review_inflight` keeps the row, and the attempt's container is not destroyed"
   - "A re-triggered review is refused admission as `pr-held` even though the lease's `expires_at` has passed"
-  - "The pending-settlement block on the pull-request failures surface lists the attempt with its observation, deadline, settling instant and held capacity"
+  - "The pending-settlement block on the pull-request failures surface lists the attempt with its observation, attempt id, launch/deadline/eligible instants and whether capacity is still held"
 root_cause: "The settled class is `terminal-unknown`: a zero-retry paid step threw an unclassified error, so the launch row stays `launched` with no outcome and no returned runner; that fence deliberately settles with observation only and lets the lost-reply sweep end it after `deadline_ms + review.lostReply.settle_ms`."
 resolution_type: workflow_improvement
 related_components:
@@ -38,7 +38,7 @@ A review attempt's paid `review` step throws `WorkflowInternalError`. `review` d
 - Workflow instance history shows `WorkflowInternalError` on `review`, with the delivery plus zero retries — there is no second attempt to read.
 - No `review_failures` row, no Check conclusion, no launch release and no container destruction: the settlement's class is recorded, not concluded.
 - A re-triggered review is refused admission (`pr-held`, `heldExpired: true`) even after `review_inflight.expires_at` has passed, because the hold is not the lease.
-- The pull-request failures surface carries a pending-settlement block for the attempt: observation code/message, launch instant, `deadline_ms`, `settling_ms`, and whether capacity is still held.
+- The pull-request failures surface carries a pending-settlement block for the attempt: attempt id, observation code/cause/message, launch instant, `deadline_ms`, the settlement-eligible instant (`deadline_ms` + the settle window), an estimate marker when that window could not be read, and whether capacity is still held.
 - The only free-text trace is the `review_unresolved` warning, which lives in Worker logs — and those are routinely unreachable (see below).
 
 ## What Didn't Work

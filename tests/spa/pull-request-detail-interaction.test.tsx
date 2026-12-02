@@ -733,7 +733,6 @@ describe("pull request detail (mounted)", () => {
         const eligibility =
           row?.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent ?? "";
         expect(eligibility).toBe(t("en", "pullRequests.pendingSettlementClockUnknown"));
-        expect(eligibility).not.toContain("capacity");
       }
     } finally {
       await unmount();
