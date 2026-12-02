@@ -1206,6 +1206,34 @@ const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
 )`;
 
 /**
+ * The refusal round's current accounting obligations are already satisfied (or
+ * none is owed). The marker can appear AFTER the effect plan was read, and it
+ * then owes the attribution line and, when the duty shipped a failure, the
+ * `${attemptId}:recheck` row — so the arm's write must see the same facts the
+ * next plan would.
+ */
+const RECHECK_OBLIGATIONS_SETTLED_SQL = `(
+  NOT EXISTS (
+    SELECT 1 FROM review_refusal_pending m
+     WHERE m.attempt_id = review_attempt_handoffs.attempt_id
+  )
+  OR (
+    EXISTS (
+      SELECT 1 FROM review_recheck_attributions a
+       WHERE a.attempt_id = review_attempt_handoffs.attempt_id
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM review_recheck_duties d
+       WHERE d.attempt_id = review_attempt_handoffs.attempt_id
+         AND d.failure_error IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM review_failures f WHERE f.id = d.attempt_id || ':recheck'
+         )
+    )
+  )
+)`;
+
+/**
  * Leave the incomplete lane BY NAME: the settlement owes exactly one effect no
  * replay is allowed to write. Two arms exist, each an exact missing-set match
  * (contract: `docs/specs/architecture/review-budget.md` § What replays an
@@ -1219,12 +1247,14 @@ const CLAIM_STAMP_MISSING_SQL = `NOT EXISTS (
  *   fresh delivery's claim (see `stampOwedSettlementClaim`'s residual).
  *
  * The disposition is not trusted from the read that chose the arm: each UPDATE
- * re-evaluates its arm's condition against the row (the Check proof for the
- * stamp arm, and the abandoned proof plus the claim-stamp's absence for the
- * check arm), so a Check that reopens — or concludes — between that read and
- * this write leaves the row selected with nothing written. Any other missing
- * effect keeps the row selected for its existing owner, and a missing `check`
- * whose proof is `absent` is still owed to the check reconciler.
+ * re-evaluates the row's CURRENT missing set — the Check proof, the claim
+ * stamp's absence, and the refusal round's recheck obligations (a marker that
+ * appeared after the plan read owes the attribution line and, when its duty
+ * shipped a failure, the `${attemptId}:recheck` row) — so a Check that reopens
+ * or concludes, or a refusal that starts, between that read and this write
+ * leaves the row selected with nothing written. Any other missing effect keeps
+ * the row selected for its existing owner, and a missing `check` whose proof is
+ * `absent` is still owed to the check reconciler.
  *
  * Clearing the settlement-start marker is the disposition:
  * `listIncompleteSettlements` stops selecting the row, which would otherwise take
@@ -1258,12 +1288,12 @@ export async function deadLetterSettlement(
     reason = "claim-stamp-unowned";
     // The row may have lost its Check proof since the read: then `check` is
     // missing too, and this arm no longer names the whole missing set.
-    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL}`;
+    guardSql = `${checkRequired ? `${CHECK_REMOTE_OBSERVED_SQL} AND ` : ""}${CLAIM_STAMP_MISSING_SQL} AND ${RECHECK_OBLIGATIONS_SETTLED_SQL}`;
   } else if (missing[0] === "check" && proof === "local-abandoned") {
     reason = "check-local-abandoned";
     // The row must still prove `local-abandoned`: a Check that concluded (or
     // reopened) since the read is not this arm's missing set any more.
-    guardSql = CHECK_LOCAL_ABANDONED_SQL;
+    guardSql = `${CHECK_LOCAL_ABANDONED_SQL} AND ${RECHECK_OBLIGATIONS_SETTLED_SQL}`;
   } else {
     return null;
   }

@@ -951,6 +951,87 @@ describe("claim 2 — the mark proves completion, not entry", () => {
     ).toEqual([attempt.attemptId]);
   });
 
+  /**
+   * The refusal marker can appear AFTER the effect plan was read; it then owes
+   * the round's attribution and, when its duty shipped a failure, the recheck
+   * row. The arm's guarded write must see that fuller missing set.
+   */
+  function refusalAppearsAfterTheProofRead(db: TestD1, attemptId: string, nowMs: number): D1Like {
+    let inserted = false;
+    const insertMarker = (): void => {
+      if (inserted) return;
+      inserted = true;
+      db.raw
+        .prepare("INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)")
+        .run(attemptId, nowMs);
+    };
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => {
+        const row = await statement.first<T>();
+        if (sql.includes("END AS proof")) insertMarker();
+        return row;
+      },
+      all: async <T = Record<string, unknown>>() => {
+        const rows = await statement.all<T>();
+        if (sql.includes("END AS proof")) insertMarker();
+        return rows;
+      },
+      run: () => statement.run(),
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a refusal that appears after the plan read keeps the dead letter out", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attempt = await claimForCheck(db, payload, "consumer:attempt-dead-letter-refusal");
+    const key = await startSettlementOverCheck(db, payload, attempt);
+    // note: The settlement already landed `check` and the failure row; only the
+    // head-wide stamp it may not own was missing when the plan was read.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_effects = ? WHERE delivery_key = ?")
+      .run('["check","failure-row"]', key);
+    db.raw
+      .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'remote-unconfirmed' WHERE id = ?")
+      .run(Date.now(), attempt.attemptId);
+    const now = 1_000 + 5 * 60_000 + 1;
+    const env = await h.makeEnv({ DB: refusalAppearsAfterTheProofRead(db, attempt.attemptId, now) as never });
+    const queue = { send: async () => {} };
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, now);
+
+    // note: The marker exists now, so the round also owes its attribution; the
+    // stamp arm no longer names the whole missing set. Nothing is disposed of.
+    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending").get()).toEqual({ n: 1 });
+    const row = db.raw
+      .prepare(
+        `SELECT settled_ms, settled_effects, settling_ms, settlement_dead_letter
+           FROM review_attempt_handoffs WHERE delivery_key = ?`,
+      )
+      .get(key) as {
+      settled_ms: number | null;
+      settled_effects: string;
+      settling_ms: number | null;
+      settlement_dead_letter: string | null;
+    };
+    expect(row).toEqual({
+      settled_ms: null,
+      settled_effects: '["check","failure-row"]',
+      settling_ms: 1_000,
+      settlement_dead_letter: null,
+    });
+    expect(
+      (await listIncompleteSettlements(db, { settlingBeforeMs: now, limit: ROUTE_RECOVERY_LIMIT })).map(
+        (handoff) => handoff.attemptId,
+      ),
+    ).toEqual([attempt.attemptId]);
+  });
+
   test("one transient error inside the settlement is retried and completes", async () => {
     const db = await createSeededTestD1();
     const payload = makePayload();

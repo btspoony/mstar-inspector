@@ -272,11 +272,14 @@ assumed away, and three owners cover it in order — each named, none implied:
    - **the dead letter.** `deadLetterSettlement` leaves the lane by name only
      on an exact missing-set match: the missing set is exactly `["check"]` and
      the Check proof is `local-abandoned`, or it is exactly `["claim-stamp"]`
-     and this pass does not own the record. The write re-evaluates its arm's
-     condition against the row (`CHECK_REMOTE_OBSERVED_SQL` for the stamp arm,
-     `recovery_state = 'local-error'` for the check arm), so a Check that
-     reopened or concluded between the proof read and the UPDATE writes
-     nothing and leaves the row selected. It writes
+     and this pass does not own the record. The write re-evaluates the row's
+     CURRENT missing set: its arm's own condition (`CHECK_REMOTE_OBSERVED_SQL`
+     for the stamp arm, `recovery_state = 'local-error'` for the check arm) and
+     the refusal round's recheck obligations — a `review_refusal_pending`
+     marker that appeared after the plan read owes the attribution line and,
+     when its duty shipped a failure, the `${attemptId}:recheck` row. A Check
+     that reopened or concluded, or a refusal that started, between the read
+     and the UPDATE writes nothing and leaves the row selected. It writes
      `review_attempt_handoffs.settlement_dead_letter` (`TEXT NULL`,
      CHECK-constrained to `'check-local-abandoned'` or `'claim-stamp-unowned'`,
      and to NULL whenever `settled_ms` is set) together with `settling_ms =
