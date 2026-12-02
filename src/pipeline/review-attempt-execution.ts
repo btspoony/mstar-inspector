@@ -49,9 +49,11 @@ import {
   attemptKey,
   deferCheckRecovery,
   readCheckIdentity,
+  readLatestCheckForKey,
   readOpenCheckIdentityForKey,
   linkCheckPublication,
   recordTerminalizeOutcome,
+  type LatestCheckForKey,
 } from "../store/review-checks";
 import {
   beginAttemptSettlement,
@@ -5133,6 +5135,26 @@ export async function settleAttemptFailure(
       return;
     }
     if (check.handle === null && !check.claimAttempted) {
+      // `claimAttempt` blocks only a NONTERMINAL row: minting over a terminal
+      // generation of this attempt key would publish a SECOND, user-visible
+      // Check for work that is already concluded. A terminal row this
+      // invocation minted would come with a handle, so the absence of one means
+      // there is nothing here to mint over.
+      const key = checkKeyOf(payload, headSha);
+      if (key !== null) {
+        let latest: LatestCheckForKey | null;
+        try {
+          latest = await readLatestCheckForKey(deps.env.DB, key);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(
+            { ...(fields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
+            `check generation read failed (nothing is claimed over an unknown terminal state): ${detail}`,
+          );
+          return;
+        }
+        if (latest !== null && latest.terminalMs !== null) return;
+      }
       check.claimAttempted = true;
       await check.begin(lifecycleScope, githubAppId, headSha);
     }
