@@ -355,7 +355,7 @@ export type PublicationAction = { attemptId: string; actionKey: string };
 /**
  * Claim the publication lease of ONE action (spec §7.9): its own row, its own
  * epoch, a fresh `PUBLICATION_LEASE_MS` window — independent of the attempt's
- * execution lease, which may be live, renewed or expired throughout. One
+ * execution lease, which may be live or expired throughout. One
  * conditional write takes a free or expired row and increments the epoch;
  * `null` means another holder owns a live one. Acquiring does not imply (and
  * does not touch) execution; it says only "this holder may perform THIS
