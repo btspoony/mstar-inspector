@@ -1196,6 +1196,11 @@ describe("terminal dispatch — the recovery take fences live writers", () => {
     const row = await rowOf(db, attempt);
     expect(row.terminal_dispatch_ms).toBeNull();
     expect(row.observed).toBe("unknown");
+    // A proven zero-request refusal spends no attempt and leaves the row due.
+    expect(row.attempts).toBe(0);
+    expect(row.last_error).toBeNull();
+    expect(row.holder).toBeNull();
+    expect(await listCheckReconcileBatch(db, T0, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit)).toHaveLength(1);
   });
 
   test("the replayer concluding its own Check still dispatches and records the mark", async () => {

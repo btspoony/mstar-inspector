@@ -17,6 +17,7 @@ import {
   recordCheckObservation,
   releaseAttachedCheck,
   releaseCheckClaim,
+  releaseExpiredCheckClaim,
   clearTerminalDispatch,
   recordTerminalDispatch,
   rollbackCheckCreateDispatch,
@@ -2119,7 +2120,16 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         });
         return;
       }
-      await releaseForRecovery(attemptId, fenceFor(handle.lease).lease, completed.reason, completed.requests > 0);
+      if (completed.requests === 0) {
+        // A proven zero-request refusal never dispatched, so it must not spend
+        // a recovery attempt: release the exact lease under its identity fence
+        // and leave every other column (attempts, due time, last_error) as it
+        // was (spec §7.11.2 step 5, F-023).
+        const zeroFence = fenceFor(handle.lease);
+        await releaseExpiredCheckClaim(deps.db, attemptId, zeroFence.lease, zeroFence.nowMs);
+        return;
+      }
+      await releaseForRecovery(attemptId, fenceFor(handle.lease).lease, completed.reason, true);
     },
 
     async abandonTerminalize(input) {

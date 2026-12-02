@@ -325,9 +325,18 @@ assumed away, and three owners cover it in order — each named, none implied:
      rerun look healthy: the guard reads THAT delivery's abandonment and only a
      successful read that finds none allows the healthy-duplicate 200. A
      faulting read or an unreadable marker answers the retryable non-2xx with
-     nothing sent — never a fall-through that could send a duplicate — while a
-     legacy bare marker keeps the previous best-effort current-key check so a
-     manual redelivery can still recover it.
+     nothing sent — never a fall-through that could send a duplicate. A
+     supported version missing any identity field it needs to reconstruct the
+     delivery (`head_sha`, `attachDeliveryId`, `botRef.appId`) is unreadable
+     under that same rule, and a marker whose delivery scope (installation,
+     owner, repo, PR, `botRef.appId`, `targetId`) disagrees with the redelivery
+     is retried, not sent. A legacy bare marker uses the current request's key
+     with the SAME success-only rule: only a successful read that finds no
+     abandonment may skip, and a fault answers the retryable non-2xx so a
+     manual redelivery can still recover it. A recovery replays the admitted
+     head and attachment id but executes with the Bot selected for THIS
+     redelivery, because `botId` is not part of `deliveryKeyOf` and a stale
+     execution choice must not outlive a scope change.
      The abandonment INSERT and the `claim-stamp` effect it certifies carry the
      SAME in-statement lane authority, and the effect additionally proves the
      matching abandonment row exists: the replayer's replay uses its own

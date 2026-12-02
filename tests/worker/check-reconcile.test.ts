@@ -41,7 +41,7 @@ import {
   type CheckReconcileSummary,
   type CheckTransport,
 } from "../../src/worker/check-reconcile";
-import { CHECK_SUMMARIES, TERMINAL_FAILURE_TEXT, CheckRequestNotDispatched, isRequestNotDispatched, createCheckBeginLatch, createCheckLifecycle, type ChecksAdapter } from "../../src/pipeline/checks";
+import { CHECK_SUMMARIES, TERMINAL_FAILURE_TEXT, CheckRequestNotDispatched, isRequestNotDispatched, createCheckBeginLatch, createCheckLifecycle, createChecksAdapter, type ChecksAdapter, type ChecksOctokit } from "../../src/pipeline/checks";
 import type { ScheduledEnv } from "../../src/worker/env";
 import { defaultReconcileLog } from "../../src/worker/lifecycle-reconcile";
 import { defaultSweepLog } from "../../src/worker/sweep";
@@ -142,6 +142,28 @@ async function attachProvenRun(db: TestD1, attemptId: string, lease: Lease, atMs
   if (!(await attachCheckRunId(db, attemptId, lease, 4242, atMs))) {
     throw new Error("fixture: the run id was not attached");
   }
+}
+
+/** The settlement replayer's take on this Check's review attempt. */
+function seedRecoveryTake(db: TestD1, checkId: string, reviewAttemptId: string): void {
+  const own = db.raw
+    .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+    .get(checkId) as { attempt_key: string; generation: number };
+  db.raw
+    .prepare(
+      `INSERT INTO review_launches (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms)
+       VALUES (?, ?, ?, 'launched', ?, ?)`,
+    )
+    .run(reviewAttemptId, own.attempt_key, own.generation, T0, T0);
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+       VALUES (?, ?, '{}', 'created', ?, ?)`,
+    )
+    .run(`delivery-${reviewAttemptId}`, reviewAttemptId, T0, T0);
+  db.raw
+    .prepare("UPDATE review_attempt_handoffs SET settle_attempt_ms = ? WHERE attempt_id = ?")
+    .run(T0, reviewAttemptId);
 }
 
 async function markedUnconfirmed(db: TestD1, headSha: string, publicationId: string): Promise<string> {
@@ -3823,6 +3845,102 @@ describe("zero-dispatch fetch/complete refusals stay due (no attempt spent)", ()
     expect(row.recovery_state).toBe("pending");
     expect(row.holder).toBeNull();
     expect(await listCheckReconcileBatch(db, T0, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit)).toHaveLength(1);
+  });
+});
+
+describe("a live zero-request terminalize refusal leaves the row due (QC wave 9 F-023)", () => {
+  test("the refusal spends no attempt, and the reconciler sends exactly once at max_attempts = 1", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db, { nowMs: T0, executionDeadlineMs: T0 + CHECK_LEASE_MS });
+    const id = attempt.identity.attemptId;
+    await attachProvenRun(db, id, lease, T0 + 1);
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run("platform.reconcile.check.max_attempts", "1", "now");
+
+    let liveSends = 0;
+    const octokit: ChecksOctokit = {
+      rest: {
+        checks: {
+          create: async () => {
+            throw new Error("the fenced live send must not create");
+          },
+          update: async () => {
+            liveSends += 1;
+            throw new Error("the fenced live send must not reach GitHub");
+          },
+          get: async () => {
+            throw new Error("unexpected get");
+          },
+          listForRef: async () => {
+            throw new Error("unexpected list");
+          },
+        },
+      },
+    };
+    const base = createChecksAdapter({ db: db as never, nowMs: () => T0, getOctokit: async () => octokit });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => T0,
+      getAdapter: () => ({
+        ...base,
+        completeCheck: async (input) => {
+          // The recovery take lands after the live early guard and before the
+          // dispatch claim — the race QC3 F-021/F-023 describes.
+          seedRecoveryTake(db, id, "review-attempt-live-refusal");
+          return base.completeCheck(input);
+        },
+      }),
+      getCheckGate: async () => ({ minScore: 0, passVerdicts: ["ship it"] }),
+    });
+
+    await lifecycle.terminalize({
+      handle: { attemptId: id, scope: SCOPE, githubAppId: NUMERIC_APP, headSha: SHA, lease },
+      publicationId: null,
+      // A neutral intent: the recovery lane may send it without waiting for a
+      // publication proof, so the refusal itself is the only variable.
+      outcome: "skipped",
+    });
+
+    expect(liveSends).toBe(0);
+    let row = await rawRow(db, id);
+    expect(row.terminal_dispatch_ms).toBeNull();
+    expect(row.observed).toBe("unknown");
+    expect(row.attempts).toBe(0);
+    expect(row.last_error).toBeNull();
+    expect(row.next_attempt_ms).toBeNull();
+    expect(row.holder).toBeNull();
+    expect(row.lease_until_ms).toBeNull();
+    expect(await listCheckReconcileBatch(db, T0, 1, RECONCILE_DEFAULTS.checkSelectLimit)).toHaveLength(1);
+
+    const recoverySends: CheckConclusion[] = [];
+    const fetchStub = stubFetch();
+    try {
+      const summary = await run(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _checkRunId, conclusion) => {
+            recoverySends.push(conclusion);
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+      expect(summary.completed).toBe(1);
+    } finally {
+      fetchStub.restore();
+    }
+    expect(recoverySends).toHaveLength(1);
+    row = await rawRow(db, id);
+    expect(row.terminal_ms).not.toBeNull();
+    expect(row.observed).not.toBe("unknown");
   });
 });
 

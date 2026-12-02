@@ -28,7 +28,7 @@ import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createUser } from "../../src/dashboard/users";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
-import { seedDefaultMemberships, syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { seedDefaultMemberships, syncSplitPair, seedBot, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -3670,6 +3670,151 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
     expect(second.status).toBe(503);
     expect(await second.text()).toContain("redeliver");
     expect(sent).toHaveLength(1);
+  });
+
+  // F-022 (legacy): a bare "1" may only skip on a SUCCESSFUL abandonment read;
+  // a fault must retry instead of falling through to admission's second read.
+  test("a one-shot legacy marker abandonment fault sends nothing and answers 503", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const kvStore = new Map<string, string>();
+    const env: RouteEnv = {
+      IDEMPOTENCY_KV: {
+        get: async (key: string) => kvStore.get(key) ?? null,
+        put: async (key: string, value: string) => {
+          kvStore.set(key, value);
+        },
+      } as never,
+      REVIEW_QUEUE: queue as never,
+      DB: db as never,
+      DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
+      DEPLOYMENT_MODE: "self-hosted",
+    };
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-legacy-fault",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    // Downgrade the marker to the pre-versioning value and drop the head-wide
+    // claim, so admission would find no KV hit and a second (successful) read.
+    for (const key of [...kvStore.keys()]) {
+      if (key.startsWith("check-rerun-delivery:")) kvStore.set(key, "1");
+      else kvStore.delete(key);
+    }
+    const faulty: RouteEnv = {
+      ...env,
+      DB: onceFailingDb(db, (query) => query.includes("FROM review_settlement_abandonments")) as never,
+    };
+
+    const second = await postWebhook("/webhook/default/app-x", body, headers, faulty);
+
+    expect(second.status).toBe(503);
+    expect(await second.text()).toContain("redeliver");
+    expect(sent).toHaveLength(1);
+  });
+
+  // F-023: a supported-version marker missing any identity field is unreadable.
+  test("a signed v1 marker missing an identity field answers 503 with no send", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    const { queue, sent } = makeQueue();
+    const kvStore = new Map<string, string>();
+    const env: RouteEnv = {
+      IDEMPOTENCY_KV: {
+        get: async (key: string) => kvStore.get(key) ?? null,
+        put: async (key: string, value: string) => {
+          kvStore.set(key, value);
+        },
+      } as never,
+      REVIEW_QUEUE: queue as never,
+      DB: db as never,
+      DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
+      DEPLOYMENT_MODE: "self-hosted",
+    };
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-incomplete-marker",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    const markerKey = [...kvStore.keys()].find((key) => key.startsWith("check-rerun-delivery:"));
+    expect(markerKey).toBeDefined();
+    const complete = kvStore.get(markerKey!)!;
+
+    for (const field of ["head_sha", "attachDeliveryId", "botRef"] as const) {
+      const marker = JSON.parse(complete) as { v: number; payload: Record<string, unknown> };
+      if (field === "botRef") marker.payload.botRef = {};
+      else delete marker.payload[field];
+      kvStore.set(markerKey!, JSON.stringify(marker));
+
+      const res = await postWebhook("/webhook/default/app-x", body, headers, env);
+      expect(res.status).toBe(503);
+      expect(await res.text()).toContain("redeliver");
+      expect(sent).toHaveLength(1);
+    }
+  });
+
+  // F-024: the admitted head survives a head advance; the newly selected bot runs.
+  test("a bot switched before redelivery keeps the admitted head and enqueues the current bot", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", githubAppId: 1000 });
+    await seedAttachedCheck(db, appRow);
+    seedBot(db, "app-y", 1001);
+    const NEWER_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+    const ADVANCED_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests (id, app_id, target_id, owner, repo, pr_number, state, head_sha, head_at)
+         VALUES ('pr-rerun-bot-switch', ?, ?, ?, ?, 42, 'open', ?, '2099-01-01T00:00:00.000Z')`,
+      )
+      .run(appRow.id, appRow.targetId, FIXTURE_REPO.owner, FIXTURE_REPO.name, NEWER_HEAD);
+    const { queue, sent } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = checkRunPayload();
+    const headers = {
+      "x-hub-signature-256": await signatureFor("secret-x", body),
+      "x-github-event": "check_run",
+      "x-github-delivery": "delivery-rerun-bot-switch",
+    };
+
+    const first = await postWebhook("/webhook/default/app-x", body, headers, env);
+    expect(await first.text()).toBe("accepted");
+    expect(sent[0]).toMatchObject({ head_sha: NEWER_HEAD, botRef: { appId: appRow.id, botId: appRow.id } });
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, ?, ?)`,
+      )
+      .run(deliveryKeyOf(sent[0]!), "attempt-rerun-bot-switch", 1_000);
+    // The route now selects another bot for the same App and target, and the
+    // watermark advances so only the marker can name the admitted head.
+    db.raw
+      .prepare("UPDATE app_install_bots SET bot_id = ? WHERE github_app_id = ? AND workspace_id = 'default'")
+      .run("app-y", appRow.id);
+    db.raw
+      .prepare("UPDATE pull_requests SET head_sha = ? WHERE target_id = ? AND pr_number = 42")
+      .run(ADVANCED_HEAD, appRow.targetId);
+
+    const second = await postWebhook("/webhook/default/app-x", body, headers, env);
+
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe("accepted");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.head_sha).toBe(NEWER_HEAD);
+    expect(sent[1]!.botRef).toEqual({ appId: appRow.id, botId: "app-y" });
+    expect(sent[1]!.attachDeliveryId).toStartWith("replacement:");
   });
 
   // F-019: the replacement UPDATE commits, its reply is lost, and the manual
