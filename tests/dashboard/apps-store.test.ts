@@ -1511,7 +1511,7 @@ describe("failure attribution follows the ledger head", () => {
 
 describe("pending unknown settlements", () => {
   const scope = { kind: "workspace", workspaceId: WS } as const;
-  const query = { nowMs: 1_800_000, settleMs: 900_000, settleDegraded: false, limit: 25 };
+  const settle = { settleMs: 900_000, settleDegraded: false };
 
   function pendingWorld() {
     const db = createMigratedTestD1();
@@ -1521,7 +1521,18 @@ describe("pending unknown settlements", () => {
       repoOwner: "acme",
       repoName: "widgets",
     });
+    seedPullRequest(db, "pr-7", targetId, "bot-pending");
     return { db, store: createReviewBotsStore(db), targetId };
+  }
+
+  function seedPullRequest(db: TestD1, id: string, targetId: string, appId: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests
+           (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at)
+         VALUES (?, ?, ?, 'acme', 'widgets', 7, 'PR', 'open', 'sha-1', datetime('now'), datetime('now'))`,
+      )
+      .run(id, appId, targetId);
   }
 
   function seedPendingAttempt(
@@ -1597,7 +1608,10 @@ describe("pending unknown settlements", () => {
       inflightExpiresAt: "2026-01-01T00:10:00.000Z",
     });
 
-    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([
       {
         attempt_id: "attempt-pending",
         observation_code: "review.internal.unclassified",
@@ -1620,14 +1634,20 @@ describe("pending unknown settlements", () => {
     seedPendingAttempt(db, "attempt-healthy", targetId, { settlingMs: null });
     seedPendingAttempt(db, "attempt-settled", targetId, { launch: "failed", settledMs: 1_600_000 });
 
-    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([]);
   });
 
   test("a legacy unanchored pending row with an original target reports no eligible instant", async () => {
     const { db, store, targetId } = pendingWorld();
     seedPendingAttempt(db, "attempt-legacy", targetId, { deadlineMs: null });
 
-    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([
       {
         attempt_id: "attempt-legacy",
         observation_code: "",
@@ -1649,12 +1669,18 @@ describe("pending unknown settlements", () => {
     const { db, store } = pendingWorld();
     seedPendingAttempt(db, "attempt-targetless", null);
 
-    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([]);
 
     // A target created afterwards carries the same App and repository names, and
     // still may not authorize the old row: only the payload's own target can.
     seedTarget(db, "bot-pending", { workspaceId: WS, repoOwner: "acme", repoName: "widgets" });
-    expect(await store.listPendingUnknownSettlements(scope, "acme", "widgets", 7, query)).toEqual([]);
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([]);
   });
 
   test("a soft-deleted target re-added under another workspace does not leak its pending row", async () => {
@@ -1668,6 +1694,7 @@ describe("pending unknown settlements", () => {
       repoOwner: "acme",
       repoName: "widgets",
     });
+    seedPullRequest(db, "pr-original", original, "bot-shared");
     seedPendingAttempt(db, "attempt-readded", original, {
       inflightExpiresAt: "2026-01-01T00:10:00.000Z",
       botId: "bot-shared",
@@ -1682,24 +1709,44 @@ describe("pending unknown settlements", () => {
       repoOwner: "acme",
       repoName: "widgets",
     });
+    seedPullRequest(db, "pr-readded", readded, "bot-shared");
 
     const store = createReviewBotsStore(db);
     expect(
-      await store.listPendingUnknownSettlements({ kind: "workspace", workspaceId: "ws-b" }, "acme", "widgets", 7, query),
+      (
+        await store.listPullRequestFailures(
+          { kind: "workspace", workspaceId: "ws-b" },
+          "acme",
+          "widgets",
+          7,
+          { offset: 0, limit: 10 },
+          settle,
+        )
+      )!.pending,
     ).toEqual([]);
     expect(
-      await store.listPendingUnknownSettlements(
-        { kind: "target", targetId: readded, workspaceId: "ws-b" },
-        "acme",
-        "widgets",
-        7,
-        query,
-      ),
+      (
+        await store.listPullRequestFailures(
+          { kind: "target", targetId: readded, workspaceId: "ws-b" },
+          "acme",
+          "widgets",
+          7,
+          { offset: 0, limit: 10 },
+          settle,
+        )
+      )!.pending,
     ).toEqual([]);
     // Its own workspace lists nothing either: the target it was admitted under is gone.
     expect(
-      await store.listPendingUnknownSettlements({ kind: "workspace", workspaceId: "ws-a" }, "acme", "widgets", 7, query),
-    ).toEqual([]);
+      await store.listPullRequestFailures(
+        { kind: "workspace", workspaceId: "ws-a" },
+        "acme",
+        "widgets",
+        7,
+        { offset: 0, limit: 10 },
+        settle,
+      ),
+    ).toBeNull();
   });
 });
 

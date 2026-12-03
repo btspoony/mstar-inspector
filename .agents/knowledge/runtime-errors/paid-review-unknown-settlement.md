@@ -67,7 +67,7 @@ pending   : handoff.settling_ms IS NOT NULL AND settled_ms IS NULL
 hold      : inflight.expires_at > now OR launched-without-outcome
 ```
 
-5. **Read the operator surfaces in evidence order.** Workflow instance history → the D1 handoff observation (`review_attempt_handoffs.payload_json.$.attemptObservation`) → the `review_failures` row after settlement → the pending-settlement block. The pending projection is a read model over durable rows, exposed by `listPendingUnknownSettlements` and bound to the `targetId` recorded on the handoff payload at admission — never the current App/repository identity. A legacy payload with no `targetId` joins no target and is excluded under every scope instead of being guessed into one.
+5. **Read the operator surfaces in evidence order.** Workflow instance history → the D1 handoff observation (`review_attempt_handoffs.payload_json.$.attemptObservation`) → the `review_failures` row after settlement → the pending-settlement block. The pending projection is a read model over durable rows, shipped as `listPullRequestFailures`'s fourth batch statement (`pendingUnknownSettlementsSql` in `src/dashboard/apps-store.ts`) and bound to the `targetId` recorded on the handoff payload at admission — never the current App/repository identity. A legacy payload with no `targetId` joins no target and is excluded under every scope instead of being guessed into one.
 6. **Only then reach for logs.** A dedicated token carrying the documented permission, or a durable export (Logpush or a Tail Worker), is a separate production change; neither is implied by the incident.
 
 ## Why This Works

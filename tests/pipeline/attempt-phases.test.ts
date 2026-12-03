@@ -73,7 +73,6 @@ const {
   prepareAttempt,
   publishAttempt,
   reviewAttempt,
-  SEALED_SETTLEMENT_OBSERVATION_MESSAGE,
   settleAttemptFailure,
   transientFactsOf,
 } = await import("../../src/pipeline/review-attempt-execution");
@@ -5639,7 +5638,8 @@ describe("sanitization precedes the bound (C1/W4/W6 hardening)", () => {
     const handoff = await readAttemptHandoff(db as never, deliveryKeyOf(ref.payload));
     expect(handoff?.observation).toEqual({
       code: "review.internal.unclassified",
-      message: SEALED_SETTLEMENT_OBSERVATION_MESSAGE,
+      message:
+        "the sealed credential set could not be opened — the failure detail is withheld; the attempt stays unknown",
     });
     // The whole diagnostic surface — fields, message text, the stored
     // observation — carries no raw byte and none of the raw-shaped keys.

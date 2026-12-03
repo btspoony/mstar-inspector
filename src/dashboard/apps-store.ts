@@ -15,6 +15,7 @@ import {
   getProAppLimit,
 } from "./runtime-config-store";
 import { repoAdmissionSql } from "./targets-store";
+import { pendingUnknownPredicate } from "../store/inflight-store";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
@@ -392,7 +393,7 @@ function ledgerScopeBinds(scope: LedgerScope): string[] {
  */
 const PENDING_UNKNOWN_SETTLEMENT_LIMIT = 25;
 
-/** One row of the pending-unknown projection (see `listPendingUnknownSettlements`). */
+/** One row of the pending-unknown projection (see `pendingUnknownSettlementsSql`). */
 type PendingUnknownSettlementRow = {
   attempt_id: string;
   observation_code: string | null;
@@ -434,7 +435,7 @@ function pendingUnknownSettlementsSql(scope: LedgerScope): string {
              AND lower(i.repo) = lower(json_extract(h.payload_json, '$.repo'))
              AND i.pr_number = json_extract(h.payload_json, '$.pr_number')
              AND i.attempt_id = h.attempt_id
-           WHERE l.state = 'launched' AND l.result_outcome IS NULL
+           WHERE ${pendingUnknownPredicate("h")}
              AND h.settling_ms IS NOT NULL AND h.settled_ms IS NULL
              AND json_extract(h.payload_json, '$.owner') = ?
              AND json_extract(h.payload_json, '$.repo') = ?
@@ -3220,30 +3221,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       }
       return failures;
     },
-
-    /**
-     * Attempts whose paid launch is still `launched` with no outcome and whose
-     * settlement started but never marked: the PR's slot stays held while only
-     * the lost-reply sweep can settle them. A read over durable rows (ADR
-     * `2026-12-02-pending-unknown-settlement-is-a-projection`); nothing is written.
-     */
-    async listPendingUnknownSettlements(
-      scope: LedgerScope,
-      owner: string,
-      repo: string,
-      prNumber: number,
-      input: PendingUnknownSettlementQuery,
-    ): Promise<PendingUnknownSettlement[]> {
-      const rows = await pendingUnknownSettlementStatement(
-        db,
-        scope,
-        owner,
-        repo,
-        prNumber,
-        input.limit,
-      ).all<PendingUnknownSettlementRow>();
-      return toPendingUnknownSettlements(rows.results, input);
-    },
   };
 }
 
@@ -4247,15 +4224,6 @@ export type PendingUnknownSettlement = {
   settlement_eligible_at_ms: number | null;
   capacity_held: boolean;
   inflight_expires_at: string | null;
-};
-
-/** The window a pending projection is read in: the settle window, whether it
- * could be trusted, and the row bound. */
-export type PendingUnknownSettlementQuery = {
-  nowMs: number;
-  settleMs: number;
-  settleDegraded: boolean;
-  limit: number;
 };
 
 /** The failures page: its records plus, when the window was supplied, the

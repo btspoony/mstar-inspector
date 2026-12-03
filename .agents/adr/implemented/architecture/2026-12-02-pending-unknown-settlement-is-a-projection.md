@@ -29,19 +29,21 @@ pull-request failures surface. Nothing is written earlier than today.
 
 ### One projection, selected by the settlement's own predicate
 
-`listPendingUnknownSettlements` (`src/dashboard/apps-store.ts`) is one SELECT over
-`review_attempt_handoffs h JOIN review_launches l ON l.attempt_id = h.attempt_id
-LEFT JOIN review_inflight i` (installation / lower-cased owner / lower-cased repo
-/ `pr_number` from `json_extract(h.payload_json, …)`, AND `i.attempt_id =
-h.attempt_id`). Selection is exactly the shape the settlement left behind: the
-`PAID_STATE_UNKNOWN` predicate (`l.state = 'launched' AND l.result_outcome IS
-NULL`), `h.settling_ms IS NOT NULL AND h.settled_ms IS NULL`, and the addressed
-PR's identity from `payload_json`. Nothing about an observation's class, an
-error's text or a filename is read: a row is pending because its rows say so.
+`pendingUnknownSettlementsSql` (`src/dashboard/apps-store.ts`) is the pending
+SELECT over `review_attempt_handoffs h JOIN review_launches l ON l.attempt_id =
+h.attempt_id LEFT JOIN review_inflight i` (installation / lower-cased owner /
+lower-cased repo / `pr_number` from `json_extract(h.payload_json, …)`, AND
+`i.attempt_id = h.attempt_id`), added by `listPullRequestFailures` as the fourth
+statement of the failures section's batch when a settle window is supplied.
+Selection is exactly the shape the settlement left behind: the shared
+`pendingUnknownPredicate(h)` from `src/store/inflight-store.ts` (the same text as
+`PAID_STATE_UNKNOWN`), `h.settling_ms IS NOT NULL AND h.settled_ms IS NULL`, and
+the addressed PR's identity from `payload_json`. Nothing about an observation's
+class, an error's text or a filename is read: a row is pending because its rows
+say so.
 
-The predicated pair is byte-identical to the replayer's own refusal predicate, so
-the surface and the lane that settles the row cannot disagree about what "pending
-unknown" means.
+The predicate is one exported string, so the surface and the lane that settles
+the row cannot disagree about what "pending unknown" means.
 
 ### Scope is bound to the payload's original target
 
@@ -137,11 +139,12 @@ never paged away by the failures pager.
   capacity is stated as its own fact and a degraded window is labelled an
   estimate. Naming a settlement instant, or a "next sweep" that settles the row,
   would claim more than the selection proves.
-- **Two predicates, one meaning.** `PAID_STATE_UNKNOWN`
-  (`src/store/inflight-store.ts`) is exported as the named predicate; the
-  projection writes the same two conditions against its joined `l` alias. A
-  change to either is a change to what "pending unknown" means for both the
-  surface and the lost-reply lane.
+- **One predicate, one meaning.** `pendingUnknownPredicate(alias)`
+  (`src/store/inflight-store.ts`) is the only spelling of "launched with no
+  outcome"; `PAID_STATE_UNKNOWN` is it bound to `r`, `ACQUIRE_SQL`'s conflict
+  guard binds it to `review_inflight`, and `pendingUnknownSettlementsSql` binds
+  it to `h`. A change to it is a change to what "pending unknown" means for both
+  the surface and the lost-reply lane.
 - **Residual R-1.** The PR head's `reviewing` badge still reads `live` while a
   pending unknown settlement holds the slot, because an inflight row exists. The
   pending block is what explains the hold; the badge itself stays as-is.
