@@ -163,7 +163,12 @@ import { createSecretbox } from "./secretbox";
 import { readBotWriteTarget, targetStateOf, type TargetState } from "./apps-store";
 import type { WorkspaceRole } from "./workspace-store";
 import { builtinProbeCanRejectKey, customProbeCanRejectKey } from "./provider-verify";
-import { PROVIDER_CATALOG, PROVIDER_IDS_BUILTIN, PROVIDER_RUNTIME_IDS } from "../contracts/provider-catalog.generated";
+import {
+  PROVIDER_CATALOG,
+  PROVIDER_IDS_BUILTIN,
+  PROVIDER_RUNTIME_IDS,
+  runtimeProviderId,
+} from "../contracts/provider-catalog.generated";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../contracts/provider-models";
 
 /**
@@ -1494,7 +1499,10 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       const rows = await readKeyRows(PROVIDER_KEY_TABLE, appId);
       const byProvider = new Map<string, Map<string, string[]>>();
       for (const row of evidence.results) {
-        const provider = row.provider;
+        // Evidence stored under a retired product id groups with the omp
+        // provider id the runner now serves, so the model cache survives the
+        // builtin reduction without a row rewrite.
+        const provider = runtimeProviderId(row.provider);
         const perKey = byProvider.get(provider) ?? new Map<string, string[]>();
         perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
         byProvider.set(provider, perKey);
@@ -1502,7 +1510,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       const entries: VerifiedModels[] = [];
       for (const [provider, perKey] of byProvider) {
         const poolKeyIds = new Set(
-          rows.filter((row) => row.provider === provider).map((row) => row.key_id),
+          rows.filter((row) => runtimeProviderId(row.provider) === provider).map((row) => row.key_id),
         );
         if (poolKeyIds.size === 0) continue;
         let models: string[] | null = null;
@@ -1515,7 +1523,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
           models = models === null ? report : models.filter((model) => report.includes(model));
         }
         const fetchedAt = evidence.results
-          .filter((row) => row.provider === provider)
+          .filter((row) => runtimeProviderId(row.provider) === provider)
           .reduce((latest, row) => (row.fetched_at > latest ? row.fetched_at : latest), "");
         entries.push({ provider, models: models ?? [], fetched_at: fetchedAt });
       }

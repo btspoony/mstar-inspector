@@ -88,7 +88,7 @@ async function makeDeps(share?: { db: Awaited<ReturnType<typeof createSeededTest
     githubAppId: 424242,
   });
   deps.runnerConfigs.set(TEST_RUNNER_KEY, {
-    appCfg: { keys: { ark: ["sk-test"] }, modelChain: "ark/deepseek-v4-flash" },
+    appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4.1-flash" },
     modelOverrides: undefined,
     customProviders: undefined,
   });

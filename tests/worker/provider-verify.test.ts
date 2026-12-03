@@ -830,7 +830,7 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
 
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      { provider: "opencode", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
+      { provider: "opencode-zen", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
     ]);
   });
 
@@ -848,6 +848,22 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
       .query("SELECT provider, models_json FROM bot_provider_models WHERE bot_id = ?")
       .all(app.id) as Array<{ provider: string; models_json: string }>;
     expect(cacheRow).toEqual([{ provider: "opencode", models_json: JSON.stringify(["deepseek-v4.1-flash"]) }]);
+  });
+
+  test("evidence stored under a retired product id reads under its upstream id (gemini → google)", async () => {
+    const db = createMigratedTestD1();
+    const app = await seedApp(db, "legacy-evidence-app");
+    const store = configStore(db);
+    await store.saveVerifiedKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "gemini",
+      PLAIN_KEY,
+      ["gemini-3-pro"],
+    );
+    expect(await store.getVerifiedModels(app.id)).toEqual([
+      { provider: "google", models: ["gemini-3-pro"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
+    ]);
   });
 
   test("addProviderKey overwriting a verified row resets verified_* to NULL (verification belongs to the (provider, key) pair)", async () => {
@@ -931,7 +947,7 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5"]);
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "ark", PLAIN_KEY, ["doubao"]);
     const cached = await store.getVerifiedModels(app.id);
-    expect(cached.map((c) => c.provider)).toEqual(["ark", "mistral", "opencode"]);
+    expect(cached.map((c) => c.provider)).toEqual(["ark", "mistral", "opencode-zen"]);
   });
 
 

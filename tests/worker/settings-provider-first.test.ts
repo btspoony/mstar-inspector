@@ -317,7 +317,7 @@ describe("POST /dashboard/api/apps/:appId/keys/verify", () => {
     expect(keys).toEqual([expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) })]);
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      expect.objectContaining({ provider: "opencode", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
+      expect.objectContaining({ provider: "opencode-zen", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
     ]);
   });
 
@@ -405,8 +405,8 @@ describe("GET /dashboard/api/apps/:appId/models", () => {
     const body = (await res.json()) as { groups: Array<{ provider: string; source: string; selectors: string[] }> };
     expect(body.groups).toEqual([
       { provider: "ark", source: "verified", selectors: ["ark/doubao-seed-2-1-pro"] },
-      { provider: "copilot", source: "probe", selectors: [] },
-      { provider: "opencode", source: "verified", selectors: ["opencode/claude-sonnet-4-6"] },
+      { provider: "github-copilot", source: "probe", selectors: [] },
+      { provider: "opencode-zen", source: "verified", selectors: ["opencode-zen/claude-sonnet-4-6"] },
       { provider: "my-custom", source: "custom", selectors: ["my-custom/local-7b"] },
     ]);
     expect(JSON.stringify(body)).not.toContain(PLAIN_KEY);
@@ -666,7 +666,7 @@ describe("POST /dashboard/apps/:appId/settings — pinned add-key / add-custom-p
     expect(keys).toEqual([expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) })]);
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      expect.objectContaining({ provider: "opencode", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
+      expect.objectContaining({ provider: "opencode-zen", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
     ]);
   });
 

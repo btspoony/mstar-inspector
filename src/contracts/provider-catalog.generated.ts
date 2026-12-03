@@ -31,8 +31,11 @@
  * Runtime identity: a builtin whose omp provider id differs from its product
  * (storage) id states that id once, in the generator's builtin spec, and
  * `PROVIDER_RUNTIME_IDS` carries the resulting map into the runner boundary
- * (`runtimeProviderId` / `runtimeModelChain`). Stored ids never change: keys,
- * chains and `reviews.model` keep the product id.
+ * (`runtimeProviderId` / `runtimeModelChain`). `LEGACY_BUILTIN_RUNTIME_IDS`
+ * does the same for the product ids the sole-builtin tier retired, so a key
+ * row or chain stored before the reduction keeps resolving without a
+ * migration. Stored ids never change: keys, chains and `reviews.model` keep
+ * the product id.
  *
  * Display grouping (AD-547): `PROVIDER_IDS_COMMON` is a
  * DISPLAY-ONLY regroup of the settings picker (常用 providers first, the
@@ -15256,10 +15259,36 @@ export const PROVIDER_RUNTIME_IDS: Readonly<Record<string, string>> = Object.fre
   "opencode": "opencode-zen"
 });
 
-/** The omp provider id a stored builtin id resolves to. Own-property lookup:
- *  a plain index would answer "constructor". */
+/** Historical product (storage) ids the builtin tier retired → the omp provider
+ *  id the runner serves. A stored key row or chain under the left id keeps
+ *  working: only the runner boundary rewrites it (no D1 migration, no AAD
+ *  change). Ids with no runtime target (`ark`, `cursor`) are absent. */
+export const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze({
+  "anthropic": "anthropic",
+  "openai": "openai",
+  "gemini": "google",
+  "copilot": "github-copilot",
+  "azure-openai": "azure",
+  "groq": "groq",
+  "cerebras": "cerebras",
+  "xai": "xai",
+  "openrouter": "openrouter",
+  "kilo": "kilo",
+  "mistral": "mistral",
+  "zai": "zai",
+  "umans-ai-coding-plan": "umans",
+  "minimax": "minimax",
+  "cloudflare-ai-gateway": "cloudflare-ai-gateway",
+  "wafer.ai": "wafer-serverless"
+});
+
+/** The omp provider id a stored builtin/retired id resolves to. Checks the
+ *  current builtin map first, then the retired-builtin map; identity
+ *  otherwise. Own-property lookups: a plain index would answer "constructor". */
 export function runtimeProviderId(providerId: string): string {
-  return Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId) ? PROVIDER_RUNTIME_IDS[providerId]! : providerId;
+  if (Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId)) return PROVIDER_RUNTIME_IDS[providerId]!;
+  if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId)) return LEGACY_BUILTIN_RUNTIME_IDS[providerId]!;
+  return providerId;
 }
 
 /** Display-only grouping of the settings picker (AD-547): the 常用

@@ -9,11 +9,13 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 318 of 334 catalog providers, 8620 model entries. The omitted
- * 16 providers carry no models.dev model row at all (their
- * vocabulary comes from the vendored omp provider snapshot, or the row is
- * local-only metadata), so the table states no number for them instead of
- * inventing one:
+ * Coverage: 318 of 334 catalog providers, 8620 model entries.
+ * A row is registered only when its vocabulary overlaps the models.dev key's
+ * limits; the omitted 16 providers state no number here because either
+ * their id dialect does not match the directory's model ids (an omp-owned row
+ * whose vocabulary comes from the vendored omp snapshot), or the row is
+ * catalog-only/local-only metadata. The table states no number it does not
+ * have instead of inventing one:
  *   openrouter, google, umans, qwen-portal, firepass, cline-pass, helmcode, qianfan, wafer-serverless, coreweave, cloudflare-ai-gateway, yolo-auto, typesafe, liquid, ollama-cloud, azure
  *
  * Static data, zero imports, zero network: the Worker, the dashboard and the

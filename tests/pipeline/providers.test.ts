@@ -10,6 +10,7 @@ import {
   providerEnvName,
 } from "../../src/pipeline/provider-catalog";
 import {
+  LEGACY_BUILTIN_RUNTIME_IDS,
   LEGACY_PROVIDER_IDS,
   PROVIDER_IDS_BUILTIN,
   PROVIDER_IDS_COMMON,
@@ -19,7 +20,11 @@ import {
 import { MODEL_LIMITS, MODEL_LIMITS_SNAPSHOT } from "../../src/contracts/provider-model-limits.generated";
 import { CUSTOM_PROVIDER_API_IDS, CUSTOM_PROVIDER_ID_PATTERN } from "../../src/dashboard/app-config-store";
 import { PROVIDER_VERIFY_ENDPOINTS } from "../../src/dashboard/provider-verify";
-import { assertBuiltinRuntimeIds, buildCatalog } from "../../scripts/generate-provider-catalog";
+import {
+  assertBuiltinRuntimeIds,
+  assertLegacyRuntimeTargets,
+  buildCatalog,
+} from "../../scripts/generate-provider-catalog";
 
 const REPO_ROOT = join(import.meta.dir, "../..");
 const OMP_SNAPSHOT = JSON.parse(
@@ -107,6 +112,31 @@ describe("builtin runtime identity (product id → omp provider id)", () => {
     expect(runtimeProviderId("anthropic")).toBe("anthropic");
     expect(runtimeProviderId("constructor")).toBe("constructor");
     expect(Object.isFrozen(PROVIDER_RUNTIME_IDS)).toBe(true);
+  });
+
+  test("retired product ids resolve to the upstream runtime id they name", () => {
+    expect(LEGACY_BUILTIN_RUNTIME_IDS).toMatchObject({
+      gemini: "google",
+      copilot: "github-copilot",
+      "azure-openai": "azure",
+      "umans-ai-coding-plan": "umans",
+      "wafer.ai": "wafer-serverless",
+      anthropic: "anthropic",
+    });
+    expect(LEGACY_BUILTIN_RUNTIME_IDS).not.toHaveProperty("ark");
+    expect(LEGACY_BUILTIN_RUNTIME_IDS).not.toHaveProperty("cursor");
+    for (const [legacyId, target] of Object.entries(LEGACY_BUILTIN_RUNTIME_IDS)) {
+      expect(PROVIDER_CATALOG[target], legacyId).toBeDefined();
+      expect(OMP_SNAPSHOT.ompProviderIds, legacyId).toContain(target);
+    }
+    expect(() => assertLegacyRuntimeTargets(OMP_SNAPSHOT, PROVIDER_CATALOG)).not.toThrow();
+    const retired = { ...OMP_SNAPSHOT, ompProviderIds: OMP_SNAPSHOT.ompProviderIds.filter((id) => id !== "google") };
+    expect(() => assertLegacyRuntimeTargets(retired, PROVIDER_CATALOG)).toThrow(
+      /legacy builtin "gemini" maps to omp provider "google"/,
+    );
+    expect(runtimeProviderId("gemini")).toBe("google");
+    expect(runtimeProviderId("wafer.ai")).toBe("wafer-serverless");
+    expect(runtimeProviderId("ark")).toBe("ark");
   });
 
   test("the generation gate fails red when the runtime id is retired upstream or the product id revives", () => {
@@ -412,6 +442,36 @@ describe("generator breadth-collision guard (audit DEBT-46-05)", () => {
     expect(entry.tier).toBe("template");
     expect(entry.label).toBe("Constructor Impersonator");
     expect(audit.breadthCount).toBe(BREADTH_KEYS.length + 1);
+  });
+
+  test("a catalog-only record keeps its row even when the native base URL carries a placeholder", () => {
+    const omp = {
+      source: OMP_SNAPSHOT.source,
+      ompProviderIds: ["opencode-zen", "sample-catalog-only"],
+      excluded: { alias: {}, nonModel: [], oauthOrDeviceCode: [], notMaterializable: {} },
+      providers: [
+        ...OMP_SNAPSHOT.providers.filter((record) => (record.sourceProviderId ?? record.id) === "opencode-zen"),
+        {
+          id: "sample-catalog-only",
+          label: "Sample Catalog Only",
+          env: "SAMPLE_KEY",
+          baseUrl: "https://sample.example.com/{resource}",
+          api: "sample-native-protocol",
+          models: ["m1"],
+          catalogOnly: true,
+        },
+      ],
+    };
+    const { catalog } = buildCatalog(
+      { ...snapshot, opencode: snapshot["opencode"]! },
+      omp,
+    );
+    expect(catalog["sample-catalog-only"]).toMatchObject({
+      tier: "template",
+      catalogOnly: true,
+      baseUrl: "https://sample.example.com/{resource}",
+      api: "sample-native-protocol",
+    });
   });
 
   test("a seeded models.dev key naming the builtin's runtime id never becomes a template row", () => {

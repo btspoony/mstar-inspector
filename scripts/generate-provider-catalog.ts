@@ -156,6 +156,32 @@ const RUNTIME_IDS: Record<string, string> = Object.fromEntries(
   ]),
 );
 
+/**
+ * Historical product (storage) ids the builtin tier retired → the omp provider
+ * id the runner serves. A key row or chain stored under the left id keeps
+ * working: only the runner boundary rewrites it (no D1 migration, no AAD
+ * change). `ark` and `cursor` have no runtime target — `ark` points at the
+ * volcengine template, cursor was removed — so they are absent by design.
+ */
+const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze({
+  anthropic: "anthropic",
+  openai: "openai",
+  gemini: "google",
+  copilot: "github-copilot",
+  "azure-openai": "azure",
+  groq: "groq",
+  cerebras: "cerebras",
+  xai: "xai",
+  openrouter: "openrouter",
+  kilo: "kilo",
+  mistral: "mistral",
+  zai: "zai",
+  "umans-ai-coding-plan": "umans",
+  minimax: "minimax",
+  "cloudflare-ai-gateway": "cloudflare-ai-gateway",
+  "wafer.ai": "wafer-serverless",
+});
+
 const TEMPLATES: Record<string, { label: string; baseUrl: string; api: string; models: string[]; doc: string }> = {
   "workers-ai": {
     label: "Cloudflare Workers AI",
@@ -224,6 +250,26 @@ export function assertBuiltinRuntimeIds(omp: OmpSnapshot): void {
     if (omp.ompProviderIds.includes(spec.id)) {
       throw new Error(
         `builtin product id ${JSON.stringify(spec.id)} is also an omp provider id in omp ${version} — the runtime mapping would be ambiguous; re-point the builtin spec`,
+      );
+    }
+  }
+}
+
+/**
+ * Generation-time guard: every legacy product id maps to an omp provider the
+ * installed snapshot serves AND a catalog row this run emitted. A retired
+ * bridge fails the refresh instead of shipping a dead alias.
+ */
+export function assertLegacyRuntimeTargets(omp: OmpSnapshot, catalog: Record<string, unknown>): void {
+  for (const [legacyId, target] of Object.entries(LEGACY_BUILTIN_RUNTIME_IDS)) {
+    if (!omp.ompProviderIds.includes(target)) {
+      throw new Error(
+        `legacy builtin ${JSON.stringify(legacyId)} maps to omp provider ${JSON.stringify(target)}, which omp ${omp.source.version} does not serve`,
+      );
+    }
+    if (!Object.hasOwn(catalog, target)) {
+      throw new Error(
+        `legacy builtin ${JSON.stringify(legacyId)} maps to ${JSON.stringify(target)}, which this catalog does not carry`,
       );
     }
   }
@@ -437,12 +483,14 @@ export function buildCatalog(
         if (record.catalogOnly !== true && !MATERIALIZABLE_APIS.includes(record.api)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: `protocol ${record.api}` } };
         }
-        const placeholders = [...(record.baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
-        if (placeholders.some((name) => !Object.hasOwn(ALLOWED_URL_PLACEHOLDERS, name))) {
-          return {
-            record,
-            skip: { kind: "notMaterializable" as const, detail: `url placeholder ${placeholders.join(", ")}` },
-          };
+        if (record.catalogOnly !== true) {
+          const placeholders = [...(record.baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
+          if (placeholders.some((name) => !Object.hasOwn(ALLOWED_URL_PLACEHOLDERS, name))) {
+            return {
+              record,
+              skip: { kind: "notMaterializable" as const, detail: `url placeholder ${placeholders.join(", ")}` },
+            };
+          }
         }
         return { record, skip: null };
       });
@@ -556,6 +604,7 @@ async function main(): Promise<void> {
   const omp = JSON.parse(await readFile(OMP_SNAPSHOT_PATH, "utf8")) as OmpSnapshot;
   assertBuiltinRuntimeIds(omp);
   const { catalog, audit, sources, legacy } = buildCatalog(snapshot, omp);
+  assertLegacyRuntimeTargets(omp, catalog);
   const { limits, skipped } = buildModelLimits(catalog, sources, snapshot);
 
   const catalogLiteral = JSON.stringify(catalog, null, 2);
@@ -563,6 +612,7 @@ async function main(): Promise<void> {
   const limitsLiteral = JSON.stringify(limits, null, 2);
   const builtinIdsLiteral = JSON.stringify(BUILTIN_ORDER.map((spec) => spec.id), null, 2);
   const runtimeIdsLiteral = JSON.stringify(RUNTIME_IDS, null, 2);
+  const legacyBuiltinLiteral = JSON.stringify(LEGACY_BUILTIN_RUNTIME_IDS, null, 2);
   const commonIdsLiteral = JSON.stringify(COMMON_PROVIDER_IDS, null, 2);
   const wrapList = (items: string[]): string => (items.length === 0 ? "(none)" : items.join(", "));
   const overrides = omp.source.overrides ?? [];
@@ -650,8 +700,11 @@ ${overrides
  * Runtime identity: a builtin whose omp provider id differs from its product
  * (storage) id states that id once, in the generator's builtin spec, and
  * \`PROVIDER_RUNTIME_IDS\` carries the resulting map into the runner boundary
- * (\`runtimeProviderId\` / \`runtimeModelChain\`). Stored ids never change: keys,
- * chains and \`reviews.model\` keep the product id.
+ * (\`runtimeProviderId\` / \`runtimeModelChain\`). \`LEGACY_BUILTIN_RUNTIME_IDS\`
+ * does the same for the product ids the sole-builtin tier retired, so a key
+ * row or chain stored before the reduction keeps resolving without a
+ * migration. Stored ids never change: keys, chains and \`reviews.model\` keep
+ * the product id.
  *
  * Display grouping (AD-547): \`PROVIDER_IDS_COMMON\` is a
  * DISPLAY-ONLY regroup of the settings picker (常用 providers first, the
@@ -708,10 +761,19 @@ export const PROVIDER_IDS_BUILTIN: readonly string[] = Object.freeze(${builtinId
  *  (\`runtimeProviderId\` / \`runtimeModelChain\`) applies this map. */
 export const PROVIDER_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze(${runtimeIdsLiteral});
 
-/** The omp provider id a stored builtin id resolves to. Own-property lookup:
- *  a plain index would answer "constructor". */
+/** Historical product (storage) ids the builtin tier retired → the omp provider
+ *  id the runner serves. A stored key row or chain under the left id keeps
+ *  working: only the runner boundary rewrites it (no D1 migration, no AAD
+ *  change). Ids with no runtime target (\`ark\`, \`cursor\`) are absent. */
+export const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze(${legacyBuiltinLiteral});
+
+/** The omp provider id a stored builtin/retired id resolves to. Checks the
+ *  current builtin map first, then the retired-builtin map; identity
+ *  otherwise. Own-property lookups: a plain index would answer "constructor". */
 export function runtimeProviderId(providerId: string): string {
-  return Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId) ? PROVIDER_RUNTIME_IDS[providerId]! : providerId;
+  if (Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId)) return PROVIDER_RUNTIME_IDS[providerId]!;
+  if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId)) return LEGACY_BUILTIN_RUNTIME_IDS[providerId]!;
+  return providerId;
 }
 
 /** Display-only grouping of the settings picker (AD-547): the 常用
@@ -759,11 +821,13 @@ export const TEMPLATE_PROVIDERS: Record<string, ProviderCatalogEntry> = Object.f
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: ${Object.keys(limits).length} of ${Object.keys(catalog).length} catalog providers, ${modelCount} model entries. The omitted
- * ${skipped.length} providers carry no models.dev model row at all (their
- * vocabulary comes from the vendored omp provider snapshot, or the row is
- * local-only metadata), so the table states no number for them instead of
- * inventing one:
+ * Coverage: ${Object.keys(limits).length} of ${Object.keys(catalog).length} catalog providers, ${modelCount} model entries.
+ * A row is registered only when its vocabulary overlaps the models.dev key's
+ * limits; the omitted ${skipped.length} providers state no number here because either
+ * their id dialect does not match the directory's model ids (an omp-owned row
+ * whose vocabulary comes from the vendored omp snapshot), or the row is
+ * catalog-only/local-only metadata. The table states no number it does not
+ * have instead of inventing one:
  *   ${wrapList(skipped)}
  *
  * Static data, zero imports, zero network: the Worker, the dashboard and the
@@ -790,7 +854,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
   console.log(
     `wrote ${OUT_LIMITS_PATH} (${limitsModuleSource.length} bytes): ` +
       `${Object.keys(limits).length}/${Object.keys(catalog).length} catalog providers, ${modelCount} model entries, ` +
-      `${skipped.length} providers without a models.dev model row`,
+      `${skipped.length} providers without an overlapping models.dev size row`,
   );
 }
 

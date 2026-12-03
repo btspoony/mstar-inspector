@@ -100,12 +100,12 @@ export function seedOtherApp(db: TestD1): void {
  * per-App credential resolution needs a real active row on every message
  * (appRef is required, the env-App branch is retired).
  * AL-24-5: the App is also given its AI-config health
- * baseline — a model chain (`ark/deepseek-v4-flash`, the in-image
- * base provider) + the `ark` BYOK key carried in the provider's credential
- * payload pool the chain's provider reads — so a zero-extra-env
- * message passes the fail-closed gate and every success-path test sees the
- * ark pool + OMP_REVIEW_MODEL from the App config (no Worker-env
- * OMP_MODEL_KEY / OMP_REVIEW_MODEL exists).
+ * baseline — a model chain (`opencode/deepseek-v4.1-flash`, the sole
+ * runner-consumable builtin) + its `opencode` BYOK key carried in the
+ * provider's credential payload pool the chain's provider reads — so a
+ * zero-extra-env message passes the fail-closed gate and every success-path
+ * test sees the opencode pool + OMP_REVIEW_MODEL from the App config (no
+ * Worker-env OMP_MODEL_KEY / OMP_REVIEW_MODEL exists).
  */
 export async function createSeededTestD1(): Promise<TestD1> {
   const db = createMigratedTestD1();
@@ -198,21 +198,21 @@ export function preclaimedDb(db: TestD1): D1Like {
 
 /**
  * Seed one App's per-App AI config through the REAL store (composite-PK AAD
- * path): model chain + provider keys. Default = the ark base chain with
- * the `ark` BYOK key; `extraKeys` adds per-App keys for chains that need
+ * path): model chain + provider keys. Default = the opencode chain with its
+ * `opencode` BYOK key; `extraKeys` adds per-App keys for chains that need
  * more providers.
  */
 export async function seedAppConfig(
   db: TestD1,
   appId: string,
-  modelChain = "ark/deepseek-v4-flash",
+  modelChain = "opencode/deepseek-v4.1-flash",
   extraKeys: Record<string, string> = {},
 ): Promise<void> {
   const store = createAppConfigStore(db, TEST_KEY);
   // F12: bot-configuration writes carry the owning workspace's authority.
   const authority = { botId: appId, workspaceId: "default", role: "owner" as const };
   await store.setModelChain(authority, appId, modelChain);
-  await store.addProviderKey(authority, appId, "ark", "ark-key");
+  await store.addProviderKey(authority, appId, "opencode", "opencode-key");
   for (const [provider, key] of Object.entries(extraKeys)) {
     await store.addProviderKey(authority, appId, provider, key);
   }

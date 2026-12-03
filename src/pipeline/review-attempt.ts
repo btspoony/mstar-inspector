@@ -14,7 +14,7 @@ import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
 import { encodeCredentialPayload, type CredentialPools } from "../../packages/shared/src/credential-payload";
-import { providerEnvName, PROVIDER_RUNTIME_IDS, runtimeProviderId } from "./provider-catalog";
+import { LEGACY_BUILTIN_RUNTIME_IDS, providerEnvName, runtimeProviderId } from "./provider-catalog";
 import { redactDocument, redactExactSecrets, redactSecrets } from "./redact";
 import { EXEC_TIMEOUT_GIT_MS, POST_RUNNER_READ_TIMEOUT_MS, type RunnerBudgetAnchor } from "../review-budget";
 import type { FailureStage } from "../store/failure-store";
@@ -1526,9 +1526,10 @@ export function runtimeModelChain(chain: string): string {
     .split(",")
     .map((segment) => {
       const provider = segment.trim().split("/")[0] ?? "";
-      if (!Object.hasOwn(PROVIDER_RUNTIME_IDS, provider)) return segment;
+      const runtime = runtimeProviderId(provider);
+      if (runtime === provider) return segment;
       const at = segment.indexOf(provider);
-      return segment.slice(0, at) + PROVIDER_RUNTIME_IDS[provider]! + segment.slice(at + provider.length);
+      return segment.slice(0, at) + runtime + segment.slice(at + provider.length);
     })
     .join(",");
 }
@@ -1586,7 +1587,9 @@ function buildRunnerCredentials(
     return keys.length;
   };
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
-    if (providerEnvName(provider) === undefined) {
+    // Admitted: a current builtin or a product id the builtin tier retired.
+    // Anything else is an arbitrary id and stays out of the builtin pools.
+    if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
       if (emit) {
         log.warn(
           { ...fields, provider },
@@ -1598,7 +1601,9 @@ function buildRunnerCredentials(
     appKeys += addPool(runtimeProviderId(provider), keys, "app");
   }
   for (const decl of customProviders ?? []) {
-    if (addPool(runtimeProviderId(decl.provider_id), decl.api_keys, "custom") === 0 && emit) {
+    // A declaration's pool stays under its own id: its models.yml provider is
+    // that id, and rewriting it would smuggle a custom id into a builtin pool.
+    if (addPool(decl.provider_id, decl.api_keys, "custom") === 0 && emit) {
       log.warn(
         { ...fields, provider: decl.provider_id, key_source: "custom" },
         "custom provider key pool is empty — no keys transported",

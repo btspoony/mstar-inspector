@@ -526,9 +526,9 @@ describe("createReviewConsumer", () => {
       env: {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
         PI_CODING_AGENT_DIR: "/opt/omp-agent",
-        OMP_REVIEW_MODEL: "ark/deepseek-v4-flash",
+        OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash",
       },
-      stdin: encodeCredentialPayload({ ark: ["ark-key"] }),
+      stdin: encodeCredentialPayload({ "opencode-zen": ["opencode-key"] }),
       deadlineEpochMs: expect.any(Number),
     });
     expect(runnerExecDeadline()).toBe(runnerInput.outerDeadlineEpochMs as number);
@@ -584,7 +584,7 @@ describe("createReviewConsumer", () => {
     expect(row.head_sha).toBe(SHA);
     expect(row.verdict).toBe("needs fixes");
     expect(row.bot_id).toBe(TEST_APP_ID);
-    expect(row.model).toBe("ark/deepseek-v4-flash");
+    expect(row.model).toBe("opencode/deepseek-v4.1-flash");
     expect(row.provider).toBeNull();
     const findings = db.raw.query("SELECT COUNT(*) AS n FROM findings").get() as { n: number };
     expect(findings.n).toBe(1);
@@ -1119,7 +1119,7 @@ describe("createReviewConsumer", () => {
 
   test("runner exitCode !== 0 → failure row (stage=runner) + rethrow, destroy, no post/insert (AL-6)", async () => {
     h.sandbox.runnerExitCode = 1;
-    h.sandbox.runnerStderr = "review: session failed: boom\nprovider echo: ark-key\n";
+    h.sandbox.runnerStderr = "review: session failed: boom\nprovider echo: opencode-key\n";
     const db = await createSeededTestD1();
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
@@ -1129,7 +1129,7 @@ describe("createReviewConsumer", () => {
     );
     expect(message).toContain("runner failed");
     expect(message).toContain("boom");
-    expect(message).not.toContain("ark-key");
+    expect(message).not.toContain("opencode-key");
     expect(message).toContain(REDACTED);
     expect(h.commenterCalls.filter((c) => c.op === "post-prepared")).toHaveLength(0);
     expect(reviewCount(db)).toBe(0);
@@ -2841,7 +2841,7 @@ describe("createReviewConsumer", () => {
   test("BB-1: the App's modelChain is forwarded verbatim into the runner exec env (per-App only, AL-24-5)", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
-    await seedAppConfig(db, TEST_APP_ID, "ark/deepseek-v4-flash,openrouter/anthropic/claude-sonnet-4", {
+    await seedAppConfig(db, TEST_APP_ID, "opencode/deepseek-v4.1-flash,openrouter/anthropic/claude-sonnet-4", {
       openrouter: sk("or-app"),
     });
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
@@ -2855,19 +2855,19 @@ describe("createReviewConsumer", () => {
       env: {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
         PI_CODING_AGENT_DIR: "/opt/omp-agent",
-        OMP_REVIEW_MODEL: "ark/deepseek-v4-flash,openrouter/anthropic/claude-sonnet-4",
+        OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash,openrouter/anthropic/claude-sonnet-4",
       },
       deadlineEpochMs: expect.any(Number),
     });
     expect(JSON.parse(stdin!)).toEqual({
       version: 1,
-      pools: { ark: ["ark-key"], openrouter: [sk("or-app")] },
+      pools: { "opencode-zen": ["opencode-key"], openrouter: [sk("or-app")] },
     });
     const versionRow = db.raw.query("SELECT model, provider FROM reviews").get() as {
       model: string | null;
       provider: string | null;
     };
-    expect(versionRow.model).toBe("ark/deepseek-v4-flash");
+    expect(versionRow.model).toBe("opencode/deepseek-v4.1-flash");
     expect(versionRow.provider).toBeNull();
   });
 
@@ -3064,9 +3064,9 @@ describe("createReviewConsumer", () => {
   // The split pair: the bot row and the default-workspace mapping the
   // same-id invariant of this release requires beside the App row.
   syncSplitPair(db);
-    const preChain = "ark/deepseek-v4-flash";
+    const preChain = "opencode/deepseek-v4.1-flash";
     const preOverrides = {
-      "mstar-review-seat": "ark/deepseek-v4-flash:high",
+      "mstar-review-seat": "opencode/deepseek-v4.1-flash:high",
       "code-reviewer": "openai/gpt-5:thinking, anthropic/claude-x",
     };
     db.raw
@@ -3079,7 +3079,7 @@ describe("createReviewConsumer", () => {
       .prepare(`INSERT INTO app_model_roles (app_id, role, selector) VALUES (?, 'code-reviewer', ?)`)
       .run(appId, preOverrides["code-reviewer"]);
     for (const [provider, key] of [
-      ["ark", "ark-key"],
+      ["opencode", "opencode-key"],
       ["openai", sk("legacy-openai")],
       ["anthropic", sk("legacy-anthropic")],
     ] as const) {
@@ -3100,7 +3100,7 @@ describe("createReviewConsumer", () => {
       appId,
       keys: {
         anthropic: [sk("legacy-anthropic")],
-        ark: ["ark-key"],
+        opencode: ["opencode-key"],
         openai: [sk("legacy-openai")],
       },
       modelChain: preChain,
@@ -3109,8 +3109,11 @@ describe("createReviewConsumer", () => {
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
     await consumer(h.makeBatch(makePayload({ botRef: { appId, botId: appId }, targetId: migratedTarget.id })));
     const input = JSON.parse(h.sandbox.writtenInputJson!);
-    expect(input.modelOverrides).toEqual(preOverrides);
-    expect(runnerExecEnv().OMP_REVIEW_MODEL).toBe(preChain);
+    expect(input.modelOverrides).toEqual({
+      ...preOverrides,
+      "mstar-review-seat": "opencode-zen/deepseek-v4.1-flash:high",
+    });
+    expect(runnerExecEnv().OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
   });
 
   test("BB-2: the App's stored keys are forwarded as their provider pool env; blank rows never inject (per-App BYOK)", async () => {
@@ -3134,7 +3137,7 @@ describe("createReviewConsumer", () => {
 
     const runnerEnv = runnerExecEnv();
     expect(runnerCredentialPools()).toMatchObject({
-      ark: ["ark-key"],
+      "opencode-zen": ["opencode-key"],
       anthropic: [sk("ant-test")],
       openrouter: [sk("or-test")],
       openai: [sk("openai-x")],
@@ -3162,8 +3165,8 @@ describe("createReviewConsumer", () => {
       OMP_REVIEW_MODEL: "openai/gpt-app",
     });
     expect(runnerCredentialPools()).toEqual({
-      ark: ["ark-key"],
-      gemini: [["gem", "test"].join("-")],
+      "opencode-zen": ["opencode-key"],
+      google: [["gem", "test"].join("-")],
       openai: [sk("openai-x")],
     });
     expect(Object.values(runnerEnv)).not.toContain("must-not-leak");

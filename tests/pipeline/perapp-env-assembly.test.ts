@@ -777,6 +777,43 @@ describe("builtin runtime identity at the runner boundary", () => {
     expect(runtimeModelChain("opencode/opencode-model")).toBe("opencode-zen/opencode-model");
   });
 
+  test("a stored demoted builtin key/chain resolves to its upstream runtime id (gemini → google)", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    const authority = { botId: appX.id, workspaceId: "default", role: "owner" as const };
+    await store.addProviderKey(authority, appX.id, "gemini", sk("legacy-gemini"));
+    await store.setModelChain(authority, appX.id, "gemini/gemini-3-pro");
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
+
+    expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL).toBe("google/gemini-3-pro");
+    expect(runnerPools()[0]!.google).toEqual([sk("legacy-gemini")]);
+    const rows = db.raw.query("SELECT model FROM reviews").all() as Array<{ model: string | null }>;
+    expect(rows).toEqual([{ model: "gemini/gemini-3-pro" }]);
+  });
+
+  test("a stored ark key/chain fails with the actionable retirement message and zero runner work", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    const authority = { botId: appX.id, workspaceId: "default", role: "owner" as const };
+    await store.addProviderKey(authority, appX.id, "ark", sk("legacy-ark"));
+    await store.setModelChain(authority, appX.id, "ark/deepseek-v4-flash");
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await expect(
+      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
+    ).rejects.toThrow(/the ark provider was retired — configure the `volcengine` catalog template/);
+    expect(sandboxCalls).toHaveLength(0);
+    expect(runnerInputs()).toHaveLength(0);
+    expect(runnerPools()).toHaveLength(0);
+    expect(appCalls).toHaveLength(0);
+  });
+
   test("an opencode App reaches the runner as opencode-zen (env chain + credential pool) while reviews.model keeps the stored head", async () => {
     reset();
     const db = createMigratedTestD1();
