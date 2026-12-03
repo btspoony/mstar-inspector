@@ -24,6 +24,20 @@ const boot: SpaBoot = {
   ],
 };
 
+const CARD = {
+  id: "app-1",
+  github_app_id: 101,
+  name: "Demo App",
+  slug: "demo-app",
+  avatar_url: null,
+  description: null,
+  owner_workspace_name: "Acme",
+  owned: true,
+  is_platform: false,
+  installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+  pending_installations: [],
+} as const;
+
 async function readUnder(pathname: string): Promise<{ url: string; apps: string[] }> {
   const calls: string[] = [];
   const realFetch = globalThis.fetch;
@@ -37,6 +51,7 @@ async function readUnder(pathname: string): Promise<{ url: string; apps: string[
         month_plan_rp: null,
         default_app: null,
         apps: [{ github_app_id: 1, github_slug: `${workspace}-app` }],
+        available_apps: [CARD],
       }),
       { status: 200 },
     );
@@ -57,8 +72,10 @@ describe("AppsPage list face — split payload leaves list links on the numeric 
       month_plan_rp: null,
       default_app: null,
       apps: [{ github_app_id: 1001, github_slug: "acme-app" }],
+      available_apps: [CARD],
     });
     expect(payload?.apps[0]?.github_app_id).toBe(1001);
+    expect(payload?.available_apps[0]?.id).toBe("app-1");
   });
 });
 
@@ -117,15 +134,30 @@ const proMemberBoot: SpaBoot = {
   memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "member", plan: "Pro", planId: "pro" }],
 };
 
-/** The real page's create gate: the reason copy it renders and the trigger's own state. */
-async function readCreateGate(
-  shown: SpaBoot,
-): Promise<{ text: string; disabled: boolean; label: string; loaded: boolean }> {
+/**
+ * The real page's creation entry, as the lower section renders it: the manifest
+ * form when the caller may create, the Upgrade notice when the plan blocks it,
+ * the reason copy when the role or the addressed workspace does.
+ */
+async function readCreationEntry(shown: SpaBoot): Promise<{
+  text: string;
+  form: boolean;
+  upgrade: boolean;
+  reason: boolean;
+  installAction: boolean;
+  loaded: boolean;
+}> {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async () =>
     new Response(
-      JSON.stringify({ viewer: { login: "octocat", role: "admin" }, month_plan_rp: null, default_app: null, apps: [] }),
+      JSON.stringify({
+        viewer: { login: "octocat", role: "admin" },
+        month_plan_rp: null,
+        default_app: null,
+        apps: [],
+        available_apps: [CARD],
+      }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     )) as unknown as typeof fetch;
   const container = win.document.createElement("div");
@@ -134,12 +166,13 @@ async function readCreateGate(
   try {
     await act(async () => root.render(createElement(AppsPage, { boot: shown })));
     await act(async () => {});
-    const trigger = win.document.querySelector('[data-slot="create-app-chooser"] button');
     const text = win.document.body.textContent ?? "";
     return {
       text,
-      disabled: trigger?.hasAttribute("disabled") ?? false,
-      label: trigger?.textContent ?? "",
+      form: win.document.querySelector('form[action="/dashboard/acme/manifest/start"]') !== null,
+      upgrade: win.document.querySelector('[data-slot="upgrade-notice"]') !== null,
+      reason: win.document.querySelector('[data-slot="create-unavailable"]') !== null,
+      installAction: win.document.querySelector('[data-slot="app-card-continue"]') !== null,
       loaded: !text.includes(t("en", "common.loadFailed")),
     };
   } finally {
@@ -162,7 +195,7 @@ describe("effective membership resolution", () => {
 });
 
 describe("role-only management eligibility", () => {
-  test("a Free manager may still create Review Bots and browse shared Apps", () => {
+  test("a Free manager may still create Review Bots and install Apps", () => {
     expect(canManageWorkspaceFor(freeManagerBoot, "acme")).toBe(true);
     // App creation itself stays plan-blocked.
     expect(appCreateBlockFor(freeManagerBoot, "acme")).toBe("plan");
@@ -206,22 +239,37 @@ describe("AppsPage create eligibility — plan arm", () => {
     expect(appCreateBlockFor({ ...freeManagerBoot, workspaceRequired: true }, "acme")).toBe("plan");
   });
 
-  test("a Free manager's page states the plan rule and still offers shared browsing", async () => {
-    const gate = await readCreateGate(freeManagerBoot);
-    expect(gate.loaded).toBe(true);
-    expect(gate.text).toContain(t("en", "apps.createUnavailable.plan"));
-    expect(gate.text).not.toContain(t("en", "apps.createUnavailable.role"));
-    // The trigger is the browse entry point, not App creation: it stays live.
-    expect(gate.disabled).toBe(false);
-    expect(gate.label).toBe(t("en", "apps.installed.browseShared"));
+  test("a Free manager's page offers the upgrade route and still lets them install", async () => {
+    const entry = await readCreationEntry(freeManagerBoot);
+    expect(entry.loaded).toBe(true);
+    expect(entry.form).toBe(false);
+    expect(entry.upgrade).toBe(true);
+    // The plan rule, and the one real way out of it.
+    expect(entry.text).toContain(t("en", "apps.createUnavailable.plan"));
+    expect(entry.text).toContain(t("en", "apps.createdUpgradeTitle"));
+    expect(entry.text).toContain("platform operator");
+    expect(entry.text).not.toContain(t("en", "apps.createUnavailable.role"));
+    // A Free manager still installs: the plan gates creation, not installation.
+    expect(entry.installAction).toBe(true);
   });
 
   test("a member on a Pro workspace's page shows the role reason", async () => {
-    const gate = await readCreateGate(proMemberBoot);
-    expect(gate.loaded).toBe(true);
-    expect(gate.text).toContain(t("en", "apps.createUnavailable.role"));
-    expect(gate.text).not.toContain(t("en", "apps.createUnavailable.plan"));
-    expect(gate.disabled).toBe(true);
+    const entry = await readCreationEntry(proMemberBoot);
+    expect(entry.loaded).toBe(true);
+    expect(entry.form).toBe(false);
+    expect(entry.upgrade).toBe(false);
+    expect(entry.reason).toBe(true);
+    expect(entry.text).toContain(t("en", "apps.createUnavailable.role"));
+    // Read-only discovery: no install action either.
+    expect(entry.installAction).toBe(false);
+  });
+
+  test("an unresolved addressed workspace states the workspace reason", async () => {
+    const entry = await readCreationEntry({ ...boot, workspaceRequired: true, memberships: [] });
+    expect(entry.form).toBe(false);
+    expect(entry.upgrade).toBe(false);
+    expect(entry.reason).toBe(true);
+    expect(entry.text).toContain(t("en", "apps.createUnavailable.workspace"));
   });
 
   test("a Free manager still reaches Create Bot on the Bots page", async () => {
@@ -277,26 +325,23 @@ describe("AppsPage create eligibility — plan arm", () => {
   });
 });
 
-describe("AppsPage create dialog", () => {
-  // F9: the chooser's ONE source is `shared_apps` — scope-filtered GitHub Apps,
-  // never a same-id bot row.
-  const SHARED = {
-    id: "app-platform",
-    github_slug: "platform-app",
-    name: "Platform App",
-    github_description: "Platform review app",
-    owner_workspace_id: "ws-platform",
-    owner_workspace_name: "Platform",
-    capability: "Platform bot: anthropic/claude",
-    target_count: 0,
-  };
-
+describe("AppsPage creation entry", () => {
   type Sent = { url: string; method: string; body: string };
 
-  async function mountPage(pathname: string, sharedBots: unknown, shown: SpaBoot = boot) {
-    const { win, cleanup } = installDom(`http://localhost${pathname}`);
+  async function mountPage(show: SpaBoot = boot, owned = 0) {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
     const sent: Sent[] = [];
     const realFetch = globalThis.fetch;
+    const rows = Array.from({ length: owned }, (_, index) => ({
+      github_app_id: 1001 + index,
+      github_slug: `acme-app-${index}`,
+      github_name: null,
+      github_avatar_url: null,
+      status: "active",
+      review_enabled: 1,
+      created_by: "octocat",
+      health: { latest: null, rejected24h: 0 },
+    }));
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
@@ -307,19 +352,8 @@ describe("AppsPage create dialog", () => {
           viewer: { login: "octocat", role: "admin" },
           month_plan_rp: null,
           default_app: null,
-          apps: [
-            {
-              github_app_id: 1001,
-              github_slug: "acme-app",
-              github_name: null,
-              github_avatar_url: null,
-              status: "active",
-              review_enabled: 1,
-              created_by: "octocat",
-              health: { latest: null, rejected24h: 0 },
-            },
-          ],
-          shared_apps: sharedBots,
+          apps: rows,
+          available_apps: [CARD],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -328,30 +362,15 @@ describe("AppsPage create dialog", () => {
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
-    await act(async () => root.render(createElement(AppsPage, { boot: shown })));
+    await act(async () => root.render(createElement(AppsPage, { boot: show })));
     await act(async () => {});
-
-    const drain = async (run: () => void): Promise<void> => {
-      await act(async () => run());
-      await act(async () => {});
-    };
-    const click = (node: DomElement | null) =>
-      drain(() => {
-        node?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-    const dialog = (): DomElement | null => win.document.querySelector('[role="dialog"]');
 
     return {
       win,
       sent,
-      dialog,
-      async open(label = t("en", "apps.create")) {
-        const trigger =
-          [...win.document.querySelectorAll("button")].find(
-            (node) => node.textContent === label,
-          ) ?? null;
-        await click(trigger);
-      },
+      form: (): DomElement | null =>
+        win.document.querySelector('form[action="/dashboard/acme/manifest/start"]'),
+      text: (): string => win.document.body.textContent ?? "",
       async cleanup() {
         globalThis.fetch = realFetch;
         await act(async () => root.unmount());
@@ -360,53 +379,32 @@ describe("AppsPage create dialog", () => {
     };
   }
 
-  test("the dialog's primary action is the manifest flow — no repository-add path, no target post", async () => {
-    const page = await mountPage("/dashboard/acme/apps", [SHARED]);
+  test("the creation entry is the manifest flow — no repository-add path, no target post", async () => {
+    const page = await mountPage(boot, 1);
     try {
-      await page.open();
-      expect(page.dialog()).not.toBeNull();
-      expect(page.dialog()?.querySelector('form[action="/dashboard/acme/manifest/start"]')).not.toBeNull();
+      const form = page.form();
+      expect(form).not.toBeNull();
+      expect(form?.querySelector('button[type="submit"]')).not.toBeNull();
       // The retired targets.add primary is gone.
-      expect(page.dialog()?.querySelector('a[href$="/repos"]')).toBeNull();
-      expect(page.dialog()?.querySelector('[data-slot="create-target-form"]')).toBeNull();
-      expect(page.dialog()?.querySelector("form[action$='/api/targets']")).toBeNull();
-      const cards = page.dialog()?.querySelector('[data-slot="shared-apps"]');
-      expect(cards?.textContent).toContain("Platform App");
-      // The card is the APP's own face: description, owner and the mounted
-      // bot's capability.
-      expect(cards?.textContent).toContain("Platform review app");
-      expect(cards?.textContent).toContain("Platform");
-      expect(cards?.textContent).toContain("anthropic/claude");
+      expect(page.win.document.querySelector('a[href$="/repos"]')).toBeNull();
+      expect(page.win.document.querySelector('[data-slot="create-target-form"]')).toBeNull();
+      expect(page.win.document.querySelector("form[action$='/api/targets']")).toBeNull();
+      // Rendering the entry writes nothing.
       expect(page.sent.filter((request) => request.method === "POST")).toHaveLength(0);
     } finally {
       await page.cleanup();
     }
   });
 
-  test("the manifest flow renders even with no shared Apps to browse", async () => {
-    const page = await mountPage("/dashboard/acme/apps", []);
-    try {
-      await page.open();
-      expect(page.dialog()?.querySelector('form[action="/dashboard/acme/manifest/start"]')).not.toBeNull();
-      expect(page.dialog()?.textContent).toContain(t("en", "apps.createDialog.noSharedBots"));
-    } finally {
-      await page.cleanup();
-    }
-  });
-
-  test("a Free manager opens the shared catalog without the manifest action", async () => {
-    const page = await mountPage("/dashboard/acme/apps", [SHARED], freeManagerBoot);
-    try {
-      await page.open(t("en", "apps.installed.browseShared"));
-      expect(page.dialog()).not.toBeNull();
-      // No App creation on Free: the dialog states the plan rule instead.
-      expect(page.dialog()?.querySelector('form[action$="/manifest/start"]')).toBeNull();
-      expect(page.dialog()?.textContent).toContain(t("en", "apps.createUnavailable.plan"));
-      const cards = page.dialog()?.querySelector('[data-slot="shared-apps"]');
-      expect(cards?.textContent).toContain("Platform App");
-      expect(page.sent.filter((request) => request.method === "POST")).toHaveLength(0);
-    } finally {
-      await page.cleanup();
+  test("the action renders with or without an owned App — the server owns the cap", async () => {
+    for (const owned of [0, 3]) {
+      const page = await mountPage(boot, owned);
+      try {
+        expect(page.form(), `owned=${owned}`).not.toBeNull();
+        expect(page.text(), `owned=${owned}`).toContain(t("en", "apps.create"));
+      } finally {
+        await page.cleanup();
+      }
     }
   });
 });

@@ -10,10 +10,22 @@
  */
 export function withLocation<T>(pathname: string, run: () => T, origin = "http://localhost"): T {
   const scope = globalThis as {
-    location?: { pathname: string; search: string; origin: string };
-    window?: { location: { pathname: string; search: string; origin: string } };
+    location?: { pathname: string; search: string; hash: string; origin: string };
+    window?: { location: { pathname: string; search: string; hash: string; origin: string } };
   };
-  const location = { pathname, search: "", origin };
+  // A path drawn with its query (or fragment) states every half of the browser
+  // location, so a page that reads `location.search`/`location.hash` sees what
+  // the address actually says.
+  const hashAt = pathname.indexOf("#");
+  const hash = hashAt === -1 ? "" : pathname.slice(hashAt);
+  const beforeHash = hashAt === -1 ? pathname : pathname.slice(0, hashAt);
+  const split = beforeHash.indexOf("?");
+  const location = {
+    pathname: split === -1 ? beforeHash : beforeHash.slice(0, split),
+    search: split === -1 ? "" : beforeHash.slice(split),
+    hash,
+    origin,
+  };
   scope.location = location;
   scope.window = { location };
   try {

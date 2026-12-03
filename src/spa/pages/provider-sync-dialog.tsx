@@ -3,7 +3,6 @@ import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogFo
 import { t } from "../../i18n";
 import type { SpaBoot } from "../boot";
 import { postForm } from "../api";
-import { apiBase } from "../workspace-base";
 import { settingsErrorMessage, settingsOpOutcome } from "./SettingsPage";
 import { NoticeRegion, type OpNotice } from "./PageNotice";
 
@@ -11,6 +10,8 @@ type Preview = { current: number; fetched: number; kept: number; added: number; 
 
 type ProviderSyncDialogProps = {
   locale: SpaBoot["locale"];
+  /** The workspace this dialog reads and writes — captured by its mounting panel. */
+  base: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   botId: string;
@@ -26,6 +27,7 @@ export function ProviderSyncDialog(props: ProviderSyncDialogProps) {
 
 function OpenProviderSyncDialog({
   locale,
+  base,
   open,
   onOpenChange,
   botId,
@@ -46,7 +48,7 @@ function OpenProviderSyncDialog({
     setPreview(null);
     try {
       const res = await fetch(
-        `${apiBase()}/api/review-bots/${encodeURIComponent(botId)}/provider-models/preview?provider=${encodeURIComponent(provider)}`,
+        `${base}/api/review-bots/${encodeURIComponent(botId)}/provider-models/preview?provider=${encodeURIComponent(provider)}`,
         { credentials: "same-origin", headers: { Accept: "application/json" }, redirect: "manual" },
       );
       const body = await res.text();
@@ -67,7 +69,7 @@ function OpenProviderSyncDialog({
     setPending("write");
     setNotice(null);
     try {
-      const { status, body } = await postForm(`${apiBase()}/review-bots/${encodeURIComponent(botId)}/settings`, {
+      const { status, body } = await postForm(`${base}/review-bots/${encodeURIComponent(botId)}/settings`, {
         op: "sync-provider-models",
         provider,
       });

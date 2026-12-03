@@ -1,5 +1,7 @@
-import { describe, expect, test } from "bun:test";
-import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
+import { afterEach, describe, expect, test } from "bun:test";
+import { applyMigration, createMigratedTestD1, createTestD1, migrationsAfter, seedWorkspaceMember, type TestD1 } from "../store/helpers";
+import { enabledSandboxImages } from "../../src/contracts/sandbox-images";
+import { CHAIN_MULTIPLIER_MAX } from "../../src/contracts/rp-limits";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 
 // The install-state lifecycle: the two writers (`createApp`, `bindInstallation`)
@@ -933,5 +935,331 @@ describe("F2 round 3 — several installations, one state, and only the chains t
     expect(chain(db).filter((row) => row.workspace_id === "ws-configured")).toEqual(before);
     expect(chain(db).filter((row) => row.workspace_id === CONSUMER)).toHaveLength(1);
     db.raw.close();
+  });
+});
+
+const setupDatabases: TestD1[] = [];
+afterEach(() => {
+  for (const db of setupDatabases.splice(0)) db.raw.close();
+});
+
+function setupDb(): TestD1 {
+  const db = createMigratedTestD1();
+  setupDatabases.push(db);
+  return db;
+}
+
+function readyBot(db: TestD1, id: string, workspaceId = OWNER, scope: "owned" | "shared" = "owned"): void {
+  const image = enabledSandboxImages().find((entry) => entry.runtime === "omp")!;
+  db.raw.prepare(`INSERT INTO review_bots
+    (id, workspace_id, name, scope, sandbox_image_id, multiplier, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 1, ?, ?)`).run(id, workspaceId, id, scope, image.id, TS, TS);
+  db.raw.prepare(`INSERT INTO bot_model_chains (bot_id, name, chain, is_default, created_at, updated_at)
+    VALUES (?, 'default', 'openai/example', 1, ?, ?)`).run(id, TS, TS);
+  db.raw.prepare(`INSERT INTO bot_provider_keys (bot_id, provider, key_id, key_enc, created_at)
+    VALUES (?, 'openai', 'fixture', 'not-an-envelope', ?)`).run(id, TS);
+}
+
+function selection(db: TestD1, workspaceId = OWNER) {
+  const state = db.raw.query(`SELECT bot_selection_confirmed_at FROM app_installations
+    WHERE github_app_id = 'app' AND workspace_id = ?`).get(workspaceId) as { bot_selection_confirmed_at: string | null } | null;
+  return {
+    marker: state?.bot_selection_confirmed_at ?? null,
+    bots: chain(db).filter((row) => row.github_app_id === "app" && row.workspace_id === workspaceId)
+      .map((row) => row.bot_id),
+  };
+}
+
+function confirmationWorld() {
+  const db = setupDb();
+  seedApp(db, "app");
+  readyBot(db, "a");
+  readyBot(db, "b");
+  db.raw.prepare(`INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+    VALUES ('app', ?, ?)`).run(OWNER, TS);
+  db.raw.prepare(`INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+    VALUES ('app', ?, 1, 'a')`).run(OWNER);
+  seedInstallation(db, { appId: "app", installationId: 3001, bound: OWNER });
+  const input = { appId: "app", workspaceId: OWNER, botIds: ["b", "a"], confirmInstallation: true as const, actorUserId: binder(db, OWNER) };
+  return { db, input, store: createReviewBotsStore(db) };
+}
+
+function beforeChainBatch(db: TestD1, action: () => void): TestD1 {
+  let writing = false;
+  return {
+    ...db,
+    prepare(sql) {
+      if (sql.includes("DELETE FROM app_install_chain_guard")) writing = true;
+      return db.prepare(sql);
+    },
+    async batch(statements) {
+      if (writing) {
+        writing = false;
+        action();
+      }
+      return db.batch(statements);
+    },
+  };
+}
+
+describe("installation setup connection facts", () => {
+  test("migration preserves existing state and ordered mounts without asserting consent", () => {
+    const db = createTestD1();
+    setupDatabases.push(db);
+    const migration = "0134_app_installation_confirmation.sql";
+    applyMigration(db.raw, migrationsAfter(2).filter((name) => Number(name.slice(0, 4)) < Number(migration.slice(0, 4))));
+    seedApp(db, "app");
+    readyBot(db, "a");
+    db.raw.prepare(`INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+      VALUES ('app', ?, ?)`).run(OWNER, TS);
+    db.raw.prepare(`INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
+      VALUES ('app', ?, 7, 'a')`).run(OWNER);
+    applyMigration(db.raw, [migration]);
+    expect(selection(db)).toEqual({ marker: null, bots: ["a"] });
+    expect(chain(db)[0]?.position).toBe(7);
+    expect(db.raw.query("SELECT created_at FROM app_installations").get()).toEqual({ created_at: TS });
+  });
+
+  test("owner state is not connected; live owned and shared unbound candidates grant no authority", async () => {
+    const { db, store } = confirmationWorld();
+    db.raw.run("DELETE FROM github_app_installations");
+    seedWorkspace(db, OTHER);
+    seedApp(db, "shared", { workspaceId: OTHER, scope: "shared" });
+    seedApp(db, "private", { workspaceId: OTHER });
+    for (const appId of ["app", "shared", "private"]) {
+      seedInstallation(db, { appId, installationId: 3101, bound: null });
+    }
+    seedInstallation(db, { appId: "app", installationId: 3102, bound: OTHER });
+    seedInstallation(db, { appId: "app", installationId: 3103, bound: null, removed: true });
+    const facts = await store.readInstallationSetupFacts(OWNER);
+    expect(facts.get("app")).toMatchObject({ connected: false, botIds: ["a"], botSelectionConfirmedAt: null });
+    expect(facts.get("app")?.candidates.map((row) => row.installation_id)).toEqual([3101]);
+    expect(facts.get("shared")?.candidates.map((row) => row.installation_id)).toEqual([3101]);
+    expect(facts.has("private")).toBe(false);
+    expect(await store.replaceInstallChain({ appId: "shared", workspaceId: OWNER, botIds: ["a"], confirmInstallation: true, actorUserId: binder(db, OWNER) })).toBe("not_installer");
+  });
+
+  test("bound and own repo claims connect without a webhook; removed or foreign claims do not", async () => {
+    const { db, store, input } = confirmationWorld();
+    seedWorkspace(db, OTHER);
+    expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(true);
+    db.raw.run("DELETE FROM github_app_installations");
+    await store.claimInstallationRepos({ appId: "app", installationId: 3201, workspaceId: OWNER,
+      actorUserId: input.actorUserId, repos: [{ repoId: 1, owner: "acme", name: "one" }], stamp: TS });
+    expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(true);
+    expect(count(db, "github_app_installations")).toBe(0);
+    seedInstallation(db, { appId: "app", installationId: 3201, bound: null, removed: true });
+    expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(false);
+    db.raw.prepare("UPDATE installation_repo_claims SET workspace_id = ?").run(OTHER);
+    db.raw.run("DELETE FROM github_app_installations");
+    expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(false);
+    expect(selection(db).marker).toBeNull();
+  });
+
+  test("facts batch all Apps and retain raw mount IDs when display joins omit retired Bots", async () => {
+    const { db } = confirmationWorld();
+    seedApp(db, "second");
+    db.raw.prepare("UPDATE review_bots SET deleted_at = ? WHERE id = 'a'").run(TS);
+    let reads = 0;
+    const observed = { ...db, prepare(sql: string) { reads += 1; return db.prepare(sql); } };
+    const store = createReviewBotsStore(observed);
+    const facts = await store.readInstallationSetupFacts(OWNER);
+    const firstReads = reads;
+    expect(facts.get("app")?.botIds).toEqual(["a"]);
+    expect((await store.listInstallChainBots(OWNER)).get("app")).toBeUndefined();
+    seedApp(db, "third");
+    reads = 0;
+    expect((await store.readInstallationSetupFacts(OWNER)).has("third")).toBe(true);
+    expect(reads).toBe(firstReads);
+    db.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?").run(TS, OWNER);
+    expect((await store.readInstallationSetupFacts(OWNER)).size).toBe(0);
+  });
+
+  test("create, bind and repo-claim copies stay unconfirmed", async () => {
+    const db = setupDb();
+    const store = createReviewBotsStore(db);
+    await store.createApp({ id: "app", githubAppId: 9901, githubSlug: null, name: "app",
+      privateKeyEnc: "enc", webhookSecretEnc: "enc", createdBy: "fixture", workspaceId: OWNER, maxApps: null });
+    expect(selection(db)).toEqual({ marker: null, bots: ["app"] });
+    db.raw.run("UPDATE github_apps SET scope = 'shared'; UPDATE review_bots SET scope = 'shared'");
+    seedWorkspace(db, CONSUMER);
+    seedWorkspace(db, OTHER);
+    seedInstallation(db, { appId: "app", installationId: 3301, bound: null });
+    expect(await store.bindInstallation("app", 3301, CONSUMER, binder(db, CONSUMER))).toBe("bound");
+    expect(selection(db, CONSUMER)).toEqual({ marker: null, bots: ["app"] });
+    await store.claimInstallationRepos({ appId: "app", installationId: 3302, workspaceId: OTHER,
+      actorUserId: binder(db, OTHER), repos: [{ repoId: 2, owner: "acme", name: "two" }], stamp: TS });
+    expect(selection(db, OTHER)).toEqual({ marker: null, bots: ["app"] });
+  });
+});
+
+describe("explicit installation confirmation", () => {
+  test("confirms ordered ready mounts, safely replays and survives additional installations", async () => {
+    const { db, store, input } = confirmationWorld();
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    expect(selection(db).bots).toEqual(["b", "a"]);
+    expect(selection(db).marker).not.toBeNull();
+    const confirmed = selection(db);
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    expect(selection(db)).toEqual(confirmed);
+    seedInstallation(db, { appId: "app", installationId: 3002, bound: OWNER });
+    await store.markInstallationRemoved("app", 3001);
+    expect((await store.readInstallationSetupFacts(OWNER)).get("app")).toMatchObject({
+      connected: true, botSelectionConfirmedAt: confirmed.marker, botIds: ["b", "a"],
+    });
+    await store.markInstallationRemoved("app", 3002);
+    expect((await store.readInstallationSetupFacts(OWNER)).get("app")?.connected).toBe(false);
+    expect(selection(db)).toEqual(confirmed);
+  });
+
+  test("repo-claim connection before webhook permits confirmation", async () => {
+    const { db, store, input } = confirmationWorld();
+    db.raw.run("DELETE FROM github_app_installations");
+    await store.claimInstallationRepos({ appId: "app", installationId: 3401, workspaceId: OWNER,
+      actorUserId: input.actorUserId, repos: [{ repoId: 3, owner: "acme", name: "three" }], stamp: TS });
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    expect(selection(db).marker).not.toBeNull();
+  });
+
+  test.each([
+    ["empty", [], "invalid_selection"],
+    ["duplicate", ["a", "a"], "invalid_selection"],
+    ["blank", [""], "invalid_selection"],
+    ["name-only", ["app"], "bot_not_ready"],
+    ["missing", ["missing"], "bot_not_ready"],
+  ] as const)("%s selection preserves the previous mounts and marker", async (_name, botIds, result) => {
+    const { db, store, input } = confirmationWorld();
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    const before = selection(db);
+    expect(await store.replaceInstallChain({ ...input, botIds })).toBe(result);
+    expect(selection(db)).toEqual(before);
+  });
+
+  test.each(["archived", "unshared", "keyless"] as const)("already mounted %s Bot cannot be reconfirmed", async (condition) => {
+    const { db, store, input } = confirmationWorld();
+    seedWorkspace(db, OTHER);
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    const before = selection(db);
+    if (condition === "archived") db.raw.prepare("UPDATE review_bots SET archived_at = ? WHERE id = 'b'").run(TS);
+    if (condition === "unshared") db.raw.prepare("UPDATE review_bots SET workspace_id = ? WHERE id = 'b'").run(OTHER);
+    if (condition === "keyless") db.raw.run("DELETE FROM bot_provider_keys WHERE bot_id = 'b'");
+    expect(await store.replaceInstallChain(input)).toBe("bot_not_ready");
+    expect(selection(db)).toEqual(before);
+  });
+
+  test("confirmation applies the cap even to previously mounted rows; ordinary retention still works", async () => {
+    const { db, store, input } = confirmationWorld();
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    db.raw.prepare("UPDATE review_bots SET multiplier = ? WHERE id IN ('a', 'b')").run(CHAIN_MULTIPLIER_MAX);
+    const before = selection(db);
+    expect(await store.replaceInstallChain(input)).toBe("chain_too_large");
+    expect(selection(db)).toEqual(before);
+    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: input.botIds })).toBe("ok");
+    expect(selection(db)).toEqual(before);
+  });
+
+  test.each([
+    ["demotion", "UPDATE workspace_members SET role = 'member'", "not_manager"],
+    ["retired workspace", `UPDATE workspaces SET deleted_at = '${TS}' WHERE id = '${OWNER}'`, "not_manager"],
+    ["lost connection", `UPDATE github_app_installations SET removed_at = '${TS}'`, "not_connected"],
+    ["foreign binding", `UPDATE github_app_installations SET bound_workspace_id = '${OTHER}'`, "not_connected"],
+    ["retired App", `UPDATE github_apps SET deleted_at = '${TS}' WHERE id = 'app'`, "not_installer"],
+    ["archived Bot", `UPDATE review_bots SET archived_at = '${TS}' WHERE id = 'b'`, "bot_unavailable"],
+    ["lost Bot access", `UPDATE review_bots SET workspace_id = '${OTHER}' WHERE id = 'b'`, "bot_unavailable"],
+    ["retired Bot owner", `UPDATE workspaces SET deleted_at = '${TS}' WHERE id = '${OTHER}'`, "bot_unavailable"],
+    ["cap changed", `UPDATE review_bots SET multiplier = ${CHAIN_MULTIPLIER_MAX} WHERE id IN ('a', 'b')`, "chain_too_large"],
+  ] as const)("%s between readiness and write cannot partially replace or stamp", async (name, sql, result) => {
+    const { db, store, input } = confirmationWorld();
+    seedWorkspace(db, OTHER);
+    if (name === "retired Bot owner") db.raw.prepare("UPDATE review_bots SET workspace_id = ?, scope = 'shared' WHERE id = 'b'").run(OTHER);
+    expect(await store.replaceInstallChain({ ...input, botIds: ["a"] })).toBe("ok");
+    const before = selection(db);
+    const raced = createReviewBotsStore(beforeChainBatch(db, () => db.raw.run(sql!)));
+    expect(await raced.replaceInstallChain(input)).toBe(result);
+    expect(selection(db)).toEqual(before);
+    expect(count(db, "app_install_chain_guard")).toBe(0);
+  });
+
+  test("missing install state and foreign workspace cannot stamp", async () => {
+    const { db, store, input } = confirmationWorld();
+    seedWorkspace(db, OTHER);
+    const before = selection(db);
+    expect(await store.replaceInstallChain({ ...input, workspaceId: OTHER })).toBe("not_manager");
+    expect(await store.replaceInstallChain({ ...input, workspaceId: OTHER, actorUserId: binder(db, OTHER) })).toBe("not_installer");
+    expect(selection(db)).toEqual(before);
+    const raced = createReviewBotsStore(beforeChainBatch(db, () => {
+      db.raw.run("DELETE FROM app_install_bots");
+      db.raw.run("DELETE FROM app_installations");
+    }));
+    expect(await raced.replaceInstallChain(input)).toBe("not_installer");
+    expect(count(db, "app_installations")).toBe(0);
+    expect(chain(db)).toEqual([]);
+  });
+
+  test("losing the last repository claim inside the write boundary refuses confirmation", async () => {
+    const { db, store, input } = confirmationWorld();
+    db.raw.run("DELETE FROM github_app_installations");
+    await store.claimInstallationRepos({ appId: "app", installationId: 3501, workspaceId: OWNER,
+      actorUserId: input.actorUserId, repos: [{ repoId: 4, owner: "acme", name: "four" }], stamp: TS });
+    expect(await store.replaceInstallChain({ ...input, botIds: ["a"] })).toBe("ok");
+    const before = selection(db);
+    const raced = createReviewBotsStore(beforeChainBatch(db, () => db.raw.run("DELETE FROM installation_repo_claims")));
+    expect(await raced.replaceInstallChain(input)).toBe("not_connected");
+    expect(selection(db)).toEqual(before);
+  });
+
+  test("readiness infrastructure errors reject rather than returning unavailable", async () => {
+    const { db, input } = confirmationWorld();
+    const before = selection(db);
+    const failure = new Error("readiness storage failed");
+    const store = createReviewBotsStore({ ...db, prepare(sql) {
+      if (sql.includes("SELECT b.id, b.workspace_id, b.sandbox_image_id")) throw failure;
+      return db.prepare(sql);
+    } });
+    await expect(store.replaceInstallChain(input)).rejects.toBe(failure);
+    expect(selection(db)).toEqual(before);
+  });
+
+  test("write failure after marker update rolls back both marker and mounts", async () => {
+    const { db, store, input } = confirmationWorld();
+    const before = selection(db);
+    db.raw.run(`CREATE TRIGGER reject_mount BEFORE INSERT ON app_install_bots
+      BEGIN SELECT RAISE(ABORT, 'mount storage failed'); END`);
+    await expect(store.replaceInstallChain(input)).rejects.toThrow("mount storage failed");
+    expect(selection(db)).toEqual(before);
+  });
+
+  test("ordinary same-order resave keeps confirmation, while reorder, addition and removal clear it", async () => {
+    const { db, store, input } = confirmationWorld();
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    const before = selection(db);
+    db.raw.run("UPDATE app_install_bots SET position = position + 10");
+    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: input.botIds })).toBe("ok");
+    expect(selection(db)).toEqual(before);
+    for (const botIds of [["a", "b"], ["a"], []]) {
+      expect(await store.replaceInstallChain(input)).toBe("ok");
+      expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds })).toBe("ok");
+      expect(selection(db)).toEqual({ marker: null, bots: botIds });
+    }
+    expect(await store.replaceInstallChain({ ...input, botIds: ["a"] })).toBe("ok");
+    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: ["a", "b"] })).toBe("ok");
+    expect(selection(db)).toEqual({ marker: null, bots: ["a", "b"] });
+  });
+
+  test("ordinary retained unavailable rows can be reordered or removed, but not added", async () => {
+    const { db, store, input } = confirmationWorld();
+    seedWorkspace(db, OTHER);
+    expect(await store.replaceInstallChain(input)).toBe("ok");
+    db.raw.prepare("UPDATE review_bots SET workspace_id = ? WHERE id = 'b'").run(OTHER);
+    db.raw.prepare("UPDATE review_bots SET archived_at = ? WHERE id = 'a'").run(TS);
+    const edit = (botIds: string[]) => store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds });
+    expect(await edit(["a", "b"])).toBe("ok");
+    expect(selection(db)).toEqual({ marker: null, bots: ["a", "b"] });
+    expect(await edit(["a"])).toBe("ok");
+    const before = selection(db);
+    expect(await edit(["a", "b"])).toBe("bot_unavailable");
+    expect(selection(db)).toEqual(before);
+    expect(await edit([])).toBe("ok");
+    expect(selection(db).bots).toEqual([]);
   });
 });

@@ -946,6 +946,114 @@ export type AppConfigD1 = {
   batch(statements: AppConfigStatement[]): Promise<AppConfigBatchResult[]>;
 };
 
+function verifiedModelsForKeys(
+  evidence: readonly AppProviderModelsRow[],
+  keys: readonly Pick<AppProviderKeyRow, "provider" | "key_id">[],
+): VerifiedModels[] {
+  const byProvider = new Map<string, Map<string, string[]>>();
+  for (const row of evidence) {
+    const provider = RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider;
+    const perKey = byProvider.get(provider) ?? new Map<string, string[]>();
+    perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
+    byProvider.set(provider, perKey);
+  }
+  const entries: VerifiedModels[] = [];
+  for (const [provider, perKey] of byProvider) {
+    const poolKeyIds = new Set(keys.filter((row) => row.provider === provider).map((row) => row.key_id));
+    if (poolKeyIds.size === 0) continue;
+    let models: string[] | null = null;
+    for (const keyId of poolKeyIds) {
+      const report = perKey.get(keyId);
+      if (report === undefined) {
+        models = null;
+        break;
+      }
+      models = models === null ? report : models.filter((model) => report.includes(model));
+    }
+    const fetchedAt = evidence
+      .filter((row) => (RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider) === provider)
+      .reduce((latest, row) => (row.fetched_at > latest ? row.fetched_at : latest), "");
+    entries.push({ provider, models: models ?? [], fetched_at: fetchedAt });
+  }
+  return entries;
+}
+
+function customProviderView(row: AppCustomProviderRow & { has_keys: number }): AppCustomProviderRead {
+  const modelIds = parseModelIdsJson(row.model_ids, "bot_custom_providers.model_ids");
+  const modelsMeta = parseModelsMetaJson(row.models_meta, modelIds, "bot_custom_providers.models_meta");
+  return {
+    provider_id: row.provider_id,
+    base_url: row.base_url,
+    api: row.api as CustomProviderApi,
+    model_ids: modelIds,
+    ...(modelsMeta === undefined ? {} : { models_meta: modelsMeta }),
+    has_keys: row.has_keys > 0,
+  };
+}
+
+export type BotSetupConfig = {
+  chains: Pick<AppModelChainRow, "name" | "chain" | "is_default">[];
+  seats: Pick<AppModelChainSeatRow, "role" | "chain_name">[];
+  providers: string[];
+  custom: AppCustomProviderRead[];
+  verified: VerifiedModels[];
+};
+
+function groupByBot<T extends { bot_id: string }>(rows: readonly T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const group = groups.get(row.bot_id) ?? [];
+    group.push(row);
+    groups.set(row.bot_id, group);
+  }
+  return groups;
+}
+
+export async function readBotSetupConfigs(
+  db: AppConfigD1,
+  botIds: readonly string[],
+): Promise<Map<string, BotSetupConfig | null>> {
+  const ids = [...new Set(botIds)];
+  if (ids.length === 0) return new Map();
+  // D1's bind ceiling applies to parameters, not entries in a JSON array.
+  const selected = "IN (SELECT value FROM json_each(?))";
+  const bind = JSON.stringify(ids);
+  const results = await db.batch([
+    db.prepare(`SELECT bot_id, name, chain, is_default FROM bot_model_chains WHERE bot_id ${selected}`).bind(bind),
+    db.prepare(`SELECT bot_id, role, chain_name FROM bot_model_chain_seats WHERE bot_id ${selected}`).bind(bind),
+    db.prepare(`SELECT bot_id, provider, key_id FROM bot_provider_keys WHERE bot_id ${selected}`).bind(bind),
+    db.prepare(`SELECT bot_id, provider, key_id, models_json, fetched_at FROM bot_provider_models
+                WHERE bot_id ${selected} ORDER BY provider ASC, key_id ASC`).bind(bind),
+    db.prepare(`SELECT d.bot_id, d.provider_id, d.base_url, d.api, d.model_ids, d.models_meta,
+                       EXISTS (SELECT 1 FROM bot_custom_provider_keys k
+                                WHERE k.bot_id = d.bot_id AND k.provider = d.provider_id) AS has_keys
+                  FROM bot_custom_providers d WHERE d.bot_id ${selected}`).bind(bind),
+  ]);
+  if (results.length !== 5 || results.some((result) => !Array.isArray(result.results))) {
+    throw new Error("Bot setup metadata read was incomplete");
+  }
+  const chains = groupByBot(results[0]!.results as AppModelChainRow[]);
+  const seats = groupByBot(results[1]!.results as AppModelChainSeatRow[]);
+  const keys = groupByBot(results[2]!.results as Pick<AppProviderKeyRow, "bot_id" | "provider" | "key_id">[]);
+  const evidence = groupByBot(results[3]!.results as AppProviderModelsRow[]);
+  const custom = groupByBot(results[4]!.results as (AppCustomProviderRow & { has_keys: number })[]);
+  const configs = new Map<string, BotSetupConfig | null>();
+  for (const id of ids) {
+    try {
+      configs.set(id, {
+        chains: (chains.get(id) ?? []).map(({ name, chain, is_default }) => ({ name, chain, is_default })),
+        seats: (seats.get(id) ?? []).map(({ role, chain_name }) => ({ role, chain_name })),
+        providers: [...new Set((keys.get(id) ?? []).map((row) => row.provider))],
+        custom: (custom.get(id) ?? []).map(customProviderView),
+        verified: verifiedModelsForKeys(evidence.get(id) ?? [], keys.get(id) ?? []),
+      });
+    } catch {
+      configs.set(id, null);
+    }
+  }
+  return configs;
+}
+
 /** Whose bot a configuration write targets, and the authority claimed. */
 export type BotWriteAuthority = {
   botId: string;
@@ -1487,34 +1595,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId)
         .all<AppProviderModelsRow>();
       const rows = await readKeyRows(PROVIDER_KEY_TABLE, appId);
-      const byProvider = new Map<string, Map<string, string[]>>();
-      for (const row of evidence.results) {
-        const provider = RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider;
-        const perKey = byProvider.get(provider) ?? new Map<string, string[]>();
-        perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
-        byProvider.set(provider, perKey);
-      }
-      const entries: VerifiedModels[] = [];
-      for (const [provider, perKey] of byProvider) {
-        const poolKeyIds = new Set(
-          rows.filter((row) => row.provider === provider).map((row) => row.key_id),
-        );
-        if (poolKeyIds.size === 0) continue;
-        let models: string[] | null = null;
-        for (const keyId of poolKeyIds) {
-          const report = perKey.get(keyId);
-          if (report === undefined) {
-            models = null;
-            break;
-          }
-          models = models === null ? report : models.filter((model) => report.includes(model));
-        }
-        const fetchedAt = evidence.results
-          .filter((row) => (RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider) === provider)
-          .reduce((latest, row) => (row.fetched_at > latest ? row.fetched_at : latest), "");
-        entries.push({ provider, models: models ?? [], fetched_at: fetchedAt });
-      }
-      return entries;
+      return verifiedModelsForKeys(evidence.results, rows);
     },
 
     async getModelChains(appId: string): Promise<AppModelChain[]> {
@@ -1822,18 +1903,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         )
         .bind(appId)
         .all<AppCustomProviderRow & { has_keys: number }>();
-      return res.results.map((row) => {
-        const modelIds = parseModelIdsJson(row.model_ids, "bot_custom_providers.model_ids");
-        const modelsMeta = parseModelsMetaJson(row.models_meta, modelIds, "bot_custom_providers.models_meta");
-        return {
-          provider_id: row.provider_id,
-          base_url: row.base_url,
-          api: row.api as CustomProviderApi,
-          model_ids: modelIds,
-          ...(modelsMeta === undefined ? {} : { models_meta: modelsMeta }),
-          has_keys: row.has_keys > 0,
-        };
-      });
+      return res.results.map(customProviderView);
     },
 
     async listCustomProviderKeys(appId: string, provider?: string): Promise<ProviderKeySummary[]> {

@@ -156,6 +156,24 @@ function surfaceFindings(surface: string, markup: string): string[] {
 const APPS_PAYLOAD: AppsPayload = {
   viewer: { login: "mallory", role: "admin" },
   default_app: null,
+  // One served card per the C1 read: the available section is where the page's
+  // card, badge and action faces live, and `default_app: null` renders the
+  // platform-unavailable notice beside them.
+  available_apps: [
+    {
+      id: "app-acme",
+      github_app_id: 42,
+      name: "Acme",
+      slug: "acme",
+      avatar_url: null,
+      description: "Reviews with the Acme Bot.",
+      owner_workspace_name: null,
+      owned: true,
+      is_platform: true,
+      installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+      pending_installations: [],
+    },
+  ],
   apps: [
     {
       github_app_id: 42,
@@ -398,15 +416,16 @@ const SURFACES: readonly Surface[] = [
     name: "Apps list",
     marker: t("en", "apps.heading"),
     render: () =>
-      renderLight(
-        createElement(AppsView, {
-          locale: "en",
-          state: "ok",
-          payload: APPS_PAYLOAD,
-          canCreate: true,
-          unavailableReason: "",
-          onRetry: () => {},
-        }),
+      withLocation("/dashboard/acme/apps", () =>
+        renderLight(
+          createElement(AppsView, {
+            locale: "en",
+            state: "ok",
+            payload: APPS_PAYLOAD,
+            canCreate: true,
+            onRetry: () => {},
+          }),
+        ),
       ),
   },
   {

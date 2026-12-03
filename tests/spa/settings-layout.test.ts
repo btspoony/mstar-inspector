@@ -527,6 +527,7 @@ describe("add-entry visibility + picker usability at breadth", () => {
     const html = renderToStaticMarkup(
       createElement(LoadedProvidersSection, {
         locale: "en",
+        base: "/dashboard/acme",
         payload,
         onVerify: noopSave,
         onSettings: noopSave,
@@ -806,6 +807,7 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
       renderToStaticMarkup(
         createElement(BotSettingsView, {
           locale: "en",
+          base: "/dashboard/acme",
           payload: { ...detailPayload(), can_manage: true, archived: false },
           groups: [],
           notice: null,

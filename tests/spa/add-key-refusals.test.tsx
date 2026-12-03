@@ -80,6 +80,7 @@ async function refusalNotice(answer: { status: number; body: string } | "reject"
       root.render(
         createElement(BotSettingsView, {
           locale,
+          base: "/dashboard/acme",
           payload: payload(),
           groups: [],
           notice: null,

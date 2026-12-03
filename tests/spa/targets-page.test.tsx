@@ -1642,7 +1642,7 @@ describe("the Free add-repository face (mounted)", () => {
           default_app: {
             bot_id: "bot-1",
             github_app_id: 9401,
-            platform_app: { slug: "acme-inspector", installed: true },
+            platform_app: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
           },
           shared_bots: [],
         });
@@ -1694,7 +1694,7 @@ describe("the Free add-repository face (mounted)", () => {
             default_app: {
               bot_id: "bot-1",
               github_app_id: 9401,
-              platform_app: { slug: "acme-inspector", installed: true },
+              platform_app: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
             },
             shared_bots: [],
           });
@@ -1740,7 +1740,7 @@ describe("the Free add-repository face (mounted)", () => {
             default_app: {
               bot_id: "bot-1",
               github_app_id: 9401,
-              platform_app: { slug: "acme-inspector", installed: true },
+              platform_app: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
             },
             shared_bots: [],
           });
@@ -1782,7 +1782,7 @@ describe("the Free add-repository face (mounted)", () => {
             default_app: {
               bot_id: "bot-1",
               github_app_id: 9401,
-              platform_app: { slug: "acme-inspector", installed: true },
+              platform_app: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
             },
             shared_bots: [],
           });
@@ -1827,7 +1827,7 @@ describe("the Free add-repository face (mounted)", () => {
             default_app: {
               bot_id: "bot-1",
               github_app_id: 9401,
-              platform_app: { slug: "acme-inspector", installed: true },
+              platform_app: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
             },
             shared_bots: [],
           });
@@ -1872,7 +1872,7 @@ describe("the Free add-repository face (mounted)", () => {
         default_app: {
           bot_id: "bot-1",
           github_app_id: 9401,
-          platform_app: { slug: "acme-inspector", installed: true },
+          platform_app: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
         },
         shared_bots: [],
       });

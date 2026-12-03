@@ -342,10 +342,11 @@ describe("shared bot installations are bound to one workspace", () => {
     stubGithub(world());
     const bound = await bindThroughOAuth(db, WS_A, "alice", INSTALLATION_A);
     expect(bound.status).toBe(302);
-    // A successful bind lands on the App's installed face — the mount whose new
-    // chain the bind just created.
+    // A successful bind lands on the workspace's Apps installation continuation,
+    // addressed by the GitHub App id — the mount whose new chain the bind just
+    // created.
     expect(bound.headers.get("location")).toBe(
-      `/dashboard/${WS_A}/apps/9501?from=installed`,
+      `/dashboard/${WS_A}/apps?install=9501`,
     );
     expect(boundTo(db, INSTALLATION_A)).toBe(WS_A);
   });

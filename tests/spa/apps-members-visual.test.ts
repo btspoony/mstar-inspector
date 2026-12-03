@@ -6,12 +6,10 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { appAvatarUrl } from "../../src/contracts/app-avatar";
 import { isDictionaryKey, t } from "../../src/i18n";
-import { MetricBand } from "../../src/spa/components/MetricBand";
 import { AppsList, AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
 import { MembersPage } from "../../src/spa/pages/MembersPage";
-import { reviewEnabled, type AppsPayload } from "../../src/spa/pages/data";
+import { type AppsPayload } from "../../src/spa/pages/data";
 import { matchSpaRoute } from "../../src/spa/routes";
-import { slotTags } from "../helpers/token-colour";
 import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
 
@@ -46,10 +44,10 @@ const renderAppsPage = (): string =>
           payload: {
             viewer: { login: "mallory", role: "admin" },
             default_app: null,
+            available_apps: [],
             apps: [appRow({ installed: true })],
           },
           canCreate: true,
-          unavailableReason: "",
           onRetry: () => {},
         }),
       ),
@@ -62,7 +60,12 @@ const renderList = (apps: AppsPayload["apps"], pathname = "/dashboard/apps"): st
       renderToStaticMarkup(
         createElement(AppsList, {
           locale: "en",
-          payload: { viewer: { login: "mallory", role: "admin" }, default_app: null, apps },
+          payload: {
+            viewer: { login: "mallory", role: "admin" },
+            default_app: null,
+            available_apps: [],
+            apps,
+          },
         }),
       ),
     ),
@@ -351,8 +354,8 @@ describe("table horizontal padding (D5/A3)", () => {
 describe("empty-state copy (A6)", () => {
   test("guidance keys exist atomically in both locales", () => {
     for (const key of [
-      "apps.emptyTitle",
-      "apps.emptyDescription",
+      "apps.availableEmpty",
+      "apps.createdEmpty",
       "members.emptyTitle",
       "members.emptyDescription",
     ] as const) {
@@ -366,21 +369,29 @@ describe("empty-state copy (A6)", () => {
     }
   });
 
-  test("the retired single-line keys are gone from the rendered faces and dictionary", () => {
+  test("each empty section states its own served copy, and the retired keys are gone", () => {
     const apps = renderToStaticMarkup(
       createElement(AppsView, {
         locale: "en",
         state: "ok",
-        payload: { viewer: { login: "mallory", role: "member" }, default_app: null, apps: [] },
+        payload: {
+          viewer: { login: "mallory", role: "member" },
+          default_app: null,
+          available_apps: [],
+          apps: [],
+        },
         canCreate: true,
-        unavailableReason: "",
         onRetry: () => {},
       }),
     );
-    expect(apps).toContain(t("en", "apps.installed.emptyTitle"));
-    expect(apps).not.toMatch(/apps\.empty\b/);
+    expect(apps).toContain(t("en", "apps.availableEmpty"));
+    expect(apps).toContain(t("en", "apps.createdEmpty"));
+    // The single-line tab-era keys, and the pre-two-section guidance, are
+    // retired from the dictionary — no stale caller can bring them back.
     expect(isDictionaryKey("apps.empty")).toBe(false);
     expect(isDictionaryKey("members.empty")).toBe(false);
+    expect(isDictionaryKey("apps.installed.emptyTitle")).toBe(false);
+    expect(isDictionaryKey("apps.emptyTitle")).toBe(false);
   });
 
   test("the empty member list renders the guidance, never the retired key", async () => {
@@ -426,52 +437,6 @@ describe("empty-state copy (A6)", () => {
   });
 });
 
-describe("Create action is a boot capability (I-000082)", () => {
-  const APPS = [
-    {
-      github_slug: "demo",
-      github_name: null,
-      github_avatar_url: null,
-      github_app_id: 1,
-      status: "active" as const,
-      review_enabled: 1,
-      created_by: "mallory",
-      health: { latest: null, rejected24h: 0 },
-    },
-  ];
-
-  function renderFace(canCreate: boolean, apps: number, unavailableReason = "role"): string {
-    return renderToStaticMarkup(
-      createElement(AppsView, {
-        locale: "en",
-        state: "ok",
-        payload: { viewer: { login: "mallory", role: "member" }, default_app: null, apps: APPS.slice(0, apps) },
-        canCreate,
-        unavailableReason,
-        onRetry: () => {},
-      }),
-    );
-  }
-
-  test("a manager sees the Create control in the header and, when empty, in the guidance", () => {
-    expect(renderFace(true, 1)).toContain('data-slot="create-app-chooser"');
-    const empty = renderFace(true, 0);
-    expect(empty).toContain('data-slot="create-app-chooser"');
-    expect(empty.match(/data-slot="create-app-chooser"/g)?.length).toBe(1);
-  });
-
-  test("a caller who cannot create sees the control DISABLED with the reason, never a silent gap", () => {
-    for (const apps of [0, 1]) {
-      const html = renderFace(false, apps, t("en", "apps.createUnavailable.role"));
-      expect(html, `apps=${apps}`).toContain(t("en", "apps.create"));
-      expect(html, `apps=${apps}`).toMatch(/<button[^>]*disabled/);
-      expect(html, `apps=${apps}`).toContain(t("en", "apps.createUnavailable.role"));
-      expect(html, `apps=${apps}`).toContain(t("en", "apps.heading"));
-    }
-    expect(renderFace(false, 0)).toContain(t("en", "apps.installed.emptyTitle"));
-  });
-});
-
 describe("Apps list → App detail wayfinding (rendered)", () => {
   const ROW = {
     github_slug: "demo",
@@ -486,6 +451,7 @@ describe("Apps list → App detail wayfinding (rendered)", () => {
   const PAYLOAD = {
     viewer: { login: "mallory", role: "admin" as const },
     default_app: null,
+    available_apps: [],
     apps: [ROW],
   };
 
@@ -514,27 +480,6 @@ describe("Apps list → App detail wayfinding (rendered)", () => {
     expect(t("zh_CN", "apps.openAria", { name: "demo" })).toBe("打开 demo 详情");
   });
 
-  test("the empty Apps face keeps one Create control — creation is the only path", () => {
-    const renderFace = (apps: number): string =>
-      renderToStaticMarkup(
-        createElement(AppsView, {
-          locale: "en",
-          state: "ok",
-          payload: { ...PAYLOAD, apps: PAYLOAD.apps.slice(0, apps) },
-          canCreate: true,
-          unavailableReason: "",
-          onRetry: () => {},
-        }),
-      );
-    for (const apps of [0, 1]) {
-      const html = renderFace(apps);
-      expect(html.match(/data-slot="create-app-chooser"/g)?.length, `apps=${apps}`).toBe(1);
-      expect(html, `apps=${apps}`).toContain(t("en", "apps.create"));
-    }
-    expect(renderFace(0)).toContain(t("en", "apps.installed.emptyTitle"));
-    expect(renderFace(0)).toContain(t("en", "apps.installed.emptyDescription"));
-  });
-
   test("the Apps list loading face is the shared table skeleton", () => {
     const html = withLocation("/dashboard/acme/apps", () =>
       renderToStaticMarkup(
@@ -553,116 +498,11 @@ describe("Apps list → App detail wayfinding (rendered)", () => {
         state: "error",
         payload: null,
         canCreate: true,
-        unavailableReason: "",
         onRetry: () => {},
       }),
     );
     expect(html).toContain('role="alert"');
     expect(html).toContain(t("en", "common.loadFailed"));
     expect(html).toContain(t("en", "common.retry"));
-  });
-});
-
-describe("Apps list metric band (payload-proved facts only)", () => {
-  const APPS = [
-    appRow({
-      github_app_id: 1,
-      status: "active",
-      review_enabled: 1,
-      health: { latest: null, rejected24h: 2 },
-    }),
-    appRow({
-      github_app_id: 2,
-      status: "active",
-      review_enabled: 0,
-      health: { latest: null, rejected24h: 0 },
-    }),
-    appRow({
-      github_app_id: 3,
-      status: "disabled",
-      review_enabled: 0,
-      health: { latest: null, rejected24h: 1 },
-    }),
-  ];
-
-  function renderFace(apps: AppsPayload["apps"], state: "ok" | "error" = "ok"): string {
-    return decoded(
-      withLocation("/dashboard/acme/apps", () =>
-        renderToStaticMarkup(
-          createElement(AppsView, {
-            locale: "en",
-            state,
-            payload:
-              state === "ok"
-                ? { viewer: { login: "mallory", role: "admin" }, default_app: null, apps }
-                : null,
-            canCreate: true,
-            unavailableReason: "",
-            onRetry: () => {},
-          }),
-        ),
-      ),
-    );
-  }
-
-  const METRIC_CELL =
-    /data-slot="metric-key"[^>]*>([^<]*)<\/span><span data-slot="metric-value"[^>]*>([^<]*)</g;
-
-  test("three metric keys, each an AppsPayload fact — no 24h rejection figure", () => {
-    const html = renderFace(APPS);
-    const reviewOff = APPS.filter((app) => !reviewEnabled(app)).length;
-    expect([...html.matchAll(METRIC_CELL)].map((cell) => [cell[1] ?? "", cell[2] ?? ""])).toEqual([
-      [t("en", "apps.metricApps"), "3"],
-      [t("en", "apps.metricEnabled"), "2"],
-      [t("en", "apps.metricReviewOff"), String(reviewOff)],
-    ]);
-    expect(html).toContain(`>${t("en", "apps.headingDescription")}</p>`);
-  });
-
-  test("the empty list keeps its guidance and reports three honest zeroes", () => {
-    const empty = renderFace([]);
-    expect(empty).toContain(t("en", "apps.installed.emptyTitle"));
-    expect([...empty.matchAll(METRIC_CELL)].map((cell) => [cell[1] ?? "", cell[2] ?? ""])).toEqual([
-      [t("en", "apps.metricApps"), "0"],
-      [t("en", "apps.metricEnabled"), "0"],
-      [t("en", "apps.metricReviewOff"), "0"],
-    ]);
-  });
-
-  test("the error face has no facts to band and keeps its existing copy", () => {
-    const failed = renderFace([], "error");
-    expect(failed).not.toContain('data-slot="metric-band"');
-    expect(failed).toContain(t("en", "common.loadFailed"));
-  });
-
-  test("the row columns stay the five payload-proved facts", () => {
-    const headers = [...renderList(APPS).matchAll(/<th [^>]*>([\s\S]*?)<\/th>/g)].map((cell) =>
-      (cell[1] ?? "").trim(),
-    );
-    expect(headers).toEqual([
-      t("en", "apps.tableName"),
-      t("en", "apps.tableStatus"),
-      t("en", "apps.tableHealth"),
-      t("en", "apps.tableCreator"),
-    ]);
-  });
-
-  test("the band renders cell-for-cell the tone-free triple — no metric wears the alert face", () => {
-    const control = decoded(
-      renderToStaticMarkup(
-        createElement(MetricBand, {
-          metrics: [
-            { key: t("en", "apps.metricApps"), value: APPS.length },
-            {
-              key: t("en", "apps.metricEnabled"),
-              value: APPS.filter((app) => app.status !== "disabled").length,
-            },
-            { key: t("en", "apps.metricReviewOff"), value: APPS.filter((app) => !reviewEnabled(app)).length },
-          ],
-        }),
-      ),
-    );
-    expect(slotTags(renderFace(APPS), "metric-value")).toEqual(slotTags(control, "metric-value"));
-    expect(slotTags(renderFace(APPS), "metric-key")).toEqual(slotTags(control, "metric-key"));
   });
 });

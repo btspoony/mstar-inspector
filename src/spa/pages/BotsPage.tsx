@@ -282,15 +282,36 @@ function botColumns(
     },
   ];
 }
-/** 创建机器人: name required, description optional; a 201 reloads the list. */
+/**
+ * The created Bot's id, as the 201 body states it. A body without a usable id
+ * is not a creation the caller can act on — an embedded caller would have
+ * nothing to configure — so it is a failure, never a silent success.
+ */
+function createdBotId(body: string): string | null {
+  try {
+    const parsed = JSON.parse(body) as { id?: unknown };
+    return typeof parsed.id === "string" && parsed.id.trim() !== "" ? parsed.id : null;
+  } catch {
+    return null;
+  }
+}
+/** 创建机器人: name required, description optional; a 201 hands back the new Bot's id. */
 export function CreateBotDialog({
   locale,
   base,
+  onCreateStart,
   onCreated,
 }: {
   locale: SpaBoot["locale"];
   base: string;
-  onCreated: () => void;
+  /**
+   * Fired as the submit leaves, before the write is sent. A caller holding an
+   * ownership token opens its request here, so the answer is later judged
+   * against the address that asked — not against whichever one renders when
+   * the 201 finally arrives.
+   */
+  onCreateStart?: () => void;
+  onCreated: (botId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -316,20 +337,22 @@ export function CreateBotDialog({
     }
     setError(null);
     setBusy(true);
+    onCreateStart?.();
     try {
       const trimmedDescription = description.trim();
-      const { status } = await postJson(`${base}/api/review-bots`, {
+      const { status, body } = await postJson(`${base}/api/review-bots`, {
         name: trimmed,
         ...(trimmedDescription === "" ? {} : { description: trimmedDescription }),
       });
-      if (status !== 201) {
+      const created = status === 201 ? createdBotId(body) : null;
+      if (created === null) {
         setError(t(locale, "bots.create.failed"));
         return;
       }
       setName("");
       setDescription("");
       setOpen(false);
-      onCreated();
+      onCreated(created);
     } catch {
       setError(t(locale, "bots.create.failed"));
     } finally {

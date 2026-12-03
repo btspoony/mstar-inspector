@@ -837,7 +837,9 @@ describe("shared bots a workspace may create a target on", () => {
     const db = createMigratedTestD1();
     seedWorkspace(db, "ws-other");
     seedScopedBot(db, "bot-shared", { workspaceId: "ws-other", scope: "shared", sharedAt: NOW, name: "Alpha" });
-    db.raw.prepare("UPDATE github_apps SET github_slug = 'alpha-app' WHERE id = 'bot-shared'").run();
+    db.raw
+      .prepare("UPDATE github_apps SET github_slug = 'alpha-app', github_avatar_url = ? WHERE id = 'bot-shared'")
+      .run("https://avatars.githubusercontent.com/in/1234?s=120&v=4");
     seedTargetIn(db, "bot-shared", WS);
     seedTargetIn(db, "bot-shared", WS, true);
     seedTargetIn(db, "bot-shared", "ws-other");
@@ -855,10 +857,14 @@ describe("shared bots a workspace may create a target on", () => {
 
     // F9: the CHOOSER is the App face — a shared GitHub App, selected by
     // `github_apps.scope`, with the App's own display chain (`github_name` is
-    // absent here, so it falls back to the slug), description and owner.
+    // absent here, so it falls back to the slug), description and owner. The
+    // card also carries the numeric App id and the cached icon URL, because the
+    // installation page addresses the App it was opened for by number.
     expect(await store.listSharedApps(WS)).toEqual([
       {
         id: "bot-shared",
+        github_app_id: githubAppIdOf(db, "bot-shared"),
+        github_avatar_url: "https://avatars.githubusercontent.com/in/1234?s=120&v=4",
         github_slug: "alpha-app",
         name: "alpha-app",
         github_description: null,

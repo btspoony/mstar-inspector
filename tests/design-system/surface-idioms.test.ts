@@ -246,6 +246,7 @@ const APPS_LIST = withLocation("/dashboard/acme/apps", () =>
       payload: {
         viewer: { login: "mallory", role: "admin" },
         default_app: null,
+        available_apps: [],
         apps: [
           {
             github_slug: "demo",

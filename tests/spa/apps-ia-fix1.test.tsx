@@ -1,29 +1,43 @@
 /**
- * Fix-round-1 pins for the Apps IA (F1/F2/F3/F5/F9/F16). These are behavioural:
- * each asserts what the surface DOES with a given payload, not how it is
- * spelled — membership, the real default, the corrected URL, a failed read
- * kept distinct from an empty one, and the ownership/manage split.
+ * The Apps address contract after the IA change: the Installed/Created tabs
+ * retired, so a bookmark naming one loses that spelling and nothing else —
+ * the card's `install` intent and every unrelated parameter stay. Membership is
+ * a served card fact, never inferred from `apps[].installed` or a Bot, and an
+ * owned App is correctly discoverable above while it stays manageable below.
  */
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { t } from "../../src/i18n";
-import {
-  AppsView,
-  appsTabOf,
-  appsTabQuery,
-  installedAppsOf,
-} from "../../src/spa/pages/AppsPage";
-import type { AppsPayload } from "../../src/spa/pages/data";
+import { t, isDictionaryKey } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import { AppsPage, AppsView, withoutRetiredListTab } from "../../src/spa/pages/AppsPage";
+import type { AppsPayload, AvailableAppCard } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
+import { installDom, withMarkup } from "./dom";
 
-const app = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload["apps"][number] => ({
+const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
+  id: "app-1",
+  github_app_id: 101,
+  name: "Demo App",
+  slug: "demo-app",
+  avatar_url: null,
+  description: null,
+  owner_workspace_name: "Acme",
+  owned: true,
+  is_platform: false,
+  installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+  pending_installations: [],
+  ...overrides,
+});
+
+const appRow = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload["apps"][number] => ({
   github_app_id: 101,
   owned: true,
   installed: false,
   month: null,
-  github_slug: "demo",
-  github_name: null,
+  github_slug: "demo-app",
+  github_name: "Demo App",
   github_avatar_url: null,
   status: "active",
   review_enabled: 1,
@@ -32,97 +46,160 @@ const app = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload[
   ...overrides,
 });
 
-const payload = (apps: AppsPayload["apps"], extra: Partial<AppsPayload> = {}): AppsPayload => ({
+const payload = (cards: AvailableAppCard[], extra: Partial<AppsPayload> = {}): AppsPayload => ({
   viewer: { login: "mallory", role: "admin" },
-  apps,
+  apps: [],
+  available_apps: cards,
   shared_bots: [],
-  default_app: null,
+  default_app: { bot_id: null, github_app_id: null, platform_app: null },
+  month_plan_rp: null,
   ...extra,
 });
 
-const render = (apps: AppsPayload, tab: "installed" | "created" = "installed"): string =>
+const render = (data: AppsPayload): string =>
   withLocation("/dashboard/acme/apps", () =>
     renderToStaticMarkup(
       createElement(AppsView, {
         locale: "en",
         state: "ok",
-        payload: apps,
+        payload: data,
         canCreate: true,
-        unavailableReason: "",
-        tab,
+        claimWorkspaceId: "ws_a",
         onRetry: () => {},
       }),
     ),
   );
 
-describe("F1 — installed membership is an installation relation, not visibility", () => {
-  test("only rows the server marked installed join the installed set", () => {
-    const created = app({ github_app_id: 101, owned: true, installed: false });
-    const installed = app({ github_app_id: 202, owned: false, installed: true });
-    expect(installedAppsOf(payload([created, installed])).map((row) => row.github_app_id)).toEqual([202]);
+const BOOT: SpaBoot = {
+  locale: "en",
+  login: "octocat",
+  name: "The Octocat",
+  workspaceRef: "acme",
+  canCreateApp: true,
+  memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+};
+
+describe("the retired list tabs", () => {
+  test("installed and created are removed from the address, other state kept", () => {
+    const cases: Array<[string, string | null]> = [
+      ["?tab=installed", "/dashboard/acme/apps"],
+      ["?tab=created", "/dashboard/acme/apps"],
+      ["?tab=created&install=42", "/dashboard/acme/apps?install=42"],
+      ["?foo=1&tab=installed&install=42", "/dashboard/acme/apps?foo=1&install=42"],
+      ["?install=42", null],
+      ["?foo=1", null],
+      // The legacy bots tab belongs to its redirect, not to this normalisation.
+      ["?tab=bots", null],
+    ];
+    for (const [search, expected] of cases) {
+      expect(withLocation(`/dashboard/acme/apps${search}`, () => withoutRetiredListTab())).toBe(expected);
+    }
   });
 
-  test("an owned-but-uninstalled App appears on created and NOT on installed", () => {
-    const onlyCreated = payload([app({ github_app_id: 101, owned: true, installed: false })]);
-    const installedFace = render(onlyCreated, "installed");
-    expect(installedFace).toContain(t("en", "apps.installed.emptyTitle"));
-    const createdFace = render(onlyCreated, "created");
-    expect(createdFace).toContain("demo");
+  test("the address fragment survives the retirement untouched", () => {
+    const at = (search: string, hash: string, expected: string | null): void => {
+      expect(
+        withLocation(`/dashboard/acme/apps${search}${hash}`, () => withoutRetiredListTab()),
+      ).toBe(expected);
+    };
+    at("?tab=created", "#available", "/dashboard/acme/apps#available");
+    at("?tab=installed&install=42", "#available", "/dashboard/acme/apps?install=42#available");
+    at("?install=42", "#available", null);
   });
 
-  test("the installed table carries a month cell and never reads 0/limit when unmounted", () => {
-    // F1: the month state comes from the mounted chain, so an own bot's chain
-    // renders own-bot unlimited against the chain's spend — in Credits.
-    const face = render(
-      payload([app({ installed: true, month: { used_rp: 0, owned: true, multiplier: 1 } })], { month_plan_rp: 5000 }),
-    );
-    expect(face).toContain(t("en", "credits.usedThisMonth"));
-    expect(face).toContain(t("en", "credits.unlimitedOwn", { used: "0.00" }));
+  test("mounting on a retired tab rewrites the address in place", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=created&install=42");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify(payload([card()])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
+      await act(async () => {});
+      // The install intent survives; only the retired tab spelling is gone.
+      expect(win.location.search).toBe("?install=42");
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
   });
 });
 
-describe("F2 — URL truth", () => {
-  test("an unknown nonempty tab resolves to the real default, and the default is omitted", () => {
-    expect(appsTabOf("?tab=bogus")).toBe("installed");
-    expect(appsTabOf("?tab=created")).toBe("created");
-    expect(appsTabOf("")).toBe("installed");
-    // The retired bots tab is a redirect, not a tab: it resolves to the default here.
-    expect(appsTabOf("?tab=bots")).toBe("installed");
-    expect(appsTabQuery("created", "created")).toBe("");
-    expect(appsTabQuery("installed", "created")).toBe("?tab=installed");
-    expect(appsTabQuery("installed", "installed")).toBe("");
+describe("membership is a card fact, never inferred locally", () => {
+  test("an App row marked installed does not make its card installed", () => {
+    const html = render(payload([card()], { apps: [appRow({ installed: true })] }));
+    expect(html).toContain(t("en", "apps.cardStateNotInstalled"));
+    expect(html).not.toContain(t("en", "apps.cardStateInstalled"));
   });
-});
 
-describe("F16 — pending rows name the App from the payload", () => {
-  test("the pending row prints the joined App name, never a local id", () => {
+  test("an App row without a card never invents one", async () => {
+    const html = render(payload([], { apps: [appRow({ installed: true })] }));
+    await withMarkup(html, (container) => {
+      expect(container.querySelectorAll('[data-slot="available-app-card"]')).toHaveLength(0);
+      // It is still manageable below, where ownership — not installation — is the fact.
+      expect(container.textContent).toContain("Demo App");
+    });
+  });
+
+  test("an owned App is discoverable above and manageable below", async () => {
+    const html = render(payload([card()], { apps: [appRow()] }));
+    await withMarkup(html, (container) => {
+      const cards = container.querySelectorAll('[data-slot="available-app-card"]');
+      expect(cards).toHaveLength(1);
+      expect(container.querySelector('a[href="/dashboard/acme/apps/101?from=created"]')).not.toBeNull();
+    });
+  });
+
+  test("a pending candidate names its App from the card, never a local id", async () => {
     const html = render(
-      payload([], {
-        pending_installations: [
-          {
-            installation_id: 9,
-            account_login: "acme",
-            seen_at: "2026-01-01T00:00:00Z",
-            app_id: "app-local-1",
-            app_github_app_id: 4242,
-            app_name: "Acme Inspector",
-            can_bind: true,
-            claim_mode: "repo",
-          },
-        ],
-      }),
-      "installed",
+      payload([
+        card({
+          id: "app-local-1",
+          pending_installations: [
+            {
+              installation_id: 9,
+              account_login: "acme",
+              seen_at: "2026-12-01T00:00:00Z",
+              app_id: "app-local-1",
+              app_github_app_id: 101,
+              app_name: "Row Label",
+              can_bind: true,
+              claim_mode: "installation",
+            },
+          ],
+        }),
+      ]),
     );
-    expect(html).toContain("Acme Inspector");
-    expect(html).not.toContain("app-local-1");
+    await withMarkup(html, (container) => {
+      const rendered = container.querySelector('[data-slot="available-app-card"]')?.textContent ?? "";
+      // The App identity is the served card's; the candidate row contributes
+      // only the account it belongs to.
+      expect(rendered).toContain("Demo App");
+      expect(rendered).toContain("acme");
+      // The row's local ids address data, never copy.
+      expect(rendered).not.toContain("Row Label");
+      expect(rendered).not.toContain("app-local-1");
+    });
   });
 });
 
-describe("F9 — the installed empty state offers both documented actions", () => {
-  test("browse-shared and create are both reachable when the tab is empty", () => {
-    const html = render(payload([]), "installed");
-    expect(html).toContain(t("en", "apps.installed.emptyDescription"));
-    expect(html).toContain(t("en", "apps.installed.browseShared"));
-    expect(html).toContain(t("en", "apps.create"));
+describe("the two section headings", () => {
+  test("both sections are titled, in reading order, with no tab strip", () => {
+    const html = render(payload([card()]));
+    const available = html.indexOf(t("en", "apps.availableTitle"));
+    const created = html.indexOf(t("en", "apps.createdTitle"));
+    expect(available).toBeGreaterThanOrEqual(0);
+    expect(created).toBeGreaterThan(available);
+    expect(html.match(/role="tab"/g) ?? []).toHaveLength(0);
+    // The list-tab copy is retired from the dictionary, so it cannot come back
+    // through a stale caller either.
+    expect(isDictionaryKey("apps.tabInstalled")).toBe(false);
+    expect(isDictionaryKey("apps.tabCreated")).toBe(false);
   });
 });

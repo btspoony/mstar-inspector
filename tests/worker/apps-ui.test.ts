@@ -722,26 +722,10 @@ describe("GET /dashboard/:ref/api/apps — the shared-bot block", () => {
       expect(body.shared_bots).toEqual([
         { id: "app-platform", github_slug: "platform-app", name: "Platform App", target_count: 0 },
       ]);
-      // F9: `shared_apps` is the marketplace CHOOSER — shared GitHub Apps
-      // selected by `github_apps.scope`. `name` is the App's DISPLAY CHAIN
-      // (github_name → slug → numeric id); this fixture cached no
-      // `github_name`, so it falls back to the slug. Description, owner and
-      // the owner's chain capability ride along.
-      expect((body as unknown as { shared_apps: unknown }).shared_apps).toEqual([
-        {
-          id: "app-platform",
-          github_slug: "platform-app",
-          name: "platform-app",
-          github_description: null,
-          owner_workspace_id: "ws-other",
-          owner_workspace_name: "ws-other",
-          // The owner's chain exists (createApp writes it), so the card names
-          // what a bind would mount: the App's own bot, whose model chain the
-          // fixture left empty — hence the em dash, never a placeholder.
-          capability: "Platform App: —",
-          target_count: 0,
-        },
-      ]);
+      // The retired marketplace chooser block is gone from the payload: the
+      // available cards read `available_apps`, so a `shared_apps` block would
+      // be a second catalog with no consumer.
+      expect(body).not.toHaveProperty("shared_apps");
       expect(body.apps.map((app) => app.github_app_id).sort()).toEqual([MALLORY_APP_ID, ADA_APP_ID]);
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {

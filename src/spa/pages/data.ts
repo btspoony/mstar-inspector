@@ -106,7 +106,7 @@ export type AppsPayload = {
     };
   }>;
   shared_bots?: SharedBotRow[];
-  shared_apps?: SharedAppCard[];
+  available_apps: AvailableAppCard[];
   default_app: ResolvedDefaultAppPayload | null;
   pending_installations?: PendingBindRow[];
   month_plan_rp?: number | null;
@@ -227,30 +227,175 @@ export type SharedBotRow = {
   capability?: string | null;
   target_count: number;
 };
-/** F9: one shared App card — the marketplace chooser's unit. */
-export type SharedAppCard = {
-  id: string;
-  github_slug: string | null;
-  name: string;
-  github_description: string | null;
-  owner_workspace_id: string | null;
-  owner_workspace_name: string | null;
-  capability: string | null;
-  target_count: number;
+export type AppInstallation = {
+  state: "not_installed" | "pending" | "installed";
+  next_step: "github" | "claim" | "bots" | null;
+  confirmed: boolean;
+  ready_bot_count: number;
 };
-function isSharedAppCard(value: unknown): value is SharedAppCard {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    (value.github_slug === null || typeof value.github_slug === "string") &&
-    typeof value.name === "string" &&
-    (value.github_description === null || typeof value.github_description === "string") &&
-    (value.owner_workspace_id === null || typeof value.owner_workspace_id === "string") &&
-    (value.owner_workspace_name === null || typeof value.owner_workspace_name === "string") &&
-    (value.capability === null || typeof value.capability === "string") &&
-    typeof value.target_count === "number"
-  );
+export type AvailableAppCard = {
+  id: string;
+  github_app_id: number;
+  name: string;
+  slug: string | null;
+  avatar_url: string | null;
+  description: string | null;
+  owner_workspace_name: string | null;
+  owned: boolean;
+  is_platform: boolean;
+  installation: AppInstallation;
+  pending_installations: PendingBindRow[];
+};
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
+function isAppInstallation(value: unknown): value is AppInstallation {
+  if (!isRecord(value) || typeof value.confirmed !== "boolean" ||
+      typeof value.ready_bot_count !== "number" || !Number.isSafeInteger(value.ready_bot_count) ||
+      value.ready_bot_count < 0) return false;
+  return (value.state === "not_installed" && value.next_step === "github") ||
+    (value.state === "pending" && (value.next_step === "claim" || value.next_step === "bots")) ||
+    (value.state === "installed" && value.next_step === null && value.confirmed && value.ready_bot_count > 0);
+}
+function isAvailableAppCard(value: unknown): value is AvailableAppCard {
+  return isRecord(value) && typeof value.id === "string" && value.id.length > 0 &&
+    isPositiveSafeInteger(value.github_app_id) && typeof value.name === "string" &&
+    isNullableString(value.slug) && isNullableString(value.avatar_url) &&
+    isNullableString(value.description) && isNullableString(value.owner_workspace_name) &&
+    typeof value.owned === "boolean" && typeof value.is_platform === "boolean" &&
+    isAppInstallation(value.installation) && Array.isArray(value.pending_installations) &&
+    value.pending_installations.every((row: unknown) => isPendingBindRow(row) &&
+      isPositiveSafeInteger(row.installation_id) && row.app_id === value.id &&
+      row.app_github_app_id === value.github_app_id && typeof row.can_bind === "boolean" &&
+      isClaimMode(row.claim_mode));
+}
+export type BotSetupReadiness = {
+  ready: boolean;
+  reason: "unavailable" | "archived" | "runtime_unavailable" | "model_chain_missing" |
+    "provider_configuration_missing" | "configuration_invalid" | null;
+};
+export type InstallationBotChoice = {
+  id: string;
+  name: string;
+  description: string | null;
+  owned: boolean;
+  can_manage: boolean;
+  readiness: BotSetupReadiness;
+};
+export type AppInstallationSetupPayload = {
+  app: AvailableAppCard;
+  can_manage: boolean;
+  selected_bot_ids: string[];
+  bots: InstallationBotChoice[];
+  pending_installations: PendingBindRow[];
+};
+export type AppChainSavePayload =
+  | { saved: true; refresh_needed: false; chain: AppChainEntry[]; installation: AppInstallation }
+  | { saved: true; refresh_needed: true; key: "apps.installation.savedRefreshNeeded"; message: string };
+
+function isNonblankId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function isBotSetupReadiness(value: unknown): value is BotSetupReadiness {
+  return isRecord(value) && ((value.ready === true && value.reason === null) ||
+    (value.ready === false && typeof value.reason === "string" && ["unavailable", "archived", "runtime_unavailable", "model_chain_missing",
+      "provider_configuration_missing", "configuration_invalid"].includes(value.reason)));
+}
+function isInstallationBotChoice(value: unknown): value is InstallationBotChoice {
+  return isRecord(value) && isNonblankId(value.id) && typeof value.name === "string" &&
+    isNullableString(value.description) && typeof value.owned === "boolean" &&
+    typeof value.can_manage === "boolean" && isBotSetupReadiness(value.readiness) &&
+    (!value.can_manage || (value.owned && value.readiness.reason !== "archived" && value.readiness.reason !== "unavailable")) &&
+    (value.owned || value.readiness.ready || value.readiness.reason === "unavailable");
+}
+export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPayload | null {
+  if (!isRecord(data) || !isAvailableAppCard(data.app) || typeof data.can_manage !== "boolean" ||
+      !Array.isArray(data.selected_bot_ids) || !data.selected_bot_ids.every(isNonblankId) ||
+      new Set(data.selected_bot_ids).size !== data.selected_bot_ids.length ||
+      !Array.isArray(data.bots) || !data.bots.every(isInstallationBotChoice) ||
+      new Set(data.bots.map((bot) => bot.id)).size !== data.bots.length ||
+      data.bots.some((bot) => bot.can_manage && !data.can_manage) ||
+      !Array.isArray(data.pending_installations) || !data.pending_installations.every(isPendingBindRow)) return null;
+  const { app, pending_installations } = data;
+  const pending = app.pending_installations;
+  if (pending.length !== pending_installations.length ||
+      new Set(pending.map((row) => row.installation_id)).size !== pending.length ||
+      pending.some((row, index) => {
+        const other = pending_installations[index]!;
+        return row.can_bind !== data.can_manage || row.app_name !== app.name ||
+          row.installation_id !== other.installation_id || row.account_login !== other.account_login ||
+          row.seen_at !== other.seen_at || row.app_id !== other.app_id || row.app_github_app_id !== other.app_github_app_id ||
+          row.app_name !== other.app_name || row.can_bind !== other.can_bind || row.claim_mode !== other.claim_mode;
+      })) return null;
+  const ready = new Set(data.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id));
+  const installation = data.app.installation;
+  if (installation.ready_bot_count !== data.selected_bot_ids.filter((id) => ready.has(id)).length ||
+      (installation.state === "installed" && installation.ready_bot_count !== data.selected_bot_ids.length) ||
+      (installation.next_step === "bots" && installation.confirmed && data.selected_bot_ids.length > 0 &&
+        installation.ready_bot_count === data.selected_bot_ids.length) ||
+      (installation.next_step === "claim" && pending.length === 0) ||
+      (installation.state === "not_installed" && pending.length !== 0)) return null;
+  return { app: data.app, can_manage: data.can_manage, selected_bot_ids: data.selected_bot_ids,
+    bots: data.bots, pending_installations: data.pending_installations };
+}
+export function parseAppChainSave(data: unknown): AppChainSavePayload | null {
+  if (!isRecord(data) || data.saved !== true) return null;
+  if (data.refresh_needed === true) {
+    if (data.key !== "apps.installation.savedRefreshNeeded" || typeof data.message !== "string" ||
+        data.message.trim() === "" || "chain" in data || "installation" in data) return null;
+    return { saved: true, refresh_needed: true, key: data.key, message: data.message };
+  }
+  if (data.refresh_needed !== false || !Array.isArray(data.chain) || !data.chain.every(isAppChainEntry) ||
+      !isAppInstallation(data.installation) || "key" in data || "message" in data) return null;
+  const { chain, installation } = data;
+  if (new Set(chain.map((row) => row.bot_id)).size !== chain.length ||
+      chain.some((row, index) => !isNonblankId(row.bot_id) || row.position <= 0 ||
+        (index > 0 && row.position <= chain[index - 1]!.position)) ||
+      installation.ready_bot_count > chain.length ||
+      (installation.state === "installed" && (installation.ready_bot_count !== chain.length ||
+        chain.some((row) => !row.available || row.archived)))) return null;
+  return { saved: true, refresh_needed: false, chain, installation };
+}
+
+/**
+ * How far along the three-step install one served installation fact has
+ * travelled. `proven` is a step the server's own state has passed — no local
+ * inference — `current` is the step that fact names, and `upcoming` is a step
+ * whose work depends on the current one.
+ */
+export type InstallationStep = "proven" | "current" | "upcoming";
+
+export function installationStepFacts(installation: AppInstallation): {
+  github: InstallationStep;
+  claim: InstallationStep;
+  bots: InstallationStep;
+} {
+  if (installation.state === "installed") {
+    return { github: "proven", claim: "proven", bots: "proven" };
+  }
+  if (installation.state === "not_installed" || installation.next_step === "github") {
+    return { github: "current", claim: "upcoming", bots: "upcoming" };
+  }
+  if (installation.next_step === "claim") {
+    return { github: "proven", claim: "current", bots: "upcoming" };
+  }
+  return { github: "proven", claim: "proven", bots: "current" };
+}
+/**
+ * Whether this draft may be confirmed: the caller manages the workspace, the
+ * draft is nonempty, and every drafted Bot is one the server reports ready.
+ * Readiness — not `can_manage` — is the gate: a shared Bot this workspace does
+ * not configure is still mountable once its owner made it ready.
+ */
+export function installationConfirmable(
+  payload: AppInstallationSetupPayload,
+  draft: string[],
+): boolean {
+  if (!payload.can_manage || draft.length === 0) return false;
+  const ready = new Set(payload.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id));
+  return draft.every((id) => ready.has(id));
+}
+
 function isSharedBotRow(value: unknown): value is SharedBotRow {
   return (
     isRecord(value) &&
@@ -2146,6 +2291,7 @@ export function parseApps(data: unknown): AppsPayload | null {
   // or malformed block is a payload this face cannot read.
   const defaultApp = parseDefaultApp(data.default_app);
   if (defaultApp === undefined) return null;
+  if (!Array.isArray(data.available_apps) || !data.available_apps.every(isAvailableAppCard)) return null;
   if (data.month_plan_rp === undefined && data.quota_error !== true) return null;
   for (const app of data.apps) {
     if (!isRecord(app)) return null;
@@ -2162,7 +2308,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     ...(data as AppsPayload),
     default_app: defaultApp,
     shared_bots: parseSharedBots(data.shared_bots),
-    shared_apps: Array.isArray(data.shared_apps) ? data.shared_apps.filter(isSharedAppCard) : [],
+    available_apps: data.available_apps,
     pending_installations: pending,
   };
 }
@@ -2196,7 +2342,7 @@ export type RepositoryAppOption = {
 export type ResolvedDefaultAppPayload = {
   bot_id: string | null;
   github_app_id: number | null;
-  platform_app: { slug: string | null; installed: boolean } | null;
+  platform_app: { id: string; github_app_id: number; name: string; slug: string | null; installed: boolean } | null;
 };
 /**
  * The `default_app` block, all-or-nothing like every other payload field:
@@ -2214,12 +2360,15 @@ export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | nul
     return { bot_id: value.bot_id, github_app_id: value.github_app_id, platform_app: null };
   }
   if (!isRecord(platform)) return undefined;
+  if (typeof platform.id !== "string" || platform.id.length === 0 ||
+      !isPositiveSafeInteger(platform.github_app_id) || typeof platform.name !== "string") return undefined;
   if (platform.slug !== null && typeof platform.slug !== "string") return undefined;
   if (typeof platform.installed !== "boolean") return undefined;
   return {
     bot_id: value.bot_id,
     github_app_id: value.github_app_id,
-    platform_app: { slug: platform.slug, installed: platform.installed },
+    platform_app: { id: platform.id, github_app_id: platform.github_app_id, name: platform.name,
+      slug: platform.slug, installed: platform.installed },
   };
 }
 /** One repository an installation grants — the dialog's multi-select option. */

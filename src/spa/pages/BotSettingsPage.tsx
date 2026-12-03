@@ -292,9 +292,14 @@ export function BotPricingSection({
  * renders this view — its sections are ABSENT there, not read-only — so this
  * view holds no non-manager branch. `payload.can_manage` still gates the
  * store's writes; hiding is never the guard.
+ *
+ * `base` is the workspace being configured, passed in by the caller that
+ * mounted this view. An embedded panel passes ITS workspace, so no section
+ * below here may re-derive the address from the page it is rendered on.
  */
 export function BotSettingsView({
   locale,
+  base,
   payload,
   groups,
   modelsLoading = false,
@@ -302,6 +307,7 @@ export function BotSettingsView({
   onReload,
 }: {
   locale: SpaBoot["locale"];
+  base: string;
   payload: BotSettingsPayload;
   groups: ModelOptionGroup[];
   modelsLoading?: boolean;
@@ -309,8 +315,8 @@ export function BotSettingsView({
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const { app } = payload;
-  const botApiPath = `${apiBase()}/api/review-bots/${encodeURIComponent(app.id)}`;
-  const base = `${apiBase()}/review-bots/${encodeURIComponent(app.id)}/settings`;
+  const botApiPath = `${base}/api/review-bots/${encodeURIComponent(app.id)}`;
+  const settingsPath = `${base}/review-bots/${encodeURIComponent(app.id)}/settings`;
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [busy, setBusy] = useState(false);
   const [providersNotice, setProvidersNotice] = useState<OpNotice | null>(null);
@@ -325,7 +331,7 @@ export function BotSettingsView({
     let status: number;
     let body: string;
     try {
-      ({ status, body } = await postForm(base, fields));
+      ({ status, body } = await postForm(settingsPath, fields));
     } catch {
       return { kind: "error", message: t(locale, "common.saveFailed"), reloaded: false };
     }
@@ -380,7 +386,7 @@ export function BotSettingsView({
         const slot = configuredKeySlot(payload.configured_providers, action.provider, action.keyId);
         let outcome: OpNotice;
         try {
-          const res = await postForm(`${base}/key/delete`, {
+          const res = await postForm(`${settingsPath}/key/delete`, {
             provider: action.provider,
             key_id: action.keyId,
           });
@@ -407,6 +413,7 @@ export function BotSettingsView({
         <SandboxSection locale={locale} payload={payload} onSettings={submitSettings} />
         <ProvidersSection
           locale={locale}
+          base={base}
           payload={payload}
           onVerify={submitVerify}
           onSettings={submitSettings}

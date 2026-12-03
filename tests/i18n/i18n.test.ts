@@ -337,25 +337,17 @@ describe("App detail IA copy", () => {
   });
 });
 
-describe("creation chooser copy", () => {
-  const KEYS = [
-    "apps.createDialog.githubTitle",
-    "apps.createDialog.description",
-    "apps.createDialog.botTargets",
-    "apps.createDialog.noSharedBots",
-    "apps.createDialog.selfHostedSubmit",
-  ] as const;
-
-  test("every chooser key exists in both locales", () => {
-    for (const key of KEYS) {
-      expect(isDictionaryKey(key), key).toBe(true);
-      expect(t("en", key).length, key).toBeGreaterThan(0);
-      expect(t("zh_CN", key).length, key).toBeGreaterThan(0);
-    }
-  });
-
-  test("the official-mode form's keys are removed, not aliased", () => {
+describe("the retired creation chooser copy", () => {
+  test("every chooser key is removed from both locales, not aliased", () => {
+    // The chooser itself is gone: the creation entry is the manifest-start
+    // form inside MY CREATED, and the marketplace list is `available_apps`.
     for (const key of [
+      "apps.createDialog.githubTitle",
+      "apps.createDialog.description",
+      "apps.createDialog.botTargets",
+      "apps.createDialog.noSharedBots",
+      "apps.createDialog.selfHostedSubmit",
+      "apps.createDialog.shared",
       "apps.createDialog.modeOfficial",
       "apps.createDialog.modeSelfHosted",
       "apps.createDialog.botLabel",
@@ -366,11 +358,6 @@ describe("creation chooser copy", () => {
     ] as const) {
       expect(isDictionaryKey(key), key).toBe(false);
     }
-  });
-
-  test("the bot option carries its name and this workspace's target count", () => {
-    expect(t("en", "apps.createDialog.botTargets", { name: "Platform", count: 3 })).toContain("3");
-    expect(t("zh_CN", "apps.createDialog.botTargets", { name: "Platform", count: 3 })).toContain("3");
   });
 
   test("the existing Create label and its unavailable reasons are not reworded", () => {

@@ -1,28 +1,44 @@
 /**
- * Task 5 — the Apps list faces (ADR: two origins, two faces; prototype screen
- * 1): every detail link carries its origin, the ONE create action opens
- * 创建 GitHub App with the manifest POST as its primary path, an App this
- * workspace already installed is never offered for install again, a pending
- * installation renders inside its App's row, and spend reads 本月已用 in
- * Credits with no 24h rejection figure anywhere.
+ * T5 — the Apps page's two stacked sections. These are behavioural pins on the
+ * C1 payload: AVAILABLE APPS renders one card per server-served identity
+ * (platform first, server order, never a second catalog), each card states one
+ * of the three installation facts with its own action, the pending account
+ * candidates ride on their card, and MY CREATED below keeps the owned-App list
+ * with the ONE creation action. No tabs, no header metrics, no header create.
  */
 import { describe, expect, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import { type Element as DomElement } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
-import { AppsPage, AppsView, choosableSharedApps, installedAppIdsOf } from "../../src/spa/pages/AppsPage";
-import type { AppsPayload, SharedAppCard } from "../../src/spa/pages/data";
+import { AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
+import type { AppsPayload, AvailableAppCard, PendingBindRow } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
 
-const app = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload["apps"][number] => ({
+const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
+  id: "app-1",
+  github_app_id: 101,
+  name: "Demo App",
+  slug: "demo-app",
+  avatar_url: null,
+  description: "Reviews with the demo Bot.",
+  owner_workspace_name: "Acme",
+  owned: true,
+  is_platform: false,
+  installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+  pending_installations: [],
+  ...overrides,
+});
+
+const appRow = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload["apps"][number] => ({
   github_app_id: 101,
   owned: true,
-  installed: true,
+  installed: false,
   month: null,
-  github_slug: "demo",
+  github_slug: "demo-app",
   github_name: "Demo App",
   github_avatar_url: null,
   status: "active",
@@ -32,44 +48,53 @@ const app = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload[
   ...overrides,
 });
 
-const payload = (apps: AppsPayload["apps"], extra: Partial<AppsPayload> = {}): AppsPayload => ({
+const payload = (cards: AvailableAppCard[], extra: Partial<AppsPayload> = {}): AppsPayload => ({
   viewer: { login: "mallory", role: "admin" },
-  apps,
+  apps: [],
+  available_apps: cards,
   shared_bots: [],
-  default_app: null,
+  // A resolved read always states the default block; `null` is the platform
+  // fact, never a missing field.
+  default_app: { bot_id: null, github_app_id: null, platform_app: null },
   // The route always states the plan fact: `null` is its known-unlimited
-  // spelling, and a payload without it is the F10 unknown state — never a
-  // silent unlimited.
+  // spelling, and a payload without it is the unknown state.
   month_plan_rp: null,
   ...extra,
 });
 
-const render = (data: AppsPayload, tab: "installed" | "created"): string =>
+type ViewOverrides = {
+  canCreate?: boolean;
+  canManage?: boolean;
+  createBlock?: "plan" | "role" | "workspace" | null;
+  claimWorkspaceId?: string | null;
+};
+
+const render = (data: AppsPayload, overrides: ViewOverrides = {}): string =>
   withLocation("/dashboard/acme/apps", () =>
     renderToStaticMarkup(
       createElement(AppsView, {
         locale: "en",
         state: "ok",
         payload: data,
-        canCreate: true,
-        unavailableReason: "",
-        tab,
+        canCreate: overrides.canCreate ?? true,
+        canManage: overrides.canManage,
+        createBlock: overrides.createBlock,
+        claimWorkspaceId: overrides.claimWorkspaceId ?? "ws_a",
         onRetry: () => {},
       }),
     ),
   );
 
-describe("origin on every detail link", () => {
-  test("installed rows link with ?from=installed", () => {
-    const html = render(payload([app()]), "installed");
-    expect(html).toContain('href="/dashboard/acme/apps/101?from=installed"');
-  });
-
-  test("created rows link with ?from=created", () => {
-    const html = render(payload([app()]), "created");
-    expect(html).toContain('href="/dashboard/acme/apps/101?from=created"');
-  });
-});
+const PENDING: PendingBindRow = {
+  installation_id: 88123,
+  account_login: "acme-org",
+  seen_at: "2026-12-01T08:14:00Z",
+  app_id: "app-1",
+  app_github_app_id: 101,
+  app_name: "Demo App",
+  can_bind: true,
+  claim_mode: "installation",
+};
 
 const BOOT: SpaBoot = {
   locale: "en",
@@ -80,47 +105,214 @@ const BOOT: SpaBoot = {
   memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
 };
 
-const SHARED_INSTALLED: SharedAppCard = {
-  id: "app-shared-installed",
-  github_slug: "shared-installed",
-  name: "Installed Shared App",
-  github_description: null,
-  owner_workspace_id: "ws-platform",
-  owner_workspace_name: "Platform",
-  capability: null,
-  target_count: 0,
-};
-const SHARED_FRESH: SharedAppCard = {
-  ...SHARED_INSTALLED,
-  id: "app-shared-fresh",
-  github_slug: "shared-fresh",
-  name: "Fresh Shared App",
-};
+describe("two stacked sections, no tabs", () => {
+  test("the available section reads above the created list and no tab strip renders", () => {
+    const html = render(payload([card()]));
+    const available = html.indexOf(t("en", "apps.availableTitle"));
+    const created = html.indexOf(t("en", "apps.createdTitle"));
+    expect(available).toBeGreaterThanOrEqual(0);
+    expect(created).toBeGreaterThan(available);
+    expect(html).not.toContain('role="tab"');
+    expect(html).not.toContain('data-slot="tabs"');
+  });
 
-/** Mount the real page with a stubbed list read and open the create dialog. */
-async function mountWithDialog(appsPayload: Record<string, unknown>) {
+  test("the header states the page title and description only", async () => {
+    const html = render(payload([card()]));
+    expect(html).toContain(t("en", "apps.heading"));
+    expect(html).toContain(t("en", "apps.headingDescription"));
+    expect(html).not.toContain('data-slot="metric-band"');
+    await withMarkup(html, (container) => {
+      const header = container.querySelector('[data-slot="page-header"]');
+      expect(header).not.toBeNull();
+      // Neither a create control nor a metric figure stands in the header.
+      expect(header?.querySelectorAll("button")).toHaveLength(0);
+      expect(header?.querySelectorAll("form")).toHaveLength(0);
+    });
+  });
+});
+
+describe("one card per available App", () => {
+  test("the cards follow the server's order and keep the platform App first", async () => {
+    const html = render(
+      payload([
+        card({ id: "app-platform", github_app_id: 900, name: "Platform App", is_platform: true }),
+        card({ id: "app-zeta", github_app_id: 202, name: "Zeta App" }),
+        card({ id: "app-alpha", github_app_id: 303, name: "Alpha App" }),
+      ]),
+    );
+    await withMarkup(html, (container) => {
+      const ids = [...container.querySelectorAll('[data-slot="available-app-card"]')].map((node) =>
+        node.getAttribute("data-app-id"),
+      );
+      // The client renders the served order; it invents no second catalog.
+      expect(ids).toEqual(["app-platform", "app-zeta", "app-alpha"]);
+    });
+  });
+
+  test("the official card says so, and every card states its GitHub App id and owner", async () => {
+    const html = render(
+      payload([
+        card({ id: "app-platform", github_app_id: 901, name: "Primary App", is_platform: true }),
+        card({ id: "app-2", github_app_id: 202, name: "Second App", owner_workspace_name: "Beta" }),
+      ]),
+    );
+    // The badge belongs to the official card alone — a card NAMED "Platform"
+    // says nothing about its status.
+    await withMarkup(html, (container) => {
+      const badges = [...container.querySelectorAll('[data-slot="available-app-card"]')].map(
+        (node) =>
+          [...node.querySelectorAll("span")].filter(
+            (span) => span.textContent === t("en", "apps.cardPlatform"),
+          ).length,
+      );
+      expect(badges).toEqual([1, 0]);
+    });
+    expect(html).toContain(t("en", "apps.appId", { id: 202 }));
+    expect(html).toContain(t("en", "apps.cardOwner", { workspace: "Beta" }));
+    // A card states one installation fact, and only one.
+    expect(html).toContain(t("en", "apps.cardStateNotInstalled"));
+  });
+});
+
+describe("three installation facts and their actions", () => {
+  test("not installed offers Install", () => {
+    const html = render(payload([card()]));
+    expect(html).toContain(t("en", "apps.cardStateNotInstalled"));
+    expect(html).toContain(t("en", "apps.cardInstall"));
+    expect(html).not.toContain(t("en", "apps.cardStatePending"));
+  });
+
+  test("a claim step reads as incomplete and offers Continue", () => {
+    const html = render(
+      payload([
+        card({
+          installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
+        }),
+      ]),
+    );
+    expect(html).toContain(t("en", "apps.cardStatePending"));
+    expect(html).toContain(t("en", "apps.cardContinue"));
+    expect(html).toContain(t("en", "apps.cardNextClaim"));
+    expect(html).not.toContain(t("en", "apps.cardStateInstalled"));
+  });
+
+  test("a Bot step reads as incomplete and names the Bot selection", () => {
+    const html = render(
+      payload([
+        card({
+          installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 },
+        }),
+      ]),
+    );
+    expect(html).toContain(t("en", "apps.cardStatePending"));
+    expect(html).toContain(t("en", "apps.cardContinue"));
+    expect(html).toContain(t("en", "apps.cardNextBots"));
+    expect(html).not.toContain(t("en", "apps.cardNextClaim"));
+  });
+
+  test("an installed App opens its existing detail face", () => {
+    const html = render(
+      payload([
+        card({
+          installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 },
+        }),
+      ]),
+    );
+    expect(html).toContain(t("en", "apps.cardStateInstalled"));
+    expect(html).toContain('href="/dashboard/acme/apps/101?from=installed"');
+    expect(html).toContain(t("en", "apps.cardOpen"));
+    // An installed App is never sent back through the install step.
+    expect(html).not.toContain("?install=");
+  });
+});
+
+describe("the card action is the scoped continuation", () => {
+  test("Install navigates to the Apps page carrying the numeric GitHub App id", () => {
+    const html = render(payload([card()]));
+    expect(html).toContain(`href="/dashboard/acme/apps?install=101"`);
+    expect(html).toContain('data-slot="app-card-continue"');
+  });
+
+  test("the address keeps unrelated search state, the fragment and every install intent already there", async () => {
+    const { win, cleanup } = installDom(
+      "http://localhost/dashboard/acme/apps?foo=1&tab=created&install=9#available",
+    );
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify(payload([card()])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
+      await act(async () => {});
+      const action = container.querySelector('[data-slot="app-card-continue"]');
+      // The retired list tab is dropped; the unrelated parameter, the fragment
+      // and the card's own install intent survive.
+      expect(action?.getAttribute("href")).toBe("/dashboard/acme/apps?foo=1&install=101#available");
+      // The address itself is normalised on arrival, losing nothing else.
+      expect(win.location.search).toBe("?foo=1&install=9");
+      expect(win.location.hash).toBe("#available");
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+});
+
+describe("members read the cards without an action", () => {
+  test("no install, continue or claim control renders for a member", () => {
+    const html = render(
+      payload([
+        card({
+          installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
+          pending_installations: [{ ...PENDING, can_bind: false }],
+        }),
+      ]),
+      { canManage: false, canCreate: false, createBlock: "role" },
+    );
+    expect(html).toContain(t("en", "apps.cardStatePending"));
+    expect(html).toContain(t("en", "apps.cardManager"));
+    expect(html).not.toContain('data-slot="app-card-continue"');
+    expect(html).not.toContain(t("en", "settings.claimAction"));
+  });
+});
+
+/** Mount the page over a stubbed list read and return the claim controls. */
+async function mountCards(data: AppsPayload, boot: SpaBoot = BOOT) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response(JSON.stringify(appsPayload), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    })) as unknown as typeof fetch;
+  const sent: Array<{ url: string; method: string }> = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    sent.push({ url: String(input), method: init?.method ?? "GET" });
+    if ((init?.method ?? "GET") === "POST") return new Response('{"error":"unknown app"}', { status: 404 });
+    return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as unknown as typeof fetch;
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
-  await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
+  await act(async () => root.render(createElement(AppsPage, { boot })));
   await act(async () => {});
-  const trigger = [...win.document.querySelectorAll("button")].find(
-    (node) => node.textContent === t("en", "apps.create"),
-  );
-  await act(async () => {
-    trigger?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-  });
-  await act(async () => {});
+  const claimButtons = (): DomElement[] =>
+    [...win.document.querySelectorAll("button")].filter(
+      (node) => node.textContent === t("en", "settings.claimAction"),
+    );
   return {
-    triggerFound: trigger !== undefined,
-    dialog: () => win.document.querySelector('[role="dialog"]'),
+    win,
+    sent,
+    claimButtons,
+    link: (slot: string): DomElement | null => win.document.querySelector(`[data-slot="${slot}"]`),
+    text: (): string => win.document.body.textContent ?? "",
+    async click(node: DomElement | null | undefined) {
+      await act(async () => {
+        node?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await act(async () => {});
+    },
     async cleanup() {
       globalThis.fetch = realFetch;
       await act(async () => root.unmount());
@@ -129,501 +321,261 @@ async function mountWithDialog(appsPayload: Record<string, unknown>) {
   };
 }
 
-describe("the create action is a real create dialog", () => {
-  test("titled 创建 GitHub App, the manifest POST primary, no repository-add path", async () => {
-    const page = await mountWithDialog({
-      month_plan_rp: null,
-      default_app: null,
-      viewer: { login: "octocat", role: "admin" },
-      apps: [app({ installed: false })],
-      shared_bots: [],
-      shared_apps: [SHARED_FRESH],
-    });
+describe("pending account candidates ride on their card", () => {
+  test("a legacy shared candidate carries the account and the installation-wide terms", () => {
+    const html = render(payload([card({ pending_installations: [PENDING] })]));
+    expect(html).toContain("acme-org");
+    expect(html).toContain(t("en", "settings.installPending"));
+    expect(html).toContain(t("en", "settings.claimExclusive"));
+    expect(html).toContain(t("en", "settings.claimConflict"));
+    expect(html).toContain(t("en", "settings.claimIrreversible"));
+    expect(html).not.toContain(t("en", "settings.claimRepoEligibility"));
+    expect(html.split(t("en", "settings.claimAction")).length - 1).toBe(1);
+  });
+
+  test("one claim click posts to the registered bind route and stays on the page", async () => {
+    const page = await mountCards(payload([card({ pending_installations: [PENDING] })]));
     try {
-      expect(page.triggerFound).toBe(true);
-      const dialog = page.dialog();
-      expect(dialog).not.toBeNull();
-      expect(dialog?.textContent).toContain(t("en", "apps.createDialog.githubTitle"));
-      const form = dialog?.querySelector('form[action="/dashboard/acme/manifest/start"]');
-      expect(form).not.toBeNull();
-      expect(form?.querySelector('button[type="submit"]')).not.toBeNull();
-      // The retired targets.add primary is gone.
-      expect(dialog?.querySelector('a[href$="/repos"]')).toBeNull();
-      // The secondary path is named.
-      expect(dialog?.textContent).toContain(t("en", "apps.createDialog.shared"));
-    } finally {
-      await page.cleanup();
-    }
-  });
-
-  test("the dialog renders even when the workspace created no App", async () => {
-    const page = await mountWithDialog({
-      month_plan_rp: null,
-      default_app: null,
-      viewer: { login: "octocat", role: "admin" },
-      apps: [],
-      shared_bots: [],
-      shared_apps: [],
-    });
-    try {
-      // Without a created App the header still carries the ONE create action.
-      expect(page.triggerFound).toBe(true);
-      const dialog = page.dialog();
-      expect(dialog).not.toBeNull();
-      expect(dialog?.textContent).toContain(t("en", "apps.createDialog.githubTitle"));
-      expect(dialog?.querySelector('form[action="/dashboard/acme/manifest/start"]')).not.toBeNull();
-    } finally {
-      await page.cleanup();
-    }
-  });
-
-  test("an App this workspace already installed is not offered for install again", async () => {
-    const page = await mountWithDialog({
-      month_plan_rp: null,
-      default_app: null,
-      viewer: { login: "octocat", role: "admin" },
-      apps: [app({ bot_id: "app-shared-installed", github_slug: "shared-installed", installed: true })],
-      shared_bots: [],
-      shared_apps: [SHARED_INSTALLED, SHARED_FRESH],
-    });
-    try {
-      const dialog = page.dialog();
-      expect(dialog?.textContent).toContain("Fresh Shared App");
-      // No card, no install action, no bind-after-install hint for the installed App.
-      expect(dialog?.textContent).not.toContain("Installed Shared App");
-      const installLinks = [...(dialog?.querySelectorAll('a[target="_blank"]') ?? [])];
-      expect(installLinks).toHaveLength(1);
-      expect(installLinks[0]?.textContent).toBe(t("en", "apps.cardInstall"));
-    } finally {
-      await page.cleanup();
-    }
-  });
-});
-
-describe("pending installations attach to their App's row", () => {
-  const PENDING = {
-    installation_id: 88123,
-    account_login: "acme-org",
-    seen_at: "2026-11-27T08:14:00Z",
-    app_id: "app-local-1",
-    app_github_app_id: 101,
-    app_name: "Demo App",
-    can_bind: true,
-    claim_mode: "repo" as const,
-  };
-
-  /** Mount the page on the installed tab with a stubbed list read. */
-  async function mountInstalled(appsPayload: Record<string, unknown>) {
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=installed");
-    const realFetch = globalThis.fetch;
-    const sent: Array<{ url: string; method: string }> = [];
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      sent.push({ url: String(input), method: init?.method ?? "GET" });
-      if ((init?.method ?? "GET") === "POST") return new Response('{"error":"unknown installation"}', { status: 404 });
-      return new Response(JSON.stringify(appsPayload), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
-    await act(async () => {});
-    const button = [...win.document.querySelectorAll("button")].find(
-      (node) => node.textContent === t("en", "settings.claimAction"),
-    );
-    return {
-      win,
-      sent,
-      buttonFound: button !== undefined,
-      click: async () => {
-        await act(async () => {
-          button?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-        });
-        await act(async () => {});
-      },
-      text: () => win.document.body.textContent ?? "",
-      async cleanup() {
-        globalThis.fetch = realFetch;
-        await act(async () => root.unmount());
-        cleanup();
-      },
-    };
-  }
-
-  test("account, state and bind action render inside the owning App's row", async () => {
-    const html = render(payload([app()], { pending_installations: [PENDING] }), "installed");
-    await withMarkup(html, (container) => {
-      const appRow = [...container.querySelectorAll("tr")].find((row) =>
-        row.textContent?.includes("Demo App"),
-      );
-      expect(appRow).toBeDefined();
-      expect(appRow?.textContent).toContain("acme-org");
-      expect(appRow?.textContent).toContain(t("en", "settings.installPending"));
-      expect(appRow?.textContent).toContain(t("en", "settings.claimAction"));
-      // Never a detached list under the table.
-      expect(container.querySelector('[data-slot="pending-installations"]')).toBeNull();
-    });
-  });
-
-  test("a pending installation whose App has no installed row still renders inside the same table", async () => {
-    const html = render(
-      payload([], { pending_installations: [{ ...PENDING, app_github_app_id: 4242, app_name: "Shared Pending App" }] }),
-      "installed",
-    );
-    await withMarkup(html, (container) => {
-      const table = container.querySelector("table");
-      expect(table?.textContent).toContain("Shared Pending App");
-      expect(table?.textContent).toContain("acme-org");
-      expect(table?.textContent).toContain(t("en", "settings.claimAction"));
-    });
-  });
-
-  test("one bind click posts to the registered API route and does not open the App detail", async () => {
-    const page = await mountInstalled({
-      month_plan_rp: null,
-      default_app: null,
-      viewer: { login: "octocat", role: "admin" },
-      apps: [app({ installed: true, month: { used_rp: 0, owned: true, multiplier: 1 } })],
-      shared_bots: [],
-      pending_installations: [PENDING],
-    });
-    try {
-      expect(page.buttonFound).toBe(true);
-      await page.click();
+      expect(page.claimButtons()).toHaveLength(1);
+      await page.click(page.claimButtons()[0]);
       const posts = page.sent.filter((request) => request.method === "POST");
-      expect(posts).toHaveLength(1);
-      // The registered route carries `/api`; without it the bind never lands.
-      expect(posts[0]?.url).toBe("/dashboard/acme/api/apps/101/bind-installation");
-      // The row's own handler would have navigated to the detail page.
+      expect(posts.map((post) => post.url)).toEqual(["/dashboard/acme/api/apps/101/bind-installation"]);
       expect(page.win.location.pathname).toBe("/dashboard/acme/apps");
-      // A failed bind stays on screen instead of vanishing behind navigation.
       expect(page.text()).toContain(t("en", "settings.installBindFailed"));
     } finally {
       await page.cleanup();
     }
   });
 
-  test("a credentialed App's 409 walks the caller to the scoped setup the server names", async () => {
-    // The bind route refuses an App with a stored secret (`repo_claims_available`)
-    // and names the scoped setup page: the claim action must follow THAT, not
-    // dead-end in the generic failure notice.
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=installed");
-    const realFetch = globalThis.fetch;
-    const assign = spyOn(win.location, "assign");
-    const sent: Array<{ url: string; method: string }> = [];
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      sent.push({ url: String(input), method: init?.method ?? "GET" });
-      if ((init?.method ?? "GET") === "POST") {
-        return new Response(
-          JSON.stringify({
-            error: "repo_claims_available",
-            setup_path: "/setup/app-local-1?installation_id=88123&workspace=acme",
-          }),
-          {
-            status: 409,
-            headers: { "Content-Type": "application/json" },
-          },
-        );
-      }
-      return new Response(
-        JSON.stringify(payload([app()], { pending_installations: [PENDING] })),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
-    await act(async () => {});
+  test("a repo-claim candidate enters the scoped setup page instead of binding", async () => {
+    const page = await mountCards(
+      payload([
+        card({
+          id: "app-repo",
+          pending_installations: [{ ...PENDING, app_id: "app-repo", claim_mode: "repo" }],
+        }),
+      ]),
+    );
     try {
-      const button = [...win.document.querySelectorAll("button")].find(
-        (node) => node.textContent === t("en", "settings.claimAction"),
-      );
-      expect(button).toBeDefined();
-      await act(async () => {
-        button?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      await act(async () => {});
-      // The full path the server named — installation AND workspace — is what
-      // the browser is handed; a bare path would 400 at the setup GET.
-      expect(assign.mock.calls[0]?.[0]).toBe("/setup/app-local-1?installation_id=88123&workspace=acme");
-      assign.mockRestore();
-      // The handoff is not a failure: no error notice, no reload churn.
-      expect(win.document.body.textContent ?? "").not.toContain(t("en", "settings.installBindFailed"));
-      expect(sent.filter((request) => request.method === "POST")).toHaveLength(1);
-    } finally {
-      globalThis.fetch = realFetch;
-      await act(async () => root.unmount());
-      cleanup();
-    }
-  });
-});
-
-describe("no 24h rejection figure", () => {
-  test("neither the metric band nor any row renders a 24h figure", () => {
-    const data = payload([app({ health: { latest: null, rejected24h: 5 } })]);
-    expect(render(data, "installed")).not.toContain("24h");
-    expect(render(data, "created")).not.toContain("24h");
-  });
-});
-
-describe("spend reads 本月已用 in Credits", () => {
-  test("the month cell is a Credits figure with its ceiling state, never RP", () => {
-    const unlimited = render(
-      payload([app({ month: { used_rp: 1240, owned: false, multiplier: 1 } })], { month_plan_rp: null }),
-      "installed",
-    );
-    expect(unlimited).toContain(t("en", "credits.usedThisMonth"));
-    expect(unlimited).toContain(t("en", "credits.noCeiling", { used: "1.24" }));
-    const limited = render(
-      payload([app({ month: { used_rp: 1240, owned: false, multiplier: 1 } })], { month_plan_rp: 5000 }),
-      "installed",
-    );
-    expect(limited).toContain("1.24 Credits / 5.00 Credits");
-    // No RP-denominated figure survives anywhere on the face.
-    expect(unlimited).not.toMatch(/\d RP\b/);
-    expect(limited).not.toMatch(/\d RP\b/);
-  });
-
-  test("a non-default profile rate divides both the spend and the ceiling", () => {
-    const html = render(
-      payload([app({ month: { used_rp: 1000, owned: false, multiplier: 1 } })], {
-        month_plan_rp: 5000,
-        default_app: null,
-        rp_per_credit: 2000,
-      }),
-      "installed",
-    );
-    // 1,000 RP at 2,000 RP/Credit is 0.50 — never the 1,000-rate 1.00.
-    expect(html).toContain("0.50 Credits / 2.50 Credits");
-    expect(html).not.toContain("1.00 Credits / 5.00 Credits");
-  });
-
-  test("an absent rate (unreadable profile) keeps the documented 1,000 fallback", () => {
-    const html = render(
-      payload([app({ month: { used_rp: 1000, owned: false, multiplier: 1 } })], { month_plan_rp: 5000 }),
-      "installed",
-    );
-    expect(html).toContain("1.00 Credits / 5.00 Credits");
-  });
-
-  test("an all-own chain reads its own-bot unlimited in Credits", () => {
-    const html = render(payload([app({ month: { used_rp: 1240, owned: true, multiplier: 1 } })]), "installed");
-    expect(html).toContain(t("en", "credits.unlimitedOwn", { used: "1.24" }));
-  });
-
-  // An unrepresentable chain product is a SERVED state, not a failed read: the
-  // row keeps its recorded spend and says the factor is unavailable instead of
-  // printing a number no double holds.
-  test("an unrepresentable chain factor renders the unavailable marker, not a number", () => {
-    const html = render(
-      payload([app({ month: { used_rp: 1240, owned: false, multiplier: null } })], { month_plan_rp: 5000 }),
-      "installed",
-    );
-    expect(html).toContain(t("en", "apps.chain.factorUnavailable"));
-    // The recorded spend still renders beside the marker: the factor is unknown,
-    // not the usage.
-    expect(html).toContain("1.24 Credits / 5.00 Credits");
-  });
-});
-
-describe("the installed empty state renders ONE create control", () => {
-  test("the header carries create; the empty state carries only browse-shared", () => {
-    const html = render(payload([]), "installed");
-    const createLabel = t("en", "apps.create");
-    expect(html.split(createLabel).length - 1).toBe(1);
-    expect(html).toContain(t("en", "apps.installed.browseShared"));
-  });
-});
-
-describe("the default-App write renders its refusal through the one resolver", () => {
-  const PRO_BOOT: SpaBoot = {
-    ...BOOT,
-    memberships: [{ id: "ws_a", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
-  };
-  const twoApps = (): Record<string, unknown> => ({
-    viewer: { login: "mallory", role: "admin" },
-    apps: [
-      app({ github_app_id: 101, bot_id: "bot-1", github_name: "First App", github_slug: "first" }),
-      app({ github_app_id: 102, bot_id: "bot-2", github_name: "Second App", github_slug: "second" }),
-    ],
-    shared_bots: [],
-    shared_apps: [],
-    default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null },
-    month_plan_rp: null,
-    quota_error: false,
-  });
-
-  const writeAndRead = async (refusal: Response): Promise<string> => {
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) =>
-      init?.method === "PATCH"
-        ? refusal
-        : new Response(JSON.stringify(twoApps()), { status: 200, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    const settle = async (): Promise<void> => {
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-    };
-    try {
-      await act(async () => root.render(createElement(AppsPage, { boot: PRO_BOOT })));
-      await settle();
-      const trigger = win.document.querySelector('[role="combobox"]');
-      await act(async () => {
-        trigger?.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
-        trigger?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      const option = [...win.document.querySelectorAll('[role="option"]')].find((node) => node.textContent === "First App");
-      await act(async () => {
-        option?.dispatchEvent(new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
-        option?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      await settle();
-      return container.textContent ?? "";
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  };
-
-  test("a keyed planFixed refusal renders its own copy, never the generic fallback", async () => {
-    const text = await writeAndRead(
-      new Response(JSON.stringify({ key: "apps.defaultApp.planFixed", message: "On the Free plan…" }), {
-        status: 409,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
-    expect(text).toContain(t("en", "apps.defaultApp.planFixed"));
-    expect(text).not.toContain(t("en", "common.saveFailed"));
-  });
-
-  test("a keyless refusal renders the write fallback, never the server prose", async () => {
-    const text = await writeAndRead(
-      new Response(JSON.stringify({ message: "that App is not visible here" }), {
-        status: 404,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
-    expect(text).toContain(t("en", "common.saveFailed"));
-    expect(text).not.toContain("that App is not visible here");
-    expect(text).not.toContain(t("en", "apps.defaultApp.planFixed"));
-  });
-});
-
-/**
- * QC F3-4: a browser Back/Forward onto the legacy `?tab=bots` address must land
- * on `/bots`. The parsed tab can equal the CURRENT one (`?tab=bots` resolves to
- * the real default, which may already be rendered), so a state-driven redirect
- * effect would never run — the history handler itself must replace the URL.
- */
-describe("a history entry carrying the legacy bots tab redirects", () => {
-  test("Back/Forward onto ?tab=bots lands on /bots even when the resolved tab does not change", async () => {
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=installed");
-    const realFetch = globalThis.fetch;
-    // One installed row, so the real default is `installed` — the very tab the
-    // legacy spelling resolves to.
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify(payload([app({ installed: true })])), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    try {
-      await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
-      await act(async () => {});
-      expect(win.location.pathname).toBe("/dashboard/acme/apps");
-
-      // The entry a bookmark from before the split leaves in history.
-      win.history.pushState(null, "", "/dashboard/acme/apps?tab=bots");
-      await act(async () => win.dispatchEvent(new win.Event("popstate")));
-      await act(async () => {});
-
-      expect(win.location.pathname).toBe("/dashboard/acme/bots");
-      expect(win.location.search).toBe("");
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-});
-
-/**
- * QC F4-15: ONE shared-App card list and ONE eligibility rule, used by both
- * entrypoints. These tests pin the ENTRYPOINTS' behaviour — the header's create
- * dialog beside rows, and the installed empty state's browse action — not the
- * template's shape.
- */
-describe("both shared-App entrypoints apply one eligibility rule", () => {
-  test("the browse-shared chooser offers every shared App when nothing is installed", async () => {
-    // The installed tab with nothing installed: its empty state carries the
-    // browse action, and opening it renders the same card list.
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps?tab=installed");
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify(payload([], { shared_apps: [SHARED_INSTALLED, SHARED_FRESH] })), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    try {
-      await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
-      await act(async () => {});
-      const trigger =
-        [...win.document.querySelectorAll("button")].find(
-          (node) => node.textContent === t("en", "apps.installed.browseShared"),
-        ) ?? null;
-      expect(trigger).not.toBeNull();
-      await act(async () => {
-        trigger?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      await act(async () => {});
-      const dialog = win.document.querySelector('[role="dialog"]');
-      expect(dialog).not.toBeNull();
-      expect(dialog?.textContent).toContain("Installed Shared App");
-      expect(dialog?.textContent).toContain("Fresh Shared App");
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-
-  test("an App the workspace already installed never reaches the header dialog's cards", async () => {
-    const page = await mountWithDialog({
-      month_plan_rp: null,
-      default_app: null,
-      viewer: { login: "octocat", role: "admin" },
-      apps: [app({ bot_id: "app-shared-installed", github_slug: "shared-installed", installed: true })],
-      shared_bots: [],
-      shared_apps: [SHARED_INSTALLED, SHARED_FRESH],
-    });
-    try {
-      const dialog = page.dialog();
-      expect(dialog?.textContent).toContain("Fresh Shared App");
-      expect(dialog?.textContent).not.toContain("Installed Shared App");
+      // No installation-wide bind for an App whose claims are per repository.
+      expect(page.claimButtons()).toHaveLength(0);
+      const link = page.link("claim-setup");
+      expect(link?.getAttribute("href")).toBe("/setup/app-repo?installation_id=88123&workspace=ws_a");
+      expect(link?.textContent).toBe(t("en", "settings.claimAction"));
+      expect(page.text()).toContain(t("en", "settings.claimRepoEligibility"));
+      expect(page.text()).toContain(t("en", "settings.claimRepoNote"));
+      await page.click(link);
+      expect(page.sent.filter((request) => request.method === "POST")).toHaveLength(0);
     } finally {
       await page.cleanup();
     }
   });
 
-  test("the eligibility predicate itself excludes exactly the installed local ids", () => {
-    expect(choosableSharedApps([SHARED_INSTALLED, SHARED_FRESH], new Set(["app-shared-installed"]))).toEqual([
-      SHARED_FRESH,
-    ]);
-    expect(choosableSharedApps([SHARED_INSTALLED, SHARED_FRESH], new Set())).toEqual([
-      SHARED_INSTALLED,
-      SHARED_FRESH,
-    ]);
-    expect(installedAppIdsOf([app({ bot_id: "a" }), app({ bot_id: "b" })])).toEqual(new Set(["a", "b"]));
+  test("a candidate the server refuses to bind offers no action at all", () => {
+    const html = render(payload([card({ pending_installations: [{ ...PENDING, can_bind: false }] })]));
+    expect(html).toContain(t("en", "settings.installPending"));
+    expect(html).not.toContain(t("en", "settings.claimAction"));
+  });
+
+  test("two candidates of one App stay on that App's one card", async () => {
+    const html = render(
+      payload([
+        card({
+          pending_installations: [
+            { ...PENDING, installation_id: 88001, account_login: "acme-org" },
+            { ...PENDING, installation_id: 88002, account_login: "acme-labs" },
+          ],
+        }),
+      ]),
+    );
+    await withMarkup(html, (container) => {
+      const cards = container.querySelectorAll('[data-slot="available-app-card"]');
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.textContent).toContain("acme-org");
+      expect(cards[0]?.textContent).toContain("acme-labs");
+      expect(cards[0]?.querySelectorAll("button")).toHaveLength(2);
+    });
+  });
+});
+
+describe("the honest unavailable faces", () => {
+  test("an unsynced App states the missing metadata instead of a dead install link", () => {
+    const html = render(payload([card({ slug: null, name: "Unsynced App" })]));
+    expect(html).toContain(t("en", "apps.cardMetadata"));
+    expect(html).not.toContain("?install=");
+  });
+
+  test("an unresolvable platform App is stated, not invented", () => {
+    const html = render(payload([card({ id: "app-2", github_app_id: 202, name: "Only App" })]));
+    expect(html).toContain(t("en", "apps.platformUnavailable"));
+    // The cards the server did serve still render beside the notice.
+    expect(html).toContain("Only App");
+  });
+
+  test("a resolved platform App renders no notice", () => {
+    const html = render(
+      payload([card()], {
+        default_app: {
+          bot_id: "app-1",
+          github_app_id: 101,
+          platform_app: { id: "app-1", github_app_id: 101, name: "Demo App", slug: "demo-app", installed: true },
+        },
+      }),
+    );
+    expect(html).not.toContain(t("en", "apps.platformUnavailable"));
+  });
+
+  test("an empty catalog still states the missing platform App, and says the catalog is empty", () => {
+    // The empty catalog is exactly when the missing platform App matters: a
+    // Free workspace has no App to review through and nothing to install.
+    const html = render(payload([]));
+    expect(html).toContain(t("en", "apps.platformUnavailable"));
+    expect(html).toContain(t("en", "apps.availableEmpty"));
+  });
+
+  test("a failed read is an error face with retry, never an empty catalog", () => {
+    const html = withLocation("/dashboard/acme/apps", () =>
+      renderToStaticMarkup(
+        createElement(AppsView, {
+          locale: "en",
+          state: "error",
+          payload: null,
+          canCreate: true,
+          onRetry: () => {},
+        }),
+      ),
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(t("en", "common.retry"));
+    expect(html).not.toContain(t("en", "apps.availableEmpty"));
+  });
+});
+
+describe("creation lives in the lower section only", () => {
+  test("an eligible owner/admin gets the manifest action below the created heading", () => {
+    const html = render(payload([card()]));
+    const created = html.indexOf(t("en", "apps.createdTitle"));
+    const action = html.indexOf('action="/dashboard/acme/manifest/start"');
+    expect(action).toBeGreaterThan(created);
+    // Exactly one creation action on the page, and no repository-add path.
+    expect(html.split(t("en", "apps.create")).length - 1).toBe(1);
+    expect(html).not.toContain('href="/dashboard/acme/repos"');
+    expect(html.slice(0, created)).not.toContain("<form");
+  });
+
+  test("a Free workspace is told to ask the platform operator for Pro, with no manifest action", () => {
+    const html = render(payload([card()]), { canCreate: false, createBlock: "plan" });
+    expect(html).toContain(t("en", "apps.createdUpgradeTitle"));
+    expect(html).toContain(t("en", "apps.createdUpgradeBody"));
+    expect(html).toContain("platform operator");
+    expect(html).not.toContain("/manifest/start");
+    // No invented billing destination.
+    expect(html).not.toContain("billing");
+    expect(html).not.toContain("checkout");
+  });
+
+  test("a member is pointed at a workspace owner/admin", () => {
+    const html = render(payload([card()]), { canCreate: false, canManage: false, createBlock: "role" });
+    expect(html).toContain(t("en", "apps.createUnavailable.role"));
+    expect(html).not.toContain("/manifest/start");
+    expect(html).not.toContain(t("en", "apps.createdUpgradeTitle"));
+  });
+
+  test("an unresolved workspace states the missing workspace", () => {
+    const html = render(payload([card()]), { canCreate: false, createBlock: "workspace" });
+    expect(html).toContain(t("en", "apps.createUnavailable.workspace"));
+    expect(html).not.toContain("/manifest/start");
+  });
+
+  test("the created list links owned Apps with their created origin", () => {
+    const html = render(payload([card()], { apps: [appRow()] }));
+    expect(html).toContain('href="/dashboard/acme/apps/101?from=created"');
+    expect(html).toContain(t("en", "apps.appId", { id: 101 }));
+  });
+
+  test("a workspace with no owned App states the empty created list", () => {
+    const html = render(payload([card()], { apps: [] }));
+    expect(html).toContain(t("en", "apps.createdEmpty"));
+  });
+});
+
+describe("the default selector sits inside the available section", () => {
+  const proBootApps = (): AppsPayload =>
+    payload([card()], {
+      apps: [
+        appRow({ github_app_id: 101, bot_id: "bot-1", github_name: "First App", github_slug: "first" }),
+        appRow({ github_app_id: 102, bot_id: "bot-2", github_name: "Second App", github_slug: "second" }),
+      ],
+      default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null },
+    });
+
+  test("the stateful page places the selector in the available section", async () => {
+    const page = await mountCards(proBootApps());
+    try {
+      const selector = page.link("default-app");
+      expect(selector).not.toBeNull();
+      const availableHeading = [...page.win.document.querySelectorAll("h2")].find(
+        (node) => node.textContent === t("en", "apps.availableTitle"),
+      );
+      const createdHeading = [...page.win.document.querySelectorAll("h2")].find(
+        (node) => node.textContent === t("en", "apps.createdTitle"),
+      );
+      expect(availableHeading).toBeDefined();
+      expect(createdHeading).toBeDefined();
+      // The selector precedes the created heading, i.e. lives in section one.
+      expect(
+        availableHeading!.compareDocumentPosition(selector!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        createdHeading!.compareDocumentPosition(selector!) & Node.DOCUMENT_POSITION_PRECEDING,
+      ).toBeTruthy();
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+describe("the retired faces are gone", () => {
+  test("no metric figure, no 24h rejection count and no tab copy renders", () => {
+    const html = render(payload([card()], { apps: [appRow({ health: { latest: null, rejected24h: 5 } })] }));
+    expect(html).not.toContain("24h");
+    expect(html).not.toContain('data-slot="metric-band"');
+    expect(html).not.toContain('data-slot="create-app-chooser"');
+    expect(html).not.toContain('data-slot="shared-apps"');
+  });
+});
+
+/**
+ * A browser Back/Forward onto the legacy `?tab=bots` address must land on
+ * `/bots`. The redirect is a history-handler contract, not a state comparison:
+ * the retired tab resolves to nothing on this page, so no render pass would
+ * ever re-run it.
+ */
+describe("a history entry carrying the legacy bots tab redirects", () => {
+  test("Back/Forward onto ?tab=bots lands on /bots", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const replace = spyOn(win.location, "replace");
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify(payload([card()])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
+      await act(async () => {});
+      win.history.pushState(null, "", "/dashboard/acme/apps?tab=bots");
+      await act(async () => win.dispatchEvent(new win.Event("popstate")));
+      await act(async () => {});
+      expect(replace.mock.calls[0]?.[0]).toBe("/dashboard/acme/bots");
+    } finally {
+      replace.mockRestore();
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
   });
 });

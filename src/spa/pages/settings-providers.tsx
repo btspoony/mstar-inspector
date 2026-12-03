@@ -10,7 +10,6 @@ import { modelsForProtocol, type CatalogProvider, type BotConfigSections, type P
 import { LoadingNotice, NoticeRegion, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
 import { loadProviderCatalog } from "../provider-catalog";
-import { apiBase } from "../workspace-base";
 import type { StaticProviderCatalog } from "./data";
 import { AddKeyDialog, AddProviderDialog } from "./providers-dialogs";
 import { ProviderModelsDialog } from "./provider-models-dialog";
@@ -44,10 +43,13 @@ const TIER_FACE = {
  * custom declaration opens from the Add Provider dialog's own secondary entry.
  * Opening any of them inserts nothing into this list (AC-4) and changes no
  * route (AC-5); the per-row removes keep their confirmation dialog.
+ *
+ * `base` is the workspace this section reads and writes, passed in by whoever
+ * mounted it: an embedded panel answers for ITS workspace, so nothing under
+ * this section may re-derive the address from the page it happens to sit in.
  */
 export function ProvidersSection(props: Omit<Parameters<typeof LoadedProvidersSection>[0], "payload"> & { payload: BotConfigSections }) {
-  const { payload, locale } = props;
-  const base = apiBase();
+  const { payload, locale, base } = props;
   const version = payload.provider_catalog_version;
   const [loaded, setLoaded] = useState<{ version: string; catalog: StaticProviderCatalog } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -78,6 +80,7 @@ export function ProvidersSection(props: Omit<Parameters<typeof LoadedProvidersSe
 
 export function LoadedProvidersSection({
   locale,
+  base,
   payload,
   onVerify,
   onSettings,
@@ -88,6 +91,7 @@ export function LoadedProvidersSection({
   onReload,
 }: {
   locale: SpaBoot["locale"];
+  base: string;
   payload: ProviderManagementPayload;
   onVerify: (fields: Record<string, string>) => Promise<OpNotice>;
   onSettings: (fields: Record<string, string>) => Promise<OpNotice>;
@@ -140,6 +144,7 @@ export function LoadedProvidersSection({
             <ProviderGroupCard
               key={group.providerId}
               locale={locale}
+              base={base}
               botId={payload.app.id}
               group={group}
               catalog={catalogById[group.catalogId]}
@@ -204,6 +209,7 @@ function groupMeta(
 
 function ProviderGroupCard({
   locale,
+  base,
   botId,
   group,
   catalog,
@@ -216,6 +222,7 @@ function ProviderGroupCard({
   onReload,
 }: {
   locale: SpaBoot["locale"];
+  base: string;
   botId: string;
   group: ProviderGroup;
   catalog: CatalogProvider | undefined;
@@ -336,6 +343,7 @@ function ProviderGroupCard({
                       <UsagePanel
                         key={`${key.keyId}:${usage.nonce}`}
                         locale={locale}
+                        base={base}
                         botId={botId}
                         provider={group.providerId}
                         keyId={key.keyId}
@@ -424,6 +432,7 @@ function ProviderGroupCard({
       {group.declaration === null ? null : (
         <ProviderSyncDialog
           locale={locale}
+          base={base}
           open={syncOpen}
           onOpenChange={setSyncOpen}
           botId={botId}

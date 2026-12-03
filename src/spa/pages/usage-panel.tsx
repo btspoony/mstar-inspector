@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { t, isDictionaryKey, type DictionaryKey } from "../../i18n";
 import type { SpaBoot } from "../boot";
 import { postForm } from "../api";
-import { apiBase } from "../workspace-base";
 import { formatUntil } from "../relative-time";
 import { LoadingNotice, PageNotice } from "./PageNotice";
 import { parseUsageSnapshot, type UsageLimit, type UsageSnapshot } from "./data";
@@ -41,6 +40,7 @@ const openPanels: object[] = [];
 
 export function UsagePanel({
   locale,
+  base,
   botId,
   provider,
   keyId,
@@ -48,6 +48,8 @@ export function UsagePanel({
   onClose,
 }: {
   locale: SpaBoot["locale"];
+  /** The workspace this probe reads — captured by its mounting panel. */
+  base: string;
   botId: string;
   provider: string;
   keyId: string;
@@ -71,7 +73,7 @@ export function UsagePanel({
     let keyed: Refusal | null = null;
     try {
       const { status, body } = await postForm(
-        `${apiBase()}/api/review-bots/${encodeURIComponent(botId)}/keys/usage`,
+        `${base}/api/review-bots/${encodeURIComponent(botId)}/keys/usage`,
         { provider, keyId },
       );
       if (status === 200) {
@@ -92,7 +94,7 @@ export function UsagePanel({
     }
     setSnapshot(ready);
     setPhase("ready");
-  }, [botId, provider, keyId]);
+  }, [base, botId, provider, keyId]);
 
   useEffect(() => {
     if (open) void probe();

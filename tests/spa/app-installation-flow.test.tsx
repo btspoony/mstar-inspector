@@ -1,0 +1,1732 @@
+/**
+ * The Apps continuation panel: `?install=<numeric GitHub App id>` opens the
+ * three-step installation flow (GitHub → workspace claim → Bots) over the C4
+ * setup read, and only an explicit confirm through the C5 chain write completes
+ * it.
+ *
+ * Every fact asserted here comes from a served payload that passed the real
+ * `parseAppInstallationSetup` / `parseAppChainSave`: the panel never infers
+ * "installed" from a list row's `installed` flag or from a Bot existing, and a
+ * URL intent is never a completed claim.
+ */
+import { describe, expect, spyOn, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { t } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import { AppsPage } from "../../src/spa/pages/AppsPage";
+import { InstalledAppFace } from "../../src/spa/pages/AppDetailPage";
+import {
+  AppInstallationFlow,
+  ContinueInstallationCta,
+  InstallationFlowView,
+  parseInstallIntent,
+  withoutInstallIntent,
+} from "../../src/spa/pages/AppInstallationFlow";
+import {
+  parseAppChainSave,
+  parseAppInstallationSetup,
+  type AppInstallation,
+  type AppInstallationSetupPayload,
+  type AppsPayload,
+  type AvailableAppCard,
+  type InstallationBotChoice,
+  type PendingBindRow,
+  type SettingsManagePayload,
+} from "../../src/spa/pages/data";
+import { withLocation } from "./browser-stub";
+import { installDom } from "./dom";
+
+const GITHUB_ID = 4242;
+const APP_ROW_ID = "app-row-1";
+const WORKSPACE_ID = "ws_0123456789abcdefghijkl";
+const WORKSPACE_REF = "acme";
+
+const BOOT: SpaBoot = {
+  locale: "en",
+  login: "octocat",
+  name: "The Octocat",
+  workspaceRef: WORKSPACE_REF,
+  canCreateApp: true,
+  memberships: [
+    { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner", plan: "Pro", planId: "pro" },
+  ],
+};
+
+const MEMBER_BOOT: SpaBoot = {
+  ...BOOT,
+  canCreateApp: false,
+  memberships: [
+    { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "member", plan: "Pro", planId: "pro" },
+  ],
+};
+
+// ---------------------------------------------------------------- fixtures
+
+const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
+  id: APP_ROW_ID,
+  github_app_id: GITHUB_ID,
+  name: "Demo App",
+  slug: "demo-app",
+  avatar_url: null,
+  description: null,
+  owner_workspace_name: null,
+  owned: true,
+  is_platform: false,
+  installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+  pending_installations: [],
+  ...overrides,
+});
+
+const readyChoice = (id: string, overrides: Partial<InstallationBotChoice> = {}): InstallationBotChoice => ({
+  id,
+  name: id,
+  description: null,
+  owned: true,
+  can_manage: true,
+  readiness: { ready: true, reason: null },
+  ...overrides,
+});
+
+const unreadyChoice = (id: string, reason: InstallationBotChoice["readiness"]["reason"]): InstallationBotChoice =>
+  readyChoice(id, { readiness: { ready: false, reason } });
+
+const candidate = (overrides: Partial<PendingBindRow> = {}): PendingBindRow => ({
+  installation_id: 8801,
+  account_login: "acme-org",
+  seen_at: "2026-12-01T08:14:00Z",
+  app_id: APP_ROW_ID,
+  app_github_app_id: GITHUB_ID,
+  app_name: "Demo App",
+  can_bind: true,
+  claim_mode: "installation",
+  ...overrides,
+});
+
+/** A served setup payload, parsed through the frozen C4 parser. */
+function servedSetup(raw: unknown): AppInstallationSetupPayload {
+  const parsed = parseAppInstallationSetup(raw);
+  if (parsed === null) throw new Error("fixture does not satisfy parseAppInstallationSetup");
+  return parsed;
+}
+
+const NOT_INSTALLED = servedSetup({
+  app: card(),
+  can_manage: true,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot")],
+  pending_installations: [],
+});
+
+const CLAIM_INSTALLATION = servedSetup({
+  app: card({
+    owned: false,
+    is_platform: true,
+    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
+    pending_installations: [candidate()],
+  }),
+  can_manage: true,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot")],
+  pending_installations: [candidate()],
+});
+
+const CLAIM_REPO = servedSetup({
+  app: card({
+    owned: true,
+    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
+    pending_installations: [candidate({ claim_mode: "repo" })],
+  }),
+  can_manage: true,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot")],
+  pending_installations: [candidate({ claim_mode: "repo" })],
+});
+
+/** Connected, chain copied but never confirmed: the whole draft is ready. */
+const CONNECTED_READY = servedSetup({
+  app: card({
+    installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+  }),
+  can_manage: true,
+  selected_bot_ids: ["ready-bot"],
+  bots: [readyChoice("ready-bot"), readyChoice("spare-bot")],
+  pending_installations: [],
+});
+
+/** Connected, one selected Bot cannot review yet: confirm must stay off. */
+const CONNECTED_UNREADY = servedSetup({
+  app: card({
+    installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+  }),
+  can_manage: true,
+  selected_bot_ids: ["ready-bot", "draft-bot"],
+  bots: [
+    readyChoice("ready-bot"),
+    unreadyChoice("draft-bot", "model_chain_missing"),
+    readyChoice("spare-bot"),
+  ],
+  pending_installations: [],
+});
+
+/** Connected with nothing configured: the inline-create face, no Bots detour. */
+const CONNECTED_ZERO_READY = servedSetup({
+  app: card({
+    installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+  }),
+  can_manage: true,
+  selected_bot_ids: [],
+  bots: [unreadyChoice("draft-bot", "provider_configuration_missing")],
+  pending_installations: [],
+});
+
+const INSTALLED: AppInstallation = {
+  state: "installed",
+  next_step: null,
+  confirmed: true,
+  ready_bot_count: 1,
+};
+
+const INSTALLED_SETUP = servedSetup({
+  app: card({ installation: INSTALLED }),
+  can_manage: true,
+  selected_bot_ids: ["ready-bot"],
+  bots: [readyChoice("ready-bot")],
+  pending_installations: [],
+});
+
+const MEMBER_CLAIM = servedSetup({
+  app: card({
+    owned: false,
+    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
+    pending_installations: [candidate({ can_bind: false })],
+  }),
+  can_manage: false,
+  selected_bot_ids: [],
+  bots: [readyChoice("ready-bot", { owned: false, can_manage: false })],
+  pending_installations: [candidate({ can_bind: false })],
+});
+
+const MEMBER_CONNECTED = servedSetup({
+  app: card({
+    installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+  }),
+  can_manage: false,
+  selected_bot_ids: ["ready-bot"],
+  bots: [readyChoice("ready-bot", { owned: false, can_manage: false })],
+  pending_installations: [],
+});
+
+/** The Apps list itself: one served card, no created rows. */
+const listPayload = (installation: AppInstallation = NOT_INSTALLED.app.installation): AppsPayload => ({
+  viewer: { login: "octocat", role: "admin" },
+  apps: [],
+  available_apps: [card({ installation })],
+  shared_bots: [],
+  default_app: { bot_id: null, github_app_id: null, platform_app: null },
+  month_plan_rp: null,
+});
+
+/** A confirmed chain write, parsed through the frozen C5 parser. */
+function chainAnswer(botIds: string[], installation: AppInstallation = INSTALLED) {
+  const raw = {
+    saved: true,
+    refresh_needed: false,
+    chain: botIds.map((botId, index) => ({
+      position: index + 1,
+      bot_id: botId,
+      name: botId,
+      description: null,
+      provider_workspace: "Acme",
+      owned: true,
+      available: true,
+      multiplier: 1,
+      month_used_rp: 0,
+      effective_monthly_rp: null,
+      archived: false,
+      default_chain: null,
+      runtime: "omp",
+    })),
+    installation,
+  };
+  return parseAppChainSave(raw) ?? raw;
+}
+
+// ------------------------------------------------------------------ stubs
+
+type Route =
+  | Response
+  | Promise<Response>
+  | ((url: string) => Response | Promise<Response>);
+
+type Routes = {
+  list?: Route;
+  setup?: Route;
+  /** GET /api/review-bots/:id/bot — the embedded editor's own read. */
+  bot?: Route;
+  /** GET /api/review-bots/:id/models. */
+  models?: Route;
+  /** GET /api/provider-catalog?v= — the providers section's catalog read. */
+  catalog?: Route;
+  patch?: (url: string, body: unknown) => Response | Promise<Response>;
+  post?: (url: string, body: string) => Response | Promise<Response>;
+};
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+const call = async (route: Route | undefined, url: string): Promise<Response> =>
+  route === undefined ? json({}, 404) : typeof route === "function" ? await route(url) : await route;
+
+type Sent = { url: string; method: string; body: unknown };
+
+function stubFetch(routes: Routes) {
+  const realFetch = globalThis.fetch;
+  const sent: Sent[] = [];
+  const bodyOf = (init?: RequestInit): unknown => {
+    const raw = init?.body;
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return raw;
+      }
+    }
+    // The pinned form posts carry urlencoded parameters, not a JSON body.
+    if (raw instanceof URLSearchParams) return raw.toString();
+    return null;
+  };
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = bodyOf(init);
+    sent.push({ url, method, body });
+    if (method === "PATCH") return routes.patch === undefined ? json({}, 404) : await routes.patch(url, body);
+    if (method === "POST") {
+      return routes.post === undefined ? json({}, 404) : await routes.post(url, String(body));
+    }
+    if (url.includes("/installation-setup")) return await call(routes.setup, url);
+    if (/\/api\/review-bots\/[^/]+\/bot$/.test(url)) return await call(routes.bot, url);
+    if (/\/api\/review-bots\/[^/]+\/models$/.test(url)) return await call(routes.models, url);
+    if (url.includes("/api/provider-catalog")) return await call(routes.catalog, url);
+    return await call(routes.list, url);
+  }) as unknown as typeof fetch;
+  return {
+    sent,
+    restore: () => {
+      globalThis.fetch = realFetch;
+    },
+  };
+}
+
+// ------------------------------------------------------------- mount helper
+
+async function mountFlow(path: string, routes: Routes, boot: SpaBoot = BOOT) {
+  const { win, cleanup } = installDom(`http://localhost${path}`);
+  const stub = stubFetch(routes);
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  const settle = async (): Promise<void> => {
+    for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+  };
+  const render = async (): Promise<void> => {
+    await act(async () => root.render(createElement(AppsPage, { boot })));
+    await settle();
+  };
+  await render();
+  return {
+    win,
+    container,
+    stub,
+    render,
+    settle,
+    /** Re-address the page the way the router does: history, then `popstate`. */
+    navigate: async (path: string): Promise<void> => {
+      win.history.pushState(null, "", path);
+      await act(async () => {
+        win.dispatchEvent(new win.Event("popstate"));
+      });
+      await settle();
+    },
+    text: (): string => win.document.body.textContent ?? "",
+    node: (selector: string) => win.document.querySelector(selector),
+    nodes: (selector: string) => [...win.document.querySelectorAll(selector)],
+    button: (label: string) =>
+      [...win.document.querySelectorAll("button")].find(
+        (node) => node.textContent?.trim() === label || node.getAttribute("aria-label") === label,
+      ),
+    click: async (target: unknown) => {
+      await act(async () => {
+        // happy-dom's own event constructors, so the handler sees a real event.
+        (
+          target as { dispatchEvent?: (event: unknown) => unknown } | undefined
+        )?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    },
+    /** Leave the page but keep the DOM and the stub alive for a late answer. */
+    unmount: async (): Promise<void> => {
+      await act(async () => root.unmount());
+    },
+    async cleanup() {
+      stub.restore();
+      await act(async () => root.unmount());
+      cleanup();
+    },
+  };
+}
+
+const selectedDraft = (page: Awaited<ReturnType<typeof mountFlow>>): string[] =>
+  page.nodes('[data-slot="install-draft-row"]').map((row) => row.getAttribute("data-bot-id") ?? "");
+
+const confirmButton = (page: Awaited<ReturnType<typeof mountFlow>>) =>
+  page.button(t("en", "apps.installFlow.confirm"));
+
+const stepStatus = (page: Awaited<ReturnType<typeof mountFlow>>, step: string): string | null =>
+  page.node(`[data-slot="install-step"][data-step="${step}"]`)?.getAttribute("data-status") ?? null;
+
+// ------------------------------------------------------------ the address
+
+describe("the install intent in the address", () => {
+  test("the numeric GitHub App id opens the panel and reads that App's setup", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(NOT_INSTALLED),
+    });
+    try {
+      expect(page.stub.sent.some((request) => request.url === `/dashboard/${WORKSPACE_REF}/api/apps/${GITHUB_ID}/installation-setup`)).toBe(true);
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.node('[data-slot="installation-flow"]')?.getAttribute("data-app-id")).toBe(APP_ROW_ID);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a non-numeric or non-positive install value opens no panel and reads nothing", async () => {
+    for (const raw of ["abc", "0", "-3", "4.2", ""]) {
+      const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${raw}`, {
+        list: () => json(listPayload()),
+        setup: () => json(NOT_INSTALLED),
+      });
+      try {
+        expect(page.node('[data-slot="installation-flow"]'), `install=${raw}`).toBeNull();
+        expect(page.stub.sent.some((request) => request.url.includes("/installation-setup"))).toBe(false);
+      } finally {
+        await page.cleanup();
+      }
+    }
+  });
+
+  test("the available cards keep rendering while the panel is open", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(NOT_INSTALLED),
+    });
+    try {
+      expect(page.nodes('[data-slot="available-app-card"]')).toHaveLength(1);
+      expect(page.text()).toContain("Demo App");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("cancel leaves no implicit confirmation, even with a ready draft", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}&view=all#available`, {
+      list: () => json(listPayload(CONNECTED_READY.app.installation)),
+      setup: () => json(CONNECTED_READY),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
+      await page.click(page.button(t("en", "common.cancel")));
+      expect(page.node('[data-slot="installation-flow"]')).toBeNull();
+      expect(page.win.location.search).toBe("?view=all");
+      expect(page.win.location.hash).toBe("#available");
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("the intent helpers read and drop exactly the install parameter", () => {
+    expect(parseInstallIntent("?install=4242")).toBe(4242);
+    expect(parseInstallIntent("?foo=1&install=7")).toBe(7);
+    expect(parseInstallIntent("?install=abc")).toBeNull();
+    expect(parseInstallIntent("?install=0")).toBeNull();
+    expect(parseInstallIntent("?install=1e3")).toBeNull();
+    expect(parseInstallIntent("")).toBeNull();
+    expect(withoutInstallIntent("/dashboard/acme/apps", "?install=9&foo=1", "#x")).toBe(
+      "/dashboard/acme/apps?foo=1#x",
+    );
+    expect(withoutInstallIntent("/dashboard/acme/apps", "?install=9", "")).toBe("/dashboard/acme/apps");
+    expect(withoutInstallIntent("/dashboard/acme/apps", "?foo=1", "")).toBeNull();
+  });
+});
+
+// ------------------------------------------------------------ static faces
+
+describe("the three steps", () => {
+  const view = (payload: AppInstallationSetupPayload, draft: string[] = payload.selected_bot_ids): string =>
+    withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale: "en",
+          payload,
+          draft,
+          busy: false,
+          notice: null,
+          claimWorkspaceId: WORKSPACE_ID,
+          binding: null,
+          bindFailed: false,
+          onClaim: () => {},
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  test("GitHub, claim and Bots render in that order with their own status", async () => {
+    const html = view(NOT_INSTALLED);
+    const steps = [...html.matchAll(/data-step="(\w+)" data-status="(\w+)"/g)].map((match) => match.slice(1));
+    expect(steps).toEqual([
+      ["github", "current"],
+      ["claim", "upcoming"],
+      ["bots", "upcoming"],
+    ]);
+  });
+
+  test("no connection offers GitHub's install page for the App slug", async () => {
+    const html = view(NOT_INSTALLED);
+    expect(html).toContain("https://github.com/apps/demo-app/installations/new");
+    expect(html).toContain(t("en", "apps.installReturnHint"));
+  });
+
+  test("an App with no slug states the metadata recovery instead of a malformed link", async () => {
+    const html = view(servedSetup({
+      app: card({ slug: null }),
+      can_manage: true,
+      selected_bot_ids: [],
+      bots: [readyChoice("ready-bot")],
+      pending_installations: [],
+    }));
+    expect(html).not.toContain("https://github.com/apps/");
+    expect(html).toContain('data-slot="install-metadata-missing"');
+    expect(html).toContain(t("en", "apps.cardMetadata"));
+  });
+
+  test("a proven GitHub step is informational, not a second install link", async () => {
+    const html = view(CLAIM_INSTALLATION);
+    expect(html).toContain(t("en", "apps.installFlow.githubDone"));
+    expect(html).not.toContain("https://github.com/apps/");
+  });
+
+  test("a claim candidate states its terms and its one action", async () => {
+    const html = view(CLAIM_INSTALLATION);
+    expect(html).toContain(t("en", "settings.claimPendingHeading"));
+    expect(html).toContain("acme-org");
+    expect(html).toContain(t("en", "settings.claimExclusive"));
+    expect(html).toContain(t("en", "settings.claimIrreversible"));
+    expect(html).toContain(t("en", "settings.claimAction"));
+  });
+
+  test("a repo-claim candidate enters the setup route with the workspace encoded", async () => {
+    const html = view(CLAIM_REPO);
+    expect(html).toContain(
+      `/setup/${APP_ROW_ID}?installation_id=8801&amp;workspace=ws_0123456789abcdefghijkl`,
+    );
+    expect(html).toContain(t("en", "settings.claimRepoEligibility"));
+    expect(html).not.toContain(t("en", "settings.claimExclusive"));
+  });
+
+  test("an installation-wide candidate claims through the bind route, then re-reads", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CLAIM_INSTALLATION.app.installation)),
+      setup: () => {
+        setupReads += 1;
+        return json(setupReads === 1 ? CLAIM_INSTALLATION : CONNECTED_READY);
+      },
+      post: () => json({ bound: true }),
+    });
+    try {
+      await page.click(page.button(t("en", "settings.claimAction")));
+      const posts = page.stub.sent.filter((request) => request.method === "POST");
+      expect(posts.map((request) => request.url)).toEqual([
+        `/dashboard/${WORKSPACE_REF}/api/apps/${GITHUB_ID}/bind-installation`,
+      ]);
+      expect(String(posts[0]?.body)).toContain("installationId=8801");
+      // The claim moved the flow on: the panel re-reads instead of guessing.
+      expect(setupReads).toBe(2);
+      expect(stepStatus(page, "bots")).toBe("current");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a member reads the same facts with every control absent", () => {
+    const claim = view(MEMBER_CLAIM);
+    expect(claim).toContain("acme-org");
+    expect(claim).not.toContain(t("en", "settings.claimAction"));
+    // A member's candidate is served with `can_bind: false` — the serve-time
+    // fact, not a hidden control — so the step names her terms and no action.
+    expect(claim).toContain(t("en", "settings.claimExclusive"));
+    expect(claim).not.toContain(t("en", "apps.installation.managerRequired"));
+    const connected = view(MEMBER_CONNECTED);
+    expect(connected).toContain("ready-bot");
+    expect(connected).not.toContain(t("en", "apps.installFlow.confirm"));
+    expect(connected).not.toContain(t("en", "apps.chain.removeBot", { bot: "ready-bot" }));
+    expect(connected).toContain(t("en", "apps.installation.managerRequired"));
+  });
+});
+
+// -------------------------------------------------------------- the draft
+
+describe("the Bots step", () => {
+  test("the served chain preselects as a draft and nothing is submitted", async () => {
+    let patchCalls = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_READY.app.installation)),
+      setup: () => json(CONNECTED_READY),
+      patch: () => {
+        patchCalls += 1;
+        return json(chainAnswer(["ready-bot"]));
+      },
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
+      expect(patchCalls).toBe(0);
+      expect(stepStatus(page, "bots")).toBe("current");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("confirm is offered only for a nonempty, ready draft", async () => {
+    const ready = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+    });
+    try {
+      expect(confirmButton(ready)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await ready.cleanup();
+    }
+
+    const unready = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_UNREADY),
+    });
+    try {
+      // The unready row names its own reason; the gate stays closed.
+      expect(unready.text()).toContain(t("en", "apps.installFlow.readiness.modelChainMissing"));
+      expect(confirmButton(unready)?.hasAttribute("disabled")).toBe(true);
+
+      await unready.click(unready.button(t("en", "apps.chain.removeBot", { bot: "draft-bot" })));
+      expect(selectedDraft(unready)).toEqual(["ready-bot"]);
+      expect(confirmButton(unready)?.hasAttribute("disabled")).toBe(false);
+
+      await unready.click(unready.button(t("en", "apps.chain.removeBot", { bot: "ready-bot" })));
+      expect(selectedDraft(unready)).toEqual([]);
+      expect(confirmButton(unready)?.hasAttribute("disabled")).toBe(true);
+      expect(unready.text()).toContain(t("en", "apps.installFlow.draftEmpty"));
+    } finally {
+      await unready.cleanup();
+    }
+  });
+
+  test("a ready Bot can be added and the draft reordered", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+
+      await page.click(page.button(t("en", "apps.chain.moveUp", { bot: "spare-bot" })));
+      expect(selectedDraft(page)).toEqual(["spare-bot", "ready-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an explicit confirm mounts the selected Bots in draft order", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => json(chainAnswer(["spare-bot", "ready-bot"])),
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      await page.click(page.button(t("en", "apps.chain.moveUp", { bot: "spare-bot" })));
+      await page.click(confirmButton(page));
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches.map((request) => request.url)).toEqual([
+        `/dashboard/${WORKSPACE_REF}/api/apps/${GITHUB_ID}/chain`,
+      ]);
+      expect(patches[0]?.body).toEqual({ botIds: ["spare-bot", "ready-bot"], confirmInstallation: true });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("no ready Bot renders the inline create placeholder instead of a Bots detour", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+    });
+    try {
+      expect(page.node('[data-slot="install-create-bot"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "apps.installFlow.createBotTitle"));
+      expect(page.text()).toContain(t("en", "apps.installFlow.readiness.providerMissing"));
+      expect(page.win.document.querySelector(`a[href*="/bots"]`)).toBeNull();
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------- confirm and its faces
+
+describe("confirm outcomes", () => {
+  test("confirmed success closes the panel, strips only install and refreshes the page", async () => {
+    let listReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}&view=all#available`, {
+      list: () => {
+        listReads += 1;
+        return json(listPayload(listReads === 1 ? CONNECTED_READY.app.installation : INSTALLED));
+      },
+      setup: () => json(CONNECTED_READY),
+      patch: () => json(chainAnswer(["ready-bot"])),
+    });
+    try {
+      expect(listReads).toBe(1);
+      await page.click(confirmButton(page));
+
+      expect(page.node('[data-slot="installation-flow"]')).toBeNull();
+      expect(page.win.location.search).toBe("?view=all");
+      expect(page.win.location.hash).toBe("#available");
+      expect(listReads).toBe(2);
+      expect(page.text()).toContain(t("en", "apps.installFlow.installed"));
+      expect(page.nodes('[data-slot="available-app-card"]')[0]?.getAttribute("data-state")).toBe("installed");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a saved-but-stale answer keeps the panel open and retries the read only", async () => {
+    let setupReads = 0;
+    let patchCalls = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return json(CONNECTED_READY);
+      },
+      patch: () => {
+        patchCalls += 1;
+        return json(
+          parseAppChainSave({
+            saved: true,
+            refresh_needed: true,
+            key: "apps.installation.savedRefreshNeeded",
+            message: "Bot selection was saved.",
+          }),
+        );
+      },
+    });
+    try {
+      expect(setupReads).toBe(1);
+      await page.click(confirmButton(page));
+
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "apps.installation.savedRefreshNeeded"));
+      expect(patchCalls).toBe(1);
+
+      await page.click(page.button(t("en", "common.retry")));
+      expect(setupReads).toBe(2);
+      expect(patchCalls).toBe(1);
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a saved selection the server still reports unfinished claims nothing", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return json(CONNECTED_READY);
+      },
+      // Saved, but the installation's own state still says unfinished.
+      patch: () =>
+        json(
+          chainAnswer(["ready-bot"], {
+            state: "pending",
+            next_step: "bots",
+            confirmed: false,
+            ready_bot_count: 1,
+          }),
+        ),
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "apps.installFlow.notConfirmed"));
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
+      expect(page.win.location.search).toBe(`?install=${GITHUB_ID}`);
+      // No second read: the answer already carried the server's state.
+      expect(setupReads).toBe(1);
+      expect(stepStatus(page, "bots")).toBe("current");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a refusal maps to its keyed copy and leaves the panel open", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => json({ key: "apps.installation.connectionRequired" }, 409),
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(page.text()).toContain(t("en", "apps.installation.connectionRequired"));
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.win.location.search).toBe(`?install=${GITHUB_ID}`);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an unreadable answer is a failure, never an installed claim", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => json({ saved: true, refresh_needed: false, chain: "nope" }),
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "common.saveFailed"));
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a setup read failure is a retry face, never an empty successful panel", async () => {
+    let reads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        reads += 1;
+        return reads === 1 ? json({}, 503) : json(CONNECTED_READY);
+      },
+    });
+    try {
+      expect(page.node('[data-slot="installation-flow"]')).toBeNull();
+      expect(page.node('[data-slot="error-state"]')).not.toBeNull();
+      await page.click(page.button(t("en", "common.retry")));
+      expect(reads).toBe(2);
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+// --------------------------------------------------- never infers installed
+
+describe("installed is never inferred", () => {
+  test("an installed list row and a ready Bot leave the Bots step unproven", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      // The list says installed and a ready Bot exists; the setup read says the
+      // chain is not confirmed. The panel speaks for the setup read.
+      list: () => json(listPayload(INSTALLED)),
+      setup: () => json(CONNECTED_READY),
+    });
+    try {
+      expect(stepStatus(page, "bots")).toBe("current");
+      expect(page.nodes('[data-slot="install-step"][data-step="bots"][data-status="proven"]')).toHaveLength(0);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("only a fresh installed setup read marks the Bots step proven", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(INSTALLED)),
+      setup: () => json(INSTALLED_SETUP),
+    });
+    try {
+      expect(stepStatus(page, "github")).toBe("proven");
+      expect(stepStatus(page, "claim")).toBe("proven");
+      expect(stepStatus(page, "bots")).toBe("proven");
+      expect(confirmButton(page)).toBeUndefined();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("the GitHub id in the address is the numeric id, never the App row id", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CLAIM_REPO),
+    });
+    try {
+      // The read and the write address the numeric GitHub App id…
+      expect(page.stub.sent.some((request) => request.url.endsWith(`/api/apps/${GITHUB_ID}/installation-setup`))).toBe(true);
+      // …while the scoped setup route addresses the App ROW id.
+      const setup = page.node('[data-slot="claim-setup"]');
+      expect(setup?.getAttribute("href")).toBe(
+        `/setup/${APP_ROW_ID}?installation_id=8801&workspace=${WORKSPACE_ID}`,
+      );
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+// ------------------------------------------------------- request ownership
+
+describe("request ownership", () => {
+  test("a stale setup read cannot replace the current workspace's panel", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      expect(held).toHaveLength(1);
+
+      // A→B→A: the first A read is now stale by token. (An address change
+      // re-reads through both the panel mount and the list's reload, so only
+      // the ownership rule — not the count — is the invariant here.)
+      await page.navigate("/dashboard/beta/apps?install=7777");
+      await page.navigate(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+      expect(held.length).toBeGreaterThan(1);
+
+      // The stale first answer lands late and must not paint the panel.
+      held[0]?.(json(CLAIM_INSTALLATION));
+      await page.settle();
+      expect(page.node('[data-slot="installation-flow"]')).toBeNull();
+
+      // The newest read is the one this address is waiting on.
+      const latest = held[held.length - 1];
+      latest?.(json(CONNECTED_READY));
+      await page.settle();
+      expect(page.node('[data-slot="installation-flow"]')?.getAttribute("data-state")).toBe("pending");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an unmount retires an in-flight read", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    expect(held).toHaveLength(1);
+    await page.cleanup();
+    held[0]?.(json(CONNECTED_READY));
+    await page.settle();
+    expect(page.win.document.querySelector('[data-slot="installation-flow"]')).toBeNull();
+  });
+
+  test("a stale confirm cannot close or clear the panel after a workspace switch", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(held).toHaveLength(1);
+
+      await page.navigate("/dashboard/beta/apps?install=7777");
+
+      // The answer belongs to the workspace that asked; it must not close the
+      // panel the reader is now looking at, nor claim success.
+      held[0]?.(json(chainAnswer(["ready-bot"])));
+      await page.settle();
+      expect(page.win.location.search).toBe("?install=7777");
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a new App intent in the same workspace does not inherit the last confirm's busy state", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(held).toHaveLength(1);
+
+      // Another card in the same workspace: the page does not reload, the
+      // panel is re-addressed in place.
+      await page.navigate("/dashboard/acme/apps?install=7777");
+
+      const next = confirmButton(page);
+      expect(next).toBeDefined();
+      expect(next?.hasAttribute("disabled")).toBe(false);
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.confirming"));
+
+      // The abandoned write still lands, and still may not speak here.
+      held[0]?.(json(chainAnswer(["ready-bot"])));
+      await page.settle();
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.installed"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a switch does not leave the new address's panel busy from the confirm it left", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      await page.click(confirmButton(page));
+      expect(held).toHaveLength(1);
+      // The first address is busy while its write is unanswered.
+      expect(confirmButton(page)).toBeUndefined();
+
+      await page.navigate("/dashboard/beta/apps?install=7777");
+
+      // The new address has its own read and its own draft: the previous
+      // visit's write cannot hold its confirm closed.
+      const next = confirmButton(page);
+      expect(next).toBeDefined();
+      expect(next?.hasAttribute("disabled")).toBe(false);
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.confirming"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a switch does not leave the new address's claim busy from the claim it left", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CLAIM_INSTALLATION.app.installation)),
+      setup: () => json(CLAIM_INSTALLATION),
+      post: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      await page.click(page.button(t("en", "settings.claimAction")));
+      expect(held).toHaveLength(1);
+      expect(page.button(t("en", "settings.claimAction"))?.hasAttribute("disabled")).toBe(true);
+
+      await page.navigate("/dashboard/beta/apps?install=7777");
+
+      // The candidate this address serves is claimable — the claim in flight
+      // at the address left behind does not own this row's busy state.
+      expect(page.button(t("en", "settings.claimAction"))?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+// ------------------------------------------------------ App detail reconfirm
+
+describe("the App detail's reconfirmation CTA", () => {
+  const payload = (installation: SettingsManagePayload["installation"]): SettingsManagePayload => ({
+    can_manage: true,
+    can_edit_chain: true,
+    viewer_relation: "installed",
+    official_workspace: false,
+    can_configure_bot: true,
+    installation,
+    pending_installations: [],
+    blocked: false,
+    blocked_reason: null,
+    workspace_id: WORKSPACE_ID,
+    target_id: "rt-1",
+    app: {
+      github_slug: "demo-app",
+      id: APP_ROW_ID,
+      github_app_id: GITHUB_ID,
+      status: "active",
+      review_enabled: true,
+      created_by: "octocat",
+      github_name: "Demo App",
+      github_description: null,
+      github_html_url: "https://github.com/apps/demo-app",
+      github_avatar_url: null,
+      github_metadata_synced_at: "2026-11-01T00:00:00Z",
+      last_webhook_at: null,
+      scope: "owned",
+      sandbox_image_id: "omp",
+      review_trigger_mode: "every_push",
+      review_level: null,
+      default_review_level: "default",
+      github_visibility: "unknown",
+    },
+    check_gate: null,
+    keys: [],
+    model_chain: null,
+    model_roles: {},
+    model_chains: [],
+    custom_providers: [],
+    configured_providers: [],
+    provider_catalog_version: "fixture-catalog",
+    provider_eligibility: {},
+    model_role_ids: [],
+    custom_provider_api_ids: [],
+    sandbox_images: [{ id: "omp", enabled: true }],
+    installations: [],
+    chain: [],
+    workspace_claims: [],
+  });
+
+  async function mountFace(route: Route) {
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps/${APP_ROW_ID}`);
+    const stub = stubFetch({ setup: route });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async (): Promise<void> => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    await act(async () =>
+      root.render(
+        createElement(InstalledAppFace, {
+          locale: "en",
+          appId: APP_ROW_ID,
+          payload: payload({ id: 8801, account_login: "acme-org", removed: false }),
+          notice: null,
+          onReload: async () => true,
+        }),
+      ),
+    );
+    await settle();
+    return {
+      win,
+      stub,
+      settle,
+      cta: () => win.document.querySelector('[data-slot="continue-installation"]'),
+      retry: () =>
+        [...win.document.querySelectorAll("button")].find(
+          (node) => node.textContent?.trim() === t("en", "common.retry"),
+        ),
+      async cleanup() {
+        stub.restore();
+        await act(async () => root.unmount());
+        cleanup();
+      },
+    };
+  }
+
+  test("a bound installation that is not confirmed offers the continuation link", async () => {
+    const face = await mountFace(() => json(CONNECTED_READY));
+    try {
+      expect(face.stub.sent[0]?.url).toBe(`/dashboard/${WORKSPACE_REF}/api/apps/${GITHUB_ID}/installation-setup`);
+      // The link re-addresses the page it was reached from, carrying the
+      // numeric GitHub App id as the intent.
+      expect(face.cta()?.getAttribute("href")).toBe(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+      expect(face.win.document.body.textContent).toContain(t("en", "apps.installFlow.continue"));
+    } finally {
+      await face.cleanup();
+    }
+  });
+
+  test("a confirmed installation offers no CTA", async () => {
+    const face = await mountFace(() => json(INSTALLED_SETUP));
+    try {
+      expect(face.cta()).toBeNull();
+      expect(face.win.document.body.textContent).not.toContain(t("en", "apps.installFlow.continue"));
+    } finally {
+      await face.cleanup();
+    }
+  });
+
+  test("a read failure is a quiet retry, never a false installed", async () => {
+    let reads = 0;
+    const face = await mountFace(() => {
+      reads += 1;
+      return reads === 1 ? json({ key: "apps.installation.readFailed" }, 503) : json(CONNECTED_READY);
+    });
+    try {
+      expect(face.cta()).toBeNull();
+      expect(face.win.document.body.textContent).toContain(t("en", "apps.installation.readFailed"));
+      const retry = face.retry();
+      expect(retry).toBeDefined();
+      await act(async () => {
+        retry?.dispatchEvent(new face.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await face.settle();
+      expect(reads).toBe(2);
+      expect(face.cta()).not.toBeNull();
+    } finally {
+      await face.cleanup();
+    }
+  });
+});
+
+// -------------------------------------------------------- flow controller
+
+describe("the controller owns its own read", () => {
+  test("a mount without an address intent still reads the given App and never confirms", async () => {
+    const sent: Sent[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      sent.push({ url: String(input), method: init?.method ?? "GET", body: null });
+      return json(NOT_INSTALLED);
+    }) as unknown as typeof fetch;
+    const html = withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(AppInstallationFlow, {
+          locale: "en",
+          base: `/dashboard/${WORKSPACE_REF}`,
+          githubAppId: GITHUB_ID,
+          claimWorkspaceId: WORKSPACE_ID,
+          onClose: () => {},
+          onInstalled: () => {},
+        }),
+      ),
+    );
+    globalThis.fetch = realFetch;
+    // A static render runs no effects: the panel states its loading face and
+    // issues no write.
+    expect(html).toContain(t("en", "common.loading"));
+    expect(sent).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------- inline create and configure
+
+/**
+ * The zero-ready-Bot face: the panel creates or resumes a Bot in place and
+ * configures it through the same sections the Bot page renders. Every fact
+ * asserted here is served — the 201 id, the settings read, the model options,
+ * the catalog, the readiness re-read — and every address is asserted, because
+ * the embedded panel must speak to ITS workspace rather than whichever page
+ * happens to host it.
+ */
+describe("inline creation and configuration", () => {
+  const botSettings = (id: string, overrides: Record<string, unknown> = {}) => ({
+    can_manage: true,
+    archived: false,
+    owned: true,
+    app: {
+      id,
+      name: id,
+      github_app_id: null,
+      status: "active",
+      scope: "owned",
+      sandbox_image_id: "omp",
+      last_webhook_at: null,
+      github_name: null,
+      github_slug: null,
+      github_description: null,
+      github_html_url: null,
+      github_avatar_url: null,
+      github_metadata_synced_at: null,
+    },
+    installations: [],
+    keys: [],
+    model_chain: "gpt-4o",
+    model_roles: {},
+    model_chains: [],
+    custom_providers: [],
+    configured_providers: [],
+    provider_catalog_version: "catalog-1",
+    provider_eligibility: {},
+    model_role_ids: [],
+    custom_provider_api_ids: [],
+    sandbox_images: [{ id: "omp", enabled: true }],
+    ...overrides,
+  });
+  const CATALOG = { provider_catalog: [], model_limits_snapshot: "limits-1" };
+  const MODELS = { groups: [{ provider: "openai", source: "verified", selectors: ["gpt-4o"] }] };
+  const settingsBody = botSettings("bot-new", { provider_catalog_version: "catalog-2" });
+
+  /** Connected, the chain still unproven, and one owned Bot still unconfigured. */
+  const PARTIAL = servedSetup({
+    app: card({
+      installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+    }),
+    can_manage: true,
+    selected_bot_ids: ["bot-new", "draft-bot"],
+    bots: [readyChoice("bot-new"), unreadyChoice("draft-bot", "provider_configuration_missing")],
+    pending_installations: [],
+  });
+
+  /** The same chain once the server reports both Bots ready. */
+  const PARTIAL_READY = servedSetup({
+    app: card({
+      installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 },
+    }),
+    can_manage: true,
+    selected_bot_ids: ["bot-new", "draft-bot"],
+    bots: [readyChoice("bot-new"), readyChoice("draft-bot")],
+    pending_installations: [],
+  });
+
+  const memberZeroReady = servedSetup({
+    app: card({
+      installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+    }),
+    can_manage: false,
+    selected_bot_ids: [],
+    bots: [
+      readyChoice("draft-bot", {
+        owned: false,
+        can_manage: false,
+        readiness: { ready: false, reason: "unavailable" },
+      }),
+    ],
+    pending_installations: [],
+  });
+
+  const typeInto = async (
+    page: Awaited<ReturnType<typeof mountFlow>>,
+    selector: string,
+    value: string,
+  ): Promise<void> => {
+    const input = page.win.document.querySelector(selector);
+    const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setValue?.call(input, value);
+      input?.dispatchEvent(new page.win.Event("input", { bubbles: true }));
+    });
+  };
+
+  /** Create a Bot through the panel's own dialog, exactly as the reader would. */
+  const createBot = async (
+    page: Awaited<ReturnType<typeof mountFlow>>,
+    name: string,
+  ): Promise<void> => {
+    await page.click(page.button(t("en", "bots.create.open")));
+    await typeInto(page, "#create-bot-name", name);
+    const form = page.win.document.querySelector('[data-slot="dialog-content"] form');
+    await act(async () => {
+      form?.dispatchEvent(new page.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await page.settle();
+  };
+
+  const configureButton = (page: Awaited<ReturnType<typeof mountFlow>>, bot: string) =>
+    page.button(t("en", "apps.installFlow.configureNamed", { bot }));
+
+  test("a created Bot is configured in place, re-read, and only the reader confirms", async () => {
+    let created = false;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_ZERO_READY.app.installation)),
+      setup: () => json(created ? PARTIAL : CONNECTED_ZERO_READY),
+      bot: () => json(settingsBody),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: (url) => {
+        if (url === `/dashboard/${WORKSPACE_REF}/api/review-bots`) {
+          created = true;
+          return json({ id: "bot-new" }, 201);
+        }
+        return json({ key: "common.saveFailed" }, 500);
+      },
+      patch: () => json(chainAnswer(["bot-new"])),
+    });
+    try {
+      await createBot(page, "Reviewer");
+
+      // The 201 id opens the embedded editor, addressed to the panel's base.
+      const editor = page.node('[data-slot="install-configure"]');
+      expect(editor?.getAttribute("data-bot-id")).toBe("bot-new");
+      expect(editor?.getAttribute("data-phase")).toBe("ready");
+      const urls = page.stub.sent.map((request) => request.url);
+      expect(urls).toContain(`/dashboard/${WORKSPACE_REF}/api/review-bots/bot-new/bot`);
+      expect(urls).toContain(`/dashboard/${WORKSPACE_REF}/api/review-bots/bot-new/models`);
+      expect(urls).toContain(`/dashboard/${WORKSPACE_REF}/api/provider-catalog?v=catalog-2`);
+
+      const creations = page.stub.sent.filter((request) => request.url === `/dashboard/${WORKSPACE_REF}/api/review-bots`);
+      expect(creations).toHaveLength(1);
+      expect(creations[0]?.body).toEqual({ name: "Reviewer" });
+
+      // The new Bot is part of the chain being assembled, unproven for now.
+      expect(selectedDraft(page)).toEqual(["bot-new"]);
+      // Nothing was confirmed by configuring: the write is the reader's.
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+
+      await page.click(page.button(t("en", "apps.installFlow.configDone")));
+      expect(page.node('[data-slot="install-configure"]')).toBeNull();
+
+      // Configuring arms nothing by itself: the re-read said the Bot is ready,
+      // and the confirm is still the reader's own press.
+      const confirm = confirmButton(page);
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+
+      await page.click(confirm);
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches.map((request) => request.url)).toEqual([
+        `/dashboard/${WORKSPACE_REF}/api/apps/${GITHUB_ID}/chain`,
+      ]);
+      expect(patches[0]?.body).toEqual({ botIds: ["bot-new"], confirmInstallation: true });
+      expect(page.node('[data-slot="installation-flow"]')).toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a 201 without a usable id is a creation failure, never an editor", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      post: () => json({ name: "Reviewer" }, 201),
+    });
+    try {
+      await createBot(page, "Reviewer");
+      expect(page.text()).toContain(t("en", "bots.create.failed"));
+      expect(page.node('[data-slot="install-configure"]')).toBeNull();
+      // No id, no Bot to configure: the panel reads nothing under that name.
+      expect(page.stub.sent.some((request) => /\/api\/review-bots\/[^/]+/.test(request.url))).toBe(false);
+      expect(selectedDraft(page)).toEqual([]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a failed settings read keeps the created id and retries the same Bot", async () => {
+    let botReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => {
+        botReads += 1;
+        return botReads === 1 ? json({ unexpected: true }) : json(settingsBody);
+      },
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: () => json({ id: "bot-new" }, 201),
+    });
+    try {
+      await createBot(page, "Reviewer");
+      expect(page.node('[data-slot="install-configure"]')?.getAttribute("data-phase")).toBe("failed");
+      expect(page.text()).toContain(t("en", "apps.installFlow.configReadFailed"));
+
+      await page.click(page.button(t("en", "common.retry")));
+      expect(botReads).toBe(2);
+      const editor = page.node('[data-slot="install-configure"]');
+      expect(editor?.getAttribute("data-bot-id")).toBe("bot-new");
+      expect(editor?.getAttribute("data-phase")).toBe("ready");
+      // Retrying configures the Bot it already created — never a second one.
+      expect(page.stub.sent.filter((request) => request.method === "POST")).toHaveLength(1);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an owned unconfigured Bot is resumed in place without creating another", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => json(botSettings("draft-bot", { provider_catalog_version: "catalog-3" })),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+    });
+    try {
+      await page.click(configureButton(page, "draft-bot") ?? null);
+      const editor = page.node('[data-slot="install-configure"]');
+      expect(editor?.getAttribute("data-bot-id")).toBe("draft-bot");
+      expect(editor?.getAttribute("data-phase")).toBe("ready");
+      expect(
+        page.stub.sent.some((request) => request.url === `/dashboard/${WORKSPACE_REF}/api/review-bots/draft-bot/bot`),
+      ).toBe(true);
+      // Resuming is a configuration, not a creation.
+      expect(page.stub.sent.filter((request) => request.method === "POST")).toHaveLength(0);
+      // The create entry steps aside while its Bot is being configured.
+      expect(page.node('[data-slot="install-create-bot"]')).toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an unready Bot in a partial chain is configurable from its own row", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(PARTIAL.app.installation)),
+      setup: () => json(PARTIAL),
+      bot: () => json(botSettings("draft-bot", { provider_catalog_version: "catalog-4" })),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+    });
+    try {
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(true);
+      expect(page.text()).toContain(t("en", "apps.installFlow.readiness.providerMissing"));
+      // One control per Bot: the row carries the action, so the resume list
+      // does not repeat it.
+      expect(page.nodes('[data-slot="install-create-actions"]')).toHaveLength(0);
+
+      await page.click(configureButton(page, "draft-bot") ?? null);
+      expect(page.node('[data-slot="install-configure"]')?.getAttribute("data-bot-id")).toBe("draft-bot");
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("the Bots step re-reads the installation and arms the confirm from the answer", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(PARTIAL.app.installation)),
+      setup: () => {
+        setupReads += 1;
+        return json(setupReads === 1 ? PARTIAL : PARTIAL_READY);
+      },
+    });
+    try {
+      expect(setupReads).toBe(1);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(true);
+
+      await page.click(page.button(t("en", "apps.installFlow.refreshRead")));
+      expect(setupReads).toBe(2);
+      // The reader's arrangement survives; only the server's readiness decides.
+      expect(selectedDraft(page)).toEqual(["bot-new", "draft-bot"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a refused config save keeps the operator in place with keyed copy", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => json(botSettings("draft-bot", { provider_catalog_version: "catalog-5" })),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: (url) =>
+        url.endsWith("/settings") ? json({ key: "settings.error.botArchived" }, 403) : json({}, 404),
+    });
+    try {
+      await page.click(configureButton(page, "draft-bot") ?? null);
+      await page.click(page.button(t("en", "settings.saveRuntimeHarness")));
+
+      expect(page.text()).toContain(t("en", "settings.error.botArchived"));
+      expect(page.text()).not.toContain('"key"');
+      expect(page.node('[data-slot="install-configure"]')).not.toBeNull();
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a saved config the reload cannot confirm says so and never resubmits", async () => {
+    let botReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => {
+        botReads += 1;
+        return botReads === 1
+          ? json(botSettings("draft-bot", { provider_catalog_version: "catalog-6" }))
+          : json({ unreadable: true });
+      },
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: (url) => (url.endsWith("/settings") ? json({ saved: true }) : json({}, 404)),
+    });
+    try {
+      await page.click(configureButton(page, "draft-bot") ?? null);
+      await page.click(page.button(t("en", "settings.saveRuntimeHarness")));
+
+      expect(page.text()).toContain(t("en", "bots.staleAfterSave"));
+      // One write: the stale read is reported, never answered with a retry POST.
+      expect(page.stub.sent.filter((request) => request.url.endsWith("/settings"))).toHaveLength(1);
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+      expect(page.node('[data-slot="install-configure"]')).not.toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a save in flight cannot be sent twice", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => json(botSettings("draft-bot", { provider_catalog_version: "catalog-7" })),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: (url) => {
+        if (!url.endsWith("/settings")) return json({}, 404);
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      await page.click(configureButton(page, "draft-bot") ?? null);
+      const save = page.button(t("en", "settings.saveRuntimeHarness"));
+      await page.click(save);
+      expect(held).toHaveLength(1);
+      expect(save?.hasAttribute("disabled")).toBe(true);
+      // A second press while the first answer is outstanding writes nothing.
+      await page.click(save);
+      expect(held).toHaveLength(1);
+
+      held[0]?.(json({ saved: true }));
+      await page.settle();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a member's zero-ready panel offers no create, no configure and sends no write", async () => {
+    const page = await mountFlow(
+      `/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`,
+      { list: () => json(listPayload()), setup: () => json(memberZeroReady) },
+      MEMBER_BOOT,
+    );
+    try {
+      // The step still states what is missing and why nothing here is theirs.
+      expect(page.text()).toContain(t("en", "apps.installFlow.createBotTitle"));
+      expect(page.text()).toContain(t("en", "apps.installation.managerRequired"));
+      expect(page.button(t("en", "bots.create.open"))).toBeUndefined();
+      expect(configureButton(page, "draft-bot")).toBeUndefined();
+      expect(page.stub.sent.filter((request) => request.method !== "GET")).toHaveLength(0);
+      expect(page.stub.sent.some((request) => request.url.includes("/api/review-bots"))).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a creation answered after the reader left cannot open this address's editor", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => json(settingsBody),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    try {
+      await createBot(page, "Reviewer");
+      expect(held).toHaveLength(1);
+
+      // A→B→A: the second visit is a new address answering with its own read.
+      await page.navigate("/dashboard/beta/apps?install=7777");
+      await page.navigate(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+      held[0]?.(json({ id: "bot-new" }, 201));
+      await page.settle();
+
+      // The abandoned creation may not join this draft or open this editor.
+      expect(page.node('[data-slot="install-configure"]')).toBeNull();
+      expect(selectedDraft(page)).toEqual([]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an unmount drops a creation still in flight", async () => {
+    const held: Array<(value: Response) => void> = [];
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_ZERO_READY),
+      bot: () => json(settingsBody),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: () => {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        held.push(resolve);
+        return promise;
+      },
+    });
+    await createBot(page, "Reviewer");
+    expect(held).toHaveLength(1);
+    // The page leaves while the creation is still unanswered.
+    await page.unmount();
+    held[0]?.(json({ id: "bot-new" }, 201));
+    await page.settle();
+    expect(page.win.document.querySelector('[data-slot="install-configure"]')).toBeNull();
+  });
+});
+
+// ------------------------------------------------------ the continuation link
+
+describe("the continuation link's own workspace", () => {
+  test("the href is built from the base the caller captured, not the page's", async () => {
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps/${APP_ROW_ID}`);
+    const stub = stubFetch({ setup: () => json(CONNECTED_READY) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(ContinueInstallationCta, {
+            locale: "en",
+            base: "/dashboard/beta",
+            githubAppId: GITHUB_ID,
+          }),
+        ),
+      );
+      await act(async () => {
+        for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+      });
+      // The read and the link answer for the same captured workspace: a host
+      // page in another workspace cannot re-address the continuation.
+      expect(stub.sent[0]?.url).toBe(`/dashboard/beta/api/apps/${GITHUB_ID}/installation-setup`);
+      expect(
+        win.document.querySelector('[data-slot="continue-installation"]')?.getAttribute("href"),
+      ).toBe(`/dashboard/beta/apps?install=${GITHUB_ID}`);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+});

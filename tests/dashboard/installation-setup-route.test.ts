@@ -442,8 +442,8 @@ describe("GET /setup/{appId}", () => {
 
   test("an installation already claimed by one of my workspaces answers the fully-claimed notice, no write", async () => {
     // Compass D9: a live legacy binding owns the WHOLE installation, so no repo
-    // claim is offered — not even to the workspace that holds it. The old
-    // landing (its App detail) stays one click away inside the notice.
+    // claim is offered — not even to the workspace that holds it. Its
+    // installation continuation stays one click away inside the notice.
     const db = await world({ scope: "shared", boundTo: OWNER });
     const before = written(db);
     const res = await call(db, setupPath(), "alice");
@@ -453,10 +453,53 @@ describe("GET /setup/{appId}", () => {
     expectTaskShell(html, t("en", "settings.claimFullyClaimedTitle"));
     expect(html).toContain(t("en", "settings.claimFullyClaimedTitle"));
     expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Owner workspace" }));
-    expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+    expect(html).toContain(`href="/dashboard/${OWNER}/apps?install=${GITHUB_APP_ID}"`);
     // No form, no intent cookie: nothing can be claimed from here.
     expect(html).not.toContain('name="workspace"');
     expect(res.headers.getSetCookie().some((v) => v.startsWith(`${INTENT_COOKIE}=`))).toBe(false);
+    expect(written(db)).toBe(before);
+  });
+
+  test.each([
+    ["en", "Continue installation"],
+    ["zh_CN", "继续安装"],
+  ])("%s claim actions preserve an encoded workspace and resume installation", async (locale, label) => {
+    const db = await world({ scope: "shared" });
+    const workspace = "ws-安装 & review";
+    seedWorkspace(db, workspace);
+    seedWorkspaceMember(db, workspace, "alice", "admin");
+    const destination = `/dashboard/${encodeURIComponent(workspace)}/apps?install=${GITHUB_APP_ID}`;
+    const form = await formOf(db, "alice");
+    const started = await confirm(db, "alice", { ...form, workspace });
+    expect(started.status).toBe(302);
+    const state = new URL(started.headers.get("Location")!).searchParams.get("state")!;
+    const signed = await verifyValue(state, SESSION_SECRET);
+    expect(signed).not.toBeNull();
+    expect(JSON.parse(signed!)).toMatchObject({ workspaceId: workspace, returnTo: destination });
+
+    db.raw.prepare("UPDATE github_app_installations SET bound_workspace_id = ? WHERE app_id = ?")
+      .run(workspace, APP);
+    const before = written(db);
+    const localeCookie = `mstar_locale=${locale}`;
+    const notices = [
+      await call(db, setupPath(), "alice", localeCookie),
+      await confirm(db, "alice", { ...form, workspace }, localeCookie),
+    ];
+    for (const notice of notices) {
+      expect(notice.status).toBe(200);
+      expect(notice.headers.get("Location")).toBeNull();
+      const html = await notice.text();
+      expect(html).toContain(`<a class="btn btn-secondary" href="${destination}">${label}</a>`);
+      expect(html).not.toContain('name="workspace"');
+      expect(notice.headers.getSetCookie().some((value) => value.startsWith(`${BIND_COOKIE}=`))).toBe(false);
+    }
+    const result = await call(db,
+      `/setup/${APP}/result?installation_id=${INSTALLATION}&workspace=${encodeURIComponent(workspace)}`,
+      "alice", localeCookie);
+    expect(result.status).toBe(200);
+    const action = /<a class="btn btn-primary" href="([^"]+)">([^<]+)<\/a>/.exec(await result.text());
+    expect(action?.[1]).toBe(destination);
+    expect(action?.[2]).toBe(label);
     expect(written(db)).toBe(before);
   });
 
@@ -602,7 +645,7 @@ describe("GET /setup/{appId}", () => {
     const state = location.searchParams.get("state") ?? "";
     const decoded = JSON.parse((await verifyValue(state, SESSION_SECRET)) ?? "{}") as Record<string, unknown>;
     expect(decoded.workspaceId).toBe(SECOND);
-    expect(decoded.returnTo).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(decoded.returnTo).toBe(`/dashboard/${SECOND}/apps?install=${GITHUB_APP_ID}`);
   });
 
   test("a POST without a matching intent answers 403, starts no OAuth and writes nothing", async () => {
@@ -936,7 +979,7 @@ describe("GET /setup/{appId}", () => {
 });
 
 describe("the setup step-up completes the claim", () => {
-  test("setup → authorize → callback binds the installation and lands on the App detail", async () => {
+  test("setup → authorize → callback binds the installation and lands on its Apps continuation", async () => {
     const db = await world({ scope: "shared", second: true });
     const before = written(db);
     const form = await formOf(db, "alice", SECOND);
@@ -973,7 +1016,7 @@ describe("the setup step-up completes the claim", () => {
       makeEnv(db),
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(callback.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps?install=${GITHUB_APP_ID}`);
 
     const bound = db.raw
       .query("SELECT bound_workspace_id FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
@@ -996,7 +1039,7 @@ describe("the setup step-up completes the claim", () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain(t("en", "settings.claimFullyClaimed", { workspace: "Second workspace" }));
-    expect(html).toContain(`href="/dashboard/${SECOND}/apps/${GITHUB_APP_ID}"`);
+    expect(html).toContain(`href="/dashboard/${SECOND}/apps?install=${GITHUB_APP_ID}"`);
     expect(written(db)).toBe(before);
   });
 });
@@ -1038,7 +1081,7 @@ describe("the install race: the browser may arrive before the webhook", () => {
       makeEnv(db),
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps/${GITHUB_APP_ID}?from=installed`);
+    expect(callback.headers.get("Location")).toBe(`/dashboard/${SECOND}/apps?install=${GITHUB_APP_ID}`);
     expect(
       (db.raw
         .query("SELECT bound_workspace_id FROM github_app_installations WHERE app_id = ? AND installation_id = ?")
@@ -1816,8 +1859,8 @@ describe("GET /setup/{appId}/result", () => {
     const skippedNotice = t("en", "settings.claimResultSkipped");
     expect(skippedNotice).not.toMatch(/\d/);
     expect(html).toContain(skippedNotice);
-    // The App detail is reachable from the page.
-    expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+    // Continue installation without dropping the claim result above.
+    expect(html).toContain(`href="/dashboard/${OWNER}/apps?install=${GITHUB_APP_ID}"`);
     // The attempt cookie dies with the page that rendered it.
     expect(res.headers.getSetCookie().some((value) => value.startsWith(`${CLAIM_RESULT_COOKIE}=;`))).toBe(true);
     // Reads only.
@@ -1915,7 +1958,7 @@ describe("GET /setup/{appId}/result", () => {
     expect(html).toContain(t("en", "settings.claimResultNone", { workspace: "Owner workspace" }));
     // Nothing to skip, so the skipped label is absent.
     expect(html).not.toContain(t("en", "settings.claimResultSkipped"));
-    expect(html).toContain(`href="/dashboard/${OWNER}/apps/${GITHUB_APP_ID}"`);
+    expect(html).toContain(`href="/dashboard/${OWNER}/apps?install=${GITHUB_APP_ID}"`);
   });
 
   test("a foreign or unknown workspace answers 403, no read and no write", async () => {
