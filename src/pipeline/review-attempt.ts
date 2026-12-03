@@ -1515,17 +1515,28 @@ function toRunnerCustomProvider(provider: CustomProviderConsumerConfig): CustomP
   return declaration;
 }
 
+const NO_CUSTOM_PROVIDER_IDS: ReadonlySet<string> = new Set();
+
 /**
  * The stored chain as omp names the provider: only a mapped selector's
  * provider prefix changes; every other byte (order, whitespace, model id,
  * thinking suffix) is kept. `reviews.model` records the STORED head selector,
  * so the version row never carries the runtime id.
+ *
+ * A provider id the App declares as a CUSTOM provider is never rewritten: its
+ * key pool stays under the declaration id by design, so mapping `gemini` to
+ * `google` would pair the wrong credential with the chain. The legacy builtin
+ * mapping therefore applies only when no declaration claims that id.
  */
-export function runtimeModelChain(chain: string): string {
+export function runtimeModelChain(
+  chain: string,
+  customProviderIds: ReadonlySet<string> = NO_CUSTOM_PROVIDER_IDS,
+): string {
   return chain
     .split(",")
     .map((segment) => {
       const provider = segment.trim().split("/")[0] ?? "";
+      if (customProviderIds.has(provider)) return segment;
       const runtime = runtimeProviderId(provider);
       if (runtime === provider) return segment;
       const at = segment.indexOf(provider);
@@ -1534,14 +1545,17 @@ export function runtimeModelChain(chain: string): string {
     .join(",");
 }
 
-function buildRunnerEnv(appCfg: RunnerAppConfig): Record<string, string> {
+function buildRunnerEnv(
+  appCfg: RunnerAppConfig,
+  customProviderIds: ReadonlySet<string>,
+): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
     PI_CODING_AGENT_DIR: OMP_AGENT_DIR,
   };
   const { chain } = effectiveModelChain(appCfg);
   if (chain !== undefined) {
-    runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain);
+    runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
   }
   return runnerEnv;
 }
@@ -2191,11 +2205,17 @@ export async function runReviewAttempt(input: {
       return noLaunchState(entry);
   }
   const tokenUsageNonce = crypto.randomUUID();
+  const customProviderIds: ReadonlySet<string> = new Set(
+    (customProviders ?? []).map((provider) => provider.provider_id),
+  );
   const runnerModelOverrides =
     modelOverrides === undefined
       ? undefined
       : Object.fromEntries(
-          Object.entries(modelOverrides).map(([role, chain]) => [role, runtimeModelChain(chain)]),
+          Object.entries(modelOverrides).map(([role, chain]) => [
+            role,
+            runtimeModelChain(chain, customProviderIds),
+          ]),
         );
   const runnerInput = {
     worktreePath: CLONE_DIR,
@@ -2250,7 +2270,7 @@ export async function runReviewAttempt(input: {
   }
 
   progress.failureStage = "runner";
-  const runnerEnv = buildRunnerEnv(appCfg);
+  const runnerEnv = buildRunnerEnv(appCfg, customProviderIds);
   const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders);
   progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
   const gateSecretsEnc = await sealGateSecrets(

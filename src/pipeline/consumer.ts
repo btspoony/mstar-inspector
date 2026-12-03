@@ -661,7 +661,7 @@ function assertAppConfigComplete(
           provider === "ark"
             ? "the ark provider was retired — configure the `volcengine` catalog template (or your own declaration) and point the chain at it"
             : provider === "cursor"
-              ? "the cursor provider was removed — its runtime protocol has no custom-declaration equivalent; declare a custom endpoint provider instead"
+              ? "the cursor provider was removed — remove it from the model chain"
               : `provider ${provider} has no configured key`;
         throw new Error(`per-App config incomplete: app ${appId}: ${where}${retirement}`);
       }

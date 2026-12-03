@@ -775,6 +775,58 @@ describe("builtin runtime identity at the runner boundary", () => {
     expect(runtimeModelChain(" opencode/deepseek-v4.1-flash , ")).toBe(" opencode-zen/deepseek-v4.1-flash , ");
     expect(runtimeModelChain(" mistral/claude-x ,, ")).toBe(" mistral/claude-x ,, ");
     expect(runtimeModelChain("opencode/opencode-model")).toBe("opencode-zen/opencode-model");
+    expect(runtimeModelChain("gemini/gemini-3-pro")).toBe("google/gemini-3-pro");
+    expect(runtimeModelChain("gemini/gemini-3-pro", new Set(["gemini"]))).toBe("gemini/gemini-3-pro");
+  });
+
+  test("a custom provider named like a retired builtin keeps its own chain id and credential", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    const authority = { botId: appX.id, workspaceId: "default", role: "owner" as const };
+    await store.upsertCustomProvider(
+      authority,
+      appX.id,
+      {
+        provider_id: "gemini",
+        base_url: "https://gemini.example.com/v1",
+        api: "openai-completions",
+        model_ids: ["m1"],
+      },
+      sk("custom-gemini"),
+    );
+    await store.setModelChain(authority, appX.id, "gemini/m1");
+    await mapRole(db, appX.id, "code-reviewer", "gemini/m1:high");
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
+
+    expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL).toBe("gemini/m1");
+    expect(runnerPools()[0]!.gemini).toEqual([sk("custom-gemini")]);
+    expect(runnerPools()[0]!.google).toBeUndefined();
+    expect(runnerInputs()[0]!.modelOverrides).toEqual({ "code-reviewer": "gemini/m1:high" });
+  });
+
+  test("a chain naming the removed cursor provider fails with the removal message and zero runner work", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    await store.setModelChain(
+      { botId: appX.id, workspaceId: "default", role: "owner" },
+      appX.id,
+      "cursor/cursor-fast",
+    );
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await expect(
+      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
+    ).rejects.toThrow(/the cursor provider was removed — remove it from the model chain/);
+    expect(sandboxCalls).toHaveLength(0);
+    expect(runnerInputs()).toHaveLength(0);
+    expect(runnerPools()).toHaveLength(0);
+    expect(appCalls).toHaveLength(0);
   });
 
   test("a stored demoted builtin key/chain resolves to its upstream runtime id (gemini → google)", async () => {
