@@ -8,6 +8,26 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-03
+
+### Fixed
+
+- **An abandoned review delivery now recovers exactly once on redelivery instead of being skipped forever.** Admission creates one replacement generation for each non-`done` claim, later redeliveries reuse it, comment-trigger claims are requeued, and the claim is retained when the replacement send fails. A failure to read the abandonment record returns a retryable 503 without sending anything.
+- **A Check update that provably sent no request no longer burns a retry.** A missing client, a pre-send fence or the terminal dispatch-claim refusal releases the exact lease without spending an attempt, including when `review.check.max_attempts` is `1`, so the next reconciler tick can perform the single update instead of stranding the Check in `local-error`.
+- **Queue wait no longer counts against a review's time cap.** The absolute deadline is frozen from the first admission's entry instant (`created_ms + capMs`) rather than the original queue-send time, so a delayed delivery still receives its full configured cap. The admin duration report uses the same admission instant for its queue-wait phase.
+- **A budget-stopped Check now names the limit that actually applied.** The runner's `limitedBy` value selects `cap-stop` or `budget-stop` instead of inferring the category from the phase window, and a late settlement cannot mint a second Check generation over an already terminal attempt.
+- **Staging deploy credentials are scoped to the steps that consume them.** Secrets are no longer exposed through a job-wide environment, every third-party action is pinned to a full commit SHA, and the optional alert webhook is bound or explicitly deleted inside its own step.
+- **An unobservable paid outcome now remains pending instead of being misreported as a terminal failure.** An unclassified failure after launch records the observation and stops without writing a failure row, concluding the Check or releasing capacity; the same failure before the paid step remains terminal-known and releases the pull request's capacity.
+- **A settlement that can never finish now stops with a named dead letter instead of blocking recovery.** A settlement missing only a locally abandoned Check or an unowned claim stamp is recorded as `check-local-abandoned` or `claim-stamp-unowned`, leaves the recovery selectors, and no longer consumes a bounded recovery batch. The duration report excludes locally abandoned Checks and counts dead-lettered settlements as unsettled.
+
+### Added
+
+- **Pending unknown settlements are now visible on a pull request's failures tab.** When a paid review step's outcome cannot be observed, the page shows the observation code, message and cause, the attempt id, launch and deadline instants, the earliest eligibility for the 15-minute lost-reply sweep (marked as an estimate when the settle window cannot be read), and whether the attempt still holds the pull request's capacity slot. Rows remain scoped to the repository target that admitted the review.
+
+### Changed
+
+- **The review runtime and provider catalog are refreshed.** Reviews now use harness engine 5.1.0 and omp SDK 19.4.1 across the root, runner and sandbox image, and the vendored provider/model catalog is re-extracted from the models.dev 2026-12-03 snapshot and the installed omp catalog. Command Code's default transport now uses `openai-completions`, and the provider buckets, model ids and model-limit tables move with the source data.
+
 ## [1.3.2] - 2026-12-01
 
 ### Fixed
