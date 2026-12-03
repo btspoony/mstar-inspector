@@ -839,11 +839,6 @@ function assertCustomProvider(decl: AppCustomProvider, plainKey: string): void {
       `custom provider id ${JSON.stringify(decl.provider_id)} collides with a built-in provider's runtime id`,
     );
   }
-  if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, decl.provider_id)) {
-    throw new InvalidCustomProviderError(
-      `custom provider id ${JSON.stringify(decl.provider_id)} collides with a retired built-in provider id — its stored key rows still resolve through the legacy runtime map`,
-    );
-  }
   if (!isValidCustomProviderBaseUrl(decl.base_url)) {
     throw new InvalidCustomProviderError(
       `custom provider base URL must be a valid https URL with a host: ${JSON.stringify(decl.base_url)}`,
@@ -961,6 +956,53 @@ export type AppConfigD1 = {
   prepare(query: string): AppConfigStatement;
   batch(statements: AppConfigStatement[]): Promise<AppConfigBatchResult[]>;
 };
+
+/** A retired product id that still backs stored legacy data in this App. */
+export class LegacyProviderIdInUseError extends Error {
+  readonly providerId: string;
+  constructor(providerId: string) {
+    super(
+      `provider id ${JSON.stringify(providerId)} is still used by this App's stored keys or model chains — remove those first, or choose a new custom provider id`,
+    );
+    this.name = "LegacyProviderIdInUseError";
+    this.providerId = providerId;
+  }
+}
+
+function chainReferencesProvider(chain: string | null, providerId: string): boolean {
+  if (chain === null) return false;
+  return chain.split(",").some((segment) => segment.trim().split("/")[0]?.trim() === providerId);
+}
+
+/** Whether any stored key pool entry belongs to this provider id. */
+async function legacyKeyRowExists(db: AppConfigD1, appId: string, providerId: string): Promise<boolean> {
+  const hit = await db
+    .prepare(`SELECT 1 AS hit FROM bot_provider_keys WHERE bot_id = ? AND provider = ? LIMIT 1`)
+    .bind(appId, providerId)
+    .first<{ hit: number }>();
+  return hit !== null;
+}
+
+/**
+ * Whether a RETIRED product id still backs stored data in this App: a legacy
+ * key row (pool merge) or any stored chain/seat override whose selector names
+ * it. Seats reference named chains, and every named chain is a
+ * `bot_model_chains` row, so scanning that table covers both. An unused
+ * legacy id may be declared as a custom provider; one with stored data is
+ * refused before any outbound verification.
+ */
+export async function legacyProviderIdInUse(
+  db: AppConfigD1,
+  appId: string,
+  providerId: string,
+): Promise<boolean> {
+  if (await legacyKeyRowExists(db, appId, providerId)) return true;
+  const chains = await db
+    .prepare(`SELECT chain FROM bot_model_chains WHERE bot_id = ?`)
+    .bind(appId)
+    .all<{ chain: string | null }>();
+  return chains.results.some((row) => chainReferencesProvider(row.chain, providerId));
+}
 
 /** Whose bot a configuration write targets, and the authority claimed. */
 export type BotWriteAuthority = {
@@ -1672,6 +1714,14 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     ): Promise<void> {
       await requireBotWrite(authority, appId);
       assertCustomProvider(decl, plainKey);
+      // Re-checked here (not only in the route) so a declaration write racing
+      // a legacy key/chain write still fails closed.
+      if (
+        Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, decl.provider_id) &&
+        (await legacyProviderIdInUse(db, appId, decl.provider_id))
+      ) {
+        throw new LegacyProviderIdInUseError(decl.provider_id);
+      }
       const stored = await db
         .prepare(`SELECT provider_id, base_url, api FROM bot_custom_providers WHERE bot_id = ? AND provider_id = ?`)
         .bind(appId, decl.provider_id)
@@ -1925,18 +1975,32 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId)
         .all<CustomProviderKeyJoinRow>();
       const pools = new Map<string, { decl: Omit<CustomProviderConsumerConfig, "api_keys">; keys: AppProviderKeyRow[] }>();
+      // A legacy key pool is the collision that actually merges credentials; a
+      // chain naming the declaration is how the custom provider is used, so it
+      // does not block the read.
+      const legacyKeyProviders = new Set<string>();
+      if (res.results.some((row) => Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, row.provider_id))) {
+        const keyRows = await db
+          .prepare(`SELECT DISTINCT provider FROM bot_provider_keys WHERE bot_id = ?`)
+          .bind(appId)
+          .all<{ provider: string }>();
+        for (const row of keyRows.results) {
+          if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, row.provider)) legacyKeyProviders.add(row.provider);
+        }
+      }
       for (const row of res.results) {
-        // A declaration stored before the runtime mapping existed would share
-        // its pool key with the builtin's runner id: the payload would merge
-        // the two credentials and the runner selector would silently resolve
-        // to whichever definition wins. Fail closed here — before any
-        // decryption — so the run never starts.
-        if (
-          Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id) ||
-          Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, row.provider_id)
-        ) {
+        // A declaration sharing the builtin's runner id (or a retired id that
+        // still has a legacy key pool) would merge the two credentials and let
+        // the runner silently resolve to whichever definition wins. Fail closed
+        // here — before any decryption — so the run never starts.
+        if (Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id)) {
           throw new Error(
-            `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider id — remove or rename this stored declaration before reviews can run`,
+            `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run`,
+          );
+        }
+        if (legacyKeyProviders.has(row.provider_id)) {
+          throw new Error(
+            `custom provider ${JSON.stringify(row.provider_id)} collides with this App's stored legacy key pool — remove the stored legacy key or rename this declaration before reviews can run`,
           );
         }
         let entry = pools.get(row.provider_id);

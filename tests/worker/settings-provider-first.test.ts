@@ -12,7 +12,6 @@ import { THINKING_LEVELS, composeModelOptions, findFailingSelector, selectorBase
 import { THINKING_LEVELS as RUNNER_THINKING_LEVELS } from "../../packages/runner/src/token-usage";
 import { PROVIDER_IDS } from "../../src/dashboard/app-config-store";
 import {
-  LEGACY_BUILTIN_RUNTIME_IDS,
   LEGACY_PROVIDER_IDS,
   PROVIDER_CATALOG,
   PROVIDER_IDS_COMMON,
@@ -819,6 +818,47 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
     expect(declared[0]!.model_ids.length).toBeGreaterThan(0);
   });
 
+  test("a retired product id materializes from its template when the App holds no legacy data", async () => {
+    const { db, app } = await seededWorld();
+    fetchSpy = mockStatus(200, { data: [] });
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "zai",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const declared = await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id);
+    expect(declared).toEqual([expect.objectContaining({ provider_id: "zai" })]);
+  });
+
+  test("a retired product id backed by a stored legacy key is refused before any outbound verify", async () => {
+    const { db, app } = await seededWorld();
+    await createAppConfigStore(db, TEST_KEY).addProviderKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "zai",
+      sk("legacy-zai"),
+    );
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "zai",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      key: "settings.error.providerIdLegacyInUse",
+      params: { provider: "zai" },
+    });
+    expect(calls).toBe(0);
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
   test("a catalog-only row is discoverable but cannot be materialized (native protocol not declarable)", async () => {
     const { db, app } = await seededWorld();
     let calls = 0;
@@ -987,11 +1027,10 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
   const mergedTemplate = (() => {
     for (const [id, entry] of Object.entries(PROVIDER_CATALOG)) {
       if (entry.tier !== "template" || entry.protocols === undefined || entry.protocols.length < 2) continue;
-      // Only a declarable row: catalog-only rows and retired builtin ids are
-      // refused by the declaration guard (their keys still resolve through
-      // the legacy runtime map).
+      // Only a declarable row: catalog-only rows and current runtime ids are
+      // refused; a retired product id is allowed while the App has no legacy
+      // data for it (checked per App at materialization time).
       if (entry.catalogOnly === true) continue;
-      if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, id)) continue;
       if (Object.values(PROVIDER_RUNTIME_IDS).includes(id)) continue;
       const secondary = entry.protocols
         .slice(1)

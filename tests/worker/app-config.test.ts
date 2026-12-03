@@ -14,6 +14,7 @@ import {
   CUSTOM_PROVIDER_API_IDS,
   MAX_CUSTOM_PROVIDER_COUNT,
   InvalidCustomProviderError,
+  LegacyProviderIdInUseError,
   InvalidModelChainNameError,
   InvalidModelSelectorError,
   MAX_KEYS_PER_PROVIDER,
@@ -2055,8 +2056,6 @@ describe("app-config store (createAppConfigStore) — custom providers", () => {
       { provider_id: "x".repeat(65) },
       { provider_id: "opencode" },
       { provider_id: "opencode-zen" },
-      { provider_id: "gemini" },
-      { provider_id: "umans" },
       { base_url: "http://insecure.example.com" },
       { base_url: "https://" },
       { base_url: `https://example.com/${"x".repeat(2049)}` },
@@ -2078,6 +2077,22 @@ describe("app-config store (createAppConfigStore) — custom providers", () => {
     expect(rawCount(db, "bot_custom_provider_keys")).toBe(0);
   });
 
+
+  test("store backstop: a retired product id is declarable only while the App holds no legacy data for it", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    const decl = { ...CUSTOM, provider_id: "gemini" };
+    // No legacy key/chain: option (b) allows the declaration.
+    await store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY);
+    expect(await store.listCustomProviders(app.id)).toEqual([expect.objectContaining({ provider_id: "gemini" })]);
+    await store.removeCustomProvider(authority(app.id), app.id, "gemini");
+    // A stored legacy key for the same id makes the declaration a collision.
+    await store.addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    await expect(store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY)).rejects.toThrow(
+      LegacyProviderIdInUseError,
+    );
+    expect(rawCount(db, "bot_custom_providers")).toBe(0);
+  });
 
   test("store backstop: at MAX_CUSTOM_PROVIDER_COUNT a NEW id throws; updating an existing id and another App are unaffected", async () => {
     const { db, app } = await seededWorld();
@@ -3359,7 +3374,6 @@ describe("POST /dashboard/default/apps/:appId/settings — custom providers (op=
       { patch: { provider_id: "x".repeat(65) }, label: "id over 64 chars" },
       { patch: { provider_id: "opencode" }, label: "built-in provider id collision" },
       { patch: { provider_id: "opencode-zen" }, label: "built-in runtime id collision" },
-      { patch: { provider_id: "gemini" }, label: "retired product id collision" },
       { patch: { base_url: "http://insecure.example.com" }, label: "http baseUrl" },
       { patch: { base_url: "https://" }, label: "https baseUrl with no host (PR #10 review)" },
       { patch: { base_url: `https://example.com/${"x".repeat(2049)}` }, label: "baseUrl over 2048 chars" },

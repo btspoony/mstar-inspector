@@ -175,8 +175,10 @@ import {
   PROVIDER_META,
   ProviderEndpointLockedError,
   ProviderKeyLimitError,
+  LegacyProviderIdInUseError,
   BotArchivedError,
   createAppConfigStore,
+  legacyProviderIdInUse,
   parseModelChain,
   type AppConfigBatchFace,
   type AppConfigStore,
@@ -3063,6 +3065,7 @@ const SETTINGS_400_KEYS = {
   providerIdRequired: "settings.error.providerIdRequired",
   providerIdInvalid: "settings.error.providerIdInvalid",
   providerIdBuiltin: "settings.error.providerIdBuiltin",
+  providerIdLegacyInUse: "settings.error.providerIdLegacyInUse",
   providerIdBaseConfig: "settings.error.providerIdBaseConfig",
   customProviderMax: "settings.error.customProviderMax",
   baseUrlRequired: "settings.error.baseUrlRequired",
@@ -4573,8 +4576,13 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (Object.values(PROVIDER_RUNTIME_IDS).includes(providerId)) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
     }
-    if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId)) {
-      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
+    if (
+      Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId) &&
+      (await legacyProviderIdInUse(gate.db, gate.app.id, providerId))
+    ) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: providerId,
+      });
     }
     const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
     if (
@@ -4657,6 +4665,11 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       if (err instanceof ProviderEndpointLockedError) {
         return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerEndpointLocked, {
           provider: providerId,
+        });
+      }
+      if (err instanceof LegacyProviderIdInUseError) {
+        return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+          provider: err.providerId,
         });
       }
       if (err instanceof InvalidCustomProviderError) {
@@ -4812,6 +4825,14 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     }
     const declApi = storedDeclaration?.api ?? (protocol.api as (typeof CUSTOM_PROVIDER_API_IDS)[number]);
     const declModelIds = storedDeclaration?.model_ids ?? modelIds;
+    if (
+      Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, templateId) &&
+      (await legacyProviderIdInUse(gate.db, gate.app.id, templateId))
+    ) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: templateId,
+      });
+    }
     try {
       const verified = await verifyProviderKey(
         { fetch: verifyFetch },
@@ -4837,6 +4858,11 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       if (err instanceof ProviderEndpointLockedError) {
         return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerEndpointLocked, {
           provider: templateId,
+        });
+      }
+      if (err instanceof LegacyProviderIdInUseError) {
+        return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+          provider: err.providerId,
         });
       }
       if (err instanceof InvalidCustomProviderError) {
