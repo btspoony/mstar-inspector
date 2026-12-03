@@ -369,15 +369,13 @@ export type VerifiedModels = {
 
 /**
  * The provider id allowlist — the builtin tier of the generated provider
- * catalog (19 builtin-tier provider ids incl. `ark`, same order).
+ * catalog (the sole builtin, `opencode`).
  * Re-exported from the generated contract: the catalog SSOT
  * lives in src/contracts/provider-catalog.generated.ts — a
  * dashboard-importable pure-data module (Q2 forbids dashboard → pipeline
  * imports, so the mirror is a re-export of the CONTRACT, not a hand copy).
  */
 export const PROVIDER_IDS: readonly string[] = PROVIDER_IDS_BUILTIN;
-
-const RETIRED_PROVIDER_ALIASES: Readonly<Record<string, string>> = { "ark-plan": "ark" };
 
 /**
  * The dashboard's catalog mirror (spec §5) —
@@ -1494,7 +1492,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       const rows = await readKeyRows(PROVIDER_KEY_TABLE, appId);
       const byProvider = new Map<string, Map<string, string[]>>();
       for (const row of evidence.results) {
-        const provider = RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider;
+        const provider = row.provider;
         const perKey = byProvider.get(provider) ?? new Map<string, string[]>();
         perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
         byProvider.set(provider, perKey);
@@ -1515,7 +1513,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
           models = models === null ? report : models.filter((model) => report.includes(model));
         }
         const fetchedAt = evidence.results
-          .filter((row) => (RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider) === provider)
+          .filter((row) => row.provider === provider)
           .reduce((latest, row) => (row.fetched_at > latest ? row.fetched_at : latest), "");
         entries.push({ provider, models: models ?? [], fetched_at: fetchedAt });
       }

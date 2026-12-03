@@ -35,6 +35,7 @@ const OMP_SNAPSHOT = JSON.parse(
     baseUrl: string | null;
     models: string[];
     sourceProviderId?: string;
+    catalogOnly?: boolean;
   }[];
   ompProviderIds: string[];
   excluded: {
@@ -46,6 +47,9 @@ const OMP_SNAPSHOT = JSON.parse(
 };
 
 const OMP_ROW_IDS = [...new Set(OMP_SNAPSHOT.providers.map((record) => record.sourceProviderId ?? record.id))];
+/** Union provider ids the builtin consumes (runtime alias), not template rows. */
+const RUNTIME_CONSUMED_OMP_IDS = Object.values(PROVIDER_RUNTIME_IDS);
+const UNION_TEMPLATE_IDS = OMP_ROW_IDS.filter((id) => !RUNTIME_CONSUMED_OMP_IDS.includes(id));
 
 const CATALOG_DIR = join(REPO_ROOT, "scripts/provider-catalog/inputs");
 const SNAPSHOT_FILES = readdirSync(CATALOG_DIR).filter((name) => /^models\.dev-\d{4}-\d{2}-\d{2}\.json$/.test(name));
@@ -108,30 +112,57 @@ describe("shared provider mapping", () => {
     expect(Object.isFrozen(PROVIDER_ENV_NAMES)).toBe(true);
   });
 
-  test("providerEnvName resolves known providers and fails closed otherwise", () => {
-    expect(providerEnvName("anthropic")).toBe("ANTHROPIC_API_KEY");
-    expect(providerEnvName("openrouter")).toBe("OPENROUTER_API_KEY");
+  test("providerEnvName resolves the sole builtin and fails closed otherwise", () => {
+    expect(providerEnvName("opencode")).toBe("OPENCODE_API_KEY");
+    expect(providerEnvName("anthropic")).toBeUndefined();
+    expect(providerEnvName("ark")).toBeUndefined();
     expect(providerEnvName("not-a-provider")).toBeUndefined();
+    expect(Object.keys(PROVIDERS)).toEqual(["opencode"]);
+    expect(PROVIDERS["opencode"]).toEqual({ envName: "OPENCODE_API_KEY", label: "OpenCode" });
   });
 
-  test("ark maps to ARK_API_KEY — the in-image ark base provider's key env (AL-24-5)", () => {
-    expect(PROVIDERS["ark"]).toEqual({ envName: "ARK_API_KEY", label: "Ark" });
-    expect(providerEnvName("ark")).toBe("ARK_API_KEY");
-    expect(Object.keys(PROVIDERS)).toHaveLength(19);
+  test("every former builtin Provider stays in the catalog — as a template row under its upstream id", () => {
+    const formerBuiltins: Record<string, string> = {
+      anthropic: "anthropic",
+      openai: "openai",
+      gemini: "google",
+      copilot: "github-copilot",
+      "azure-openai": "azure",
+      groq: "groq",
+      cerebras: "cerebras",
+      xai: "xai",
+      openrouter: "openrouter",
+      kilo: "kilo",
+      mistral: "mistral",
+      zai: "zai",
+      umans: "umans",
+      minimax: "minimax",
+      opencode: "opencode",
+      cursor: "cursor",
+      "ai-gateway": "cloudflare-ai-gateway",
+      "wafer-serverless": "wafer-serverless",
+      ark: "volcengine",
+    };
+    for (const [oldId, catalogId] of Object.entries(formerBuiltins)) {
+      const entry = PROVIDER_CATALOG[catalogId];
+      expect(entry, oldId).toBeDefined();
+      expect(entry!.tier, oldId).toBe(catalogId === "opencode" ? "builtin" : "template");
+      if (catalogId !== "opencode") expect(providerEnvName(oldId), oldId).toBeUndefined();
+    }
+    expect(PROVIDER_CATALOG["cursor"]!.api).toBe("cursor-agent");
   });
 });
 describe("provider catalog tiers (spec §5; breadth)", () => {
-  test("the catalog is 19 builtin + the full template tier (curated + snapshot breadth + omp union)", () => {
+  test("the catalog is 1 builtin + the full template tier (curated + snapshot breadth + omp union)", () => {
     const builtin = Object.entries(PROVIDER_CATALOG).filter(([, e]) => e.tier === "builtin");
     const template = Object.entries(PROVIDER_CATALOG).filter(([, e]) => e.tier === "template");
-    expect(builtin).toHaveLength(19);
-    const unionIds = OMP_ROW_IDS;
-    for (const id of unionIds) {
+    expect(builtin.map(([id]) => id)).toEqual(["opencode"]);
+    for (const id of UNION_TEMPLATE_IDS) {
       expect(template.map(([entryId]) => entryId), id).toContain(id);
       expect(PROVIDER_CATALOG[id]!.tier, id).toBe("template");
     }
-    expect(template).toHaveLength(1 + BREADTH_KEYS.length + unionIds.length);
-    expect(Object.keys(PROVIDER_CATALOG)).toHaveLength(19 + template.length);
+    expect(template).toHaveLength(1 + BREADTH_KEYS.length + UNION_TEMPLATE_IDS.length);
+    expect(Object.keys(PROVIDER_CATALOG)).toHaveLength(1 + template.length);
     expect(Object.keys(PROVIDERS)).toEqual(builtin.map(([id]) => id));
     expect(Object.keys(TEMPLATE_PROVIDERS)).toEqual(template.map(([id]) => id));
   });
@@ -153,19 +184,15 @@ describe("provider catalog tiers (spec §5; breadth)", () => {
     }
   });
 
-  test("the console-only builtins carry the declaration prefill the settings face derives from", () => {
-    for (const [id, shape] of [
-      ["azure-openai", "https://{resource}.openai.azure.com/openai/deployments/{deployment}"],
-      ["ai-gateway", "https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway}"],
-    ] as const) {
+  test("the demoted console providers keep a declaration-ready template row", () => {
+    for (const id of ["azure", "cloudflare-ai-gateway"]) {
       const entry = PROVIDER_CATALOG[id]!;
-      expect(entry.tier, id).toBe("builtin");
+      expect(entry.tier, id).toBe("template");
       expect(entry.api, id).toBe("openai-completions");
-      expect(entry.baseUrl, id).toBe(shape);
     }
   });
 
-  test("a builtin catalog entry carries an `api` prefill exactly where verification is unsupported", () => {
+  test("the builtin carries an `api` prefill only if verification is unsupported (it is not)", () => {
     for (const [id, entry] of Object.entries(PROVIDER_CATALOG)) {
       if (entry.tier !== "builtin") continue;
       expect(entry.api !== null, id).toBe(PROVIDER_VERIFY_ENDPOINTS[id]?.kind === "unsupported");
@@ -193,9 +220,9 @@ describe("provider catalog tiers (spec §5; breadth)", () => {
 });
 
 describe("PROVIDER_IDS_COMMON display tier (AD-547)", () => {
-  const COMMON_DISPLAY_ORDER = ["anthropic", "openai", "gemini", "copilot", "xai"];
+  const COMMON_DISPLAY_ORDER = ["opencode"];
 
-  test("is exactly the 5 locked common ids in the frozen display order", () => {
+  test("is exactly the sole builtin in the frozen display order", () => {
     expect([...PROVIDER_IDS_COMMON]).toEqual(COMMON_DISPLAY_ORDER);
   });
 
@@ -210,8 +237,8 @@ describe("PROVIDER_IDS_COMMON display tier (AD-547)", () => {
   });
 
   test("carries zero runner semantics — the BYOK allowlist surfaces and entry shape are untouched", () => {
-    expect(PROVIDER_IDS_BUILTIN).toHaveLength(19);
-    expect(PROVIDER_ENV_NAMES).toHaveLength(19);
+    expect(PROVIDER_IDS_BUILTIN).toHaveLength(1);
+    expect(PROVIDER_ENV_NAMES).toHaveLength(1);
     for (const [id, entry] of Object.entries(PROVIDER_CATALOG)) {
       const expected =
         entry.protocols === undefined
@@ -244,7 +271,7 @@ describe("provider catalog breadth enumeration (spec § Providers contract 2)", 
       expect(templateIds.has(key), key).toBe(true);
       expect(PROVIDER_CATALOG[key]!.tier, key).toBe("template");
     }
-    expect(templateIds.size).toBe(BREADTH_KEYS.length + 1 + OMP_ROW_IDS.length);
+    expect(templateIds.size).toBe(BREADTH_KEYS.length + 1 + UNION_TEMPLATE_IDS.length);
   });
 
   test("snapshot-derived entries follow the breadth mapping (label/baseUrl/api/models/doc, full model vocabulary)", () => {
@@ -292,11 +319,13 @@ describe("provider catalog provenance + determinism (post-breadth re-target)", (
   test("the generated header's skip-count audit names every exclusion rule and its count", () => {
     const source = readFileSync(contractPath, "utf8");
     expect(source).toContain(`${Object.keys(SNAPSHOT).length} snapshot keys → ${BREADTH_KEYS.length} breadth template entries`);
-    expect(source).toMatch(/rule \(a\) excluded as a builtin sourceKey \(18/);
+    expect(source).toMatch(/rule \(a\) excluded as a builtin sourceKey \(1/);
     expect(source).toContain("wafer.ai");
     expect(source).toMatch(/rule \(b\) deduped into a hand-curated template \(1\)/);
     expect(source).toContain("cloudflare-workers-ai → workers-ai");
-    expect(source).toMatch(/rule \(c\) skipped, failing CUSTOM_PROVIDER_ID_PATTERN \(0 additional/);
+    expect(source).toMatch(/rule \(c\) skipped, failing CUSTOM_PROVIDER_ID_PATTERN \(1 additional/);
+    expect(source).toContain("opencode-zen → opencode");
+    expect(source).toMatch(/catalog metadata only \(never materializable\):\s*\*\s+cursor/);
   });
 
   test("the pipeline face is the hand-written re-export (contract only), not generated output", () => {
@@ -342,14 +371,8 @@ describe("generator breadth-collision guard (audit DEBT-46-05)", () => {
     [key]: { id: key, name, env: [], api: null, doc: null, model_ids: ["fake-model"] },
   });
 
-  test("a snapshot key colliding with a builtin id throws naming the key, the shadowed entry, and the remediation", () => {
-    expect(() => buildCatalog(seeded("gemini", "Gemini Impersonator"))).toThrow(
-      'snapshot key "gemini" would overwrite the existing builtin entry "Google Gemini"',
-    );
-  });
-
-  test("a snapshot key colliding with the curated workers-ai template throws the same way", () => {
-    expect(() => buildCatalog(seeded("workers-ai", "Workers AI Impersonator"))).toThrow(
+  test("a snapshot key colliding with the curated workers-ai template throws naming the key, the shadowed entry, and the remediation", () => {
+    expect(() => buildCatalog(seeded("workers-ai", "Workers AI Impersonator"), OMP_SNAPSHOT)).toThrow(
       'snapshot key "workers-ai" would overwrite the existing template entry "Cloudflare Workers AI"',
     );
   });
@@ -364,15 +387,22 @@ describe("generator breadth-collision guard (audit DEBT-46-05)", () => {
   });
 
   test("the guard is unreachable with the committed snapshot (audit: no collision today)", () => {
-    const { catalog, audit } = buildCatalog(snapshot);
-    const snapshotOnlyBreadth = BREADTH_KEYS.length + (OMP_SNAPSHOT.ownsSnapshotKeys ?? []).length;
-    expect(Object.keys(catalog)).toHaveLength(19 + 1 + snapshotOnlyBreadth);
-    expect(audit.breadthCount).toBe(snapshotOnlyBreadth);
+    const { catalog, audit } = buildCatalog(snapshot, OMP_SNAPSHOT);
+    expect(Object.keys(catalog)).toHaveLength(Object.keys(PROVIDER_CATALOG).length);
+    expect(audit.breadthCount).toBe(BREADTH_KEYS.length);
   });
 });
 
 describe("omp provider union (third generator input)", () => {
-  const unionIds = OMP_ROW_IDS;
+  const unionIds = UNION_TEMPLATE_IDS;
+  const OPENCODE_ZEN_RECORD = {
+    id: "opencode-zen",
+    label: "OpenCode Zen",
+    env: "OPENCODE_API_KEY",
+    baseUrl: "https://opencode.ai/zen/v1",
+    api: "openai-completions",
+    models: ["m"],
+  };
   const snapshotOnly = JSON.parse(
     readFileSync(SNAPSHOT_PATH, "utf8"),
   ) as Record<string, never>;
@@ -381,16 +411,19 @@ describe("omp provider union (third generator input)", () => {
     const providerId = record.sourceProviderId ?? record.id;
     groups.set(providerId, [...(groups.get(providerId) ?? []), record]);
   }
+  const templateGroups = [...groups].filter(([providerId]) => !RUNTIME_CONSUMED_OMP_IDS.includes(providerId));
 
   test("every provider group is exactly ONE template row under the provider id, carrying its default protocol", () => {
-    for (const [providerId, records] of groups) {
+    for (const [providerId, records] of templateGroups) {
       const entry = PROVIDER_CATALOG[providerId];
       expect(entry, providerId).toBeDefined();
       expect(entry!.tier, providerId).toBe("template");
       expect(entry!.envName, providerId).toBeNull();
       expect(CUSTOM_PROVIDER_ID_PATTERN.test(providerId), providerId).toBe(true);
       const defaultRecord = records.find((record) => record.id === providerId) ?? records[0]!;
-      expect([...CUSTOM_PROVIDER_API_IDS] as string[], providerId).toContain(defaultRecord.api);
+      if (defaultRecord.catalogOnly !== true) {
+        expect([...CUSTOM_PROVIDER_API_IDS] as string[], providerId).toContain(defaultRecord.api);
+      }
       expect(entry!.api, providerId).toBe(defaultRecord.api);
       expect(entry!.baseUrl, providerId).toBe(defaultRecord.baseUrl);
       expect(entry!.label, providerId).toBe(defaultRecord.label);
@@ -404,7 +437,7 @@ describe("omp provider union (third generator input)", () => {
   });
 
   test("a label carries no protocol suffix — the protocol is a row option, not part of the name", () => {
-    for (const [providerId, records] of groups) {
+    for (const [providerId, records] of templateGroups) {
       const label = PROVIDER_CATALOG[providerId]!.label;
       for (const record of records) {
         expect(label, record.id).not.toContain(record.api);
@@ -414,7 +447,7 @@ describe("omp provider union (third generator input)", () => {
 
   test("protocols carry every materializable protocol, the default FIRST, the rest in api order", () => {
     let multiProtocolGroups = 0;
-    for (const [providerId, records] of groups) {
+    for (const [providerId, records] of templateGroups) {
       const entry = PROVIDER_CATALOG[providerId]!;
       const apis = records.map((record) => record.api);
       if (records.length === 1) {
@@ -444,6 +477,7 @@ describe("omp provider union (third generator input)", () => {
     for (const record of OMP_SNAPSHOT.providers) {
       const providerId = record.sourceProviderId ?? record.id;
       if (record.id === providerId) continue;
+      if (RUNTIME_CONSUMED_OMP_IDS.includes(providerId)) continue;
       expected[record.id] = providerId;
     }
     expect(Object.keys(expected).length).toBeGreaterThan(0);
@@ -470,8 +504,8 @@ describe("omp provider union (third generator input)", () => {
     });
   });
 
-  test("the union adds no builtin row — the runner allowlist stays at 19", () => {
-    expect(PROVIDER_IDS_BUILTIN).toHaveLength(19);
+  test("the union adds no builtin row — the runner allowlist stays at 1", () => {
+    expect(PROVIDER_IDS_BUILTIN).toHaveLength(1);
     for (const id of unionIds) {
       expect(PROVIDER_IDS_BUILTIN as readonly string[], id).not.toContain(id);
       expect(providerEnvName(id), id).toBeUndefined();
@@ -481,9 +515,17 @@ describe("omp provider union (third generator input)", () => {
   test("the union pass skips a record whose id is already a catalog row", () => {
     const { catalog, audit } = buildCatalog(snapshotOnly, {
       source: OMP_SNAPSHOT.source,
-      ompProviderIds: ["anthropic"],
+      ompProviderIds: ["opencode-zen", "anthropic"],
       excluded: { alias: {}, nonModel: [], oauthOrDeviceCode: [], notMaterializable: {} },
       providers: [
+        {
+          id: "opencode-zen",
+          label: "OpenCode Zen",
+          env: "OPENCODE_API_KEY",
+          baseUrl: "https://opencode.ai/zen/v1",
+          api: "openai-completions",
+          models: ["m"],
+        },
         {
           id: "anthropic",
           label: "Impostor",
@@ -494,7 +536,7 @@ describe("omp provider union (third generator input)", () => {
         },
       ],
     });
-    expect((catalog["anthropic"] as { tier: string }).tier).toBe("builtin");
+    expect((catalog["anthropic"] as { tier: string }).tier).toBe("template");
     expect(audit.ompAlreadyPresent).toContain("anthropic");
     expect(audit.ompRowCount).toBe(0);
   });
@@ -503,21 +545,21 @@ describe("omp provider union (third generator input)", () => {
     expect(() =>
       buildCatalog(snapshotOnly, {
         source: OMP_SNAPSHOT.source,
-        ompProviderIds: ["moonshot"],
+        ompProviderIds: ["opencode-zen", "moonshot"],
         excluded: { alias: { moonshot: "moonshot-ai-retired" }, nonModel: [], oauthOrDeviceCode: [], notMaterializable: {} },
-        providers: [],
+        providers: [OPENCODE_ZEN_RECORD],
       }),
     ).toThrow(
       'omp provider "moonshot" aliases "moonshot-ai-retired", which is not a catalog row — fix scripts/provider-catalog/generated/omp-api-key-providers.json',
     );
     const { catalog, audit } = buildCatalog(snapshotOnly, {
       source: OMP_SNAPSHOT.source,
-      ompProviderIds: ["moonshot"],
+      ompProviderIds: ["opencode-zen", "moonshot"],
       excluded: { alias: { moonshot: "moonshotai" }, nonModel: [], oauthOrDeviceCode: [], notMaterializable: {} },
-      providers: [],
+      providers: [OPENCODE_ZEN_RECORD],
     });
     expect(Object.hasOwn(catalog, "moonshot")).toBe(false);
-    expect(audit.ompAliasSkips).toEqual(["moonshot → moonshotai"]);
+    expect(audit.ompAliasSkips).toContain("moonshot → moonshotai");
   });
 });
 
@@ -551,7 +593,7 @@ describe("per-model size table (provider-model-limits.generated)", () => {
   test("every catalog provider id resolves in the table or is named in the explicit skip list", () => {
     const SKIPPED_PROVIDERS = new Set([
       "cursor",
-      ...OMP_ROW_IDS.filter((id) => !Object.hasOwn(SNAPSHOT, id)),
+      ...UNION_TEMPLATE_IDS.filter((id) => !Object.hasOwn(SNAPSHOT, id)),
     ]);
     const missing = Object.keys(PROVIDER_CATALOG)
       .filter((id) => !Object.hasOwn(MODEL_LIMITS, id))

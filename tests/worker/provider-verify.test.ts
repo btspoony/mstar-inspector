@@ -19,7 +19,6 @@ import {
   customProbeCanRejectKey,
   failureBodySample,
   fetchDeclaredProviderModels,
-  ompProviderIdFor,
   verifyFetch,
   verifyProviderKey,
   type VerifyDeps,
@@ -204,35 +203,13 @@ describe("migration 0015_provider_verification.sql (on a seeded production-shape
 describe("PROVIDER_VERIFY_ENDPOINTS parity lock", () => {
   test("is keyed exactly by PROVIDER_IDS (a new provider id must get an explicit verify entry)", () => {
     expect(Object.keys(PROVIDER_VERIFY_ENDPOINTS).sort()).toEqual([...PROVIDER_IDS].sort());
-    expect(Object.keys(PROVIDER_VERIFY_ENDPOINTS)).toHaveLength(19);
+    expect(Object.keys(PROVIDER_VERIFY_ENDPOINTS)).toEqual(["opencode"]);
   });
 
-  test("unsupported built-ins are exactly azure-openai + ai-gateway (the settings face's verifiable flag)", () => {
-    const unsupported = PROVIDER_IDS.filter((id) => PROVIDER_VERIFY_ENDPOINTS[id]?.kind === "unsupported");
-    expect(unsupported).toEqual(["azure-openai", "ai-gateway"]);
-  });
 
-  test("each builtin's 2xx means ok or only reachable — the shared allow-list decides", () => {
+  test("the sole builtin's 2xx rejects a bogus key — the shared allow-list decides", () => {
     expect(Object.fromEntries(PROVIDER_IDS.map((id) => [id, builtinProbeCanRejectKey(id)]))).toEqual({
-      anthropic: true,
-      openai: true,
-      gemini: true,
-      copilot: true,
-      "azure-openai": false,
-      groq: true,
-      cerebras: true,
-      openrouter: false,
-      kilo: false,
-      mistral: true,
-      zai: true,
-      umans: false,
-      minimax: true,
       opencode: true,
-      cursor: true,
-      "ai-gateway": false,
-      ark: true,
-      xai: true,
-      "wafer-serverless": true,
     });
   });
 
@@ -256,7 +233,6 @@ describe("PROVIDER_VERIFY_ENDPOINTS parity lock", () => {
         expect(["bearer", "x-api-key"]).toContain(spec.auth);
       } else {
         expect(spec.note.length).toBeGreaterThan(10);
-        expect(["azure-openai", "ai-gateway"]).toContain(provider);
       }
     }
   });
@@ -279,39 +255,11 @@ describe("omp validate data (vendored verify snapshot)", () => {
     });
   });
 
-  test("inspector ids resolve to omp ids through the union alias map — no second mapping", () => {
-    expect(ompProviderIdFor("gemini")).toBe("google");
-    expect(ompProviderIdFor("azure-openai")).toBe("azure");
-    expect(ompProviderIdFor("opencode")).toBe("opencode-zen");
-    expect(ompProviderIdFor("xai")).toBe("xai");
-    expect(ompProviderIdFor("not-a-provider")).toBe("not-a-provider");
-    for (const [ompId, catalogId] of Object.entries(ompApiKeyProviders.excluded.alias)) {
-      expect(ompProviderIdFor(catalogId)).toBe(ompId);
-    }
-  });
-
-  test("builtin specs come from that data wherever omp validates a plain-Bearer models endpoint", () => {
-    const byOmpId = new Map(ompProviderVerify.endpoints.map((entry) => [entry.id, entry]));
-    let derived = 0;
-    for (const [provider, spec] of Object.entries(PROVIDER_VERIFY_ENDPOINTS)) {
-      const entry = byOmpId.get(ompProviderIdFor(provider));
-      if (entry === undefined || entry.headersHook !== undefined) continue;
-      derived += 1;
-      expect(spec).toEqual({ kind: "models", url: entry.url, auth: "bearer", keyRejecting: true });
-    }
-    expect(derived).toBe(2);
-    expect(PROVIDER_VERIFY_ENDPOINTS["xai"]).toEqual({
-      kind: "models",
-      url: "https://api.x.ai/v1/models",
-      auth: "bearer",
-      keyRejecting: true,
+  test("the builtin verify inventory is exactly the documented OpenCode row", () => {
+    expect(PROVIDER_VERIFY_ENDPOINTS).toEqual({
+      opencode: { kind: "models", url: "https://opencode.ai/zen/v1/models", auth: "bearer", keyRejecting: true },
     });
-    expect(PROVIDER_VERIFY_ENDPOINTS["wafer-serverless"]).toEqual({
-      kind: "models",
-      url: "https://pass.wafer.ai/v1/models",
-      auth: "bearer",
-      keyRejecting: true,
-    });
+    expect(Object.keys(ompApiKeyProviders.excluded.alias)).not.toContain("opencode-zen");
   });
 });
 
@@ -360,72 +308,42 @@ describe("validation-only invariant (no inference in the verify surface)", () =>
 
 
 describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
-  test("openai: Bearer GET /v1/models, 2xx parses data[].id and dedupes", async () => {
+  test("opencode: Bearer GET Zen /v1/models, 2xx parses data[].id and dedupes", async () => {
     const calls: FetchCall[] = [];
     const result = await verifyProviderKey(
       { fetch: mockFetch(json(200, { data: [{ id: "gpt-5" }, { id: "gpt-5-mini" }, { id: "gpt-5" }] }), calls) },
-      "openai",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: true, models: ["gpt-5", "gpt-5-mini"] });
     expect(calls).toHaveLength(1);
     const call = calls[0]!;
-    expect(call.url).toBe("https://api.openai.com/v1/models");
+    expect(call.url).toBe("https://opencode.ai/zen/v1/models");
     expect(call.method).toBe("GET");
     expect(call.headers).toEqual(verifyHeaders({ authorization: `Bearer ${PLAIN_KEY}` }));
   });
 
-  test("anthropic: x-api-key + anthropic-version headers", async () => {
-    const calls: FetchCall[] = [];
-    const result = await verifyProviderKey(
-      { fetch: mockFetch(json(200, { data: [{ id: "claude-sonnet-4-6", type: "model" }] }), calls) },
-      "anthropic",
-      PLAIN_KEY,
-    );
-    expect(result).toEqual({ ok: true, models: ["claude-sonnet-4-6"] });
-    const call = calls[0]!;
-    expect(call.url).toBe("https://api.anthropic.com/v1/models");
-    expect(call.headers).toEqual(verifyHeaders({ "x-api-key": PLAIN_KEY, "anthropic-version": "2023-06-01" }));
-  });
 
-  test("gemini: x-goog-api-key header (key never in the URL) + Gemini models[].name shape", async () => {
-    const calls: FetchCall[] = [];
-    const result = await verifyProviderKey(
-      {
-        fetch: mockFetch(
-          json(200, { models: [{ name: "models/gemini-2.5-flash" }, { name: "models/gemini-3-pro" }] }),
-          calls,
-        ),
-      },
-      "gemini",
-      PLAIN_KEY,
-    );
-    expect(result).toEqual({ ok: true, models: ["gemini-2.5-flash", "gemini-3-pro"] });
-    const call = calls[0]!;
-    expect(call.url).toBe("https://generativelanguage.googleapis.com/v1beta/models");
-    expect(call.headers).toEqual(verifyHeaders({ "x-goog-api-key": PLAIN_KEY }));
-    expect(call.url.includes(PLAIN_KEY)).toBe(false);
-  });
 
   test("401 → invalid_key (and the body is never parsed)", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(json(401, { error: { message: "nope" } })) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(json(401, { error: { message: "nope" } })) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "invalid_key" });
   });
 
   test("403 → invalid_key", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(json(403, {})) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(json(403, {})) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "invalid_key" });
   });
 
   test("other non-2xx (500) → unexpected_response", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(json(500, {})) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(json(500, {})) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
   });
 
   test("probe 402 → quota_exhausted: a spent account is never an unexpected response", async () => {
     const result = await verifyProviderKey(
       { fetch: mockFetch(json(402, { error: { message: "payment required" } })) },
-      "copilot",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: false, reason: "quota_exhausted" });
@@ -434,7 +352,7 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
   test("probe 400 whose body names insufficient credits → quota_exhausted (bounded body read on the failure path)", async () => {
     const result = await verifyProviderKey(
       { fetch: mockFetch(json(400, { error: { message: "insufficient credits" } })) },
-      "copilot",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: false, reason: "quota_exhausted" });
@@ -471,7 +389,7 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
     expect(cancels).toBe(1);
     const result = await verifyProviderKey(
       { fetch: mockFetch(new Response(streamed(), { status: 500 })) },
-      "openai",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
@@ -482,14 +400,14 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
       new Response(new TextEncoder().encode(`x`.repeat(504) + " quota " + "é".repeat(300)), { status: 500 });
     const sample = await failureBodySample(body());
     expect(sample).toBe(`${"x".repeat(504)} quota \uFFFD`);
-    const result = await verifyProviderKey({ fetch: mockFetch(body()) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(body()) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "quota_exhausted" });
   });
 
   test("probe 500 with an unrelated body carries no quota signal → unexpected_response", async () => {
     const result = await verifyProviderKey(
       { fetch: mockFetch(json(500, { error: { message: "internal server error" } })) },
-      "copilot",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
@@ -517,7 +435,7 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
       },
       { highWaterMark: 0 },
     );
-    const result = await verifyProviderKey({ fetch: mockFetch(new Response(body, { status: 429 })) }, "gemini", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(new Response(body, { status: 429 })) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "rate_limited" });
     expect(pulls).toBe(0);
   });
@@ -525,7 +443,7 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
   test("403 whose body names a billing disablement → invalid_key: only 402 asserts a spent account", async () => {
     const result = await verifyProviderKey(
       { fetch: mockFetch(json(403, { error: { message: "billing is disabled for this project" } })) },
-      "openai",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: false, reason: "invalid_key" });
@@ -534,7 +452,7 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
   test("probe 403 whose body reports a zero balance without spend wording → invalid_key", async () => {
     const result = await verifyProviderKey(
       { fetch: mockFetch(json(403, { error: { message: "your account balance is $0.00" } })) },
-      "openai",
+      "opencode",
       PLAIN_KEY,
     );
     expect(result).toEqual({ ok: false, reason: "invalid_key" });
@@ -556,102 +474,51 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
       );
     };
     expect(await failureBodySample(partialErrorBody())).toBe(`{"error":{"message":"insufficient funds`);
-    const result = await verifyProviderKey({ fetch: mockFetch(partialErrorBody()) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(partialErrorBody()) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "quota_exhausted" });
   });
 
   test("a 4xx with no body at all has no quota signal to find → unexpected_response", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(new Response(null, { status: 404 })) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(new Response(null, { status: 404 })) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
   });
 
   test("models endpoint 402 → quota_exhausted (the same classifier as the probe path)", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(json(402, {})) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(json(402, {})) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "quota_exhausted" });
   });
 
   test("2xx but non-JSON body → unexpected_response", async () => {
     const html = new Response("<html>gateway</html>", { status: 200, headers: { "content-type": "text/html" } });
-    const result = await verifyProviderKey({ fetch: mockFetch(html) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(html) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
   });
 
   test("2xx with an unrecognized shape (error envelope) → unexpected_response", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(json(200, { error: { message: "??" } })) }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: mockFetch(json(200, { error: { message: "??" } })) }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
   });
 
   test("timeout (fetch rejects on the AbortSignal abort) → unreachable", async () => {
-    const result = await verifyProviderKey({ fetch: TIMEOUT_FETCH, timeoutMs: 25 }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: TIMEOUT_FETCH, timeoutMs: 25 }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unreachable" });
   });
 
   test("network rejection → unreachable", async () => {
-    const result = await verifyProviderKey({ fetch: REJECT_FETCH }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: REJECT_FETCH }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unreachable" });
   });
 
-  test("probe provider (copilot): 2xx → ok with models [] (probe-only)", async () => {
-    const calls: FetchCall[] = [];
-    const result = await verifyProviderKey(
-      { fetch: mockFetch(json(200, { login: "somebody" }), calls) },
-      "copilot",
-      PLAIN_KEY,
-    );
-    expect(result).toEqual({ ok: true, models: [] });
-    const call = calls[0]!;
-    expect(call.url).toBe("https://api.github.com/user");
-    expect(call.method).toBe("GET");
-    expect(call.headers).toEqual(verifyHeaders({ authorization: `Bearer ${PLAIN_KEY}` }));
-  });
 
-  test("kilo / umans verify on their PUBLIC models list (no inference) — a 2xx parses the list", async () => {
-    for (const [provider, url] of [
-      ["kilo", "https://api.kilo.ai/api/gateway/models"],
-      ["umans", "https://api.code.umans.ai/v1/models"],
-    ] as const) {
-      const calls: FetchCall[] = [];
-      const result = await verifyProviderKey(
-        { fetch: mockFetch(json(200, { data: [{ id: "m-1" }] }), calls) },
-        provider,
-        PLAIN_KEY,
-      );
-      expect(result, provider).toEqual({ ok: true, models: ["m-1"] });
-      expect(calls, provider).toHaveLength(1);
-      expect(calls[0]!.url, provider).toBe(url);
-      expect(calls[0]!.method, provider).toBe("GET");
-      expect(calls[0]!.headers, provider).toEqual(verifyHeaders({ authorization: `Bearer ${PLAIN_KEY}` }));
-      expect(builtinProbeCanRejectKey(provider), provider).toBe(false);
-    }
-  });
 
-  test("zai: Bearer GET /api/paas/v4/models — a measured 401 is invalid_key, never unsupported", async () => {
-    const calls: FetchCall[] = [];
-    const result = await verifyProviderKey({ fetch: mockFetch(json(401, { error: { code: "1000" } }), calls) }, "zai", "bogus");
-    expect(result).toEqual({ ok: false, reason: "invalid_key" });
-    expect(calls).toHaveLength(1);
-    const call = calls[0]!;
-    expect(call.url).toBe("https://api.z.ai/api/paas/v4/models");
-    expect(call.method).toBe("GET");
-    expect(call.headers).toEqual(verifyHeaders({ authorization: "Bearer bogus" }));
-    expect(await verifyProviderKey({ fetch: mockFetch(json(500, {})) }, "zai", "bogus")).toEqual({
-      ok: false,
-      reason: "unexpected_response",
-    });
-    expect(await verifyProviderKey({ fetch: mockFetch(json(200, { data: [{ id: "glm-4.6" }] })) }, "zai", "bogus")).toEqual({
-      ok: true,
-      models: ["glm-4.6"],
-    });
-    expect(builtinProbeCanRejectKey("zai")).toBe(true);
-  });
 
   test("a cross-origin redirect is unexpected_response on all three verify paths", async () => {
     const crossOrigin = (url: string) => mockFetch(redirected(json(200, { data: [{ id: "m-1" }] }), url));
     expect(
-      await verifyProviderKey({ fetch: crossOrigin("https://evil.example/v1/models") }, "openai", PLAIN_KEY),
+      await verifyProviderKey({ fetch: crossOrigin("https://evil.example/v1/models") }, "opencode", PLAIN_KEY),
     ).toEqual({ ok: false, reason: "unexpected_response" });
     expect(
-      await verifyProviderKey({ fetch: crossOrigin("https://evil.example/user") }, "copilot", PLAIN_KEY),
+      await verifyProviderKey({ fetch: crossOrigin("https://evil.example/user") }, "opencode", PLAIN_KEY),
     ).toEqual({ ok: false, reason: "unexpected_response" });
     expect(
       await verifyProviderKey({ fetch: crossOrigin("https://evil.example/v1/models") }, "my-custom", PLAIN_KEY, {
@@ -663,10 +530,10 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
   });
 
   test("a same-origin redirect keeps the ordinary decision", async () => {
-    const ok = redirected(json(200, { data: [{ id: "m-1" }] }), "https://api.openai.com/v1/models");
-    expect(await verifyProviderKey({ fetch: mockFetch(ok) }, "openai", PLAIN_KEY)).toEqual({ ok: true, models: ["m-1"] });
-    const rejected = redirected(json(401, {}), "https://api.openai.com/v1/models");
-    expect(await verifyProviderKey({ fetch: mockFetch(rejected) }, "openai", PLAIN_KEY)).toEqual({
+    const ok = redirected(json(200, { data: [{ id: "m-1" }] }), "https://opencode.ai/zen/v1/models");
+    expect(await verifyProviderKey({ fetch: mockFetch(ok) }, "opencode", PLAIN_KEY)).toEqual({ ok: true, models: ["m-1"] });
+    const rejected = redirected(json(401, {}), "https://opencode.ai/zen/v1/models");
+    expect(await verifyProviderKey({ fetch: mockFetch(rejected) }, "opencode", PLAIN_KEY)).toEqual({
       ok: false,
       reason: "invalid_key",
     });
@@ -741,57 +608,16 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
     const result = await verifyProviderKey({ fetch: async () => {
       calls++;
       return new Response("quota", { status: 302, headers: location === null ? {} : { location } });
-    } }, "openai", PLAIN_KEY);
+    } }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unexpected_response" });
     expect(calls).toBe(location === "/v1/models" ? 21 : 1);
   });
 
-  test("openrouter verifies on its PUBLIC model list — the chain dropdown needs it — and records reachable", async () => {
-    const calls: FetchCall[] = [];
-    const result = await verifyProviderKey(
-      { fetch: mockFetch(json(200, { data: [{ id: "openai/gpt-5" }, { id: "anthropic/claude-4" }] }), calls) },
-      "openrouter",
-      PLAIN_KEY,
-    );
-    expect(result).toEqual({ ok: true, models: ["openai/gpt-5", "anthropic/claude-4"] });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe("https://openrouter.ai/api/v1/models");
-    expect(calls[0]!.method).toBe("GET");
-    expect(calls[0]!.headers).toEqual(verifyHeaders({ authorization: `Bearer ${PLAIN_KEY}` }));
-    expect(builtinProbeCanRejectKey("openrouter")).toBe(false);
-  });
 
-  test("openrouter: 401/403 on the model list is invalid_key (a bogus key never reads as ok)", async () => {
-    for (const status of [401, 403]) {
-      const result = await verifyProviderKey(
-        { fetch: mockFetch(json(status, { error: { message: "No auth credentials found" } })) },
-        "openrouter",
-        PLAIN_KEY,
-      );
-      expect(result, String(status)).toEqual({ ok: false, reason: "invalid_key" });
-    }
-  });
 
-  test("cursor: GET /v1/models is a MODELS endpoint — a 2xx list is parsed and cached (not discarded as probe-only)", async () => {
-    const calls: FetchCall[] = [];
-    const result = await verifyProviderKey(
-      { fetch: mockFetch(json(200, { data: [{ id: "cursor-fast" }, { id: "cursor-premium" }] }), calls) },
-      "cursor",
-      PLAIN_KEY,
-    );
-    expect(result).toEqual({ ok: true, models: ["cursor-fast", "cursor-premium"] });
-    const call = calls[0]!;
-    expect(call.url).toBe("https://api.cursor.com/v1/models");
-    expect(call.method).toBe("GET");
-    expect(call.headers).toEqual(verifyHeaders({ authorization: `Bearer ${PLAIN_KEY}` }));
-  });
 
-  test("cursor: 401 still maps to invalid_key (token rejected)", async () => {
-    const result = await verifyProviderKey({ fetch: mockFetch(json(401, {})) }, "cursor", PLAIN_KEY);
-    expect(result).toEqual({ ok: false, reason: "invalid_key" });
-  });
 
-  test("unsupported provider (azure-openai) → unsupported_provider and fetch is NEVER called", async () => {
+  test("a demoted template id has no builtin verify spec → unsupported_provider and fetch is NEVER called", async () => {
     let fetchCalls = 0;
     const deps: VerifyDeps = {
       fetch: (async () => {
@@ -799,7 +625,7 @@ describe("verifyProviderKey — built-in providers (mocked fetch)", () => {
         return json(200, {});
       }) as unknown as VerifyDeps["fetch"],
     };
-    const result = await verifyProviderKey(deps, "azure-openai", PLAIN_KEY);
+    const result = await verifyProviderKey(deps, "groq", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unsupported_provider" });
     expect(fetchCalls).toBe(0);
   });
@@ -824,13 +650,13 @@ describe("deps.fetch binding (workerd `Illegal invocation` regression)", () => {
 
   test("verifyFetch keeps the global receiver: the built-in models spec verifies ok", async () => {
     globalThis.fetch = strictGlobalFetch as unknown as typeof fetch;
-    const result = await verifyProviderKey({ fetch: verifyFetch }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: verifyFetch }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: true, models: ["gpt-5"] });
   });
 
   test("a dereferenced global fetch is the bug: the same deps shape fails as unreachable", async () => {
     globalThis.fetch = strictGlobalFetch as unknown as typeof fetch;
-    const result = await verifyProviderKey({ fetch: globalThis.fetch }, "openai", PLAIN_KEY);
+    const result = await verifyProviderKey({ fetch: globalThis.fetch }, "opencode", PLAIN_KEY);
     expect(result).toEqual({ ok: false, reason: "unreachable" });
   });
 });
@@ -984,13 +810,13 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     await store.saveVerifiedKey(
       { botId: app.id, workspaceId: "default", role: "owner" },
       app.id,
-      "anthropic",
+      "opencode",
       PLAIN_KEY,
       ["claude-sonnet-4-6", "claude-opus-4-7"],
     );
 
     const keyRow = db.raw
-      .query("SELECT * FROM bot_provider_keys WHERE bot_id = ? AND provider = 'anthropic'")
+      .query("SELECT * FROM bot_provider_keys WHERE bot_id = ? AND provider = 'opencode'")
       .get(app.id) as Record<string, string | null>;
     expect(keyRow.verified_at).toMatch(SQLITE_TS_RE);
     expect(keyRow.verified_status).toBe("ok");
@@ -998,49 +824,49 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     expect(keyRow.updated_at).toBe(keyRow.created_at);
     const plain = await createSecretbox(TEST_KEY).decryptSecret(
       keyRow.key_enc!,
-      `app_provider_keys.key_enc:${app.id}:anthropic:${keyRow.key_id!}`,
+      `app_provider_keys.key_enc:${app.id}:opencode:${keyRow.key_id!}`,
     );
     expect(plain).toBe(PLAIN_KEY);
 
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      { provider: "anthropic", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
+      { provider: "opencode", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
     ]);
   });
 
-  test("ark key verifies under BYOK id but caches under the selector-facing ark row (spec §6.1)", async () => {
+  test("a verified key caches under its stored provider id (spec §6.1)", async () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db, "ark-app");
     const store = configStore(db);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "ark", PLAIN_KEY, ["doubao-seed-2-1-pro"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["deepseek-v4.1-flash"]);
 
     const keyRow = db.raw
       .query("SELECT provider, verified_status FROM bot_provider_keys WHERE bot_id = ?")
       .all(app.id) as Array<{ provider: string; verified_status: string }>;
-    expect(keyRow).toEqual([{ provider: "ark", verified_status: "ok" }]);
+    expect(keyRow).toEqual([{ provider: "opencode", verified_status: "ok" }]);
     const cacheRow = db.raw
       .query("SELECT provider, models_json FROM bot_provider_models WHERE bot_id = ?")
       .all(app.id) as Array<{ provider: string; models_json: string }>;
-    expect(cacheRow).toEqual([{ provider: "ark", models_json: JSON.stringify(["doubao-seed-2-1-pro"]) }]);
+    expect(cacheRow).toEqual([{ provider: "opencode", models_json: JSON.stringify(["deepseek-v4.1-flash"]) }]);
   });
 
   test("addProviderKey overwriting a verified row resets verified_* to NULL (verification belongs to the (provider, key) pair)", async () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db, "overwrite-app");
     const store = configStore(db);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "openai", PLAIN_KEY, ["gpt-5"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5"]);
     let row = db.raw
       .query("SELECT verified_at, verified_status FROM bot_provider_keys WHERE bot_id = ?")
       .get(app.id) as { verified_at: string | null; verified_status: string | null };
     expect(row.verified_status).toBe("ok");
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "openai", PLAIN_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY);
     const after = db.raw
       .query("SELECT verified_at, verified_status, key_enc, key_id FROM bot_provider_keys WHERE bot_id = ?")
       .get(app.id) as { verified_at: string | null; verified_status: string | null; key_enc: string; key_id: string };
     expect(after.verified_at).toBeNull();
     expect(after.verified_status).toBeNull();
     await expect(
-      createSecretbox(TEST_KEY).decryptSecret(after.key_enc, `app_provider_keys.key_enc:${app.id}:openai:${after.key_id}`),
+      createSecretbox(TEST_KEY).decryptSecret(after.key_enc, `app_provider_keys.key_enc:${app.id}:opencode:${after.key_id}`),
     ).resolves.toBe(PLAIN_KEY);
   });
 
@@ -1048,10 +874,10 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db, "malformed-cache-app");
     const store = configStore(db);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "openai", PLAIN_KEY, ["gpt-5"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5"]);
     db.raw
       .prepare("UPDATE bot_provider_models SET models_json = ? WHERE bot_id = ? AND provider = ?")
-      .run("null", app.id, "openai");
+      .run("null", app.id, "opencode");
     await expect(store.getVerifiedModels(app.id)).rejects.toThrow(
       /bot_provider_models\.models_json is not a JSON array of strings/,
     );
@@ -1061,8 +887,8 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db, "resave-app");
     const store = configStore(db);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "openai", PLAIN_KEY, ["gpt-5"]);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "openai", PLAIN_KEY, ["gpt-5", "gpt-5-mini"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5", "gpt-5-mini"]);
 
     const keyCount = db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_keys WHERE bot_id = ?").get(app.id) as { n: number };
     const cacheCount = db.raw
@@ -1078,11 +904,11 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
       key_id: string;
     };
     await expect(
-      createSecretbox(TEST_KEY).decryptSecret(row.key_enc, `app_provider_keys.key_enc:${app.id}:openai:${row.key_id}`),
+      createSecretbox(TEST_KEY).decryptSecret(row.key_enc, `app_provider_keys.key_enc:${app.id}:opencode:${row.key_id}`),
     ).resolves.toBe(PLAIN_KEY);
   });
 
-  test("a builtin whose probe cannot reject a bogus key stamps 'reachable' — never 'ok'", async () => {
+  test("a provider id with no verify spec stamps 'reachable' — never 'ok'", async () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db, "public-builtin-app");
     const store = configStore(db);
@@ -1102,31 +928,12 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     const app = await seedApp(db, "order-app");
     const store = configStore(db);
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "mistral", PLAIN_KEY, ["mistral-large"]);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "openai", PLAIN_KEY, ["gpt-5"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5"]);
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "ark", PLAIN_KEY, ["doubao"]);
     const cached = await store.getVerifiedModels(app.id);
-    expect(cached.map((c) => c.provider)).toEqual(["ark", "mistral", "openai"]);
+    expect(cached.map((c) => c.provider)).toEqual(["ark", "mistral", "opencode"]);
   });
 
-  test("a retired ark-plan evidence row reads as the ark pool's own", async () => {
-    const db = createMigratedTestD1();
-    const app = await seedApp(db, "alias-evidence-app");
-    const store = configStore(db);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "ark", PLAIN_KEY);
-    const keyId = (
-      db.raw.query("SELECT key_id FROM bot_provider_keys WHERE bot_id = ?").get(app.id) as { key_id: string }
-    ).key_id;
-    db.raw
-      .prepare(
-        `INSERT INTO bot_provider_models (bot_id, provider, key_id, models_json, fetched_at)
-         VALUES (?, 'ark-plan', ?, '["doubao"]', datetime('now'))`,
-      )
-      .run(app.id, keyId);
-
-    expect(await store.getVerifiedModels(app.id)).toEqual([
-      { provider: "ark", models: ["doubao"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
-    ]);
-  });
 
   test("addProviderKey writes unverified rows (NULL verified columns)", async () => {
     const db = createMigratedTestD1();
@@ -1302,10 +1109,10 @@ describe("failure arms consume or cancel the response body", () => {
   };
 
   for (const [status, provider, reason] of [
-    [401, "openai", "invalid_key"],
-    [403, "openai", "invalid_key"],
-    [402, "copilot", "quota_exhausted"],
-    [429, "copilot", "rate_limited"],
+    [401, "opencode", "invalid_key"],
+    [403, "opencode", "invalid_key"],
+    [402, "opencode", "quota_exhausted"],
+    [429, "opencode", "rate_limited"],
   ] as const) {
     test(`${status} → ${reason} and the body stream is cancelled`, async () => {
       const { res, cancels } = spyResponse(status);

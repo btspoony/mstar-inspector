@@ -85,6 +85,7 @@ type OmpRecord = {
   api: string;
   models: string[];
   sourceProviderId?: string;
+  catalogOnly?: boolean;
 };
 type VerifyRecord = { id: string; url: string; headersHook?: string };
 
@@ -102,57 +103,7 @@ const ALIAS: Record<string, string> = {
   "vercel-ai-gateway": "vercel",
   "gmi-cloud": "gmicloud",
   "lm-studio": "lmstudio",
-  google: "gemini",
-  azure: "azure-openai",
-  "opencode-zen": "opencode",
 };
-
-const BUILTIN_IDS: Record<string, true> = Object.fromEntries(
-  [
-    "anthropic",
-    "openai",
-    "gemini",
-    "copilot",
-    "azure-openai",
-    "groq",
-    "cerebras",
-    "xai",
-    "openrouter",
-    "kilo",
-    "mistral",
-    "zai",
-    "umans",
-    "minimax",
-    "opencode",
-    "cursor",
-    "ai-gateway",
-    "wafer-serverless",
-    "ark",
-  ].map((id) => [id, true]),
-);
-
-const BUILTIN_SOURCE_KEYS: Record<string, true> = Object.fromEntries(
-  [
-    "anthropic",
-    "openai",
-    "google",
-    "github-copilot",
-    "azure",
-    "groq",
-    "cerebras",
-    "xai",
-    "openrouter",
-    "kilo",
-    "mistral",
-    "zai",
-    "umans-ai-coding-plan",
-    "minimax",
-    "opencode",
-    "cloudflare-ai-gateway",
-    "wafer.ai",
-    "volcengine",
-  ].map((key) => [key, true]),
-);
 
 const MATERIALIZABLE_APIS: Record<string, true> = {
   "anthropic-messages": true,
@@ -229,19 +180,26 @@ for (const auth of rules.auth.providers) {
   const env = envFor(id, auth);
   const label = rule?.discovery?.label ?? auth.name ?? id;
 
-  if (
-    ALIAS[id] !== undefined ||
-    Object.hasOwn(BUILTIN_IDS, id) ||
-    Object.hasOwn(BUILTIN_SOURCE_KEYS, id) ||
-    Object.hasOwn(TEMPLATE_DEDUPE_SNAPSHOT_KEYS, id)
-  ) {
+  if (ALIAS[id] !== undefined || Object.hasOwn(TEMPLATE_DEDUPE_SNAPSHOT_KEYS, id)) {
     continue;
   }
   const inModelsDev = modelsDevKeys.has(id);
   const protocols = new Set(rows.map((row) => row.api));
   if (inModelsDev && protocols.size <= 1) continue;
   const kind = auth.login?.kind;
-  const excluded = rows.length === 0 || env.length === 0 || (kind !== undefined && kind !== "api-key");
+  // A custom-login provider whose whole protocol set has no custom-declaration
+  // equivalent (omp's `cursor-agent`) still gets a catalog row: metadata only,
+  // so the Provider stays discoverable instead of vanishing with its builtin
+  // identity. OAuth/device-code logins stay excluded — they are a different
+  // credential flow, not a declarable endpoint.
+  const catalogOnly =
+    kind === "custom" &&
+    !inModelsDev &&
+    rows.length > 0 &&
+    env.length > 0 &&
+    [...protocols].every((api) => !Object.hasOwn(MATERIALIZABLE_APIS, api));
+  const excluded =
+    rows.length === 0 || env.length === 0 || (kind !== undefined && kind !== "api-key" && !catalogOnly);
   if (excluded) {
     if (inModelsDev) continue;
     if (kind === "api-key" || kind === undefined) nonModel.push(id);
@@ -269,7 +227,7 @@ for (const auth of rules.auth.providers) {
     const unusable =
       !ID_PATTERN.test(recordId)
         ? "id grammar"
-        : !Object.hasOwn(MATERIALIZABLE_APIS, api)
+        : !catalogOnly && !Object.hasOwn(MATERIALIZABLE_APIS, api)
           ? `protocol ${api}`
           : placeholders.some((name) => !Object.hasOwn(ALLOWED_URL_PLACEHOLDERS, name))
             ? `url placeholder ${placeholders.join(", ")}`
@@ -287,6 +245,7 @@ for (const auth of rules.auth.providers) {
       models: group.map((r) => r.id),
     };
     if (recordId !== id) record.sourceProviderId = id;
+    if (catalogOnly) record.catalogOnly = true;
     built.push(record);
   }
   if (built.length === 0) {
@@ -336,6 +295,7 @@ const providersOut = {
     ],
     rules: [
       "One record per omp API-key LLM provider that the models.dev snapshot lacks. Not materialized: ids already in the catalog, naming aliases of a catalog row, non-model providers (search / local-inference / no env key), and OAuth- or device-code-only logins.",
+      "A custom-login provider whose whole protocol set has no custom-declaration equivalent is kept as a catalog-only record (`catalogOnly: true`): the row stays discoverable but is never materializable.",
       "`api` is the provider's materializable protocol (anthropic-messages / openai-completions / openai-responses / typesafe). A mixed-protocol provider gets one record per protocol — a custom-provider declaration carries exactly one `api`.",
       "`baseUrl` is the record's most common model base URL, else the authored seed base URL; null when omp ships none, or when every candidate is a loopback/plain-http host (the declaration store requires https), so the operator supplies it at save time.",
       "`models` is the provider's FULL seed/bundled vocabulary — no cap.",

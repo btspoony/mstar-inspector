@@ -20,7 +20,7 @@ import { runtimeModelChain } from "../../src/pipeline/review-attempt";
 const TEST_KEY = Buffer.alloc(32, 11).toString("base64");
 const PEM_X = fakePem("FAKE-APP-X-PEM");
 const SHA = "0123456789abcdef0123456789abcdef01234567";
-const ARK_KEY = "ark-key";
+const APP_KEY = "app-key";
 
 const VALID_OUTPUT: ReviewOutput = {
   schema: "mstar.review/v1",
@@ -70,16 +70,18 @@ async function seedApp(
 async function configureApp(
   db: ReturnType<typeof createMigratedTestD1>,
   appId: string,
-  chain = "ark/deepseek-v4-flash",
+  chain = "opencode/deepseek-v4.1-flash",
   extraKeys: Record<string, string> = {},
 ): Promise<void> {
   const store = createAppConfigStore(db, TEST_KEY);
-  // F12: the fixture owns the bot it configures.
+  // F12: the fixture owns the bot it configures. Only `opencode` is runner-
+  // consumable now, so every fixture key rides its pool (its id is the
+  // selector prefix; the fixture's key names are just labels).
   const authority = { botId: appId, workspaceId: "default", role: "owner" as const };
   await store.setModelChain(authority, appId, chain);
-  await store.addProviderKey(authority, appId, "ark", ARK_KEY);
-  for (const [provider, key] of Object.entries(extraKeys)) {
-    await store.addProviderKey(authority, appId, provider, key);
+  await store.addProviderKey(authority, appId, "opencode", APP_KEY);
+  for (const key of Object.values(extraKeys)) {
+    await store.addProviderKey(authority, appId, "opencode", key);
   }
 }
 
@@ -328,7 +330,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", {
+    await configureApp(db, appX.id, "opencode/gpt-app,opencode/claude-app", {
       anthropic: sk("app-x-SECRET"),
       openai: sk("app-x-openai-SECRET"),
     });
@@ -338,18 +340,19 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
 
     const env = runnerEnvs()[0]!;
     const pools = runnerPools()[0]!;
-    expect(pools.anthropic).toEqual([sk("app-x-SECRET")]);
-    expect(pools.openai).toEqual([sk("app-x-openai-SECRET")]);
-    expect(pools.ark).toEqual([ARK_KEY]);
+    expect(pools["opencode-zen"]).toHaveLength(3);
+    expect(pools["opencode-zen"]).toEqual(
+      expect.arrayContaining([APP_KEY, sk("app-x-SECRET"), sk("app-x-openai-SECRET")]),
+    );
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.ARK_API_KEY).toBeUndefined();
-    expect(env.OMP_REVIEW_MODEL).toBe("openai/gpt-app,anthropic/claude-app");
+    expect(env.OMP_REVIEW_MODEL).toBe("opencode-zen/gpt-app,opencode-zen/claude-app");
     expect(env.MSTAR_POOL_ARK_01).toBeUndefined();
     expect(env.MSTAR_POOL_ANTHROPIC_COUNT).toBeUndefined();
     expect(pools.mistral).toBeUndefined();
     const sources = Object.fromEntries(keySourceLines().map((l) => [l.fields.provider, l.fields.key_source]));
-    expect(sources).toEqual({ anthropic: "app", openai: "app", ark: "app" });
+    expect(sources).toEqual({ "opencode-zen": "app" });
     const cfgLine = logLines.find((l) => l.fields.config_source !== undefined);
     expect(cfgLine?.fields.config_source).toBe("app");
     expect(appCalls).toEqual(["token", "plan", "post"]);
@@ -359,12 +362,12 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app");
+    await configureApp(db, appX.id, "opencode/gpt-app,groq/backup");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await expect(
       consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
-    ).rejects.toThrow(/per-App config incomplete: app .*provider openai has no configured key/);
+    ).rejects.toThrow(/per-App config incomplete: app .*provider groq has no configured key/);
 
     expect(sandboxCalls).toHaveLength(0);
     expect(kvGuardPuts).toHaveLength(0);
@@ -376,24 +379,24 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     const rows = db.raw.query("SELECT stage, error FROM review_failures").all() as Array<{ stage: string; error: string }>;
     expect(rows).toHaveLength(1);
     expect(rows[0]!.stage).toBe("pipeline");
-    expect(rows[0]!.error).toContain("provider openai has no configured key");
+    expect(rows[0]!.error).toContain("provider groq has no configured key");
   });
 
   test("two keys for one provider ride the payload as an ordered pair, with no scalar env name", async () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "pool-app");
-    await configureApp(db, appX.id, "openai/gpt-app");
+    await configureApp(db, appX.id, "opencode/gpt-app");
     const store = createAppConfigStore(db, TEST_KEY);
     const keys = [sk("pool-one"), sk("pool-two")];
-    for (const key of keys) await store.addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "openai", key);
-    const expected = (await store.getAppConfig(appX.id)).keys.openai!;
+    for (const key of keys) await store.addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "opencode", key);
+    const expected = (await store.getAppConfig(appX.id)).keys.opencode!;
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
     const env = runnerEnvs()[0]!;
-    expect(runnerPools()[0]!.openai).toEqual(expected);
+    expect(runnerPools()[0]!["opencode-zen"]).toEqual(expected);
     expect(env.OPENAI_API_KEY).toBeUndefined();
   });
 
@@ -401,7 +404,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", {
+    await configureApp(db, appX.id, "opencode/gpt-app,opencode/claude-app", {
       anthropic: sk("app-x-SECRET"),
       openai: sk("app-x-openai-SECRET"),
     });
@@ -410,12 +413,13 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
     const pools = runnerPools()[0]!;
-    expect(pools.anthropic).toEqual([sk("app-x-SECRET")]);
-    expect(pools.openai).toEqual([sk("app-x-openai-SECRET")]);
-    expect(pools.ark).toEqual([ARK_KEY]);
+    expect(pools["opencode-zen"]).toHaveLength(3);
+    expect(pools["opencode-zen"]).toEqual(
+      expect.arrayContaining([APP_KEY, sk("app-x-SECRET"), sk("app-x-openai-SECRET")]),
+    );
     expect(pools.groq).toBeUndefined();
     const sources = Object.fromEntries(keySourceLines().map((l) => [l.fields.provider, l.fields.key_source]));
-    expect(sources).toEqual({ anthropic: "app", openai: "app", ark: "app" });
+    expect(sources).toEqual({ "opencode-zen": "app" });
     const cfgLine = logLines.find((l) => l.fields.config_source !== undefined);
     expect(cfgLine?.fields.config_source).toBe("app");
   });
@@ -447,7 +451,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", {
+    await configureApp(db, appX.id, "opencode/gpt-app,opencode/claude-app", {
       openai: sk("x-openai"),
       anthropic: sk("x-anthropic"),
     });
@@ -464,12 +468,12 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     ).rejects.toThrow(/per-App config incomplete: app .*missing model chain/);
 
     const xEnv = runnerEnvs()[0]!;
-    expect(xEnv.OMP_REVIEW_MODEL).toBe("openai/gpt-app,anthropic/claude-app");
+    expect(xEnv.OMP_REVIEW_MODEL).toBe("opencode-zen/gpt-app,opencode-zen/claude-app");
     const cfgLines = logLines.filter((l) => l.fields.config_source !== undefined);
     expect(cfgLines[0]?.fields.config_source).toBe("app");
     expect(appCalls).toEqual(["token", "plan", "post"]);
     const rows = db.raw.query("SELECT model FROM reviews").all() as Array<{ model: string | null }>;
-    expect(rows).toEqual([{ model: "openai/gpt-app" }]);
+    expect(rows).toEqual([{ model: "opencode/gpt-app" }]);
     const failRows = db.raw.query("SELECT error FROM review_failures").all() as Array<{ error: string }>;
     expect(failRows).toHaveLength(1);
     expect(failRows[0]!.error).toContain("missing model chain");
@@ -486,7 +490,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
          VALUES (?, 'default', '   ', 1, datetime('now'), datetime('now'))`,
       )
       .run(appX.id);
-    const padded = "  openai/gpt-padded , anthropic/claude-padded  ";
+    const padded = "  opencode/gpt-padded , opencode/claude-padded  ";
     db.raw
       .prepare(
         `INSERT INTO bot_model_chains (bot_id, name, chain, is_default, created_at, updated_at)
@@ -494,8 +498,8 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
       )
       .run(appY.id, padded);
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: appY.id, workspaceId: "default", role: "owner" }, appY.id, "openai", sk("y-o"));
-    await store.addProviderKey({ botId: appY.id, workspaceId: "default", role: "owner" }, appY.id, "anthropic", sk("y-a"));
+    await store.addProviderKey({ botId: appY.id, workspaceId: "default", role: "owner" }, appY.id, "opencode", sk("y-o"));
+    await store.addProviderKey({ botId: appY.id, workspaceId: "default", role: "owner" }, appY.id, "opencode", sk("y-a"));
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await expect(
@@ -508,8 +512,8 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     ).rejects.toThrow(/per-App config incomplete: app .*missing model chain/);
 
     const yEnv = runnerEnvs()[0]!;
-    expect(yEnv.OMP_REVIEW_MODEL).toBe(padded);
-    expect(runnerPools()[0]!.openai).toEqual([sk("y-o")]);
+    expect(yEnv.OMP_REVIEW_MODEL).toBe("  opencode-zen/gpt-padded , opencode-zen/claude-padded  ");
+    expect(runnerPools()[0]!["opencode-zen"]).toEqual([sk("y-o"), sk("y-a")]);
     const cfgLines = logLines.filter((l) => l.fields.config_source !== undefined);
     expect(cfgLines[0]?.fields.config_source).toBe("app");
     const failRows = db.raw.query("SELECT error FROM review_failures").all() as Array<{ error: string }>;
@@ -519,7 +523,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
       pr_number: number;
       model: string | null;
     }>;
-    expect(rows).toEqual([{ pr_number: 43, model: "openai/gpt-padded" }]);
+    expect(rows).toEqual([{ pr_number: 43, model: "opencode/gpt-padded" }]);
   });
 
   test("version records: reviews.model = the App chain's head selector; provider always NULL", async () => {
@@ -527,8 +531,8 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
     const appY = await seedApp(db, "app-y");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", { openai: sk("x-o"), anthropic: sk("x-a") });
-    await configureApp(db, appY.id, "ark/deepseek-v4-flash,groq/backup", { groq: sk("y-g") });
+    await configureApp(db, appX.id, "opencode/gpt-app,opencode/claude-app", { openai: sk("x-o"), anthropic: sk("x-a") });
+    await configureApp(db, appY.id, "opencode/deepseek-v4-flash,opencode/backup", { groq: sk("y-g") });
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(
@@ -542,8 +546,8 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
       .query("SELECT pr_number, model, provider FROM reviews ORDER BY pr_number")
       .all() as Array<{ pr_number: number; model: string | null; provider: string | null }>;
     expect(rows).toEqual([
-      { pr_number: 42, model: "openai/gpt-app", provider: null },
-      { pr_number: 43, model: "ark/deepseek-v4-flash", provider: null },
+      { pr_number: 42, model: "opencode/gpt-app", provider: null },
+      { pr_number: 43, model: "opencode/deepseek-v4-flash", provider: null },
     ]);
   });
 
@@ -564,8 +568,8 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
     const appY = await seedApp(db, "app-y");
-    await configureApp(db, appX.id, "openai/gpt-app", { openai: sk("x-openai-SECRET") });
-    await configureApp(db, appY.id, "anthropic/claude-app", { anthropic: sk("y-anthropic-SECRET") });
+    await configureApp(db, appX.id, "opencode/gpt-app", { openai: sk("x-openai-SECRET") });
+    await configureApp(db, appY.id, "opencode/claude-app", { anthropic: sk("y-anthropic-SECRET") });
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(
@@ -580,16 +584,16 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     const [xPools, yPools, xPoolsAgain] = runnerPools();
     expect(xEnv).toEqual({
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
-      OMP_REVIEW_MODEL: "openai/gpt-app",
+      OMP_REVIEW_MODEL: "opencode-zen/gpt-app",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
     });
-    expect(xPools).toEqual({ ark: [ARK_KEY], openai: [sk("x-openai-SECRET")] });
+    expect(xPools).toEqual({ "opencode-zen": [APP_KEY, sk("x-openai-SECRET")] });
     expect(yEnv).toEqual({
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
-      OMP_REVIEW_MODEL: "anthropic/claude-app",
+      OMP_REVIEW_MODEL: "opencode-zen/claude-app",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
     });
-    expect(yPools).toEqual({ ark: [ARK_KEY], anthropic: [sk("y-anthropic-SECRET")] });
+    expect(yPools).toEqual({ "opencode-zen": [APP_KEY, sk("y-anthropic-SECRET")] });
     expect(xPoolsAgain).toEqual(xPools);
     expect(Object.values(xEnv)).not.toContain(sk("y-anthropic-SECRET"));
     expect(Object.values(yEnv)).not.toContain(sk("x-openai-SECRET"));
@@ -601,14 +605,14 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app", { openai: sk("app-x-openai-SECRET") });
-    const secrets = [sk("app-x-openai-SECRET"), ARK_KEY, sk("tampered-SECRET")];
+    await configureApp(db, appX.id, "opencode/gpt-app", { openai: sk("app-x-openai-SECRET") });
+    const secrets = [sk("app-x-openai-SECRET"), APP_KEY, sk("tampered-SECRET")];
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
     const sources = Object.fromEntries(keySourceLines().map((l) => [l.fields.provider, l.fields.key_source]));
-    expect(sources).toEqual({ openai: "app", ark: "app" });
+    expect(sources).toEqual({ "opencode-zen": "app" });
     expect(logLines.some((l) => l.fields.config_source !== undefined)).toBe(true);
     for (const line of logLines) {
       const serialized = JSON.stringify(line);
@@ -643,7 +647,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appY = await seedApp(db, "app-y");
-    await configureApp(db, appY.id, "openai/gpt-app", { openai: sk("y-openai-SECRET") });
+    await configureApp(db, appY.id, "opencode/gpt-app", { openai: sk("y-openai-SECRET") });
     const consumer = createReviewConsumer(
       makeEnv({ DB: db as never, DASHBOARD_ENCRYPTION_KEY: undefined }),
       testLog,
@@ -663,16 +667,17 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "anthropic", sk("v1-SECRET"));
+    await store.addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "opencode", sk("v1-SECRET"));
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(makeBatch(makePayload({ pr_number: 42, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
-    expect(runnerPools()[0]!.anthropic).toEqual([sk("v1-SECRET")]);
+    expect(runnerPools()[0]!["opencode-zen"]).toHaveLength(2);
 
-    await store.addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "anthropic", sk("v2-SECRET"));
+    await store.addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "opencode", sk("v2-SECRET"));
     await consumer(makeBatch(makePayload({ pr_number: 43, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
-    const second = runnerPools()[1]!.anthropic!;
-    expect(second).toHaveLength(2);
+    const second = runnerPools()[1]!["opencode-zen"]!;
+    expect(second).toHaveLength(3);
+    expect(second).toContain(APP_KEY);
     expect(second).toContain(sk("v1-SECRET"));
     expect(second).toContain(sk("v2-SECRET"));
   });
@@ -694,9 +699,9 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     expect(runnerEnvs()[0]).toEqual({
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
-      OMP_REVIEW_MODEL: "ark/deepseek-v4-flash",
+      OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash",
     });
-    expect(runnerPools()[0]).toEqual({ ark: [ARK_KEY] });
+    expect(runnerPools()[0]).toEqual({ "opencode-zen": [APP_KEY] });
     const warn = logLines.find((l) => l.level === "warn" && l.fields.provider === "not-a-provider");
     expect(warn).toBeDefined();
     expect(warn!.fields.app_id).toBe(appX.id);
@@ -707,13 +712,13 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", { openai: sk("x-openai") });
-    await createAppConfigStore(db, TEST_KEY).addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "anthropic", "   ");
+    await configureApp(db, appX.id, "opencode/gpt-app,groq/backup", { openai: sk("x-openai") });
+    await createAppConfigStore(db, TEST_KEY).addProviderKey({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "groq", "   ");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await expect(
       consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
-    ).rejects.toThrow(/per-App config incomplete: app .*provider anthropic has no configured key/);
+    ).rejects.toThrow(/per-App config incomplete: app .*provider groq has no configured key/);
     expect(sandboxCalls).toHaveLength(0);
     expect(kvGuardPuts).toHaveLength(0);
     expect(appCalls).toHaveLength(0);
@@ -723,12 +728,12 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
     reset();
     const db = createMigratedTestD1();
     const healthy = await seedApp(db, "healthy");
-    await configureApp(db, healthy.id, "openai/gpt-app,anthropic/claude-app", {
+    await configureApp(db, healthy.id, "opencode/gpt-app,opencode/claude-app", {
       openai: sk("healthy-openai-SECRET"),
       anthropic: sk("healthy-anthropic-SECRET"),
     });
     const missingKey = await seedApp(db, "missing-key");
-    await configureApp(db, missingKey.id, "openai/gpt-app,anthropic/claude-app", { openai: sk("mk-openai") });
+    await configureApp(db, missingKey.id, "opencode/gpt-app,groq/backup", { openai: sk("mk-openai") });
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await expect(
@@ -742,17 +747,18 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
 
     const env = runnerEnvs()[0]!;
     const pools = runnerPools()[0]!;
-    expect(pools.openai).toEqual([sk("healthy-openai-SECRET")]);
-    expect(pools.anthropic).toEqual([sk("healthy-anthropic-SECRET")]);
-    expect(pools.ark).toEqual([ARK_KEY]);
-    expect(env.OMP_REVIEW_MODEL).toBe("openai/gpt-app,anthropic/claude-app");
+    expect(pools["opencode-zen"]).toHaveLength(3);
+    expect(pools["opencode-zen"]).toEqual(
+      expect.arrayContaining([APP_KEY, sk("healthy-openai-SECRET"), sk("healthy-anthropic-SECRET")]),
+    );
+    expect(env.OMP_REVIEW_MODEL).toBe("opencode-zen/gpt-app,opencode-zen/claude-app");
     expect(appCalls).toEqual(["token", "plan", "post"]);
     expect((db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number }).n).toBe(1);
     const failRows = db.raw
       .query("SELECT error, head_sha FROM review_failures ORDER BY rowid")
       .all() as Array<{ error: string; head_sha: string }>;
     expect(failRows).toHaveLength(1);
-    expect(failRows[0]!.error).toContain("provider anthropic has no configured key");
+    expect(failRows[0]!.error).toContain("provider groq has no configured key");
     expect(failRows[0]!.head_sha).toBe(SHA);
     expect(JSON.stringify(env)).not.toContain(sk("mk-openai"));
     expect(JSON.stringify(logLines)).not.toContain(sk("mk-openai"));
@@ -767,7 +773,7 @@ describe("builtin runtime identity at the runner boundary", () => {
       "opencode-zen/deepseek-v4.1-flash:high, deepseek/deepseek-flash",
     );
     expect(runtimeModelChain(" opencode/deepseek-v4.1-flash , ")).toBe(" opencode-zen/deepseek-v4.1-flash , ");
-    expect(runtimeModelChain(" anthropic/claude-x ,, ")).toBe(" anthropic/claude-x ,, ");
+    expect(runtimeModelChain(" mistral/claude-x ,, ")).toBe(" mistral/claude-x ,, ");
     expect(runtimeModelChain("opencode/opencode-model")).toBe("opencode-zen/opencode-model");
   });
 
@@ -781,7 +787,7 @@ describe("builtin runtime identity at the runner boundary", () => {
     await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
     expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL).toBe(" opencode-zen/deepseek-v4.1-flash:high , ");
-    expect(runnerPools()[0]!["opencode-zen"]).toEqual([sk("zen-key-0042")]);
+    expect(runnerPools()[0]!["opencode-zen"]).toEqual([APP_KEY, sk("zen-key-0042")]);
     expect(runnerPools()[0]!.opencode).toBeUndefined();
     const rows = db.raw.query("SELECT model FROM reviews").all() as Array<{ model: string | null }>;
     expect(rows).toEqual([{ model: "opencode/deepseek-v4.1-flash:high" }]);
@@ -808,13 +814,13 @@ describe("runner input modelOverrides threading", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "ark/deepseek-v4-flash", {
+    await configureApp(db, appX.id, "opencode/deepseek-v4-flash", {
       openai: sk("x-openai"),
       anthropic: sk("x-anthropic"),
     });
     const store = createAppConfigStore(db, TEST_KEY);
-    await mapRole(db, appX.id, "mstar-review-seat", "ark/deepseek-v4-flash:high");
-    await mapRole(db, appX.id, "code-reviewer", "openai/gpt-5:thinking, anthropic/claude-x");
+    await mapRole(db, appX.id, "mstar-review-seat", "opencode/deepseek-v4-flash:high");
+    await mapRole(db, appX.id, "code-reviewer", "opencode/gpt-5:thinking, opencode/claude-x");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     const startedAt = await withFrozenClock(async (clock) => {
@@ -824,8 +830,8 @@ describe("runner input modelOverrides threading", () => {
 
     const input = runnerInputs()[0]!;
     expect(input.modelOverrides).toEqual({
-      "mstar-review-seat": "ark/deepseek-v4-flash:high",
-      "code-reviewer": "openai/gpt-5:thinking, anthropic/claude-x",
+      "mstar-review-seat": "opencode-zen/deepseek-v4-flash:high",
+      "code-reviewer": "opencode-zen/gpt-5:thinking, opencode-zen/claude-x",
     });
     expectOuterDeadline(input);
     expect(input.outerDeadlineEpochMs as number).toBeLessThanOrEqual(startedAt + runnerTimeoutMs("default"));
@@ -873,18 +879,18 @@ describe("runner input modelOverrides threading", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "ark/deepseek-v4-flash", { openai: sk("x-openai") });
+    await configureApp(db, appX.id, "opencode/deepseek-v4-flash", { openai: sk("x-openai") });
     const store = createAppConfigStore(db, TEST_KEY);
-    await mapRole(db, appX.id, "code-reviewer", "openai/v1");
+    await mapRole(db, appX.id, "code-reviewer", "opencode/v1");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(makeBatch(makePayload({ pr_number: 42, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
-    await mapRole(db, appX.id, "code-reviewer", "openai/v2");
+    await mapRole(db, appX.id, "code-reviewer", "opencode/v2");
     await consumer(makeBatch(makePayload({ pr_number: 43, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
     const [first, second] = runnerInputs();
-    expect(first!.modelOverrides).toEqual({ "code-reviewer": "openai/v1" });
-    expect(second!.modelOverrides).toEqual({ "code-reviewer": "openai/v2" });
+    expect(first!.modelOverrides).toEqual({ "code-reviewer": "opencode-zen/v1" });
+    expect(second!.modelOverrides).toEqual({ "code-reviewer": "opencode-zen/v2" });
   });
 
   test("a roles-read failure rethrows with the per-App context wrapper (mirror of resolveAppConfig), zero side effects", async () => {
@@ -923,11 +929,11 @@ describe("per-role override provider key gate (Bugbot 7aaf18f4)", () => {
     reset();
     const db = createMigratedTestD1();
     const healthy = await seedApp(db, "healthy");
-    await configureApp(db, healthy.id, "openai/gpt-app", { openai: sk("healthy-openai") });
+    await configureApp(db, healthy.id, "opencode/gpt-app", { openai: sk("healthy-openai") });
     const badOverride = await seedApp(db, "bad-override");
-    await configureApp(db, badOverride.id, "openai/gpt-app", { openai: sk("bo-openai") });
+    await configureApp(db, badOverride.id, "opencode/gpt-app", { openai: sk("bo-openai") });
     const store = createAppConfigStore(db, TEST_KEY);
-    await mapRole(db, badOverride.id, "code-reviewer", "anthropic/claude-x");
+    await mapRole(db, badOverride.id, "code-reviewer", "groq/claude-x");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await expect(
@@ -938,38 +944,38 @@ describe("per-role override provider key gate (Bugbot 7aaf18f4)", () => {
         ),
       ),
     ).rejects.toThrow(
-      /per-App config incomplete: app .*role override `code-reviewer` provider anthropic has no configured key/,
+      /per-App config incomplete: app .*role override `code-reviewer` provider groq has no configured key/,
     );
 
-    expect(runnerPools()[0]!.openai).toEqual([sk("healthy-openai")]);
+    expect(runnerPools()[0]!["opencode-zen"]).toEqual([APP_KEY, sk("healthy-openai")]);
     expect(appCalls).toEqual(["token", "plan", "post"]);
     const rows = db.raw
       .query("SELECT stage, error, head_sha FROM review_failures ORDER BY rowid")
       .all() as Array<{ stage: string; error: string; head_sha: string }>;
     expect(rows).toHaveLength(1);
     expect(rows[0]!.stage).toBe("pipeline");
-    expect(rows[0]!.error).toContain("role override `code-reviewer` provider anthropic has no configured key");
+    expect(rows[0]!.error).toContain("role override `code-reviewer` provider groq has no configured key");
     expect(rows[0]!.head_sha).toBe(SHA);
     const errLine = logLines.find((l) => l.level === "error");
     expect(errLine).toBeDefined();
     expect(errLine!.fields.app_id).toBe(badOverride.id);
-    expect(errLine!.msg).toContain("role override `code-reviewer` provider anthropic has no configured key");
+    expect(errLine!.msg).toContain("role override `code-reviewer` provider groq has no configured key");
   });
 
   test("role override whose provider HAS an allowlisted key → gate passes, override reaches the runner input", async () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app", { openai: sk("x-openai") });
+    await configureApp(db, appX.id, "opencode/gpt-app", { openai: sk("x-openai") });
     const store = createAppConfigStore(db, TEST_KEY);
-    await mapRole(db, appX.id, "code-reviewer", "openai/gpt-5:thinking, openai/gpt-5-mini");
+    await mapRole(db, appX.id, "code-reviewer", "opencode/gpt-5:thinking, opencode/gpt-5-mini");
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
     await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
     const input = runnerInputs()[0]!;
-    expect(input.modelOverrides).toEqual({ "code-reviewer": "openai/gpt-5:thinking, openai/gpt-5-mini" });
-    expect(runnerPools()[0]!.openai).toEqual([sk("x-openai")]);
+    expect(input.modelOverrides).toEqual({ "code-reviewer": "opencode-zen/gpt-5:thinking, opencode-zen/gpt-5-mini" });
+    expect(runnerPools()[0]!["opencode-zen"]).toEqual([APP_KEY, sk("x-openai")]);
     expect(appCalls).toEqual(["token", "plan", "post"]);
   });
 
@@ -977,7 +983,7 @@ describe("per-role override provider key gate (Bugbot 7aaf18f4)", () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app", { openai: sk("x-openai") });
+    await configureApp(db, appX.id, "opencode/gpt-app", { openai: sk("x-openai") });
     const store = createAppConfigStore(db, TEST_KEY);
     await store.upsertCustomProvider(
       { botId: appX.id, workspaceId: "default", role: "owner" },
@@ -1013,27 +1019,27 @@ describe("applied-provider attribution (runner observation → reviews.provider)
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", {
+    await configureApp(db, appX.id, "opencode/gpt-app,opencode/claude-app", {
       anthropic: sk("app-x-SECRET"),
       openai: sk("app-x-openai-SECRET"),
     });
-    appliedModelDoc = JSON.stringify({ appliedModel: "anthropic/claude-app" });
+    appliedModelDoc = JSON.stringify({ appliedModel: "opencode/claude-app" });
 
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
     await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
 
-    expect(await storedProvider(db)).toBe("anthropic/claude-app");
+    expect(await storedProvider(db)).toBe("opencode/claude-app");
     const model = db.raw.query("SELECT model FROM reviews WHERE pr_number = 42").get() as {
       model: string | null;
     };
-    expect(model.model).toBe("openai/gpt-app");
+    expect(model.model).toBe("opencode/gpt-app");
   });
 
   test("a malformed or oversized applied-model document is refused, not persisted", async () => {
     for (const doc of [
       JSON.stringify({ appliedModel: "anthropic" }),
       JSON.stringify({ appliedModel: "/claude-app" }),
-      JSON.stringify({ appliedModel: "anthropic/claude app" }),
+      JSON.stringify({ appliedModel: "opencode/claude app" }),
       JSON.stringify({ appliedModel: `a/${"b".repeat(300)}` }),
       JSON.stringify({ appliedModel: 42 }),
       JSON.stringify({ appliedModel: "" }),
@@ -1041,7 +1047,7 @@ describe("applied-provider attribution (runner observation → reviews.provider)
       reset();
       const db = createMigratedTestD1();
       const appX = await seedApp(db, "app-x");
-      await configureApp(db, appX.id, "openai/gpt-app", { openai: sk("app-x-openai-SECRET") });
+      await configureApp(db, appX.id, "opencode/gpt-app", { openai: sk("app-x-openai-SECRET") });
       appliedModelDoc = doc;
 
       const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
@@ -1059,7 +1065,7 @@ describe("applied-provider attribution (runner observation → reviews.provider)
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "openai/gpt-app,anthropic/claude-app", {
+    await configureApp(db, appX.id, "opencode/gpt-app,opencode/claude-app", {
       anthropic: sk("app-x-SECRET"),
       openai: sk("app-x-openai-SECRET"),
     });
@@ -1109,7 +1115,7 @@ describe("custom provider credential transport + runner input threading (AL-23-1
     const pools = runnerPools()[0]!;
     expect(pools["my-provider"]).toEqual([sk("custom-fixture-AAA")]);
     expect(pools["second-one"]).toEqual([sk("custom-fixture-BBB")]);
-    expect(pools.ark).toEqual([ARK_KEY]);
+    expect(pools["opencode-zen"]).toEqual([APP_KEY]);
     expect(env.PI_CODING_AGENT_DIR).toBe("/opt/omp-agent");
     const input = runnerInputs()[0]!;
     expect(input.customProviders).toEqual([
@@ -1255,17 +1261,6 @@ describe("custom provider credential transport + runner input threading (AL-23-1
     }
   });
 
-  test("a chain naming the retired ark-plan provider fails with the migration step", async () => {
-    reset();
-    const db = createMigratedTestD1();
-    const appX = await seedApp(db, "app-x");
-    await configureApp(db, appX.id, "ark-plan/deepseek-v4-flash");
-    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
-
-    await expect(
-      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
-    ).rejects.toThrow(/the ark-plan provider was removed — point the chain at a provider the runtime serves/);
-  });
 
   test("app with NO custom providers: input JSON + payload carry no custom-provider surface (byte-identical to a no-declaration run)", async () => {
     reset();
@@ -1280,7 +1275,7 @@ describe("custom provider credential transport + runner input threading (AL-23-1
     expectOuterDeadline(appInput!);
     expect(appInput!.customProviders).toBeUndefined();
     expectRunnerInputFields(appInput!);
-    expect(runnerPools()[0]).toEqual({ ark: [ARK_KEY] });
+    expect(runnerPools()[0]).toEqual({ "opencode-zen": [APP_KEY] });
     expect(Object.keys(appEnv!).filter((name) => name.startsWith("MSTAR_POOL_"))).toEqual([]);
   });
 
@@ -1369,7 +1364,7 @@ describe("sandbox image resolution at review execution", () => {
     const input = runnerInputs()[0]!;
     expect(input.capabilityHosts).toEqual([]);
     expect(appCalls).toEqual(["token", "plan", "post"]);
-    expect(JSON.stringify(input)).not.toContain(ARK_KEY);
+    expect(JSON.stringify(input)).not.toContain(APP_KEY);
   });
 
   test("an unknown sandbox image id fails closed BEFORE guard/sandbox (structured, non-secret, stage=pipeline)", async () => {
@@ -1398,7 +1393,7 @@ describe("sandbox image resolution at review execution", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.stage).toBe("pipeline");
     expect(rows[0]!.error).toContain('unknown sandbox image id "retired-image"');
-    expect(rows[0]!.error).not.toContain(ARK_KEY);
+    expect(rows[0]!.error).not.toContain(APP_KEY);
   });
 
   test("the image id is re-read per message: a fixed id lets the next review run (unknown ids never start a sandbox)", async () => {

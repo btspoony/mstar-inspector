@@ -244,7 +244,8 @@ describe("GET /dashboard/default/api/apps/:appId/settings", () => {
     expect(body.provider_catalog).toBeUndefined();
     expect(body.model_limits_snapshot).toBeUndefined();
     expect(body.provider_catalog_version).toMatch(/^[0-9a-f]{64}$/);
-    expect(body.provider_eligibility["azure-openai"]).toBe("builtin");
+    expect(body.provider_eligibility["opencode"]).toBe("builtin");
+    expect(body.provider_eligibility["azure"]).toBe("template");
     expect(body.provider_eligibility["workers-ai"]).toBe("template");
     expect(Object.values(body.provider_eligibility)).not.toContain("unavailable");
     expect(body.app.sandbox_image_id).toBe("omp");

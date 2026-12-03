@@ -650,9 +650,7 @@ function assertAppConfigComplete(
       if (!availableProviders.has(provider)) {
         const where = role === null ? "" : `role override \`${role}\` `;
         throw new Error(
-          provider === "ark-plan"
-            ? `per-App config incomplete: app ${appId}: ${where}the ark-plan provider was removed — point the chain at a provider the runtime serves (a built-in catalog provider with its key configured, or your own declaration)`
-            : `per-App config incomplete: app ${appId}: ${where}provider ${provider} has no configured key`,
+          `per-App config incomplete: app ${appId}: ${where}provider ${provider} has no configured key`,
         );
       }
     }
