@@ -42,8 +42,10 @@ the addressed PR's identity from `payload_json`. Nothing about an observation's
 class, an error's text or a filename is read: a row is pending because its rows
 say so.
 
-The predicate is one exported string, so the surface and the lane that settles
-the row cannot disagree about what "pending unknown" means.
+The predicate backs both capacity guards and the projection, so their meaning of
+"pending unknown" moves together. The lost-reply lane still spells the same
+shape in its own statements (`listLostReplyLaunchSettlements`,
+`LAUNCH_STILL_LIVE_SQL`); a change here must be mirrored there.
 
 ### Scope is bound to the payload's original target
 
@@ -139,12 +141,13 @@ never paged away by the failures pager.
   capacity is stated as its own fact and a degraded window is labelled an
   estimate. Naming a settlement instant, or a "next sweep" that settles the row,
   would claim more than the selection proves.
-- **One predicate, one meaning.** `pendingUnknownPredicate(alias)`
-  (`src/store/inflight-store.ts`) is the only spelling of "launched with no
-  outcome"; `PAID_STATE_UNKNOWN` is it bound to `r`, `ACQUIRE_SQL`'s conflict
-  guard binds it to `review_inflight`, and `pendingUnknownSettlementsSql` binds
-  it to `h`. A change to it is a change to what "pending unknown" means for both
-  the surface and the lost-reply lane.
+- **One predicate for capacity and projection.** `pendingUnknownPredicate(alias)`
+  (`src/store/inflight-store.ts`) unifies "launched with no outcome" for
+  `PAID_STATE_UNKNOWN` bound to `r`, `ACQUIRE_SQL`'s conflict guard bound to
+  `review_inflight`, and `pendingUnknownSettlementsSql` bound to `h`. The
+  lost-reply lane keeps its own literal copies of the same shape
+  (`listLostReplyLaunchSettlements`, `LAUNCH_STILL_LIVE_SQL`); any change to the
+  helper must be mirrored there.
 - **Residual R-1.** The PR head's `reviewing` badge still reads `live` while a
   pending unknown settlement holds the slot, because an inflight row exists. The
   pending block is what explains the hold; the badge itself stays as-is.
