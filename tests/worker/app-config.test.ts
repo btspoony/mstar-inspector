@@ -2094,6 +2094,40 @@ describe("app-config store (createAppConfigStore) — custom providers", () => {
     expect(rawCount(db, "bot_custom_providers")).toBe(0);
   });
 
+  test("a declaration can save its own chain and then update/key-rotate without self-locking", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    const decl = { ...CUSTOM, provider_id: "gemini" };
+    await store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY);
+    // The declaration's own chain must not block a later UPDATE.
+    await store.setModelChain(authority(app.id), app.id, "gemini/m1");
+    await store.upsertCustomProvider(authority(app.id), app.id, { ...decl, model_ids: ["m2"] }, sk("rotated-gemini"));
+    expect((await store.listCustomProviders(app.id))[0]!.model_ids).toEqual(["m2"]);
+    // A stored legacy key for the same canonical provider blocks every write.
+    await store.addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    await expect(store.upsertCustomProvider(authority(app.id), app.id, decl, sk("again-gemini"))).rejects.toThrow(
+      LegacyProviderIdInUseError,
+    );
+  });
+
+  test("creating a declaration is refused while a chain already references its canonical provider", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    await store.setModelChain(authority(app.id), app.id, "gemini/m1");
+    await expect(
+      store.upsertCustomProvider(authority(app.id), app.id, { ...CUSTOM, provider_id: "gemini" }, PLAIN_CUSTOM_KEY),
+    ).rejects.toThrow(LegacyProviderIdInUseError);
+  });
+
+  test("a canonical runtime collision blocks the upstream id too (custom google vs stored legacy gemini)", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    await store.addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    await expect(
+      store.upsertCustomProvider(authority(app.id), app.id, { ...CUSTOM, provider_id: "google" }, PLAIN_CUSTOM_KEY),
+    ).rejects.toThrow(/stored legacy provider "gemini"/);
+  });
+
   test("store backstop: at MAX_CUSTOM_PROVIDER_COUNT a NEW id throws; updating an existing id and another App are unaffected", async () => {
     const { db, app } = await seededWorld();
     const store = configStore(db);
@@ -3345,6 +3379,30 @@ describe("POST /dashboard/default/apps/:appId/settings — custom providers (op=
       .get(app.id) as { key_enc: string };
     expect(row.key_enc).toMatch(/^v1\.primary\./);
     expect(row.key_enc).not.toContain(sk("custom-ark-9988"));
+  });
+
+  test("manual add refuses a declaration whose canonical provider still has a stored legacy key", async () => {
+    const { db, app } = await seededWorld();
+    await configStore(db).addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    let calls = 0;
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    try {
+      const res = await postForm(SETTINGS, await mallory(), makeEnv(db), {
+        ...CUSTOM_FORM,
+        provider_id: "google",
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({
+        key: "settings.error.providerIdLegacyInUse",
+        params: { provider: "google", legacy: "gemini" },
+      });
+      expect(calls).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   test("the typesafe protocol is declarable and round-trips as a stored declaration", async () => {

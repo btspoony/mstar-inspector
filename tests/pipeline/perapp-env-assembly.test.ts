@@ -808,6 +808,36 @@ describe("builtin runtime identity at the runner boundary", () => {
     expect(runnerInputs()[0]!.modelOverrides).toEqual({ "code-reviewer": "gemini/m1:high" });
   });
 
+  test("a custom upstream-id declaration collides with a stored legacy product-id key (google vs gemini)", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    const authority = { botId: appX.id, workspaceId: "default", role: "owner" as const };
+    await store.upsertCustomProvider(
+      authority,
+      appX.id,
+      {
+        provider_id: "google",
+        base_url: "https://google.example.com/v1",
+        api: "openai-completions",
+        model_ids: ["m1"],
+      },
+      sk("custom-google"),
+    );
+    await store.addProviderKey(authority, appX.id, "gemini", sk("legacy-gemini"));
+    await store.setModelChain(authority, appX.id, "google/m1");
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await expect(
+      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
+    ).rejects.toThrow(/custom provider "google" collides with this App's stored legacy provider "gemini"/);
+    expect(sandboxCalls).toHaveLength(0);
+    expect(runnerInputs()).toHaveLength(0);
+    expect(runnerPools()).toHaveLength(0);
+    expect(appCalls).toHaveLength(0);
+  });
+
   test("a custom declaration and a stored legacy key for the same retired id collide at the read boundary", async () => {
     reset();
     const db = createMigratedTestD1();
@@ -837,7 +867,7 @@ describe("builtin runtime identity at the runner boundary", () => {
     await expect(
       consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
     ).rejects.toThrow(
-      /custom provider "gemini" collides with this App's stored legacy key pool — remove the stored legacy key or rename this declaration before reviews can run/,
+      /custom provider "gemini" collides with this App's stored legacy provider "gemini" — remove the stored legacy key or rename this declaration before reviews can run/,
     );
     expect(sandboxCalls).toHaveLength(0);
     expect(runnerInputs()).toHaveLength(0);

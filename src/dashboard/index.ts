@@ -178,7 +178,7 @@ import {
   LegacyProviderIdInUseError,
   BotArchivedError,
   createAppConfigStore,
-  legacyProviderIdInUse,
+  findLegacyProviderCollision,
   parseModelChain,
   type AppConfigBatchFace,
   type AppConfigStore,
@@ -188,7 +188,6 @@ import {
   type CustomProviderModelsMeta,
 } from "./app-config-store";
 import {
-  LEGACY_BUILTIN_RUNTIME_IDS,
   LEGACY_PROVIDER_IDS,
   PROVIDER_RUNTIME_IDS,
 } from "../contracts/provider-catalog.generated";
@@ -4576,15 +4575,19 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (Object.values(PROVIDER_RUNTIME_IDS).includes(providerId)) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
     }
-    if (
-      Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId) &&
-      (await legacyProviderIdInUse(gate.db, gate.app.id, providerId))
-    ) {
+    const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
+    const legacyCollision = await findLegacyProviderCollision(
+      gate.db,
+      gate.app.id,
+      providerId,
+      declaredCustomProviders.some((provider) => provider.provider_id === providerId) ? "update" : "create",
+    );
+    if (legacyCollision !== null) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
         provider: providerId,
+        legacy: legacyCollision,
       });
     }
-    const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
     if (
       !declaredCustomProviders.some((p) => p.provider_id === providerId) &&
       declaredCustomProviders.length >= MAX_CUSTOM_PROVIDER_COUNT
@@ -4670,6 +4673,7 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       if (err instanceof LegacyProviderIdInUseError) {
         return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
           provider: err.providerId,
+          legacy: err.legacyProviderId,
         });
       }
       if (err instanceof InvalidCustomProviderError) {
@@ -4743,6 +4747,20 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (template === undefined || template.tier !== "template") {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateUnknown);
     }
+    const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
+    const storedDeclaration = declaredCustomProviders.find((p) => p.provider_id === templateId);
+    const legacyCollision = await findLegacyProviderCollision(
+      gate.db,
+      gate.app.id,
+      templateId,
+      storedDeclaration === undefined ? "create" : "update",
+    );
+    if (legacyCollision !== null) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: templateId,
+        legacy: legacyCollision,
+      });
+    }
     if (template.catalogOnly === true) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateApiUnsupported, {
         api: String(template.api ?? ""),
@@ -4813,8 +4831,6 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (isCommandConfigKey(plainKey)) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.apiKeyCommandPrefix);
     }
-    const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
-    const storedDeclaration = declaredCustomProviders.find((p) => p.provider_id === templateId);
     if (
       storedDeclaration === undefined &&
       declaredCustomProviders.length >= MAX_CUSTOM_PROVIDER_COUNT
@@ -4825,14 +4841,6 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     }
     const declApi = storedDeclaration?.api ?? (protocol.api as (typeof CUSTOM_PROVIDER_API_IDS)[number]);
     const declModelIds = storedDeclaration?.model_ids ?? modelIds;
-    if (
-      Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, templateId) &&
-      (await legacyProviderIdInUse(gate.db, gate.app.id, templateId))
-    ) {
-      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
-        provider: templateId,
-      });
-    }
     try {
       const verified = await verifyProviderKey(
         { fetch: verifyFetch },
@@ -4863,6 +4871,7 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       if (err instanceof LegacyProviderIdInUseError) {
         return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
           provider: err.providerId,
+          legacy: err.legacyProviderId,
         });
       }
       if (err instanceof InvalidCustomProviderError) {

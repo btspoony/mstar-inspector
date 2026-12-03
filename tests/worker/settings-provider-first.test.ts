@@ -832,6 +832,33 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
     expect(declared).toEqual([expect.objectContaining({ provider_id: "zai" })]);
   });
 
+  test("a template under the upstream id is refused when its legacy product id still has a stored key (google vs gemini)", async () => {
+    const { db, app } = await seededWorld();
+    await createAppConfigStore(db, TEST_KEY).addProviderKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "gemini",
+      sk("legacy-gemini"),
+    );
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "google",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      key: "settings.error.providerIdLegacyInUse",
+      params: { provider: "google", legacy: "gemini" },
+    });
+    expect(calls).toBe(0);
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
   test("a retired product id backed by a stored legacy key is refused before any outbound verify", async () => {
     const { db, app } = await seededWorld();
     await createAppConfigStore(db, TEST_KEY).addProviderKey(
