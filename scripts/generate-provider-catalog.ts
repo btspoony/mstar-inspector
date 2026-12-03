@@ -176,10 +176,10 @@ const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Object.free
   kilo: "kilo",
   mistral: "mistral",
   zai: "zai",
-  "umans-ai-coding-plan": "umans",
+  umans: "umans",
   minimax: "minimax",
-  "cloudflare-ai-gateway": "cloudflare-ai-gateway",
-  "wafer.ai": "wafer-serverless",
+  "ai-gateway": "cloudflare-ai-gateway",
+  "wafer-serverless": "wafer-serverless",
 });
 
 const TEMPLATES: Record<string, { label: string; baseUrl: string; api: string; models: string[]; doc: string }> = {

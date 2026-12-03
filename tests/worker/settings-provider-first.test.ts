@@ -12,9 +12,11 @@ import { THINKING_LEVELS, composeModelOptions, findFailingSelector, selectorBase
 import { THINKING_LEVELS as RUNNER_THINKING_LEVELS } from "../../packages/runner/src/token-usage";
 import { PROVIDER_IDS } from "../../src/dashboard/app-config-store";
 import {
+  LEGACY_BUILTIN_RUNTIME_IDS,
   LEGACY_PROVIDER_IDS,
   PROVIDER_CATALOG,
   PROVIDER_IDS_COMMON,
+  PROVIDER_RUNTIME_IDS,
 } from "../../src/contracts/provider-catalog.generated";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import { hasUsageProbe } from "../../src/dashboard/provider-usage";
@@ -317,7 +319,7 @@ describe("POST /dashboard/api/apps/:appId/keys/verify", () => {
     expect(keys).toEqual([expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) })]);
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      expect.objectContaining({ provider: "opencode-zen", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
+      expect.objectContaining({ provider: "opencode", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
     ]);
   });
 
@@ -405,12 +407,15 @@ describe("GET /dashboard/api/apps/:appId/models", () => {
     const body = (await res.json()) as { groups: Array<{ provider: string; source: string; selectors: string[] }> };
     expect(body.groups).toEqual([
       { provider: "ark", source: "verified", selectors: ["ark/doubao-seed-2-1-pro"] },
-      { provider: "github-copilot", source: "probe", selectors: [] },
-      { provider: "opencode-zen", source: "verified", selectors: ["opencode-zen/claude-sonnet-4-6"] },
+      { provider: "copilot", source: "probe", selectors: [] },
+      { provider: "opencode", source: "verified", selectors: ["opencode/claude-sonnet-4-6"] },
       { provider: "my-custom", source: "custom", selectors: ["my-custom/local-7b"] },
     ]);
     expect(JSON.stringify(body)).not.toContain(PLAIN_KEY);
     expect(JSON.stringify(body)).not.toContain(sk("custom"));
+    // The dropdown offers the stored product prefix the chain is saved under,
+    // never the internal omp runtime id.
+    expect(JSON.stringify(body)).not.toContain("opencode-zen/");
     expect(res.headers.get("cache-control")).toBe("private, no-store");
   });
 
@@ -666,7 +671,7 @@ describe("POST /dashboard/apps/:appId/settings — pinned add-key / add-custom-p
     expect(keys).toEqual([expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) })]);
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      expect.objectContaining({ provider: "opencode-zen", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
+      expect.objectContaining({ provider: "opencode", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
     ]);
   });
 
@@ -982,6 +987,12 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
   const mergedTemplate = (() => {
     for (const [id, entry] of Object.entries(PROVIDER_CATALOG)) {
       if (entry.tier !== "template" || entry.protocols === undefined || entry.protocols.length < 2) continue;
+      // Only a declarable row: catalog-only rows and retired builtin ids are
+      // refused by the declaration guard (their keys still resolve through
+      // the legacy runtime map).
+      if (entry.catalogOnly === true) continue;
+      if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, id)) continue;
+      if (Object.values(PROVIDER_RUNTIME_IDS).includes(id)) continue;
       const secondary = entry.protocols
         .slice(1)
         .find((option) => option.baseUrl !== null && !option.baseUrl.includes("{") && option.models.length > 0);

@@ -15276,10 +15276,10 @@ export const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Obje
   "kilo": "kilo",
   "mistral": "mistral",
   "zai": "zai",
-  "umans-ai-coding-plan": "umans",
+  "umans": "umans",
   "minimax": "minimax",
-  "cloudflare-ai-gateway": "cloudflare-ai-gateway",
-  "wafer.ai": "wafer-serverless"
+  "ai-gateway": "cloudflare-ai-gateway",
+  "wafer-serverless": "wafer-serverless"
 });
 
 /** The omp provider id a stored builtin/retired id resolves to. Checks the

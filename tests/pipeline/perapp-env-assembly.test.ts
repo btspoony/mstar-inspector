@@ -779,35 +779,50 @@ describe("builtin runtime identity at the runner boundary", () => {
     expect(runtimeModelChain("gemini/gemini-3-pro", new Set(["gemini"]))).toBe("gemini/gemini-3-pro");
   });
 
-  test("a custom provider named like a retired builtin keeps its own chain id and credential", async () => {
+  test("a custom declaration may not reuse a retired product id (store guard)", async () => {
     reset();
     const db = createMigratedTestD1();
     const appX = await seedApp(db, "app-x");
     const store = createAppConfigStore(db, TEST_KEY);
     const authority = { botId: appX.id, workspaceId: "default", role: "owner" as const };
-    await store.upsertCustomProvider(
-      authority,
-      appX.id,
-      {
-        provider_id: "gemini",
-        base_url: "https://gemini.example.com/v1",
-        api: "openai-completions",
-        model_ids: ["m1"],
-      },
-      sk("custom-gemini"),
-    );
-    await store.setModelChain(authority, appX.id, "gemini/m1");
-    await mapRole(db, appX.id, "code-reviewer", "gemini/m1:high");
-    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
-
-    await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
-
-    expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL).toBe("gemini/m1");
-    expect(runnerPools()[0]!.gemini).toEqual([sk("custom-gemini")]);
-    expect(runnerPools()[0]!.google).toBeUndefined();
-    expect(runnerInputs()[0]!.modelOverrides).toEqual({ "code-reviewer": "gemini/m1:high" });
+    await expect(
+      store.upsertCustomProvider(
+        authority,
+        appX.id,
+        {
+          provider_id: "gemini",
+          base_url: "https://gemini.example.com/v1",
+          api: "openai-completions",
+          model_ids: ["m1"],
+        },
+        sk("custom-gemini"),
+      ),
+    ).rejects.toThrow(/collides with a retired built-in provider id/);
+    expect(await store.listCustomProviders(appX.id)).toEqual([]);
   });
 
+  test("a historical declaration under a retired product id fails closed before any runner work", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    db.raw
+      .prepare(
+        `INSERT INTO bot_custom_providers (bot_id, provider_id, base_url, api, model_ids, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+      )
+      .run(appX.id, "gemini", "https://gemini.example.com/v1", "openai-completions", JSON.stringify(["m1"]));
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await expect(
+      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
+    ).rejects.toThrow(
+      /custom provider "gemini" collides with a built-in provider id — remove or rename this stored declaration before reviews can run/,
+    );
+    expect(sandboxCalls).toHaveLength(0);
+    expect(runnerInputs()).toHaveLength(0);
+    expect(runnerPools()).toHaveLength(0);
+    expect(appCalls).toHaveLength(0);
+  });
   test("a chain naming the removed cursor provider fails with the removal message and zero runner work", async () => {
     reset();
     const db = createMigratedTestD1();
@@ -845,6 +860,51 @@ describe("builtin runtime identity at the runner boundary", () => {
     expect(runnerPools()[0]!.google).toEqual([sk("legacy-gemini")]);
     const rows = db.raw.query("SELECT model FROM reviews").all() as Array<{ model: string | null }>;
     expect(rows).toEqual([{ model: "gemini/gemini-3-pro" }]);
+  });
+
+  test("stored umans / wafer-serverless / ai-gateway keys and chains resolve under their product ids", async () => {
+    for (const [stored, runtime] of [
+      ["umans", "umans"],
+      ["wafer-serverless", "wafer-serverless"],
+      ["ai-gateway", "cloudflare-ai-gateway"],
+    ] as const) {
+      reset();
+      const db = createMigratedTestD1();
+      const appX = await seedApp(db, "app-x");
+      const store = createAppConfigStore(db, TEST_KEY);
+      const authority = { botId: appX.id, workspaceId: "default", role: "owner" as const };
+      await store.addProviderKey(authority, appX.id, stored, sk(`legacy-${stored}`));
+      await store.setModelChain(authority, appX.id, `${stored}/m1`);
+      const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+      await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
+
+      expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL, stored).toBe(`${runtime}/m1`);
+      expect(runnerPools()[0]![runtime], stored).toEqual([sk(`legacy-${stored}`)]);
+      const rows = db.raw.query("SELECT model FROM reviews").all() as Array<{ model: string | null }>;
+      expect(rows, stored).toEqual([{ model: `${stored}/m1` }]);
+    }
+  });
+
+  test("a chain naming the retired ark-plan provider gives the same volcengine message and zero runner work", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    await store.setModelChain(
+      { botId: appX.id, workspaceId: "default", role: "owner" },
+      appX.id,
+      "ark-plan/deepseek-v4-flash",
+    );
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await expect(
+      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
+    ).rejects.toThrow(/the ark provider was retired — configure the `volcengine` catalog template/);
+    expect(sandboxCalls).toHaveLength(0);
+    expect(runnerInputs()).toHaveLength(0);
+    expect(runnerPools()).toHaveLength(0);
+    expect(appCalls).toHaveLength(0);
   });
 
   test("a stored ark key/chain fails with the actionable retirement message and zero runner work", async () => {
@@ -1431,7 +1491,7 @@ describe("custom provider credential transport + runner input threading (AL-23-1
     await expect(
       consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
     ).rejects.toThrow(
-      /custom provider "opencode-zen" collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run/,
+      /custom provider "opencode-zen" collides with a built-in provider id — remove or rename this stored declaration before reviews can run/,
     );
     expect(sandboxCalls).toHaveLength(0);
     expect(runnerInputs()).toHaveLength(0);

@@ -185,7 +185,11 @@ import {
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "./app-config-store";
-import { LEGACY_PROVIDER_IDS, PROVIDER_RUNTIME_IDS } from "../contracts/provider-catalog.generated";
+import {
+  LEGACY_BUILTIN_RUNTIME_IDS,
+  LEGACY_PROVIDER_IDS,
+  PROVIDER_RUNTIME_IDS,
+} from "../contracts/provider-catalog.generated";
 import { isFindingSeverity } from "../contracts/finding-severity";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../contracts/provider-models";
 import { isBotMultiplier, isRpCeiling } from "../contracts/rp-limits";
@@ -4567,6 +4571,9 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
     }
     if (Object.values(PROVIDER_RUNTIME_IDS).includes(providerId)) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
+    }
+    if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId)) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
     }
     const declaredCustomProviders = await store.listCustomProviders(gate.app.id);

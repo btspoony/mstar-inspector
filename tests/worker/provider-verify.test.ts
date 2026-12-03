@@ -24,6 +24,7 @@ import {
   type VerifyDeps,
 } from "../../src/dashboard/provider-verify";
 import type { DashboardD1 } from "../../src/dashboard/users";
+import { composeModelOptions } from "../../src/dashboard/model-membership";
 import ompApiKeyProviders from "../../scripts/provider-catalog/generated/omp-api-key-providers.json";
 import ompProviderVerify from "../../scripts/provider-catalog/generated/omp-provider-verify.json";
 import { sk } from "../helpers/fake-secrets";
@@ -830,7 +831,7 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
 
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      { provider: "opencode-zen", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
+      { provider: "opencode", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
     ]);
   });
 
@@ -850,7 +851,28 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     expect(cacheRow).toEqual([{ provider: "opencode", models_json: JSON.stringify(["deepseek-v4.1-flash"]) }]);
   });
 
-  test("evidence stored under a retired product id reads under its upstream id (gemini → google)", async () => {
+  test("a current-builtin pool reports its stored product id in the dropdown, not the runner runtime id", async () => {
+    const db = createMigratedTestD1();
+    const app = await seedApp(db, "product-id-app");
+    const store = configStore(db);
+    await store.saveVerifiedKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "opencode",
+      PLAIN_KEY,
+      ["deepseek-v4.1-flash"],
+    );
+    const cached = await store.getVerifiedModels(app.id);
+    expect(cached).toEqual([
+      { provider: "opencode", models: ["deepseek-v4.1-flash"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
+    ]);
+    expect(composeModelOptions(cached, [])).toEqual([
+      { provider: "opencode", source: "verified", selectors: ["opencode/deepseek-v4.1-flash"] },
+    ]);
+    expect(JSON.stringify(composeModelOptions(cached, []))).not.toContain("opencode-zen");
+  });
+
+  test("evidence stored under a retired product id keeps that stored id (gemini)", async () => {
     const db = createMigratedTestD1();
     const app = await seedApp(db, "legacy-evidence-app");
     const store = configStore(db);
@@ -862,7 +884,7 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
       ["gemini-3-pro"],
     );
     expect(await store.getVerifiedModels(app.id)).toEqual([
-      { provider: "google", models: ["gemini-3-pro"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
+      { provider: "gemini", models: ["gemini-3-pro"], fetched_at: expect.stringMatching(SQLITE_TS_RE) },
     ]);
   });
 
@@ -947,7 +969,7 @@ describe("store wiring — saveVerifiedKey + getVerifiedModels", () => {
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["gpt-5"]);
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "ark", PLAIN_KEY, ["doubao"]);
     const cached = await store.getVerifiedModels(app.id);
-    expect(cached.map((c) => c.provider)).toEqual(["ark", "mistral", "opencode-zen"]);
+    expect(cached.map((c) => c.provider)).toEqual(["ark", "mistral", "opencode"]);
   });
 
 

@@ -164,6 +164,7 @@ import { readBotWriteTarget, targetStateOf, type TargetState } from "./apps-stor
 import type { WorkspaceRole } from "./workspace-store";
 import { builtinProbeCanRejectKey, customProbeCanRejectKey } from "./provider-verify";
 import {
+  LEGACY_BUILTIN_RUNTIME_IDS,
   PROVIDER_CATALOG,
   PROVIDER_IDS_BUILTIN,
   PROVIDER_RUNTIME_IDS,
@@ -838,6 +839,11 @@ function assertCustomProvider(decl: AppCustomProvider, plainKey: string): void {
       `custom provider id ${JSON.stringify(decl.provider_id)} collides with a built-in provider's runtime id`,
     );
   }
+  if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, decl.provider_id)) {
+    throw new InvalidCustomProviderError(
+      `custom provider id ${JSON.stringify(decl.provider_id)} collides with a retired built-in provider id — its stored key rows still resolve through the legacy runtime map`,
+    );
+  }
   if (!isValidCustomProviderBaseUrl(decl.base_url)) {
     throw new InvalidCustomProviderError(
       `custom provider base URL must be a valid https URL with a host: ${JSON.stringify(decl.base_url)}`,
@@ -1497,25 +1503,29 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId)
         .all<AppProviderModelsRow>();
       const rows = await readKeyRows(PROVIDER_KEY_TABLE, appId);
-      const byProvider = new Map<string, Map<string, string[]>>();
+      // Group by the runtime id so evidence and key rows still intersect across
+      // a retired/new product-id pair, but REPORT the stored product id: the
+      // model dropdown must offer the id a chain is stored under (opencode,
+      // gemini, …), never the internal omp id.
+      const byRuntime = new Map<string, { perKey: Map<string, string[]>; storedProvider: string }>();
       for (const row of evidence.results) {
-        // Evidence stored under a retired product id groups with the omp
-        // provider id the runner now serves, so the model cache survives the
-        // builtin reduction without a row rewrite.
-        const provider = runtimeProviderId(row.provider);
-        const perKey = byProvider.get(provider) ?? new Map<string, string[]>();
-        perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
-        byProvider.set(provider, perKey);
+        const runtime = runtimeProviderId(row.provider);
+        const entry = byRuntime.get(runtime) ?? { perKey: new Map<string, string[]>(), storedProvider: row.provider };
+        entry.perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
+        byRuntime.set(runtime, entry);
+      }
+      const keyRowsByRuntime = new Map<string, AppProviderKeyRow[]>();
+      for (const row of rows) {
+        const runtime = runtimeProviderId(row.provider);
+        (keyRowsByRuntime.get(runtime) ?? keyRowsByRuntime.set(runtime, []).get(runtime)!).push(row);
       }
       const entries: VerifiedModels[] = [];
-      for (const [provider, perKey] of byProvider) {
-        const poolKeyIds = new Set(
-          rows.filter((row) => runtimeProviderId(row.provider) === provider).map((row) => row.key_id),
-        );
-        if (poolKeyIds.size === 0) continue;
+      for (const [runtime, entry] of byRuntime) {
+        const keyRows = keyRowsByRuntime.get(runtime) ?? [];
+        if (keyRows.length === 0) continue;
         let models: string[] | null = null;
-        for (const keyId of poolKeyIds) {
-          const report = perKey.get(keyId);
+        for (const keyRow of keyRows) {
+          const report = entry.perKey.get(keyRow.key_id);
           if (report === undefined) {
             models = null;
             break;
@@ -1523,9 +1533,10 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
           models = models === null ? report : models.filter((model) => report.includes(model));
         }
         const fetchedAt = evidence.results
-          .filter((row) => runtimeProviderId(row.provider) === provider)
+          .filter((row) => runtimeProviderId(row.provider) === runtime)
           .reduce((latest, row) => (row.fetched_at > latest ? row.fetched_at : latest), "");
-        entries.push({ provider, models: models ?? [], fetched_at: fetchedAt });
+        // The configured pool's own id is the selector prefix its chains use.
+        entries.push({ provider: keyRows[0]!.provider, models: models ?? [], fetched_at: fetchedAt });
       }
       return entries;
     },
@@ -1920,9 +1931,12 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         // the two credentials and the runner selector would silently resolve
         // to whichever definition wins. Fail closed here — before any
         // decryption — so the run never starts.
-        if (Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id)) {
+        if (
+          Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id) ||
+          Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, row.provider_id)
+        ) {
           throw new Error(
-            `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run`,
+            `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider id — remove or rename this stored declaration before reviews can run`,
           );
         }
         let entry = pools.get(row.provider_id);

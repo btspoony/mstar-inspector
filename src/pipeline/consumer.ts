@@ -658,7 +658,7 @@ function assertAppConfigComplete(
       if (!availableProviders.has(provider)) {
         const where = role === null ? "" : `role override \`${role}\` `;
         const retirement =
-          provider === "ark"
+          provider === "ark" || provider === "ark-plan"
             ? "the ark provider was retired — configure the `volcengine` catalog template (or your own declaration) and point the chain at it"
             : provider === "cursor"
               ? "the cursor provider was removed — remove it from the model chain"

@@ -114,28 +114,58 @@ describe("builtin runtime identity (product id → omp provider id)", () => {
     expect(Object.isFrozen(PROVIDER_RUNTIME_IDS)).toBe(true);
   });
 
-  test("retired product ids resolve to the upstream runtime id they name", () => {
+  test("retired PRODUCT ids (the stored key ids) resolve to the upstream runtime id they name", () => {
+    expect(Object.keys(LEGACY_BUILTIN_RUNTIME_IDS).sort()).toEqual(
+      [
+        "anthropic",
+        "openai",
+        "gemini",
+        "copilot",
+        "azure-openai",
+        "groq",
+        "cerebras",
+        "xai",
+        "openrouter",
+        "kilo",
+        "mistral",
+        "zai",
+        "umans",
+        "minimax",
+        "ai-gateway",
+        "wafer-serverless",
+      ].sort(),
+    );
     expect(LEGACY_BUILTIN_RUNTIME_IDS).toMatchObject({
       gemini: "google",
       copilot: "github-copilot",
       "azure-openai": "azure",
-      "umans-ai-coding-plan": "umans",
-      "wafer.ai": "wafer-serverless",
+      umans: "umans",
+      "wafer-serverless": "wafer-serverless",
+      "ai-gateway": "cloudflare-ai-gateway",
       anthropic: "anthropic",
     });
-    expect(LEGACY_BUILTIN_RUNTIME_IDS).not.toHaveProperty("ark");
-    expect(LEGACY_BUILTIN_RUNTIME_IDS).not.toHaveProperty("cursor");
+    // models.dev source keys are never stored provider ids; neither are
+    // runtime/catalog ids or Object.prototype names.
+    for (const sourceKey of ["umans-ai-coding-plan", "wafer.ai", "cloudflare-ai-gateway", "ark", "cursor"]) {
+      expect(Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, sourceKey), sourceKey).toBe(false);
+    }
+    for (const prototypeKey of ["constructor", "toString", "hasOwnProperty"]) {
+      expect(Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, prototypeKey), prototypeKey).toBe(false);
+      expect(runtimeProviderId(prototypeKey), prototypeKey).toBe(prototypeKey);
+    }
     for (const [legacyId, target] of Object.entries(LEGACY_BUILTIN_RUNTIME_IDS)) {
       expect(PROVIDER_CATALOG[target], legacyId).toBeDefined();
       expect(OMP_SNAPSHOT.ompProviderIds, legacyId).toContain(target);
+      expect(runtimeProviderId(legacyId)).toBe(target);
     }
     expect(() => assertLegacyRuntimeTargets(OMP_SNAPSHOT, PROVIDER_CATALOG)).not.toThrow();
     const retired = { ...OMP_SNAPSHOT, ompProviderIds: OMP_SNAPSHOT.ompProviderIds.filter((id) => id !== "google") };
     expect(() => assertLegacyRuntimeTargets(retired, PROVIDER_CATALOG)).toThrow(
       /legacy builtin "gemini" maps to omp provider "google"/,
     );
-    expect(runtimeProviderId("gemini")).toBe("google");
-    expect(runtimeProviderId("wafer.ai")).toBe("wafer-serverless");
+    expect(runtimeProviderId("umans")).toBe("umans");
+    expect(runtimeProviderId("wafer-serverless")).toBe("wafer-serverless");
+    expect(runtimeProviderId("ai-gateway")).toBe("cloudflare-ai-gateway");
     expect(runtimeProviderId("ark")).toBe("ark");
   });
 
