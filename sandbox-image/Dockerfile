@@ -213,10 +213,10 @@ RUN sh /opt/verify-cli-shim.sh
 RUN mkdir -p /opt/omp-agent
 ENV PI_CODING_AGENT_DIR=/opt/omp-agent
 
-# lockfile (omp SDK 18.22.2 = packages/runner/package.json). `--omit=optional` is NOT used:
+# lockfile (omp SDK pin = packages/runner/package.json and packages/runner/bun.lock). `--omit=optional` is NOT used:
 # pi-natives ships its platform binary as an optional dep, so omitting optionals
 # breaks the runner at load (T4 live smoke). The `rm -rf` below is a DEFENSIVE
-# guard, not something this lock currently materialises: the 18.22.2 frozen lock
+# guard, not something this lock currently materialises: that frozen lock
 # pulls none of those trees (@oh-my-pi/pi-mnemopi lists fastembed/onnxruntime as
 # optional peers only). It stays so a future SDK resolving them non-optionally
 # cannot silently bloat the image, and it would need revisiting then — the
