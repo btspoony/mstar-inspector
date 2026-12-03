@@ -106,9 +106,6 @@ type OmpSnapshot = {
     api: string;
     models: string[];
     sourceProviderId?: string;
-    /** A provider whose omp runtime protocol has no custom-declaration
-     *  equivalent: the row is catalog metadata only (never materializable). */
-    catalogOnly?: boolean;
   }[];
   ompProviderIds: string[];
   ownsSnapshotKeys?: string[];
@@ -309,7 +306,7 @@ export function buildCatalog(
         `builtin ${JSON.stringify(spec.id)} must name the installed omp provider id it resolves to — builtin metadata is derived from the omp snapshot, not hand-copied`,
       );
     }
-    const shipped = (recordsByProvider[spec.ompId] ?? []).filter((record) => record.catalogOnly !== true);
+    const shipped = recordsByProvider[spec.ompId] ?? [];
     if (shipped.length === 0) {
       throw new Error(
         `builtin ${JSON.stringify(spec.id)} maps to omp provider ${JSON.stringify(spec.ompId)}, whose vendored snapshot carries no materializable record — retire the builtin or re-point its spec`,
@@ -428,7 +425,7 @@ export function buildCatalog(
         if (!CUSTOM_PROVIDER_ID_PATTERN.test(record.id)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: "id grammar" } };
         }
-        if (record.catalogOnly !== true && !MATERIALIZABLE_APIS.includes(record.api)) {
+        if (!MATERIALIZABLE_APIS.includes(record.api)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: `protocol ${record.api}` } };
         }
         const placeholders = [...(record.baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
@@ -532,12 +529,6 @@ async function main(): Promise<void> {
   const builtinIdsLiteral = JSON.stringify(BUILTIN_ORDER.map((spec) => spec.id), null, 2);
   const runtimeIdsLiteral = JSON.stringify(RUNTIME_IDS, null, 2);
   const commonIdsLiteral = JSON.stringify(COMMON_PROVIDER_IDS, null, 2);
-  const catalogOnlyRows = Object.entries(catalog)
-    .filter(([, entry]) => {
-      const row = entry as { tier: string; api: string | null };
-      return row.tier === "template" && (typeof row.api !== "string" || !MATERIALIZABLE_APIS.includes(row.api));
-    })
-    .map(([id]) => id);
   const wrapList = (items: string[]): string => (items.length === 0 ? "(none)" : items.join(", "));
   const overrides = omp.source.overrides ?? [];
   const overrideLines =
@@ -565,9 +556,6 @@ ${overrides
  *   - rule (d) omp-owned mixed-protocol keys (${audit.ompOwnedKeys.length}): the union's single
  *     row for that provider owns the key (its protocols carry the union vocabulary), so the
  *     single models.dev row is not emitted: ${wrapList(audit.ompOwnedKeys)}
- *   - a template row whose omp runtime protocol has no custom-declaration
- *     equivalent is retained as catalog metadata only (never materializable):
- *     ${wrapList(catalogOnlyRows)}
  * omp provider union (omp ${omp.source.version}, vendored ${omp.source.extracted} — every omp
  * API-key provider id names its rule; ${omp.ompProviderIds.length} providers → ${audit.ompRowCount} template rows):
  *   - (a) already in the catalog (builtin or template) (${audit.ompAlreadyPresent.length}): ${wrapList(audit.ompAlreadyPresent)}
@@ -579,8 +567,7 @@ ${overrides
  *     non-{account_id} URL placeholder (${audit.ompNotMaterializable.length}):
  *     ${wrapList(audit.ompNotMaterializable)}
  *   - union rows are \`template\` tier with a null envName; prefill is the omp seed
- *     vocabulary verbatim (empty when omp ships none). A record the extractor marks
- *     catalog-only keeps its row even though its protocol is not declarable
+ *     vocabulary verbatim (empty when omp ships none)
  *   - a mixed-protocol omp provider ships ONE row under its provider id, whose
  *     \`protocols\` array carries every materializable protocol (the base record
  *     first) with its own api, base URL and vocabulary — an add-provider choice,

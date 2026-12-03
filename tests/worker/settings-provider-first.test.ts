@@ -1892,7 +1892,6 @@ describe("GET settings provider_catalog usage_probe (per-key usage action)", () 
     "synthetic",
     "umans",
     "hyper",
-    "cursor",
   ];
 
   type StampRow = { id: string; tier: string; usage_probe: boolean };

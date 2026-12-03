@@ -35,7 +35,6 @@ const OMP_SNAPSHOT = JSON.parse(
     baseUrl: string | null;
     models: string[];
     sourceProviderId?: string;
-    catalogOnly?: boolean;
   }[];
   ompProviderIds: string[];
   excluded: {
@@ -138,7 +137,6 @@ describe("shared provider mapping", () => {
       umans: "umans",
       minimax: "minimax",
       opencode: "opencode",
-      cursor: "cursor",
       "ai-gateway": "cloudflare-ai-gateway",
       "wafer-serverless": "wafer-serverless",
       ark: "volcengine",
@@ -149,7 +147,9 @@ describe("shared provider mapping", () => {
       expect(entry!.tier, oldId).toBe(catalogId === "opencode" ? "builtin" : "template");
       if (catalogId !== "opencode") expect(providerEnvName(oldId), oldId).toBeUndefined();
     }
-    expect(PROVIDER_CATALOG["cursor"]!.api).toBe("cursor-agent");
+    // cursor's runtime protocol (cursor-agent) has no declaration equivalent:
+    // with no production data it is removed rather than shipped unusable.
+    expect(Object.hasOwn(PROVIDER_CATALOG, "cursor")).toBe(false);
   });
 });
 describe("provider catalog tiers (spec §5; breadth)", () => {
@@ -324,8 +324,7 @@ describe("provider catalog provenance + determinism (post-breadth re-target)", (
     expect(source).toMatch(/rule \(b\) deduped into a hand-curated template \(1\)/);
     expect(source).toContain("cloudflare-workers-ai → workers-ai");
     expect(source).toMatch(/rule \(c\) skipped, failing CUSTOM_PROVIDER_ID_PATTERN \(1 additional/);
-    expect(source).toContain("opencode-zen → opencode");
-    expect(source).toMatch(/catalog metadata only \(never materializable\):\s*\*\s+cursor/);
+    expect(source).toContain("opencode-zen → opencode".replace("→", "\u2192"));
   });
 
   test("the pipeline face is the hand-written re-export (contract only), not generated output", () => {
@@ -421,9 +420,7 @@ describe("omp provider union (third generator input)", () => {
       expect(entry!.envName, providerId).toBeNull();
       expect(CUSTOM_PROVIDER_ID_PATTERN.test(providerId), providerId).toBe(true);
       const defaultRecord = records.find((record) => record.id === providerId) ?? records[0]!;
-      if (defaultRecord.catalogOnly !== true) {
-        expect([...CUSTOM_PROVIDER_API_IDS] as string[], providerId).toContain(defaultRecord.api);
-      }
+      expect([...CUSTOM_PROVIDER_API_IDS] as string[], providerId).toContain(defaultRecord.api);
       expect(entry!.api, providerId).toBe(defaultRecord.api);
       expect(entry!.baseUrl, providerId).toBe(defaultRecord.baseUrl);
       expect(entry!.label, providerId).toBe(defaultRecord.label);
@@ -592,7 +589,6 @@ describe("per-model size table (provider-model-limits.generated)", () => {
 
   test("every catalog provider id resolves in the table or is named in the explicit skip list", () => {
     const SKIPPED_PROVIDERS = new Set([
-      "cursor",
       ...UNION_TEMPLATE_IDS.filter((id) => !Object.hasOwn(SNAPSHOT, id)),
     ]);
     const missing = Object.keys(PROVIDER_CATALOG)

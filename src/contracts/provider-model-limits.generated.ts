@@ -9,12 +9,12 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 325 of 335 catalog providers, 9493 model entries. The omitted
- * 10 providers carry no models.dev model row at all (their
+ * Coverage: 325 of 334 catalog providers, 9493 model entries. The omitted
+ * 9 providers carry no models.dev model row at all (their
  * vocabulary comes from the vendored omp provider snapshot, or the row is
  * local-only metadata), so the table states no number for them instead of
  * inventing one:
- *   cursor, umans, qwen-portal, firepass, helmcode, qianfan, wafer-serverless, coreweave, yolo-auto, typesafe
+ *   umans, qwen-portal, firepass, helmcode, qianfan, wafer-serverless, coreweave, yolo-auto, typesafe
  *
  * Static data, zero imports, zero network: the Worker, the dashboard and the
  * sandbox image only ever import this module.
