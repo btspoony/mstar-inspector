@@ -814,6 +814,28 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
     expect(declared[0]!.model_ids.length).toBeGreaterThan(0);
   });
 
+  test("a catalog-only row is discoverable but cannot be materialized (native protocol not declarable)", async () => {
+    const { db, app } = await seededWorld();
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "google",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    const body = await res.text();
+    expect(body).toContain("google-generative-ai");
+    expect(body).toContain("not a supported API protocol");
+    expect(body).not.toContain(PLAIN_KEY);
+    expect(calls).toBe(0);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_custom_providers").get() as { n: number }).toEqual({ n: 0 });
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
   test("401 from the provider → 400, zero rows stored, key never echoed", async () => {
     const { db } = await seededWorld();
     fetchSpy = mockStatus(401, { error: { message: "nope" } });
@@ -1865,6 +1887,21 @@ describe("GET settings provider_catalog display_group (AD-547)", () => {
         eligibility: "template",
         display_group: "catalog",
       });
+    }
+  });
+
+  test("catalog-only rows are stamped non-materializable; declarable templates are not", async () => {
+    const { db } = await seededWorld();
+    const res = await getJson(`/dashboard/default/api/review-bots/${BOT_ID}/settings`, "mallory", makeEnv(db));
+    const body = (await readSettingsWithCatalog(res, makeEnv(db))) as {
+      provider_catalog: Array<{ id: string; catalog_only?: boolean; verifiable: boolean }>;
+    };
+    const byId = (id: string) => body.provider_catalog.find((row) => row.id === id);
+    for (const id of ["google", "azure", "openrouter", "cloudflare-ai-gateway"]) {
+      expect(byId(id)).toMatchObject({ catalog_only: true, verifiable: false });
+    }
+    for (const id of ["workers-ai", "anthropic", "github-copilot"]) {
+      expect(byId(id)).toMatchObject({ catalog_only: false, verifiable: true });
     }
   });
 

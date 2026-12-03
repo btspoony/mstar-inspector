@@ -1317,6 +1317,65 @@ describe("custom provider credential transport + runner input threading (AL-23-1
     expect(runnerPools()[1]!["my-provider"]).toEqual([sk("custom-fixture-BBB")]);
   });
 
+  test("a historical custom declaration under a builtin runtime id fails closed before any runner work", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    db.raw
+      .prepare(
+        `INSERT INTO bot_custom_providers (bot_id, provider_id, base_url, api, model_ids, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+      )
+      .run(appX.id, "opencode-zen", "https://zen.example.com/v1", "openai-completions", JSON.stringify(["m1"]));
+    const enc = await createSecretbox(TEST_KEY).encryptSecret(
+      sk("historical-zen-key"),
+      `app_custom_provider_keys.key_enc:${appX.id}:opencode-zen:deadbeefdeadbeef`,
+    );
+    db.raw
+      .prepare(
+        `INSERT INTO bot_custom_provider_keys (bot_id, provider, key_id, key_enc, created_at)
+         VALUES (?, ?, 'deadbeefdeadbeef', ?, datetime('now'))`,
+      )
+      .run(appX.id, "opencode-zen", enc);
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await expect(
+      consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId }))),
+    ).rejects.toThrow(
+      /custom provider "opencode-zen" collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run/,
+    );
+    expect(sandboxCalls).toHaveLength(0);
+    expect(runnerInputs()).toHaveLength(0);
+    expect(runnerPools()).toHaveLength(0);
+    expect(appCalls).toHaveLength(0);
+  });
+
+  test("a custom provider id named `constructor` transports its key (own-key-only pool dictionary)", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    const store = createAppConfigStore(db, TEST_KEY);
+    await store.upsertCustomProvider(
+      { botId: appX.id, workspaceId: "default", role: "owner" },
+      appX.id,
+      {
+        provider_id: "constructor",
+        base_url: "https://constructor.example.com/v1",
+        api: "openai-completions",
+        model_ids: ["m1"],
+      },
+      sk("constructor-pool-key"),
+    );
+    await store.setModelChain({ botId: appX.id, workspaceId: "default", role: "owner" }, appX.id, "constructor/m1");
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
+
+    expect(runnerPools()[0]!["constructor"]).toEqual([sk("constructor-pool-key")]);
+    expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL).toBe("constructor/m1");
+    expect(appCalls).toEqual(["token", "plan", "post"]);
+  });
+
   test("an undecryptable custom-provider row fails closed with the per-App wrapper, zero side effects", async () => {
     reset();
     const db = createMigratedTestD1();

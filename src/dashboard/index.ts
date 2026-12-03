@@ -4723,6 +4723,11 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (template === undefined || template.tier !== "template") {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateUnknown);
     }
+    if (template.catalogOnly === true) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateApiUnsupported, {
+        api: String(template.api ?? ""),
+      });
+    }
     const requestedApi = typeof form.api === "string" ? form.api.trim() : "";
     const protocolOptions = template.protocols ?? [
       { api: template.api, baseUrl: template.baseUrl, models: template.models },

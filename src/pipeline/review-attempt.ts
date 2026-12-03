@@ -1564,7 +1564,10 @@ function buildRunnerCredentials(
   customProviders?: readonly CustomProviderConsumerConfig[],
 ): { payload: string | undefined; keyValues: string[] } {
   const emit = log !== undefined && fields !== undefined;
-  const pools: CredentialPools = {};
+  // Own-key-only dictionary: a declarable custom id may be `constructor`, and a
+  // plain object would resolve that to Object.prototype.constructor instead of
+  // this App's pool. (F-002)
+  const pools: CredentialPools = Object.create(null) as CredentialPools;
   const keyValues: string[] = [];
   let appKeys = 0;
   const addPool = (provider: string, rawKeys: readonly string[], source: "app" | "custom"): number => {

@@ -106,6 +106,8 @@ type OmpSnapshot = {
     api: string;
     models: string[];
     sourceProviderId?: string;
+    /** Discoverable metadata only (native protocol not declarable). */
+    catalogOnly?: boolean;
   }[];
   ompProviderIds: string[];
   ownsSnapshotKeys?: string[];
@@ -191,6 +193,7 @@ type BreadthAudit = {
   ompNotMaterializable: string[];
   ompRowCount: number;
   ompOwnedKeys: string[];
+  catalogOnlyRows: string[];
 };
 
 const MATERIALIZABLE_APIS: readonly string[] = [
@@ -330,9 +333,13 @@ export function buildCatalog(
       sources[catalogId] = snapshotKey;
     }
   }
-  const builtinSourceKeys = new Set(
-    BUILTIN_ORDER.filter((spec) => spec.sourceKey !== undefined).map((spec) => spec.sourceKey!),
-  );
+  // A runtime id is reserved exactly like a builtin source key: a future
+  // models.dev row or union record under it must never become a template row
+  // that the save path would refuse. (F-004)
+  const builtinSourceKeys = new Set([
+    ...BUILTIN_ORDER.filter((spec) => spec.sourceKey !== undefined).map((spec) => spec.sourceKey!),
+    ...Object.values(RUNTIME_IDS),
+  ]);
   const audit: BreadthAudit = {
     excludedSourceKeys: [],
     dedupedKeys: [],
@@ -344,6 +351,7 @@ export function buildCatalog(
     ompNotMaterializable: [],
     ompRowCount: 0,
     ompOwnedKeys: [],
+    catalogOnlyRows: [],
   };
   for (const [key, source] of Object.entries(snapshot)) {
     if (builtinSourceKeys.has(key)) {
@@ -384,6 +392,7 @@ export function buildCatalog(
     const catalogBeforeUnion: Record<string, true> = {};
     for (const id of Object.keys(catalog)) catalogBeforeUnion[id] = true;
     for (const key of builtinSourceKeys) catalogBeforeUnion[key] = true;
+    for (const key of Object.values(RUNTIME_IDS)) catalogBeforeUnion[key] = true;
     for (const key of Object.keys(TEMPLATE_DEDUPE_SNAPSHOT_KEYS)) catalogBeforeUnion[key] = true;
     const runtimeIdToProduct: Record<string, string> = Object.fromEntries(
       Object.entries(RUNTIME_IDS).map(([productId, runtimeId]) => [runtimeId, productId]),
@@ -425,7 +434,7 @@ export function buildCatalog(
         if (!CUSTOM_PROVIDER_ID_PATTERN.test(record.id)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: "id grammar" } };
         }
-        if (!MATERIALIZABLE_APIS.includes(record.api)) {
+        if (record.catalogOnly !== true && !MATERIALIZABLE_APIS.includes(record.api)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: `protocol ${record.api}` } };
         }
         const placeholders = [...(record.baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
@@ -458,12 +467,38 @@ export function buildCatalog(
         for (const record of shipped) audit.ompAlreadyPresent.push(record.id);
         continue;
       }
-      catalog[providerId] = ompRow(shipped, providerId);
+      const catalogOnly = shipped.every((record) => record.catalogOnly === true);
+      if (catalogOnly) {
+        const defaultRecord = shipped.find((record) => record.id === providerId) ?? shipped[0]!;
+        catalog[providerId] = {
+          label: defaultRecord.label,
+          tier: "template",
+          envName: null,
+          baseUrl: defaultRecord.baseUrl,
+          api: defaultRecord.api,
+          models: defaultRecord.models,
+          doc: null,
+          catalogOnly: true,
+        };
+        audit.catalogOnlyRows.push(providerId);
+      } else {
+        catalog[providerId] = ompRow(shipped, providerId);
+      }
       audit.ompRowCount += 1;
       for (const record of shipped) {
         if (record.id !== providerId) legacy[record.id] = providerId;
       }
-      if (Object.hasOwn(snapshot, providerId)) sources[providerId] = providerId;
+      // A catalog-only row states no declarable protocol, so it draws no
+      // per-model size row (the operator's own declaration supplies one). An
+      // omp-owned row registers the models.dev key only when its own
+      // vocabulary overlaps that key's limits — the two sources may use
+      // different id dialects, and an unsized row is honest where a partial
+      // donor would misattribute numbers.
+      const donor = snapshot[providerId]?.limits;
+      const rowModels = shipped.flatMap((record) => record.models);
+      if (!catalogOnly && donor !== undefined && rowModels.some((modelId) => donor[modelId] !== undefined)) {
+        sources[providerId] = providerId;
+      }
     }
   }
   const legacySorted: Record<string, string> = {};
@@ -547,8 +582,8 @@ ${overrides
 
   const auditComment = ` * Breadth enumeration (deterministic, auditable — every excluded snapshot
  * key names its rule; ${Object.keys(snapshot).length} snapshot keys → ${audit.breadthCount} breadth template entries):
- *   - rule (a) excluded as a builtin sourceKey (${audit.excludedSourceKeys.length} — no duplicate
- *     vendor rows beside the builtin tier): ${wrapList(audit.excludedSourceKeys)}
+ *   - rule (a) excluded as a builtin sourceKey or runtime id (${audit.excludedSourceKeys.length} —
+ *     no duplicate vendor rows beside the builtin tier): ${wrapList(audit.excludedSourceKeys)}
  *   - rule (b) deduped into a hand-curated template (${audit.dedupedKeys.length}):
  *     ${audit.dedupedKeys.map((key) => `${key} → ${TEMPLATE_DEDUPE_SNAPSHOT_KEYS[key]}`).join(", ") || "(none)"} (the curated entry is preserved verbatim)
  *   - rule (c) skipped, failing CUSTOM_PROVIDER_ID_PATTERN (${audit.idPatternFails.length} additional
@@ -556,6 +591,9 @@ ${overrides
  *   - rule (d) omp-owned mixed-protocol keys (${audit.ompOwnedKeys.length}): the union's single
  *     row for that provider owns the key (its protocols carry the union vocabulary), so the
  *     single models.dev row is not emitted: ${wrapList(audit.ompOwnedKeys)}
+ *   - catalog-only omp rows (${audit.catalogOnlyRows.length}) — the vendor's native protocols are
+ *     outside the custom-declaration set, so the row is discoverable but never materializable:
+ *     ${wrapList(audit.catalogOnlyRows)}
  * omp provider union (omp ${omp.source.version}, vendored ${omp.source.extracted} — every omp
  * API-key provider id names its rule; ${omp.ompProviderIds.length} providers → ${audit.ompRowCount} template rows):
  *   - (a) already in the catalog (builtin or template) (${audit.ompAlreadyPresent.length}): ${wrapList(audit.ompAlreadyPresent)}
@@ -642,6 +680,9 @@ export type ProviderCatalogEntry = {
   models: readonly string[];
   doc: string | null;
   protocols?: readonly ProviderProtocolOption[];
+  /** Discoverable metadata only: the vendor's native protocols have no
+   *  custom-declaration equivalent, so no UI may offer materialization. */
+  catalogOnly?: true;
 };
 
 export type ProviderInfo = {

@@ -401,6 +401,8 @@ export type ProviderMirrorEntry = {
     baseUrl: string | null;
     models: readonly string[];
   }[];
+  /** Discoverable only: the vendor's native protocols are not declarable. */
+  catalogOnly?: true;
 };
 
 export const PROVIDER_META: Record<string, ProviderMirrorEntry> = PROVIDER_CATALOG;
@@ -1905,6 +1907,16 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .all<CustomProviderKeyJoinRow>();
       const pools = new Map<string, { decl: Omit<CustomProviderConsumerConfig, "api_keys">; keys: AppProviderKeyRow[] }>();
       for (const row of res.results) {
+        // A declaration stored before the runtime mapping existed would share
+        // its pool key with the builtin's runner id: the payload would merge
+        // the two credentials and the runner selector would silently resolve
+        // to whichever definition wins. Fail closed here — before any
+        // decryption — so the run never starts.
+        if (Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id)) {
+          throw new Error(
+            `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run`,
+          );
+        }
         let entry = pools.get(row.provider_id);
         if (entry === undefined) {
           const modelIds = parseModelIdsJson(row.model_ids, "bot_custom_providers.model_ids");

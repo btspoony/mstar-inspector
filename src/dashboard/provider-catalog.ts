@@ -30,6 +30,7 @@ export function providerCatalog() {
                 })),
               }),
           verifiable: PROVIDER_VERIFY_ENDPOINTS[id]?.kind !== "unsupported",
+          catalog_only: meta.catalogOnly === true,
           usage_probe: hasUsageProbe(id),
           display_group: PROVIDER_IDS_COMMON.includes(id) ? ("common" as const) : ("catalog" as const),
         };
@@ -53,7 +54,8 @@ export function providerCatalog() {
                   models: [...option.models],
                 })),
               }),
-          verifiable: true,
+          verifiable: meta.catalogOnly !== true,
+          catalog_only: meta.catalogOnly === true,
           usage_probe: hasUsageProbe(id),
           display_group: PROVIDER_IDS_COMMON.includes(id) ? ("common" as const) : ("catalog" as const),
         })),
