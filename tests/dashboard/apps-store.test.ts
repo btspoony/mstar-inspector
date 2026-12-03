@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createMigratedTestD1, seedWorkspaceMember } from "../store/helpers";
+import { createMigratedTestD1, seedBot, seedTarget, seedWorkspaceMember } from "../store/helpers";
 import {
   AppPlanRefusedError,
   createReviewBotsStore,
@@ -1506,6 +1506,247 @@ describe("failure attribution follows the ledger head", () => {
         history: true,
       }))!.total,
     ).toBe(3);
+  });
+});
+
+describe("pending unknown settlements", () => {
+  const scope = { kind: "workspace", workspaceId: WS } as const;
+  const settle = { settleMs: 900_000, settleDegraded: false };
+
+  function pendingWorld() {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-pending", 9911);
+    const targetId = seedTarget(db, "bot-pending", {
+      workspaceId: WS,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    seedPullRequest(db, "pr-7", targetId, "bot-pending");
+    return { db, store: createReviewBotsStore(db), targetId };
+  }
+
+  function seedPullRequest(db: TestD1, id: string, targetId: string, appId: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO pull_requests
+           (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at)
+         VALUES (?, ?, ?, 'acme', 'widgets', 7, 'PR', 'open', 'sha-1', datetime('now'), datetime('now'))`,
+      )
+      .run(id, appId, targetId);
+  }
+
+  function seedPendingAttempt(
+    db: TestD1,
+    attemptId: string,
+    targetId: string | null,
+    options: {
+      deadlineMs?: number | null;
+      settlingMs?: number | null;
+      settledMs?: number | null;
+      launch?: "launched" | "failed";
+      observation?: { code: string; message: string };
+      inflightExpiresAt?: string;
+      botId?: string;
+    } = {},
+  ): void {
+    const payload = {
+      installation_id: 42,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 7,
+      head_sha: "sha-1",
+      botRef: { appId: options.botId ?? "bot-pending" },
+      ...(targetId === null ? {} : { targetId }),
+      ...(options.observation === undefined ? {} : { attemptObservation: options.observation }),
+    };
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms, settling_ms, settled_ms)
+         VALUES (?, ?, ?, 'owed', 1000, 1500, ?, ?, ?)`,
+      )
+      .run(
+        `key-${attemptId}`,
+        attemptId,
+        JSON.stringify(payload),
+        options.deadlineMs === undefined ? 2_000 : options.deadlineMs,
+        options.settlingMs === undefined ? 1_500 : options.settlingMs,
+        options.settledMs ?? null,
+      );
+    db.raw
+      .prepare(
+        (options.launch ?? "launched") === "launched"
+          ? `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+             VALUES (?, 'launched', 900, 1000)`
+          : `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome)
+             VALUES (?, 'failed', 900, 1000, 1500, 'failed')`,
+      )
+      .run(attemptId);
+    if (options.inflightExpiresAt !== undefined) {
+      db.raw
+        .prepare(
+          `INSERT INTO review_inflight
+             (installation_id, owner, repo, pr_number, workspace_id, attempt_id, acquired_at, expires_at)
+           VALUES (42, 'acme', 'widgets', 7, ?, ?, '2026-01-01T00:00:00.000Z', ?)`,
+        )
+        .run(WS, attemptId, options.inflightExpiresAt);
+    }
+  }
+
+  function seedWorkspace(db: TestD1, id: string): void {
+    db.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, '2026-10-01T00:00:00.000Z', NULL)",
+      )
+      .run(id, id, id);
+  }
+
+  test("a pending unknown settlement is listed with its observation, deadline, eligible instant and held capacity", async () => {
+    const { db, store, targetId } = pendingWorld();
+    seedPendingAttempt(db, "attempt-pending", targetId, {
+      observation: { code: "review.internal.unclassified", message: "Attempt failed due to internal workflows error" },
+      inflightExpiresAt: "2026-01-01T00:10:00.000Z",
+    });
+
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([
+      {
+        attempt_id: "attempt-pending",
+        observation_code: "review.internal.unclassified",
+        observation_message: "Attempt failed due to internal workflows error",
+        observation_cause: null,
+        launched_at_ms: 1000,
+        deadline_ms: 2000,
+        settling_ms: 1500,
+        settle_ms: 900_000,
+        settle_degraded: false,
+        settlement_eligible_at_ms: 902_000,
+        capacity_held: true,
+        inflight_expires_at: "2026-01-01T00:10:00.000Z",
+      },
+    ]);
+  });
+
+  test("a healthy in-flight attempt and a settled failure are not pending", async () => {
+    const { db, store, targetId } = pendingWorld();
+    seedPendingAttempt(db, "attempt-healthy", targetId, { settlingMs: null });
+    seedPendingAttempt(db, "attempt-settled", targetId, { launch: "failed", settledMs: 1_600_000 });
+
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([]);
+  });
+
+  test("a legacy unanchored pending row with an original target reports no eligible instant", async () => {
+    const { db, store, targetId } = pendingWorld();
+    seedPendingAttempt(db, "attempt-legacy", targetId, { deadlineMs: null });
+
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([
+      {
+        attempt_id: "attempt-legacy",
+        observation_code: "",
+        observation_message: "",
+        observation_cause: null,
+        launched_at_ms: 1000,
+        deadline_ms: null,
+        settling_ms: 1500,
+        settle_ms: 900_000,
+        settle_degraded: false,
+        settlement_eligible_at_ms: null,
+        capacity_held: false,
+        inflight_expires_at: null,
+      },
+    ]);
+  });
+
+  test("a target-less legacy handoff is excluded from the workspace-scoped pending projection", async () => {
+    const { db, store } = pendingWorld();
+    seedPendingAttempt(db, "attempt-targetless", null);
+
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([]);
+
+    // A target created afterwards carries the same App and repository names, and
+    // still may not authorize the old row: only the payload's own target can.
+    seedTarget(db, "bot-pending", { workspaceId: WS, repoOwner: "acme", repoName: "widgets" });
+    expect(
+      (await store.listPullRequestFailures(scope, "acme", "widgets", 7, { offset: 0, limit: 10 }, settle))!
+        .pending,
+    ).toEqual([]);
+  });
+
+  test("a soft-deleted target re-added under another workspace does not leak its pending row", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-a");
+    seedWorkspace(db, "ws-b");
+    seedBot(db, "bot-shared", 9922);
+    const original = seedTarget(db, "bot-shared", {
+      workspaceId: "ws-a",
+      repoId: 7001,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    seedPullRequest(db, "pr-original", original, "bot-shared");
+    seedPendingAttempt(db, "attempt-readded", original, {
+      inflightExpiresAt: "2026-01-01T00:10:00.000Z",
+      botId: "bot-shared",
+    });
+
+    db.raw
+      .prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?")
+      .run(original);
+    const readded = seedTarget(db, "bot-shared", {
+      workspaceId: "ws-b",
+      repoId: 7001,
+      repoOwner: "acme",
+      repoName: "widgets",
+    });
+    seedPullRequest(db, "pr-readded", readded, "bot-shared");
+
+    const store = createReviewBotsStore(db);
+    expect(
+      (
+        await store.listPullRequestFailures(
+          { kind: "workspace", workspaceId: "ws-b" },
+          "acme",
+          "widgets",
+          7,
+          { offset: 0, limit: 10 },
+          settle,
+        )
+      )!.pending,
+    ).toEqual([]);
+    expect(
+      (
+        await store.listPullRequestFailures(
+          { kind: "target", targetId: readded, workspaceId: "ws-b" },
+          "acme",
+          "widgets",
+          7,
+          { offset: 0, limit: 10 },
+          settle,
+        )
+      )!.pending,
+    ).toEqual([]);
+    // Its own workspace lists nothing either: the target it was admitted under is gone.
+    expect(
+      await store.listPullRequestFailures(
+        { kind: "workspace", workspaceId: "ws-a" },
+        "acme",
+        "widgets",
+        7,
+        { offset: 0, limit: 10 },
+        settle,
+      ),
+    ).toBeNull();
   });
 });
 

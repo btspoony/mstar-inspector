@@ -2,7 +2,7 @@ import { describe, expect, jest, test } from "bun:test";
 import { act, createElement, StrictMode } from "react";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
-import type { PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
+import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
 import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
 import {
   DETAIL,
@@ -15,6 +15,7 @@ import {
   page,
   press,
   scene,
+  type DetailScene,
 } from "./pull-request-fixtures";
 
 /** A row recorded before 0106: no code, no track id, rendered exactly as before. */
@@ -27,6 +28,38 @@ const historical = (row: Pick<PullRequestFailure, "stage" | "error" | "created_a
 
 const failuresOnly = (failures: PullRequestFailure[] = FAILURES) =>
   scene({ findings: page([]), reviews: page([]), failures: page(failures) });
+
+const SETTLEMENT: PendingUnknownSettlement = {
+  attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000042",
+  observation_code: "review.terminal.unknown",
+  observation_message: "The review step ended without a classified result.",
+  observation_cause: "crash",
+  launched_at_ms: Date.UTC(2099, 0, 2, 3, 0, 0),
+  deadline_ms: Date.UTC(2099, 0, 2, 3, 4, 5),
+  settling_ms: Date.UTC(2099, 0, 2, 3, 4, 5),
+  settle_ms: 900_000,
+  settle_degraded: false,
+  settlement_eligible_at_ms: Date.UTC(2099, 0, 2, 3, 19, 5),
+  capacity_held: true,
+  inflight_expires_at: "2099-01-02 03:19:05",
+};
+/** The eligible instant as the surface states it: the UTC stamp plus the marker. */
+const ELIGIBLE_UTC = "2099-01-02 03:19:05 UTC";
+
+/**
+ * The failures route's answer plus the pending rows a `DetailScene` cannot
+ * state — the one field the shared stub does not model (`pending` rides only
+ * on that route's response).
+ */
+const withPending = (sceneValue: DetailScene, pending: PendingUnknownSettlement[]) => {
+  const stub = detailFetch(() => sceneValue);
+  return (async (input: RequestInfo | URL) => {
+    const response = await stub.fetch(input);
+    if (!String(input).includes("/failures?")) return response;
+    const body = (await response.json()) as Record<string, unknown>;
+    return jsonResponse({ ...body, pending });
+  }) as unknown as typeof fetch;
+};
 
 describe("pull requests detail read derivation (pure)", () => {
   test("a read stamped for another pr derives to not-yet-loaded, whatever its kind", () => {
@@ -569,6 +602,356 @@ describe("pull request detail (mounted)", () => {
       expect(written).toEqual([
         `review.budget.runner_spent\n${classified.track_id}\n${classified.error}`,
       ]);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("the failures family lists a pending unknown settlement with its eligible instant and attempt id", async () => {
+    const sceneValue = failuresOnly();
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: withPending(sceneValue, [SETTLEMENT]),
+    });
+    try {
+      const utc = t("en", "pullRequests.pendingSettlementUtcLabel");
+      const block = container.querySelector<HTMLElement>('[data-slot="pending-settlements"]');
+      expect(block?.querySelector("h3")?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsTitle"),
+      );
+      expect(
+        block?.querySelector('[data-slot="pending-settlements-cadence"]')?.textContent,
+      ).toBe(t("en", "pullRequests.pendingSettlementsCadence"));
+      expect(
+        [
+          ...container.querySelectorAll(
+            '[data-slot="pending-settlements"], [data-slot="failure-scope"]',
+          ),
+        ].map((node) => node.getAttribute("data-slot")),
+      ).toEqual(["pending-settlements", "failure-scope"]);
+      const rows = [
+        ...(block?.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]') ?? []),
+      ];
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row.querySelector('[data-slot="pending-settlement-hint"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsHintHeld"),
+      );
+      expect(row.querySelector('[data-slot="pending-settlement-code"]')?.textContent).toBe(
+        SETTLEMENT.observation_code,
+      );
+      expect(row.textContent ?? "").toContain(SETTLEMENT.observation_message);
+      expect(row.querySelector('[data-slot="pending-settlement-attempt"]')?.textContent).toBe(
+        SETTLEMENT.attempt_id,
+      );
+      expect(row.querySelector('[data-slot="pending-settlement-launched"]')?.textContent).toBe(
+        `${t("en", "pullRequests.pendingSettlementLaunchedLabel")} 2099-01-02 03:00:00 ${utc}`,
+      );
+      expect(row.querySelector('[data-slot="pending-settlement-deadline"]')?.textContent).toBe(
+        `${t("en", "pullRequests.pendingSettlementDeadlineLabel")} 2099-01-02 03:04:05 ${utc}`,
+      );
+      expect(row.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementEligibleAt", { time: ELIGIBLE_UTC }),
+      );
+
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: (text: string) => {
+            written.push(text);
+            return Promise.resolve();
+          },
+        },
+      });
+      await press(win, row.querySelector('[data-slot="copy-pending"]'));
+      expect(written).toHaveLength(1);
+      expect(written[0]).toContain(SETTLEMENT.attempt_id);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a pending unknown settlement whose capacity is not held says so", async () => {
+    const unheld = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000043",
+      capacity_held: false,
+      inflight_expires_at: null,
+    };
+    const held = { ...SETTLEMENT, attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000044" };
+    const clockUnknown = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000045",
+      capacity_held: false,
+      inflight_expires_at: null,
+      settling_ms: null,
+      deadline_ms: null,
+      settlement_eligible_at_ms: null,
+    };
+    const clockUnknownHeld = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000046",
+      settling_ms: null,
+      deadline_ms: null,
+      settlement_eligible_at_ms: null,
+    };
+    const sceneValue = failuresOnly();
+    const { container, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: withPending(sceneValue, [unheld, held, clockUnknown, clockUnknownHeld]),
+    });
+    try {
+      const rowOf = (id: string) =>
+        [
+          ...container.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]'),
+        ].find((row) => (row.textContent ?? "").includes(id));
+      const unheldRow = rowOf(unheld.attempt_id);
+      const heldRow = rowOf(held.attempt_id);
+      const clockRow = rowOf(clockUnknown.attempt_id);
+      const clockHeldRow = rowOf(clockUnknownHeld.attempt_id);
+      expect(unheldRow).toBeDefined();
+      expect(heldRow).toBeDefined();
+      expect(clockRow).toBeDefined();
+      expect(clockHeldRow).toBeDefined();
+
+      expect(unheldRow?.querySelector('[data-slot="pending-settlement-hint"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsHintUnheld"),
+      );
+      expect(heldRow?.querySelector('[data-slot="pending-settlement-hint"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsHintHeld"),
+      );
+      expect(unheldRow?.textContent ?? "").not.toContain(
+        t("en", "pullRequests.pendingSettlementsHintHeld"),
+      );
+      // Capacity is its own fact: both rows state the same eligibility.
+      for (const row of [unheldRow, heldRow]) {
+        expect(row?.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent).toBe(
+          t("en", "pullRequests.pendingSettlementEligibleAt", { time: ELIGIBLE_UTC }),
+        );
+      }
+
+      for (const row of [clockRow, clockHeldRow]) {
+        const eligibility =
+          row?.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent ?? "";
+        expect(eligibility).toBe(t("en", "pullRequests.pendingSettlementClockUnknown"));
+      }
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("an overdue pending settlement states eligibility and the cadence, never a settlement promise", async () => {
+    const overdue = (id: string, held: boolean): PendingUnknownSettlement => ({
+      ...SETTLEMENT,
+      attempt_id: id,
+      capacity_held: held,
+      inflight_expires_at: held ? SETTLEMENT.inflight_expires_at : null,
+      launched_at_ms: Date.UTC(2020, 0, 1, 0, 0, 0),
+      deadline_ms: Date.UTC(2020, 0, 1, 0, 4, 5),
+      settling_ms: Date.UTC(2020, 0, 1, 0, 4, 5),
+      settlement_eligible_at_ms: Date.UTC(2020, 0, 1, 0, 19, 5),
+    });
+    const held = overdue("9f2c1d4e-aaaa-bbbb-cccc-000000000050", true);
+    const unheld = overdue("9f2c1d4e-aaaa-bbbb-cccc-000000000051", false);
+    const sceneValue = failuresOnly();
+    const { container, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: withPending(sceneValue, [held, unheld]),
+    });
+    try {
+      expect(
+        container.querySelector('[data-slot="pending-settlements-cadence"]')?.textContent,
+      ).toBe(t("en", "pullRequests.pendingSettlementsCadence"));
+      const pastUtc = "2020-01-01 00:19:05 UTC";
+      const rowOf = (id: string) =>
+        [
+          ...container.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]'),
+        ].find((row) => (row.textContent ?? "").includes(id));
+      const heldRow = rowOf(held.attempt_id);
+      const unheldRow = rowOf(unheld.attempt_id);
+      expect(heldRow?.querySelector('[data-slot="pending-settlement-hint"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsHintHeld"),
+      );
+      expect(unheldRow?.querySelector('[data-slot="pending-settlement-hint"]')?.textContent).toBe(
+        t("en", "pullRequests.pendingSettlementsHintUnheld"),
+      );
+      // Eligibility reads the same whether or not the slot is held.
+      for (const row of [heldRow, unheldRow]) {
+        expect(row?.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent).toBe(
+          t("en", "pullRequests.pendingSettlementEligibleSince", { time: pastUtc }),
+        );
+      }
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a degraded settle window labels the eligibility instant as an estimate", async () => {
+    const degraded = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000052",
+      settle_degraded: true,
+    };
+    const trusted = { ...SETTLEMENT, attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000053" };
+    const sceneValue = failuresOnly();
+    const { container, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: withPending(sceneValue, [degraded, trusted]),
+    });
+    try {
+      const rowOf = (id: string) =>
+        [
+          ...container.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]'),
+        ].find((row) => (row.textContent ?? "").includes(id));
+      const degradedRow = rowOf(degraded.attempt_id);
+      expect(
+        degradedRow?.querySelector('[data-slot="pending-settlement-estimate"]')?.textContent,
+      ).toBe(t("en", "pullRequests.pendingSettlementEstimate"));
+      expect(
+        degradedRow?.querySelector('[data-slot="pending-settlement-eligible"]')?.textContent,
+      ).toBe(t("en", "pullRequests.pendingSettlementEligibleAt", { time: ELIGIBLE_UTC }));
+      expect(
+        rowOf(trusted.attempt_id)?.querySelector('[data-slot="pending-settlement-estimate"]'),
+      ).toBeNull();
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a copied pending row keeps its feedback when an older row is inserted above it", async () => {
+    jest.useFakeTimers();
+    const copied = { ...SETTLEMENT, attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000054" };
+    const older = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000055",
+      deadline_ms: Date.UTC(2099, 0, 2, 2, 0, 0),
+      settlement_eligible_at_ms: Date.UTC(2099, 0, 2, 2, 15, 0),
+    };
+    const sceneValue = failuresOnly();
+    const stub = detailFetch(() => sceneValue);
+    let failuresReads = 0;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const response = await stub.fetch(input);
+      if (!String(input).includes("/failures?")) return response;
+      failuresReads += 1;
+      const body = (await response.json()) as Record<string, unknown>;
+      return jsonResponse({ ...body, pending: failuresReads === 1 ? [copied] : [older, copied] });
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: fetchImpl,
+    });
+    try {
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: () => Promise.resolve() },
+      });
+      const rowOf = (id: string) =>
+        [
+          ...container.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]'),
+        ].find((row) => (row.textContent ?? "").includes(id));
+      await press(win, rowOf(copied.attempt_id)?.querySelector('[data-slot="copy-pending"]'));
+      expect(
+        rowOf(copied.attempt_id)?.querySelector('[data-slot="copy-pending"]')?.textContent,
+      ).toBe(t("en", "pullRequests.copyCopied"));
+
+      await press(
+        win,
+        container.querySelector<HTMLElement>('[data-slot="failure-scope"] [role="combobox"]'),
+      );
+      const allOption = [...win.document.querySelectorAll('[role="option"]')].find(
+        (row) => row.textContent === t("en", "pullRequests.failureScopeAll"),
+      );
+      await press(win, allOption as unknown as Element);
+
+      const rows = [
+        ...container.querySelectorAll<HTMLElement>('[data-slot="pending-settlement"]'),
+      ];
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.textContent ?? "").toContain(older.attempt_id);
+      expect(
+        rowOf(copied.attempt_id)?.querySelector('[data-slot="copy-pending"]')?.textContent,
+      ).toBe(t("en", "pullRequests.copyCopied"));
+    } finally {
+      jest.useRealTimers();
+      await unmount();
+    }
+  });
+
+  test("the pending block stays visible before the scope selector when there are no terminal failure rows", async () => {
+    const sceneValue = failuresOnly([]);
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: withPending(sceneValue, [SETTLEMENT]),
+    });
+    try {
+      const failuresTab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((tab) =>
+        (tab.getAttribute("aria-label") ?? "").startsWith(t("en", "pullRequests.failures")),
+      );
+      await press(win, failuresTab);
+      expect(container.querySelectorAll('[data-slot="failure-stage"]')).toHaveLength(0);
+      expect(
+        [
+          ...container.querySelectorAll(
+            '[data-slot="pending-settlements"], [data-slot="failure-scope"]',
+          ),
+        ].map((node) => node.getAttribute("data-slot")),
+      ).toEqual(["pending-settlements", "failure-scope"]);
+      expect(container.querySelector('[data-slot="pending-settlements"]')).not.toBeNull();
+      expect(container.textContent ?? "").toContain(t("en", "pullRequests.noFailures"));
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a failed refresh hides the stale pending block until a successful retry", async () => {
+    const sceneValue = failuresOnly();
+    const stub = detailFetch(() => sceneValue);
+    const okBody = async (input: RequestInfo | URL, pending: PendingUnknownSettlement[]) => {
+      const response = await stub.fetch(input);
+      const body = (await response.json()) as Record<string, unknown>;
+      return jsonResponse({ ...body, pending });
+    };
+    const FRESH: PendingUnknownSettlement = {
+      ...SETTLEMENT,
+      attempt_id: "9f2c1d4e-aaaa-bbbb-cccc-000000000047",
+      observation_message: "The retried read observed the attempt.",
+    };
+    let failuresReads = 0;
+    const retryGate = Promise.withResolvers<void>();
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (!String(input).includes("/failures?")) return stub.fetch(input);
+      failuresReads += 1;
+      if (failuresReads === 1) return okBody(input, [SETTLEMENT]);
+      if (failuresReads === 2) throw new Error("network down");
+      await retryGate.promise;
+      return okBody(input, [FRESH]);
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountDetailView(sceneValue, undefined, {
+      fetch: fetchImpl,
+    });
+    try {
+      expect(container.querySelector('[data-slot="pending-settlements"]')).not.toBeNull();
+
+      const scopeControl = container.querySelector<HTMLElement>(
+        '[data-slot="failure-scope"] [role="combobox"]',
+      );
+      await press(win, scopeControl);
+      const allOption = [...win.document.querySelectorAll('[role="option"]')].find(
+        (row) => row.textContent === t("en", "pullRequests.failureScopeAll"),
+      );
+      await press(win, allOption as unknown as Element);
+
+      expect(failuresReads).toBe(2);
+      expect(container.querySelector('[data-slot="pending-settlements"]')).toBeNull();
+      expect(container.querySelector('[data-slot="error-state"]')?.textContent).toContain(
+        t("en", "common.loadFailed"),
+      );
+
+      await press(win, container.querySelector('[data-slot="error-state"] button'));
+      expect(failuresReads).toBe(3);
+      expect(container.querySelector('[data-slot="pending-settlements"]')).toBeNull();
+
+      await act(async () => retryGate.resolve());
+      const restored = container.querySelector<HTMLElement>('[data-slot="pending-settlements"]');
+      expect(restored).not.toBeNull();
+      expect(restored?.textContent ?? "").toContain(FRESH.attempt_id);
+      expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
     } finally {
       await unmount();
     }

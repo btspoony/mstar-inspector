@@ -77,6 +77,51 @@ function seedPullRequest(db: TestD1, targetId: string, botId: string, repo: stri
   );
 }
 
+/** A pending unknown settlement bound to the target it was admitted under. */
+function seedPendingAttempt(
+  db: TestD1,
+  attemptId: string,
+  targetId: string,
+  botId: string,
+  repo: string,
+  number: number,
+  installationId: number,
+): void {
+  seed(
+    db,
+    `INSERT INTO review_attempt_handoffs
+       (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms, settling_ms)
+     VALUES (?, ?, ?, 'owed', 1000, 1500, 2000, 1500)`,
+    `key-${attemptId}`,
+    attemptId,
+    JSON.stringify({
+      installation_id: installationId,
+      owner: "acme",
+      repo,
+      pr_number: number,
+      head_sha: "sha",
+      botRef: { appId: botId },
+      targetId,
+    }),
+  );
+  seed(
+    db,
+    `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+     VALUES (?, 'launched', 900, 1000)`,
+    attemptId,
+  );
+  seed(
+    db,
+    `INSERT INTO review_inflight
+       (installation_id, owner, repo, pr_number, workspace_id, attempt_id, acquired_at, expires_at)
+     VALUES (?, 'acme', ?, ?, 'ws-two', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:10:00.000Z')`,
+    installationId,
+    repo,
+    number,
+    attemptId,
+  );
+}
+
 async function get(db: TestD1, path: string, login: string): Promise<Response> {
   return worker.fetch(
     new Request(`https://worker.local/dashboard/${path}`, {
@@ -184,6 +229,39 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/pull-requests", () => {
     const miss = await get(db, "ws-two/api/targets/t-widgets/pull-requests/acme/portal/2", "dana");
     expect(miss.status).toBe(404);
     expect(await miss.json()).toEqual({ error: "unknown pull request" });
+  });
+
+  test("the failures page carries pending unknown settlements, never another scope's", async () => {
+    const { db, widgets, portal } = fixture();
+    seedPendingAttempt(db, "attempt-widgets", widgets, "bot-one", "widgets", 1, 1);
+
+    // The re-add shape: ws-two's portal target is soft-deleted while its attempt
+    // is still pending, then the same App and repository are added under ws-foreign.
+    seedPendingAttempt(db, "attempt-readded", portal, "bot-two", "portal", 2, 2);
+    seed(db, "UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?", portal);
+    const readded = seedTarget(db, "bot-two", { id: "t-readded", workspaceId: "ws-foreign", repoName: "portal" });
+    seedPullRequest(db, readded, "bot-two", "portal", 2);
+
+    const res = await get(db, "ws-two/api/targets/t-widgets/pull-requests/acme/widgets/1/failures", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      total: number;
+      pending: Array<{ attempt_id: string; settlement_eligible_at_ms: number; capacity_held: boolean }>;
+    };
+    expect(body.total).toBe(0);
+    expect(body.pending.map((row) => row.attempt_id)).toEqual(["attempt-widgets"]);
+    expect(body.pending[0]).toMatchObject({
+      settlement_eligible_at_ms: 2_000 + 900_000,
+      capacity_held: true,
+    });
+
+    const readdedPage = await get(
+      db,
+      "ws-foreign/api/targets/t-readded/pull-requests/acme/portal/2/failures",
+      "frank",
+    );
+    expect(readdedPage.status).toBe(200);
+    expect(((await readdedPage.json()) as { pending: unknown[] }).pending).toEqual([]);
   });
 
   test("a foreign target's ledger is a 404, never an empty 200", async () => {

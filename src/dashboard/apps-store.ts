@@ -15,6 +15,7 @@ import {
   getProAppLimit,
 } from "./runtime-config-store";
 import { repoAdmissionSql } from "./targets-store";
+import { pendingUnknownPredicate } from "../store/inflight-store";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
@@ -384,6 +385,97 @@ function ledgerScopeSql(alias: string, scope: LedgerScope): string {
 
 function ledgerScopeBinds(scope: LedgerScope): string[] {
   return scope.kind === "workspace" ? [scope.workspaceId] : [scope.targetId, scope.workspaceId];
+}
+
+/**
+ * The pending-unknown window: one dashboard page. A pending settlement is not a
+ * record section, so it is never paged away by the failures pager.
+ */
+const PENDING_UNKNOWN_SETTLEMENT_LIMIT = 25;
+
+/** One row of the pending-unknown projection (see `pendingUnknownSettlementsSql`). */
+type PendingUnknownSettlementRow = {
+  attempt_id: string;
+  observation_code: string | null;
+  observation_message: string | null;
+  observation_cause: string | null;
+  launched_at_ms: number | null;
+  deadline_ms: number | null;
+  settling_ms: number | null;
+  inflight_expires_at: string | null;
+};
+
+/**
+ * Handoffs carry no `target_id`, so the payload's `targetId` — the target that
+ * owned the review at admission — binds the row and the scope predicate is
+ * applied to THAT target. Never the current App/repository identity: a
+ * soft-deleted target re-added under another workspace would inherit the old
+ * pending observation and capacity hold. A payload without `targetId` (legacy)
+ * joins nothing and is excluded under every scope.
+ */
+function pendingUnknownSettlementsSql(scope: LedgerScope): string {
+  const targetScope =
+    scope.kind === "workspace"
+      ? "t.workspace_id = ? AND t.deleted_at IS NULL"
+      : "t.id = ? AND t.workspace_id = ? AND t.deleted_at IS NULL";
+  return `SELECT h.attempt_id,
+                 json_extract(h.payload_json, '$.attemptObservation.code') AS observation_code,
+                 json_extract(h.payload_json, '$.attemptObservation.message') AS observation_message,
+                 json_extract(h.payload_json, '$.attemptObservation.cause') AS observation_cause,
+                 l.launched_at_ms,
+                 h.deadline_ms,
+                 h.settling_ms,
+                 i.expires_at AS inflight_expires_at
+            FROM review_attempt_handoffs h
+            JOIN review_launches l ON l.attempt_id = h.attempt_id
+            JOIN review_targets t ON t.id = json_extract(h.payload_json, '$.targetId')
+            LEFT JOIN review_inflight i
+              ON i.installation_id = json_extract(h.payload_json, '$.installation_id')
+             AND lower(i.owner) = lower(json_extract(h.payload_json, '$.owner'))
+             AND lower(i.repo) = lower(json_extract(h.payload_json, '$.repo'))
+             AND i.pr_number = json_extract(h.payload_json, '$.pr_number')
+             AND i.attempt_id = h.attempt_id
+           WHERE ${pendingUnknownPredicate("h")}
+             AND h.settling_ms IS NOT NULL AND h.settled_ms IS NULL
+             AND json_extract(h.payload_json, '$.owner') = ?
+             AND json_extract(h.payload_json, '$.repo') = ?
+             AND json_extract(h.payload_json, '$.pr_number') = ?
+             AND ${targetScope}
+           ORDER BY h.deadline_ms, h.attempt_id
+           LIMIT ?`;
+}
+
+function pendingUnknownSettlementStatement(
+  db: AppsStoreD1,
+  scope: LedgerScope,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  limit: number,
+): AppsStoreStatement {
+  return db
+    .prepare(pendingUnknownSettlementsSql(scope))
+    .bind(owner, repo, prNumber, ...ledgerScopeBinds(scope), limit);
+}
+
+function toPendingUnknownSettlements(
+  rows: PendingUnknownSettlementRow[],
+  settle: { settleMs: number; settleDegraded: boolean },
+): PendingUnknownSettlement[] {
+  return rows.map((row) => ({
+    attempt_id: row.attempt_id,
+    observation_code: row.observation_code ?? "",
+    observation_message: row.observation_message ?? "",
+    observation_cause: row.observation_cause ?? null,
+    launched_at_ms: row.launched_at_ms ?? null,
+    deadline_ms: row.deadline_ms ?? null,
+    settling_ms: row.settling_ms ?? null,
+    settle_ms: settle.settleMs,
+    settle_degraded: settle.settleDegraded,
+    settlement_eligible_at_ms: row.deadline_ms === null ? null : row.deadline_ms + settle.settleMs,
+    capacity_held: row.inflight_expires_at !== null,
+    inflight_expires_at: row.inflight_expires_at ?? null,
+  }));
 }
 
 function pullRequestWindowSql(repoPredicate: string, scope: LedgerScope): string {
@@ -3076,10 +3168,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       repo: string,
       prNumber: number,
       page: PullRequestPageRequest,
-    ): Promise<PullRequestRecordPage<PullRequestFailureDetailRow> | null> {
+      settle?: { settleMs: number; settleDegraded: boolean },
+    ): Promise<PullRequestFailuresPage | null> {
       const headPredicate = page.history === true ? "" : ` ${PULL_REQUEST_HEAD_FAILURE_SQL}`;
       const scopeBinds = ledgerScopeBinds(scope);
-      const results = await db.batch([
+      const statements = [
         db.prepare(pullRequestExistsSql(scope)).bind(...scopeBinds, owner, repo, prNumber),
         db
           .prepare(
@@ -3101,12 +3194,32 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              LIMIT ? OFFSET ?`,
           )
           .bind(...scopeBinds, owner, repo, prNumber, page.limit, page.offset),
-      ]);
+      ];
+      if (settle !== undefined) {
+        statements.push(
+          pendingUnknownSettlementStatement(
+            db,
+            scope,
+            owner,
+            repo,
+            prNumber,
+            PENDING_UNKNOWN_SETTLEMENT_LIMIT,
+          ),
+        );
+      }
+      const results = await db.batch(statements);
       if (results[0]!.results.length === 0) return null;
-      return {
+      const failures: PullRequestFailuresPage = {
         items: results[2]!.results as PullRequestFailureDetailRow[],
         total: countOf(results[1]!),
       };
+      if (settle !== undefined) {
+        failures.pending = toPendingUnknownSettlements(
+          results[3]!.results as PendingUnknownSettlementRow[],
+          settle,
+        );
+      }
+      return failures;
     },
   };
 }
@@ -4088,6 +4201,35 @@ export type PullRequestFailureDetailRow = {
   error_code: string | null;
   track_id: string | null;
   created_at: string;
+};
+
+/**
+ * One pending unknown settlement: the paid launch is still `launched` with no
+ * outcome, the settlement started and never marked, and its capacity stays held
+ * until the lost-reply sweep reaches it. `settlement_eligible_at_ms` is the
+ * deadline plus the window — the instant the sweep MAY settle it, never a
+ * promise about when it will. A legacy attempt with no frozen deadline carries
+ * `deadline_ms: null` and no eligible instant.
+ */
+export type PendingUnknownSettlement = {
+  attempt_id: string;
+  observation_code: string;
+  observation_message: string;
+  observation_cause: string | null;
+  launched_at_ms: number | null;
+  deadline_ms: number | null;
+  settling_ms: number | null;
+  settle_ms: number;
+  settle_degraded: boolean;
+  settlement_eligible_at_ms: number | null;
+  capacity_held: boolean;
+  inflight_expires_at: string | null;
+};
+
+/** The failures page: its records plus, when the window was supplied, the
+ * pending settlements that hold this PR's slot. */
+export type PullRequestFailuresPage = PullRequestRecordPage<PullRequestFailureDetailRow> & {
+  pending?: PendingUnknownSettlement[];
 };
 
 /**

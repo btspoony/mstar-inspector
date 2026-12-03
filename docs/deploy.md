@@ -1763,6 +1763,70 @@ wrangler tail --env production
 --env production` streams the production Worker's log — the same evidence the
 staging checks read from a flag-free `wrangler tail`.
 
+### Production Worker log access (read-only runbook)
+
+1. **Configured today.** `env.production` observability has logs enabled and
+   persisted, sampling `1`, and invocation logs on (`wrangler.jsonc:294-302`).
+   No Logpush and no Tail Worker are configured. Workers Logs retention is at
+   most 7 days (Cloudflare's documented maximum); a log older than that is not
+   retrievable by any route below.
+
+2. **Historical query — dashboard.** Open Workers & Pages →
+   `mstar-inspector-production` → Observability (Query Builder). Filter on the
+   structured fields the Worker already emits: `attempt_id = "<Workflow instance
+   id>"` (the instance id is the attempt id), or run one query per warning value
+   with `event = "review_unresolved"` / `event = "sandbox_teardown_unproven"`.
+   Dashboard access depends on the signed-in account's permissions; this runbook
+   does not establish a specific dashboard role.
+
+3. **Historical query — API.** Use
+   `POST /accounts/{account_id}/workers/observability/telemetry/query` with
+   `dry: true`, a bounded `timeframe`, and `parameters.view: "events"`. Its
+   documented accepted permissions are `Observability Write` /
+   `Workers Observability Write`. Wrangler's OAuth login does not carry them, so
+   `403 {"success":false,"errors":[{"message":"Forbidden"}]}` is the permission
+   boundary, not missing application logging: do not retry, and do not create a
+   credential during an incident without the account owner.
+
+4. **Live only (no history).** Cloudflare documents
+   `cf observability tail --worker mstar-inspector-production` for Workers Logs.
+   It requires Workers Logs, streams only new events, allows one live tail per
+   Worker and one account-wide tail per user, and can drop messages under
+   high-volume sampling. The installed `cf` CLI does not expose that subcommand
+   (`Unknown command: tail`), so use `wrangler tail --env production` on this
+   workstation. That command also starts at the moment it runs, does not recover
+   earlier events, and can sample/drop messages at high volume. Check
+   `cf observability tail --help` before relying on it on another installation.
+
+5. **Durable substitutes when logs are unreachable.** Use the D1 handoff
+   observation (`review_attempt_handoffs.payload_json.$.attemptObservation`),
+   the Workflow instance history (dashboard → Workflows, or
+   `Workflow.get(id).status()`), the `review_failures` row after settlement,
+   and, once deployed, the pending-settlement block on the pull-request failures
+   surface.
+
+6. **If API access is required.** The account owner creates an account-scoped
+   API token carrying `Workers Observability: Write` (the query endpoint's
+   documented permission). That is a production credential change requiring
+   separate explicit authorization; this runbook does not perform it. A durable
+   export (Workers Logpush or a Tail Worker) is likewise a separate change.
+
+7. **Verification record (2026-12-03).** Account identifiers and credentials
+   are redacted.
+
+   - **(a)** `wrangler whoami` → exit `0`. Neither `Observability Write` nor
+     `Workers Observability Write` was present in the OAuth scopes, which is the
+     relevant permission boundary for the telemetry query in (b).
+   - **(b)** One `dry: true` `events` query over a one-minute window, limited to
+     one event and filtered to `$workers.scriptName = "mstar-inspector-production"`
+     → HTTP `403`, body
+     `{"success":false,"errors":[{"message":"Forbidden"}],"messages":[]}`.
+   - **(c)** `timeout 60s cf observability tail --worker mstar-inspector-production`
+     → not run — the installed `cf observability` command has no `tail`
+     subcommand (exit `1`, `Unknown command: tail`). Its help/error output was
+     not Worker log output; no Worker lines arrived. Use
+     `wrangler tail --env production` for the supported live route.
+
 ## Multi-App go-live
 
 > This section activates the multi-App platform on a deployed Worker — the

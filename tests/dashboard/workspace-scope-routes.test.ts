@@ -85,6 +85,64 @@ function seedPullRequest(
   );
 }
 
+/** A pending unknown settlement bound to the target it was admitted under. */
+function seedPendingAttempt(
+  db: TestD1,
+  attemptId: string,
+  targetId: string,
+  botId: string,
+  owner: string,
+  repo: string,
+  number: number,
+  installationId: number,
+  inflightExpiresAt = "2026-01-01T00:10:00.000Z",
+): void {
+  seed(
+    db,
+    `INSERT INTO review_attempt_handoffs
+       (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms, settling_ms)
+     VALUES (?, ?, ?, 'owed', 1000, 1500, 2000, 1500)`,
+    `key-${attemptId}`,
+    attemptId,
+    JSON.stringify({
+      installation_id: installationId,
+      owner,
+      repo,
+      pr_number: number,
+      head_sha: "sha",
+      botRef: { appId: botId },
+      targetId,
+    }),
+  );
+  seed(
+    db,
+    `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+     VALUES (?, 'launched', 900, 1000)`,
+    attemptId,
+  );
+  seed(
+    db,
+    `INSERT INTO review_inflight
+       (installation_id, owner, repo, pr_number, workspace_id, attempt_id, acquired_at, expires_at)
+     VALUES (?, ?, ?, ?, 'ws-two', ?, '2026-01-01T00:00:00.000Z', ?)`,
+    installationId,
+    owner,
+    repo,
+    number,
+    attemptId,
+    inflightExpiresAt,
+  );
+}
+
+function targetIdOf(db: TestD1, workspaceId: string, repoName: string): string {
+  // The fixture reads its own row: uniqueness is a property of the seed, not of this read.
+  const row = db.raw
+    .query("SELECT id FROM review_targets WHERE workspace_id = ? AND repo_name = ?")
+    .get(workspaceId, repoName) as { id: string } | null;
+  if (row === null) throw new Error(`no target for ${workspaceId}/${repoName}`);
+  return row.id;
+}
+
 async function get(db: TestD1, path: string, login: string): Promise<Response> {
   return worker.fetch(
     new Request(`https://worker.local/dashboard/${path}`, {
@@ -195,6 +253,50 @@ describe("GET /dashboard/<ref>/api/pull-requests/:owner/:repo/:number (workspace
     };
     expect(detail.pull_request).toMatchObject({ number: 1, owner: "acme", repo: "widgets" });
     expect(detail.counts.reviews).toBe(1);
+  });
+
+  test("the failures page carries pending unknown settlements, never another scope's", async () => {
+    const db = fixture();
+    const widgets = targetIdOf(db, "ws-two", "widgets");
+    seedPendingAttempt(db, "attempt-own", widgets, "bot-one", "acme", "widgets", 1, 1);
+
+    // The re-add shape: ws-two's portal target is soft-deleted while its attempt
+    // is still pending, then the same App and repository are added under ws-empty.
+    const portal = targetIdOf(db, "ws-two", "portal");
+    seedPendingAttempt(db, "attempt-readded", portal, "bot-two", "acme", "portal", 2, 2);
+    seed(db, "UPDATE review_targets SET deleted_at = datetime('now') WHERE id = ?", portal);
+    const readded = seedTarget(db, "bot-two", { workspaceId: "ws-empty", repoOwner: "acme", repoName: "portal" });
+    seedPullRequest(db, readded, "bot-two", "acme", "portal", 2);
+
+    const res = await get(db, "ws-two/api/pull-requests/acme/widgets/1/failures", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      items: unknown[];
+      total: number;
+      pending: Array<{
+        attempt_id: string;
+        settlement_eligible_at_ms: number;
+        capacity_held: boolean;
+        settle_degraded: boolean;
+      }>;
+    };
+    expect(body.items).toEqual([]);
+    expect(body.total).toBe(0);
+    expect(body.pending.map((row) => row.attempt_id)).toEqual(["attempt-own"]);
+    expect(body.pending[0]).toMatchObject({
+      settlement_eligible_at_ms: 2_000 + 900_000,
+      capacity_held: true,
+      settle_degraded: false,
+    });
+
+    const readdedPage = await get(db, "ws-empty/api/pull-requests/acme/portal/2/failures", "erin");
+    expect(readdedPage.status).toBe(200);
+    expect(((await readdedPage.json()) as { pending: unknown[] }).pending).toEqual([]);
+
+    // Its own workspace lists nothing either: the target it was admitted under is gone.
+    const ownPage = await get(db, "ws-two/api/pull-requests/acme/portal/2/failures", "dana");
+    expect(ownPage.status).toBe(404);
+    expect(await ownPage.json()).toEqual({ error: "unknown pull request" });
   });
 
   test("a foreign workspace's PR is a 404, never another tenant's row", async () => {

@@ -49,9 +49,19 @@ export type AcquireInflightOptions = {
   priorStopped?: { attemptId: string };
 };
 
-const PAID_STATE_UNKNOWN = `EXISTS (SELECT 1 FROM review_launches l
-           WHERE l.attempt_id = r.attempt_id
+/**
+ * The paid state nothing observed: the launch row is still `launched` with no
+ * outcome. `alias` names a relation carrying `attempt_id`; capacity and the
+ * pending-settlement projection select by this one predicate.
+ */
+export function pendingUnknownPredicate(alias: string): string {
+  return `EXISTS (SELECT 1 FROM review_launches l
+           WHERE l.attempt_id = ${alias}.attempt_id
              AND l.state = 'launched' AND l.result_outcome IS NULL)`;
+}
+
+/** Whether the attempt behind `r` holds capacity with nothing observed. */
+export const PAID_STATE_UNKNOWN = pendingUnknownPredicate("r");
 
 /** Whether this row still counts against the caps — see `docs/specs/architecture/review-budget.md` § Where it lives. */
 const HOLDS_CAP_SQL = `(r.expires_at > ? OR ${PAID_STATE_UNKNOWN}
@@ -77,9 +87,7 @@ ON CONFLICT (installation_id, owner, repo, pr_number) DO UPDATE SET
   acquired_at  = excluded.acquired_at,
   expires_at   = excluded.expires_at
 WHERE review_inflight.expires_at <= ?
-  AND NOT EXISTS (SELECT 1 FROM review_launches l
-                   WHERE l.attempt_id = review_inflight.attempt_id
-                     AND l.state = 'launched' AND l.result_outcome IS NULL)
+  AND NOT ${pendingUnknownPredicate("review_inflight")}
   AND (review_inflight.attempt_id = ?
        OR (review_inflight.attempt_id = ?
            AND NOT EXISTS (SELECT 1 FROM review_launches l
