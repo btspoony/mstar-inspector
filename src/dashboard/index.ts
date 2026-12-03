@@ -4747,6 +4747,13 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (template === undefined || template.tier !== "template") {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateUnknown);
     }
+    // A catalog-only row is not materializable regardless of stored data: say
+    // so before the legacy-availability refusal names a key collision.
+    if (template.catalogOnly === true) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateApiUnsupported, {
+        api: String(template.api ?? ""),
+      });
+    }
     const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
     const storedDeclaration = declaredCustomProviders.find((p) => p.provider_id === templateId);
     const legacyCollision = await findLegacyProviderCollision(
@@ -4759,11 +4766,6 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
         provider: templateId,
         legacy: legacyCollision,
-      });
-    }
-    if (template.catalogOnly === true) {
-      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateApiUnsupported, {
-        api: String(template.api ?? ""),
       });
     }
     const requestedApi = typeof form.api === "string" ? form.api.trim() : "";

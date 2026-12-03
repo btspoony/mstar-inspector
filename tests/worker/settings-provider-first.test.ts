@@ -832,7 +832,7 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
     expect(declared).toEqual([expect.objectContaining({ provider_id: "zai" })]);
   });
 
-  test("a template under the upstream id is refused when its legacy product id still has a stored key (google vs gemini)", async () => {
+  test("a catalog-only row stays unsupported even when its legacy product id has a stored key", async () => {
     const { db, app } = await seededWorld();
     await createAppConfigStore(db, TEST_KEY).addProviderKey(
       { botId: app.id, workspaceId: "default", role: "owner" },
@@ -852,8 +852,35 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
     });
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({
+      key: "settings.error.templateApiUnsupported",
+      params: { api: "google-generative-ai" },
+    });
+    expect(calls).toBe(0);
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
+  test("a materializable template collides by canonical runtime id (github-copilot vs legacy copilot)", async () => {
+    const { db, app } = await seededWorld();
+    await createAppConfigStore(db, TEST_KEY).addProviderKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "copilot",
+      sk("legacy-copilot"),
+    );
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "github-copilot",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
       key: "settings.error.providerIdLegacyInUse",
-      params: { provider: "google", legacy: "gemini" },
+      params: { provider: "github-copilot", legacy: "copilot" },
     });
     expect(calls).toBe(0);
     expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);

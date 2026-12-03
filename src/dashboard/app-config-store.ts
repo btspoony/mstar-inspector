@@ -1049,16 +1049,6 @@ export async function findLegacyProviderCollision(
   return storedChainProviderFor(db, appId, canonical);
 }
 
-/** Boolean face retained for callers that only need the verdict. */
-export async function legacyProviderIdInUse(
-  db: AppConfigD1,
-  appId: string,
-  providerId: string,
-  mode: "create" | "update" = "create",
-): Promise<boolean> {
-  return (await findLegacyProviderCollision(db, appId, providerId, mode)) !== null;
-}
-
 /** Whose bot a configuration write targets, and the authority claimed. */
 export type BotWriteAuthority = {
   botId: string;
