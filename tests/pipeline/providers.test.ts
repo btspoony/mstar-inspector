@@ -13,11 +13,13 @@ import {
   LEGACY_PROVIDER_IDS,
   PROVIDER_IDS_BUILTIN,
   PROVIDER_IDS_COMMON,
+  PROVIDER_RUNTIME_IDS,
+  runtimeProviderId,
 } from "../../src/contracts/provider-catalog.generated";
 import { MODEL_LIMITS, MODEL_LIMITS_SNAPSHOT } from "../../src/contracts/provider-model-limits.generated";
 import { CUSTOM_PROVIDER_API_IDS, CUSTOM_PROVIDER_ID_PATTERN } from "../../src/dashboard/app-config-store";
 import { PROVIDER_VERIFY_ENDPOINTS } from "../../src/dashboard/provider-verify";
-import { buildCatalog } from "../../scripts/generate-provider-catalog";
+import { assertBuiltinRuntimeIds, buildCatalog } from "../../scripts/generate-provider-catalog";
 
 const REPO_ROOT = join(import.meta.dir, "../..");
 const OMP_SNAPSHOT = JSON.parse(
@@ -65,6 +67,40 @@ const BREADTH_KEYS = Object.keys(SNAPSHOT).filter(
     !(OMP_SNAPSHOT.ownsSnapshotKeys ?? []).includes(key) &&
     CUSTOM_PROVIDER_ID_PATTERN.test(key),
 );
+
+describe("builtin runtime identity (product id → omp provider id)", () => {
+  test("every mapped builtin resolves to a provider the installed omp snapshot serves", () => {
+    expect(Object.keys(PROVIDER_RUNTIME_IDS)).toEqual(["opencode"]);
+    for (const [productId, runtimeId] of Object.entries(PROVIDER_RUNTIME_IDS)) {
+      expect(PROVIDER_IDS_BUILTIN as readonly string[], productId).toContain(productId);
+      expect(OMP_SNAPSHOT.ompProviderIds, runtimeId).toContain(runtimeId);
+      expect(OMP_SNAPSHOT.ompProviderIds, productId).not.toContain(productId);
+    }
+  });
+
+  test("runtimeProviderId resolves mapped ids only — identity otherwise, prototype keys included", () => {
+    expect(runtimeProviderId("opencode")).toBe("opencode-zen");
+    expect(runtimeProviderId("opencode-zen")).toBe("opencode-zen");
+    expect(runtimeProviderId("anthropic")).toBe("anthropic");
+    expect(runtimeProviderId("constructor")).toBe("constructor");
+    expect(Object.isFrozen(PROVIDER_RUNTIME_IDS)).toBe(true);
+  });
+
+  test("the generation gate fails red when the runtime id is retired upstream or the product id revives", () => {
+    expect(() => assertBuiltinRuntimeIds(OMP_SNAPSHOT)).not.toThrow();
+    const retired = {
+      ...OMP_SNAPSHOT,
+      ompProviderIds: OMP_SNAPSHOT.ompProviderIds.filter((id) => id !== "opencode-zen"),
+    };
+    expect(() => assertBuiltinRuntimeIds(retired)).toThrow(
+      /builtin "opencode" maps to omp provider "opencode-zen", which omp \d+\.\d+\.\d+ does not serve/,
+    );
+    const revived = { ...OMP_SNAPSHOT, ompProviderIds: [...OMP_SNAPSHOT.ompProviderIds, "opencode"] };
+    expect(() => assertBuiltinRuntimeIds(revived)).toThrow(
+      /builtin product id "opencode" is also an omp provider id/,
+    );
+  });
+});
 
 describe("shared provider mapping", () => {
   test("PROVIDER_ENV_NAMES is the frozen env-name snapshot of PROVIDERS", () => {

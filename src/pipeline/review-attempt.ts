@@ -14,7 +14,7 @@ import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
 import { encodeCredentialPayload, type CredentialPools } from "../../packages/shared/src/credential-payload";
-import { providerEnvName } from "./provider-catalog";
+import { providerEnvName, PROVIDER_RUNTIME_IDS, runtimeProviderId } from "./provider-catalog";
 import { redactDocument, redactExactSecrets, redactSecrets } from "./redact";
 import { EXEC_TIMEOUT_GIT_MS, POST_RUNNER_READ_TIMEOUT_MS, type RunnerBudgetAnchor } from "../review-budget";
 import type { FailureStage } from "../store/failure-store";
@@ -1515,6 +1515,24 @@ function toRunnerCustomProvider(provider: CustomProviderConsumerConfig): CustomP
   return declaration;
 }
 
+/**
+ * The stored chain as omp names the provider: only a mapped selector's
+ * provider prefix changes; every other byte (order, whitespace, model id,
+ * thinking suffix) is kept. `reviews.model` records the STORED head selector,
+ * so the version row never carries the runtime id.
+ */
+export function runtimeModelChain(chain: string): string {
+  return chain
+    .split(",")
+    .map((segment) => {
+      const provider = segment.trim().split("/")[0] ?? "";
+      if (!Object.hasOwn(PROVIDER_RUNTIME_IDS, provider)) return segment;
+      const at = segment.indexOf(provider);
+      return segment.slice(0, at) + PROVIDER_RUNTIME_IDS[provider]! + segment.slice(at + provider.length);
+    })
+    .join(",");
+}
+
 function buildRunnerEnv(appCfg: RunnerAppConfig): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
@@ -1522,7 +1540,7 @@ function buildRunnerEnv(appCfg: RunnerAppConfig): Record<string, string> {
   };
   const { chain } = effectiveModelChain(appCfg);
   if (chain !== undefined) {
-    runnerEnv.OMP_REVIEW_MODEL = chain;
+    runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain);
   }
   return runnerEnv;
 }
@@ -1552,7 +1570,9 @@ function buildRunnerCredentials(
   const addPool = (provider: string, rawKeys: readonly string[], source: "app" | "custom"): number => {
     const keys = rawKeys.filter((key) => key.trim() !== "");
     if (keys.length === 0) return 0;
-    pools[provider] = keys;
+    // Two stored ids can canonicalize to one runtime id: their pools merge
+    // rather than overwrite.
+    (pools[provider] ??= []).push(...keys);
     keyValues.push(...keys);
     if (emit) {
       log.info(
@@ -1572,10 +1592,10 @@ function buildRunnerCredentials(
       }
       continue;
     }
-    appKeys += addPool(provider, keys, "app");
+    appKeys += addPool(runtimeProviderId(provider), keys, "app");
   }
   for (const decl of customProviders ?? []) {
-    if (addPool(decl.provider_id, decl.api_keys, "custom") === 0 && emit) {
+    if (addPool(runtimeProviderId(decl.provider_id), decl.api_keys, "custom") === 0 && emit) {
       log.warn(
         { ...fields, provider: decl.provider_id, key_source: "custom" },
         "custom provider key pool is empty — no keys transported",
@@ -2163,12 +2183,18 @@ export async function runReviewAttempt(input: {
       return noLaunchState(entry);
   }
   const tokenUsageNonce = crypto.randomUUID();
+  const runnerModelOverrides =
+    modelOverrides === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(modelOverrides).map(([role, chain]) => [role, runtimeModelChain(chain)]),
+        );
   const runnerInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
-    ...(modelOverrides !== undefined ? { modelOverrides } : {}),
+    ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
     ...(customProviders !== undefined
       ? { customProviders: customProviders.map(toRunnerCustomProvider) }
       : {}),

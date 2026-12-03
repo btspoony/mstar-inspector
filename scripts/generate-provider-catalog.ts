@@ -121,6 +121,9 @@ type OmpSnapshot = {
 
 type BuiltinSpec = {
   id: string;
+  /** The installed omp provider id this product id resolves to at the runner
+   *  boundary (the stored id never changes). Omitted when they are equal. */
+  ompId?: string;
   sourceKey?: string;
   label: string;
   envName: string;
@@ -152,7 +155,7 @@ const BUILTIN_ORDER: BuiltinSpec[] = [
   { id: "zai", sourceKey: "zai", label: "Z.AI", envName: "ZAI_API_KEY" },
   { id: "umans", sourceKey: "umans-ai-coding-plan", label: "Umans AI Coding Plan", envName: "UMANS_AI_CODING_PLAN_API_KEY" },
   { id: "minimax", sourceKey: "minimax", label: "MiniMax", envName: "MINIMAX_API_KEY" },
-  { id: "opencode", sourceKey: "opencode", label: "OpenCode", envName: "OPENCODE_API_KEY" },
+  { id: "opencode", ompId: "opencode-zen", sourceKey: "opencode", label: "OpenCode", envName: "OPENCODE_API_KEY" },
   { id: "cursor", label: "Cursor", envName: "CURSOR_ACCESS_TOKEN", baseUrl: null, doc: "https://cursor.com/docs/api/overview" },
   {
     id: "ai-gateway",
@@ -177,6 +180,14 @@ if (
     `COMMON_PROVIDER_IDS must be a duplicate-free subset of the BUILTIN_ORDER ids — got ${JSON.stringify([...COMMON_PROVIDER_IDS])}`,
   );
 }
+
+/** Product (storage) builtin id → omp provider id, identities omitted. */
+const RUNTIME_IDS: Record<string, string> = Object.fromEntries(
+  BUILTIN_ORDER.filter((spec) => spec.ompId !== undefined && spec.ompId !== spec.id).map((spec) => [
+    spec.id,
+    spec.ompId!,
+  ]),
+);
 
 const TEMPLATES: Record<string, { label: string; baseUrl: string; api: string; models: string[]; doc: string }> = {
   "workers-ai": {
@@ -225,6 +236,30 @@ const MATERIALIZABLE_APIS: readonly string[] = [
 ];
 
 const ALLOWED_URL_PLACEHOLDERS: Record<string, true> = { account_id: true };
+
+/**
+ * Generation-time parity gate (exported for its own regression): every mapped
+ * builtin's runtime id is served by the installed omp snapshot, and no product
+ * id doubles as an omp provider id — a revived upstream id would make the
+ * product → runtime rewrite ambiguous. The daily refresh runs this path, so a
+ * retired upstream id turns the refresh red instead of shipping a dead alias.
+ */
+export function assertBuiltinRuntimeIds(omp: OmpSnapshot): void {
+  for (const spec of BUILTIN_ORDER) {
+    if (spec.ompId === undefined) continue;
+    const version = omp.source.version;
+    if (!omp.ompProviderIds.includes(spec.ompId)) {
+      throw new Error(
+        `builtin ${JSON.stringify(spec.id)} maps to omp provider ${JSON.stringify(spec.ompId)}, which omp ${version} does not serve — retired upstream? re-point the builtin spec before publishing the catalog`,
+      );
+    }
+    if (omp.ompProviderIds.includes(spec.id)) {
+      throw new Error(
+        `builtin product id ${JSON.stringify(spec.id)} is also an omp provider id in omp ${version} — the runtime mapping would be ambiguous; re-point the builtin spec`,
+      );
+    }
+  }
+}
 
 /** Pure catalog builder — exported so the collision guard is testable
  *  (tests/pipeline/providers.test.ts) without file I/O or spawning the
@@ -497,6 +532,7 @@ async function main(): Promise<void> {
   const snapshotPath = path.join(INPUTS_DIR, snapshotFile.file);
   const snapshot = JSON.parse(await readFile(snapshotPath, "utf8")) as Record<string, SnapshotProvider>;
   const omp = JSON.parse(await readFile(OMP_SNAPSHOT_PATH, "utf8")) as OmpSnapshot;
+  assertBuiltinRuntimeIds(omp);
   const { catalog, audit, sources, legacy } = buildCatalog(snapshot, omp);
   const { limits, skipped } = buildModelLimits(catalog, sources, snapshot);
 
@@ -504,6 +540,7 @@ async function main(): Promise<void> {
   const legacyLiteral = JSON.stringify(legacy, null, 2);
   const limitsLiteral = JSON.stringify(limits, null, 2);
   const builtinIdsLiteral = JSON.stringify(BUILTIN_ORDER.map((spec) => spec.id), null, 2);
+  const runtimeIdsLiteral = JSON.stringify(RUNTIME_IDS, null, 2);
   const commonIdsLiteral = JSON.stringify(COMMON_PROVIDER_IDS, null, 2);
   const wrapList = (items: string[]): string => (items.length === 0 ? "(none)" : items.join(", "));
   const overrides = omp.source.overrides ?? [];
@@ -584,6 +621,12 @@ ${overrides
  * per-run agent directory holds only the non-secret models.yml. \`envName\`
  * only marks allowlist membership (providerEnvName).
  *
+ * Runtime identity: a builtin whose omp provider id differs from its product
+ * (storage) id states that id once, in the generator's builtin spec, and
+ * \`PROVIDER_RUNTIME_IDS\` carries the resulting map into the runner boundary
+ * (\`runtimeProviderId\` / \`runtimeModelChain\`). Stored ids never change: keys,
+ * chains and \`reviews.model\` keep the product id.
+ *
  * Display grouping (AD-547): \`PROVIDER_IDS_COMMON\` is a
  * DISPLAY-ONLY regroup of the settings picker (常用 providers first, the
  * rest under the 目录模板 group). It carries ZERO runner semantics — the
@@ -629,6 +672,17 @@ export const LEGACY_PROVIDER_IDS: Readonly<Record<string, string>> = Object.free
 /** The builtin tier ids in exact mapping order (the dashboard's PROVIDER_IDS
  *  allowlist sequence — AL-24-5, \`ark\` last). */
 export const PROVIDER_IDS_BUILTIN: readonly string[] = Object.freeze(${builtinIdsLiteral});
+
+/** Product (storage) builtin id → the omp provider id the runner must see.
+ *  Identities are omitted. Stored ids never change: only the runner boundary
+ *  (\`runtimeProviderId\` / \`runtimeModelChain\`) applies this map. */
+export const PROVIDER_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze(${runtimeIdsLiteral});
+
+/** The omp provider id a stored builtin id resolves to. Own-property lookup:
+ *  a plain index would answer "constructor". */
+export function runtimeProviderId(providerId: string): string {
+  return Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId) ? PROVIDER_RUNTIME_IDS[providerId]! : providerId;
+}
 
 /** Display-only grouping of the settings picker (AD-547): the 常用
  *  tier shown first in the Add-provider picker — a frozen subset of

@@ -28,6 +28,12 @@
  * per-run agent directory holds only the non-secret models.yml. `envName`
  * only marks allowlist membership (providerEnvName).
  *
+ * Runtime identity: a builtin whose omp provider id differs from its product
+ * (storage) id states that id once, in the generator's builtin spec, and
+ * `PROVIDER_RUNTIME_IDS` carries the resulting map into the runner boundary
+ * (`runtimeProviderId` / `runtimeModelChain`). Stored ids never change: keys,
+ * chains and `reviews.model` keep the product id.
+ *
  * Display grouping (AD-547): `PROVIDER_IDS_COMMON` is a
  * DISPLAY-ONLY regroup of the settings picker (常用 providers first, the
  * rest under the 目录模板 group). It carries ZERO runner semantics — the
@@ -14190,6 +14196,19 @@ export const PROVIDER_IDS_BUILTIN: readonly string[] = Object.freeze([
   "wafer-serverless",
   "ark"
 ]);
+
+/** Product (storage) builtin id → the omp provider id the runner must see.
+ *  Identities are omitted. Stored ids never change: only the runner boundary
+ *  (`runtimeProviderId` / `runtimeModelChain`) applies this map. */
+export const PROVIDER_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze({
+  "opencode": "opencode-zen"
+});
+
+/** The omp provider id a stored builtin id resolves to. Own-property lookup:
+ *  a plain index would answer "constructor". */
+export function runtimeProviderId(providerId: string): string {
+  return Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId) ? PROVIDER_RUNTIME_IDS[providerId]! : providerId;
+}
 
 /** Display-only grouping of the settings picker (AD-547): the 常用
  *  tier shown first in the Add-provider picker — a frozen subset of

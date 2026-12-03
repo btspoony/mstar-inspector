@@ -163,7 +163,7 @@ import { createSecretbox } from "./secretbox";
 import { readBotWriteTarget, targetStateOf, type TargetState } from "./apps-store";
 import type { WorkspaceRole } from "./workspace-store";
 import { builtinProbeCanRejectKey, customProbeCanRejectKey } from "./provider-verify";
-import { PROVIDER_CATALOG, PROVIDER_IDS_BUILTIN } from "../contracts/provider-catalog.generated";
+import { PROVIDER_CATALOG, PROVIDER_IDS_BUILTIN, PROVIDER_RUNTIME_IDS } from "../contracts/provider-catalog.generated";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../contracts/provider-models";
 
 /**
@@ -826,6 +826,11 @@ function assertCustomProvider(decl: AppCustomProvider, plainKey: string): void {
   if (PROVIDER_IDS.includes(decl.provider_id)) {
     throw new InvalidCustomProviderError(
       `custom provider id ${JSON.stringify(decl.provider_id)} collides with a built-in provider id`,
+    );
+  }
+  if (Object.values(PROVIDER_RUNTIME_IDS).includes(decl.provider_id)) {
+    throw new InvalidCustomProviderError(
+      `custom provider id ${JSON.stringify(decl.provider_id)} collides with a built-in provider's runtime id`,
     );
   }
   if (!isValidCustomProviderBaseUrl(decl.base_url)) {

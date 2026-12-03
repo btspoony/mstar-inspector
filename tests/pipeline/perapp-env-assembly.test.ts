@@ -15,6 +15,7 @@ import { inlineWorkflowStarter } from "../helpers/workflow-route";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
 import type { ConsumerLog, ConsumerLogFields, PipelineEnv } from "../../src/pipeline/consumer";
 import { runnerTimeoutMs } from "../../src/review-budget";
+import { runtimeModelChain } from "../../src/pipeline/review-attempt";
 
 const TEST_KEY = Buffer.alloc(32, 11).toString("base64");
 const PEM_X = fakePem("FAKE-APP-X-PEM");
@@ -759,6 +760,48 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
   });
 });
 
+
+describe("builtin runtime identity at the runner boundary", () => {
+  test("runtimeModelChain rewrites only a mapped selector's provider prefix, byte for byte", () => {
+    expect(runtimeModelChain("opencode/deepseek-v4.1-flash:high, deepseek/deepseek-flash")).toBe(
+      "opencode-zen/deepseek-v4.1-flash:high, deepseek/deepseek-flash",
+    );
+    expect(runtimeModelChain(" opencode/deepseek-v4.1-flash , ")).toBe(" opencode-zen/deepseek-v4.1-flash , ");
+    expect(runtimeModelChain(" anthropic/claude-x ,, ")).toBe(" anthropic/claude-x ,, ");
+    expect(runtimeModelChain("opencode/opencode-model")).toBe("opencode-zen/opencode-model");
+  });
+
+  test("an opencode App reaches the runner as opencode-zen (env chain + credential pool) while reviews.model keeps the stored head", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    await configureApp(db, appX.id, " opencode/deepseek-v4.1-flash:high , ", { opencode: sk("zen-key-0042") });
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
+
+    expect(runnerEnvs()[0]!.OMP_REVIEW_MODEL).toBe(" opencode-zen/deepseek-v4.1-flash:high , ");
+    expect(runnerPools()[0]!["opencode-zen"]).toEqual([sk("zen-key-0042")]);
+    expect(runnerPools()[0]!.opencode).toBeUndefined();
+    const rows = db.raw.query("SELECT model FROM reviews").all() as Array<{ model: string | null }>;
+    expect(rows).toEqual([{ model: "opencode/deepseek-v4.1-flash:high" }]);
+  });
+
+  test("every seat override chain receives the same provider mapping", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const appX = await seedApp(db, "app-x");
+    await configureApp(db, appX.id, "opencode/deepseek-v4.1-flash", { opencode: sk("zen-seat-key") });
+    await mapRole(db, appX.id, "code-reviewer", "opencode/deepseek-v4.1-flash:thinking,opencode/deepseek-v4.1-flash");
+    const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
+
+    await consumer(makeBatch(makePayload({ botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
+
+    expect(runnerInputs()[0]!.modelOverrides).toEqual({
+      "code-reviewer": "opencode-zen/deepseek-v4.1-flash:thinking,opencode-zen/deepseek-v4.1-flash",
+    });
+  });
+});
 
 describe("runner input modelOverrides threading", () => {
   test("app message with a role map: the input JSON carries modelOverrides exactly as mapped (:thinking suffix verbatim)", async () => {
