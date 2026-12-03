@@ -122,7 +122,7 @@ import {
   type IdempotencyKey,
 } from "../contracts/idem";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
-import { providerEnvName } from "./provider-catalog";
+import { LEGACY_BUILTIN_RUNTIME_IDS, providerEnvName, runtimeProviderId } from "./provider-catalog";
 import { redactExactSecrets, redactSecrets } from "./redact";
 import { createArtifactStore } from "../store/artifact-store";
 import { createFailureStore, QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
@@ -616,8 +616,16 @@ function assertAppConfigComplete(
   }
   const availableProviders = new Set<string>();
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
-    if (providerEnvName(provider) !== undefined && keys.some((key) => key.trim() !== "")) {
+    // A stored row is usable when it is a current builtin OR one of the
+    // product ids the builtin tier retired (its key is transported under the
+    // mapped omp id). Both faces enter the set so a stored chain resolves by
+    // its stored id and an upstream-id chain resolves by the runtime id.
+    if (
+      (providerEnvName(provider) !== undefined || Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) &&
+      keys.some((key) => key.trim() !== "")
+    ) {
       availableProviders.add(provider);
+      availableProviders.add(runtimeProviderId(provider));
     }
   }
   for (const decl of customProviders ?? []) {
@@ -649,11 +657,13 @@ function assertAppConfigComplete(
       const provider = selector.split("/")[0]!.trim();
       if (!availableProviders.has(provider)) {
         const where = role === null ? "" : `role override \`${role}\` `;
-        throw new Error(
-          provider === "ark-plan"
-            ? `per-App config incomplete: app ${appId}: ${where}the ark-plan provider was removed — point the chain at a provider the runtime serves (a built-in catalog provider with its key configured, or your own declaration)`
-            : `per-App config incomplete: app ${appId}: ${where}provider ${provider} has no configured key`,
-        );
+        const retirement =
+          provider === "ark" || provider === "ark-plan"
+            ? "the ark provider was retired — configure the `volcengine` catalog template (or your own declaration) and point the chain at it"
+            : provider === "cursor"
+              ? "the cursor provider was removed — remove it from the model chain"
+              : `provider ${provider} has no configured key`;
+        throw new Error(`per-App config incomplete: app ${appId}: ${where}${retirement}`);
       }
     }
   }

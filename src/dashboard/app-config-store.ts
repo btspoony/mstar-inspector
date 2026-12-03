@@ -163,7 +163,13 @@ import { createSecretbox } from "./secretbox";
 import { readBotWriteTarget, targetStateOf, type TargetState } from "./apps-store";
 import type { WorkspaceRole } from "./workspace-store";
 import { builtinProbeCanRejectKey, customProbeCanRejectKey } from "./provider-verify";
-import { PROVIDER_CATALOG, PROVIDER_IDS_BUILTIN } from "../contracts/provider-catalog.generated";
+import {
+  LEGACY_BUILTIN_RUNTIME_IDS,
+  PROVIDER_CATALOG,
+  PROVIDER_IDS_BUILTIN,
+  PROVIDER_RUNTIME_IDS,
+  runtimeProviderId,
+} from "../contracts/provider-catalog.generated";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../contracts/provider-models";
 
 /**
@@ -369,15 +375,13 @@ export type VerifiedModels = {
 
 /**
  * The provider id allowlist — the builtin tier of the generated provider
- * catalog (19 builtin-tier provider ids incl. `ark`, same order).
+ * catalog (the sole builtin, `opencode`).
  * Re-exported from the generated contract: the catalog SSOT
  * lives in src/contracts/provider-catalog.generated.ts — a
  * dashboard-importable pure-data module (Q2 forbids dashboard → pipeline
  * imports, so the mirror is a re-export of the CONTRACT, not a hand copy).
  */
 export const PROVIDER_IDS: readonly string[] = PROVIDER_IDS_BUILTIN;
-
-const RETIRED_PROVIDER_ALIASES: Readonly<Record<string, string>> = { "ark-plan": "ark" };
 
 /**
  * The dashboard's catalog mirror (spec §5) —
@@ -403,6 +407,8 @@ export type ProviderMirrorEntry = {
     baseUrl: string | null;
     models: readonly string[];
   }[];
+  /** Discoverable only: the vendor's native protocols are not declarable. */
+  catalogOnly?: true;
 };
 
 export const PROVIDER_META: Record<string, ProviderMirrorEntry> = PROVIDER_CATALOG;
@@ -828,6 +834,11 @@ function assertCustomProvider(decl: AppCustomProvider, plainKey: string): void {
       `custom provider id ${JSON.stringify(decl.provider_id)} collides with a built-in provider id`,
     );
   }
+  if (Object.values(PROVIDER_RUNTIME_IDS).includes(decl.provider_id)) {
+    throw new InvalidCustomProviderError(
+      `custom provider id ${JSON.stringify(decl.provider_id)} collides with a built-in provider's runtime id`,
+    );
+  }
   if (!isValidCustomProviderBaseUrl(decl.base_url)) {
     throw new InvalidCustomProviderError(
       `custom provider base URL must be a valid https URL with a host: ${JSON.stringify(decl.base_url)}`,
@@ -945,6 +956,98 @@ export type AppConfigD1 = {
   prepare(query: string): AppConfigStatement;
   batch(statements: AppConfigStatement[]): Promise<AppConfigBatchResult[]>;
 };
+
+/** A retired/builtin provider id that still backs stored data in this App. */
+export class LegacyProviderIdInUseError extends Error {
+  readonly providerId: string;
+  readonly legacyProviderId: string;
+  constructor(providerId: string, legacyProviderId: string) {
+    super(
+      `provider id ${JSON.stringify(providerId)} collides with this App's stored legacy provider ${JSON.stringify(legacyProviderId)} — remove its keys or chains first, or choose a new custom provider id`,
+    );
+    this.name = "LegacyProviderIdInUseError";
+    this.providerId = providerId;
+    this.legacyProviderId = legacyProviderId;
+  }
+}
+
+/** Whether this id belongs to the legacy/builtin runtime space at all. */
+export function isLegacyRuntimeClaimedId(providerId: string): boolean {
+  const canonical = runtimeProviderId(providerId);
+  return (
+    Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId) ||
+    Object.values(LEGACY_BUILTIN_RUNTIME_IDS).includes(canonical)
+  );
+}
+
+function selectorProviderIds(chain: string | null): string[] {
+  if (chain === null) return [];
+  return chain
+    .split(",")
+    .map((segment) => segment.trim().split("/")[0]?.trim() ?? "")
+    .filter((provider) => provider !== "");
+}
+
+async function storedKeyProviderFor(
+  db: AppConfigD1,
+  appId: string,
+  canonical: string,
+): Promise<string | null> {
+  const rows = await db
+    .prepare(`SELECT DISTINCT provider FROM bot_provider_keys WHERE bot_id = ? ORDER BY provider ASC`)
+    .bind(appId)
+    .all<{ provider: string }>();
+  // Compare by the CANONICAL runtime id: a stored `gemini` key collides with a
+  // custom `google` declaration (and vice versa).
+  for (const row of rows.results) {
+    if (runtimeProviderId(row.provider) === canonical) return row.provider;
+  }
+  return null;
+}
+
+async function storedChainProviderFor(
+  db: AppConfigD1,
+  appId: string,
+  canonical: string,
+): Promise<string | null> {
+  const rows = await db
+    .prepare(`SELECT chain FROM bot_model_chains WHERE bot_id = ? ORDER BY name ASC`)
+    .bind(appId)
+    .all<{ chain: string | null }>();
+  for (const row of rows.results) {
+    for (const provider of selectorProviderIds(row.chain)) {
+      if (runtimeProviderId(provider) === canonical) return provider;
+    }
+  }
+  return null;
+}
+
+/**
+ * The stored provider id a declaration would collide with, or null.
+ *
+ * A declaration created for an id in the legacy/builtin runtime space is
+ * refused while the App still holds data under the SAME canonical provider:
+ *   - a stored legacy key row (any write: a rotated declaration must not merge
+ *     pools), compared canonically (`google` ↔ `gemini`);
+ *   - on CREATE only, any stored chain/seat selector naming that canonical
+ *     provider — the declaration must not hijack an existing chain. An UPDATE
+ *     skips chains so the declaration can save and then edit its own chain.
+ * Seats reference named chains and every named chain is a `bot_model_chains`
+ * row, so scanning that table covers both.
+ */
+export async function findLegacyProviderCollision(
+  db: AppConfigD1,
+  appId: string,
+  providerId: string,
+  mode: "create" | "update" = "create",
+): Promise<string | null> {
+  if (!isLegacyRuntimeClaimedId(providerId)) return null;
+  const canonical = runtimeProviderId(providerId);
+  const keyProvider = await storedKeyProviderFor(db, appId, canonical);
+  if (keyProvider !== null) return keyProvider;
+  if (mode === "update") return null;
+  return storedChainProviderFor(db, appId, canonical);
+}
 
 /** Whose bot a configuration write targets, and the authority claimed. */
 export type BotWriteAuthority = {
@@ -1487,22 +1590,29 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId)
         .all<AppProviderModelsRow>();
       const rows = await readKeyRows(PROVIDER_KEY_TABLE, appId);
-      const byProvider = new Map<string, Map<string, string[]>>();
+      // Group by the runtime id so evidence and key rows still intersect across
+      // a retired/new product-id pair, but REPORT the stored product id: the
+      // model dropdown must offer the id a chain is stored under (opencode,
+      // gemini, …), never the internal omp id.
+      const byRuntime = new Map<string, { perKey: Map<string, string[]>; storedProvider: string }>();
       for (const row of evidence.results) {
-        const provider = RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider;
-        const perKey = byProvider.get(provider) ?? new Map<string, string[]>();
-        perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
-        byProvider.set(provider, perKey);
+        const runtime = runtimeProviderId(row.provider);
+        const entry = byRuntime.get(runtime) ?? { perKey: new Map<string, string[]>(), storedProvider: row.provider };
+        entry.perKey.set(row.key_id, parseModelIdsJson(row.models_json, "bot_provider_models.models_json"));
+        byRuntime.set(runtime, entry);
+      }
+      const keyRowsByRuntime = new Map<string, AppProviderKeyRow[]>();
+      for (const row of rows) {
+        const runtime = runtimeProviderId(row.provider);
+        (keyRowsByRuntime.get(runtime) ?? keyRowsByRuntime.set(runtime, []).get(runtime)!).push(row);
       }
       const entries: VerifiedModels[] = [];
-      for (const [provider, perKey] of byProvider) {
-        const poolKeyIds = new Set(
-          rows.filter((row) => row.provider === provider).map((row) => row.key_id),
-        );
-        if (poolKeyIds.size === 0) continue;
+      for (const [runtime, entry] of byRuntime) {
+        const keyRows = keyRowsByRuntime.get(runtime) ?? [];
+        if (keyRows.length === 0) continue;
         let models: string[] | null = null;
-        for (const keyId of poolKeyIds) {
-          const report = perKey.get(keyId);
+        for (const keyRow of keyRows) {
+          const report = entry.perKey.get(keyRow.key_id);
           if (report === undefined) {
             models = null;
             break;
@@ -1510,9 +1620,10 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
           models = models === null ? report : models.filter((model) => report.includes(model));
         }
         const fetchedAt = evidence.results
-          .filter((row) => (RETIRED_PROVIDER_ALIASES[row.provider] ?? row.provider) === provider)
+          .filter((row) => runtimeProviderId(row.provider) === runtime)
           .reduce((latest, row) => (row.fetched_at > latest ? row.fetched_at : latest), "");
-        entries.push({ provider, models: models ?? [], fetched_at: fetchedAt });
+        // The configured pool's own id is the selector prefix its chains use.
+        entries.push({ provider: keyRows[0]!.provider, models: models ?? [], fetched_at: fetchedAt });
       }
       return entries;
     },
@@ -1653,6 +1764,18 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId, decl.provider_id)
         .first<{ provider_id: string; base_url: string; api: string }>();
       const isNew = stored === null;
+      // Re-checked here (not only in the route) so a declaration write racing
+      // a legacy key/chain write still fails closed. Chain references matter on
+      // CREATE only; an UPDATE is the declaration's own chain.
+      const legacyCollision = await findLegacyProviderCollision(
+        db,
+        appId,
+        decl.provider_id,
+        isNew ? "create" : "update",
+      );
+      if (legacyCollision !== null) {
+        throw new LegacyProviderIdInUseError(decl.provider_id, legacyCollision);
+      }
       const pool = await readKeyRows(CUSTOM_KEY_TABLE, appId, decl.provider_id);
       if (!isNew && pool.length > 0 && (stored.base_url !== decl.base_url || stored.api !== decl.api)) {
         throw new ProviderEndpointLockedError(decl.provider_id);
@@ -1901,7 +2024,37 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(appId)
         .all<CustomProviderKeyJoinRow>();
       const pools = new Map<string, { decl: Omit<CustomProviderConsumerConfig, "api_keys">; keys: AppProviderKeyRow[] }>();
+      // A legacy key pool is the collision that actually merges credentials; a
+      // chain naming the declaration is how the custom provider is used, so it
+      // does not block the read. Canonical ids are compared, so a custom
+      // `google` declaration meets a stored legacy `gemini` pool.
+      const canonicalKeyProviders = new Map<string, string>();
+      if (res.results.some((row) => isLegacyRuntimeClaimedId(row.provider_id))) {
+        const keyRows = await db
+          .prepare(`SELECT DISTINCT provider FROM bot_provider_keys WHERE bot_id = ? ORDER BY provider ASC`)
+          .bind(appId)
+          .all<{ provider: string }>();
+        for (const row of keyRows.results) {
+          const canonical = runtimeProviderId(row.provider);
+          if (!canonicalKeyProviders.has(canonical)) canonicalKeyProviders.set(canonical, row.provider);
+        }
+      }
       for (const row of res.results) {
+        // A declaration sharing the builtin's runner id (or a retired id that
+        // still has a legacy key pool) would merge the two credentials and let
+        // the runner silently resolve to whichever definition wins. Fail closed
+        // here — before any decryption — so the run never starts.
+        if (Object.values(PROVIDER_RUNTIME_IDS).includes(row.provider_id)) {
+          throw new Error(
+            `custom provider ${JSON.stringify(row.provider_id)} collides with a built-in provider's runtime id — remove or rename this stored declaration before reviews can run`,
+          );
+        }
+        const legacyKeyProvider = canonicalKeyProviders.get(runtimeProviderId(row.provider_id));
+        if (legacyKeyProvider !== undefined) {
+          throw new Error(
+            `custom provider ${JSON.stringify(row.provider_id)} collides with this App's stored legacy provider ${JSON.stringify(legacyKeyProvider)} — remove the stored legacy key or rename this declaration before reviews can run`,
+          );
+        }
         let entry = pools.get(row.provider_id);
         if (entry === undefined) {
           const modelIds = parseModelIdsJson(row.model_ids, "bot_custom_providers.model_ids");

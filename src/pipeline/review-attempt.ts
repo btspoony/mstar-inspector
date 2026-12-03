@@ -14,7 +14,7 @@ import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
 import { encodeCredentialPayload, type CredentialPools } from "../../packages/shared/src/credential-payload";
-import { providerEnvName } from "./provider-catalog";
+import { LEGACY_BUILTIN_RUNTIME_IDS, providerEnvName, runtimeProviderId } from "./provider-catalog";
 import { redactDocument, redactExactSecrets, redactSecrets } from "./redact";
 import { EXEC_TIMEOUT_GIT_MS, POST_RUNNER_READ_TIMEOUT_MS, type RunnerBudgetAnchor } from "../review-budget";
 import type { FailureStage } from "../store/failure-store";
@@ -1515,14 +1515,47 @@ function toRunnerCustomProvider(provider: CustomProviderConsumerConfig): CustomP
   return declaration;
 }
 
-function buildRunnerEnv(appCfg: RunnerAppConfig): Record<string, string> {
+const NO_CUSTOM_PROVIDER_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * The stored chain as omp names the provider: only a mapped selector's
+ * provider prefix changes; every other byte (order, whitespace, model id,
+ * thinking suffix) is kept. `reviews.model` records the STORED head selector,
+ * so the version row never carries the runtime id.
+ *
+ * A provider id the App declares as a CUSTOM provider is never rewritten: its
+ * key pool stays under the declaration id by design, so mapping `gemini` to
+ * `google` would pair the wrong credential with the chain. The legacy builtin
+ * mapping therefore applies only when no declaration claims that id.
+ */
+export function runtimeModelChain(
+  chain: string,
+  customProviderIds: ReadonlySet<string> = NO_CUSTOM_PROVIDER_IDS,
+): string {
+  return chain
+    .split(",")
+    .map((segment) => {
+      const provider = segment.trim().split("/")[0] ?? "";
+      if (customProviderIds.has(provider)) return segment;
+      const runtime = runtimeProviderId(provider);
+      if (runtime === provider) return segment;
+      const at = segment.indexOf(provider);
+      return segment.slice(0, at) + runtime + segment.slice(at + provider.length);
+    })
+    .join(",");
+}
+
+function buildRunnerEnv(
+  appCfg: RunnerAppConfig,
+  customProviderIds: ReadonlySet<string>,
+): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
     PI_CODING_AGENT_DIR: OMP_AGENT_DIR,
   };
   const { chain } = effectiveModelChain(appCfg);
   if (chain !== undefined) {
-    runnerEnv.OMP_REVIEW_MODEL = chain;
+    runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
   }
   return runnerEnv;
 }
@@ -1546,13 +1579,18 @@ function buildRunnerCredentials(
   customProviders?: readonly CustomProviderConsumerConfig[],
 ): { payload: string | undefined; keyValues: string[] } {
   const emit = log !== undefined && fields !== undefined;
-  const pools: CredentialPools = {};
+  // Own-key-only dictionary: a declarable custom id may be `constructor`, and a
+  // plain object would resolve that to Object.prototype.constructor instead of
+  // this App's pool. (F-002)
+  const pools: CredentialPools = Object.create(null) as CredentialPools;
   const keyValues: string[] = [];
   let appKeys = 0;
   const addPool = (provider: string, rawKeys: readonly string[], source: "app" | "custom"): number => {
     const keys = rawKeys.filter((key) => key.trim() !== "");
     if (keys.length === 0) return 0;
-    pools[provider] = keys;
+    // Two stored ids can canonicalize to one runtime id: their pools merge
+    // rather than overwrite.
+    (pools[provider] ??= []).push(...keys);
     keyValues.push(...keys);
     if (emit) {
       log.info(
@@ -1563,7 +1601,9 @@ function buildRunnerCredentials(
     return keys.length;
   };
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
-    if (providerEnvName(provider) === undefined) {
+    // Admitted: a current builtin or a product id the builtin tier retired.
+    // Anything else is an arbitrary id and stays out of the builtin pools.
+    if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
       if (emit) {
         log.warn(
           { ...fields, provider },
@@ -1572,9 +1612,11 @@ function buildRunnerCredentials(
       }
       continue;
     }
-    appKeys += addPool(provider, keys, "app");
+    appKeys += addPool(runtimeProviderId(provider), keys, "app");
   }
   for (const decl of customProviders ?? []) {
+    // A declaration's pool stays under its own id: its models.yml provider is
+    // that id, and rewriting it would smuggle a custom id into a builtin pool.
     if (addPool(decl.provider_id, decl.api_keys, "custom") === 0 && emit) {
       log.warn(
         { ...fields, provider: decl.provider_id, key_source: "custom" },
@@ -2163,12 +2205,24 @@ export async function runReviewAttempt(input: {
       return noLaunchState(entry);
   }
   const tokenUsageNonce = crypto.randomUUID();
+  const customProviderIds: ReadonlySet<string> = new Set(
+    (customProviders ?? []).map((provider) => provider.provider_id),
+  );
+  const runnerModelOverrides =
+    modelOverrides === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(modelOverrides).map(([role, chain]) => [
+            role,
+            runtimeModelChain(chain, customProviderIds),
+          ]),
+        );
   const runnerInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
-    ...(modelOverrides !== undefined ? { modelOverrides } : {}),
+    ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
     ...(customProviders !== undefined
       ? { customProviders: customProviders.map(toRunnerCustomProvider) }
       : {}),
@@ -2216,7 +2270,7 @@ export async function runReviewAttempt(input: {
   }
 
   progress.failureStage = "runner";
-  const runnerEnv = buildRunnerEnv(appCfg);
+  const runnerEnv = buildRunnerEnv(appCfg, customProviderIds);
   const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders);
   progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
   const gateSecretsEnc = await sealGateSecrets(

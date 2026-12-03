@@ -145,7 +145,7 @@ async function makeDeps(
     githubAppId: 424242,
   });
   deps.runnerConfigs.set(TEST_RUNNER_KEY, {
-    appCfg: { keys: { ark: ["sk-test"] }, modelChain: "ark/deepseek-v4-flash" },
+    appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4.1-flash" },
     modelOverrides: undefined,
     customProviders: undefined,
   });
@@ -1472,7 +1472,7 @@ describe("the workflow host entry", () => {
     expect(deps.runnerConfigs.size).toBe(0);
 
     const config = await ensureRunnerConfig(payload, deps);
-    expect(config.appCfg.modelChain).toBe("ark/deepseek-v4-flash");
+    expect(config.appCfg.modelChain).toBe("opencode/deepseek-v4.1-flash");
     expect(deps.runnerConfigs.get(TEST_RUNNER_KEY)).toBe(config);
   });
 });
@@ -2147,7 +2147,7 @@ describe("the SEC-01 publish gate", () => {
     const { deps, db } = await makeDeps();
     if (writeTimeKey) {
       deps.runnerConfigs.set(TEST_RUNNER_KEY, {
-        appCfg: { keys: { ark: [KEY] }, modelChain: "ark/deepseek-v4-flash" },
+        appCfg: { keys: { opencode: [KEY] }, modelChain: "opencode/deepseek-v4.1-flash" },
         modelOverrides: undefined,
         customProviders: undefined,
       });
@@ -2259,7 +2259,7 @@ describe("the SEC-01 publish gate", () => {
   }> {
     const { deps: paying, db } = await makeDeps();
     paying.runnerConfigs.set(TEST_RUNNER_KEY, {
-      appCfg: { keys: { ark: [paidKey] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [paidKey] }, modelChain: "opencode/deepseek-v4.1-flash" },
       modelOverrides: undefined,
       customProviders: undefined,
     });
@@ -2375,7 +2375,7 @@ describe("the SEC-01 publish gate", () => {
     // note: The set the session actually handed the model is the paid key; the App
     // config a resumed host would re-resolve holds a DIFFERENT key (`ark-key`).
     expect(session).toContain(paidKey);
-    expect(session).not.toContain("ark-key");
+    expect(session).not.toContain("opencode-key");
     // The encoded echo survived the paying host's own write-time redaction.
     const launch = db.raw
       .prepare("SELECT result_json FROM review_launches WHERE attempt_id = ?")
@@ -2741,7 +2741,7 @@ describe("the SEC-01 publish gate", () => {
     const { deps: paying, db } = await makeDeps();
     if (seed !== undefined) await seed(db);
     paying.runnerConfigs.set(TEST_RUNNER_KEY, {
-      appCfg: { keys: { ark: [paidKey] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [paidKey] }, modelChain: "opencode/deepseek-v4.1-flash" },
       modelOverrides: undefined,
       customProviders: undefined,
     });
@@ -4986,7 +4986,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const paidKey = "sk-step-boundary-secret-1";
     const { deps, db } = await makeDeps();
     deps.runnerConfigs.set(TEST_RUNNER_KEY, {
-      appCfg: { keys: { ark: [paidKey] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [paidKey] }, modelChain: "opencode/deepseek-v4.1-flash" },
       modelOverrides: undefined,
       customProviders: undefined,
     });
@@ -5100,7 +5100,7 @@ describe("the runner's last traced stage", () => {
     const paidKey = "9d1f4c0a-77b3-4a1e-9a55-c0ffee123456";
     const { deps, db } = await makeDeps();
     deps.runnerConfigs.set(TEST_RUNNER_KEY, {
-      appCfg: { keys: { ark: [paidKey] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [paidKey] }, modelChain: "opencode/deepseek-v4.1-flash" },
       modelOverrides: undefined,
       customProviders: undefined,
     });

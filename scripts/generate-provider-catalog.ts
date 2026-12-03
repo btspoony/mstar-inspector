@@ -23,14 +23,13 @@
  *      fetch date it carries is the pin regeneration reports. In this snapshot
  *      the `api` field carries the provider's default base URL and `limits`
  *      carries every model's `{context, output}` token sizes.
- *   2. The omp-facing override table below — the SSOT for the runner
- *      contract: the 19 builtin ids in mapping order, their labels (the
- *      existing picker labels) and their env-name injection names (omp's
- *      built-in provider discovery, WF-004 — NOT models.dev's env arrays,
- *      which differ for e.g. `zai` (ZHIPU_API_KEY) and `gemini`
- *      (GEMINI_API_KEY)). models.dev fills the ecosystem metadata (default
- *      base URL, representative model ids, docs) for every id it carries;
- *      ids it lacks (cursor) get local metadata.
+ *   2. The builtin spec below — the ONLY hand-maintained policy: one product
+ *      (storage) id, its label, and the installed omp provider id it resolves
+ *      to at the runner boundary. The row's env name, base URL, api
+ *      protocols and model vocabulary are all derived from that omp record;
+ *      models.dev fills the docs URL and the per-model size table. Every other
+ *      Provider reaches the catalog from upstream (models.dev breadth or the
+ *      omp union) as a template row.
  *   3. The hand-curated `workers-ai` template — preserved verbatim; the
  *      snapshot's `cloudflare-workers-ai` row is deduped into it.
  *   4. `scripts/provider-catalog/generated/omp-api-key-providers.json` — a vendored
@@ -44,8 +43,7 @@
  * entry — deterministic, auditable skips only (each rule and its skip count
  * are named in the generated file's header comment):
  *   (a) snapshot keys consumed as a builtin `sourceKey` — excluded so no
- *       duplicate vendor row appears beside the builtin tier (e.g. a
- *       `google` template next to the `gemini` builtin);
+ *       duplicate vendor row appears beside the builtin row;
  *   (b) keys deduped into a hand-curated template (`cloudflare-workers-ai`
  *       → the verbatim `workers-ai` entry);
  *   (c) ids failing CUSTOM_PROVIDER_ID_PATTERN
@@ -108,6 +106,8 @@ type OmpSnapshot = {
     api: string;
     models: string[];
     sourceProviderId?: string;
+    /** Discoverable metadata only (native protocol not declarable). */
+    catalogOnly?: boolean;
   }[];
   ompProviderIds: string[];
   ownsSnapshotKeys?: string[];
@@ -120,53 +120,23 @@ type OmpSnapshot = {
 };
 
 type BuiltinSpec = {
+  /** Product (storage) id — the only hand-maintained value; keys, chains and
+   *  reviews.model keep it. */
   id: string;
+  /** The installed omp provider id this product id resolves to at the runner
+   *  boundary. Omitted only when the two ids are equal. */
+  ompId?: string;
+  /** models.dev key the per-model size table draws from (a separate input
+   *  from the omp record). */
   sourceKey?: string;
   label: string;
-  envName: string;
-  baseUrl?: string | null;
-  api?: string;
-  doc?: string | null;
-  modelCount?: number;
 };
 
 const BUILTIN_ORDER: BuiltinSpec[] = [
-  { id: "anthropic", sourceKey: "anthropic", label: "Anthropic", envName: "ANTHROPIC_API_KEY" },
-  { id: "openai", sourceKey: "openai", label: "OpenAI", envName: "OPENAI_API_KEY" },
-  { id: "gemini", sourceKey: "google", label: "Google Gemini", envName: "GEMINI_API_KEY" },
-  { id: "copilot", sourceKey: "github-copilot", label: "GitHub Copilot", envName: "COPILOT_GITHUB_TOKEN" },
-  {
-    id: "azure-openai",
-    sourceKey: "azure",
-    label: "Azure OpenAI",
-    envName: "AZURE_OPENAI_API_KEY",
-    baseUrl: "https://{resource}.openai.azure.com/openai/deployments/{deployment}",
-    api: "openai-completions",
-  },
-  { id: "groq", sourceKey: "groq", label: "Groq", envName: "GROQ_API_KEY" },
-  { id: "cerebras", sourceKey: "cerebras", label: "Cerebras", envName: "CEREBRAS_API_KEY" },
-  { id: "xai", sourceKey: "xai", label: "xAI", envName: "XAI_API_KEY" },
-  { id: "openrouter", sourceKey: "openrouter", label: "OpenRouter", envName: "OPENROUTER_API_KEY" },
-  { id: "kilo", sourceKey: "kilo", label: "Kilo", envName: "KILO_API_KEY" },
-  { id: "mistral", sourceKey: "mistral", label: "Mistral", envName: "MISTRAL_API_KEY" },
-  { id: "zai", sourceKey: "zai", label: "Z.AI", envName: "ZAI_API_KEY" },
-  { id: "umans", sourceKey: "umans-ai-coding-plan", label: "Umans AI Coding Plan", envName: "UMANS_AI_CODING_PLAN_API_KEY" },
-  { id: "minimax", sourceKey: "minimax", label: "MiniMax", envName: "MINIMAX_API_KEY" },
-  { id: "opencode", sourceKey: "opencode", label: "OpenCode", envName: "OPENCODE_API_KEY" },
-  { id: "cursor", label: "Cursor", envName: "CURSOR_ACCESS_TOKEN", baseUrl: null, doc: "https://cursor.com/docs/api/overview" },
-  {
-    id: "ai-gateway",
-    sourceKey: "cloudflare-ai-gateway",
-    label: "AI Gateway",
-    envName: "AI_GATEWAY_API_KEY",
-    baseUrl: "https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway}",
-    api: "openai-completions",
-  },
-  { id: "wafer-serverless", sourceKey: "wafer.ai", label: "Wafer Serverless", envName: "WAFER_SERVERLESS_API_KEY" },
-  { id: "ark", sourceKey: "volcengine", label: "Ark", envName: "ARK_API_KEY" },
+  { id: "opencode", ompId: "opencode-zen", sourceKey: "opencode", label: "OpenCode" },
 ];
 
-const COMMON_PROVIDER_IDS: readonly string[] = ["anthropic", "openai", "gemini", "copilot", "xai"];
+const COMMON_PROVIDER_IDS: readonly string[] = ["opencode"];
 
 const builtinIds = BUILTIN_ORDER.map((spec) => spec.id);
 if (
@@ -177,6 +147,40 @@ if (
     `COMMON_PROVIDER_IDS must be a duplicate-free subset of the BUILTIN_ORDER ids — got ${JSON.stringify([...COMMON_PROVIDER_IDS])}`,
   );
 }
+
+/** Product (storage) builtin id → omp provider id, identities omitted. */
+const RUNTIME_IDS: Record<string, string> = Object.fromEntries(
+  BUILTIN_ORDER.filter((spec) => spec.ompId !== undefined && spec.ompId !== spec.id).map((spec) => [
+    spec.id,
+    spec.ompId!,
+  ]),
+);
+
+/**
+ * Historical product (storage) ids the builtin tier retired → the omp provider
+ * id the runner serves. A key row or chain stored under the left id keeps
+ * working: only the runner boundary rewrites it (no D1 migration, no AAD
+ * change). `ark` and `cursor` have no runtime target — `ark` points at the
+ * volcengine template, cursor was removed — so they are absent by design.
+ */
+const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze({
+  anthropic: "anthropic",
+  openai: "openai",
+  gemini: "google",
+  copilot: "github-copilot",
+  "azure-openai": "azure",
+  groq: "groq",
+  cerebras: "cerebras",
+  xai: "xai",
+  openrouter: "openrouter",
+  kilo: "kilo",
+  mistral: "mistral",
+  zai: "zai",
+  umans: "umans",
+  minimax: "minimax",
+  "ai-gateway": "cloudflare-ai-gateway",
+  "wafer-serverless": "wafer-serverless",
+});
 
 const TEMPLATES: Record<string, { label: string; baseUrl: string; api: string; models: string[]; doc: string }> = {
   "workers-ai": {
@@ -215,6 +219,7 @@ type BreadthAudit = {
   ompNotMaterializable: string[];
   ompRowCount: number;
   ompOwnedKeys: string[];
+  catalogOnlyRows: string[];
 };
 
 const MATERIALIZABLE_APIS: readonly string[] = [
@@ -225,6 +230,50 @@ const MATERIALIZABLE_APIS: readonly string[] = [
 ];
 
 const ALLOWED_URL_PLACEHOLDERS: Record<string, true> = { account_id: true };
+
+/**
+ * Generation-time parity gate (exported for its own regression): every mapped
+ * builtin's runtime id is served by the installed omp snapshot, and no product
+ * id doubles as an omp provider id — a revived upstream id would make the
+ * product → runtime rewrite ambiguous. The daily refresh runs this path, so a
+ * retired upstream id turns the refresh red instead of shipping a dead alias.
+ */
+export function assertBuiltinRuntimeIds(omp: OmpSnapshot): void {
+  for (const spec of BUILTIN_ORDER) {
+    if (spec.ompId === undefined) continue;
+    const version = omp.source.version;
+    if (!omp.ompProviderIds.includes(spec.ompId)) {
+      throw new Error(
+        `builtin ${JSON.stringify(spec.id)} maps to omp provider ${JSON.stringify(spec.ompId)}, which omp ${version} does not serve — retired upstream? re-point the builtin spec before publishing the catalog`,
+      );
+    }
+    if (omp.ompProviderIds.includes(spec.id)) {
+      throw new Error(
+        `builtin product id ${JSON.stringify(spec.id)} is also an omp provider id in omp ${version} — the runtime mapping would be ambiguous; re-point the builtin spec`,
+      );
+    }
+  }
+}
+
+/**
+ * Generation-time guard: every legacy product id maps to an omp provider the
+ * installed snapshot serves AND a catalog row this run emitted. A retired
+ * bridge fails the refresh instead of shipping a dead alias.
+ */
+export function assertLegacyRuntimeTargets(omp: OmpSnapshot, catalog: Record<string, unknown>): void {
+  for (const [legacyId, target] of Object.entries(LEGACY_BUILTIN_RUNTIME_IDS)) {
+    if (!omp.ompProviderIds.includes(target)) {
+      throw new Error(
+        `legacy builtin ${JSON.stringify(legacyId)} maps to omp provider ${JSON.stringify(target)}, which omp ${omp.source.version} does not serve`,
+      );
+    }
+    if (!Object.hasOwn(catalog, target)) {
+      throw new Error(
+        `legacy builtin ${JSON.stringify(legacyId)} maps to ${JSON.stringify(target)}, which this catalog does not carry`,
+      );
+    }
+  }
+}
 
 /** Pure catalog builder — exported so the collision guard is testable
  *  (tests/pipeline/providers.test.ts) without file I/O or spawning the
@@ -241,23 +290,78 @@ export function buildCatalog(
   const catalog: Record<string, unknown> = {};
   const legacy: Record<string, string> = {};
   const sources: Record<string, string> = {};
+  const recordsByProvider: Record<string, OmpSnapshot["providers"]> = {};
+  if (omp !== undefined) {
+    const recordIds = new Set<string>();
+    for (const record of omp.providers) {
+      if (recordIds.has(record.id)) {
+        throw new Error(
+          `vendored omp snapshot carries duplicate record id ${JSON.stringify(record.id)} — fix scripts/provider-catalog/generated/omp-api-key-providers.json`,
+        );
+      }
+      recordIds.add(record.id);
+      const providerId = record.sourceProviderId ?? record.id;
+      (recordsByProvider[providerId] ??= []).push(record);
+    }
+    const ompProviderIdSet = new Set(omp.ompProviderIds);
+    for (const providerId of Object.keys(recordsByProvider)) {
+      if (!ompProviderIdSet.has(providerId)) {
+        throw new Error(
+          `vendored omp record ${JSON.stringify(providerId)} is absent from ompProviderIds — list it in scripts/provider-catalog/generated/omp-api-key-providers.json`,
+        );
+      }
+    }
+  }
+  /** One omp provider's records as a catalog row: the default protocol's
+   *  vocabulary first, every other protocol as its own option. A builtin row
+   *  carries the record's env name (the runner allowlist metadata) and a null
+   *  api (it is never materialized as a custom declaration). */
+  const ompRow = (
+    shipped: OmpSnapshot["providers"],
+    providerId: string,
+    builtin?: { label: string; doc: string | null },
+  ): Record<string, unknown> => {
+    const defaultRecord = shipped.find((record) => record.id === providerId) ?? shipped[0]!;
+    const options = shipped
+      .filter((record) => record !== defaultRecord)
+      .sort((a, b) => (a.api < b.api ? -1 : a.api > b.api ? 1 : 0));
+    return {
+      label: builtin?.label ?? defaultRecord.label,
+      tier: builtin === undefined ? "template" : "builtin",
+      envName: builtin === undefined ? null : defaultRecord.env,
+      baseUrl: defaultRecord.baseUrl,
+      api: builtin === undefined ? defaultRecord.api : null,
+      models: defaultRecord.models,
+      doc: builtin === undefined ? null : builtin.doc,
+      ...(shipped.length > 1
+        ? {
+            protocols: [defaultRecord, ...options].map((record) => ({
+              api: record.api,
+              baseUrl: record.baseUrl,
+              models: record.models,
+            })),
+          }
+        : {}),
+    };
+  };
   for (const spec of BUILTIN_ORDER) {
     const source = spec.sourceKey === undefined ? undefined : snapshot[spec.sourceKey];
     if (spec.sourceKey !== undefined && source === undefined) {
       throw new Error(`snapshot is missing source key ${JSON.stringify(spec.sourceKey)} — stale snapshot?`);
     }
     if (spec.sourceKey !== undefined) sources[spec.id] = spec.sourceKey;
-    const sourceModels = source?.model_ids ?? [];
-    const models = spec.modelCount === undefined ? sourceModels : sourceModels.slice(0, spec.modelCount);
-    catalog[spec.id] = {
-      label: spec.label,
-      tier: "builtin",
-      envName: spec.envName,
-      baseUrl: spec.baseUrl !== undefined ? spec.baseUrl : (source?.api ?? null),
-      api: spec.api ?? null,
-      models,
-      doc: spec.doc !== undefined ? spec.doc : (source?.doc ?? null),
-    };
+    if (spec.ompId === undefined) {
+      throw new Error(
+        `builtin ${JSON.stringify(spec.id)} must name the installed omp provider id it resolves to — builtin metadata is derived from the omp snapshot, not hand-copied`,
+      );
+    }
+    const shipped = recordsByProvider[spec.ompId] ?? [];
+    if (shipped.length === 0) {
+      throw new Error(
+        `builtin ${JSON.stringify(spec.id)} maps to omp provider ${JSON.stringify(spec.ompId)}, whose vendored snapshot carries no materializable record — retire the builtin or re-point its spec`,
+      );
+    }
+    catalog[spec.id] = ompRow(shipped, spec.ompId, { label: spec.label, doc: source?.doc ?? null });
   }
   for (const [id, tpl] of Object.entries(TEMPLATES)) {
     catalog[id] = {
@@ -275,9 +379,13 @@ export function buildCatalog(
       sources[catalogId] = snapshotKey;
     }
   }
-  const builtinSourceKeys = new Set(
-    BUILTIN_ORDER.filter((spec) => spec.sourceKey !== undefined).map((spec) => spec.sourceKey!),
-  );
+  // A runtime id is reserved exactly like a builtin source key: a future
+  // models.dev row or union record under it must never become a template row
+  // that the save path would refuse. (F-004)
+  const builtinSourceKeys = new Set([
+    ...BUILTIN_ORDER.filter((spec) => spec.sourceKey !== undefined).map((spec) => spec.sourceKey!),
+    ...Object.values(RUNTIME_IDS),
+  ]);
   const audit: BreadthAudit = {
     excludedSourceKeys: [],
     dedupedKeys: [],
@@ -289,6 +397,7 @@ export function buildCatalog(
     ompNotMaterializable: [],
     ompRowCount: 0,
     ompOwnedKeys: [],
+    catalogOnlyRows: [],
   };
   for (const [key, source] of Object.entries(snapshot)) {
     if (builtinSourceKeys.has(key)) {
@@ -329,28 +438,17 @@ export function buildCatalog(
     const catalogBeforeUnion: Record<string, true> = {};
     for (const id of Object.keys(catalog)) catalogBeforeUnion[id] = true;
     for (const key of builtinSourceKeys) catalogBeforeUnion[key] = true;
+    for (const key of Object.values(RUNTIME_IDS)) catalogBeforeUnion[key] = true;
     for (const key of Object.keys(TEMPLATE_DEDUPE_SNAPSHOT_KEYS)) catalogBeforeUnion[key] = true;
-    const recordsByProvider: Record<string, OmpSnapshot["providers"]> = {};
-    const recordIds = new Set<string>();
-    for (const record of omp.providers) {
-      if (recordIds.has(record.id)) {
-        throw new Error(
-          `vendored omp snapshot carries duplicate record id ${JSON.stringify(record.id)} — fix scripts/provider-catalog/generated/omp-api-key-providers.json`,
-        );
-      }
-      recordIds.add(record.id);
-      const providerId = record.sourceProviderId ?? record.id;
-      (recordsByProvider[providerId] ??= []).push(record);
-    }
-    const ompProviderIdSet = new Set(omp.ompProviderIds);
-    for (const providerId of Object.keys(recordsByProvider)) {
-      if (!ompProviderIdSet.has(providerId)) {
-        throw new Error(
-          `vendored omp record ${JSON.stringify(providerId)} is absent from ompProviderIds — list it in scripts/provider-catalog/generated/omp-api-key-providers.json`,
-        );
-      }
-    }
+    const runtimeIdToProduct: Record<string, string> = Object.fromEntries(
+      Object.entries(RUNTIME_IDS).map(([productId, runtimeId]) => [runtimeId, productId]),
+    );
     for (const providerId of omp.ompProviderIds) {
+      const productId = runtimeIdToProduct[providerId];
+      if (productId !== undefined) {
+        audit.ompAliasSkips.push(`${providerId} → ${productId}`);
+        continue;
+      }
       const records = recordsByProvider[providerId] ?? [];
       if (records.length === 0) {
         if (Object.hasOwn(catalogBeforeUnion, providerId)) audit.ompAlreadyPresent.push(providerId);
@@ -382,15 +480,17 @@ export function buildCatalog(
         if (!CUSTOM_PROVIDER_ID_PATTERN.test(record.id)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: "id grammar" } };
         }
-        if (!MATERIALIZABLE_APIS.includes(record.api)) {
+        if (record.catalogOnly !== true && !MATERIALIZABLE_APIS.includes(record.api)) {
           return { record, skip: { kind: "notMaterializable" as const, detail: `protocol ${record.api}` } };
         }
-        const placeholders = [...(record.baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
-        if (placeholders.some((name) => !Object.hasOwn(ALLOWED_URL_PLACEHOLDERS, name))) {
-          return {
-            record,
-            skip: { kind: "notMaterializable" as const, detail: `url placeholder ${placeholders.join(", ")}` },
-          };
+        if (record.catalogOnly !== true) {
+          const placeholders = [...(record.baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
+          if (placeholders.some((name) => !Object.hasOwn(ALLOWED_URL_PLACEHOLDERS, name))) {
+            return {
+              record,
+              skip: { kind: "notMaterializable" as const, detail: `url placeholder ${placeholders.join(", ")}` },
+            };
+          }
         }
         return { record, skip: null };
       });
@@ -415,33 +515,38 @@ export function buildCatalog(
         for (const record of shipped) audit.ompAlreadyPresent.push(record.id);
         continue;
       }
-      const defaultRecord = shipped.find((record) => record.id === providerId) ?? shipped[0]!;
-      const options = shipped
-        .filter((record) => record !== defaultRecord)
-        .sort((a, b) => (a.api < b.api ? -1 : a.api > b.api ? 1 : 0));
-      catalog[providerId] = {
-        label: defaultRecord.label,
-        tier: "template",
-        envName: null,
-        baseUrl: defaultRecord.baseUrl,
-        api: defaultRecord.api,
-        models: defaultRecord.models,
-        doc: null,
-        ...(shipped.length > 1
-          ? {
-              protocols: [defaultRecord, ...options].map((record) => ({
-                api: record.api,
-                baseUrl: record.baseUrl,
-                models: record.models,
-              })),
-            }
-          : {}),
-      };
+      const catalogOnly = shipped.every((record) => record.catalogOnly === true);
+      if (catalogOnly) {
+        const defaultRecord = shipped.find((record) => record.id === providerId) ?? shipped[0]!;
+        catalog[providerId] = {
+          label: defaultRecord.label,
+          tier: "template",
+          envName: null,
+          baseUrl: defaultRecord.baseUrl,
+          api: defaultRecord.api,
+          models: defaultRecord.models,
+          doc: null,
+          catalogOnly: true,
+        };
+        audit.catalogOnlyRows.push(providerId);
+      } else {
+        catalog[providerId] = ompRow(shipped, providerId);
+      }
       audit.ompRowCount += 1;
       for (const record of shipped) {
         if (record.id !== providerId) legacy[record.id] = providerId;
       }
-      if (Object.hasOwn(snapshot, providerId)) sources[providerId] = providerId;
+      // A catalog-only row states no declarable protocol, so it draws no
+      // per-model size row (the operator's own declaration supplies one). An
+      // omp-owned row registers the models.dev key only when its own
+      // vocabulary overlaps that key's limits — the two sources may use
+      // different id dialects, and an unsized row is honest where a partial
+      // donor would misattribute numbers.
+      const donor = snapshot[providerId]?.limits;
+      const rowModels = shipped.flatMap((record) => record.models);
+      if (!catalogOnly && donor !== undefined && rowModels.some((modelId) => donor[modelId] !== undefined)) {
+        sources[providerId] = providerId;
+      }
     }
   }
   const legacySorted: Record<string, string> = {};
@@ -497,13 +602,17 @@ async function main(): Promise<void> {
   const snapshotPath = path.join(INPUTS_DIR, snapshotFile.file);
   const snapshot = JSON.parse(await readFile(snapshotPath, "utf8")) as Record<string, SnapshotProvider>;
   const omp = JSON.parse(await readFile(OMP_SNAPSHOT_PATH, "utf8")) as OmpSnapshot;
+  assertBuiltinRuntimeIds(omp);
   const { catalog, audit, sources, legacy } = buildCatalog(snapshot, omp);
+  assertLegacyRuntimeTargets(omp, catalog);
   const { limits, skipped } = buildModelLimits(catalog, sources, snapshot);
 
   const catalogLiteral = JSON.stringify(catalog, null, 2);
   const legacyLiteral = JSON.stringify(legacy, null, 2);
   const limitsLiteral = JSON.stringify(limits, null, 2);
   const builtinIdsLiteral = JSON.stringify(BUILTIN_ORDER.map((spec) => spec.id), null, 2);
+  const runtimeIdsLiteral = JSON.stringify(RUNTIME_IDS, null, 2);
+  const legacyBuiltinLiteral = JSON.stringify(LEGACY_BUILTIN_RUNTIME_IDS, null, 2);
   const commonIdsLiteral = JSON.stringify(COMMON_PROVIDER_IDS, null, 2);
   const wrapList = (items: string[]): string => (items.length === 0 ? "(none)" : items.join(", "));
   const overrides = omp.source.overrides ?? [];
@@ -523,8 +632,8 @@ ${overrides
 
   const auditComment = ` * Breadth enumeration (deterministic, auditable — every excluded snapshot
  * key names its rule; ${Object.keys(snapshot).length} snapshot keys → ${audit.breadthCount} breadth template entries):
- *   - rule (a) excluded as a builtin sourceKey (${audit.excludedSourceKeys.length} — no duplicate
- *     vendor rows beside the builtin tier): ${wrapList(audit.excludedSourceKeys)}
+ *   - rule (a) excluded as a builtin sourceKey or runtime id (${audit.excludedSourceKeys.length} —
+ *     no duplicate vendor rows beside the builtin tier): ${wrapList(audit.excludedSourceKeys)}
  *   - rule (b) deduped into a hand-curated template (${audit.dedupedKeys.length}):
  *     ${audit.dedupedKeys.map((key) => `${key} → ${TEMPLATE_DEDUPE_SNAPSHOT_KEYS[key]}`).join(", ") || "(none)"} (the curated entry is preserved verbatim)
  *   - rule (c) skipped, failing CUSTOM_PROVIDER_ID_PATTERN (${audit.idPatternFails.length} additional
@@ -532,10 +641,14 @@ ${overrides
  *   - rule (d) omp-owned mixed-protocol keys (${audit.ompOwnedKeys.length}): the union's single
  *     row for that provider owns the key (its protocols carry the union vocabulary), so the
  *     single models.dev row is not emitted: ${wrapList(audit.ompOwnedKeys)}
+ *   - catalog-only omp rows (${audit.catalogOnlyRows.length}) — the vendor's native protocols are
+ *     outside the custom-declaration set, so the row is discoverable but never materializable:
+ *     ${wrapList(audit.catalogOnlyRows)}
  * omp provider union (omp ${omp.source.version}, vendored ${omp.source.extracted} — every omp
  * API-key provider id names its rule; ${omp.ompProviderIds.length} providers → ${audit.ompRowCount} template rows):
  *   - (a) already in the catalog (builtin or template) (${audit.ompAlreadyPresent.length}): ${wrapList(audit.ompAlreadyPresent)}
- *   - (b) naming alias of an existing catalog row (${audit.ompAliasSkips.length}): ${wrapList(audit.ompAliasSkips)}
+ *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
+ *     (${audit.ompAliasSkips.length}): ${wrapList(audit.ompAliasSkips)}
  *   - (c) non-model — no API-key env, search or local-inference surface (${audit.ompNonModel.length}):
  *     ${wrapList(audit.ompNonModel)}
  *   - (d) not materializable — id grammar, protocol outside the custom-provider set, or a
@@ -584,6 +697,15 @@ ${overrides
  * per-run agent directory holds only the non-secret models.yml. \`envName\`
  * only marks allowlist membership (providerEnvName).
  *
+ * Runtime identity: a builtin whose omp provider id differs from its product
+ * (storage) id states that id once, in the generator's builtin spec, and
+ * \`PROVIDER_RUNTIME_IDS\` carries the resulting map into the runner boundary
+ * (\`runtimeProviderId\` / \`runtimeModelChain\`). \`LEGACY_BUILTIN_RUNTIME_IDS\`
+ * does the same for the product ids the sole-builtin tier retired, so a key
+ * row or chain stored before the reduction keeps resolving without a
+ * migration. Stored ids never change: keys, chains and \`reviews.model\` keep
+ * the product id.
+ *
  * Display grouping (AD-547): \`PROVIDER_IDS_COMMON\` is a
  * DISPLAY-ONLY regroup of the settings picker (常用 providers first, the
  * rest under the 目录模板 group). It carries ZERO runner semantics — the
@@ -611,6 +733,9 @@ export type ProviderCatalogEntry = {
   models: readonly string[];
   doc: string | null;
   protocols?: readonly ProviderProtocolOption[];
+  /** Discoverable metadata only: the vendor's native protocols have no
+   *  custom-declaration equivalent, so no UI may offer materialization. */
+  catalogOnly?: true;
 };
 
 export type ProviderInfo = {
@@ -627,13 +752,35 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = ${catalogL
 export const LEGACY_PROVIDER_IDS: Readonly<Record<string, string>> = Object.freeze(${legacyLiteral});
 
 /** The builtin tier ids in exact mapping order (the dashboard's PROVIDER_IDS
- *  allowlist sequence — AL-24-5, \`ark\` last). */
+ *  allowlist sequence — AL-24-5). The product id is \`opencode\`; the runner
+ *  sees its omp runtime id through PROVIDER_RUNTIME_IDS. */
 export const PROVIDER_IDS_BUILTIN: readonly string[] = Object.freeze(${builtinIdsLiteral});
+
+/** Product (storage) builtin id → the omp provider id the runner must see.
+ *  Identities are omitted. Stored ids never change: only the runner boundary
+ *  (\`runtimeProviderId\` / \`runtimeModelChain\`) applies this map. */
+export const PROVIDER_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze(${runtimeIdsLiteral});
+
+/** Historical product (storage) ids the builtin tier retired → the omp provider
+ *  id the runner serves. A stored key row or chain under the left id keeps
+ *  working: only the runner boundary rewrites it (no D1 migration, no AAD
+ *  change). Ids with no runtime target (\`ark\`, \`cursor\`) are absent. */
+export const LEGACY_BUILTIN_RUNTIME_IDS: Readonly<Record<string, string>> = Object.freeze(${legacyBuiltinLiteral});
+
+/** The omp provider id a stored builtin/retired id resolves to. Checks the
+ *  current builtin map first, then the retired-builtin map; identity
+ *  otherwise. Own-property lookups: a plain index would answer "constructor". */
+export function runtimeProviderId(providerId: string): string {
+  if (Object.hasOwn(PROVIDER_RUNTIME_IDS, providerId)) return PROVIDER_RUNTIME_IDS[providerId]!;
+  if (Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, providerId)) return LEGACY_BUILTIN_RUNTIME_IDS[providerId]!;
+  return providerId;
+}
 
 /** Display-only grouping of the settings picker (AD-547): the 常用
  *  tier shown first in the Add-provider picker — a frozen subset of
- *  PROVIDER_IDS_BUILTIN in exactly this order. ZERO runner semantics: the
- *  runner BYOK allowlist remains PROVIDER_IDS_BUILTIN / PROVIDER_ENV_NAMES. */
+ *  PROVIDER_IDS_BUILTIN in exactly this order (the sole builtin). ZERO runner
+ *  semantics: the runner BYOK allowlist remains PROVIDER_IDS_BUILTIN /
+ *  PROVIDER_ENV_NAMES. */
 export const PROVIDER_IDS_COMMON: readonly string[] = Object.freeze(${commonIdsLiteral});
 
 /** The builtin tier as the legacy env-name mapping (consumer.ts:64
@@ -674,11 +821,13 @@ export const TEMPLATE_PROVIDERS: Record<string, ProviderCatalogEntry> = Object.f
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: ${Object.keys(limits).length} of ${Object.keys(catalog).length} catalog providers, ${modelCount} model entries. The omitted
- * ${skipped.length} providers carry no models.dev model row at all (their
- * vocabulary comes from the vendored omp provider snapshot, or the row is
- * local-only metadata), so the table states no number for them instead of
- * inventing one:
+ * Coverage: ${Object.keys(limits).length} of ${Object.keys(catalog).length} catalog providers, ${modelCount} model entries.
+ * A row is registered only when its vocabulary overlaps the models.dev key's
+ * limits; the omitted ${skipped.length} providers state no number here because either
+ * their id dialect does not match the directory's model ids (an omp-owned row
+ * whose vocabulary comes from the vendored omp snapshot), or the row is
+ * catalog-only/local-only metadata. The table states no number it does not
+ * have instead of inventing one:
  *   ${wrapList(skipped)}
  *
  * Static data, zero imports, zero network: the Worker, the dashboard and the
@@ -705,7 +854,7 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
   console.log(
     `wrote ${OUT_LIMITS_PATH} (${limitsModuleSource.length} bytes): ` +
       `${Object.keys(limits).length}/${Object.keys(catalog).length} catalog providers, ${modelCount} model entries, ` +
-      `${skipped.length} providers without a models.dev model row`,
+      `${skipped.length} providers without an overlapping models.dev size row`,
   );
 }
 

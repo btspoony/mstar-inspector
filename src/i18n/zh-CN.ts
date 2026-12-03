@@ -850,6 +850,8 @@ export const zhCN: Dictionary = {
       providerIdRequired: "请为自定义 provider 输入 provider id。",
       providerIdInvalid: "provider id 只能包含小写字母、数字和连字符 — 1 到 64 个字符，以字母或数字开头。未存储任何内容。",
       providerIdBuiltin: "{provider} 是内置 provider — 自定义 provider 必须使用新的 id。未存储任何内容。",
+      providerIdLegacyInUse:
+        "{provider} 与该 App 已存储的历史 provider {legacy} 冲突 — 请先移除其密钥或模型链，或改用新的自定义 provider id。未存储任何内容。",
       providerIdBaseConfig: "{provider} 已由审查环境的基础配置提供 — 自定义 provider 必须使用新的 id。未存储任何内容。",
       customProviderMax: "此 App 已达到 {limit} 个自定义 provider 的上限 — 请先移除一个再声明新的（更新现有声明不受限制）。未存储任何内容。",
       baseUrlRequired: "请输入该 provider 的 Base URL。",

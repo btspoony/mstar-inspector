@@ -175,8 +175,10 @@ import {
   PROVIDER_META,
   ProviderEndpointLockedError,
   ProviderKeyLimitError,
+  LegacyProviderIdInUseError,
   BotArchivedError,
   createAppConfigStore,
+  findLegacyProviderCollision,
   parseModelChain,
   type AppConfigBatchFace,
   type AppConfigStore,
@@ -185,7 +187,10 @@ import {
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "./app-config-store";
-import { LEGACY_PROVIDER_IDS } from "../contracts/provider-catalog.generated";
+import {
+  LEGACY_PROVIDER_IDS,
+  PROVIDER_RUNTIME_IDS,
+} from "../contracts/provider-catalog.generated";
 import { isFindingSeverity } from "../contracts/finding-severity";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../contracts/provider-models";
 import { isBotMultiplier, isRpCeiling } from "../contracts/rp-limits";
@@ -3059,6 +3064,7 @@ const SETTINGS_400_KEYS = {
   providerIdRequired: "settings.error.providerIdRequired",
   providerIdInvalid: "settings.error.providerIdInvalid",
   providerIdBuiltin: "settings.error.providerIdBuiltin",
+  providerIdLegacyInUse: "settings.error.providerIdLegacyInUse",
   providerIdBaseConfig: "settings.error.providerIdBaseConfig",
   customProviderMax: "settings.error.customProviderMax",
   baseUrlRequired: "settings.error.baseUrlRequired",
@@ -4566,7 +4572,22 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (PROVIDER_IDS.includes(providerId)) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
     }
+    if (Object.values(PROVIDER_RUNTIME_IDS).includes(providerId)) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId });
+    }
     const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
+    const legacyCollision = await findLegacyProviderCollision(
+      gate.db,
+      gate.app.id,
+      providerId,
+      declaredCustomProviders.some((provider) => provider.provider_id === providerId) ? "update" : "create",
+    );
+    if (legacyCollision !== null) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: providerId,
+        legacy: legacyCollision,
+      });
+    }
     if (
       !declaredCustomProviders.some((p) => p.provider_id === providerId) &&
       declaredCustomProviders.length >= MAX_CUSTOM_PROVIDER_COUNT
@@ -4649,6 +4670,12 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
           provider: providerId,
         });
       }
+      if (err instanceof LegacyProviderIdInUseError) {
+        return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+          provider: err.providerId,
+          legacy: err.legacyProviderId,
+        });
+      }
       if (err instanceof InvalidCustomProviderError) {
         return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.customProviderDeclRejected);
       }
@@ -4720,6 +4747,27 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (template === undefined || template.tier !== "template") {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateUnknown);
     }
+    // A catalog-only row is not materializable regardless of stored data: say
+    // so before the legacy-availability refusal names a key collision.
+    if (template.catalogOnly === true) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.templateApiUnsupported, {
+        api: String(template.api ?? ""),
+      });
+    }
+    const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
+    const storedDeclaration = declaredCustomProviders.find((p) => p.provider_id === templateId);
+    const legacyCollision = await findLegacyProviderCollision(
+      gate.db,
+      gate.app.id,
+      templateId,
+      storedDeclaration === undefined ? "create" : "update",
+    );
+    if (legacyCollision !== null) {
+      return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: templateId,
+        legacy: legacyCollision,
+      });
+    }
     const requestedApi = typeof form.api === "string" ? form.api.trim() : "";
     const protocolOptions = template.protocols ?? [
       { api: template.api, baseUrl: template.baseUrl, models: template.models },
@@ -4785,8 +4833,6 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
     if (isCommandConfigKey(plainKey)) {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.apiKeyCommandPrefix);
     }
-    const declaredCustomProviders = await store.listCustomProviders(gate.app.id);
-    const storedDeclaration = declaredCustomProviders.find((p) => p.provider_id === templateId);
     if (
       storedDeclaration === undefined &&
       declaredCustomProviders.length >= MAX_CUSTOM_PROVIDER_COUNT
@@ -4822,6 +4868,12 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
       if (err instanceof ProviderEndpointLockedError) {
         return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerEndpointLocked, {
           provider: templateId,
+        });
+      }
+      if (err instanceof LegacyProviderIdInUseError) {
+        return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.providerIdLegacyInUse, {
+          provider: err.providerId,
+          legacy: err.legacyProviderId,
         });
       }
       if (err instanceof InvalidCustomProviderError) {

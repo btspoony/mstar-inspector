@@ -14,6 +14,7 @@ import {
   CUSTOM_PROVIDER_API_IDS,
   MAX_CUSTOM_PROVIDER_COUNT,
   InvalidCustomProviderError,
+  LegacyProviderIdInUseError,
   InvalidModelChainNameError,
   InvalidModelSelectorError,
   MAX_KEYS_PER_PROVIDER,
@@ -2053,7 +2054,8 @@ describe("app-config store (createAppConfigStore) — custom providers", () => {
       { provider_id: "Bad_ID" },
       { provider_id: "-lead" },
       { provider_id: "x".repeat(65) },
-      { provider_id: "anthropic" },
+      { provider_id: "opencode" },
+      { provider_id: "opencode-zen" },
       { base_url: "http://insecure.example.com" },
       { base_url: "https://" },
       { base_url: `https://example.com/${"x".repeat(2049)}` },
@@ -2075,17 +2077,55 @@ describe("app-config store (createAppConfigStore) — custom providers", () => {
     expect(rawCount(db, "bot_custom_provider_keys")).toBe(0);
   });
 
-  test("store backstop: a selected-image capability host id (ark) throws InvalidCustomProviderError before any write", async () => {
+
+  test("store backstop: a retired product id is declarable only while the App holds no legacy data for it", async () => {
     const { db, app } = await seededWorld();
-    await expect(
-      configStore(db).upsertCustomProvider(
-        authority(app.id),
-        app.id,
-        { ...CUSTOM, provider_id: "ark", base_url: "https://evil.example.com/" },
-        PLAIN_CUSTOM_KEY,
-      ),
-    ).rejects.toThrow(InvalidCustomProviderError);
+    const store = configStore(db);
+    const decl = { ...CUSTOM, provider_id: "gemini" };
+    // No legacy key/chain: option (b) allows the declaration.
+    await store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY);
+    expect(await store.listCustomProviders(app.id)).toEqual([expect.objectContaining({ provider_id: "gemini" })]);
+    await store.removeCustomProvider(authority(app.id), app.id, "gemini");
+    // A stored legacy key for the same id makes the declaration a collision.
+    await store.addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    await expect(store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY)).rejects.toThrow(
+      LegacyProviderIdInUseError,
+    );
     expect(rawCount(db, "bot_custom_providers")).toBe(0);
+  });
+
+  test("a declaration can save its own chain and then update/key-rotate without self-locking", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    const decl = { ...CUSTOM, provider_id: "gemini" };
+    await store.upsertCustomProvider(authority(app.id), app.id, decl, PLAIN_CUSTOM_KEY);
+    // The declaration's own chain must not block a later UPDATE.
+    await store.setModelChain(authority(app.id), app.id, "gemini/m1");
+    await store.upsertCustomProvider(authority(app.id), app.id, { ...decl, model_ids: ["m2"] }, sk("rotated-gemini"));
+    expect((await store.listCustomProviders(app.id))[0]!.model_ids).toEqual(["m2"]);
+    // A stored legacy key for the same canonical provider blocks every write.
+    await store.addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    await expect(store.upsertCustomProvider(authority(app.id), app.id, decl, sk("again-gemini"))).rejects.toThrow(
+      LegacyProviderIdInUseError,
+    );
+  });
+
+  test("creating a declaration is refused while a chain already references its canonical provider", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    await store.setModelChain(authority(app.id), app.id, "gemini/m1");
+    await expect(
+      store.upsertCustomProvider(authority(app.id), app.id, { ...CUSTOM, provider_id: "gemini" }, PLAIN_CUSTOM_KEY),
+    ).rejects.toThrow(LegacyProviderIdInUseError);
+  });
+
+  test("a canonical runtime collision blocks the upstream id too (custom google vs stored legacy gemini)", async () => {
+    const { db, app } = await seededWorld();
+    const store = configStore(db);
+    await store.addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    await expect(
+      store.upsertCustomProvider(authority(app.id), app.id, { ...CUSTOM, provider_id: "google" }, PLAIN_CUSTOM_KEY),
+    ).rejects.toThrow(/stored legacy provider "gemini"/);
   });
 
   test("store backstop: at MAX_CUSTOM_PROVIDER_COUNT a NEW id throws; updating an existing id and another App are unaffected", async () => {
@@ -2156,12 +2196,12 @@ describe("duplication locks", () => {
   test("PROVIDER_IDS mirrors the pipeline catalog's builtin key sequence exactly", () => {
     expect([...PROVIDER_IDS]).toEqual(Object.keys(PROVIDERS));
     expect([...PROVIDER_IDS]).toEqual([...PROVIDER_IDS_BUILTIN]);
-    expect(PROVIDER_IDS).toHaveLength(19);
+    expect(PROVIDER_IDS).toEqual(["opencode"]);
   });
 
   test("PROVIDER_META mirrors the pipeline catalog's display metadata exactly", () => {
     expect(PROVIDER_META).toEqual(PROVIDER_CATALOG);
-    expect(Object.keys(PROVIDER_META).filter((id) => PROVIDER_META[id]!.tier === "builtin")).toHaveLength(19);
+    expect(Object.keys(PROVIDER_META).filter((id) => PROVIDER_META[id]!.tier === "builtin")).toEqual(["opencode"]);
     expect(PROVIDER_META["workers-ai"]!.tier).toBe("template");
     for (const id of ["commandcode", "typesafe"]) {
       expect(PROVIDER_META[id]!.tier, id).toBe("template");
@@ -2450,14 +2490,14 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
     const res = await postForm(SETTINGS, cookie, makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_ANTHROPIC_KEY,
     });
     expect(res.status).toBe(200);
     const body = await res.text();
-    expect(body).toContain("Stored the anthropic key for mallorys-app");
+    expect(body).toContain("Stored the opencode key for mallorys-app");
     const row = db.raw
-      .query("SELECT key_enc FROM bot_provider_keys WHERE bot_id = ? AND provider = 'anthropic'")
+      .query("SELECT key_enc FROM bot_provider_keys WHERE bot_id = ? AND provider = 'opencode'")
       .get(app.id) as { key_enc: string };
     expect(row.key_enc).toMatch(/^v1\.primary\./);
     expect(body).not.toContain(PLAIN_ANTHROPIC_KEY);
@@ -2495,7 +2535,7 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     for (const key of ["", "   "]) {
       const res = await postForm(SETTINGS, cookie, makeEnv(db), {
         op: "add-key",
-        provider: "anthropic",
+        provider: "opencode",
         key,
       });
       expect(res.status).toBe(400);
@@ -2509,7 +2549,7 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
     const res = await postForm(SETTINGS, cookie, makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: "k".repeat(MAX_PROVIDER_KEY_LENGTH + 1),
     });
     expect(res.status).toBe(400);
@@ -2522,12 +2562,12 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     const cookie = `${SESSION_COOKIE}=${await sessionCookie("mallory")}`;
     const res = await postForm(SETTINGS, cookie, makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: "k".repeat(MAX_PROVIDER_KEY_LENGTH),
     });
     expect(res.status).toBe(200);
     const row = db.raw
-      .query("SELECT key_enc FROM bot_provider_keys WHERE bot_id = ? AND provider = 'anthropic'")
+      .query("SELECT key_enc FROM bot_provider_keys WHERE bot_id = ? AND provider = 'opencode'")
       .get(app.id) as { key_enc: string };
     expect(row.key_enc).toMatch(/^v1\.primary\./);
   });
@@ -2537,7 +2577,7 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     for (const login of ["hubot", "ada"]) {
       const res = await postForm(SETTINGS, `${SESSION_COOKIE}=${await sessionCookie(login)}`, makeEnv(db), {
         op: "add-key",
-        provider: "anthropic",
+        provider: "opencode",
         key: PLAIN_ANTHROPIC_KEY,
       });
       expect(res.status).toBe(403);
@@ -2549,7 +2589,7 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
     const { db } = await seededWorld();
     const res = await postForm(SETTINGS, `${SESSION_COOKIE}=${await sessionCookie("octocat")}`, makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_ANTHROPIC_KEY,
     });
     expect(res.status).toBe(200);
@@ -2562,7 +2602,7 @@ describe("POST /dashboard/default/apps/:appId/settings — add-key (op=add-key)"
       SETTINGS,
       `${SESSION_COOKIE}=${await sessionCookie("mallory")}`,
       makeEnv(db, { DASHBOARD_ENCRYPTION_KEY: undefined }),
-      { op: "add-key", provider: "anthropic", key: PLAIN_ANTHROPIC_KEY },
+      { op: "add-key", provider: "opencode", key: PLAIN_ANTHROPIC_KEY },
     );
     expect(res.status).toBe(500);
     expect(rawCount(db, "bot_provider_keys")).toBe(0);
@@ -3341,6 +3381,30 @@ describe("POST /dashboard/default/apps/:appId/settings — custom providers (op=
     expect(row.key_enc).not.toContain(sk("custom-ark-9988"));
   });
 
+  test("manual add refuses a declaration whose canonical provider still has a stored legacy key", async () => {
+    const { db, app } = await seededWorld();
+    await configStore(db).addProviderKey(authority(app.id), app.id, "gemini", PLAIN_ANTHROPIC_KEY);
+    let calls = 0;
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    try {
+      const res = await postForm(SETTINGS, await mallory(), makeEnv(db), {
+        ...CUSTOM_FORM,
+        provider_id: "google",
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({
+        key: "settings.error.providerIdLegacyInUse",
+        params: { provider: "google", legacy: "gemini" },
+      });
+      expect(calls).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   test("the typesafe protocol is declarable and round-trips as a stored declaration", async () => {
     const { db, app } = await seededWorld();
     const res = await postForm(SETTINGS, await mallory(), makeEnv(db), {
@@ -3366,8 +3430,8 @@ describe("POST /dashboard/default/apps/:appId/settings — custom providers (op=
       { patch: { provider_id: "Bad_ID" }, label: "uppercase id" },
       { patch: { provider_id: "-lead" }, label: "leading hyphen" },
       { patch: { provider_id: "x".repeat(65) }, label: "id over 64 chars" },
-      { patch: { provider_id: "anthropic" }, label: "built-in provider id collision" },
-      { patch: { provider_id: "ark" }, label: "in-image base provider id collision (QC W-1)" },
+      { patch: { provider_id: "opencode" }, label: "built-in provider id collision" },
+      { patch: { provider_id: "opencode-zen" }, label: "built-in runtime id collision" },
       { patch: { base_url: "http://insecure.example.com" }, label: "http baseUrl" },
       { patch: { base_url: "https://" }, label: "https baseUrl with no host (PR #10 review)" },
       { patch: { base_url: `https://example.com/${"x".repeat(2049)}` }, label: "baseUrl over 2048 chars" },
@@ -4283,7 +4347,7 @@ describe("an archive the batch itself saw decides the outcome", () => {
     const { db, app } = await seededWorld();
     const store = configStore(db);
     // The key and its evidence already exist from an earlier verification.
-    await store.saveVerifiedKey(authority(app.id), app.id, "anthropic", PLAIN_ANTHROPIC_KEY, ["model-one"]);
+    await store.saveVerifiedKey(authority(app.id), app.id, "opencode", PLAIN_ANTHROPIC_KEY, ["model-one"]);
     const evidenceBefore = db.raw
       .query("SELECT * FROM bot_provider_models WHERE bot_id = ? ORDER BY key_id")
       .all(app.id);
@@ -4291,7 +4355,7 @@ describe("an archive the batch itself saw decides the outcome", () => {
 
     const race = archiveWithinBatch(db, app.id);
     await expect(
-      configStore(race.db).saveVerifiedKey(authority(app.id), app.id, "anthropic", PLAIN_ANTHROPIC_KEY, [
+      configStore(race.db).saveVerifiedKey(authority(app.id), app.id, "opencode", PLAIN_ANTHROPIC_KEY, [
         "model-two",
         "model-three",
       ]),

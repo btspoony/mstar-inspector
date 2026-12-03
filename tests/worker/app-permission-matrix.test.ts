@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { syncSplitPair, createMigratedTestD1, seedTarget, type TestD1 } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
+import { createAppConfigStore } from "../../src/dashboard/app-config-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
@@ -186,7 +187,7 @@ type MatrixRoute = {
 };
 
 const MATRIX_ROUTES: MatrixRoute[] = [
-  { name: "settings add-key", path: SETTINGS, fields: { op: "add-key", provider: "zai", key: PLAIN_KEY }, verifies: true },
+  { name: "settings add-key", path: SETTINGS, fields: { op: "add-key", provider: "opencode", key: PLAIN_KEY }, verifies: true },
   { name: "settings save-chain (clear)", path: SETTINGS, fields: { op: "save-chain", model_chain: "" } },
   {
     name: "settings save-roles (clear)",
@@ -221,7 +222,7 @@ const MATRIX_ROUTES: MatrixRoute[] = [
     verifies: true,
   },
   { name: "settings remove-custom-provider", path: SETTINGS, fields: { op: "remove-custom-provider", provider_id: "nope" } },
-  { name: "keys/verify", path: VERIFY, fields: { provider: "anthropic", key: PLAIN_KEY }, verifies: true },
+  { name: "keys/verify", path: VERIFY, fields: { provider: "opencode", key: PLAIN_KEY }, verifies: true },
   { name: "keys/usage", path: USAGE, fields: { provider: "zai", keyId: PLAIN_KEY_ID }, verifies: true },
   { name: "settings key/delete", path: `${SETTINGS}/key/delete`, fields: { provider: "zai", key_id: PLAIN_KEY_ID } },
   { name: "refresh-metadata", path: `/dashboard/default/api/apps/${APP_ID}/refresh-metadata` },
@@ -275,6 +276,17 @@ describe("App write-route permission matrix (T1b, spec §2)", () => {
       const db = await seededWorld();
       const env = makeEnv(db);
       const allowed = actor.expected === 200;
+      if (allowed) {
+        // The usage/delete rows probe a stored key, so seed one under a
+        // provider whose usage probe exists (zai). Denied/anonymous runs keep
+        // the pristine DB for the zero-mutation assertion.
+        await createAppConfigStore(db, TEST_KEY).addProviderKey(
+          { botId: ROW_APP_ID, workspaceId: "default", role: "owner" },
+          ROW_APP_ID,
+          "zai",
+          PLAIN_KEY,
+        );
+      }
       const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
         (async (input: unknown) => {
           const allowedUrl = String(input);

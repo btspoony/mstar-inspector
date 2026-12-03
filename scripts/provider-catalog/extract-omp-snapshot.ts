@@ -85,6 +85,9 @@ type OmpRecord = {
   api: string;
   models: string[];
   sourceProviderId?: string;
+  /** Discoverable metadata only: the provider's native protocols have no
+   *  custom-declaration equivalent, so the row is never materializable. */
+  catalogOnly?: boolean;
 };
 type VerifyRecord = { id: string; url: string; headersHook?: string };
 
@@ -102,57 +105,7 @@ const ALIAS: Record<string, string> = {
   "vercel-ai-gateway": "vercel",
   "gmi-cloud": "gmicloud",
   "lm-studio": "lmstudio",
-  google: "gemini",
-  azure: "azure-openai",
-  "opencode-zen": "opencode",
 };
-
-const BUILTIN_IDS: Record<string, true> = Object.fromEntries(
-  [
-    "anthropic",
-    "openai",
-    "gemini",
-    "copilot",
-    "azure-openai",
-    "groq",
-    "cerebras",
-    "xai",
-    "openrouter",
-    "kilo",
-    "mistral",
-    "zai",
-    "umans",
-    "minimax",
-    "opencode",
-    "cursor",
-    "ai-gateway",
-    "wafer-serverless",
-    "ark",
-  ].map((id) => [id, true]),
-);
-
-const BUILTIN_SOURCE_KEYS: Record<string, true> = Object.fromEntries(
-  [
-    "anthropic",
-    "openai",
-    "google",
-    "github-copilot",
-    "azure",
-    "groq",
-    "cerebras",
-    "xai",
-    "openrouter",
-    "kilo",
-    "mistral",
-    "zai",
-    "umans-ai-coding-plan",
-    "minimax",
-    "opencode",
-    "cloudflare-ai-gateway",
-    "wafer.ai",
-    "volcengine",
-  ].map((key) => [key, true]),
-);
 
 const MATERIALIZABLE_APIS: Record<string, true> = {
   "anthropic-messages": true,
@@ -207,6 +160,13 @@ function modelRows(id: string, rule: Rule | undefined) {
   return [...bundled, ...seeded];
 }
 
+/** `{account_id}` and `<account>` both name a per-deployment slot; only the
+ *  former is substitutable by the declaration store, so an angle-bracket URL
+ *  (Cloudflare AI Gateway) can never be materialized as-is. */
+function urlPlaceholders(url: string | null): string[] {
+  return [...(url ?? "").matchAll(/[{<]([^}>]+)[}>]/g)].map((match) => match[1]!);
+}
+
 function mostCommon<T>(values: T[]): T | undefined {
   const counts = new Map<T, number>();
   for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1);
@@ -229,19 +189,16 @@ for (const auth of rules.auth.providers) {
   const env = envFor(id, auth);
   const label = rule?.discovery?.label ?? auth.name ?? id;
 
-  if (
-    ALIAS[id] !== undefined ||
-    Object.hasOwn(BUILTIN_IDS, id) ||
-    Object.hasOwn(BUILTIN_SOURCE_KEYS, id) ||
-    Object.hasOwn(TEMPLATE_DEDUPE_SNAPSHOT_KEYS, id)
-  ) {
+  if (ALIAS[id] !== undefined || Object.hasOwn(TEMPLATE_DEDUPE_SNAPSHOT_KEYS, id)) {
     continue;
   }
   const inModelsDev = modelsDevKeys.has(id);
-  const protocols = new Set(rows.map((row) => row.api));
-  if (inModelsDev && protocols.size <= 1) continue;
   const kind = auth.login?.kind;
-  const excluded = rows.length === 0 || env.length === 0 || (kind !== undefined && kind !== "api-key");
+  // A models.dev vendor's native metadata is authoritative even when omp
+  // reaches it through a custom/OAuth hook (anthropic, github-copilot, kilo,
+  // mistral); a non-ecosystem OAuth/device-code provider stays excluded.
+  const loginExcluded = kind !== undefined && kind !== "api-key" && !inModelsDev;
+  const excluded = rows.length === 0 || env.length === 0 || loginExcluded;
   if (excluded) {
     if (inModelsDev) continue;
     if (kind === "api-key" || kind === undefined) nonModel.push(id);
@@ -265,7 +222,7 @@ for (const auth of rules.auth.providers) {
       mostCommon(group.map((r) => r.baseUrl).filter((b): b is string => typeof b === "string")),
       rule?.seed?.baseUrl,
     ]);
-    const placeholders = [...(baseUrl ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
+    const placeholders = urlPlaceholders(baseUrl);
     const unusable =
       !ID_PATTERN.test(recordId)
         ? "id grammar"
@@ -290,7 +247,36 @@ for (const auth of rules.auth.providers) {
     built.push(record);
   }
   if (built.length === 0) {
-    if (inModelsDev) continue;
+    if (!inModelsDev) {
+      nonModel.push(id);
+      continue;
+    }
+    // A models.dev provider whose native protocols all sit outside the
+    // custom-declaration set keeps ONE discoverable row (label / base URL /
+    // vocabulary) marked catalog-only. Its snapshot key is still owned, so the
+    // generic models.dev row (which would advertise a declarable protocol the
+    // vendor does not speak) is not emitted beside it.
+    {
+      const group = byApi.get(primary) ?? rows;
+      const baseUrl = declarationBaseUrl([
+        mostCommon(group.map((r) => r.baseUrl).filter((b): b is string => typeof b === "string")),
+        rule?.seed?.baseUrl,
+      ]);
+      if (ID_PATTERN.test(id)) {
+        delete notMaterializable[id];
+        ownsSnapshotKeys.push(id);
+        records.push({
+          id,
+          label,
+          env: env[0]!,
+          baseUrl,
+          api: primary,
+          models: group.map((r) => r.id),
+          catalogOnly: true,
+        });
+        continue;
+      }
+    }
     nonModel.push(id);
     continue;
   }
@@ -335,7 +321,8 @@ const providersOut = {
       "src/models.json — the bundled model registry, decoded with the package's own getBundledModels (the runtime's authoritative vocabulary)",
     ],
     rules: [
-      "One record per omp API-key LLM provider that the models.dev snapshot lacks. Not materialized: ids already in the catalog, naming aliases of a catalog row, non-model providers (search / local-inference / no env key), and OAuth- or device-code-only logins.",
+      "One record per omp API-key LLM provider. Not materialized: ids already in the catalog, naming aliases of a catalog row, non-model providers (search / local-inference / no env key), and OAuth- or device-code-only logins.",
+      "A models.dev provider whose native protocols all have no custom-declaration equivalent keeps one catalog-only record (`catalogOnly: true`): discoverable metadata, never materializable.",
       "`api` is the provider's materializable protocol (anthropic-messages / openai-completions / openai-responses / typesafe). A mixed-protocol provider gets one record per protocol — a custom-provider declaration carries exactly one `api`.",
       "`baseUrl` is the record's most common model base URL, else the authored seed base URL; null when omp ships none, or when every candidate is a loopback/plain-http host (the declaration store requires https), so the operator supplies it at save time.",
       "`models` is the provider's FULL seed/bundled vocabulary — no cap.",

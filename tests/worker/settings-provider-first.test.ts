@@ -15,6 +15,7 @@ import {
   LEGACY_PROVIDER_IDS,
   PROVIDER_CATALOG,
   PROVIDER_IDS_COMMON,
+  PROVIDER_RUNTIME_IDS,
 } from "../../src/contracts/provider-catalog.generated";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../../src/contracts/provider-models";
 import { hasUsageProbe } from "../../src/dashboard/provider-usage";
@@ -168,11 +169,11 @@ function mockStatus(status: number, body: unknown = {}): ReturnType<typeof spyOn
 
 describe("selector membership helpers (spec §6.3)", () => {
   test("selectorBase strips a known thinking level and requires a provider prefix", () => {
-    expect(selectorBase("anthropic/claude-sonnet-4-6:high")).toEqual({
-      provider: "anthropic",
+    expect(selectorBase("opencode/claude-sonnet-4-6:high")).toEqual({
+      provider: "opencode",
       literal: "claude-sonnet-4-6:high",
       model: "claude-sonnet-4-6",
-      base: "anthropic/claude-sonnet-4-6",
+      base: "opencode/claude-sonnet-4-6",
     });
     expect(selectorBase("bare-model")).toBeNull();
   });
@@ -194,15 +195,15 @@ describe("selector membership helpers (spec §6.3)", () => {
   });
 
   test("selectorBase keeps an abbreviation literal and strips only the legacy thinking alias", () => {
-    expect(selectorBase("anthropic/claude-sonnet-4-6:med")).toEqual({
-      provider: "anthropic",
+    expect(selectorBase("opencode/claude-sonnet-4-6:med")).toEqual({
+      provider: "opencode",
       literal: "claude-sonnet-4-6:med",
       model: "claude-sonnet-4-6:med",
-      base: "anthropic/claude-sonnet-4-6:med",
+      base: "opencode/claude-sonnet-4-6:med",
     });
-    expect(selectorBase("anthropic/claude-sonnet-4-6:xhi")?.model).toBe("claude-sonnet-4-6:xhi");
-    expect(selectorBase("anthropic/claude-sonnet-4-6:thinking")?.model).toBe("claude-sonnet-4-6");
-    expect(selectorBase("anthropic/claude-sonnet-4-6:h")?.model).toBe("claude-sonnet-4-6:h");
+    expect(selectorBase("opencode/claude-sonnet-4-6:xhi")?.model).toBe("claude-sonnet-4-6:xhi");
+    expect(selectorBase("opencode/claude-sonnet-4-6:thinking")?.model).toBe("claude-sonnet-4-6");
+    expect(selectorBase("opencode/claude-sonnet-4-6:h")?.model).toBe("claude-sonnet-4-6:h");
   });
 
   test("dashboard THINKING_LEVELS cannot drift from the runner vocabulary", () => {
@@ -212,14 +213,14 @@ describe("selector membership helpers (spec §6.3)", () => {
   test("composeModelOptions groups verified cache then custom declarations; probe rows have no selectors", () => {
     const groups = composeModelOptions(
       [
-        { provider: "anthropic", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: "now" },
+        { provider: "opencode", models: ["claude-sonnet-4-6", "claude-opus-4-7"], fetched_at: "now" },
         { provider: "copilot", models: [], fetched_at: "now" },
         { provider: "ark", models: ["doubao-seed-2-1-pro"], fetched_at: "now" },
       ],
       [{ provider_id: "my-custom", model_ids: ["local-7b"], has_keys: true }],
     );
     expect(groups).toEqual([
-      { provider: "anthropic", source: "verified", selectors: ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-7"] },
+      { provider: "opencode", source: "verified", selectors: ["opencode/claude-sonnet-4-6", "opencode/claude-opus-4-7"] },
       { provider: "copilot", source: "probe", selectors: [] },
       { provider: "ark", source: "verified", selectors: ["ark/doubao-seed-2-1-pro"] },
       { provider: "my-custom", source: "custom", selectors: ["my-custom/local-7b"] },
@@ -228,12 +229,12 @@ describe("selector membership helpers (spec §6.3)", () => {
 
   test("findFailingSelector: (a) cache hit / miss / variant; (b) probe-only + no-row syntax; (c) custom declaration", () => {
     const verified = [
-      { provider: "anthropic", models: ["claude-sonnet-4-6"], fetched_at: "now" },
+      { provider: "opencode", models: ["claude-sonnet-4-6"], fetched_at: "now" },
       { provider: "copilot", models: [], fetched_at: "now" },
     ];
     const custom = [{ provider_id: "my-custom", model_ids: ["local-7b"], has_keys: true }];
-    expect(findFailingSelector(["anthropic/claude-sonnet-4-6:high"], verified, custom)).toBeNull();
-    expect(findFailingSelector(["anthropic/claude-opus-4-7"], verified, custom)).toBe("anthropic/claude-opus-4-7");
+    expect(findFailingSelector(["opencode/claude-sonnet-4-6:high"], verified, custom)).toBeNull();
+    expect(findFailingSelector(["opencode/claude-opus-4-7"], verified, custom)).toBe("opencode/claude-opus-4-7");
     expect(findFailingSelector(["copilot/anything"], verified, custom)).toBeNull();
     expect(findFailingSelector(["openai/gpt-5"], verified, custom)).toBeNull();
     expect(findFailingSelector(["my-custom/local-7b"], verified, custom)).toBeNull();
@@ -257,11 +258,11 @@ describe("selector membership helpers (spec §6.3)", () => {
   });
 
   test("only the legacy thinking tail resolves to the cached base model; abbreviations stay literal", () => {
-    const verified = [{ provider: "anthropic", models: ["claude-sonnet-4-6"], fetched_at: "now" }];
-    expect(findFailingSelector(["anthropic/claude-sonnet-4-6:thinking"], verified, [])).toBeNull();
-    expect(findFailingSelector(["anthropic/claude-sonnet-4-6:med"], verified, [])).toBe("anthropic/claude-sonnet-4-6:med");
-    expect(findFailingSelector(["anthropic/claude-sonnet-4-6:xhi"], verified, [])).toBe("anthropic/claude-sonnet-4-6:xhi");
-    expect(findFailingSelector(["anthropic/claude-sonnet-4-6:h"], verified, [])).toBe("anthropic/claude-sonnet-4-6:h");
+    const verified = [{ provider: "opencode", models: ["claude-sonnet-4-6"], fetched_at: "now" }];
+    expect(findFailingSelector(["opencode/claude-sonnet-4-6:thinking"], verified, [])).toBeNull();
+    expect(findFailingSelector(["opencode/claude-sonnet-4-6:med"], verified, [])).toBe("opencode/claude-sonnet-4-6:med");
+    expect(findFailingSelector(["opencode/claude-sonnet-4-6:xhi"], verified, [])).toBe("opencode/claude-sonnet-4-6:xhi");
+    expect(findFailingSelector(["opencode/claude-sonnet-4-6:h"], verified, [])).toBe("opencode/claude-sonnet-4-6:h");
   });
 
   test("a KEYLESS custom declaration is offered nothing and rejected everywhere — an unknown provider still stays syntax-only", () => {
@@ -282,7 +283,7 @@ describe("POST /dashboard/api/apps/:appId/keys/verify", () => {
   test("401 from the provider → 400 invalid_key, key NOT stored, body never echoes the key", async () => {
     const { db } = await seededWorld();
     fetchSpy = mockStatus(401, { error: { message: "nope" } });
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body).toEqual({ ok: false, reason: "invalid_key" });
@@ -296,7 +297,7 @@ describe("POST /dashboard/api/apps/:appId/keys/verify", () => {
     fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
       throw new TypeError("fetch failed");
     }) as unknown as typeof fetch);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ ok: false, reason: "unreachable" });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_keys").get() as { n: number }).toEqual({ n: 0 });
@@ -305,33 +306,22 @@ describe("POST /dashboard/api/apps/:appId/keys/verify", () => {
   test("success stores via saveVerifiedKey and returns verified models, never the key", async () => {
     const { db, app } = await seededWorld();
     fetchSpy = mockModelsOk(["claude-sonnet-4-6", "claude-opus-4-7"]);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; provider: string; models: string[] };
     expect(body.ok).toBe(true);
-    expect(body.provider).toBe("anthropic");
+    expect(body.provider).toBe("opencode");
     expect(body.models).toContain("claude-sonnet-4-6");
     expect(JSON.stringify(body)).not.toContain(PLAIN_KEY);
     const store = createAppConfigStore(db, TEST_KEY);
     const keys = await store.listProviderKeys(app.id);
-    expect(keys).toEqual([expect.objectContaining({ provider: "anthropic", last4: PLAIN_KEY.slice(-4) })]);
+    expect(keys).toEqual([expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) })]);
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      expect.objectContaining({ provider: "anthropic", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
+      expect.objectContaining({ provider: "opencode", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
     ]);
   });
 
-  test("unsupported built-in → 400 unsupported_provider, nothing stored", async () => {
-    const { db } = await seededWorld();
-    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
-      throw new Error("fetch must not be called for unsupported providers");
-    }) as unknown as typeof fetch);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "azure-openai", key: PLAIN_KEY });
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ ok: false, reason: "unsupported_provider" });
-    expect(fetchSpy).not.toHaveBeenCalled();
-    expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_keys").get() as { n: number }).toEqual({ n: 0 });
-  });
 
   const TEMPLATE_DECL = {
     provider_id: "opencode-go",
@@ -388,7 +378,7 @@ describe("POST /dashboard/api/apps/:appId/keys/verify", () => {
 
   test("other member 403", async () => {
     const { db } = await seededWorld();
-    const res = await postForm(VERIFY, "hubot", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "hubot", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(403);
   });
 });
@@ -397,7 +387,7 @@ describe("GET /dashboard/api/apps/:appId/models", () => {
   test("returns grouped selector grammar from verified cache + custom declarations", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY, ["claude-sonnet-4-6"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["claude-sonnet-4-6"]);
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "ark", PLAIN_KEY, ["doubao-seed-2-1-pro"]);
     await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "copilot", PLAIN_KEY, []);
     await store.upsertCustomProvider(
@@ -415,13 +405,16 @@ describe("GET /dashboard/api/apps/:appId/models", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { groups: Array<{ provider: string; source: string; selectors: string[] }> };
     expect(body.groups).toEqual([
-      { provider: "anthropic", source: "verified", selectors: ["anthropic/claude-sonnet-4-6"] },
       { provider: "ark", source: "verified", selectors: ["ark/doubao-seed-2-1-pro"] },
       { provider: "copilot", source: "probe", selectors: [] },
+      { provider: "opencode", source: "verified", selectors: ["opencode/claude-sonnet-4-6"] },
       { provider: "my-custom", source: "custom", selectors: ["my-custom/local-7b"] },
     ]);
     expect(JSON.stringify(body)).not.toContain(PLAIN_KEY);
     expect(JSON.stringify(body)).not.toContain(sk("custom"));
+    // The dropdown offers the stored product prefix the chain is saved under,
+    // never the internal omp runtime id.
+    expect(JSON.stringify(body)).not.toContain("opencode-zen/");
     expect(res.headers.get("cache-control")).toBe("private, no-store");
   });
 
@@ -490,33 +483,33 @@ describe("POST save-chain / save-roles membership", () => {
   test("selector in the verified cache (with variant) saves; unknown cache member 400s and is not stored", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY, ["claude-sonnet-4-6"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["claude-sonnet-4-6"]);
     const env = makeEnv(db);
     const ok = await postForm(SETTINGS, "mallory", env, {
       op: "save-chain",
-      model_chain: "anthropic/claude-sonnet-4-6:high",
+      model_chain: "opencode/claude-sonnet-4-6:high",
     });
     expect(ok.status).toBe(200);
-    expect(await store.getModelChain(app.id)).toBe("anthropic/claude-sonnet-4-6:high");
+    expect(await store.getModelChain(app.id)).toBe("opencode/claude-sonnet-4-6:high");
     const fail = await postForm(SETTINGS, "mallory", env, {
       op: "save-chain",
-      model_chain: "anthropic/claude-opus-4-7",
+      model_chain: "opencode/claude-opus-4-7",
     });
     expect(fail.status).toBe(400);
     const failBody = await fail.json();
     expect(failBody).toEqual({
       code: "not_in_verified_models",
-      message: "Selector anthropic/claude-opus-4-7 is not in this App's verified models.",
-      selector: "anthropic/claude-opus-4-7",
+      message: "Selector opencode/claude-opus-4-7 is not in this App's verified models.",
+      selector: "opencode/claude-opus-4-7",
     });
-    expect(await store.getModelChain(app.id)).toBe("anthropic/claude-sonnet-4-6:high");
+    expect(await store.getModelChain(app.id)).toBe("opencode/claude-sonnet-4-6:high");
   });
 
   test("a stored legacy :thinking selector re-saves verbatim against a cache holding only the base", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY, ["claude-sonnet-4-6"]);
-    const stored = "anthropic/claude-sonnet-4-6:thinking";
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["claude-sonnet-4-6"]);
+    const stored = "opencode/claude-sonnet-4-6:thinking";
     await store.setModelChain({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, stored);
     const env = makeEnv(db);
     const res = await postForm(SETTINGS, "mallory", env, { op: "save-chain", model_chain: stored });
@@ -566,7 +559,7 @@ describe("POST save-chain / save-roles membership", () => {
   test("save-roles references chains: unknown chain 400s, blank still clears", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.upsertModelChain({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "seat-mstar-review-seat", "anthropic/claude-sonnet-4-6:high");
+    await store.upsertModelChain({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "seat-mstar-review-seat", "opencode/claude-sonnet-4-6:high");
     const env = makeEnv(db);
     const roles = Object.fromEntries(MODEL_ROLE_IDS.map((role) => [`role_${role}`, ""]));
     const fail = await postForm(SETTINGS, "mallory", env, {
@@ -649,7 +642,7 @@ describe("POST /dashboard/apps/:appId/settings — pinned add-key / add-custom-p
     fetchSpy = mockStatus(401, { error: { message: "nope" } });
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_KEY,
     });
     expect(res.status).toBe(400);
@@ -665,41 +658,22 @@ describe("POST /dashboard/apps/:appId/settings — pinned add-key / add-custom-p
     fetchSpy = mockModelsOk(["claude-sonnet-4-6"]);
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_KEY,
     });
     expect(res.status).toBe(200);
     const body = await res.text();
-    expect(body).toContain("Stored the anthropic key");
+    expect(body).toContain("Stored the opencode key");
     expect(body).not.toContain(PLAIN_KEY);
     const store = createAppConfigStore(db, TEST_KEY);
     const keys = await store.listProviderKeys(app.id);
-    expect(keys).toEqual([expect.objectContaining({ provider: "anthropic", last4: PLAIN_KEY.slice(-4) })]);
+    expect(keys).toEqual([expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) })]);
     const cached = await store.getVerifiedModels(app.id);
     expect(cached).toEqual([
-      expect.objectContaining({ provider: "anthropic", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
+      expect.objectContaining({ provider: "opencode", models: expect.arrayContaining(["claude-sonnet-4-6"]) }),
     ]);
   });
 
-  test("add-key unsupported built-in → 400 unsupported_provider, zero rows stored", async () => {
-    const { db } = await seededWorld();
-    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
-      throw new Error("fetch must not be called for unsupported providers");
-    }) as unknown as typeof fetch);
-    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
-      op: "add-key",
-      provider: "azure-openai",
-      key: PLAIN_KEY,
-    });
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      ok: false,
-      reason: "unsupported_provider",
-      message: "This provider can't be verified here — manage the key in the provider console. Nothing was stored.",
-    });
-    expect(fetchSpy).not.toHaveBeenCalled();
-    expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_keys").get() as { n: number }).toEqual({ n: 0 });
-  });
 
   test("add-custom-provider 401 from the provider → 400, zero rows stored", async () => {
     const { db } = await seededWorld();
@@ -741,15 +715,15 @@ describe("Server-side eligibility precheck (fail-closed)", () => {
     fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
       throw new Error("fetch must not be called for an ineligible App");
     }) as unknown as typeof fetch);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       ok: false,
       reason: "unsupported_provider",
       key: "settings.error.providerUnavailableOnHarness",
       message:
-        "anthropic is not available under this App's selected runtime harness (legacy-runtime) — nothing was stored.",
-      params: { provider: "anthropic", image: "legacy-runtime" },
+        "opencode is not available under this App's selected runtime harness (legacy-runtime) — nothing was stored.",
+      params: { provider: "opencode", image: "legacy-runtime" },
     });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_keys").get() as { n: number }).toEqual({ n: 0 });
@@ -759,14 +733,14 @@ describe("Server-side eligibility precheck (fail-closed)", () => {
     const { db, app } = await seededWorld();
     rawRun(db, "UPDATE review_bots SET sandbox_image_id = 'omp' WHERE id = ?", app.id);
     fetchSpy = mockModelsOk(["claude-sonnet-4-6"]);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; provider: string };
     expect(body.ok).toBe(true);
-    expect(body.provider).toBe("anthropic");
+    expect(body.provider).toBe("opencode");
     const store = createAppConfigStore(db, TEST_KEY);
     expect(await store.listProviderKeys(app.id)).toEqual([
-      expect.objectContaining({ provider: "anthropic", last4: PLAIN_KEY.slice(-4) }),
+      expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) }),
     ]);
   });
 
@@ -778,12 +752,12 @@ describe("Server-side eligibility precheck (fail-closed)", () => {
     }) as unknown as typeof fetch);
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_KEY,
     });
     expect(res.status).toBe(400);
     const body = await res.text();
-    expect(body).toContain("anthropic");
+    expect(body).toContain("opencode");
     expect(body).toContain("legacy-runtime");
     expect(body).toContain("nothing was stored");
     expect(body).not.toContain(PLAIN_KEY);
@@ -797,14 +771,14 @@ describe("Server-side eligibility precheck (fail-closed)", () => {
     fetchSpy = mockModelsOk(["claude-sonnet-4-6"]);
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_KEY,
     });
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain("Stored the anthropic key");
+    expect(await res.text()).toContain("Stored the opencode key");
     const store = createAppConfigStore(db, TEST_KEY);
     expect(await store.listProviderKeys(app.id)).toEqual([
-      expect.objectContaining({ provider: "anthropic", last4: PLAIN_KEY.slice(-4) }),
+      expect.objectContaining({ provider: "opencode", last4: PLAIN_KEY.slice(-4) }),
     ]);
   });
 });
@@ -842,6 +816,123 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
     expect(declared[0]!.api).toBe("openai-completions");
     expect(declared[0]!.model_ids).toContain("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
     expect(declared[0]!.model_ids.length).toBeGreaterThan(0);
+  });
+
+  test("a retired product id materializes from its template when the App holds no legacy data", async () => {
+    const { db, app } = await seededWorld();
+    fetchSpy = mockStatus(200, { data: [] });
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "zai",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const declared = await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id);
+    expect(declared).toEqual([expect.objectContaining({ provider_id: "zai" })]);
+  });
+
+  test("a catalog-only row stays unsupported even when its legacy product id has a stored key", async () => {
+    const { db, app } = await seededWorld();
+    await createAppConfigStore(db, TEST_KEY).addProviderKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "gemini",
+      sk("legacy-gemini"),
+    );
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "google",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      key: "settings.error.templateApiUnsupported",
+      params: { api: "google-generative-ai" },
+    });
+    expect(calls).toBe(0);
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
+  test("a materializable template collides by canonical runtime id (github-copilot vs legacy copilot)", async () => {
+    const { db, app } = await seededWorld();
+    await createAppConfigStore(db, TEST_KEY).addProviderKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "copilot",
+      sk("legacy-copilot"),
+    );
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "github-copilot",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      key: "settings.error.providerIdLegacyInUse",
+      params: { provider: "github-copilot", legacy: "copilot" },
+    });
+    expect(calls).toBe(0);
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
+  test("a retired product id backed by a stored legacy key is refused before any outbound verify", async () => {
+    const { db, app } = await seededWorld();
+    await createAppConfigStore(db, TEST_KEY).addProviderKey(
+      { botId: app.id, workspaceId: "default", role: "owner" },
+      app.id,
+      "zai",
+      sk("legacy-zai"),
+    );
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "zai",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      key: "settings.error.providerIdLegacyInUse",
+      params: { provider: "zai" },
+    });
+    expect(calls).toBe(0);
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
+  });
+
+  test("a catalog-only row is discoverable but cannot be materialized (native protocol not declarable)", async () => {
+    const { db, app } = await seededWorld();
+    let calls = 0;
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch);
+    const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
+      op: "add-template-provider",
+      template_id: "google",
+      key: PLAIN_KEY,
+    });
+    expect(res.status).toBe(400);
+    const body = await res.text();
+    expect(body).toContain("google-generative-ai");
+    expect(body).toContain("not a supported API protocol");
+    expect(body).not.toContain(PLAIN_KEY);
+    expect(calls).toBe(0);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_custom_providers").get() as { n: number }).toEqual({ n: 0 });
+    expect(await createAppConfigStore(db, TEST_KEY).listCustomProviders(app.id)).toEqual([]);
   });
 
   test("401 from the provider → 400, zero rows stored, key never echoed", async () => {
@@ -990,6 +1081,11 @@ describe("POST /dashboard/apps/:appId/settings — add-template-provider materia
   const mergedTemplate = (() => {
     for (const [id, entry] of Object.entries(PROVIDER_CATALOG)) {
       if (entry.tier !== "template" || entry.protocols === undefined || entry.protocols.length < 2) continue;
+      // Only a declarable row: catalog-only rows and current runtime ids are
+      // refused; a retired product id is allowed while the App has no legacy
+      // data for it (checked per App at materialization time).
+      if (entry.catalogOnly === true) continue;
+      if (Object.values(PROVIDER_RUNTIME_IDS).includes(id)) continue;
       const secondary = entry.protocols
         .slice(1)
         .find((option) => option.baseUrl !== null && !option.baseUrl.includes("{") && option.models.length > 0);
@@ -1096,10 +1192,8 @@ describe("GET settings includes delivery_summary for the sidebar", () => {
     expect(body.configured_providers).toEqual([]);
     const byId = (id: string) => body.provider_catalog!.find((p) => p.id === id);
     expect(body.provider_catalog!.filter((p) => p.tier === "builtin").map((p) => p.id)).toEqual([...PROVIDER_IDS]);
-    expect(byId("azure-openai")?.verifiable).toBe(false);
-    expect(byId("ai-gateway")?.verifiable).toBe(false);
-    expect(byId("anthropic")?.verifiable).toBe(true);
-    expect(byId("anthropic")?.eligibility).toBe("builtin");
+    expect(byId("opencode")?.verifiable).toBe(true);
+    expect(byId("opencode")?.eligibility).toBe("builtin");
     expect(byId("workers-ai")).toMatchObject({
       tier: "template",
       label: "Cloudflare Workers AI",
@@ -1164,7 +1258,7 @@ describe("GET settings configured_providers vs provider_catalog", () => {
     fetchSpy = mockModelsOk(["claude-sonnet-4-6"]);
     const stored = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: PLAIN_KEY,
     });
     expect(stored.status).toBe(200);
@@ -1172,7 +1266,7 @@ describe("GET settings configured_providers vs provider_catalog", () => {
     expect(body.configured_providers).toEqual([
       {
         kind: "key",
-        provider: "anthropic",
+        provider: "opencode",
         key_id: expect.any(String),
         last4: PLAIN_KEY.slice(-4),
         updated_at: expect.any(String),
@@ -1180,7 +1274,7 @@ describe("GET settings configured_providers vs provider_catalog", () => {
         verified_status: "ok",
       },
     ]);
-    expect(body.provider_catalog.some((p) => p.id === "anthropic" && p.eligibility === "builtin")).toBe(true);
+    expect(body.provider_catalog.some((p) => p.id === "opencode" && p.eligibility === "builtin")).toBe(true);
     expect(body.configured_providers.every((row) => row.kind === "key" || row.kind === "custom")).toBe(true);
     expect(JSON.stringify(body)).not.toContain(PLAIN_KEY);
     expect(JSON.stringify(body)).not.toContain("key_enc");
@@ -1347,34 +1441,34 @@ describe("multi-key provider pools (routes)", () => {
     const { db, app } = await seededWorld();
     mockModelsOk(["claude-sonnet-4-6"]);
     const env = makeEnv(db);
-    const first = await postForm(VERIFY, "mallory", env, { provider: "anthropic", key: PLAIN_KEY });
+    const first = await postForm(VERIFY, "mallory", env, { provider: "opencode", key: PLAIN_KEY });
     expect(first.status).toBe(200);
     const second = await postForm(SETTINGS, "mallory", env, {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: SECOND_KEY,
     });
     expect(second.status).toBe(200);
-    const resubmit = await postForm(VERIFY, "mallory", env, { provider: "anthropic", key: PLAIN_KEY });
+    const resubmit = await postForm(VERIFY, "mallory", env, { provider: "opencode", key: PLAIN_KEY });
     expect(resubmit.status).toBe(200);
     const store = createAppConfigStore(db, TEST_KEY);
-    expect((await store.listProviderKeys(app.id, "anthropic")).length).toBe(2);
+    expect((await store.listProviderKeys(app.id, "opencode")).length).toBe(2);
   });
 
   test("the settings payload carries every row of the provider with its key identity", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", SECOND_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", SECOND_KEY);
     mockModelsOk(["claude-sonnet-4-6"]);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(200);
 
     const body = await getSettings(makeEnv(db));
     const firstId = await keyIdOf(PLAIN_KEY);
     const secondId = await keyIdOf(SECOND_KEY);
     expect(body.keys).toHaveLength(2);
-    expect(body.keys.every((row) => row.provider === "anthropic")).toBe(true);
+    expect(body.keys.every((row) => row.provider === "opencode")).toBe(true);
     expect(body.keys.map((row) => row.keyId).sort()).toEqual([firstId, secondId].sort());
     expect(body.keys.map((row) => row.last4).sort()).toEqual([PLAIN_KEY.slice(-4), SECOND_KEY.slice(-4)].sort());
     const verifiedOnce = body.keys.find((row) => row.keyId === firstId)!;
@@ -1385,7 +1479,7 @@ describe("multi-key provider pools (routes)", () => {
     const keyRows = body.configured_providers.filter((row) => row.kind === "key");
     expect(keyRows).toHaveLength(2);
     expect(keyRows.map((row) => row.key_id).sort()).toEqual([firstId, secondId].sort());
-    expect(keyRows.every((row) => row.provider === "anthropic")).toBe(true);
+    expect(keyRows.every((row) => row.provider === "opencode")).toBe(true);
     expect(JSON.stringify(body)).not.toContain(PLAIN_KEY);
     expect(JSON.stringify(body)).not.toContain(SECOND_KEY);
     expect(JSON.stringify(body)).not.toContain("key_enc");
@@ -1394,12 +1488,12 @@ describe("multi-key provider pools (routes)", () => {
   test("verification is per key: verifying one row leaves its sibling untouched", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", SECOND_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", SECOND_KEY);
     mockModelsOk(["claude-sonnet-4-6"]);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: PLAIN_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: PLAIN_KEY });
     expect(res.status).toBe(200);
-    const rows = await store.listProviderKeys(app.id, "anthropic");
+    const rows = await store.listProviderKeys(app.id, "opencode");
     expect(rows).toHaveLength(2);
     const firstId = await keyIdOf(PLAIN_KEY);
     const secondId = await keyIdOf(SECOND_KEY);
@@ -1413,40 +1507,40 @@ describe("multi-key provider pools (routes)", () => {
   test("delete takes the key identity: exactly one row goes and the sibling stays", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", SECOND_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", SECOND_KEY);
     const res = await postForm(SETTINGS + "/key/delete", "mallory", makeEnv(db), {
-      provider: "anthropic",
+      provider: "opencode",
       key_id: await keyIdOf(PLAIN_KEY),
     });
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain("Removed the stored anthropic key for mallorys-app.");
-    const remaining = await store.listProviderKeys(app.id, "anthropic");
+    expect(await res.text()).toContain("Removed the stored opencode key for mallorys-app.");
+    const remaining = await store.listProviderKeys(app.id, "opencode");
     expect(remaining.map((row) => row.keyId)).toEqual([await keyIdOf(SECOND_KEY)]);
   });
 
   test("a delete without a key identity is a zero-write no-op — never a pool wipe", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", SECOND_KEY);
-    const res = await postForm(SETTINGS + "/key/delete", "mallory", makeEnv(db), { provider: "anthropic" });
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", SECOND_KEY);
+    const res = await postForm(SETTINGS + "/key/delete", "mallory", makeEnv(db), { provider: "opencode" });
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("nothing changed");
-    expect((await store.listProviderKeys(app.id, "anthropic")).length).toBe(2);
+    expect((await store.listProviderKeys(app.id, "opencode")).length).toBe(2);
   });
 
   test("an unknown key identity is a tolerant no-op", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY);
+    await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY);
     const res = await postForm(SETTINGS + "/key/delete", "mallory", makeEnv(db), {
-      provider: "anthropic",
+      provider: "opencode",
       key_id: "0".repeat(16),
     });
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("nothing changed");
-    expect((await store.listProviderKeys(app.id, "anthropic")).length).toBe(1);
+    expect((await store.listProviderKeys(app.id, "opencode")).length).toBe(1);
   });
 
   test("a custom provider's pool is configured state: one row per key beside its declaration", async () => {
@@ -1536,13 +1630,13 @@ describe("multi-key provider pools (routes)", () => {
   test("the delete route answers a machine-readable outcome: a removal vs the tolerant no-op", async () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
-    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", PLAIN_KEY, ["claude-sonnet-4-6"]);
+    await store.saveVerifiedKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", PLAIN_KEY, ["claude-sonnet-4-6"]);
     const cacheRows = () =>
       (db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_models WHERE bot_id = ?").get(app.id) as { n: number }).n;
     expect(cacheRows()).toBe(1);
     const env = makeEnv(db);
     const unmatched = await postForm(SETTINGS + "/key/delete", "mallory", env, {
-      provider: "anthropic",
+      provider: "opencode",
       key_id: "0".repeat(16),
     });
     expect(unmatched.status).toBe(200);
@@ -1550,15 +1644,15 @@ describe("multi-key provider pools (routes)", () => {
     expect(unmatchedBody.changed).toBe(false);
     expect(unmatchedBody.message).toContain("nothing changed");
     expect(cacheRows()).toBe(1);
-    expect(await store.listProviderKeys(app.id, "anthropic")).toHaveLength(1);
+    expect(await store.listProviderKeys(app.id, "opencode")).toHaveLength(1);
     const matched = await postForm(SETTINGS + "/key/delete", "mallory", env, {
-      provider: "anthropic",
+      provider: "opencode",
       key_id: await keyIdOf(PLAIN_KEY),
     });
     expect(matched.status).toBe(200);
     const matchedBody = (await matched.json()) as { changed: boolean; message: string };
     expect(matchedBody.changed).toBe(true);
-    expect(matchedBody.message).toContain("Removed the stored anthropic key for mallorys-app.");
+    expect(matchedBody.message).toContain("Removed the stored opencode key for mallorys-app.");
     expect(cacheRows()).toBe(0);
   });
 
@@ -1628,12 +1722,12 @@ describe("multi-key provider pools (routes)", () => {
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
     for (let i = 0; i < MAX_KEYS_PER_PROVIDER; i++) {
-      await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "anthropic", sk(`ant-pool-cap-${i}-${i}${i}${i}${i}`));
+      await store.addProviderKey({ botId: app.id, workspaceId: "default", role: "owner" }, app.id, "opencode", sk(`ant-pool-cap-${i}-${i}${i}${i}${i}`));
     }
-    const before = (await store.listProviderKeys(app.id, "anthropic")).map((row) => row.keyId);
+    const before = (await store.listProviderKeys(app.id, "opencode")).map((row) => row.keyId);
     mockModelsOk(["claude-sonnet-4-6"]);
     const ninth = sk("ant-pool-cap-over-9999");
-    const verified = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: ninth });
+    const verified = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: ninth });
     expect(verified.status).toBe(400);
     const verifiedBody = (await verified.json()) as {
       ok: boolean;
@@ -1644,21 +1738,21 @@ describe("multi-key provider pools (routes)", () => {
     expect(verifiedBody).toMatchObject({
       ok: false,
       key: "settings.error.providerKeyLimit",
-      params: { provider: "anthropic", limit: MAX_KEYS_PER_PROVIDER },
+      params: { provider: "opencode", limit: MAX_KEYS_PER_PROVIDER },
     });
     const added = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: ninth,
     });
     expect(added.status).toBe(400);
     const addedBody = (await added.json()) as { key: string; params: Record<string, string | number> };
     expect(addedBody.key).toBe("settings.error.providerKeyLimit");
-    expect(addedBody.params).toEqual({ provider: "anthropic", limit: MAX_KEYS_PER_PROVIDER });
+    expect(addedBody.params).toEqual({ provider: "opencode", limit: MAX_KEYS_PER_PROVIDER });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM bot_provider_keys").get() as { n: number }).toEqual({
       n: MAX_KEYS_PER_PROVIDER,
     });
-    expect((await store.listProviderKeys(app.id, "anthropic")).map((row) => row.keyId)).toEqual(before);
+    expect((await store.listProviderKeys(app.id, "opencode")).map((row) => row.keyId)).toEqual(before);
   });
 });
 
@@ -1838,7 +1932,7 @@ describe("POST settings op=add-custom-provider-key (custom pool append)", () => 
     const { db, app } = await seededWorld();
     const store = createAppConfigStore(db, TEST_KEY);
     const spy = mockStatus(200, { data: [] });
-    for (const provider_id of ["my-custom", "anthropic"]) {
+    for (const provider_id of ["my-custom", "opencode"]) {
       const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
         op: "add-custom-provider-key",
         provider_id,
@@ -1882,18 +1976,37 @@ describe("GET settings provider_catalog display_group (AD-547)", () => {
     expect(catalog.filter((p) => p.display_group === "common").map((p) => p.id)).toEqual([...PROVIDER_IDS_COMMON]);
   });
 
-  test("builtin non-common entries are catalog-grouped while keeping tier and eligibility semantics", async () => {
+  test("the sole builtin is common-grouped; the demoted providers are catalog-grouped templates", async () => {
     const { db } = await seededWorld();
     const catalog = await getCatalog(makeEnv(db));
-    for (const id of ["azure-openai", "groq", "mistral", "ark"]) {
+    expect(catalog.find((p) => p.id === "opencode")).toMatchObject({
+      tier: "builtin",
+      eligibility: "builtin",
+      display_group: "common",
+      verifiable: true,
+    });
+    for (const id of ["azure", "groq", "mistral", "volcengine"]) {
       expect(catalog.find((p) => p.id === id)).toMatchObject({
-        tier: "builtin",
-        eligibility: "builtin",
+        tier: "template",
+        eligibility: "template",
         display_group: "catalog",
       });
     }
-    expect(catalog.find((p) => p.id === "azure-openai")?.verifiable).toBe(false);
-    expect(catalog.find((p) => p.id === "groq")?.verifiable).toBe(true);
+  });
+
+  test("catalog-only rows are stamped non-materializable; declarable templates are not", async () => {
+    const { db } = await seededWorld();
+    const res = await getJson(`/dashboard/default/api/review-bots/${BOT_ID}/settings`, "mallory", makeEnv(db));
+    const body = (await readSettingsWithCatalog(res, makeEnv(db))) as {
+      provider_catalog: Array<{ id: string; catalog_only?: boolean; verifiable: boolean }>;
+    };
+    const byId = (id: string) => body.provider_catalog.find((row) => row.id === id);
+    for (const id of ["google", "azure", "openrouter", "cloudflare-ai-gateway"]) {
+      expect(byId(id)).toMatchObject({ catalog_only: true, verifiable: false });
+    }
+    for (const id of ["workers-ai", "anthropic", "github-copilot"]) {
+      expect(byId(id)).toMatchObject({ catalog_only: false, verifiable: true });
+    }
   });
 
   test("template entries are all catalog-grouped; the response array order is unchanged", async () => {
@@ -1920,7 +2033,6 @@ describe("GET settings provider_catalog usage_probe (per-key usage action)", () 
     "synthetic",
     "umans",
     "hyper",
-    "cursor",
   ];
 
   type StampRow = { id: string; tier: string; usage_probe: boolean };
@@ -1946,13 +2058,14 @@ describe("GET settings provider_catalog usage_probe (per-key usage action)", () 
     expect(rows.filter((row) => row.tier === "template" && row.usage_probe).map((row) => row.id).sort()).toEqual(
       MAPPED.filter((id) => PROVIDER_CATALOG[id]?.tier === "template").sort(),
     );
-    expect(rows.find((row) => row.id === "anthropic")?.usage_probe).toBe(false);
+    expect(rows.find((row) => row.id === "opencode")?.usage_probe).toBe(false);
   });
 });
 
 describe("GET settings provider_catalog — one row per provider, protocol as an option", () => {
   type CatalogRow = {
     id: string;
+    tier: string;
     api: string | null;
     base_url: string | null;
     models: string[];
@@ -1969,7 +2082,7 @@ describe("GET settings provider_catalog — one row per provider, protocol as an
   test("a mixed-protocol row carries its options (snake_case endpoints, default first); a single-protocol row carries none", async () => {
     const { db } = await seededWorld();
     const rows = await catalogRows(makeEnv(db));
-    const merged = rows.filter((row) => row.protocols !== undefined);
+    const merged = rows.filter((row) => row.protocols !== undefined && row.tier === "template");
     expect(merged.length).toBeGreaterThan(0);
     for (const row of merged) {
       const options = row.protocols!;
