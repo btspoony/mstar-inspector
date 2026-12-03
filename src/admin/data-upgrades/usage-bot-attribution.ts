@@ -27,28 +27,6 @@ const ATTRIBUTABLE_COUNT = `
     JOIN review_bots b ON b.id = r.bot_id AND b.deleted_at IS NULL
    WHERE u.bot_id IS NULL AND u.rp > 0 AND b.workspace_id = u.workspace_id`;
 
-const CROSS_WORKSPACE_COUNT = `
-  SELECT COUNT(*) AS n FROM usage_events u
-    JOIN reviews r ON r.id = u.review_id
-    JOIN review_bots b ON b.id = r.bot_id
-   WHERE u.bot_id IS NULL AND u.rp > 0 AND b.workspace_id <> u.workspace_id`;
-
-const NO_EVIDENCE_COUNT = `
-  SELECT COUNT(*) AS n FROM usage_events u
-    JOIN reviews r ON r.id = u.review_id
-   WHERE u.bot_id IS NULL AND u.rp > 0 AND r.bot_id IS NULL`;
-
-const BOT_GONE_COUNT = `
-  SELECT COUNT(*) AS n FROM usage_events u
-    JOIN reviews r ON r.id = u.review_id
-    JOIN review_bots b ON b.id = r.bot_id AND b.deleted_at IS NOT NULL
-   WHERE u.bot_id IS NULL AND u.rp > 0`;
-
-const UNMATCHED_REVIEW_COUNT = `
-  SELECT COUNT(*) AS n FROM usage_events u
-   WHERE u.bot_id IS NULL AND u.rp > 0
-     AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.id = u.review_id)`;
-
 const PERMANENTLY_UNATTRIBUTABLE_SQL = `
   SELECT
     -- DISJOINT buckets, tested in this order: no review, then no bot evidence,
