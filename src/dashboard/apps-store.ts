@@ -1,7 +1,7 @@
 import { ATTRIBUTION_EXCLUDED_STAGES, sqlStageList } from "../contracts/failure-stages";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FINDING_SEVERITIES, MUST_FIX_SEVERITY } from "../contracts/finding-severity";
-import { CHAIN_MULTIPLIER_MAX, isBotMultiplier, isRpCeiling, RP_CEILING_MAX } from "../contracts/rp-limits";
+import { CHAIN_MULTIPLIER_MAX, isBotMultiplier, isRpCeiling } from "../contracts/rp-limits";
 import { getSandboxImage } from "../contracts/sandbox-images";
 import {
   FREE_PLAN_ID,

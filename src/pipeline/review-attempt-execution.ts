@@ -32,7 +32,6 @@ import {
 } from "./redact";
 import { type D1ArtifactStore } from "../store/artifact-store";
 import {
-  settlementFailureRowStatement,
   type FailureStage,
   type FailureStore,
 } from "../store/failure-store";
@@ -45,8 +44,6 @@ import { QUOTA_PROFILES_EMPTY_ERROR, quotaMonth, readBotMultiplier } from "../st
 import { computeFindingFingerprint } from "../store/fingerprint";
 import {
   CHECK_BACKOFF_MS,
-  CHECK_LEASE_MS,
-  attemptKey,
   deferCheckRecovery,
   readCheckIdentity,
   readLatestCheckForKey,
@@ -69,7 +66,6 @@ import {
   attemptFailureStoryExists,
   recordRecheckAttribution,
   recordRecheckDuty,
-  readAttemptCheckKey,
   readAttemptHandoff,
   recordSuccessorIntent,
   settleAttemptIfDischarged,

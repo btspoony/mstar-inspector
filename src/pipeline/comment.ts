@@ -24,7 +24,6 @@ import {
   createReviewThreads,
   parseLineBatchMarker,
   parseLineMarker,
-  sha256Hex,
   stripInspectorMarkerSyntax,
   type DiscoveryResult,
   type GraphqlOctokit,

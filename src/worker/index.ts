@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { D1Database, ExecutionContext, MessageBatch, ScheduledController, Workflow } from "@cloudflare/workers-types";
-import { deploymentModeOf, type DeploymentMode, type Env, type ScheduledEnv } from "./env";
+import { deploymentModeOf, type Env, type ScheduledEnv } from "./env";
 import { defaultSweepLog, runSweep } from "./sweep";
 import { reconcileReviewLifecycle } from "./lifecycle-reconcile";
 import { reconcileReviewChecks } from "./check-reconcile";
@@ -27,7 +27,6 @@ import { findCheckAttemptByRunId } from "../store/review-checks";
 import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import {
   createReviewBotsStore,
-  type BotScope,
   type DeliveryOutcome,
   type GithubAppTenantRow,
 } from "../dashboard/apps-store";

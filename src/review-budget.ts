@@ -1,7 +1,5 @@
 /** Review attempt budget: see docs/specs/architecture/review-budget.md. */
 
-import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine";
-
 import { getReviewAttemptCap, type DegradedReason } from "./dashboard/runtime-config-store";
 import type { DashboardD1 } from "./dashboard/users";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../packages/shared/src/runtime";
