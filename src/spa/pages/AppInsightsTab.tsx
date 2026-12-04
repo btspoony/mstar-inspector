@@ -308,6 +308,7 @@ export function TokenUsageCharts({
           ariaLabel={t(locale, "insights.tokenUsage.tokensHeading")}
           buckets={tokenBuckets}
           series={tokenSeries}
+          axisWidth={64}
         />
       </div>
       <div className="flex flex-col gap-2">
@@ -317,6 +318,7 @@ export function TokenUsageCharts({
           buckets={costBuckets}
           series={costSeries}
           formatValue={usd}
+          axisWidth={64}
         />
       </div>
       <div className="flex flex-col gap-1 text-sm text-muted-foreground tabular-nums">

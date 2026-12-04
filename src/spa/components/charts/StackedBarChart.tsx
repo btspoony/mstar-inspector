@@ -29,8 +29,6 @@ const PAD_TOP = 4;
 const PAD_R = 8;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
-/** Formatted ticks ("$0.0000") need room the 28px integer axis does not have. */
-const Y_AXIS_W_FORMATTED = 56;
 const X_LABEL_MAX_VISIBLE = 8;
 const STACK_ID = "stack";
 
@@ -39,12 +37,15 @@ export function StackedBarChart({
   series,
   ariaLabel,
   formatValue,
+  axisWidth = Y_AXIS_W,
 }: {
   buckets: readonly StackedBucket[];
   series: readonly StackedSeries[];
   ariaLabel: string;
   /** Optional value formatting (e.g. USD decimals) for the axis ticks and tooltip. */
   formatValue?: (value: number) => string;
+  /** Y-axis width in px — widen when formatted ticks ("$0.0000", 7-digit token counts) need the room. */
+  axisWidth?: number;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -87,7 +88,7 @@ export function StackedBarChart({
           height={AXIS_H}
         />
         <YAxis
-          width={formatValue === undefined ? Y_AXIS_W : Y_AXIS_W_FORMATTED}
+          width={axisWidth}
           allowDecimals={formatValue !== undefined}
           tickFormatter={formatValue}
           tickLine={false}

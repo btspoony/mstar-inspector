@@ -231,6 +231,34 @@ describe("TokenUsageSection", () => {
     }
   });
 
+  test("both charts render a 64px YAxis — 7-digit token counts and $x.xxxx ticks fit", async () => {
+    const BIG: TokenUsagePayload = {
+      ...USAGE,
+      buckets: [
+        { provider: "ark", model: "deepseek-v4-flash", requests: 9, input: 1234567, cache_read: 400000, cache_write: 90000, output: 234567, total: 1959134, cost_usd: 12.3456 },
+      ],
+      total: { requests: 9, input: 1234567, cache_read: 400000, cache_write: 90000, output: 234567, total: 1959134, cost_usd: 12.3456 },
+      attempts: 9,
+      trend: {
+        granularity: "day",
+        buckets: [
+          { bucket_start: "2026-08-17", requests: 9, input: 1234567, cache_read: 400000, cache_write: 90000, output: 234567, total: 1959134, cost_usd: 12.3456, attempts: 9 },
+        ],
+      },
+    };
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(BIG));
+    try {
+      const axisLines = [...page.container.querySelectorAll(".recharts-yAxis line")];
+      expect(axisLines).toHaveLength(2);
+      for (const line of axisLines) {
+        expect(line.getAttribute("width")).toBe("64");
+      }
+      expect(page.container.textContent).toContain("$12.3456");
+    } finally {
+      await page.close();
+    }
+  });
+
   test("renders the empty state when the window has no buckets — no charts, honest copy", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" }, () => json(EMPTY));
     try {

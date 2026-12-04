@@ -387,19 +387,37 @@ describe("StackedBarChart generic values + value formatting", () => {
     expect(html).toContain("$0.00");
   });
 
-  test("4-decimal USD ticks render in full — the formatted axis reserves enough width", async () => {
-    const html = await mount(
+  /** The rendered YAxis line's layout width — the pin that fails if the axis returns to 28px. */
+  const yAxisWidth = (html: string): number => {
+    const match = /recharts-yAxis yAxis"><line width="(\d+)"/.exec(html);
+    if (!match) throw new Error("YAxis line not found");
+    return Number(match[1]);
+  };
+
+  test("axisWidth lays out the YAxis at the requested width; the default stays 28px", async () => {
+    const buckets: StackedBucket[] = [
+      { bucket_start: "2026-08-17", granularity: "day", values: { cost: 0.75 } },
+    ];
+    const wide = await mount(
       createElement(StackedBarChart, {
-        buckets: [{ bucket_start: "2026-08-17", granularity: "day", values: { cost: 0.75 } }],
+        buckets,
         series: [{ key: "cost", label: "Cost", slot: 4 }],
         ariaLabel: "Estimated cost",
         formatValue: (value: number) => `$${value.toFixed(4)}`,
+        axisWidth: 64,
       }),
     );
-    // Every tick renders as a complete "$x.xxxx" label, never clipped to "$0.00…".
-    const ticks = [...html.matchAll(/>\$(\d+\.\d{4})</g)].map((match) => match[1]);
-    expect(ticks.length).toBeGreaterThan(0);
-    expect(html).toContain("$0.0000");
+    expect(yAxisWidth(wide)).toBe(64);
+    // Full 4-decimal ticks fit the reserved width.
+    expect(wide).toContain("$0.0000");
+    const fallback = await mount(
+      createElement(StackedBarChart, {
+        buckets,
+        series: [{ key: "cost", label: "Cost", slot: 4 }],
+        ariaLabel: "Estimated cost",
+      }),
+    );
+    expect(yAxisWidth(fallback)).toBe(28);
   });
 
   test("without formatValue the axis keeps the plain integer face", async () => {
