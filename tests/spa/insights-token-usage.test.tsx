@@ -177,6 +177,23 @@ describe("TokenUsageSection", () => {
     }
   });
 
+  test("target scope: a repo-only change neither refetches nor flashes loading (QC2 F-001)", async () => {
+    const page = await mount(
+      { scope: { kind: "target", targetId: "t-1" }, windowDays: "30", repo: "" },
+      () => json(USAGE),
+    );
+    try {
+      await page.rerender({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30", repo: "o/r" });
+      // The repo never reaches the wire on the target face, so the effect key
+      // must not change: one call total, and the settled card stays settled.
+      expect(page.calls).toEqual(["/dashboard/ws_two/api/targets/t-1/token-usage?window=30"]);
+      expect(page.container.textContent).not.toContain(t("en", "common.loading"));
+      expect(providerRows(page.container)).toHaveLength(2);
+    } finally {
+      await page.close();
+    }
+  });
+
   test("renders the token and cost charts plus the attempt summary and estimate note", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
     try {

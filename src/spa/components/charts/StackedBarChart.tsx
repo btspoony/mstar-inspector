@@ -30,7 +30,30 @@ const PAD_R = 8;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
 const X_LABEL_MAX_VISIBLE = 8;
+/** Rendered width one `M/D` tick label needs at the 10 px tick font, plus breathing room. */
+const X_TICK_LABEL_W = 32;
 const STACK_ID = "stack";
+
+/**
+ * X-axis tick interval (recharts `interval` = skipped ticks between visible
+ * labels). Wide-chart face is unchanged: 8 or fewer points show every label,
+ * denser series start from every-other. From that base the step widens until
+ * the visible labels fit the measured plot width (`width - axisWidth -
+ * padRight`) at one `X_TICK_LABEL_W` slot each — so even 8 points thin at a
+ * narrow measured width. recharts always keeps tick index 0, so the first
+ * date stays visible at any cadence.
+ */
+export function stackedXAxisInterval(
+  pointCount: number,
+  width: number,
+  axisWidth: number,
+  padRight: number,
+): number {
+  const plotWidth = width - axisWidth - padRight;
+  let step = pointCount > X_LABEL_MAX_VISIBLE ? 2 : 1;
+  while (step < pointCount && Math.ceil(pointCount / step) * X_TICK_LABEL_W > plotWidth) step += 1;
+  return step - 1;
+}
 
 export function StackedBarChart({
   buckets,
@@ -82,7 +105,7 @@ export function StackedBarChart({
       >
         <XAxis
           dataKey="bucket_start"
-          interval={data.length > X_LABEL_MAX_VISIBLE ? 1 : 0}
+          interval={stackedXAxisInterval(data.length, width, axisWidth, PAD_R)}
           tickFormatter={(bucket: string) => formatDateLabel(bucket)}
           tickLine={false}
           height={AXIS_H}

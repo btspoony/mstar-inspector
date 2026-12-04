@@ -551,7 +551,8 @@ export const en = {
       costHeading: "Estimated cost (USD)",
       chartSummary: "Window total: {tokens} tokens · ${cost} estimated · {attempts} attempts with recorded usage",
       perAttempt: "Per attempt with recorded usage: {tokens} tokens · ${cost}",
-      estimateNote: "Cost is an estimate from catalogue pricing, not an invoice.",
+      estimateNote:
+        "Cost is an estimate from catalogue pricing, not an invoice. Some usage has no catalogue price and can show $0 even when it is not free.",
       viewData: "View chart data",
       date: "Date",
       attemptsRecorded: "Attempts (recorded usage)",

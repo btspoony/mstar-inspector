@@ -202,11 +202,14 @@ export function TokenUsageSection({
   const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const scopeKey = readScopeKey(scope);
+  // The wire only carries `repo` on the workspace face; on the target face a
+  // repo-select change must not refetch or flash the settled card (QC2 F-001).
+  const wireRepo = scope.kind === "workspace" ? repo : "";
 
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedTokenUsageUrl(apiBase(), scope, windowDays, repo))
+    fetchJson(scopedTokenUsageUrl(apiBase(), scope, windowDays, wireRepo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseTokenUsage(raw);
@@ -223,7 +226,7 @@ export function TokenUsageSection({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, windowDays, repo]);
+  }, [scopeKey, windowDays, wireRepo]);
 
   const windowLabel =
     data === null
