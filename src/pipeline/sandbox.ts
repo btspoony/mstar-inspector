@@ -854,7 +854,7 @@ export class SandboxV1 extends DurableObject {
         return;
       }
       heartbeatSeen += 1;
-      log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+      log({ event: "runner_heartbeat", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
     };
 
     const onStderrLine = (raw: string, oversized: boolean): void => {
@@ -965,7 +965,7 @@ export class SandboxV1 extends DurableObject {
       stdinReleased = true;
       if (abort) {
         try {
-          await boundedAwait(stdinWriter.abort(), atMs);
+          if (atMs > Date.now()) await boundedAwait(stdinWriter.abort(), atMs);
         } catch {}
       }
       try {
@@ -980,7 +980,7 @@ export class SandboxV1 extends DurableObject {
 
     const cancelReaders = async (atMs: number = Date.now()): Promise<void> => {
       const cancelled = Promise.allSettled([stdoutReader?.cancel(), stderrReader?.cancel()]);
-      await boundedAwait(cancelled, atMs);
+      if (atMs > Date.now()) await boundedAwait(cancelled, atMs);
     };
     let exitCode: number;
     try {

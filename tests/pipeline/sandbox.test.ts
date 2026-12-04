@@ -1,5 +1,5 @@
 
-import { describe, expect, mock, spyOn, test, type Mock } from "bun:test";
+import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
 import { withFrozenClock } from "../helpers/clock";
 import type { ExecOutput } from "@cloudflare/workers-types";
 
@@ -2284,34 +2284,58 @@ describe("SandboxV1 paid exec observer", () => {
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
       lines.push(String(line));
     });
+    jest.useFakeTimers();
     try {
-      const started = Date.now();
-      const read = await sandbox.runMarked(
+      // Mirrors sandbox.ts CANCEL_BOUND_MS: the ONE cleanup budget.
+      const cleanupBoundMs = 1_000;
+      let settled = false;
+      const pendingRead = sandbox.runMarked(
         MARKER,
         shellCommand("bun runner.ts"),
-        { stdin: "{}", deadlineEpochMs: started + 60_000 },
+        { stdin: "{}", deadlineEpochMs: Date.now() + 60_000 },
         { attemptId: "att-28", redact: [] },
       );
-      const elapsed = Date.now() - started;
+      void pendingRead.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      const flush = async (): Promise<void> => {
+        for (let tick = 0; tick < 200; tick += 1) await Promise.resolve();
+      };
+      await flush();
+      expect(settled).toBe(false);
+      jest.advanceTimersByTime(cleanupBoundMs - 1);
+      await flush();
+      expect(settled).toBe(false);
+      // Exactly ONE bound after the failure: the stderr drain, stdin release
+      // and reader cancellation all share it, so the run settles here.
+      jest.advanceTimersByTime(1);
+      await flush();
+      expect(settled).toBe(true);
+      const read = await pendingRead;
       if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
       expect(read.cause).toMatch(/exit socket closed/);
-      // Drain (would be 1s) + stdin release + cancellation share ONE instant.
-      expect(elapsed).toBeLessThan(1_800);
       const forwarded = parseForwarded(lines);
       const lost = forwarded.find((event) => event.event === "runner_exec_lost");
       expect(String(lost!.recent_stderr)).toContain("phase one");
     } finally {
+      jest.useRealTimers();
       log.mockRestore();
     }
   }, 10_000);
 
-  test("a runner heartbeat is forwarded as progress evidence", async () => {
+  test("a runner heartbeat is forwarded as its own event", async () => {
     reset();
     const { sandbox, container } = makeDo(true);
     markerBytes = MARKER;
     const heartbeat = JSON.stringify({ event: "runner_heartbeat", elapsed_ms: 30_000, level: "quick" });
+    const seat = JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: 1, tool_count: 0 });
     installPaidExec(container, () =>
-      streamedProcess([], streamOf([encoder.encode(`${heartbeat}\n`)]), Promise.resolve(0)),
+      streamedProcess([], streamOf([encoder.encode(`${heartbeat}\n${seat}\n`)]), Promise.resolve(0)),
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
@@ -2326,9 +2350,12 @@ describe("SandboxV1 paid exec observer", () => {
       );
       if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
       const forwarded = parseForwarded(lines);
-      const progress = forwarded.filter((event) => event.event === "runner_progress");
-      expect(progress).toHaveLength(1);
-      expect(String(progress[0]!.line)).toContain("runner_heartbeat");
+      const heartbeats = forwarded.filter((event) => event.event === "runner_heartbeat");
+      expect(heartbeats).toHaveLength(1);
+      expect(String(heartbeats[0]!.line)).toContain("runner_heartbeat");
+      const seatProgress = forwarded.filter((event) => event.event === "runner_progress");
+      expect(seatProgress).toHaveLength(1);
+      expect(String(seatProgress[0]!.line)).toContain('"review_progress"');
       expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
     } finally {
       log.mockRestore();
@@ -2358,10 +2385,10 @@ describe("SandboxV1 paid exec observer", () => {
         { attemptId: "att-30", redact: [] },
       );
       if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
-      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_progress");
-      expect(forwarded.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(100);
-      expect(forwarded.filter((event) => String(event.line).includes('"runner_heartbeat"'))).toHaveLength(1);
       const all = parseForwarded(lines);
+      const forwarded = all.filter((event) => event.event === "runner_progress");
+      expect(forwarded.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(100);
+      expect(all.filter((event) => event.event === "runner_heartbeat")).toHaveLength(1);
       expect(all.filter((event) => event.event === "runner_progress_capped")).toHaveLength(1);
       expect(all.filter((event) => event.event === "runner_heartbeat_capped")).toHaveLength(0);
     } finally {
@@ -2393,12 +2420,12 @@ describe("SandboxV1 paid exec observer", () => {
       );
       if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
       const all = parseForwarded(lines);
-      const forwarded = all.filter((event) => event.event === "runner_progress");
-      expect(forwarded.filter((event) => String(event.line).includes('"runner_heartbeat"'))).toHaveLength(60);
+      expect(all.filter((event) => event.event === "runner_heartbeat")).toHaveLength(60);
       expect(all.filter((event) => event.event === "runner_heartbeat_capped")).toHaveLength(1);
       // The seat budget is independent, so a seat line after the heartbeat cap
-      // still forwards.
-      expect(forwarded.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(1);
+      // still forwards as runner_progress.
+      const seatProgress = all.filter((event) => event.event === "runner_progress");
+      expect(seatProgress.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(1);
       expect(all.filter((event) => event.event === "runner_progress_capped")).toHaveLength(0);
     } finally {
       log.mockRestore();
