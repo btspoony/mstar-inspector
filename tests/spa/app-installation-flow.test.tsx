@@ -659,6 +659,29 @@ describe("the Bots step", () => {
     }
   });
 
+  test("the panel's own re-read keeps the draft the reader arranged", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      // The served chain stays the shorter one: only the reader added spare-bot.
+      setup: () => {
+        setupReads += 1;
+        return json(CONNECTED_READY);
+      },
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+
+      // A step that only looks stuck gets a re-read, not a new draft.
+      await page.click(page.button(t("en", "apps.installFlow.refreshRead")));
+      expect(setupReads).toBe(2);
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
   test("an explicit confirm mounts the selected Bots in draft order", async () => {
     const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
       list: () => json(listPayload()),
@@ -757,6 +780,35 @@ describe("confirm outcomes", () => {
       expect(setupReads).toBe(2);
       expect(patchCalls).toBe(1);
       expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a saved-but-stale retry keeps the draft the reader arranged", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(CONNECTED_READY),
+      patch: () =>
+        json(
+          parseAppChainSave({
+            saved: true,
+            refresh_needed: true,
+            key: "apps.installation.savedRefreshNeeded",
+            message: "Bot selection was saved.",
+          }),
+        ),
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      await page.click(confirmButton(page));
+      expect(page.text()).toContain(t("en", "apps.installation.savedRefreshNeeded"));
+
+      // The stale notice's Retry re-reads the step it could not confirm; the
+      // arrangement the write carried stands.
+      await page.click(page.button(t("en", "common.retry")));
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
     } finally {
       await page.cleanup();
     }
@@ -1536,6 +1588,33 @@ describe("inline creation and configuration", () => {
     }
   });
 
+  test("a Bot the reader removed stays out of the draft when a configuration step settles", async () => {
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(CONNECTED_UNREADY.app.installation)),
+      // The refresh still reports the removed Bot ready, as the server would.
+      setup: () => json(CONNECTED_UNREADY),
+      bot: () => json(botSettings("draft-bot", { provider_catalog_version: "catalog-8" })),
+      models: () => json(MODELS),
+      catalog: () => json(CATALOG),
+      post: (url) => (url.endsWith("/settings") ? json({ saved: true }) : json({}, 404)),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["ready-bot", "draft-bot"]);
+      await page.click(page.button(t("en", "apps.chain.removeBot", { bot: "ready-bot" })));
+      expect(selectedDraft(page)).toEqual(["draft-bot"]);
+
+      await page.click(configureButton(page, "draft-bot") ?? null);
+      await page.click(page.button(t("en", "settings.saveRuntimeHarness")));
+
+      // Settling the step re-reads the installation; the row the reader
+      // dropped is not restored, and the row they kept is still there.
+      expect(selectedDraft(page)).toEqual(["draft-bot"]);
+      expect(page.stub.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
   test("a refused config save keeps the operator in place with keyed copy", async () => {
     const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
       list: () => json(listPayload()),
@@ -1698,35 +1777,49 @@ describe("inline creation and configuration", () => {
 // ------------------------------------------------------ the continuation link
 
 describe("the continuation link's own workspace", () => {
-  test("the href is built from the base the caller captured, not the page's", async () => {
-    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps/${APP_ROW_ID}`);
+  /** The CTA mounted at `at` under the workspace base its caller captured. */
+  async function mountCta(at: string, base: string) {
+    const { win, cleanup } = installDom(`http://localhost${at}`);
     const stub = stubFetch({ setup: () => json(CONNECTED_READY) });
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
+    await act(async () => root.render(createElement(ContinueInstallationCta, { locale: "en", base, githubAppId: GITHUB_ID })));
+    for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    return {
+      win,
+      stub,
+      cta: () => win.document.querySelector('[data-slot="continue-installation"]'),
+      async cleanup() {
+        await act(async () => root.unmount());
+        stub.restore();
+        cleanup();
+      },
+    };
+  }
+
+  test("the read and the link answer for the base the caller captured", async () => {
+    const face = await mountCta(`/dashboard/beta/apps/${APP_ROW_ID}`, "/dashboard/beta");
     try {
-      await act(async () =>
-        root.render(
-          createElement(ContinueInstallationCta, {
-            locale: "en",
-            base: "/dashboard/beta",
-            githubAppId: GITHUB_ID,
-          }),
-        ),
-      );
-      await act(async () => {
-        for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
-      });
-      // The read and the link answer for the same captured workspace: a host
-      // page in another workspace cannot re-address the continuation.
-      expect(stub.sent[0]?.url).toBe(`/dashboard/beta/api/apps/${GITHUB_ID}/installation-setup`);
-      expect(
-        win.document.querySelector('[data-slot="continue-installation"]')?.getAttribute("href"),
-      ).toBe(`/dashboard/beta/apps?install=${GITHUB_ID}`);
+      // The read and the link answer for the same captured workspace.
+      expect(face.stub.sent[0]?.url).toBe(`/dashboard/beta/api/apps/${GITHUB_ID}/installation-setup`);
+      expect(face.cta()?.getAttribute("href")).toBe(`/dashboard/beta/apps?install=${GITHUB_ID}`);
     } finally {
-      await act(async () => root.unmount());
-      stub.restore();
-      cleanup();
+      await face.cleanup();
+    }
+  });
+
+  test("an answer for a workspace this page no longer addresses paints nothing", async () => {
+    // The page has moved to acme while the CTA was mounted for beta: the
+    // answer computed for beta may not decide this page's continuation.
+    const face = await mountCta(`/dashboard/${WORKSPACE_REF}/apps/${APP_ROW_ID}`, "/dashboard/beta");
+    try {
+      expect(face.stub.sent[0]?.url).toBe(`/dashboard/beta/api/apps/${GITHUB_ID}/installation-setup`);
+      expect(face.cta()).toBeNull();
+      expect(face.win.document.body.textContent).not.toContain(t("en", "apps.installFlow.continue"));
+      expect(face.win.document.body.textContent).not.toContain(t("en", "apps.installation.readFailed"));
+    } finally {
+      await face.cleanup();
     }
   });
 });

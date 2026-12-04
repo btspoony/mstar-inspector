@@ -135,10 +135,21 @@ describe("GET App installation setup", () => {
     } finally { fetchSpy.mockRestore(); }
   });
 
-  test.each(["private", "unknown", "internal-row", "09102"])("opaque 404 for inaccessible or invalid App %s", async (id) => {
+  test.each(["private", "unknown", "internal-row"])("opaque 404 for inaccessible App %s", async (id) => {
     const { db, env } = await world();
     app(db, "internal-row", 9102, "foreign"); bot(db, "internal-row", true, "foreign", true);
     const response = await setup(env, id === "private" ? 9102 : id === "unknown" ? 99999 : id);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.appUnavailable" });
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  test("a zero-padded id parses to the same App id and cannot escape its scope", async () => {
+    const { db, env } = await world();
+    app(db, "internal-row", 9102, "foreign"); bot(db, "internal-row", true, "foreign", true);
+    // `09102` is a valid positive integer: it addresses App 9102 and answers
+    // with the same opaque 404 a foreign App gets, so padding buys nothing.
+    const response = await setup(env, "09102");
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ key: "apps.installation.appUnavailable" });
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");

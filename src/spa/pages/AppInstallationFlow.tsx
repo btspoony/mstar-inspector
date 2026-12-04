@@ -144,6 +144,15 @@ function InstallationStep({
   );
 }
 
+/**
+ * The ids a served setup payload reports as ready — the set a refresh compares
+ * itself against to tell a Bot that JUST became ready from one the reader
+ * already chose not to draft.
+ */
+function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
+  return payload.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id);
+}
+
 // ------------------------------------------------------------------ the view
 
 export type InstallationFlowNotice = { kind: NoticeKind; message: string; retry: boolean };
@@ -823,6 +832,10 @@ export function AppInstallationFlow({
   // refresh must not retire an in-flight claim or confirm (which would leave
   // its busy flag set), and a stale refresh must not paint over a newer read.
   const [readOwnership] = useState(requestOwnership);
+  // The ready ids the last served payload listed. A configuration step's
+  // refresh compares against it, so a Bot the server already offered — and the
+  // reader declined — is never mistaken for one that just became ready.
+  const servedReady = useRef<Set<string>>(new Set());
   const addressed = useRef(base);
   addressed.current = base;
   const load = useCallback(async (): Promise<void> => {
@@ -835,6 +848,7 @@ export function AppInstallationFlow({
       setRead({ kind: "failed" });
       return;
     }
+    servedReady.current = new Set(readyIdsOf(payload));
     setRead({ kind: "ok", payload });
     // The served chain preselects the draft; nothing is written until the
     // reader confirms.
@@ -846,23 +860,34 @@ export function AppInstallationFlow({
   }, [load, readOwnership]);
   /**
    * The background re-read a configuration step asks for: it never blanks the
-   * panel, and it keeps the draft the reader arranged — appending what just
-   * became ready, never dropping a row the reader put there. Readiness and the
-   * chain are the server's answers, so this is a read, never an auto-confirm:
-   * a Bot that is still not ready stays in the draft, blocks the confirm and
-   * shows its reason.
+   * panel, and it keeps the draft the reader arranged — appending only what
+   * became ready since the last served payload, never dropping a row and never
+   * restoring one the reader removed. Readiness and the chain are the server's
+   * answers, so this is a read, never an auto-confirm: a Bot that is still not
+   * ready stays in the draft, blocks the confirm and shows its reason.
    */
   const refreshReadiness = useCallback(async (): Promise<void> => {
     const request = readOwnership.begin();
     const payload = await loadInstallationSetup(base, githubAppId);
     if (!readOwnership.owns(request) || apiBase() !== base) return;
     if (payload === null) return;
+    const ready = readyIdsOf(payload);
+    // Only what BECAME ready joins the draft: an id the server already offered
+    // and the reader left out is the reader's decision, not a new arrival.
+    const arrived = ready.filter((id) => !servedReady.current.has(id));
+    servedReady.current = new Set(ready);
     setRead({ kind: "ok", payload });
-    setDraft((current) => {
-      const ready = payload.bots.filter((bot) => bot.readiness.ready).map((bot) => bot.id);
-      return [...current, ...ready.filter((id) => !current.includes(id))];
-    });
+    setDraft((current) => [...current, ...arrived.filter((id) => !current.includes(id))]);
   }, [base, githubAppId, readOwnership]);
+  /**
+   * One retry for every read-failure control in the panel. A read that last
+   * succeeded keeps the draft the reader arranged — `refreshReadiness` is the
+   * only re-read that does — while a failed read has no draft to keep and
+   * starts the panel over through `load`.
+   */
+  const retryRead = useCallback((): void => {
+    void (read.kind === "ok" ? refreshReadiness() : load());
+  }, [load, read.kind, refreshReadiness]);
   // A new intent is a new visit: the write in flight, its busy flag, the
   // refusal it was answering and the Bot being configured all belong to the
   // App the panel was opened for. Opening another App's panel in place drops
@@ -1044,7 +1069,7 @@ export function AppInstallationFlow({
           <ErrorState
             locale={locale}
             message={t(locale, "apps.installation.readFailed")}
-            onRetry={() => void load()}
+            onRetry={retryRead}
           />
           <Button type="button" variant="ghost" size="sm" onClick={onClose}>
             {t(locale, "common.cancel")}
@@ -1079,7 +1104,7 @@ export function AppInstallationFlow({
           edit(next);
         }}
         onConfirm={() => void confirm()}
-        onRetryRead={() => void load()}
+        onRetryRead={retryRead}
         onClose={onClose}
       />
     </FlowSection>
@@ -1111,7 +1136,9 @@ export function ContinueInstallationCta({
   const load = useCallback(async (): Promise<void> => {
     const request = ownership.begin();
     const payload = await loadInstallationSetup(base, githubAppId);
-    if (!ownership.owns(request)) return;
+    // An answer computed for a base this page no longer addresses says nothing
+    // about the installation it would paint here.
+    if (!ownership.owns(request) || apiBase() !== base) return;
     setState(
       payload === null
         ? { kind: "failed" }
