@@ -16,15 +16,19 @@ import {
 import {
   FIRST_INSTANCE_COOKIE,
   FIRST_INSTANCE_MAX_AGE_SEC,
+  LAST_WORKSPACE_COOKIE,
+  LAST_WORKSPACE_MAX_AGE_SEC,
   OAUTH_STATE_COOKIE,
   OAUTH_STATE_MAX_AGE_SEC,
   SESSION_COOKIE,
   SESSION_MAX_AGE_SEC,
   createFirstInstanceValue,
+  createLastWorkspaceValue,
   createSessionValue,
   createStateValue,
   expireCookie,
   randomToken,
+  readLastWorkspaceValue,
   readSessionValue,
   safeReturnPath,
   serializeCookie,
@@ -572,10 +576,15 @@ export async function signedInLanding(
   env: Env,
   login: string,
   boot?: WorkspaceBoot,
+  preferredWorkspaceId?: string | null,
 ): Promise<string> {
   const extras = boot ?? (await workspaceBoot(env, login));
   if (extras.workspaceRef !== undefined) return reposHomePath(extras.workspaceRef);
   if (extras.needsWorkspace === true) return DASHBOARD_MOUNT;
+  if (preferredWorkspaceId) {
+    const preferred = extras.memberships.find((m) => m.id === preferredWorkspaceId);
+    if (preferred !== undefined) return reposHomePath(preferred.id);
+  }
   const first = extras.memberships[0];
   if (first !== undefined) return reposHomePath(first.id);
   console.warn(JSON.stringify({ event: "dashboard_landing", reason: "no_sole_workspace" }));
@@ -814,6 +823,7 @@ dashboardApp.use("*", async (c, next) => {
       }),
     );
     c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
+    c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
     if (wantsHtmlFormNavigation(c)) {
       return c.redirect("/dashboard/login", 302);
     }
@@ -944,7 +954,19 @@ async function startOAuthLogin(c: DashboardContext): Promise<Response> {
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
   const returnTo = loginReturnTo(c);
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
-  if (session) return c.redirect(returnTo ?? (await signedInLanding(c.env, session.login)), 302);
+  if (session) {
+    const preferredWorkspaceId = returnTo
+      ? null
+      : await readLastWorkspaceValue(
+          getCookie(c, LAST_WORKSPACE_COOKIE),
+          session.login,
+          secrets.sessionSecret,
+        );
+    return c.redirect(
+      returnTo ?? (await signedInLanding(c.env, session.login, undefined, preferredWorkspaceId)),
+      302,
+    );
+  }
   const state = await createStateValue(secrets.sessionSecret, returnTo);
   c.header("Set-Cookie", serializeCookie(OAUTH_STATE_COOKIE, state, OAUTH_STATE_MAX_AGE_SEC));
   const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/callback`;
@@ -1013,7 +1035,15 @@ dashboardApp.get("/oauth/callback", async (c) => {
   c.header("Set-Cookie", serializeCookie(SESSION_COOKIE, session, SESSION_MAX_AGE_SEC), {
     append: true,
   });
-  const landing = state.returnTo ?? (await signedInLanding(c.env, user.login));
+  const preferredWorkspaceId = state.returnTo
+    ? null
+    : await readLastWorkspaceValue(
+        getCookie(c, LAST_WORKSPACE_COOKIE),
+        user.login,
+        secrets.sessionSecret,
+      );
+  const landing =
+    state.returnTo ?? (await signedInLanding(c.env, user.login, undefined, preferredWorkspaceId));
   if (emptyInstance && decision.created) {
     c.header(
       "Set-Cookie",
@@ -1035,6 +1065,7 @@ dashboardApp.get("/logout", (c) => {
   c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
   c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE), { append: true });
   c.header("Set-Cookie", expireCookie(MANIFEST_STATE_COOKIE), { append: true });
+  c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
   return c.redirect("/dashboard/login", 302);
 });
 
@@ -1092,6 +1123,15 @@ dashboardApp.post("/api/workspaces", async (c) => {
         mode,
       );
       if (created) {
+        const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
+        if (sessionSecret) {
+          const login = c.get("authSession")?.login ?? user.github_login;
+          const cookie = await createLastWorkspaceValue(login, id, sessionSecret);
+          c.header(
+            "Set-Cookie",
+            serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC),
+          );
+        }
         return c.json(
           { id, slug: id, name, role: "owner" as const, homePath: reposHomePath(id) },
           201,
@@ -1851,6 +1891,20 @@ const memberRemoveRoute = async (c: DashboardContext) => {
     return inviteMutationResponse(c, "Cannot remove the last owner.", 409);
   }
   return inviteMutationResponse(c, "ok", 200);
+};
+
+const workspacePreferenceRoute = async (c: DashboardContext): Promise<Response> => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
+  if (!sessionSecret) return c.text("dashboard OAuth is not configured", 500);
+  const cookie = await createLastWorkspaceValue(
+    member.session.login,
+    member.scope.workspaceId,
+    sessionSecret,
+  );
+  c.header("Set-Cookie", serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC));
+  return c.body(null, 204);
 };
 
 const workspaceDeleteRoute = async (c: DashboardContext) => {
@@ -8126,6 +8180,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "post", path: "/members/role", handler: memberRoleRoute, access: "write" },
   { method: "post", path: "/members/remove", handler: memberRemoveRoute, access: "write" },
   { method: "post", path: "/api/workspace/delete", handler: workspaceDeleteRoute, access: "write" },
+  { method: "post", path: "/api/workspace-preference", handler: workspacePreferenceRoute, access: "write" },
   { method: "get", path: "/api/support/workspace", handler: supportWorkspaceRoute, access: "read" },
   { method: "get", path: "/api/support/grants", handler: supportGrantsRoute, access: "read" },
   { method: "get", path: "/api/audit", handler: auditListRoute, access: "write" },

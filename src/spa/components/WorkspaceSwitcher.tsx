@@ -14,6 +14,7 @@ import {
 import type { SpaBoot } from "../boot";
 import { t, type DictionaryKey } from "../../i18n";
 import { navigate } from "../router";
+import { SPA_POST_FORM_HEADER, SPA_POST_FORM_VALUE } from "../post-form-headers";
 import { replaceWorkspaceRef } from "../routes";
 import type { WorkspaceSwitcherModel } from "../shell";
 import { CreateWorkspaceDialog } from "./CreateWorkspaceDialog";
@@ -25,12 +26,28 @@ const BLOCKED_REASON_KEY: Record<BlockedReason, DictionaryKey> = {
   flag: "nav.newWorkspaceBlockedFlag",
 };
 
+function persistWorkspacePreference(nextRef: string): void {
+  if (typeof fetch !== "function") return;
+  try {
+    void Promise.resolve(
+      fetch(`/dashboard/${encodeURIComponent(nextRef)}/api/workspace-preference`, {
+        method: "POST",
+        credentials: "same-origin",
+        keepalive: true,
+        headers: { [SPA_POST_FORM_HEADER]: SPA_POST_FORM_VALUE },
+      }),
+    ).catch(() => {});
+  } catch {
+  }
+}
+
 /**
  * Point the page at another workspace and hand the router the new path: either
  * rewrite the current path's workspace segment, or — on a path that names no
  * workspace — open that workspace's repository overview, the dashboard
- * default. False when a rewrite was asked for and the pathname names no
- * workspace to rewrite.
+ * default. Also persists the chosen workspace via a best-effort POST so later
+ * `/dashboard` visits return to it. False when a rewrite was asked for and the
+ * pathname names no workspace to rewrite.
  */
 export function switchWorkspace(
   nextRef: string,
@@ -40,11 +57,13 @@ export function switchWorkspace(
   hash: string = window.location.hash,
 ): boolean {
   if (target === "repos") {
+    persistWorkspacePreference(nextRef);
     navigate(`/dashboard/${nextRef}/repos`);
     return true;
   }
   const path = replaceWorkspaceRef(pathname, nextRef);
   if (path === null) return false;
+  persistWorkspacePreference(nextRef);
   navigate(`${path}${search}${hash}`);
   return true;
 }

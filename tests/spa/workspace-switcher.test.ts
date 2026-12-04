@@ -20,16 +20,24 @@ const boot: SpaBoot = {
   ],
 };
 
+type RecordedRequest = { url: unknown; init: RequestInit | undefined };
+
 type Recorder = {
   pushed: string[];
   replaced: string[];
   events: string[];
-  requests: unknown[];
+  requests: RecordedRequest[];
   cookieWrites: string[];
   locationWrites: string[];
 };
 
-function withBrowser(pathname: string, search: string, run: () => void, hash = ""): Recorder {
+function withBrowser(
+  pathname: string,
+  search: string,
+  run: () => void,
+  hash = "",
+  fetchImpl?: (input: unknown, init?: RequestInit) => Promise<Response>,
+): Recorder {
   const rec: Recorder = { pushed: [], replaced: [], events: [], requests: [], cookieWrites: [], locationWrites: [] };
   const scope = globalThis as Record<string, unknown>;
   const savedFetch = globalThis.fetch;
@@ -43,9 +51,10 @@ function withBrowser(pathname: string, search: string, run: () => void, hash = "
     set: () => rec.locationWrites.push("href"),
     get: () => `${pathname}${search}${hash}`,
   });
-  globalThis.fetch = (async (input: unknown) => {
-    rec.requests.push(input);
-    return new Response("{}");
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    rec.requests.push({ url: input, init });
+    if (fetchImpl) return fetchImpl(input, init);
+    return new Response(null, { status: 204 });
   }) as typeof fetch;
   scope.window = {
     location,
@@ -98,23 +107,51 @@ describe("workspace switcher — URL-only switch", () => {
     expect(rec.pushed).toEqual(["/dashboard/ws_7d41/apps/thing?tab=insights#runs"]);
   });
 
-  test("issues no request, no reload and no session/cookie write", () => {
+  test("persists workspace preference via best-effort POST without reload or document.cookie write", () => {
     const rec = withBrowser("/dashboard/acme/members", "", () => {
       switchWorkspace("ws_7d41");
     });
     expect(rec.pushed).toHaveLength(1);
-    expect(rec.requests).toEqual([]);
+    expect(rec.requests).toHaveLength(1);
+    expect(rec.requests[0]?.url).toBe("/dashboard/ws_7d41/api/workspace-preference");
+    expect(rec.requests[0]?.init?.method).toBe("POST");
+    expect(rec.requests[0]?.init?.credentials).toBe("same-origin");
+    expect(rec.requests[0]?.init?.keepalive).toBe(true);
     expect(rec.locationWrites).toEqual([]);
     expect(rec.cookieWrites).toEqual([]);
   });
 
-  test("a path with no workspace segment navigates to the picked workspace's repository overview", () => {
+  test("a path with no workspace segment navigates to the picked workspace's repository overview and persists preference", () => {
     const rec = withBrowser("/dashboard", "", () => {
       expect(switchWorkspace("ws_7d41", "repos")).toBe(true);
     });
     expect(rec.pushed).toEqual(["/dashboard/ws_7d41/repos"]);
     expect(rec.events).toEqual(["popstate"]);
+    expect(rec.requests).toHaveLength(1);
+    expect(rec.requests[0]?.url).toBe("/dashboard/ws_7d41/api/workspace-preference");
+    expect(rec.requests[0]?.init?.method).toBe("POST");
+  });
+
+  test("returns false and fires no preference POST when a rewrite cannot match a workspace segment", () => {
+    const rec = withBrowser("/dashboard", "", () => {
+      expect(switchWorkspace("ws_7d41", "replace")).toBe(false);
+    });
+    expect(rec.pushed).toEqual([]);
     expect(rec.requests).toEqual([]);
+  });
+
+  test("navigates cleanly even if the best-effort preference POST rejects", () => {
+    const rec = withBrowser(
+      "/dashboard/acme/repos",
+      "",
+      () => {
+        expect(switchWorkspace("ws_7d41")).toBe(true);
+      },
+      "",
+      () => Promise.reject(new Error("offline")),
+    );
+    expect(rec.pushed).toEqual(["/dashboard/ws_7d41/repos"]);
+    expect(rec.requests).toHaveLength(1);
   });
 });
 

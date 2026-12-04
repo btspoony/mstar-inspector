@@ -16,10 +16,15 @@ import { countFreeMembershipsForLogin } from "../dashboard/workspace-store";
 import { isFlagEnabled } from "../admin/flags";
 import {
   FIRST_INSTANCE_COOKIE,
+  LAST_WORKSPACE_COOKIE,
+  LAST_WORKSPACE_MAX_AGE_SEC,
   SESSION_COOKIE,
+  createLastWorkspaceValue,
   expireCookie,
   readFirstInstanceValue,
+  readLastWorkspaceValue,
   readSessionValue,
+  serializeCookie,
 } from "../dashboard/session";
 import { removedPage } from "../dashboard/views";
 import { injectSpaBoot, type SpaBoot } from "../spa/boot";
@@ -39,7 +44,7 @@ import { deploymentModeOf, type DeploymentMode, type Env } from "./env";
 type SpaContext = Context<{ Bindings: Env }>;
 
 type ShellAuth =
-  | { kind: "shell"; boot: SpaBoot; setCookie?: string }
+  | { kind: "shell"; boot: SpaBoot; setCookies?: string[] }
   | { kind: "redirect"; location: string }
   | { kind: "deny"; response: Response };
 
@@ -69,11 +74,12 @@ async function readShellAuth(c: SpaContext): Promise<ShellAuth> {
       }),
     );
     c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
+    c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
     if (c.req.path === "/dashboard/login") {
       return {
         kind: "shell",
         boot: { locale, login: null, name: null },
-        setCookie: expireCookie(SESSION_COOKIE),
+        setCookies: [expireCookie(SESSION_COOKIE), expireCookie(LAST_WORKSPACE_COOKIE)],
       };
     }
     const response = wantsHtml(c.req.header("Accept") ?? null)
@@ -139,9 +145,19 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
       : workspaceBoot(c.env, login, routeRef);
   const support = workspace.then((extras) => operatorSupportWorkspace(c.env, extras));
   if (DASHBOARD_ROOT_PATHS.has(c.req.path) && login !== null) {
-    const [extras, supportRef] = await Promise.all([workspace, support]);
+    const [extras, supportRef, preferredWorkspaceId] = await Promise.all([
+      workspace,
+      support,
+      c.env.DASHBOARD_SESSION_SECRET
+        ? readLastWorkspaceValue(
+            getCookie(c, LAST_WORKSPACE_COOKIE),
+            login,
+            c.env.DASHBOARD_SESSION_SECRET,
+          )
+        : Promise.resolve(null),
+    ]);
     if (supportRef !== null) return c.redirect(`/dashboard/${supportRef}/repos`, 302);
-    const landing = await signedInLanding(c.env, login, extras);
+    const landing = await signedInLanding(c.env, login, extras, preferredWorkspaceId);
     if (landing !== "/dashboard") return c.redirect(landing, 302);
   }
   const db = (c.env as Env & { DB?: DashboardD1 }).DB;
@@ -191,8 +207,34 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "private, no-store",
   });
-  if (auth.setCookie) headers.append("set-cookie", auth.setCookie);
+  for (const cookie of auth.setCookies ?? []) headers.append("set-cookie", cookie);
   if (firstInstance) headers.append("set-cookie", expireCookie(FIRST_INSTANCE_COOKIE));
+  const matchedMembership =
+    routeRef !== undefined &&
+    login !== null &&
+    supportRef === null &&
+    c.env.DASHBOARD_SESSION_SECRET !== undefined &&
+    extras.access !== null &&
+    extras.access.role !== null
+      ? extras.memberships.find(
+          (m) => m.id === extras.access!.id && (m.id === routeRef || m.slug === routeRef),
+        )
+      : undefined;
+  if (
+    matchedMembership !== undefined &&
+    login !== null &&
+    c.env.DASHBOARD_SESSION_SECRET !== undefined
+  ) {
+    const lastWorkspace = await createLastWorkspaceValue(
+      login,
+      matchedMembership.id,
+      c.env.DASHBOARD_SESSION_SECRET,
+    );
+    headers.append(
+      "set-cookie",
+      serializeCookie(LAST_WORKSPACE_COOKIE, lastWorkspace, LAST_WORKSPACE_MAX_AGE_SEC),
+    );
+  }
   return new Response(
     localizeDocument(
       injectSpaBoot(html, boot),

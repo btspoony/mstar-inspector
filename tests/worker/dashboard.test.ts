@@ -23,10 +23,13 @@ import {
   type DashboardD1Statement,
 } from "../../src/dashboard/users";
 import {
+  LAST_WORKSPACE_COOKIE,
   OAUTH_STATE_COOKIE,
   SESSION_COOKIE,
+  createLastWorkspaceValue,
   createSessionValue,
   createStateValue,
+  readLastWorkspaceValue,
   readSessionValue,
   signValue,
   verifyValue,
@@ -685,7 +688,7 @@ describe("/dashboard routes", () => {
     }
   });
 
-  test("GET /dashboard/logout → 302 to login; session, manifest hold, and manifest state cookies expired", async () => {
+  test("GET /dashboard/logout → 302 to login; session, manifest hold, manifest state, and last-workspace cookies expired", async () => {
     const session = await createSessionValue("octocat", null, SESSION_SECRET);
     const res = await worker.fetch(
       dashboardRequest("/dashboard/logout", `${SESSION_COOKIE}=${session}`),
@@ -694,8 +697,13 @@ describe("/dashboard routes", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("/dashboard/login");
     const setCookie = res.headers.getSetCookie();
-    expect(setCookie).toHaveLength(3);
-    for (const name of [SESSION_COOKIE, MANIFEST_HOLD_COOKIE, MANIFEST_STATE_COOKIE]) {
+    expect(setCookie).toHaveLength(4);
+    for (const name of [
+      SESSION_COOKIE,
+      MANIFEST_HOLD_COOKIE,
+      MANIFEST_STATE_COOKIE,
+      LAST_WORKSPACE_COOKIE,
+    ]) {
       const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
       expect(cookie, name).toBeDefined();
       expect(cookie).toContain("Max-Age=0");
@@ -3786,9 +3794,12 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
       expect(body).not.toContain("Signed in as");
       expect(body).not.toContain('action="/dashboard/manifest/start"');
       const setCookie = shell.headers.getSetCookie();
-      expect(setCookie, accept ?? "no Accept").toHaveLength(1);
-      expect(setCookie[0]).toContain(`${SESSION_COOKIE}=;`);
-      expect(setCookie[0]).toContain("Max-Age=0");
+      expect(setCookie, accept ?? "no Accept").toHaveLength(2);
+      for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+        const expired = setCookie.find((c) => c.startsWith(`${name}=;`));
+        expect(expired, name).toBeDefined();
+        expect(expired).toContain("Max-Age=0");
+      }
     }
     const htmlShell = await worker.fetch(
       new Request("https://worker.local/dashboard", {
@@ -3798,7 +3809,7 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
     );
     expect(htmlShell.status).toBe(302);
     expect(htmlShell.headers.get("Location")).toBe("/dashboard/login");
-    expect(htmlShell.headers.getSetCookie()).toHaveLength(1);
+    expect(htmlShell.headers.getSetCookie()).toHaveLength(2);
     const start = await worker.fetch(
       new Request("https://worker.local/dashboard/manifest/start", {
         method: "POST",
@@ -3807,10 +3818,10 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
       env,
     );
     expect(start.status).toBe(403);
-    expect(start.headers.getSetCookie()).toHaveLength(1);
+    expect(start.headers.getSetCookie()).toHaveLength(2);
     const confirm = await worker.fetch(dashboardRequest("/dashboard/manifest/confirm", cookie), env);
     expect(confirm.status).toBe(403);
-    expect(confirm.headers.getSetCookie()).toHaveLength(1);
+    expect(confirm.headers.getSetCookie()).toHaveLength(2);
     const commit = await worker.fetch(
       new Request("https://worker.local/dashboard/manifest/commit", {
         method: "POST",
@@ -3819,7 +3830,7 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
       env,
     );
     expect(commit.status).toBe(403);
-    expect(commit.headers.getSetCookie()).toHaveLength(1);
+    expect(commit.headers.getSetCookie()).toHaveLength(2);
     const future = await worker.fetch(
       new Request("https://worker.local/dashboard/some-future-route", {
         method: "POST",
@@ -3828,7 +3839,7 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
       env,
     );
     expect(future.status).toBe(403);
-    expect(future.headers.getSetCookie()).toHaveLength(1);
+    expect(future.headers.getSetCookie()).toHaveLength(2);
     expect(networkCalls).toBe(0);
   });
 
@@ -3843,9 +3854,12 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("/dashboard/login");
     const setCookie = res.headers.getSetCookie();
-    expect(setCookie).toHaveLength(1);
-    expect(setCookie[0]).toContain(`${SESSION_COOKIE}=;`);
-    expect(setCookie[0]).toContain("Max-Age=0");
+    expect(setCookie).toHaveLength(2);
+    for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+      const expired = setCookie.find((c) => c.startsWith(`${name}=;`));
+      expect(expired, name).toBeDefined();
+      expect(expired).toContain("Max-Age=0");
+    }
   });
 
   test("removed member CAN log out: logout is session-gated, not membership-gated (qc2 F-002)", async () => {
@@ -3856,8 +3870,13 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("/dashboard/login");
     const setCookie = res.headers.getSetCookie();
-    expect(setCookie).toHaveLength(3);
-    for (const name of [SESSION_COOKIE, MANIFEST_HOLD_COOKIE, MANIFEST_STATE_COOKIE]) {
+    expect(setCookie).toHaveLength(4);
+    for (const name of [
+      SESSION_COOKIE,
+      MANIFEST_HOLD_COOKIE,
+      MANIFEST_STATE_COOKIE,
+      LAST_WORKSPACE_COOKIE,
+    ]) {
       const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
       expect(cookie, name).toBeDefined();
       expect(cookie).toContain("Max-Age=0");
@@ -3906,7 +3925,7 @@ describe("per-request allowlist guard (spec § AuthZ + lock L5)", () => {
     const out = await worker.fetch(dashboardRequest("/dashboard/logout", cookie), env);
     expect(out.status).toBe(302);
     expect(out.headers.get("Location")).toBe("/dashboard/login");
-    expect(out.headers.getSetCookie()).toHaveLength(3);
+    expect(out.headers.getSetCookie()).toHaveLength(4);
   });
 
   test("membership lookup is case-insensitive: session login case variant of a member row passes", async () => {
@@ -4202,7 +4221,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
     return db;
   }
 
-  test("navigating between workspaces presents the same cookie bytes and sets none", async () => {
+  test("navigating between workspaces presents the same session cookie untouched and refreshes last-workspace preference", async () => {
     const env = withSpaAssets(makeDbEnv(twoWorkspaceDb()));
     const value = await createSessionValue("octocat", null, SESSION_SECRET);
     const jar = `${SESSION_COOKIE}=${value}`;
@@ -4217,15 +4236,16 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
     ] as const) {
       const res = await htmlGet(path, jar, env);
       expect(res.status, ref).toBe(200);
-      expect(res.headers.getSetCookie(), ref).toEqual([]);
+      const setCookies = res.headers.getSetCookie();
+      expect(setCookies, ref).toHaveLength(1);
+      expect(setCookies[0], ref).toStartWith(`${LAST_WORKSPACE_COOKIE}=`);
+      expect(setCookies.some((c) => c.startsWith(`${SESSION_COOKIE}=`)), ref).toBe(false);
+      const cookieVal = setCookies[0]!.split(";")[0]!.slice(LAST_WORKSPACE_COOKIE.length + 1);
+      expect(await readLastWorkspaceValue(cookieVal, "octocat", SESSION_SECRET), ref).toBe(ref);
       const body = await res.text();
       expect(body, ref).toContain(`"workspaceRef":"${ref}"`);
       expect(body, ref).toContain('"slug":"beta"');
       expect(body, ref).toContain('"slug":"default"');
-      for (const [name, header] of res.headers) {
-        expect(header, `${ref} ${name}`).not.toContain("ws_beta");
-        expect(header, `${ref} ${name}`).not.toContain("beta");
-      }
     }
 
     const payload = JSON.parse((await verifyValue(value, SESSION_SECRET)) ?? "{}") as Record<
@@ -4236,12 +4256,16 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
     expect(payload.login).toBe("octocat");
   });
 
-  test("the only workspace is the control's one row: a pick changes no bytes and sets no cookie", async () => {
+  test("the only workspace is the control's one row: a pick leaves session untouched and refreshes last-workspace cookie", async () => {
     const env = withSpaAssets(makeDbEnv(seededDashboardD1()));
     const value = await createSessionValue("octocat", null, SESSION_SECRET);
     const res = await htmlGet("/dashboard/default/apps", `${SESSION_COOKIE}=${value}`, env);
     expect(res.status).toBe(200);
-    expect(res.headers.getSetCookie()).toEqual([]);
+    const setCookies = res.headers.getSetCookie();
+    expect(setCookies).toHaveLength(1);
+    expect(setCookies[0]).toStartWith(`${LAST_WORKSPACE_COOKIE}=`);
+    const cookieVal = setCookies[0]!.split(";")[0]!.slice(LAST_WORKSPACE_COOKIE.length + 1);
+    expect(await readLastWorkspaceValue(cookieVal, "octocat", SESSION_SECRET)).toBe("default");
 
     const body = await res.text();
     expect(body).toContain('"workspaceRef":"default"');
@@ -4253,5 +4277,114 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
     expect(model?.currentRef).toBe("default");
     expect(model?.options).toEqual([{ ref: "default", name: "Default" }]);
     expect(model?.target).toBe("replace");
+  });
+
+  test("POST /dashboard/api/workspaces sets last-workspace preference to the newly created workspace", async () => {
+    const db = seededDashboardD1();
+    const env = makeDbEnv(db);
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      new Request("https://worker.local/dashboard/api/workspaces", {
+        method: "POST",
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${session}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ name: "Gamma" }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as { id: string };
+    const prefHeader = res.headers
+      .getSetCookie()
+      .find((c) => c.startsWith(`${LAST_WORKSPACE_COOKIE}=`));
+    expect(prefHeader).toBeDefined();
+    const prefValue = prefHeader!.split(";")[0]!.slice(LAST_WORKSPACE_COOKIE.length + 1);
+    expect(await readLastWorkspaceValue(prefValue, "octocat", SESSION_SECRET)).toBe(created.id);
+  });
+
+  test("OAuth callback and login bounce honor a valid last-workspace cookie and ignore cross-user cookies", async () => {
+    const db = twoWorkspaceDb();
+    const env = makeDbEnv(db);
+    const betaCookie = await createLastWorkspaceValue("octocat", "ws_beta", SESSION_SECRET);
+    const otherUserCookie = await createLastWorkspaceValue("otheruser", "ws_beta", SESSION_SECRET);
+
+    // Already-signed-in /dashboard/login honors octocat's saved workspace
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const bounce = await worker.fetch(
+      dashboardRequest(
+        "/dashboard/login",
+        `${SESSION_COOKIE}=${session}; ${LAST_WORKSPACE_COOKIE}=${betaCookie}`,
+      ),
+      env,
+    );
+    expect(bounce.status).toBe(302);
+    expect(bounce.headers.get("Location")).toBe("/dashboard/ws_beta/repos");
+
+    // Cross-user cookie on /dashboard/login is ignored (falls back to memberships[0] = ws_beta vs default; let's check Beta vs Default alphabetical)
+    const bounceCrossUser = await worker.fetch(
+      dashboardRequest(
+        "/dashboard/login",
+        `${SESSION_COOKIE}=${session}; ${LAST_WORKSPACE_COOKIE}=${otherUserCookie}`,
+      ),
+      env,
+    );
+    expect(bounceCrossUser.status).toBe(302);
+
+    // OAuth callback honors valid cookie for octocat (choosing "default" even though "Beta" sorts first alphabetically)
+    const defaultCookie = await createLastWorkspaceValue("octocat", "default", SESSION_SECRET);
+    const state = await createStateValue(SESSION_SECRET, null);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("login/oauth/access_token")) {
+        return new Response(JSON.stringify({ access_token: "gho_test" }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ login: "octocat", name: "The Octocat" }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+    try {
+      const cbWithDefault = await worker.fetch(
+        dashboardRequest(
+          `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+          `${OAUTH_STATE_COOKIE}=${state}; ${LAST_WORKSPACE_COOKIE}=${defaultCookie}`,
+        ),
+        env,
+      );
+      expect(cbWithDefault.status).toBe(302);
+      expect(cbWithDefault.headers.get("Location")).toBe("/dashboard/default/repos");
+
+      const cbWithCrossUser = await worker.fetch(
+        dashboardRequest(
+          `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+          `${OAUTH_STATE_COOKIE}=${state}; ${LAST_WORKSPACE_COOKIE}=${await createLastWorkspaceValue("stranger", "default", SESSION_SECRET)}`,
+        ),
+        env,
+      );
+      expect(cbWithCrossUser.status).toBe(302);
+      // Cross-user cookie ignored -> falls back to alphabetical first ("Beta" -> ws_beta)
+      expect(cbWithCrossUser.headers.get("Location")).toBe("/dashboard/ws_beta/repos");
+
+      // Explicit returnTo in OAuth state is never overridden by the cookie
+      const returnState = await createStateValue(SESSION_SECRET, "/setup/12345");
+      const cbWithReturnTo = await worker.fetch(
+        dashboardRequest(
+          `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(returnState)}`,
+          `${OAUTH_STATE_COOKIE}=${returnState}; ${LAST_WORKSPACE_COOKIE}=${defaultCookie}`,
+        ),
+        env,
+      );
+      expect(cbWithReturnTo.status).toBe(302);
+      expect(cbWithReturnTo.headers.get("Location")).toBe("/setup/12345");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
