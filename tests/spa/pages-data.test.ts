@@ -15,6 +15,8 @@ import {
   modelChainTabs,
   modelsForProtocol,
   parseApps,
+  parseAppInstallationSetup,
+  parseAppChainSave,
   parseInsights,
   parseInvites,
   parseInsightsSearch,
@@ -31,6 +33,12 @@ import {
   REVIEW_LEVELS,
   REVIEW_TRIGGER_MODES,
   selectedCatalogProvider,
+  type AppInstallation,
+  type AppInstallationSetupPayload,
+  type AppChainEntry,
+  type AppChainSavePayload,
+  type InstallationBotChoice,
+  type PendingBindRow,
   type CatalogProvider,
   type ConfiguredProvider,
   type ModelChainEntry,
@@ -220,7 +228,7 @@ describe("members/apps/settings parsers", () => {
   });
 
   test("parseApps requires viewer + apps", () => {
-    const ok = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] });
+    const ok = parseApps({ available_apps: [], month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] });
     expect(ok?.viewer.login).toBe("mallory");
     expect(parseApps({ apps: [] })).toBeNull();
   });
@@ -235,13 +243,13 @@ describe("members/apps/settings parsers", () => {
   });
 
   test("parseApps normalizes the shared-bot block: absent or malformed reads as none", () => {
-    expect(parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] })?.shared_bots).toEqual([]);
-    const malformed = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
+    expect(parseApps({ available_apps: [], month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] })?.shared_bots).toEqual([]);
+    const malformed = parseApps({ available_apps: [], month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
       apps: [],
       shared_bots: [{ id: 7 }],
     });
     expect(malformed?.shared_bots).toEqual([]);
-    const ok = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
+    const ok = parseApps({ available_apps: [], month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
       apps: [],
       shared_bots: [{ id: "bot-1", github_slug: null, name: "Platform", target_count: 1 }],
     });
@@ -249,7 +257,7 @@ describe("members/apps/settings parsers", () => {
   });
 
   test("parseApps rows carry the D6 GitHub identity fields (github_name / github_slug / github_avatar_url)", () => {
-    const ok = parseApps({ month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
+    const ok = parseApps({ available_apps: [], month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" },
       apps: [
         {
           github_app_id: 1,
@@ -1306,9 +1314,147 @@ describe("R2 — the usable-bot parser accepts the producer's own payload", () =
   });
 });
 
+describe("available App catalog parsing", () => {
+  const card = {
+    id: "app-platform", github_app_id: 4243, name: "Platform", slug: null,
+    avatar_url: null, description: null, owner_workspace_name: "Official",
+    owned: false, is_platform: true,
+    installation: { state: "not_installed" as const, next_step: "github" as const, confirmed: false, ready_bot_count: 0 },
+    pending_installations: [],
+  };
+  const base = { available_apps: [card], month_plan_rp: null, default_app: null,
+    viewer: { login: "reader", role: "member" }, apps: [] };
+
+  test("requires an all-or-nothing available catalog instead of an empty fallback", () => {
+    expect(parseApps(base)?.available_apps).toEqual([card]);
+    expect(parseApps({ ...base, available_apps: [] })?.available_apps).toEqual([]);
+    for (const available_apps of [undefined, null, {}, [card, { ...card, id: 1 }]]) {
+      expect(parseApps({ ...base, available_apps })).toBeNull();
+    }
+  });
+
+  test.each([
+    { id: "" }, { github_app_id: "4243" }, { github_app_id: 0 }, { github_app_id: 1.5 },
+    { name: null }, { slug: undefined }, { avatar_url: 1 }, { description: undefined },
+    { owner_workspace_name: false }, { owned: 1 }, { is_platform: undefined },
+    { installation: undefined }, { installation: { ...card.installation, state: "ready" } },
+    { installation: { ...card.installation, next_step: "settings" } },
+    { installation: { ...card.installation, confirmed: 1 } },
+    { installation: { ...card.installation, ready_bot_count: -1 } },
+    { installation: { ...card.installation, ready_bot_count: 0.5 } },
+    { installation: { ...card.installation, state: "installed", next_step: null } },
+    { installation: { ...card.installation, next_step: null } },
+    { pending_installations: undefined }, { pending_installations: [{}] },
+  ])("rejects malformed card %j", (patch) => {
+    expect(parseApps({ ...base, available_apps: [{ ...card, ...patch }] })).toBeNull();
+  });
+
+  test("preserves explicit pending authority and refuses missing or foreign identity", () => {
+    const pending = { installation_id: 9001, account_login: "org", seen_at: "2026-01-01",
+      app_id: card.id, app_github_app_id: card.github_app_id, app_name: card.name,
+      can_bind: false, claim_mode: "repo" as const };
+    const pendingCard = { ...card, installation: { ...card.installation, state: "pending", next_step: "claim" },
+      pending_installations: [pending] };
+    expect(parseApps({ ...base, available_apps: [pendingCard] })?.available_apps[0]?.pending_installations)
+      .toEqual([pending]);
+    for (const patch of [{ can_bind: undefined }, { claim_mode: undefined }, { app_id: "other" }, { installation_id: 0 }]) {
+      expect(parseApps({ ...base, available_apps: [{ ...pendingCard, pending_installations: [{ ...pending, ...patch }] }] }))
+        .toBeNull();
+    }
+  });
+
+  test("accepts confirmed ready and confirmed-but-incomplete server states", () => {
+    for (const installation of [
+      { state: "installed", next_step: null, confirmed: true, ready_bot_count: 2 },
+      { state: "pending", next_step: "bots", confirmed: true, ready_bot_count: 1 },
+    ] as const) {
+      expect(parseApps({ ...base, available_apps: [{ ...card, installation }] })?.available_apps[0]?.installation)
+        .toEqual(installation);
+    }
+  });
+});
+
+describe("installation setup and saved chain parsers", () => {
+  const bot: InstallationBotChoice = { id: "bot-ready", name: "Ready", description: null, owned: true, can_manage: true,
+    readiness: { ready: true, reason: null } };
+  const installed: AppInstallation = { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 };
+  const pending: PendingBindRow = { installation_id: 101, account_login: null, seen_at: "2026-01-01", app_id: "app",
+    app_github_app_id: 1001, app_name: "App", can_bind: true, claim_mode: "repo" };
+  const setup: AppInstallationSetupPayload = { app: { id: "app", github_app_id: 1001, name: "App", slug: null, avatar_url: null,
+    description: null, owner_workspace_name: null, owned: true, is_platform: false,
+    installation: installed, pending_installations: [pending] }, can_manage: true,
+    selected_bot_ids: [bot.id], bots: [bot], pending_installations: [pending] };
+  const chainRow: AppChainEntry = { position: 1, bot_id: bot.id, name: bot.name, description: null, provider_workspace: "Mine",
+    owned: true, available: true, multiplier: 1, month_used_rp: 0, effective_monthly_rp: null,
+    archived: false, default_chain: "openai/example", runtime: "omp" };
+  const fresh: AppChainSavePayload = { saved: true, refresh_needed: false, chain: [chainRow], installation: installed };
+  const stale: AppChainSavePayload = { saved: true, refresh_needed: true, key: "apps.installation.savedRefreshNeeded", message: "Saved. Refresh status; do not resubmit." };
+
+  test("accepts complete setup, absent raw mounts, member reads and owned draft repair", () => {
+    expect(parseAppInstallationSetup(setup)).toEqual(setup);
+    const draft: InstallationBotChoice = { ...bot, readiness: { ready: false, reason: "model_chain_missing" } };
+    const repair: AppInstallationSetupPayload = { ...setup, selected_bot_ids: ["missing", bot.id], bots: [draft],
+      app: { ...setup.app, installation: { state: "pending", next_step: "bots", confirmed: true, ready_bot_count: 0 } } };
+    expect(parseAppInstallationSetup(repair)).toEqual(repair);
+    const memberPending = { ...pending, can_bind: false };
+    const member = { ...setup, can_manage: false, bots: [{ ...bot, can_manage: false }], pending_installations: [memberPending],
+      app: { ...setup.app, pending_installations: [memberPending] } };
+    expect(parseAppInstallationSetup(member)).toEqual(member);
+  });
+
+  test("setup rejects missing, malformed or inconsistent blocks instead of filtering", () => {
+    for (const key of Object.keys(setup)) {
+      const partial: Record<string, unknown> = { ...setup }; delete partial[key];
+      expect(parseAppInstallationSetup(partial)).toBeNull();
+    }
+    for (const patch of [
+      { app: { ...setup.app, slug: undefined } }, { app: { ...setup.app, github_app_id: "1001" } },
+      { can_manage: 1 }, { selected_bot_ids: [""] }, { selected_bot_ids: ["  "] },
+      { selected_bot_ids: [bot.id, bot.id] }, { selected_bot_ids: [] },
+      { bots: null }, { bots: [bot, {}] }, { bots: [bot, bot] }, { bots: [{ ...bot, description: undefined }] },
+      { bots: [{ ...bot, readiness: { ready: true, reason: "unavailable" } }] },
+      { bots: [{ ...bot, readiness: { ready: false, reason: null } }] },
+      { bots: [{ ...bot, readiness: { ready: false, reason: "unknown" } }] },
+      { bots: [{ ...bot, readiness: undefined }] }, { bots: [{ ...bot, owned: false }] },
+      { bots: [{ ...bot, owned: false, can_manage: false, readiness: { ready: false, reason: "model_chain_missing" } }] },
+      { bots: [{ ...bot, readiness: { ready: false, reason: "archived" } }] },
+      { can_manage: false }, { pending_installations: [] },
+      { pending_installations: [{ ...pending, can_bind: undefined }] },
+      { pending_installations: [{ ...pending, app_id: "foreign" }] },
+      { pending_installations: [{ ...pending, account_login: "different" }] },
+      { app: { ...setup.app, installation: { ...installed, ready_bot_count: 2 } } },
+      { app: { ...setup.app, installation: { ...installed, state: "pending", next_step: "bots" } } },
+    ]) expect(parseAppInstallationSetup({ ...setup, ...patch })).toBeNull();
+  });
+
+  test("fresh and saved-stale successes are distinct; neither invents installation from commit", () => {
+    expect(parseAppChainSave(fresh)).toEqual(fresh);
+    expect(parseAppChainSave(stale)).toEqual(stale);
+    const empty: AppChainSavePayload = { ...fresh, chain: [], installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 } };
+    expect(parseAppChainSave(empty)).toEqual(empty);
+    const unavailable: AppChainSavePayload = { ...fresh, chain: [{ ...chainRow, available: false }],
+      installation: { state: "pending", next_step: "bots", confirmed: true, ready_bot_count: 0 } };
+    expect(parseAppChainSave(unavailable)).toEqual(unavailable);
+  });
+
+  test("save parser rejects partial, mixed, malformed and inconsistent successes", () => {
+    for (const value of [null, {}, { chain: [] }, { ...fresh, saved: false }, { ...fresh, saved: undefined },
+      { ...fresh, refresh_needed: undefined }, { ...fresh, refresh_needed: "false" },
+      { ...fresh, chain: undefined }, { ...fresh, installation: undefined },
+      { ...fresh, chain: [{}] }, { ...fresh, chain: [chainRow, chainRow] },
+      { ...fresh, chain: [{ ...chainRow, position: 0 }] }, { ...fresh, chain: [{ ...chainRow, bot_id: "" }] },
+      { ...fresh, chain: [{ ...chainRow, available: false }] }, { ...fresh, chain: [{ ...chainRow, archived: true }] },
+      { ...fresh, chain: [] }, { ...fresh, installation: { ...installed, ready_bot_count: 2 } },
+      { ...fresh, key: stale.key }, { ...stale, chain: [] }, { ...stale, installation: installed },
+      { ...stale, key: undefined }, { ...stale, key: "other" }, { ...stale, message: undefined }, { ...stale, message: "" },
+      { ...stale, saved: false },
+    ]) expect(parseAppChainSave(value)).toBeNull();
+  });
+});
+
 describe("default App payload block", () => {
-  const base = { month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] };
-  const block = { bot_id: "bot-1", github_app_id: 4242, platform_app: { slug: "platform-app", installed: true } };
+  const base = { available_apps: [], month_plan_rp: null, default_app: null, viewer: { login: "mallory", role: "member" }, apps: [] };
+  const block = { bot_id: "bot-1", github_app_id: 4242, platform_app: { id: "app-platform", github_app_id: 4243, name: "Platform", slug: "platform-app", installed: true } };
 
   test("default_app is required: an explicit null reads as none, an absence fails the payload", () => {
     const { default_app: _omitted, ...withoutBlock } = base;
@@ -1322,6 +1468,14 @@ describe("default App payload block", () => {
     expect(parseApps({ ...base, default_app: { ...block, platform_app: { slug: "platform-app" } } })).toBeNull();
     expect(parseApps({ ...base, default_app: { bot_id: null, github_app_id: null } })).toBeNull();
     expect(parseApps({ ...base, default_app: "platform-app" })).toBeNull();
+  });
+
+  test("platform identity is required and numeric IDs are positive safe integers", () => {
+    for (const patch of [{ id: undefined }, { id: "" }, { github_app_id: undefined },
+      { github_app_id: "4243" }, { github_app_id: 0 }, { github_app_id: NaN }, { name: undefined }]) {
+      expect(parseApps({ ...base, default_app: { ...block, platform_app: { ...block.platform_app, ...patch } } }))
+        .toBeNull();
+    }
   });
 
   test("saveDefaultApp PATCHes the default-App route with the App row id", async () => {

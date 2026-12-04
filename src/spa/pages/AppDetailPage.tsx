@@ -36,6 +36,7 @@ import { fetchJson, patchJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
 import { loadUsableBots } from "./AppsPage";
+import { ContinueInstallationCta } from "./AppInstallationFlow";
 import { apiBase } from "../workspace-base";
 import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
@@ -615,6 +616,16 @@ export function InstalledAppFace({
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       {payload.blocked && payload.blocked_reason ? (
         <PageNotice kind="warn" message={t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])} />
+      ) : null}
+      {payload.can_manage && !payload.blocked && payload.installation !== null &&
+      payload.app.github_app_id !== null ? (
+        // A bound installation is not a confirmed one: the setup read decides
+        // whether this CTA appears, and a failed read offers only a retry.
+        <ContinueInstallationCta
+          locale={locale}
+          base={apiBase()}
+          githubAppId={payload.app.github_app_id}
+        />
       ) : null}
       {payload.can_manage && !payload.blocked ? (
         <AppInstallSection

@@ -1,8 +1,8 @@
 /**
  * Fix-round-F3 pins for consolidated QC items 9, 12 and 13.
  *
- * 9.  ONE bot directory: the Apps page renders two tabs and no bot surface;
- *     the legacy `?tab=bots` spelling redirects to `/bots`.
+ * 9.  ONE bot directory: the Apps page renders two stacked sections and no bot
+ *     surface; the legacy `?tab=bots` spelling redirects to `/bots`.
  * 12. Identity is stated once on the creator face, and no surface renders a
  *     24h rejection figure.
  * 13. One Credits/ceiling presentation and effective multiplier semantics:
@@ -20,7 +20,7 @@ import type { SpaBoot } from "../../src/spa/boot";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { BotsView, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { usageCeilingCell } from "../../src/spa/pages/credits";
-import type { AppsPayload, UsableBotsPayload } from "../../src/spa/pages/data";
+import type { AppsPayload, AvailableAppCard, PendingBindRow, UsableBotsPayload } from "../../src/spa/pages/data";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
 import type { SettingsPayload } from "../../src/spa/pages/data";
 import { legacyBotsTabRedirect } from "../../src/spa/routes";
@@ -44,8 +44,48 @@ const app = (overrides: Partial<AppsPayload["apps"][number]> = {}): AppsPayload[
   ...overrides,
 });
 
+const card = (overrides: Partial<AvailableAppCard> = {}): AvailableAppCard => ({
+  id: "app-1",
+  github_app_id: 101,
+  name: "Demo App",
+  slug: "demo",
+  avatar_url: null,
+  description: null,
+  owner_workspace_name: "Acme",
+  owned: true,
+  is_platform: false,
+  installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+  pending_installations: [],
+  ...overrides,
+});
+
+/** One pending installation as the server serves it: an installation-wide claim. */
+const pendingRow = (overrides: Partial<PendingBindRow> = {}): PendingBindRow => ({
+  installation_id: 9,
+  account_login: "acme",
+  seen_at: "2026-01-01 00:00:00",
+  app_id: "app-1",
+  app_github_app_id: 101,
+  app_name: "Acme Inspector",
+  can_bind: true,
+  claim_mode: "installation",
+  ...overrides,
+});
+
+/** A card pending on the claim step, carrying the given candidate rows. */
+const pendingCard = (rows: PendingBindRow[], overrides: Partial<AvailableAppCard> = {}): AvailableAppCard =>
+  card({
+    id: "app-1",
+    github_app_id: 101,
+    name: "Acme Inspector",
+    slug: "acme-inspector",
+    installation: { state: "pending", next_step: "claim", confirmed: false, ready_bot_count: 0 },
+    pending_installations: rows,
+    ...overrides,
+  });
+
 describe("item 9 — one bot directory", () => {
-  test("the Apps page renders exactly two tabs and no bot surface", () => {
+  test("the Apps page renders the two sections and no bot surface", () => {
     const html = withLocation("/dashboard/acme/apps", () =>
       renderToStaticMarkup(
         createElement(AppsView, {
@@ -54,21 +94,19 @@ describe("item 9 — one bot directory", () => {
           payload: {
             viewer: { login: "mallory", role: "admin" },
             apps: [app({ installed: true })],
+            available_apps: [card()],
             shared_bots: [],
             default_app: null,
           },
           canCreate: true,
-          unavailableReason: "",
-          tab: "installed",
           onRetry: () => {},
         }),
       ),
     );
-    expect(html).toContain(t("en", "apps.tabInstalled"));
-    expect(html).toContain(t("en", "apps.tabCreated"));
-    // Two tabs exactly, and no bot surface — the retired tab key is deleted,
-    // so assert the rendered tab count instead of the copy.
-    expect((html.match(/role="tab"/g) ?? []).length).toBe(2);
+    expect(html).toContain(t("en", "apps.availableTitle"));
+    expect(html).toContain(t("en", "apps.createdTitle"));
+    // No tab strip survives the split, and no bot surface rides along.
+    expect((html.match(/role="tab"/g) ?? []).length).toBe(0);
     expect(html).not.toContain('data-slot="bots-filter"');
   });
 
@@ -306,7 +344,7 @@ const selectorPayload = (overrides: Partial<AppsPayload> = {}): AppsPayload => (
     app({ github_app_id: 102, bot_id: "bot-2", github_name: "Second App", github_slug: "second" }),
   ],
   shared_bots: [],
-  shared_apps: [],
+  available_apps: [],
   default_app: { bot_id: "bot-2", github_app_id: 102, platform_app: null },
   month_plan_rp: null,
   quota_error: false,
@@ -321,8 +359,6 @@ function renderApps(payload: AppsPayload, write: Partial<DefaultAppWrite> = {}):
         state: "ok",
         payload,
         canCreate: true,
-        unavailableReason: "",
-        tab: "installed",
         onRetry: () => {},
         defaultApp: {
           planFixed: false,
@@ -845,17 +881,17 @@ describe("installation bind across a workspace switch (QC3-F-007)", () => {
     const acmePayload = selectorPayload({
       apps: [],
       default_app: null,
-      pending_installations: [
-        {
-          installation_id: 9,
-          account_login: "acme",
-          seen_at: "2026-01-01 00:00:00",
-          app_id: "bot-1",
-          app_github_app_id: 9401,
-          app_name: "Acme Inspector",
-          can_bind: true,
-          claim_mode: "repo",
-        },
+      available_apps: [
+        pendingCard([
+          pendingRow({
+            installation_id: 9,
+            account_login: "acme",
+            app_id: "bot-1",
+            app_github_app_id: 9401,
+            app_name: "Acme Inspector",
+            claim_mode: "installation",
+          }),
+        ], { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector" }),
       ],
     });
     const betaPayload = selectorPayload({
@@ -927,17 +963,17 @@ describe("installation bind OAuth redirect across a workspace switch (QC3-F-007)
     const acmePayload = selectorPayload({
       apps: [],
       default_app: null,
-      pending_installations: [
-        {
-          installation_id: 9,
-          account_login: "acme",
-          seen_at: "2026-01-01 00:00:00",
-          app_id: "bot-1",
-          app_github_app_id: 9401,
-          app_name: "Acme Inspector",
-          can_bind: true,
-          claim_mode: "repo",
-        },
+      available_apps: [
+        pendingCard([
+          pendingRow({
+            installation_id: 9,
+            account_login: "acme",
+            app_id: "bot-1",
+            app_github_app_id: 9401,
+            app_name: "Acme Inspector",
+            claim_mode: "installation",
+          }),
+        ], { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector" }),
       ],
     });
     const betaPayload = selectorPayload({
@@ -1005,17 +1041,17 @@ describe("stale bind OAuth redirect after A→B→A (QC3-F-007)", () => {
     const acmePayload = selectorPayload({
       apps: [],
       default_app: null,
-      pending_installations: [
-        {
-          installation_id: 9,
-          account_login: "acme",
-          seen_at: "2026-01-01 00:00:00",
-          app_id: "bot-1",
-          app_github_app_id: 9401,
-          app_name: "Acme Inspector",
-          can_bind: true,
-          claim_mode: "repo",
-        },
+      available_apps: [
+        pendingCard([
+          pendingRow({
+            installation_id: 9,
+            account_login: "acme",
+            app_id: "bot-1",
+            app_github_app_id: 9401,
+            app_name: "Acme Inspector",
+            claim_mode: "installation",
+          }),
+        ], { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector" }),
       ],
     });
     const betaPayload = selectorPayload({

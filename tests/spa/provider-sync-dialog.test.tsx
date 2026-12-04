@@ -11,7 +11,10 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-async function mount(handler: (url: string, init?: RequestInit) => Promise<Response>) {
+async function mount(
+  handler: (url: string, init?: RequestInit) => Promise<Response>,
+  options: { base?: string } = {},
+) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
   let open = true;
   const container = win.document.createElement("div");
@@ -25,6 +28,7 @@ async function mount(handler: (url: string, init?: RequestInit) => Promise<Respo
       root.render(
         createElement(ProviderSyncDialog, {
           locale: "en" as const,
+          base: options.base ?? "/dashboard/acme",
           open,
           onOpenChange: (next: boolean) => {
             open = next;
@@ -228,6 +232,31 @@ describe("the provider model sync dialog (I-000644)", () => {
       expect(document.body.textContent).toContain(t("en", "common.loadFailed"));
       expect(document.body.textContent).not.toContain(t("en", "common.saveFailed"));
       expect(document.body.textContent).not.toContain("preview unavailable");
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("the preview and the write are addressed to the base the caller captured", async () => {
+    const seen: string[] = [];
+    const view = await mount(
+      async (url) => {
+        seen.push(url);
+        return url.includes("/provider-models/preview")
+          ? previewBody({ current: 50, fetched: 104, kept: 44, added: 60, dropped: 6 })
+          : new Response("Synced 104 models for commandcode from its endpoint.", { status: 200 });
+      },
+      { base: "/dashboard/beta" },
+    );
+    try {
+      await view.click(view.byText(t("en", "settings.providers.sync.action")));
+      await view.click(view.byText(t("en", "settings.providers.sync.confirm")));
+      // The page is mounted under /dashboard/acme; the panel serves the caller's base.
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).toContain("/dashboard/beta/api/review-bots/bot-1001/provider-models/preview?provider=commandcode");
+      expect(seen[1]).toContain("/dashboard/beta/review-bots/bot-1001/settings");
+      expect(seen.some((url) => url.includes("/dashboard/acme"))).toBe(false);
+      expect(view.outcomes).toHaveLength(1);
     } finally {
       await view.cleanup();
     }

@@ -15,6 +15,7 @@ import {
   getProAppLimit,
 } from "./runtime-config-store";
 import { repoAdmissionSql } from "./targets-store";
+import { readBotSetupReadiness } from "./bot-setup-readiness";
 import { pendingUnknownPredicate } from "../store/inflight-store";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
@@ -203,6 +204,29 @@ export type AppInstallationRow = {
  * follows this, never the App's age.
  */
 export type ClaimMode = "repo" | "installation";
+
+export type AppInstallationSetupFacts = {
+  connected: boolean;
+  botSelectionConfirmedAt: string | null;
+  botIds: string[];
+  candidates: Array<AppInstallationRow & { claim_mode: ClaimMode }>;
+};
+
+export type ReplaceInstallChainInput = {
+  appId: string;
+  workspaceId: string;
+  botIds: readonly string[];
+} & ({ confirmInstallation: true; actorUserId: string } | { confirmInstallation?: false });
+
+export type ReplaceInstallChainOutcome =
+  | "ok"
+  | "not_installer"
+  | "bot_unavailable"
+  | "chain_too_large"
+  | "not_manager"
+  | "not_connected"
+  | "invalid_selection"
+  | "bot_not_ready";
 
 /**
  * The outcome of binding one installation to a workspace. `app_unavailable` is
@@ -813,12 +837,37 @@ const APP_BINDABLE_SQL = `g.deleted_at IS NULL AND g.scope = 'shared'
           AND EXISTS (SELECT 1 FROM app_workspaces aw
                         JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
                        WHERE aw.app_id = g.id)`;
-const APP_CLAIMABLE_SQL = `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
+function appClaimableSql(workspace: string): string {
+  return `g.deleted_at IS NULL AND ((${APP_BINDABLE_SQL})
           OR EXISTS (SELECT 1 FROM app_workspaces aw
                        JOIN workspaces ws ON ws.id = aw.workspace_id AND ws.deleted_at IS NULL
-                      WHERE aw.app_id = g.id AND aw.workspace_id = ?3))
+                      WHERE aw.app_id = g.id AND aw.workspace_id = ${workspace}))
           AND EXISTS (SELECT 1 FROM workspaces rws
-                       WHERE rws.id = ?3 AND rws.deleted_at IS NULL)`;
+                       WHERE rws.id = ${workspace} AND rws.deleted_at IS NULL)`;
+}
+const APP_CLAIMABLE_SQL = appClaimableSql("?3");
+
+function installationConnectedSql(app: string, workspace: string): string {
+  return `(EXISTS (SELECT 1 FROM github_app_installations i
+                    WHERE i.app_id = ${app} AND i.bound_workspace_id = ${workspace} AND i.removed_at IS NULL)
+           OR EXISTS (SELECT 1 FROM installation_repo_claims c
+                        LEFT JOIN github_app_installations i
+                          ON i.app_id = c.app_id AND i.installation_id = c.installation_id
+                       WHERE c.app_id = ${app} AND c.workspace_id = ${workspace} AND i.removed_at IS NULL))`;
+}
+
+function confirmationScopeSql(app: string, workspace: string, actor: string): string {
+  return `CASE
+    WHEN NOT EXISTS (SELECT 1 FROM workspace_members wm
+                       JOIN workspaces ws ON ws.id = wm.workspace_id AND ws.deleted_at IS NULL
+                      WHERE wm.workspace_id = ${workspace} AND wm.user_id = ${actor}
+                        AND wm.role IN ('owner', 'admin')) THEN 'not_manager'
+    WHEN NOT EXISTS (SELECT 1 FROM app_installations s
+                       JOIN github_apps g ON g.id = s.github_app_id AND g.deleted_at IS NULL
+                      WHERE s.github_app_id = ${app} AND s.workspace_id = ${workspace}) THEN 'not_installer'
+    WHEN NOT ${installationConnectedSql(app, workspace)} THEN 'not_connected'
+    ELSE 'ok' END`;
+}
 
 /**
  * "This workspace has not claimed any repository of this installation". The
@@ -1144,6 +1193,8 @@ export type ReviewBotRow = {
 /** F9: one shared App as the marketplace chooser renders it. */
 export type SharedAppCardRow = {
   id: string;
+  github_app_id: number;
+  github_avatar_url: string | null;
   github_slug: string | null;
   name: string;
   github_description: string | null;
@@ -1203,7 +1254,7 @@ const SHARED_BOT_LIST_SQL = `
    ORDER BY r.name, r.id`;
 
 const SHARED_APP_LIST_SQL = `
-  SELECT b.id, b.github_slug,
+  SELECT b.id, b.github_app_id, b.github_avatar_url, b.github_slug,
          COALESCE(b.github_name, b.github_slug, CAST(b.github_app_id AS TEXT)) AS name,
          b.github_description, w.workspace_id AS owner_workspace_id,
          ws.name AS owner_workspace_name,
@@ -2315,6 +2366,46 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
     },
 
+    async readInstallationSetupFacts(workspaceId: string): Promise<Map<string, AppInstallationSetupFacts>> {
+      const [apps, mounts, candidates] = await db.batch([
+        db.prepare(
+          `SELECT g.id, s.bot_selection_confirmed_at,
+                  ${installationConnectedSql("g.id", "?1")} AS connected
+             FROM github_apps g
+             LEFT JOIN app_installations s ON s.github_app_id = g.id AND s.workspace_id = ?1
+            WHERE g.deleted_at IS NULL
+              AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?1 AND ws.deleted_at IS NULL)
+              AND (s.github_app_id IS NOT NULL OR ${appClaimableSql("?1")})`,
+        ).bind(workspaceId),
+        db.prepare(
+          `SELECT github_app_id, bot_id FROM app_install_bots
+            WHERE workspace_id = ?1 ORDER BY github_app_id, position`,
+        ).bind(workspaceId),
+        db.prepare(
+          `SELECT i.app_id, i.installation_id, i.account_login, i.seen_at,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
+             FROM github_app_installations i JOIN github_apps g ON g.id = i.app_id
+            WHERE i.removed_at IS NULL AND ${appClaimableSql("?1")}
+              AND NOT EXISTS (SELECT 1 FROM workspaces bw
+                               WHERE bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL)
+              AND ${notRepoClaimedSql("i.app_id", "i.installation_id", "?1")}
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        ).bind(workspaceId),
+      ]);
+      const facts = new Map<string, AppInstallationSetupFacts>();
+      for (const row of apps!.results as Array<{ id: string; connected: number; bot_selection_confirmed_at: string | null }>) {
+        facts.set(row.id, { connected: row.connected === 1, botSelectionConfirmedAt: row.bot_selection_confirmed_at,
+          botIds: [], candidates: [] });
+      }
+      for (const row of mounts!.results as Array<{ github_app_id: string; bot_id: string }>) {
+        facts.get(row.github_app_id)?.botIds.push(row.bot_id);
+      }
+      for (const { app_id, ...row } of candidates!.results as Array<AppInstallationRow & { app_id: string; claim_mode: ClaimMode }>) {
+        facts.get(app_id)?.candidates.push(row);
+      }
+      return facts;
+    },
+
     async listInstalledBotIds(workspaceId: string): Promise<string[]> {
       const res = await db
         .prepare(
@@ -2381,18 +2472,45 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return res.results;
     },
 
-    async replaceInstallChain(
-      input: { appId: string; workspaceId: string; botIds: readonly string[] },
-    ): Promise<"ok" | "not_installer" | "bot_unavailable" | "chain_too_large"> {
+    async replaceInstallChain(input: ReplaceInstallChainInput): Promise<ReplaceInstallChainOutcome> {
+      if (input.confirmInstallation) {
+        if (input.botIds.length === 0 || new Set(input.botIds).size !== input.botIds.length ||
+            input.botIds.some((id) => typeof id !== "string" || id.trim() === "")) return "invalid_selection";
+        if (!await isWorkspaceManager(db, input.workspaceId, input.actorUserId)) return "not_manager";
+      }
       const own = await db
         .prepare(`SELECT 1 AS present FROM app_installations WHERE github_app_id = ?1 AND workspace_id = ?2`)
         .bind(input.appId, input.workspaceId)
         .first<{ present: number }>();
       if (own === null) return "not_installer";
 
+      const scopeProbe = input.confirmInstallation
+        ? db.prepare(`SELECT ${confirmationScopeSql("?1", "?2", "?3")} AS outcome`)
+          .bind(input.appId, input.workspaceId, input.actorUserId)
+        : null;
+      if (scopeProbe !== null) {
+        const scope = await scopeProbe.first<{ outcome: ReplaceInstallChainOutcome }>();
+        if (scope?.outcome !== "ok") return scope!.outcome;
+        const readiness = await readBotSetupReadiness(db, input.workspaceId, input.botIds);
+        if (input.botIds.some((id) => readiness.get(id)?.ready !== true)) return "bot_not_ready";
+      }
+
       const requested = JSON.stringify(input.botIds);
+      const scopeGuard = input.confirmInstallation
+        ? ` AND (${confirmationScopeSql("?1", "?2", "?4")}) = 'ok'`
+        : "";
+      const actorBind = input.confirmInstallation ? [input.actorUserId] : [];
+      const retained = input.confirmInstallation ? "" : `j.value IN (
+        SELECT ib.bot_id FROM app_install_bots ib WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2) OR `;
+      const liveBotOwner = input.confirmInstallation
+        ? " AND EXISTS (SELECT 1 FROM workspaces bw WHERE bw.id = b.workspace_id AND bw.deleted_at IS NULL)"
+        : "";
+      const unchanged = `(SELECT json_group_array(bot_id) FROM (
+        SELECT bot_id FROM app_install_bots WHERE github_app_id = ?1 AND workspace_id = ?2 ORDER BY position
+      )) = json(?3)`;
       try {
-        await db.batch([
+        const results = await db.batch([
+          ...(scopeProbe === null ? [] : [scopeProbe]),
           db
             .prepare("DELETE FROM app_install_chain_guard WHERE github_app_id = ?1 AND workspace_id = ?2")
             .bind(input.appId, input.workspaceId),
@@ -2400,17 +2518,15 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             .prepare(
               `WITH unadmitted AS (
                  SELECT COUNT(*) AS n FROM json_each(?3) j
-                  WHERE NOT (j.value IN (SELECT ib.bot_id FROM app_install_bots ib
-                                          WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2)
-                             OR EXISTS (SELECT 1 FROM review_bots b
+                  WHERE NOT (${retained}EXISTS (SELECT 1 FROM review_bots b
                                          WHERE b.id = j.value AND b.deleted_at IS NULL
-                                           AND b.archived_at IS NULL
+                                           AND b.archived_at IS NULL${liveBotOwner}
                                            AND (b.scope = 'shared' OR b.workspace_id = ?2)))
                )
                INSERT INTO app_install_chain_guard (github_app_id, workspace_id, n)
-               SELECT ?1, ?2, n FROM unadmitted WHERE n <> 0`,
+               SELECT ?1, ?2, n FROM unadmitted WHERE n <> 0${scopeGuard}`,
             )
-            .bind(input.appId, input.workspaceId, requested),
+            .bind(input.appId, input.workspaceId, requested, ...actorBind),
           db
             .prepare(
               `WITH RECURSIVE step(i, p) AS (
@@ -2428,28 +2544,37 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                  SELECT p FROM step ORDER BY i DESC LIMIT 1
                )
                INSERT INTO app_install_chain_guard (github_app_id, workspace_id)
-               SELECT ?1, ?2
-                 FROM chain
-                WHERE (product <= 0 OR product > ?4)
-                  AND EXISTS (SELECT 1 FROM json_each(?3) j
+               SELECT ?1, ?2 FROM chain
+                WHERE (product <= 0 OR product > ?${input.confirmInstallation ? 5 : 4})${scopeGuard}
+                  ${input.confirmInstallation ? "" : `AND EXISTS (SELECT 1 FROM json_each(?3) j
                                WHERE j.value NOT IN (SELECT ib.bot_id FROM app_install_bots ib
-                                                      WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2))`,
+                                                      WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2))`}`,
             )
-            .bind(input.appId, input.workspaceId, requested, CHAIN_MULTIPLIER_MAX),
+            .bind(input.appId, input.workspaceId, requested, ...actorBind, CHAIN_MULTIPLIER_MAX),
           db
-            .prepare("DELETE FROM app_install_bots WHERE github_app_id = ?1 AND workspace_id = ?2")
-            .bind(input.appId, input.workspaceId),
+            .prepare(
+              `UPDATE app_installations SET bot_selection_confirmed_at = ${input.confirmInstallation
+                ? `CASE WHEN ${unchanged} THEN COALESCE(bot_selection_confirmed_at, datetime('now')) ELSE datetime('now') END`
+                : "NULL"}
+                WHERE github_app_id = ?1 AND workspace_id = ?2${scopeGuard}
+                  ${input.confirmInstallation ? "" : `AND NOT (${unchanged})`}`,
+            )
+            .bind(input.appId, input.workspaceId, requested, ...actorBind),
+          db
+            .prepare(`DELETE FROM app_install_bots WHERE github_app_id = ?1 AND workspace_id = ?2${scopeGuard}`)
+            .bind(input.appId, input.workspaceId, ...(input.confirmInstallation ? [requested, ...actorBind] : [])),
           db
             .prepare(
               `INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
-               SELECT ?1, ?2, j.key + 1, j.value FROM json_each(?3) j`,
+               SELECT ?1, ?2, j.key + 1, j.value FROM json_each(?3) j WHERE 1 = 1${scopeGuard}`,
             )
-            .bind(input.appId, input.workspaceId, requested),
+            .bind(input.appId, input.workspaceId, requested, ...actorBind),
         ]);
+        if (scopeProbe !== null) return (results[0]!.results[0] as { outcome: ReplaceInstallChainOutcome }).outcome;
       } catch (err) {
         if (!(err instanceof Error)) throw err;
         if (/NOT NULL/.test(err.message) && /app_install_chain_guard/.test(err.message)) return "chain_too_large";
-        if (!/app_install_chain_guard/.test(err.message)) throw err;
+        if (!/CHECK constraint failed: app_install_chain_guard/.test(err.message)) throw err;
         return "bot_unavailable";
       }
       return "ok";
@@ -3813,7 +3938,13 @@ export type ResolvedDefaultApp = {
 };
 
 /** The platform App as the write answer states it: link slug + usability here. */
-export type DefaultAppPlatform = { slug: string | null; installed: boolean };
+export type DefaultAppPlatform = {
+  id: string;
+  github_app_id: number;
+  name: string;
+  slug: string | null;
+  installed: boolean;
+};
 
 /**
  * The default-App write's outcome. Same value-not-message rule as
@@ -3939,7 +4070,7 @@ const DEFAULT_APP_PAYLOAD_SQL = `
  * workspace can use it. `?1` is the writing workspace.
  */
 const DEFAULT_APP_PLATFORM_SQL = `
-  SELECT a.github_slug AS slug, ${visibleAppConditionSql("a.id")} AS installed
+  SELECT a.id, a.github_app_id, a.name, a.github_slug AS slug, ${visibleAppConditionSql("a.id")} AS installed
     FROM review_runtime_settings s
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
     JOIN github_apps a ON a.id = w.default_app_id AND a.deleted_at IS NULL
@@ -4124,14 +4255,15 @@ export async function setDefaultApp(
   if ((write?.meta.changes ?? 0) > 0) {
     const app = payload?.results[0] as GithubAppRow | undefined;
     if (app === undefined) return { outcome: "app_row_missing_after_write" };
-    const platformRow = platform?.results[0] as { slug: string | null; installed: number } | undefined;
+    const platformRow = platform?.results[0] as (Omit<DefaultAppPlatform, "installed"> & { installed: number }) | undefined;
     return {
       outcome: "ok",
       app,
       platform:
         platformRow === undefined
           ? null
-          : { slug: platformRow.slug, installed: platformRow.installed === 1 },
+          : { id: platformRow.id, github_app_id: platformRow.github_app_id, name: platformRow.name,
+              slug: platformRow.slug, installed: platformRow.installed === 1 },
     };
   }
 

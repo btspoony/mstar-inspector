@@ -546,6 +546,9 @@ describe("AC-1: a repository admin who is no org owner claims through the setup 
     expect(resultHtml).toContain(`${ACCOUNT}/repo-11`);
     expect(resultHtml).toContain(`${ACCOUNT}/repo-12`);
     expect(resultHtml).not.toContain(`${ACCOUNT}/repo-13`);
+    expect(resultHtml).toContain(`href="/dashboard/${WS_A}/apps?install=${GITHUB_APP_ID}"`);
+    expect(resultHtml).toContain(">Continue installation</a>");
+    expect(resultHtml).not.toContain(`href="/dashboard/${WS_A}/apps/${GITHUB_APP_ID}`);
   });
 });
 
@@ -886,7 +889,7 @@ describe("AC-6: an App without a stored secret keeps the org-admin path", () => 
     );
     expect(bound.status).toBe(302);
     expect(bound.headers.get("Location")).toBe(
-      `/dashboard/${WS_A}/apps/${LEGACY_GITHUB_APP_ID}?from=installed`,
+      `/dashboard/${WS_A}/apps?install=${LEGACY_GITHUB_APP_ID}`,
     );
     expect(boundTo(db, LEGACY_APP, LEGACY_INSTALLATION)).toBe(WS_A);
     expect(claimRows(db, LEGACY_APP)).toEqual([]);
@@ -987,6 +990,8 @@ describe("the claim chain", () => {
     expect(page).toContain(t("en", "settings.claimResultSkipped"));
     expect(page).toContain(`${ACCOUNT}/repo-13`);
     expect(page).not.toContain(`${ACCOUNT}/repo-11`);
+    expect(page).toContain(`href="/dashboard/${WS_B}/apps?install=${GITHUB_APP_ID}"`);
+    expect(page).toContain(">Continue installation</a>");
   });
 
   test("a workspace whose every candidate is taken lands on 'nothing was claimed'", async () => {
@@ -1008,6 +1013,14 @@ describe("the claim chain", () => {
     expect(page).not.toContain(t("en", "settings.claimResultNone", { workspace: "Beta workspace" }));
     expect(page).toContain(t("en", "settings.claimResultSkipped"));
     expect(page).not.toContain(`${ACCOUNT}/repo-11`);
+    expect(page).toContain(`href="/dashboard/${WS_B}/apps?install=${GITHUB_APP_ID}"`);
+    expect(page).toContain(">Continue installation</a>");
+    const setup = await getPath(db, `/dashboard/${WS_B}/api/apps/${GITHUB_APP_ID}/installation-setup`, "bob");
+    expect(setup.status).toBe(200);
+    const payload = await setup.json() as { app: { installation: unknown } };
+    expect(payload.app.installation).toMatchObject({ state: "pending", next_step: "claim", confirmed: false });
+    expect(installStates(db, WS_B)).toEqual([]);
+    expect(chain(db, WS_B)).toEqual([]);
   });
 
   test("a same-workspace replay writes nothing new and does not recopy the chain", async () => {

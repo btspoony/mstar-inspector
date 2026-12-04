@@ -1,9 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t, type Locale } from "../../src/i18n";
-import { LoadedProvidersSection as ProvidersSection } from "../../src/spa/pages/settings-providers";
+import {
+  LoadedProvidersSection as ProvidersSection,
+  ProvidersSection as CatalogProvidersSection,
+} from "../../src/spa/pages/settings-providers";
 import type {
   CatalogProvider,
   ProviderKeyRow,
@@ -89,6 +92,7 @@ function render(payload: SettingsManagePayload & ProviderManagementPayload, loca
   return renderToStaticMarkup(
     createElement(ProvidersSection, {
       locale,
+      base: "/dashboard/acme",
       payload,
       onVerify: async () => ({ kind: "success" as const, message: "" }),
       onSettings: async () => ({ kind: "success" as const, message: "" }),
@@ -274,6 +278,7 @@ describe("endpoint meta-line disclosure (AC-20 / I-000208)", () => {
         root.render(
           createElement(ProvidersSection, {
             locale: "en" as const,
+            base: "/dashboard/acme",
             payload: managePayload({
               custom_providers: [
                 { provider_id: "my-gateway", base_url: "https://gw.test/v1", api: "openai-completions", model_ids: ["m1", "m2"] },
@@ -329,6 +334,7 @@ describe("endpoint meta-line disclosure (AC-20 / I-000208)", () => {
         root.render(
           createElement(ProvidersSection, {
             locale: "en" as const,
+            base: "/dashboard/acme",
             payload: managePayload({
               provider_catalog: [
                 catalogEntry("workers-ai", "template", {
@@ -383,6 +389,7 @@ describe("endpoint meta-line disclosure (AC-20 / I-000208)", () => {
         root.render(
           createElement(ProvidersSection, {
             locale: "en" as const,
+            base: "/dashboard/acme",
             payload: managePayload({
               provider_catalog: [
                 catalogEntry("workers-ai", "template", {
@@ -523,6 +530,7 @@ async function mountSection(payload: SettingsManagePayload & ProviderManagementP
     root.render(
       createElement(ProvidersSection, {
         locale: "en" as const,
+        base: "/dashboard/acme",
         payload,
         onVerify: async () => ({ kind: "success" as const, message: "" }),
         onSettings: async () => ({ kind: "success" as const, message: "" }),
@@ -617,5 +625,71 @@ describe("sync trigger (I-000644)", () => {
     const sync = `>${t("en", "settings.providers.sync.trigger")}</button>`;
     expect(groupOf(html, "my-gateway")).toContain(sync);
     expect(groupOf(html, "workers-ai label")).not.toContain(sync);
+  });
+});
+
+describe("the section reads the catalog from the workspace it was handed", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test("an embedded section addresses the catalog read to the caller's base, not the page's", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      urls.push(String(input));
+      return Response.json({
+        provider_catalog: [
+          {
+            id: "captured-provider",
+            label: "Captured Workspace Provider",
+            tier: "builtin",
+            base_url: null,
+            api: "openai-completions",
+            models: ["captured-a"],
+            model_limits: {},
+            verifiable: true,
+            usage_probe: false,
+            display_group: "catalog",
+          },
+        ],
+        model_limits_snapshot: "snapshot-captured",
+      });
+    }) as unknown as typeof fetch;
+    // The page is mounted under /dashboard/ws; the section answers for /dashboard/beta.
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws/settings");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(CatalogProvidersSection, {
+            locale: "en" as const,
+            base: "/dashboard/beta",
+            payload: {
+              ...managePayload(),
+              provider_catalog_version: "captured-version",
+              custom_providers: [
+                { provider_id: "captured-provider", base_url: "https://captured.test/v1", api: "openai-completions", model_ids: ["captured-a"] },
+              ],
+            },
+            onVerify: async () => ({ kind: "success" as const, message: "" }),
+            onSettings: async () => ({ kind: "success" as const, message: "" }),
+            onPending: () => {},
+            notice: null,
+            removeOutcome: null,
+            onOutcome: () => {},
+            onReload: async () => {},
+          }),
+        );
+      });
+      await act(async () => {});
+      expect(urls).toEqual(["/dashboard/beta/api/provider-catalog?v=captured-version"]);
+      expect(container.textContent).toContain("Captured Workspace Provider");
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
   });
 });

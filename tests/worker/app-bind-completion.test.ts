@@ -19,7 +19,7 @@ import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue, signValue, verifyValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
-import { parseAppDetailFrom, parseSettings, type SettingsPayload } from "../../src/spa/pages/data";
+import { parseSettings, type SettingsPayload } from "../../src/spa/pages/data";
 import { createMigratedTestD1, seedDefaultMemberships, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
@@ -258,20 +258,18 @@ describe("F2-6 — a first bind FINISHES", () => {
     expect(state).not.toBeNull();
   });
 
-  test("a completed bind lands on the App's installed face, where its new chain is shown", async () => {
+  test("a completed bind lands on the Apps installation continuation for the caller's workspace", async () => {
     const db = await orphanWorld();
     stubGithub();
     const { callback } = await bindThroughOAuth(db, CALLER_WS, INSTALLATION);
     expect(callback.status).toBe(302);
     const landing = callback.headers.get("Location");
-    // The creator settings tab shows neither the chain nor the install state the
-    // caller just finished binding; the retired `?tab=bots` spelling resolves to
-    // exactly that tab. The landing is the installed face.
-    expect(landing).toBe(`/dashboard/${CALLER_WS}/apps/${GITHUB_APP_ID}?from=installed`);
-    const search = new URL(landing!, "https://worker.local").search;
-    expect(parseAppDetailFrom(search)).toBe("installed");
-    // The destination the redirect names really opens for that caller, and it
-    // opens on the face the parameter selects.
+    // The bind resolves the installation it just created, so the landing is the
+    // workspace's Apps continuation carrying the numeric GitHub App id — the
+    // App detail is not where a finished claim sends the caller.
+    expect(landing).toBe(`/dashboard/${CALLER_WS}/apps?install=${GITHUB_APP_ID}`);
+    // The App the bind just installed really opens for that caller, with the
+    // roster and chain the continuation reads.
     const detail = await call(db, `/dashboard/${CALLER_WS}/api/apps/${GITHUB_APP_ID}`, {
       method: "GET",
       headers: await headers("alice"),
@@ -342,7 +340,7 @@ describe("F2-6 — a first bind FINISHES", () => {
         botId: APP_ROW,
         githubAppId: GITHUB_APP_ID,
         installationId: INSTALLATION,
-        returnTo: `/dashboard/${CALLER_WS}/apps/${GITHUB_APP_ID}?from=installed`,
+        returnTo: `/dashboard/${CALLER_WS}/apps?install=${GITHUB_APP_ID}`,
         exp: Math.floor(Date.now() / 1000) + 600,
       }),
       SESSION_SECRET,

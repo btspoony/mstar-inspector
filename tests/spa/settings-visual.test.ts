@@ -259,6 +259,7 @@ describe("configuration sections (providers / chains / seats)", () => {
       renderToStaticMarkup(
         createElement(ProvidersSection, {
           locale: "en",
+          base: "/dashboard/acme",
           payload: providersPayload(),
           onVerify: async (): Promise<OpNotice> => ({ kind: "success", message: "" }),
           onSettings: async (): Promise<OpNotice> => ({ kind: "success", message: "" }),
@@ -463,6 +464,7 @@ describe("the bot page carries the moved sections", () => {
     const markup = renderToStaticMarkup(
       createElement(BotSettingsView, {
         locale: "en",
+        base: "/dashboard/acme",
         payload: botPayload(),
         groups: [],
         notice: null,

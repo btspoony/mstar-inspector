@@ -10,7 +10,7 @@
 import { describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
-import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { SESSION_COOKIE, createSessionValue, verifyValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
 import { parseApps, type AppsPayload, type PendingBindRow } from "../../src/spa/pages/data";
 import { createMigratedTestD1, seedDefaultMemberships, seedTarget, type TestD1 } from "../store/helpers";
@@ -119,6 +119,47 @@ describe("F2-10 — a manager reads both orphan installations, both bindable", (
     expect(rows.every((row) => row.app_github_app_id === 7601)).toBe(true);
     expect(rows.every((row) => row.app_name === SHARED_APP)).toBe(true);
     expect(rows.every((row) => row.can_bind)).toBe(true);
+  });
+
+  test("manual bind signs a continuation for the addressed workspace without claiming it", async () => {
+    const db = await world();
+    const [candidate] = await pendingOf(db, "alice");
+    expect(candidate).toBeDefined();
+    const res = await worker.fetch(
+      new Request(`https://worker.local/dashboard/${CALLER_WS}/api/apps/${candidate!.app_github_app_id}/bind-installation`, {
+        method: "POST",
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ installationId: String(candidate!.installation_id) }),
+      }),
+      makeEnv(db),
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json() as { bound: boolean; authorize_url: string };
+    expect(body.bound).toBe(false);
+    const authorize = new URL(body.authorize_url);
+    expect(authorize.origin).toBe("https://github.com");
+    expect(authorize.searchParams.get("scope")).toBe("read:user read:org");
+    const state = authorize.searchParams.get("state") ?? "";
+    const cookie = res.headers.getSetCookie().find((value) => value.startsWith("__Host-mstar-bind-state="));
+    expect(cookie?.split(";")[0]).toBe(`__Host-mstar-bind-state=${state}`);
+    const signed = await verifyValue(state, SESSION_SECRET);
+    expect(signed).not.toBeNull();
+    expect(JSON.parse(signed!)).toMatchObject({
+      kind: "installation-bind",
+      login: "alice",
+      workspaceId: CALLER_WS,
+      botId: candidate!.app_id,
+      githubAppId: candidate!.app_github_app_id,
+      installationId: candidate!.installation_id,
+      returnTo: `/dashboard/${CALLER_WS}/apps?install=${candidate!.app_github_app_id}`,
+    });
+    expect(await createReviewBotsStore(db).getInstallationBinding(candidate!.app_id, candidate!.installation_id))
+      .toMatchObject({ bound_workspace_id: null, removed_at: null });
+    expect(db.raw.query("SELECT workspace_id FROM app_installations WHERE github_app_id = ? AND workspace_id = ?")
+      .all(candidate!.app_id, CALLER_WS)).toEqual([]);
   });
 
   test("a member reads the same rows with can_bind: false", async () => {

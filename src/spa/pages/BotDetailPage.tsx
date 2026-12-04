@@ -224,6 +224,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
             ) : null}
             <BotSettingsView
               locale={locale}
+              base={base}
               payload={payload}
               groups={groups}
               modelsLoading={modelsLoading}

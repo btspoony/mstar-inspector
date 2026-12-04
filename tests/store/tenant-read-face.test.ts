@@ -198,6 +198,11 @@ const MAINTENANCE_SITES: Record<string, number> = {
  */
 const TENANT_DIRECT_SITES: Record<string, number> = {
   "admin/data-upgrades/usage-bot-attribution.ts": 1,
+  // The installation-readiness classifier: one bot row per requested id,
+  // readable only when it belongs to the caller's workspace or is shared, and
+  // only while that workspace exists. The workspace equality is on the
+  // statement, so the pin proves the scope rather than assuming it.
+  "dashboard/bot-setup-readiness.ts": 1,
 };
 
 describe("tenant read face allowlist", () => {

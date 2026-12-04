@@ -54,6 +54,7 @@ import {
   AppCountExceededError,
   AppPlanRefusedError,
   createReviewBotsStore,
+  type AppInstallationSetupFacts,
   type DeliveryFilters,
   type DeliverySummary,
   type GithubAppRow,
@@ -61,6 +62,7 @@ import {
   type LedgerScope,
   type PullRequestReviewing,
   type ResolvedDefaultApp,
+  type SharedAppCardRow,
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
@@ -73,6 +75,7 @@ import {
   updateBotPricing,
   updateBotProfile,
 } from "./apps-store";
+import { readBotSetupReadiness, type BotSetupReadiness } from "./bot-setup-readiness";
 import {
   checkGateOf,
   createTargetsStore,
@@ -2293,9 +2296,153 @@ function servedChainProduct(factors: readonly number[]): number | null {
   return Number.isFinite(product) && product > 0 ? product : null;
 }
 
+type AppInstallationProjection = {
+  state: "not_installed" | "pending" | "installed";
+  next_step: "github" | "claim" | "bots" | null;
+  confirmed: boolean;
+  ready_bot_count: number;
+};
+
+function installationProjection(
+  facts: AppInstallationSetupFacts | undefined,
+  readiness: ReadonlyMap<string, BotSetupReadiness>,
+): AppInstallationProjection {
+  const ids = facts?.botIds ?? [];
+  const confirmed = facts?.botSelectionConfirmedAt != null;
+  const ready_bot_count = ids.filter((id) => readiness.get(id)?.ready === true).length;
+  if (!facts?.connected) {
+    const claimable = (facts?.candidates.length ?? 0) > 0;
+    return { state: claimable ? "pending" : "not_installed", next_step: claimable ? "claim" : "github",
+      confirmed, ready_bot_count };
+  }
+  const installed = confirmed && ids.length > 0 && ready_bot_count === ids.length;
+  return { state: installed ? "installed" : "pending", next_step: installed ? null : "bots",
+    confirmed, ready_bot_count };
+}
+
+async function availableAppsRead(
+  db: DashboardDb,
+  scope: WorkspaceScope,
+  rows: readonly GithubAppRow[],
+  resolved: ResolvedDefaultApp,
+) {
+  const apps = createReviewBotsStore(db);
+  const [shared, facts] = await Promise.all([
+    apps.listSharedApps(scope.workspaceId),
+    apps.readInstallationSetupFacts(scope.workspaceId),
+  ]);
+  const botIds = [...new Set([...facts.values()].flatMap((value) => value.botIds))];
+  const readiness = await readBotSetupReadiness(db, scope.workspaceId, botIds);
+  return availableAppIdentities(scope, rows, shared, facts, resolved).map((app) =>
+    availableAppProjection(app, scope, facts.get(app.id), readiness, resolved.platform?.app.id),
+  ).sort((a, b) => Number(b.is_platform) - Number(a.is_platform) ||
+    a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+
+type AvailableAppIdentity = { id: string; github_app_id: number; name: string; slug: string | null;
+  avatar_url: string | null; description: string | null; owner_workspace_name: string | null; owned: boolean };
+
+function availableAppIdentities(
+  scope: WorkspaceScope,
+  rows: readonly GithubAppRow[],
+  shared: readonly SharedAppCardRow[],
+  facts: ReadonlyMap<string, AppInstallationSetupFacts>,
+  resolved: ResolvedDefaultApp,
+): AvailableAppIdentity[] {
+  const identities = new Map<string, AvailableAppIdentity>();
+  for (const app of shared) {
+    if (!facts.has(app.id)) continue;
+    identities.set(app.id, { id: app.id, github_app_id: app.github_app_id, name: app.name,
+      slug: app.github_slug, avatar_url: app.github_avatar_url, description: app.github_description,
+      owner_workspace_name: app.owner_workspace_name, owned: app.owner_workspace_id === scope.workspaceId });
+  }
+  for (const app of rows) {
+    identities.set(app.id, { id: app.id, github_app_id: app.github_app_id, name: appDisplayName(app),
+      slug: app.github_slug, avatar_url: app.github_avatar_url, description: app.github_description,
+      owner_workspace_name: identities.get(app.id)?.owner_workspace_name ?? null,
+      owned: app.workspace_id === scope.workspaceId });
+  }
+  const platform = resolved.platform?.app;
+  if (platform && !identities.has(platform.id)) {
+    identities.set(platform.id, { id: platform.id, github_app_id: platform.githubAppId, name: platform.name,
+      slug: platform.slug, avatar_url: null, description: null, owner_workspace_name: null, owned: false });
+  }
+  return [...identities.values()];
+}
+
+function availableAppProjection(
+  app: AvailableAppIdentity,
+  scope: WorkspaceScope,
+  facts: AppInstallationSetupFacts | undefined,
+  readiness: ReadonlyMap<string, BotSetupReadiness>,
+  platformId: string | undefined,
+) {
+  return {
+    ...app,
+    is_platform: app.id === platformId,
+    installation: installationProjection(facts, readiness),
+    pending_installations: (facts?.candidates ?? []).map((candidate) => ({
+      ...candidate, app_id: app.id, app_github_app_id: app.github_app_id, app_name: app.name,
+      can_bind: canManageApp(scope),
+    })),
+  };
+}
+
+const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response> => {
+  c.header("Cache-Control", "private, no-store");
+  try {
+    const member = await requireMember(c);
+    if (!member.ok) return member.response;
+    const githubId = parseGithubAppId(c.req.param("appId") ?? "");
+    if (githubId === null) return installationError(c, "appUnavailable", 404);
+    const store = createReviewBotsStore(member.db);
+    const [scoped, shared, facts, resolved] = await Promise.all([
+      store.getScopedAppByGithubId(githubId, member.scope.workspaceId),
+      store.listSharedApps(member.scope.workspaceId),
+      store.readInstallationSetupFacts(member.scope.workspaceId),
+      resolveDefaultApp(member.db, member.scope.workspaceId, deploymentModeOf(c.env.DEPLOYMENT_MODE)),
+    ]);
+    const identity = availableAppIdentities(member.scope, scoped ? [scoped] : [], shared, facts, resolved)
+      .find((app) => app.github_app_id === githubId && facts.has(app.id));
+    if (!identity) return installationError(c, "appUnavailable", 404);
+    const appFacts = facts.get(identity.id)!;
+    const choices = await store.listUsableBots(member.scope.workspaceId);
+    const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
+      [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
+    const app = availableAppProjection(identity, member.scope, appFacts, readiness, resolved.platform?.app.id);
+    const manages = canManageApp(member.scope);
+    return c.json({
+      app,
+      can_manage: manages,
+      selected_bot_ids: appFacts.botIds,
+      bots: choices.map((bot) => ({
+        id: bot.id, name: bot.name, description: bot.description,
+        owned: bot.workspace_id === member.scope.workspaceId,
+        can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
+        readiness: readiness.get(bot.id)!,
+      })),
+      pending_installations: app.pending_installations,
+    });
+  } catch {
+    return installationError(c, "readFailed", 503);
+  }
+};
+
 const appListRoute = async (c: DashboardContext) => {
   const gate = await requireMember(c);
   if (!gate.ok) return gate.response;
+  c.header("Cache-Control", "private, no-store");
+  try {
+    return await appListResponse(c, gate);
+  } catch {
+    return c.json({ key: "apps.installation.readFailed", message: t("en", "apps.installation.readFailed") }, 503);
+  }
+};
+
+async function appListResponse(
+  c: DashboardContext,
+  gate: Extract<Awaited<ReturnType<typeof requireMember>>, { ok: true }>,
+) {
   const apps = createReviewBotsStore(gate.db);
   const targetByBot = new Map(
     (await createTargetsStore(gate.db).listLive(gate.scope.workspaceId)).map((target) => [
@@ -2410,14 +2557,14 @@ const appListRoute = async (c: DashboardContext) => {
       };
     }),
     default_app: defaultAppPayload(defaultApp),
-    shared_apps: await apps.listSharedApps(gate.scope.workspaceId),
+    available_apps: await availableAppsRead(gate.db, gate.scope, rows, defaultApp),
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
       canManageApp(gate.scope),
       gate.scope.workspaceId,
     ),
   });
-};
+}
 
 /**
  * The `default_app` block both Apps routes answer, built from ONE resolver
@@ -2432,7 +2579,8 @@ function defaultAppPayload(resolved: ResolvedDefaultApp) {
     platform_app:
       resolved.platform === null
         ? null
-        : { slug: resolved.platform.app.slug, installed: resolved.platform.visible },
+        : { id: resolved.platform.app.id, github_app_id: resolved.platform.app.githubAppId,
+            name: resolved.platform.app.name, slug: resolved.platform.app.slug, installed: resolved.platform.visible },
   };
 }
 
@@ -5590,37 +5738,70 @@ async function readClaimResult(
   }
 }
 
+type InstallationNotice = "appUnavailable" | "managerRequired" | "invalidSelection" |
+  "connectionRequired" | "botNotReady" | "chainTooLarge" | "readFailed" | "saveFailed";
+
+function installationError(c: DashboardContext, notice: InstallationNotice, status: 400 | 403 | 404 | 409 | 503,
+  error?: string): Response {
+  const key = `apps.installation.${notice}` as const;
+  return c.json({ ...(error === undefined ? {} : { error }), key, message: t("en", key) }, status);
+}
+
+type AppChainSaveResponse =
+  | { saved: true; refresh_needed: false; chain: AppChainEntry[]; installation: AppInstallationProjection }
+  | { saved: true; refresh_needed: true; key: "apps.installation.savedRefreshNeeded"; message: string };
+
 const appChainRoute = async (c: DashboardContext): Promise<Response> => {
-  const member = await requireMember(c);
-  if (!member.ok) return member.response;
-  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
-  const body = (await c.req.json().catch(() => null)) as { botIds?: unknown } | null;
-  const botIds = body?.botIds;
-  if (!Array.isArray(botIds) || !botIds.every((id): id is string => typeof id === "string")) {
-    return c.json({ error: "botIds must be a list of bot ids" }, 400);
+  c.header("Cache-Control", "private, no-store");
+  try {
+    const member = await requireMember(c);
+    if (!member.ok) return member.response;
+    if (!canManageApp(member.scope)) return installationError(c, "managerRequired", 403);
+    const body = (await c.req.json().catch(() => null)) as { botIds?: unknown; confirmInstallation?: unknown } | null;
+    const botIds = body?.botIds;
+    const confirm = body?.confirmInstallation === true;
+    if ((body?.confirmInstallation !== undefined && typeof body.confirmInstallation !== "boolean") ||
+        !Array.isArray(botIds) || !botIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
+        new Set(botIds).size !== botIds.length || (confirm && botIds.length === 0)) {
+      return installationError(c, "invalidSelection", 400);
+    }
+    const apps = createReviewBotsStore(member.db);
+    const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
+    if (!app) return installationError(c, "appUnavailable", 404);
+    const outcome = await apps.replaceInstallChain({
+      appId: app.id, workspaceId: member.scope.workspaceId, botIds,
+      ...(confirm ? { confirmInstallation: true, actorUserId: member.user.id } : { confirmInstallation: false }),
+    });
+    switch (outcome) {
+      case "not_installer": return installationError(c, "appUnavailable", 404);
+      case "not_manager": return installationError(c, "managerRequired", 403);
+      case "not_connected": return installationError(c, "connectionRequired", 409);
+      case "invalid_selection": return installationError(c, "invalidSelection", 400);
+      case "bot_not_ready": return installationError(c, "botNotReady", 409);
+      case "bot_unavailable": return installationError(c, "botNotReady", confirm ? 409 : 400);
+      case "chain_too_large": return installationError(c, "chainTooLarge", 400,
+        "the chain's combined multiplier is priced above what this workspace can be served");
+      case "ok": break;
+      default: {
+        const exhaustive: never = outcome;
+        return exhaustive;
+      }
+    }
+    let response: AppChainSaveResponse;
+    try {
+      const chain = await appChainRead(member.db, app.id, member.scope.workspaceId);
+      const facts = (await apps.readInstallationSetupFacts(member.scope.workspaceId)).get(app.id);
+      if (!facts) throw new Error("installation no longer readable");
+      const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId, facts.botIds);
+      response = { saved: true, refresh_needed: false, chain, installation: installationProjection(facts, readiness) };
+    } catch {
+      response = { saved: true, refresh_needed: true, key: "apps.installation.savedRefreshNeeded",
+        message: t("en", "apps.installation.savedRefreshNeeded") };
+    }
+    return c.json(response);
+  } catch {
+    return installationError(c, "saveFailed", 503);
   }
-  if (new Set(botIds).size !== botIds.length) {
-    return c.json({ error: "botIds names a bot twice" }, 400);
-  }
-  const apps = createReviewBotsStore(member.db);
-  const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
-  if (!app) return c.json({ error: "unknown app" }, 404);
-  const outcome = await apps.replaceInstallChain({
-    appId: app.id,
-    workspaceId: member.scope.workspaceId,
-    botIds,
-  });
-  if (outcome === "not_installer") return c.json({ error: "unknown app" }, 404);
-  if (outcome === "bot_unavailable") {
-    return c.json({ error: "a bot in the chain is neither shared nor owned by this workspace" }, 400);
-  }
-  if (outcome === "chain_too_large") {
-    return c.json(
-      { error: "the chain's combined multiplier is priced above what this workspace can be served" },
-      400,
-    );
-  }
-  return c.json({ chain: await appChainRead(member.db, app.id, member.scope.workspaceId) });
 };
 
 /**
@@ -5678,7 +5859,7 @@ async function mintBindState(
     botId: input.app.id,
     githubAppId: input.app.github_app_id,
     installationId: input.installationId,
-    returnTo: `/dashboard/${encodeURIComponent(input.workspaceRef)}/apps/${input.app.github_app_id}?from=installed`,
+    returnTo: `/dashboard/${encodeURIComponent(input.workspaceRef)}/apps?install=${input.app.github_app_id}`,
     exp: Math.floor(Date.now() / 1000) + BIND_STATE_MAX_AGE_SEC,
   };
   const state = await signValue(JSON.stringify(payload), secrets.sessionSecret);
@@ -5735,8 +5916,8 @@ ${repositories
 /**
  * The fully-claimed notice for a live legacy binding (compass D9). A caller who
  * does not manage the owning workspace is told the installation is claimed,
- * never by whom: no other workspace's name, id or App detail reaches the page.
- * A caller who DOES manage it keeps the old landing one click away.
+ * never by whom: no other workspace's name, id or continuation reaches the page.
+ * A caller who DOES manage it can continue installation in that workspace.
  */
 function fullyClaimedNotice(
   app: Pick<GithubAppTenantRow, "github_app_id">,
@@ -5755,16 +5936,16 @@ function fullyClaimedNotice(
       mine === undefined
         ? undefined
         : {
-            href: `/dashboard/${encodeURIComponent(mine.id)}/apps/${app.github_app_id}`,
-            label: t(locale, "appDetail.documentPage"),
+            href: `/dashboard/${encodeURIComponent(mine.id)}/apps?install=${app.github_app_id}`,
+            label: t(locale, "settings.claimContinueInstallation"),
           },
   });
 }
 
 /**
  * A claim notice with an optional way back into the console: the legacy
- * binding's fully-claimed face links the owning workspace's App detail, which
- * is where the previous redirect landed. Refusal copy takes the warn tone;
+ * binding's fully-claimed face links the owning workspace's installation
+ * continuation. Refusal copy takes the warn tone;
  * a settled no-op face stays neutral.
  */
 function claimNoticePage(input: {
@@ -5843,7 +6024,7 @@ function claimResultPage(input: {
       input.attemptSkipped === false
         ? undefined
         : { tone: "neutral", text: escapeHtml(t(input.locale, "settings.claimResultSkipped")) },
-    actions: `<a class="btn btn-primary" href="${escapeHtml(input.appHref)}">${escapeHtml(t(input.locale, "appDetail.documentPage"))}</a>`,
+    actions: `<a class="btn btn-primary" href="${escapeHtml(input.appHref)}">${escapeHtml(t(input.locale, "settings.claimContinueInstallation"))}</a>`,
     locale: input.locale,
   });
 }
@@ -6560,7 +6741,7 @@ export async function installationSetupResultRoute(c: DashboardContext): Promise
       claimed,
       attemptSkipped: (attempt?.skipped ?? 0) > 0,
       noneKey,
-      appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps/${app.github_app_id}`,
+      appHref: `/dashboard/${encodeURIComponent(chosen.id)}/apps?install=${app.github_app_id}`,
     }),
   );
 }
@@ -7918,6 +8099,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "post", path: "/api/apps/:appId/refresh-metadata", handler: appRefreshMetadataRoute, access: "write" },
   { method: "post", path: "/api/apps/:appId/bind-installation", handler: appBindInstallationRoute, access: "write" },
   { method: "post", path: "/api/apps/:appId/client-secret", handler: appClientSecretRoute, access: "write" },
+  { method: "get", path: "/api/apps/:appId/installation-setup", handler: appInstallationSetupRoute, access: "write" },
   { method: "patch", path: "/api/apps/:appId/chain", handler: appChainRoute, access: "write" },
   { method: "post", path: "/api/review-bots/:botId/keys/verify", handler: appKeyVerifyRoute, access: "write" },
   { method: "post", path: "/api/review-bots/:botId/keys/usage", handler: appKeyUsageRoute, access: "write" },

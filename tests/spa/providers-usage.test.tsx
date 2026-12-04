@@ -115,13 +115,18 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-async function mount(payload: SettingsManagePayload & ProviderManagementPayload, loc: SpaBoot["locale"] = locale) {
+async function mount(
+  payload: SettingsManagePayload & ProviderManagementPayload,
+  loc: SpaBoot["locale"] = locale,
+  options: { base?: string } = {},
+) {
   const { win, cleanup: cleanupDom } = installDom("http://localhost/dashboard/acme/apps");
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
   const element: ReactElement = createElement(ProvidersSection, {
     locale: loc,
+    base: options.base ?? "/dashboard/acme",
     payload,
     onVerify: async (): Promise<OpNotice> => ({ kind: "success", message: "added" }),
     onSettings: async (): Promise<OpNotice> => ({ kind: "success", message: "added" }),
@@ -305,6 +310,22 @@ describe("UsagePanel — inline probe under the owning row", () => {
       expect(text).toContain("resets in 3 hours");
       const bar = view.panel()?.querySelector('[data-slot="usage-bar"]') as HTMLElement | null;
       expect(bar).not.toBeNull();
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("the probe is addressed to the base the caller captured", async () => {
+    queue.push(() => new Response(snapshotBody({
+      limits: [{ id: "commandcode:session", kind: "window", usedFraction: 0.3, unit: "percent" }],
+    })));
+    // The page is mounted under /dashboard/acme; the row's panel serves the caller's base.
+    const view = await mount(probedPayload(), locale, { base: "/dashboard/beta" });
+    try {
+      await view.click(view.usageButton());
+      await view.flush();
+      expect(view.calls).toHaveLength(1);
+      expect(view.calls[0]!.url).toBe("/dashboard/beta/api/review-bots/bot-42/keys/usage");
     } finally {
       await view.cleanup();
     }
@@ -728,6 +749,7 @@ describe("UsagePanel — inline probe under the owning row", () => {
         createElement(UsagePanel, {
           key: "first",
           locale,
+          base: "/dashboard/acme",
           botId: "bot-42",
           provider: probedProvider,
           keyId: "aaaa1111bbbb2222",
@@ -737,6 +759,7 @@ describe("UsagePanel — inline probe under the owning row", () => {
         createElement(UsagePanel, {
           key: "second",
           locale,
+          base: "/dashboard/acme",
           botId: "bot-42",
           provider: probedProvider,
           keyId: "cccc3333dddd4444",

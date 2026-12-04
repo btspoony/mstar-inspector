@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { loadProviderCatalog } from "../../src/spa/provider-catalog";
 
-test("catalog loads are shared by version across mounts/workspaces and omit tenant eligibility", async () => {
+test("catalog loads are shared by base AND version, and omit tenant eligibility", async () => {
   const realFetch = globalThis.fetch;
   const urls: string[] = [];
   globalThis.fetch = (async (input: unknown) => {
@@ -10,12 +10,21 @@ test("catalog loads are shared by version across mounts/workspaces and omit tena
   }) as unknown as typeof fetch;
   try {
     const first = loadProviderCatalog("/dashboard/acme", "fixture-cache");
-    const concurrent = loadProviderCatalog("/dashboard/beta", "fixture-cache");
-    expect(concurrent).toBe(first);
+    // The same base and version is one read; a second workspace at the same
+    // version must not be answered by the first workspace's payload.
+    const repeated = loadProviderCatalog("/dashboard/acme", "fixture-cache");
+    expect(repeated).toBe(first);
+    const otherBase = loadProviderCatalog("/dashboard/beta", "fixture-cache");
+    expect(otherBase).not.toBe(first);
     const result = await first;
+    const other = await otherBase;
     expect(result.provider_catalog).toEqual([]);
+    expect(other).not.toBe(result);
     expect(await loadProviderCatalog("/dashboard/acme", "fixture-cache")).toBe(result);
-    expect(urls).toEqual(["/dashboard/acme/api/provider-catalog?v=fixture-cache"]);
+    expect(urls).toEqual([
+      "/dashboard/acme/api/provider-catalog?v=fixture-cache",
+      "/dashboard/beta/api/provider-catalog?v=fixture-cache",
+    ]);
   } finally {
     globalThis.fetch = realFetch;
   }

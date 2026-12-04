@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import worker from "../../src/worker/index";
+import { t } from "../../src/i18n";
 import { syncSplitPair, createMigratedTestD1, seedTarget, type TestD1 } from "../store/helpers";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
@@ -839,7 +840,7 @@ describe("default App read block and PATCH write (route mapping)", () => {
     expect(body.default_app).toEqual({
       bot_id: "app-second",
       github_app_id: 8102,
-      platform_app: { slug: "app-second", installed: true },
+      platform_app: { id: "app-second", github_app_id: 8102, name: "app-second", slug: "app-second", installed: true },
     });
   });
 
@@ -901,7 +902,7 @@ describe("default App read block and PATCH write (route mapping)", () => {
     expect(((await res.json()) as { default_app: unknown }).default_app).toEqual({
       bot_id: "app-second",
       github_app_id: 8102,
-      platform_app: { slug: "app-second", installed: true },
+      platform_app: { id: "app-second", github_app_id: 8102, name: "app-second", slug: "app-second", installed: true },
     });
     expect(storedDefault(db)).toBe("app-second");
   });
@@ -946,6 +947,42 @@ describe("default App read block and PATCH write (route mapping)", () => {
     const res = await sessionFetch(WRITE_FACE, "PATCH", "octocat", env, { app: "app-first" });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { key: string }).key).toBe("apps.defaultApp.invalid");
+  });
+});
+
+describe("App creation plan and cap entry (route mapping)", () => {
+  test.each([
+    ["Free owner", "free", "owner", 2, 403],
+    ["Pro member", "pro", "member", 2, 403],
+    ["Pro owner below cap", "pro", "owner", 2, 200],
+    ["Pro admin below cap", "pro", "admin", 2, 200],
+    ["Pro owner at cap", "pro", "owner", 1, 409],
+  ] as const)("%s respects creation permission without contacting GitHub", async (_name, plan, role, cap, status) => {
+    const db = await seededWorld();
+    const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("no outbound creation request"));
+    try {
+      db.raw.prepare("UPDATE workspace_members SET role = ? WHERE user_id = (SELECT id FROM users WHERE github_login = 'octocat')").run(role);
+      if (plan === "pro") db.raw.run(`INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+        VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'))`);
+      db.raw.prepare(`INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+        VALUES ('platform.pro_app_limit', ?, datetime('now'), 'fixture')
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(String(cap));
+      const before = rawCount(db, "github_apps");
+      const response = await postForm("/dashboard/default/manifest/start", "octocat", { ...makeEnv(db), DEPLOYMENT_MODE: "saas" }, {});
+      expect(response.status).toBe(status);
+      const html = await response.text();
+      if (status === 200) {
+        expect(html).toContain("https://github.com/settings/apps/new");
+        expect(response.headers.getSetCookie().length).toBeGreaterThan(0);
+      } else {
+        expect(html).not.toContain("https://github.com/settings/apps/new");
+        expect(response.headers.getSetCookie()).toEqual([]);
+        if (plan === "free") expect(html).toContain(t("en", "manifest.error.appPlanRefuses").replaceAll("'", "&#39;"));
+        if (status === 409) expect(html).toContain(t("en", "manifest.error.appCapReached", { limit: cap }).replaceAll("'", "&#39;"));
+      }
+      expect(rawCount(db, "github_apps")).toBe(before);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally { fetchSpy.mockRestore(); db.raw.close(); }
   });
 });
 

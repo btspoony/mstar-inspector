@@ -523,11 +523,12 @@ is not acceptance — the chain check must also be green.
 ## Recorded divergences from the baseline
 
 The baseline is the r3 prototype surface; the shipped console is the product.
-Six structural places where the product does not mirror it are **intent, not
+Seven structural places where the product does not mirror it are **intent, not
 accident** — recorded here with what ships and why, so the next change reads
 them as decisions instead of re-deriving them. A divergence not listed below
 has no decision behind it: that is a defect, reported rather than absorbed.
-All six were verified against the shipped code on 2026-11-01.
+All seven were verified against the shipped code: six on 2026-11-01, and the
+Apps install-state IA on 2026-12-03.
 
 - **Apps list columns** — five, not the baseline's four: identity (avatar,
   name link, App id), status pill, health, creator, detail link. The health
@@ -561,11 +562,27 @@ All six were verified against the shipped code on 2026-11-01.
   items would leave Settings alone under 设置 and give 支持 no child, so the
   list stays flat. The operator console entry sits in the footer, outside the
   item list.
-- **Empty face** — the Apps empty state owns the one create action, and the
-  header yields its action slot while the list is empty, so the page never
-  renders two submits. The action is present where the guidance is; a second
-  header button would either duplicate the form or pull the action out of the
-  guidance card.
+- **Apps page IA** — two sections, not the baseline's one list. **Available
+  Apps** stands above and answers "what can this workspace install": the
+  workspace's Default App selector (managers and owners only), then one card
+  per App the read offers — the workspace's own rows, the shared catalog and
+  the resolved platform App, deduplicated, platform first — each carrying its
+  install state as a badge (Not installed / Setup incomplete / Installed), the
+  next step in one sentence, and one action (Install, Continue or Open) that
+  follows the App's claim mode. **My created Apps** below answers "what does
+  this workspace configure". The two answer different questions, so they are
+  two sections rather than one list with a filter: a reader who has created
+  nothing still sees what is installable, and an installation in progress is a
+  state on its card, never a page-level mode that hides the other Apps.
+- **Empty face** — the Apps empty state owns the one create action, in every
+  state, and the header carries no action slot at all, so the page never
+  renders two submits. The action stays where the guidance is, and when
+  creation is not available the same slot says why instead of disappearing:
+  the plan gate renders an upgrade notice, the role and workspace gates render
+  a sentence. The creation entry never hides the section that will hold the
+  workspace's first App, and the Available Apps section keeps its own empty
+  sentence, so an empty console still states both what is installable and what
+  can be created.
 
 ## Theme contract
 

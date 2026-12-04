@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { enabledSandboxImages } from "../../src/contracts/sandbox-images";
+import { parseAppChainSave } from "../../src/spa/pages/data";
+import type { D1StatementLike } from "../../src/store/types";
 import worker from "../../src/worker/index";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import type { Env } from "../../src/worker/env";
@@ -83,6 +86,243 @@ async function world(): Promise<{ db: ReturnType<typeof createTestD1>; internalI
   return { db, internalId };
 }
 
+const confirmationDatabases: ReturnType<typeof createTestD1>[] = [];
+afterEach(() => { for (const db of confirmationDatabases.splice(0)) db.raw.close(); });
+
+async function confirmationWorld() {
+  const { db, internalId } = await world();
+  confirmationDatabases.push(db);
+  await createUser(db as DashboardD1, { login: "member", role: "member" });
+  db.raw.run(`INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+    SELECT 'default', id, 'member', datetime('now') FROM users WHERE github_login = 'member';
+    INSERT INTO workspaces (id, slug, name, created_at) VALUES ('foreign', 'foreign', 'Foreign', datetime('now'));`);
+  db.raw.prepare(`INSERT INTO github_app_installations
+    (id, app_id, installation_id, account_login, seen_at, bound_workspace_id)
+    VALUES ('physical', ?, 101, 'acme', datetime('now'), 'default')`).run(internalId);
+  for (const id of ["ready-one", "ready-two"]) {
+    db.raw.prepare(`INSERT INTO review_bots
+      (id, workspace_id, name, sandbox_image_id, multiplier, created_at, updated_at)
+      VALUES (?, 'default', ?, ?, 1, datetime('now'), datetime('now'))`)
+      .run(id, id, enabledSandboxImages().find((image) => image.runtime === "omp")!.id);
+    db.raw.prepare(`INSERT INTO bot_model_chains (bot_id, name, chain, is_default, created_at, updated_at)
+      VALUES (?, 'default', 'openai/example', 1, datetime('now'), datetime('now'))`).run(id);
+    db.raw.prepare(`INSERT INTO bot_provider_keys (bot_id, provider, key_id, key_enc, created_at)
+      VALUES (?, 'openai', 'fixture', 'secret-do-not-return', datetime('now'))`).run(id);
+  }
+  const persisted = () => ({
+    mounts: db.raw.query("SELECT position, bot_id FROM app_install_bots WHERE github_app_id = ? ORDER BY position").all(internalId),
+    marker: db.raw.query("SELECT bot_selection_confirmed_at AS stamp FROM app_installations WHERE github_app_id = ?").get(internalId),
+  });
+  const confirm = (body: unknown = { botIds: ["ready-two", "ready-one"], confirmInstallation: true }, login = "octocat", githubId: number | string = GH_APP_ID) =>
+    patch(`/dashboard/default/api/apps/${githubId}/chain`, login, makeEnv(db), body);
+  return { db, internalId, persisted, confirm };
+}
+
+function atChainWrite(db: ReturnType<typeof createTestD1>, hooks: { before?: () => void; after?: () => void }) {
+  const prepare = db.prepare.bind(db);
+  const batch = db.batch.bind(db);
+  const writes = new WeakSet<D1StatementLike>();
+  db.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (/UPDATE app_installations SET bot_selection_confirmed_at/.test(sql)) writes.add(statement);
+    return statement;
+  };
+  db.batch = async (statements) => {
+    const mutation = statements.some((statement) => writes.has(statement));
+    if (mutation) hooks.before?.();
+    const result = await batch(statements);
+    if (mutation) hooks.after?.();
+    return result;
+  };
+}
+
+describe("explicit installation confirmation", () => {
+  test("persists ordered ready mounts and confirmation, replays safely, and makes no outbound calls", async () => {
+    const { db, internalId, persisted, confirm } = await confirmationWorld();
+    const fetchSpy = spyOn(globalThis, "fetch").mockRejectedValue(new Error("no external calls"));
+    try {
+      const first = await confirm();
+      expect(first.status).toBe(200);
+      expect(first.headers.get("Cache-Control")).toBe("private, no-store");
+      const raw = await first.json();
+      const body = parseAppChainSave(raw);
+      expect(body).toMatchObject({ saved: true, refresh_needed: false,
+        installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: 2 } });
+      expect(body && !body.refresh_needed && body.chain.map((row) => row.bot_id)).toEqual(["ready-two", "ready-one"]);
+      expect(JSON.stringify(raw)).not.toMatch(/key_enc|secret-do-not-return|private_key|webhook_secret/);
+      const saved = persisted();
+      expect(saved.mounts).toEqual([{ position: 1, bot_id: "ready-two" }, { position: 2, bot_id: "ready-one" }]);
+      expect(saved.marker).toEqual({ stamp: expect.any(String) });
+      expect((await confirm()).status).toBe(200);
+      expect(persisted()).toEqual(saved);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(db.raw.query("SELECT COUNT(*) AS n FROM app_install_bots WHERE github_app_id = ?").get(internalId)).toEqual({ n: 2 });
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  test.each([
+    null, {}, { botIds: "ready-one", confirmInstallation: true },
+    { botIds: ["ready-one"], confirmInstallation: "true" },
+    { botIds: ["ready-one"], confirmInstallation: null },
+    { botIds: [], confirmInstallation: true }, { botIds: [""], confirmInstallation: true },
+    { botIds: ["  "], confirmInstallation: true }, { botIds: [1], confirmInstallation: true },
+    { botIds: ["ready-one", "ready-one"], confirmInstallation: true },
+  ])("invalid selection or mode is a keyed 400 and leaves state intact: %j", async (body) => {
+    const { persisted, confirm } = await confirmationWorld();
+    const before = persisted();
+    const response = await confirm(body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.invalidSelection" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test.each(["missing", "foreign", "internal"])("unknown or inaccessible App %s is a keyed 404", async (kind) => {
+    const { db, internalId, persisted, confirm } = await confirmationWorld();
+    if (kind === "foreign") {
+      db.raw.run("UPDATE app_workspaces SET workspace_id = 'foreign'; DELETE FROM app_install_bots; DELETE FROM app_installations");
+    }
+    const before = persisted();
+    const response = await confirm({ botIds: ["ready-one"], confirmInstallation: true }, "octocat",
+      kind === "missing" ? 99999 : kind === "internal" ? internalId : GH_APP_ID);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.appUnavailable" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test("an owned App without install-state maps not_installer to keyed 404", async () => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    db.raw.run("DELETE FROM app_install_bots; DELETE FROM app_installations");
+    const before = persisted();
+    const response = await confirm();
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.appUnavailable" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test("non-managers receive keyed 403 without writes", async () => {
+    const { persisted, confirm } = await confirmationWorld();
+    const before = persisted();
+    const response = await confirm({ botIds: ["ready-one"], confirmInstallation: true }, "member");
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.managerRequired" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test.each(["removed", "foreign", "none"])("missing connection %s is a keyed 409", async (kind) => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    db.raw.run(kind === "none" ? "DELETE FROM github_app_installations" : kind === "removed"
+      ? "UPDATE github_app_installations SET removed_at = datetime('now')"
+      : "UPDATE github_app_installations SET bound_workspace_id = 'foreign'");
+    const before = persisted();
+    const response = await confirm();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.connectionRequired" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test("partial repository connection is sufficient without a legacy binding or webhook", async () => {
+    const { db, internalId, confirm } = await confirmationWorld();
+    db.raw.run("DELETE FROM github_app_installations");
+    db.raw.prepare(`INSERT INTO installation_repo_claims
+      (app_id, installation_id, repo_id, workspace_id, repo_owner, repo_name, claimed_by, claimed_at)
+      SELECT ?, 101, 1001, 'default', 'acme', 'one', id, datetime('now') FROM users WHERE github_login = 'octocat'`).run(internalId);
+    const response = await confirm();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ installation: { state: "installed" } });
+  });
+
+  test.each(["unconfigured", "keyless", "archived", "deleted", "access-lost"])("Bot %s is a safe keyed 409", async (kind) => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    if (kind === "unconfigured") db.raw.run("DELETE FROM bot_model_chains");
+    if (kind === "keyless") db.raw.run("DELETE FROM bot_provider_keys");
+    if (kind === "archived") db.raw.run("UPDATE review_bots SET archived_at = datetime('now')");
+    if (kind === "deleted") db.raw.run("UPDATE review_bots SET deleted_at = datetime('now')");
+    if (kind === "access-lost") db.raw.run("UPDATE review_bots SET workspace_id = 'foreign', scope = 'owned'");
+    const before = persisted();
+    const response = await confirm();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.botNotReady" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test.each([
+    ["role", "UPDATE workspace_members SET role = 'member'", 403, "managerRequired"],
+    ["connection", "UPDATE github_app_installations SET removed_at = datetime('now')", 409, "connectionRequired"],
+    ["bot", "UPDATE review_bots SET archived_at = datetime('now')", 409, "botNotReady"],
+  ] as const)("atomic %s loss maps the store refusal without a partial write", async (_kind, sql, status, key) => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    const before = persisted();
+    atChainWrite(db, { before: () => db.raw.run(sql) });
+    const response = await confirm();
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({ key: `apps.installation.${key}` });
+    expect(persisted()).toEqual(before);
+  });
+
+  test("confirmation applies the existing product cap, even to retained mounts", async () => {
+    const { db, internalId, persisted, confirm } = await confirmationWorld();
+    db.raw.run("UPDATE review_bots SET multiplier = 10000 WHERE id IN ('ready-one', 'ready-two')");
+    db.raw.prepare("DELETE FROM app_install_bots WHERE github_app_id = ?").run(internalId);
+    for (const [index, id] of ["ready-one", "ready-two"].entries()) {
+      db.raw.prepare("INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?, 'default', ?, ?)")
+        .run(internalId, index + 1, id);
+    }
+    const before = persisted();
+    const response = await confirm();
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ key: "apps.installation.chainTooLarge" });
+    expect(persisted()).toEqual(before);
+  });
+
+  test.each(["chain", "readiness"])("a committed save with failed %s refresh is saved-stale, never a false failure", async (kind) => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    atChainWrite(db, { after: () => db.raw.run(kind === "chain" ? "DROP TABLE usage_events" : "DROP TABLE bot_model_chain_seats") });
+    const response = await confirm();
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toEqual({ saved: true, refresh_needed: true, key: "apps.installation.savedRefreshNeeded",
+      message: expect.any(String) });
+    expect(body).toEqual(parseAppChainSave(body));
+    expect(body).not.toHaveProperty("chain");
+    expect(body).not.toHaveProperty("installation");
+    expect(persisted()).toEqual({ mounts: [{ position: 1, bot_id: "ready-two" }, { position: 2, bot_id: "ready-one" }],
+      marker: { stamp: expect.any(String) } });
+  });
+
+  test.each(["read", "write"])("precommit %s failure is a safe retry response and preserves mounts", async (kind) => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    const before = persisted();
+    if (kind === "read") db.raw.run("DROP TABLE bot_model_chain_seats");
+    else atChainWrite(db, { before: () => { throw new Error("private-diagnostic"); } });
+    const response = await confirm();
+    expect(response.status).toBe(503);
+    const body = await response.json();
+    expect(body).toMatchObject({ key: "apps.installation.saveFailed" });
+    expect(JSON.stringify(body)).not.toMatch(/private-diagnostic|bot_model_chain_seats/);
+    expect(persisted()).toEqual(before);
+  });
+
+  test("ordinary edits retain unavailable mounts, preserve unchanged confirmation, and allow clearing", async () => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    expect((await confirm()).status).toBe(200);
+    const saved = persisted();
+    db.raw.run("UPDATE review_bots SET archived_at = datetime('now') WHERE id = 'ready-one'");
+    const unchanged = await confirm({ botIds: ["ready-two", "ready-one"], confirmInstallation: false });
+    expect(unchanged.status).toBe(200);
+    expect(persisted()).toEqual(saved);
+    expect(await unchanged.json()).toMatchObject({ refresh_needed: false, installation: { state: "pending", confirmed: true } });
+    expect((await confirm({ botIds: ["ready-one", "ready-two"] })).status).toBe(200);
+    expect(persisted().marker).toEqual({ stamp: null });
+    expect((await confirm({ botIds: [] })).status).toBe(200);
+    expect(persisted().mounts).toEqual([]);
+    atChainWrite(db, { after: () => db.raw.run("DROP TABLE usage_events") });
+    const stale = await confirm({ botIds: ["ready-two"] });
+    expect(stale.status).toBe(200);
+    expect(await stale.json()).toMatchObject({ saved: true, refresh_needed: true });
+    expect(persisted().mounts).toEqual([{ position: 1, bot_id: "ready-two" }]);
+  });
+});
+
 describe("PATCH /api/apps/:appId/chain", () => {
   test("the NUMERIC GitHub App id in the URL resolves to the row the store writes", async () => {
     const { db, internalId } = await world();
@@ -142,6 +382,8 @@ describe("PATCH /api/apps/:appId/chain", () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       error: "the chain's combined multiplier is priced above what this workspace can be served",
+      key: "apps.installation.chainTooLarge",
+      message: expect.any(String),
     });
     expect(chainOf()).toEqual([{ position: 1, bot_id: internalId }]);
     db.raw.close();

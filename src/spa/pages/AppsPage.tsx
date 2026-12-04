@@ -2,35 +2,22 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { t } from "../../i18n";
 import {
   Button,
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
+  FlowSection,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
   StatusBadge,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  type StatusTone,
 } from "@design-system";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
-import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { fetchJson, saveDefaultApp } from "../api";
 import { settingsErrorMessage } from "./SettingsPage";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
-import { appInstallHref } from "../components/AppInstallIdentity";
-import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
@@ -40,21 +27,22 @@ import {
   appDisplayName,
   appStatusPill,
   claimModeOf,
-  formatCredits,
   parseApps,
   parseDefaultApp,
   parseUsableBots,
-  reviewEnabled,
   type AppsPayload,
+  type AvailableAppCard,
   type PendingBindRow,
   type ResolvedDefaultAppPayload,
-  type SharedAppCard,
-  type SharedBotRow,
   type UsableBotsPayload,
 } from "./data";
-import { usageCeilingCell } from "./credits";
-import { GitHubMark } from "./LoginPage";
 import { postInstallationBind } from "./SettingsPage";
+import { NoticeRegion, type OpNotice } from "./PageNotice";
+import {
+  AppInstallationFlow,
+  parseInstallIntent,
+  withoutInstallIntent,
+} from "./AppInstallationFlow";
 import { legacyBotsTabRedirect } from "../routes";
 import { requestOwnership } from "../request-ownership";
 import { apiBase } from "../workspace-base";
@@ -95,8 +83,8 @@ export function appCreateBlockFor(
 }
 /**
  * Role-only management eligibility: the plan never blocks it. Creating a
- * Review Bot and browsing/installing a shared App stay open to a Free owner or
- * admin; only creating a GitHub App carries the plan gate.
+ * Review Bot and installing/claiming an App stay open to a Free owner or admin;
+ * only creating a GitHub App carries the plan gate.
  */
 export function canManageWorkspaceFor(boot: SpaBoot, addressedRef: string | null): boolean {
   const block = appCreateBlockFor(boot, addressedRef);
@@ -116,7 +104,6 @@ export async function loadUsableBots(base: string): Promise<UsableBotsPayload> {
   if (parsed === null) throw new Error("unreadable bot list");
   return parsed;
 }
-export type AppsTab = "installed" | "created";
 /**
  * The write's re-resolved `default_app` block — the same shape the read
  * carries, so the selector renders the server's value (fallback included) with
@@ -133,48 +120,36 @@ function readDefaultAppAnswer(body: string): ResolvedDefaultAppPayload | null {
   if (typeof answer !== "object" || answer === null || !("default_app" in answer)) return null;
   return parseDefaultApp(answer.default_app) ?? null;
 }
-const APP_TABS: readonly AppsTab[] = ["installed", "created"];
-const NO_INSTALLED_APPS: ReadonlySet<string> = new Set();
 /**
- * The eligibility set both shared-App choosers filter with: the local ids of
- * the Apps this workspace already installed (an install-state row's `bot_id` is
- * the App's own id).
+ * Where a card's non-installed action goes: this page, carrying the App's
+ * NUMERIC GitHub id as navigation intent. The install panel owns what to do
+ * with it — the query grants no authority.
+ *
+ * The retired list-tab spelling is dropped here, so the href never depends on
+ * the address having been normalised first; every other parameter (an already
+ * present intent included) survives, and this card's id replaces it.
  */
-export function installedAppIdsOf(installed: readonly { bot_id?: string }[]): ReadonlySet<string> {
-  return new Set(installed.map((app) => app.bot_id).filter((id): id is string => id !== undefined));
+export function appsContinueHref(githubAppId: number): string {
+  const params = new URLSearchParams(window.location.search);
+  params.delete("tab");
+  params.set("install", String(githubAppId));
+  return `${window.location.pathname}?${params.toString()}${window.location.hash}`;
 }
 /**
- * F1/D8: an App is INSTALLED when this workspace holds an installation
- * relation to it — a live target, or a bound physical installation. Ownership
- * alone is not membership; an owned-but-uninstalled App is created-only.
+ * The retired Installed/Created tab spellings still reach this address through
+ * bookmarks and Back/Forward. They select nothing now, so the address is
+ * rewritten in place: the tab is dropped, every other parameter and the hash
+ * kept. `null` means nothing to rewrite. `?tab=bots` is NOT this
+ * normalisation's business — it is a whole-surface redirect
+ * (`legacyBotsTabRedirect`).
  */
-export function installedAppsOf(payload: AppsPayload): AppsPayload["apps"] {
-  return payload.apps.filter((app) => app.installed === true);
-}
-/** The tab the URL names; the route's default is 已安装的应用. */
-export function appsTabOf(search: string): AppsTab {
-  const value = new URLSearchParams(search).get("tab");
-  if (value === "installed" || value === "created") return value;
-  return "installed";
-}
-/** F2: the real default is omitted; every other tab is spelled out. */
-export function appsTabQuery(tab: AppsTab, defaultTab: AppsTab): string {
-  return tab === defaultTab ? "" : `?tab=${tab}`;
-}
-function monthSpendCell(
-  locale: SpaBoot["locale"],
-  month: { used_rp: number; owned: boolean; multiplier: number | null } | null,
-  quotaError: boolean,
-  planRp: number | null,
-  rpPerCredit?: number,
-): string {
-  if (month === null) return t(locale, "bots.monthNone");
-  const figure = month.owned
-    ? usageCeilingCell(locale, month, { owned: true, quotaError: false, ceilingRp: null, rpPerCredit })
-    : usageCeilingCell(locale, month, { owned: false, quotaError, ceilingRp: planRp, rpPerCredit });
-  return month.multiplier === null
-    ? `${figure} · ${t(locale, "apps.chain.factorUnavailable")}`
-    : figure;
+export function withoutRetiredListTab(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const value = params.get("tab");
+  if (value !== "installed" && value !== "created") return null;
+  params.delete("tab");
+  const query = params.toString();
+  return `${window.location.pathname}${query === "" ? "" : `?${query}`}${window.location.hash}`;
 }
 /** The list's pending-bind flow, threaded from the stateful page. */
 export type PendingBindFlow = {
@@ -265,24 +240,26 @@ export function DefaultAppSelector({
 export function AppsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const [apps, setApps] = useState<AppsReadState>({ kind: "loading" });
-  const [tab, setTab] = useState<AppsTab>(() => appsTabOf(window.location.search));
+  /**
+   * The panel this address asks for, read from the address itself (the router
+   * tracks the pathname only, and a continuation may be reached by Back or by a
+   * pasted link). The query is navigation intent: it opens the panel, and the
+   * panel's own setup read decides what to say.
+   */
+  const [installIntent, setInstallIntent] = useState<number | null>(() =>
+    parseInstallIntent(window.location.search),
+  );
+  const [installNotice, setInstallNotice] = useState<OpNotice | null>(null);
   const base = apiBase();
   const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
   const createBlock = appCreateBlockFor(boot, addressedRef);
+  const canCreate = createBlock === null;
+  // Installation is role-gated only, on the same predicate the server applies.
+  const canManage = canManageWorkspaceFor(boot, addressedRef);
   // The plan fact comes from the membership this page acts for, through the
   // same predicate the server uses (no new boot field).
   const membership = effectiveMembership(boot, addressedRef);
   const defaultAppPlanFixed = membership !== undefined && isFreeTierPlan(membership.planId);
-  const canCreate = createBlock === null;
-  // Shared-App browsing/installing is role-gated only: a Free manager still
-  // enters the shared catalog, just without the manifest action.
-  const canBrowseShared = canManageWorkspaceFor(boot, addressedRef);
-  const unavailableReason =
-    createBlock === "plan"
-      ? t(locale, "apps.createUnavailable.plan")
-      : createBlock === "workspace"
-        ? t(locale, "apps.createUnavailable.workspace")
-        : t(locale, "apps.createUnavailable.role");
   const appsRequestRef = useRef(0);
   const load = useCallback(async (): Promise<void> => {
     const request = ++appsRequestRef.current;
@@ -396,48 +373,56 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     },
     [base, load, bindOwnership],
   );
-  const defaultTab: AppsTab = "installed";
+  /**
+   * The two retired address spellings both land here: `?tab=bots` is a whole
+   * surface redirect, an Installed/Created tab is just a dropped parameter.
+   * This runs on mount AND on every history entry, because the redirect is a
+   * history-handler contract — no render pass would ever re-run it. The
+   * installation intent rides the same listener: Back, Forward and a pasted
+   * link all re-address the panel without a remount of the page.
+   */
   useEffect(() => {
-    if (apps.kind !== "ok") return;
-    if (legacyBotsTabRedirect(window.location.pathname, window.location.search) !== null) return;
-    const raw = new URLSearchParams(window.location.search).get("tab");
-    if (raw !== null && APP_TABS.includes(raw as AppsTab)) {
-      setTab(raw as AppsTab);
-      return;
-    }
-    setTab(defaultTab);
-    if (raw !== null) {
-      window.history.replaceState(null, "", window.location.pathname);
-    }
-  }, [apps.kind]);
-  useEffect(() => {
-    const onPop = () => {
+    const reconcile = (): void => {
       const legacy = legacyBotsTabRedirect(window.location.pathname, window.location.search);
       if (legacy !== null) {
         window.location.replace(legacy);
         return;
       }
-      setTab(appsTabOf(window.location.search));
+      const normalised = withoutRetiredListTab();
+      if (normalised !== null) window.history.replaceState(null, "", normalised);
+      setInstallIntent(parseInstallIntent(window.location.search));
     };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+    reconcile();
+    window.addEventListener("popstate", reconcile);
+    return () => window.removeEventListener("popstate", reconcile);
   }, []);
-  const legacyBots = legacyBotsTabRedirect(window.location.pathname, window.location.search);
-  useEffect(() => {
-    if (legacyBots !== null) window.location.replace(legacyBots);
-  }, [legacyBots]);
-  if (legacyBots !== null || apps.kind === "loading") {
-    return <PageSkeleton locale={locale} kind="table" />;
-  }
-  function onTabChange(next: string): void {
-    if (!APP_TABS.includes(next as AppsTab)) return;
-    const target = next as AppsTab;
-    window.history.pushState(
-      null,
-      "",
-      `${window.location.pathname}${appsTabQuery(target, defaultTab)}`,
+  /**
+   * Closing the panel drops the intent and nothing else — the reader keeps the
+   * rest of the address, and no confirmation is left behind: the write only
+   * happens on an explicit confirm.
+   */
+  const closeInstallFlow = useCallback((): void => {
+    const next = withoutInstallIntent(
+      window.location.pathname,
+      window.location.search,
+      window.location.hash,
     );
-    setTab(target);
+    if (next !== null) window.history.replaceState(null, "", next);
+    setInstallIntent(null);
+  }, []);
+  const installedInstallFlow = useCallback((): void => {
+    closeInstallFlow();
+    setInstallNotice({ kind: "success", message: t(locale, "apps.installFlow.installed") });
+    // The list's installation facts moved; re-read rather than patch a guess.
+    void load();
+  }, [closeInstallFlow, load, locale]);
+  // A switch re-addresses the page: the previous workspace's completion is not
+  // this workspace's news.
+  useEffect(() => {
+    setInstallNotice(null);
+  }, [base]);
+  if (apps.kind === "loading") {
+    return <PageSkeleton locale={locale} kind="table" />;
   }
   // Fail closed only when no membership resolves at all (a boot with no
   // membership rows): the page cannot name a plan, so it offers no writable
@@ -458,10 +443,11 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       locale={locale}
       apps={apps}
       canCreate={canCreate}
-      canBrowseShared={canBrowseShared}
-      unavailableReason={unavailableReason}
-      tab={tab}
-      onTabChange={onTabChange}
+      canManage={canManage}
+      createBlock={createBlock}
+      // The setup route pre-selects a workspace; the param is optional, so an
+      // unknown workspace omits it instead of inventing an id.
+      claimWorkspaceId={membership?.id ?? null}
       onRetry={() => void load()}
       defaultApp={defaultAppControl}
       pendingBind={{
@@ -469,13 +455,32 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         failed: bindFailed,
         onBind: (row) => void bindPendingInstallation(row),
       }}
+      installationFlow={
+        <>
+          <NoticeRegion notice={installNotice} />
+          {installIntent === null ? null : (
+            <AppInstallationFlow
+              locale={locale}
+              base={base}
+              githubAppId={installIntent}
+              claimWorkspaceId={membership?.id ?? null}
+              onClose={closeInstallFlow}
+              onInstalled={installedInstallFlow}
+            />
+          )}
+        </>
+      }
     />
   );
 }
 /**
- * The loaded face of the Apps page, split out of the stateful page so the
- * rendered markup — the Create action included — is assertable without a DOM
- * runner (the AppDetailShell precedent).
+ * The loaded face of the Apps page: AVAILABLE APPS above, MY CREATED below.
+ * Split out of the stateful page so the rendered markup is assertable without a
+ * DOM runner (the AppDetailShell precedent).
+ *
+ * Creation lives in the lower section only — the header states the page, not an
+ * action — and the Free plan's way out is a stated instruction to the platform
+ * operator, never a checkout control.
  */
 export function AppsView({
   locale,
@@ -483,306 +488,299 @@ export function AppsView({
   payload,
   apps,
   canCreate,
-  canBrowseShared = canCreate,
-  unavailableReason,
-  tab,
-  onTabChange,
+  canManage = canCreate,
+  createBlock = canCreate ? null : "role",
+  claimWorkspaceId = null,
   onRetry,
   pendingBind,
   defaultApp,
+  installationFlow,
 }: {
   locale: SpaBoot["locale"];
   state?: "ok" | "error";
   payload?: AppsPayload | null;
   apps?: AppsReadState;
   canCreate: boolean;
-  /** Role-only: may browse/install shared Apps (defaults to the create gate). */
-  canBrowseShared?: boolean;
-  unavailableReason: string;
-  tab?: AppsTab;
-  onTabChange?: (tab: string) => void;
+  /** Role-only: may install/claim the available Apps (defaults to the create gate). */
+  canManage?: boolean;
+  /** Which fact blocks creation — the copy arm, not a second gate. */
+  createBlock?: "plan" | "role" | "workspace" | null;
+  /** The addressed workspace id, pre-selected on the scoped setup page. */
+  claimWorkspaceId?: string | null;
   onRetry: () => void;
   pendingBind?: PendingBindFlow;
   /** Stateful page only; the write state it owns. */
   defaultApp?: DefaultAppWrite;
+  /** The `?install=` continuation panel, when the address asks for one. */
+  installationFlow?: ReactNode;
 }) {
   const appsState: AppsReadState =
-    apps ?? (state === "error" ? { kind: "error", message: t(locale, "common.loadFailed") } : state === "ok" && payload ? { kind: "ok", payload } : { kind: "error", message: t(locale, "common.loadFailed") });
+    apps ??
+    (state === "error"
+      ? { kind: "error", message: t(locale, "common.loadFailed") }
+      : state === "ok" && payload
+        ? { kind: "ok", payload }
+        : { kind: "error", message: t(locale, "common.loadFailed") });
   const loaded = appsState.kind === "ok" ? appsState.payload : null;
-  const installed = loaded ? installedAppsOf(loaded) : [];
+  const available = loaded?.available_apps ?? [];
   const ownedApps = loaded?.apps.filter((app) => app.owned !== false) ?? [];
-  const hasCreated = ownedApps.length > 0;
-  const activeTab: AppsTab = tab ?? "installed";
-  const installedAppIds: ReadonlySet<string> = installedAppIdsOf(installed);
-  const createAction = (
-    <CreateAppChooser
-      locale={locale}
-      canCreate={canCreate}
-      canBrowseShared={canBrowseShared}
-      reason={unavailableReason}
-      sharedApps={loaded?.shared_apps ?? []}
-      installedAppIds={installedAppIds}
-    />
-  );
-  const metrics: Metric[] = loaded
-    ? [
-        { key: t(locale, "apps.metricApps"), value: loaded.apps.length },
-        {
-          key: t(locale, "apps.metricEnabled"),
-          value: loaded.apps.filter((app) => app.status !== "disabled").length,
-        },
-        {
-          key: t(locale, "apps.metricReviewOff"),
-          value: loaded.apps.filter((app) => !reviewEnabled(app)).length,
-        },
-      ]
-    : [];
+  // The read says which platform App this workspace resolves to; no row and no
+  // platform block is a state to state, never a card to invent.
+  const platformMissing = defaultAppUnavailable(loaded);
+  const creationEntry =
+    canCreate ? (
+      <form
+        method="post"
+        action={`${apiBase()}/manifest/start`}
+        data-slot="create-app-form"
+        className="flex flex-wrap items-center gap-x-3 gap-y-1"
+      >
+        <Button type="submit">{t(locale, "apps.create")}</Button>
+        <span className="text-xs text-muted-foreground">{t(locale, "apps.createFormHint")}</span>
+      </form>
+    ) : createBlock === "plan" ? (
+      <div
+        data-slot="upgrade-notice"
+        className="flex flex-col gap-1 rounded-md border border-border p-3"
+      >
+        <p className="text-sm font-semibold">{t(locale, "apps.createdUpgradeTitle")}</p>
+        <p className="text-sm text-muted-foreground">{t(locale, "apps.createUnavailable.plan")}</p>
+        <p className="text-sm text-muted-foreground">{t(locale, "apps.createdUpgradeBody")}</p>
+      </div>
+    ) : (
+      <p data-slot="create-unavailable" className="text-sm text-muted-foreground">
+        {createBlock === "workspace"
+          ? t(locale, "apps.createUnavailable.workspace")
+          : t(locale, "apps.createUnavailable.role")}
+      </p>
+    );
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader
-        title={t(locale, "apps.heading")}
-        description={t(locale, "apps.headingDescription")}
-        actions={createAction}
-        metrics={<MetricBand metrics={metrics} />}
-      />
+      <PageHeader title={t(locale, "apps.heading")} description={t(locale, "apps.headingDescription")} />
+      {installationFlow}
       {appsState.kind === "error" ? (
         <ErrorState locale={locale} message={appsState.message} onRetry={onRetry} />
       ) : null}
-      {appsState.kind === "ok" && loaded ? (
+      {loaded !== null ? (
         <>
-          {defaultApp !== undefined && loaded.viewer.role !== "member" ? (
-            <DefaultAppSelector
-              locale={locale}
-              apps={loaded.apps}
-              defaultApp={loaded.default_app}
-              write={defaultApp}
-            />
-          ) : null}
-          <Tabs value={activeTab} onValueChange={(next) => onTabChange?.(next)}>
-            <TabsList
-              variant="line"
-              className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
-            >
-              <TabsTrigger value="installed">{t(locale, "apps.tabInstalled")}</TabsTrigger>
-              <TabsTrigger value="created">{t(locale, "apps.tabCreated")}</TabsTrigger>
-            </TabsList>
-            <TabsContent value="installed">
-              <InstalledTab
+          <FlowSection
+            title={t(locale, "apps.availableTitle")}
+            subtitle={t(locale, "apps.availableDescription")}
+          >
+            {defaultApp !== undefined && loaded.viewer.role !== "member" ? (
+              <DefaultAppSelector
                 locale={locale}
-                payload={loaded}
-                installed={installed}
-                quotaError={loaded.quota_error === true}
-                canBrowseShared={canBrowseShared}
-                pendingBind={pendingBind}
+                apps={loaded.apps}
+                defaultApp={loaded.default_app}
+                write={defaultApp}
               />
-            </TabsContent>
-            <TabsContent value="created">
-              {hasCreated ? (
-                <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
-              ) : (
-                <EmptyState
-                  icon={<GitHubMark />}
-                  title={t(locale, "apps.emptyTitle")}
-                  description={canCreate ? t(locale, "apps.emptyDescription") : t(locale, "apps.installed.emptyTitle")}
-                />
-              )}
-            </TabsContent>
-          </Tabs>
+            ) : null}
+            {platformMissing ? (
+              <p data-slot="platform-unavailable" className="text-sm text-muted-foreground">
+                {t(locale, "apps.platformUnavailable")}
+              </p>
+            ) : null}
+            {pendingBind?.failed === true ? (
+              <p role="status" className="text-sm text-(--tone-warn-fg)">
+                {t(locale, "settings.installBindFailed")}
+              </p>
+            ) : null}
+            {available.length === 0 ? (
+              <p data-slot="available-empty" className="text-sm text-muted-foreground">
+                {t(locale, "apps.availableEmpty")}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-3">
+                {available.map((app) => (
+                  <AvailableAppCardView
+                    key={app.id}
+                    locale={locale}
+                    app={app}
+                    canManage={canManage}
+                    claimWorkspaceId={claimWorkspaceId}
+                    pendingBind={pendingBind}
+                  />
+                ))}
+              </ul>
+            )}
+          </FlowSection>
+          <FlowSection
+            title={t(locale, "apps.createdTitle")}
+            subtitle={t(locale, "apps.createdDescription")}
+          >
+            {creationEntry}
+            {ownedApps.length === 0 ? (
+              <p data-slot="created-empty" className="text-sm text-muted-foreground">
+                {t(locale, "apps.createdEmpty")}
+              </p>
+            ) : (
+              <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
+            )}
+          </FlowSection>
         </>
       ) : null}
     </div>
   );
 }
-function InstalledTab({
+/** No platform block, or a block naming no App row: the projected face is absent. */
+function defaultAppUnavailable(loaded: AppsPayload | null): boolean {
+  if (loaded === null) return false;
+  return loaded.default_app === null || loaded.default_app.platform_app === null;
+}
+/**
+ * One available App: the served identity, the one installation fact the server
+ * states, and the action that fact implies. Order is the SERVER's (platform
+ * first); this list never re-sorts or adds a second catalog.
+ */
+function AvailableAppCardView({
   locale,
-  payload,
-  installed,
-  quotaError,
-  canBrowseShared,
+  app,
+  canManage,
+  claimWorkspaceId,
   pendingBind,
 }: {
   locale: SpaBoot["locale"];
-  payload: AppsPayload;
-  installed: AppsPayload["apps"];
-  quotaError: boolean;
-  canBrowseShared: boolean;
+  app: AvailableAppCard;
+  canManage: boolean;
+  claimWorkspaceId: string | null;
   pendingBind?: PendingBindFlow;
 }) {
-  const pending = payload.pending_installations ?? [];
-  if (installed.length === 0 && pending.length === 0) {
-    return (
-      <EmptyState
-        icon={<GitHubMark />}
-        title={t(locale, "apps.installed.emptyTitle")}
-        description={t(locale, "apps.installed.emptyDescription")}
-        action={
-          canBrowseShared ? (
-            <SharedAppsDialog
-              locale={locale}
-              sharedApps={payload.shared_apps ?? []}
-              installedAppIds={NO_INSTALLED_APPS}
-              trigger={<Button variant="secondary">{t(locale, "apps.installed.browseShared")}</Button>}
-            />
-          ) : undefined
-        }
-      />
-    );
-  }
+  const installation = app.installation;
+  const detailHref = `${apiBase()}/apps/${app.github_app_id}?from=installed`;
+  const facts: Record<AvailableAppCard["installation"]["state"], { label: string; tone: StatusTone }> = {
+    not_installed: { label: t(locale, "apps.cardStateNotInstalled"), tone: "neutral" },
+    pending: { label: t(locale, "apps.cardStatePending"), tone: "warn" },
+    installed: { label: t(locale, "apps.cardStateInstalled"), tone: "success" },
+  };
+  const fact = facts[installation.state];
+  // An unsynced App cannot start an install: say which metadata is missing
+  // instead of offering a link GitHub would reject.
+  const installable = app.slug !== null;
+  const continueHref = appsContinueHref(app.github_app_id);
   return (
-    <InstalledTable
-      locale={locale}
-      payload={payload}
-      installed={installed}
-      quotaError={quotaError}
-      pending={pending}
-      pendingBind={pendingBind}
-    />
-  );
-}
-type InstalledRow =
-  | { kind: "app"; app: AppsPayload["apps"][number]; pending: PendingBindRow[] }
-  | { kind: "pending"; appName: string; appGithubAppId: number; pending: PendingBindRow[] };
-function groupPendingByApp(pending: readonly PendingBindRow[]): InstalledRow[] {
-  const groups = new Map<number, InstalledRow & { kind: "pending" }>();
-  for (const row of pending) {
-    const existing = groups.get(row.app_github_app_id);
-    if (existing === undefined) {
-      groups.set(row.app_github_app_id, {
-        kind: "pending",
-        appName: row.app_name,
-        appGithubAppId: row.app_github_app_id,
-        pending: [row],
-      });
-    } else {
-      existing.pending.push(row);
-    }
-  }
-  return [...groups.values()];
-}
-function InstalledTable({
-  locale,
-  payload,
-  installed,
-  quotaError,
-  pending,
-  pendingBind,
-}: {
-  locale: SpaBoot["locale"];
-  payload: AppsPayload;
-  installed: AppsPayload["apps"];
-  quotaError: boolean;
-  pending: PendingBindRow[];
-  pendingBind?: PendingBindFlow;
-}) {
-  const planRp = payload.month_plan_rp ?? null;
-  const hrefOf = (appId: number): string => `${apiBase()}/apps/${appId}?from=installed`;
-  const installedIds = new Set(installed.map((app) => app.github_app_id));
-  const rows: InstalledRow[] = [
-    ...installed.map((app) => ({
-      kind: "app" as const,
-      app,
-      pending: pending.filter((row) => row.app_github_app_id === app.github_app_id),
-    })),
-    ...groupPendingByApp(pending.filter((row) => !installedIds.has(row.app_github_app_id))),
-  ];
-  const dash = <span className="text-muted-foreground">{t(locale, "bots.monthNone")}</span>;
-  const columns: DataTableColumn<InstalledRow>[] = [
-    {
-      header: t(locale, "apps.tableName"),
-      cell: (row) => (
-        <div className="flex flex-col gap-2">
-          {row.kind === "app" ? (
-            <span className="flex items-center gap-3">
-              <AppAvatar
-                src={row.app.github_avatar_url}
-                appId={row.app.github_app_id}
-                className="h-9 w-9 shrink-0 rounded-full border border-(--border-default) object-cover"
-              />
-              <a
-                className="text-sm font-semibold text-foreground no-underline hover:underline"
-                href={hrefOf(row.app.github_app_id)}
-                onClick={(event) => spaClick(hrefOf(row.app.github_app_id), event)}
-              >
-                {appDisplayName(row.app)}
-              </a>
-            </span>
-          ) : (
-            <span className="text-sm font-semibold">{row.appName}</span>
-          )}
-          {row.pending.map((entry) => (
-            <PendingInstallationLine key={entry.installation_id} locale={locale} pending={entry} pendingBind={pendingBind} />
-          ))}
-        </div>
-      ),
-    },
-    {
-      header: t(locale, "apps.tableStatus"),
-      cell: (row) => {
-        if (row.kind === "pending") return dash;
-        const pill = appStatusPill(locale, row.app);
-        return <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>;
-      },
-    },
-    {
-      header: t(locale, "apps.tableCreator"),
-      cell: (row) =>
-        row.kind === "app" ? <span className="text-muted-foreground">{row.app.created_by}</span> : dash,
-    },
-    {
-      header: t(locale, "credits.usedThisMonth"),
-      cell: (row) =>
-        row.kind === "pending" ? (
-          dash
-        ) : (
-          <span className="text-muted-foreground tabular-nums">
-            {monthSpendCell(locale, row.app.month ?? null, quotaError, planRp, payload.rp_per_credit)}
+    <li
+      data-slot="available-app-card"
+      data-app-id={app.id}
+      data-state={installation.state}
+      className="flex flex-col gap-3 rounded-md border border-border p-3"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-col gap-1">
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold">{app.name}</span>
+            {app.is_platform ? (
+              <StatusBadge tone="accent">{t(locale, "apps.cardPlatform")}</StatusBadge>
+            ) : null}
+            <StatusBadge tone={fact.tone}>{fact.label}</StatusBadge>
           </span>
-        ),
-    },
-  ];
-  return (
-    <div className="flex flex-col gap-4">
-      <DataTable
-        columns={columns}
-        rows={rows}
-        rowKey={(row) => (row.kind === "app" ? `app-${row.app.github_app_id}` : `pending-${row.appGithubAppId}`)}
-        rowProps={(row) =>
-          row.kind === "app"
-            ? {
-                className: "cursor-pointer",
-                onClick: (event) => spaClick(hrefOf(row.app.github_app_id), event),
-              }
-            : {}
-        }
-      />
-      {pendingBind?.failed ? (
-        <p role="status" className="text-sm text-(--tone-warn-fg)">
-          {t(locale, "settings.installBindFailed")}
-        </p>
+          {app.description !== null ? (
+            <span className="text-sm text-muted-foreground">{app.description}</span>
+          ) : null}
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
+            <span>{t(locale, "apps.appId", { id: app.github_app_id })}</span>
+            {app.owner_workspace_name !== null ? (
+              <span>{t(locale, "apps.cardOwner", { workspace: app.owner_workspace_name })}</span>
+            ) : null}
+          </span>
+          {installation.state === "pending" && installation.next_step === "claim" ? (
+            <span className="text-xs text-muted-foreground">{t(locale, "apps.cardNextClaim")}</span>
+          ) : null}
+          {installation.state === "pending" && installation.next_step === "bots" ? (
+            <span className="text-xs text-muted-foreground">{t(locale, "apps.cardNextBots")}</span>
+          ) : null}
+        </div>
+        <span className="flex flex-wrap items-center gap-2">
+          {installation.state === "installed" ? (
+            <Button asChild variant="secondary" size="sm">
+              <a
+                data-slot="app-card-open"
+                href={detailHref}
+                onClick={(event) => spaClick(detailHref, event)}
+              >
+                {t(locale, "apps.cardOpen")}
+              </a>
+            </Button>
+          ) : !canManage ? (
+            <span className="text-xs text-muted-foreground">{t(locale, "apps.cardManager")}</span>
+          ) : installable ? (
+            <Button asChild variant="secondary" size="sm">
+              <a
+                data-slot="app-card-continue"
+                href={continueHref}
+                onClick={(event) => spaClick(continueHref, event)}
+              >
+                {installation.state === "not_installed"
+                  ? t(locale, "apps.cardInstall")
+                  : t(locale, "apps.cardContinue")}
+              </a>
+            </Button>
+          ) : (
+            <span className="max-w-sm text-xs text-muted-foreground">
+              {t(locale, "apps.cardMetadata")}
+            </span>
+          )}
+        </span>
+      </div>
+      {app.pending_installations.length > 0 ? (
+        <ul
+          data-slot="pending-candidates"
+          className="flex flex-col gap-2 border-t border-border pt-3"
+        >
+          {app.pending_installations.map((row) => (
+            <PendingCandidateLine
+              key={row.installation_id}
+              locale={locale}
+              row={row}
+              canManage={canManage}
+              claimWorkspaceId={claimWorkspaceId}
+              pendingBind={pendingBind}
+            />
+          ))}
+        </ul>
       ) : null}
-    </div>
+    </li>
   );
 }
-function PendingInstallationLine({
+/**
+ * One unbound installation of this App. The server states `can_bind` (the same
+ * manager fact the bind route checks first), so the action appears only then.
+ * The claim path follows the row's `claim_mode`, which is the SAME fact the
+ * server branches on — whether the App holds a client secret: its
+ * installation-wide bind refuses that App and answers with this setup URL. The
+ * setup page serves both faces, so it honours either mode. Ownership is not the
+ * discriminator: a manifest-created App always stores a secret, so an owned
+ * candidate is a repo claim too.
+ */
+function PendingCandidateLine({
   locale,
-  pending,
+  row,
+  canManage,
+  claimWorkspaceId,
   pendingBind,
 }: {
   locale: SpaBoot["locale"];
-  pending: PendingBindRow;
+  row: PendingBindRow;
+  canManage: boolean;
+  claimWorkspaceId: string | null;
   pendingBind?: PendingBindFlow;
 }) {
+  const repoClaim = claimModeOf(row) === "repo";
+  const setupParams = new URLSearchParams({ installation_id: String(row.installation_id) });
+  // `workspace` only pre-selects one of the claimable workspaces; an unknown
+  // id is omitted rather than guessed.
+  if (claimWorkspaceId !== null) setupParams.set("workspace", claimWorkspaceId);
+  const setupHref = `/setup/${encodeURIComponent(row.app_id)}?${setupParams.toString()}`;
   return (
-    <span
-      data-slot="pending-installation"
+    <li
+      data-slot="pending-candidate"
       className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
     >
       <span>
-        {pending.account_login ??
-          t(locale, "settings.installPendingUnknownAccount", { id: pending.installation_id })}
+        {row.account_login ??
+          t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
       </span>
       <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
-      {claimModeOf(pending) === "repo" ? (
+      {repoClaim ? (
         <>
           <span>{t(locale, "settings.claimRepoEligibility")}</span>
           <span>{t(locale, "settings.claimRepoNote")}</span>
@@ -795,188 +793,26 @@ function PendingInstallationLine({
       )}
       <span>{t(locale, "settings.claimIrreversible")}</span>
       <span>{t(locale, "apps.installReturnHint")}</span>
-      {pending.can_bind ? (
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          disabled={pendingBind?.binding === true}
-          onClick={(event) => {
-            event.stopPropagation();
-            pendingBind?.onBind(pending);
-          }}
-        >
-          {t(locale, "settings.claimAction")}
-        </Button>
-      ) : null}
-    </span>
-  );
-}
-/**
- * The ONE eligibility rule both shared-App entrypoints apply: an App this
- * workspace already installed is never offered for install again — no card, no
- * install action, no bind-after-install hint.
- */
-export function choosableSharedApps(
-  sharedApps: readonly SharedAppCard[],
-  installedAppIds: ReadonlySet<string>,
-): SharedAppCard[] {
-  return sharedApps.filter((app) => !installedAppIds.has(app.id));
-}
-/**
- * F9: the ONE shared-App card list (D22) — the App's own name, description,
- * owner and capability summary plus a GitHub Install action that opens in a
- * new tab, so the dialog stays open and the reader can come back and bind. Its
- * cards are **GitHub Apps** with `scope = 'shared'`; it never selects by bot id,
- * so a shared App without a bot still appears and a private App with a same-id
- * bot does not.
- */
-export function SharedAppCardList({
-  locale,
-  apps,
-  emptyCopy,
-}: {
-  locale: SpaBoot["locale"];
-  apps: readonly SharedAppCard[];
-  emptyCopy: string;
-}) {
-  if (apps.length === 0) return <p className="text-sm text-muted-foreground">{emptyCopy}</p>;
-  return (
-    <ul className="flex flex-col gap-3" data-slot="shared-apps">
-      {apps.map((app) => {
-        const installHref = appInstallHref(app.github_slug);
-        return (
-          <li key={app.id} className="flex flex-col gap-1 rounded-md border border-border p-3">
-            <span className="text-sm font-semibold">{app.name}</span>
-            {app.github_description ? (
-              <span className="text-sm text-muted-foreground">{app.github_description}</span>
-            ) : null}
-            {app.owner_workspace_name ? (
-              <span className="text-xs text-muted-foreground">
-                {t(locale, "apps.cardOwner", { workspace: app.owner_workspace_name })}
-              </span>
-            ) : null}
-            {app.capability ? (
-              <span className="text-xs text-muted-foreground">{app.capability}</span>
-            ) : null}
-            <span className="flex flex-wrap items-center gap-2 pt-1">
-              {installHref === null ? (
-                <span className="text-xs text-muted-foreground">{t(locale, "settings.installNoSlug")}</span>
-              ) : (
-                <Button asChild variant="secondary" size="sm">
-                  <a href={installHref} target="_blank" rel="noreferrer noopener">
-                    {t(locale, "apps.cardInstall")}
-                  </a>
-                </Button>
-              )}
-              <span className="text-xs text-muted-foreground">{t(locale, "apps.installReturnHint")}</span>
-            </span>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-/**
- * F9: the installed empty state's browse-shared chooser. Same card list and
- * same eligibility rule as the header's create dialog; this branch renders only
- * where nothing is installed, so the rule excludes nothing here.
- */
-export function SharedAppsDialog({
-  locale,
-  sharedApps,
-  installedAppIds,
-  trigger,
-}: {
-  locale: SpaBoot["locale"];
-  sharedApps: SharedAppCard[];
-  installedAppIds: ReadonlySet<string>;
-  trigger: ReactNode;
-}) {
-  return (
-    <Dialog>
-      <DialogTrigger asChild>{trigger}</DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{t(locale, "apps.sharedApps.title")}</DialogTitle>
-          <DialogDescription>{t(locale, "apps.sharedApps.copy")}</DialogDescription>
-        </DialogHeader>
-        <SharedAppCardList
-          locale={locale}
-          apps={choosableSharedApps(sharedApps, installedAppIds)}
-          emptyCopy={t(locale, "apps.sharedApps.empty")}
-        />
-        <DialogFooter>
-          <DialogClose asChild>
-            <Button variant="outline">{t(locale, "common.cancel")}</Button>
-          </DialogClose>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-function CreateAppChooser({
-  locale,
-  canCreate,
-  canBrowseShared,
-  reason,
-  sharedApps,
-  installedAppIds,
-}: {
-  locale: SpaBoot["locale"];
-  canCreate: boolean;
-  canBrowseShared: boolean;
-  reason: string;
-  sharedApps: SharedAppCard[];
-  installedAppIds: ReadonlySet<string>;
-}) {
-  // The plan gates only the manifest action; the same dialog is the Free
-  // manager's way into the shared catalog, so it stays open for browsing.
-  return (
-    <div className="flex flex-wrap items-center gap-2" data-slot="create-app-chooser">
-      <Dialog>
-        <DialogTrigger asChild>
-          <Button disabled={!canCreate && !canBrowseShared}>
-            {canCreate || !canBrowseShared
-              ? t(locale, "apps.create")
-              : t(locale, "apps.installed.browseShared")}
+      {row.can_bind && canManage ? (
+        repoClaim ? (
+          <Button asChild variant="secondary" size="sm">
+            <a data-slot="claim-setup" href={setupHref} onClick={(event) => spaClick(setupHref, event)}>
+              {t(locale, "settings.claimAction")}
+            </a>
           </Button>
-        </DialogTrigger>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              {t(locale, canCreate ? "apps.createDialog.githubTitle" : "apps.sharedApps.title")}
-            </DialogTitle>
-            <DialogDescription>
-              {t(locale, canCreate ? "apps.createDialog.description" : "apps.sharedApps.copy")}
-            </DialogDescription>
-          </DialogHeader>
-          {canCreate ? (
-            <form method="post" action={`${apiBase()}/manifest/start`}>
-              <Button type="submit">{t(locale, "apps.createDialog.selfHostedSubmit")}</Button>
-            </form>
-          ) : (
-            <p className="text-sm text-muted-foreground">{reason}</p>
-          )}
-          <div className="flex flex-col gap-3 border-t border-border pt-3">
-            {canCreate ? (
-              <h3 className="text-sm font-semibold">{t(locale, "apps.createDialog.shared")}</h3>
-            ) : null}
-            <SharedAppCardList
-              locale={locale}
-              apps={choosableSharedApps(sharedApps, installedAppIds)}
-              emptyCopy={t(locale, "apps.createDialog.noSharedBots")}
-            />
-          </div>
-          <DialogFooter>
-            <DialogClose asChild>
-              <Button variant="outline">{t(locale, "common.cancel")}</Button>
-            </DialogClose>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      {canCreate ? null : <p className="text-sm text-muted-foreground">{reason}</p>}
-    </div>
+        ) : (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={pendingBind?.binding === true}
+            onClick={() => pendingBind?.onBind(row)}
+          >
+            {t(locale, "settings.claimAction")}
+          </Button>
+        )
+      ) : null}
+    </li>
   );
 }
 /**
