@@ -31,7 +31,7 @@ function seed(db: TestD1, sql: string, ...params: Array<string | number | null>)
   db.raw.prepare(sql).run(...params);
 }
 
-function seedWorkspace(db: TestD1, id: string, login: string): void {
+function seedWorkspace(db: TestD1, id: string, login: string, role = "owner"): void {
   seed(
     db,
     "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, ?, NULL)",
@@ -50,9 +50,10 @@ function seedWorkspace(db: TestD1, id: string, login: string): void {
   );
   seed(
     db,
-    "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)",
+    "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
     id,
     userId,
+    role,
     "2026-10-01T00:00:00.000Z",
   );
 }
@@ -68,7 +69,7 @@ async function seedUsage(
   db: TestD1,
   targetId: string,
   workspaceId: string,
-  bucket: TokenUsageRow,
+  bucket: TokenUsageRow | TokenUsageRow[],
   daysAgo: number,
 ): Promise<void> {
   await db.batch(
@@ -80,9 +81,16 @@ async function seedUsage(
       // [lower, now) window: a seed at the exact query instant would be
       // excluded whenever the seed and the read share the millisecond.
       occurredAt: new Date(Date.now() - daysAgo * DAY_MS - 1).toISOString(),
-      buckets: [bucket],
+      buckets: Array.isArray(bucket) ? bucket : [bucket],
     }),
   );
+}
+
+/** Monday-anchored UTC week start of a UTC date — the test's concrete-date pin. */
+function mondayOf(day: string): string {
+  const [y, m, d] = day.split("-").map(Number);
+  const dow = new Date(Date.UTC(y!, m! - 1, d!)).getUTCDay();
+  return new Date(Date.UTC(y!, m! - 1, d! - ((dow + 6) % 7))).toISOString().slice(0, 10);
 }
 
 async function get(db: TestD1, path: string, login: string): Promise<Response> {
@@ -193,5 +201,183 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/token-usage", () => {
     const res = await get(db, "ws-two/api/targets/t-widgets/token-usage?window=soon", "dana");
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "window must be a non-negative integer number of days" });
+  });
+});
+
+describe("token-usage trend (additive fields)", () => {
+  test("attempts count distinct attempts, and the day trend zero-fills the shared grid", async () => {
+    const { db, widgets } = fixture();
+    // One attempt with two provider rows, then a retry — attempts must be 2,
+    // not 3 (the row count).
+    await seedUsage(
+      db,
+      widgets,
+      "ws-two",
+      [
+        { ...ARK, input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.5 },
+        { ...OPENAI, input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.125 },
+      ],
+      1,
+    );
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 50, output: 20, cacheRead: 0, cacheWrite: 0, total: 70, requests: 2, costUsd: 0.25 }, 2);
+
+    const res = await get(db, "ws-two/api/targets/t-widgets/token-usage?window=30", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      attempts: number;
+      total: Record<string, number>;
+      trend: { granularity: string; buckets: Array<Record<string, number | string>> };
+    };
+    expect(body.attempts).toBe(2);
+    expect(body.trend.granularity).toBe("day");
+    expect(body.trend.buckets).toHaveLength(31);
+
+    const yesterday = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+    const today = new Date(Date.now()).toISOString().slice(0, 10);
+    expect(body.trend.buckets.find((bucket) => bucket.bucket_start === yesterday)).toEqual({
+      bucket_start: yesterday,
+      requests: 4,
+      input: 107,
+      cache_read: 10,
+      cache_write: 5,
+      output: 43,
+      total: 165,
+      cost_usd: 0.625,
+      attempts: 1,
+    });
+    expect(body.trend.buckets.find((bucket) => bucket.bucket_start === today)).toEqual({
+      bucket_start: today,
+      requests: 0,
+      input: 0,
+      cache_read: 0,
+      cache_write: 0,
+      output: 0,
+      total: 0,
+      cost_usd: 0,
+      attempts: 0,
+    });
+
+    // The window aggregate and the trend describe the same rows.
+    expect(body.trend.buckets.reduce((sum, bucket) => sum + (bucket.total as number), 0)).toBe(body.total.total!);
+    expect(body.trend.buckets.reduce((sum, bucket) => sum + (bucket.attempts as number), 0)).toBe(2);
+  });
+
+  test("90 days buckets by the shared Monday-anchored week grid", async () => {
+    const { db, widgets } = fixture();
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 100, output: 55, cacheRead: 0, cacheWrite: 0, total: 155, requests: 3, costUsd: 0.5 }, 1);
+
+    const res = await get(db, "ws-two/api/targets/t-widgets/token-usage?window=90", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      trend: { granularity: string; buckets: Array<Record<string, number | string>> };
+    };
+    expect(body.trend.granularity).toBe("week");
+    const buckets = body.trend.buckets;
+    // Every bucket start is a Monday, ascending, and the grid begins at the
+    // Monday of the first window date.
+    expect(buckets[0]!.bucket_start).toBe(mondayOf(new Date(Date.now() - 90 * DAY_MS).toISOString().slice(0, 10)));
+    for (const bucket of buckets) {
+      expect(new Date(`${bucket.bucket_start}T00:00:00Z`).getUTCDay()).toBe(1);
+    }
+    // The observed week carries the rows; early weeks are zero-filled.
+    expect(buckets.find((bucket) => bucket.bucket_start === mondayOf(new Date(Date.now() - DAY_MS).toISOString().slice(0, 10)))).toMatchObject({
+      total: 155,
+      requests: 3,
+      attempts: 1,
+    });
+    expect(buckets.some((bucket) => bucket.total === 0)).toBe(true);
+    expect(buckets.reduce((sum, bucket) => sum + (bucket.total as number), 0)).toBe(155);
+    expect(buckets.reduce((sum, bucket) => sum + (bucket.attempts as number), 0)).toBe(1);
+  });
+});
+
+describe("GET /dashboard/<ref>/api/insights/token-usage (workspace scope)", () => {
+  test("reads only the caller's live targets, excluding another workspace and deleted targets", async () => {
+    const { db, widgets, portal } = fixture();
+    seedBot(db, "bot-gone", 9304);
+    seedTarget(db, "bot-gone", { id: "t-gone", workspaceId: "ws-two", repoName: "gone" });
+    seed(db, "UPDATE review_targets SET deleted_at = '2026-12-01T00:00:00.000Z' WHERE id = 't-gone'");
+
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 100, output: 40, cacheRead: 0, cacheWrite: 0, total: 140, requests: 2, costUsd: 0.5 }, 1);
+    await seedUsage(db, portal, "ws-two", { ...OPENAI, input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.25 }, 2);
+    await seedUsage(db, "t-foreign", "ws-foreign", { ...ARK, input: 900, output: 90, cacheRead: 0, cacheWrite: 0, total: 990, requests: 9, costUsd: 9 }, 1);
+    await seedUsage(db, "t-gone", "ws-two", { ...ARK, input: 500, output: 50, cacheRead: 0, cacheWrite: 0, total: 550, requests: 5, costUsd: 5 }, 1);
+
+    const res = await get(db, "ws-two/api/insights/token-usage?window=30", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      attempts: number;
+      buckets: unknown[];
+      total: Record<string, number>;
+      trend: { granularity: string; buckets: Array<Record<string, number | string>> };
+    };
+    expect(body.attempts).toBe(2);
+    expect(body.buckets).toEqual([
+      { provider: "ark", model: "deepseek-v4-flash", requests: 2, input: 100, cache_read: 0, cache_write: 0, output: 40, total: 140, cost_usd: 0.5 },
+      { provider: "openai", model: "gpt-5.2", requests: 1, input: 10, cache_read: 0, cache_write: 0, output: 5, total: 15, cost_usd: 0.25 },
+    ]);
+    expect(body.total).toEqual({
+      requests: 3,
+      input: 110,
+      cache_read: 0,
+      cache_write: 0,
+      output: 45,
+      total: 155,
+      cost_usd: 0.75,
+    });
+    expect(body.trend.granularity).toBe("day");
+    expect(body.trend.buckets).toHaveLength(31);
+    expect(body.trend.buckets.reduce((sum, bucket) => sum + (bucket.total as number), 0)).toBe(155);
+    expect(body.trend.buckets.reduce((sum, bucket) => sum + (bucket.attempts as number), 0)).toBe(2);
+  });
+
+  test("the repo filter narrows both the aggregate and the trend", async () => {
+    const { db, widgets, portal } = fixture();
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 100, output: 55, cacheRead: 0, cacheWrite: 0, total: 155, requests: 3, costUsd: 0.5 }, 1);
+    await seedUsage(db, portal, "ws-two", { ...OPENAI, input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.25 }, 1);
+
+    const res = await get(db, "ws-two/api/insights/token-usage?window=30&repo=acme%2Fwidgets", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      attempts: number;
+      buckets: unknown[];
+      total: Record<string, number>;
+      trend: { buckets: Array<Record<string, number | string>> };
+    };
+    expect(body.attempts).toBe(1);
+    expect(body.buckets).toEqual([
+      { provider: "ark", model: "deepseek-v4-flash", requests: 3, input: 100, cache_read: 0, cache_write: 0, output: 55, total: 155, cost_usd: 0.5 },
+    ]);
+    expect(body.total.total).toBe(155);
+    expect(body.trend.buckets.reduce((sum, bucket) => sum + (bucket.total as number), 0)).toBe(155);
+    expect(body.trend.buckets.reduce((sum, bucket) => sum + (bucket.attempts as number), 0)).toBe(1);
+  });
+
+  test("a workspace with no usage answers zero totals, zero attempts and a zero-filled trend", async () => {
+    const { db } = fixture();
+    const res = await get(db, "ws-two/api/insights/token-usage?window=7", "dana");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      window_days: number;
+      attempts: number;
+      buckets: unknown[];
+      total: Record<string, number>;
+      trend: { granularity: string; buckets: Array<Record<string, number | string>> };
+    };
+    expect(body.window_days).toBe(7);
+    expect(body.buckets).toEqual([]);
+    expect(body.attempts).toBe(0);
+    expect(body.total).toEqual({ requests: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, total: 0, cost_usd: 0 });
+    expect(body.trend.granularity).toBe("day");
+    expect(body.trend.buckets).toHaveLength(8);
+    expect(body.trend.buckets.every((bucket) => bucket.total === 0 && bucket.attempts === 0)).toBe(true);
+  });
+
+  test("a non-manager is refused", async () => {
+    const { db } = fixture();
+    seedWorkspace(db, "ws-member", "gina", "member");
+    const res = await get(db, "ws-member/api/insights/token-usage", "gina");
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "forbidden" });
   });
 });
