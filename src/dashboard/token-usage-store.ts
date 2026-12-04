@@ -64,7 +64,8 @@ const zeroTotals = (): TokenUsageTotals => ({
  * time, so a path-supplied workspace can never widen the read). Workspace
  * reads bind the caller's workspace through the live-target join, so a
  * deleted target's spend leaves the aggregate. A repo filter joins
- * `review_targets` and binds owner/name on the same scope.
+ * `review_targets` and matches the LIVE target's current owner/name (NOCASE),
+ * the same identity the Insights repo selector offers.
  */
 function tokenScope(scope: InsightsScope, repo?: { owner: string; repo: string }) {
   const joins: string[] = [];
@@ -80,7 +81,7 @@ function tokenScope(scope: InsightsScope, repo?: { owner: string; repo: string }
   }
   if (repo !== undefined) {
     if (scope.kind !== "workspace") joins.push("JOIN review_targets t ON t.id = u.target_id");
-    where.push("t.repo_owner = ?", "t.repo_name = ?");
+    where.push("t.repo_owner = ? COLLATE NOCASE", "t.repo_name = ? COLLATE NOCASE");
     binds.push(repo.owner, repo.repo);
   }
   return { joins: joins.join(" "), where: where.join(" AND "), binds };
@@ -107,8 +108,11 @@ const TOTAL_COLUMNS = `u.provider AS provider,
  * list, a zero total, zero attempts and an all-zero trend grid.
  *
  * `attempts` counts DISTINCT attempts, not usage rows: one attempt writes one
- * row per (provider, model), and a retry is a new attempt. Buckets and total
- * keep their original shape; the trend is additive.
+ * row per (provider, model), and a retry is a new attempt. The total is the
+ * sum of the trend's per-bucket counts — every row of an attempt shares one
+ * `occurred_at` and the writer replaces those rows atomically, so each attempt
+ * lands in exactly one bucket and no second count query is needed. Buckets and
+ * total keep their original shape; the trend is additive.
  */
 export async function readTokenUsage(
   db: TokenUsageD1,
@@ -131,7 +135,7 @@ export async function readTokenUsage(
     new Date(nowMs).toISOString(),
   ];
 
-  const [aggregate, attemptsRow, trendRows] = await Promise.all([
+  const [aggregate, trendRows] = await Promise.all([
     db
       .prepare(
         `SELECT ${TOTAL_COLUMNS}
@@ -142,14 +146,6 @@ export async function readTokenUsage(
       )
       .bind(...windowBinds)
       .all<TokenUsageBucketRow>(),
-    db
-      .prepare(
-        `SELECT COUNT(DISTINCT u.attempt_id) AS attempts
-         FROM review_token_usage u ${joins}
-         WHERE ${windowWhere}`,
-      )
-      .bind(...windowBinds)
-      .all<{ attempts: number }>(),
     db
       .prepare(
         `SELECT
@@ -200,7 +196,7 @@ export async function readTokenUsage(
     window_days: days,
     buckets: aggregate.results,
     total,
-    attempts: attemptsRow.results[0]?.attempts ?? 0,
+    attempts: trendRows.results.reduce((sum, point) => sum + point.attempts, 0),
     trend: { granularity, buckets: starts.map((bucket_start) => trendBuckets.get(bucket_start)!) },
   };
 }

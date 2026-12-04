@@ -118,7 +118,7 @@ async function insightsWorld(): Promise<{
   insertFinding.run("f-a2", "r-a", "nit", null, "Trailing space", "fp-y");
   insertReview.run("r-b", "acme", "widgets", 2, daysAgo(15), "approve", appId, appId);
   insertFinding.run("f-b1", "r-b", "must-fix", "logic", "Null deref risk", "fp-x");
-  insertReview.run("r-d", "acme", "portal", 4, daysAgo(10), "approve", appId, appId);
+  insertReview.run("r-d", "acme", "widgets", 4, daysAgo(10), "approve", appId, appId);
   insertReview.run("r-c", "globex", "gadgets", 3, daysAgo(5), "request changes", otherAppId, otherAppId);
   insertFinding.run("f-c1", "r-c", "should-fix", "security", "Injection", "fp-z");
   syncReviewBotColumn(db);
@@ -214,7 +214,7 @@ describe("GET /dashboard/api/targets/:targetId/insights/summary", () => {
     const res = await targetInsightsGet(env, targetId, await apiCookie(SESSION_SECRET_API, "mallory"), "include=repos");
     expect(res.status).toBe(200);
     const body = (await res.json()) as { repos: string[] };
-    expect(body.repos).toEqual(["acme/portal", "acme/widgets"]);
+    expect(body.repos).toEqual(["acme/widgets"]);
   });
 
   test("repo= filter: valid owner/repo echoed AND applied — the other-repo review drops out", async () => {
@@ -228,7 +228,7 @@ describe("GET /dashboard/api/targets/:targetId/insights/summary", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { repo: string; reviews_total: number };
     expect(body.repo).toBe("acme/widgets");
-    expect(body.reviews_total).toBe(2);
+    expect(body.reviews_total).toBe(3);
   });
 
   test("malformed repo= → 400 (parseInsightsParams owner/repo semantics)", async () => {

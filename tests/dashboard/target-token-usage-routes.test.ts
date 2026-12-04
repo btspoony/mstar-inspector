@@ -65,6 +65,8 @@ let attemptCounter = 0;
  * One usage row for `targetId`, written through the same statements the
  * pipeline batches — `occurredAt` is the write-time instant, so a seeded
  * age lands inside/outside the window the same way a live row would.
+ * Date assertions pass one captured `nowMs`, so the seeded rows and the
+ * expected bucket keys share a single clock read and never straddle midnight.
  */
 async function seedUsage(
   db: TestD1,
@@ -72,6 +74,7 @@ async function seedUsage(
   workspaceId: string,
   bucket: TokenUsageRow | TokenUsageRow[],
   daysAgo: number,
+  nowMs = Date.now(),
 ): Promise<void> {
   await db.batch(
     tokenUsageStatements(db, {
@@ -81,7 +84,7 @@ async function seedUsage(
       // -1ms keeps `daysAgo = 0` deterministically inside the half-open
       // [lower, now) window: a seed at the exact query instant would be
       // excluded whenever the seed and the read share the millisecond.
-      occurredAt: new Date(Date.now() - daysAgo * DAY_MS - 1).toISOString(),
+      occurredAt: new Date(nowMs - daysAgo * DAY_MS - 1).toISOString(),
       buckets: Array.isArray(bucket) ? bucket : [bucket],
     }),
   );
@@ -208,6 +211,7 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/token-usage", () => {
 describe("token-usage trend (additive fields)", () => {
   test("attempts count distinct attempts, and the day trend zero-fills the shared grid", async () => {
     const { db, widgets } = fixture();
+    const now = Date.now();
     // One attempt with two provider rows, then a retry — attempts must be 2,
     // not 3 (the row count).
     await seedUsage(
@@ -219,8 +223,9 @@ describe("token-usage trend (additive fields)", () => {
         { ...OPENAI, input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.125 },
       ],
       1,
+      now,
     );
-    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 50, output: 20, cacheRead: 0, cacheWrite: 0, total: 70, requests: 2, costUsd: 0.25 }, 2);
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 50, output: 20, cacheRead: 0, cacheWrite: 0, total: 70, requests: 2, costUsd: 0.25 }, 2, now);
 
     const res = await get(db, "ws-two/api/targets/t-widgets/token-usage?window=30", "dana");
     expect(res.status).toBe(200);
@@ -233,8 +238,8 @@ describe("token-usage trend (additive fields)", () => {
     expect(body.trend.granularity).toBe("day");
     expect(body.trend.buckets).toHaveLength(31);
 
-    const yesterday = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
-    const today = new Date(Date.now()).toISOString().slice(0, 10);
+    const yesterday = new Date(now - DAY_MS - 1).toISOString().slice(0, 10);
+    const today = new Date(now).toISOString().slice(0, 10);
     expect(body.trend.buckets.find((bucket) => bucket.bucket_start === yesterday)).toEqual({
       bucket_start: yesterday,
       requests: 4,
@@ -265,7 +270,8 @@ describe("token-usage trend (additive fields)", () => {
 
   test("90 days buckets by the shared Monday-anchored week grid", async () => {
     const { db, widgets } = fixture();
-    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 100, output: 55, cacheRead: 0, cacheWrite: 0, total: 155, requests: 3, costUsd: 0.5 }, 1);
+    const now = Date.now();
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 100, output: 55, cacheRead: 0, cacheWrite: 0, total: 155, requests: 3, costUsd: 0.5 }, 1, now);
 
     const res = await get(db, "ws-two/api/targets/t-widgets/token-usage?window=90", "dana");
     expect(res.status).toBe(200);
@@ -274,14 +280,14 @@ describe("token-usage trend (additive fields)", () => {
     };
     expect(body.trend.granularity).toBe("week");
     const buckets = body.trend.buckets;
-    // Every bucket start is a Monday, ascending, and the grid begins at the
-    // Monday of the first window date.
-    expect(buckets[0]!.bucket_start).toBe(mondayOf(new Date(Date.now() - 90 * DAY_MS).toISOString().slice(0, 10)));
+    // Every bucket start is a Monday, ascending; the injected-clock test pins
+    // the grid boundaries. Observed keys derive from the fixture instant only.
     for (const bucket of buckets) {
       expect(new Date(`${bucket.bucket_start}T00:00:00Z`).getUTCDay()).toBe(1);
     }
     // The observed week carries the rows; early weeks are zero-filled.
-    expect(buckets.find((bucket) => bucket.bucket_start === mondayOf(new Date(Date.now() - DAY_MS).toISOString().slice(0, 10)))).toMatchObject({
+    const observedWeek = mondayOf(new Date(now - DAY_MS - 1).toISOString().slice(0, 10));
+    expect(buckets.find((bucket) => bucket.bucket_start === observedWeek)).toMatchObject({
       total: 155,
       requests: 3,
       attempts: 1,
@@ -289,6 +295,21 @@ describe("token-usage trend (additive fields)", () => {
     expect(buckets.some((bucket) => bucket.total === 0)).toBe(true);
     expect(buckets.reduce((sum, bucket) => sum + (bucket.total as number), 0)).toBe(155);
     expect(buckets.reduce((sum, bucket) => sum + (bucket.attempts as number), 0)).toBe(1);
+  });
+
+  test("the attempt headline is the trend's sum, with no separate count statement (QC3-03)", async () => {
+    const db = createMigratedTestD1();
+    const statements: string[] = [];
+    const counting = {
+      prepare(query: string) {
+        statements.push(query);
+        return db.prepare(query);
+      },
+    };
+    const payload = await readTokenUsage(counting, { kind: "workspace", workspaceId: "ws-none" }, { windowDays: 30 });
+
+    expect(payload.attempts).toBe(payload.trend.buckets.reduce((sum, bucket) => sum + bucket.attempts, 0));
+    expect(statements.filter((query) => query.includes("attempt_id"))).toHaveLength(1);
   });
 });
 

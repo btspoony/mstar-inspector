@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createInsightsStore } from "../../src/dashboard/insights-store";
+import { readTokenUsage } from "../../src/dashboard/token-usage-store";
 import { dayGrid, weekGrid } from "../../src/dashboard/insights-dates";
+import { tokenUsageStatements } from "../../src/store/token-usage-store";
 import { mondayOf, reviewedAt } from "../helpers/insights-dates";
 import { computeFindingFingerprint } from "../../src/store/fingerprint";
 import { createMigratedTestD1, type TestD1, syncReviewBotColumn } from "../store/helpers";
@@ -36,10 +38,10 @@ type SeedFinding = {
 };
 
 const WORKSPACE = "default";
-const FIXTURE_TARGET = "target-fixture";
-const FIXTURE_SCOPE = { kind: "target", targetId: FIXTURE_TARGET, workspaceId: WORKSPACE } as const;
+/** The fixture's reviews span repos, and a target is one repo: workspace scope. */
+const FIXTURE_SCOPE = { kind: "workspace", workspaceId: WORKSPACE } as const;
 
-function seedTenant(db: TestD1, targetId: string, botId: string): void {
+function seedTenant(db: TestD1, targetId: string, botId: string, owner: string, repo: string): void {
   const now = "2026-01-01T00:00:00.000Z";
   const githubAppId = [...botId].reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) % 1_000_000, 7);
   db.raw
@@ -62,10 +64,11 @@ function seedTenant(db: TestD1, targetId: string, botId: string): void {
     .run(botId, WORKSPACE, botId);
   db.raw
     .prepare(
-      `INSERT OR IGNORE INTO review_targets (id, workspace_id, app_id, name, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'fixture', ?, ?)`,
+      `INSERT OR IGNORE INTO review_targets
+         (id, workspace_id, app_id, name, repo_owner, repo_name, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'fixture', ?, ?)`,
     )
-    .run(targetId, WORKSPACE, botId, botId, now, now);
+    .run(targetId, WORKSPACE, botId, botId, owner, repo, now, now);
 }
 
 function insertReview(
@@ -82,8 +85,10 @@ function insertReview(
     targetId?: string | null;
   },
 ): void {
-  const targetId = opts.targetId === undefined ? FIXTURE_TARGET : opts.targetId;
-  seedTenant(db, targetId ?? "target-legacy", `app-${targetId ?? "legacy"}`);
+  // Production shape: one target per repository, whose live owner/name is the
+  // identity reviews and token usage are grouped under.
+  const targetId = opts.targetId === undefined ? `target-${opts.owner}-${opts.repo}` : opts.targetId;
+  seedTenant(db, targetId ?? "target-legacy", `app-${targetId ?? "legacy"}`, opts.owner, opts.repo);
   db.raw
     .query(
       `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, envelope, app_id, target_id)
@@ -478,6 +483,49 @@ describe("createInsightsStore", () => {
 
     const clamped = await createInsightsStore(db, { ...FIXTURE_SCOPE, windowDays: 200, includeRepos: true });
     expect(clamped.repos).toEqual(["acme/widgets", "other/lib"]);
+  });
+
+  test("a renamed target is offered and filtered under its current name on both cards (QC1-001/QC3-01)", async () => {
+    const db = createMigratedTestD1();
+    insertReview(db, {
+      id: "r-old-name",
+      owner: "acme",
+      repo: "old",
+      pr_number: 1,
+      reviewedAt: reviewedAt(1),
+      verdict: "needs fixes",
+      targetId: "target-renamed",
+      findings: [{ id: "f-old-name", severity: "must-fix", category: "logic", title: "Null deref risk", fingerprint: FP_X }],
+    });
+    // bindRepoIdentity's rename: the names move in place, the id and history do not.
+    db.raw
+      .prepare("UPDATE review_targets SET repo_owner = 'acme', repo_name = 'new' WHERE id = 'target-renamed'")
+      .run();
+    await db.batch(
+      tokenUsageStatements(db, {
+        attemptId: "attempt-renamed",
+        targetId: "target-renamed",
+        workspaceId: WORKSPACE,
+        occurredAt: new Date(Date.now() - 1000).toISOString(),
+        buckets: [
+          { provider: "ark", model: "deepseek-v4-flash", input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, requests: 1, costUsd: 0.25 },
+        ],
+      }),
+    );
+
+    const listed = await createInsightsStore(db, { ...FIXTURE_SCOPE, includeRepos: true });
+    expect(listed.repos).toEqual(["acme/new"]);
+
+    const current = await createInsightsStore(db, { ...FIXTURE_SCOPE, repo: { owner: "acme", repo: "new" } });
+    expect(current.reviewsTotal).toBe(1);
+    expect(current.findingsBySeverity).toEqual([{ severity: "must-fix", count: 1 }]);
+    const currentUsage = await readTokenUsage(db, FIXTURE_SCOPE, { repo: { owner: "acme", repo: "new" } });
+    expect(currentUsage.total.total).toBe(15);
+    expect(currentUsage.attempts).toBe(1);
+
+    const stale = await createInsightsStore(db, { ...FIXTURE_SCOPE, repo: { owner: "acme", repo: "old" } });
+    expect(stale.reviewsTotal).toBe(0);
+    expect((await readTokenUsage(db, FIXTURE_SCOPE, { repo: { owner: "acme", repo: "old" } })).total.total).toBe(0);
   });
 
 
