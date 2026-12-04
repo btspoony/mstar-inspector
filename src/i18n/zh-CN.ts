@@ -507,6 +507,11 @@ export const zhCN: Dictionary = {
       cost: "费用",
       empty: "此窗口内没有记录的 Token 用量。",
       totalSummary: "合计：{tokens} 个 Token · ${cost}",
+      tokensHeading: "Token 数",
+      costHeading: "预估费用（USD）",
+      chartSummary: "窗口合计：{tokens} 个 Token · 预估 ${cost} · {attempts} 次尝试",
+      perAttempt: "平均每次尝试：{tokens} 个 Token · ${cost}",
+      estimateNote: "费用为目录定价估算值，并非账单。",
     },
   },
   apps: {

@@ -4,31 +4,68 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HTMLElement as DomHTMLElement } from "happy-dom";
 import { t } from "../../src/i18n";
-import { TokenUsageSection, TokenUsageTable } from "../../src/spa/pages/AppInsightsTab";
-import { targetTokenUsageUrl, type TargetTokenUsage } from "../../src/spa/pages/data";
+import { TokenUsageCharts, TokenUsageSection, TokenUsageTable } from "../../src/spa/pages/AppInsightsTab";
+import {
+  scopedTokenUsageUrl,
+  type ReadScope,
+  type TokenUsagePayload,
+} from "../../src/spa/pages/data";
 import { installDom } from "./dom";
 
-const USAGE: TargetTokenUsage = {
+const USAGE: TokenUsagePayload = {
   window_days: 30,
   buckets: [
     { provider: "ark", model: "deepseek-v4-flash", requests: 5, input: 150, cache_read: 10, cache_write: 5, output: 60, total: 225, cost_usd: 0.75 },
     { provider: "openai", model: "gpt-5.2", requests: 1, input: 7, cache_read: 0, cache_write: 0, output: 3, total: 10, cost_usd: 0.125 },
   ],
   total: { requests: 6, input: 157, cache_read: 10, cache_write: 5, output: 63, total: 235, cost_usd: 0.875 },
+  attempts: 4,
+  trend: {
+    granularity: "day",
+    buckets: [
+      { bucket_start: "2026-08-17", requests: 4, input: 100, cache_read: 8, cache_write: 4, output: 40, total: 152, cost_usd: 0.5, attempts: 3 },
+      { bucket_start: "2026-08-18", requests: 2, input: 57, cache_read: 2, cache_write: 1, output: 23, total: 83, cost_usd: 0.375, attempts: 1 },
+    ],
+  },
 };
 
-const EMPTY: TargetTokenUsage = {
+const ZERO_COST: TokenUsagePayload = {
+  window_days: 7,
+  buckets: [
+    { provider: "ark", model: "deepseek-v4-flash", requests: 1, input: 10, cache_read: 0, cache_write: 0, output: 5, total: 15, cost_usd: 0 },
+  ],
+  total: { requests: 1, input: 10, cache_read: 0, cache_write: 0, output: 5, total: 15, cost_usd: 0 },
+  attempts: 1,
+  trend: {
+    granularity: "day",
+    buckets: [
+      { bucket_start: "2026-08-17", requests: 1, input: 10, cache_read: 0, cache_write: 0, output: 5, total: 15, cost_usd: 0, attempts: 1 },
+    ],
+  },
+};
+
+const EMPTY: TokenUsagePayload = {
   window_days: 7,
   buckets: [],
   total: { requests: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, total: 0, cost_usd: 0 },
+  attempts: 0,
+  trend: { granularity: "day", buckets: [] },
 };
 
 const json = (body: unknown): Response =>
   new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 
+type SectionProps = { scope: ReadScope; windowDays: string; repo?: string };
+
 async function mount(
+  props: SectionProps,
   respond: (url: string) => Response,
-): Promise<{ container: DomHTMLElement; calls: string[]; close: () => Promise<void> }> {
+): Promise<{
+  container: DomHTMLElement;
+  calls: string[];
+  rerender: (next: SectionProps) => Promise<void>;
+  close: () => Promise<void>;
+}> {
   const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/apps/1");
   const realFetch = globalThis.fetch;
   const calls: string[] = [];
@@ -40,13 +77,24 @@ async function mount(
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
-  await act(async () =>
-    root.render(createElement(TokenUsageSection, { locale: "en", targetId: "t-1", windowDays: "30" })),
-  );
-  await act(async () => {});
+  const render = async (next: SectionProps) => {
+    await act(async () =>
+      root.render(
+        createElement(TokenUsageSection, {
+          locale: "en",
+          scope: next.scope,
+          windowDays: next.windowDays,
+          repo: next.repo ?? "",
+        }),
+      ),
+    );
+    await act(async () => {});
+  };
+  await render(props);
   return {
     container,
     calls,
+    rerender: render,
     close: async () => {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;
@@ -55,20 +103,29 @@ async function mount(
   };
 }
 
-describe("targetTokenUsageUrl", () => {
-  test("rides the page's window verbatim and the target path", () => {
-    expect(targetTokenUsageUrl("/dashboard/ws_two", "t-1", "7")).toBe(
+describe("scopedTokenUsageUrl", () => {
+  test("the target face rides the target path and stays window-only even when a repo is selected", () => {
+    expect(scopedTokenUsageUrl("/dashboard/ws_two", { kind: "target", targetId: "t-1" }, "7", "")).toBe(
       "/dashboard/ws_two/api/targets/t-1/token-usage?window=7",
     );
-    expect(targetTokenUsageUrl("/dashboard", "t 1", "90")).toBe(
+    expect(scopedTokenUsageUrl("/dashboard", { kind: "target", targetId: "t 1" }, "90", "o/r")).toBe(
       "/dashboard/api/targets/t%201/token-usage?window=90",
+    );
+  });
+
+  test("the workspace face carries the repo filter only when one is selected", () => {
+    expect(scopedTokenUsageUrl("/dashboard/ws_two", { kind: "workspace" }, "30", "o/r")).toBe(
+      "/dashboard/ws_two/api/insights/token-usage?window=30&repo=o%2Fr",
+    );
+    expect(scopedTokenUsageUrl("/dashboard", { kind: "workspace" }, "30", "")).toBe(
+      "/dashboard/api/insights/token-usage?window=30",
     );
   });
 });
 
 describe("TokenUsageSection", () => {
-  test("renders one row per (provider, model) from the payload plus the total", async () => {
-    const page = await mount(() => json(USAGE));
+  test("target scope: table rows, charts, and the attempt summary from one read", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
     try {
       const rows = [...page.container.querySelectorAll("tbody tr")];
       expect(rows).toHaveLength(2);
@@ -84,24 +141,107 @@ describe("TokenUsageSection", () => {
     }
   });
 
-  test("renders the empty state when the window has no buckets", async () => {
-    const page = await mount(() => json(EMPTY));
+  test("workspace scope reads the workspace face with the repo filter", async () => {
+    const page = await mount(
+      { scope: { kind: "workspace" }, windowDays: "30", repo: "o/r" },
+      () => json(USAGE),
+    );
+    try {
+      expect(page.calls).toEqual(["/dashboard/ws_two/api/insights/token-usage?window=30&repo=o%2Fr"]);
+      expect(page.container.querySelectorAll("tbody tr")).toHaveLength(2);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("window, repo, and scope changes each refetch through the scoped URL", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+    try {
+      await page.rerender({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" });
+      await page.rerender({ scope: { kind: "workspace" }, windowDays: "7", repo: "o/r" });
+      await page.rerender({ scope: { kind: "workspace" }, windowDays: "7", repo: "o/other" });
+      expect(page.calls).toEqual([
+        "/dashboard/ws_two/api/targets/t-1/token-usage?window=30",
+        "/dashboard/ws_two/api/targets/t-1/token-usage?window=7",
+        "/dashboard/ws_two/api/insights/token-usage?window=7&repo=o%2Fr",
+        "/dashboard/ws_two/api/insights/token-usage?window=7&repo=o%2Fother",
+      ]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("renders the token and cost charts plus the attempt summary and estimate note", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+    try {
+      const charts = [...page.container.querySelectorAll('svg[role="img"]')];
+      expect(charts).toHaveLength(2);
+      const text = page.container.textContent ?? "";
+      for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
+        expect(text).toContain(t("en", `insights.tokenUsage.${key}`));
+      }
+      expect(text).toContain(
+        t("en", "insights.tokenUsage.chartSummary", { tokens: 235, cost: "0.8750", attempts: 4 }),
+      );
+      // 235 tokens / 4 attempts ≈ 59; $0.875 / 4 = $0.2188
+      expect(text).toContain(
+        t("en", "insights.tokenUsage.perAttempt", { tokens: 59, cost: "0.2188" }),
+      );
+      expect(text).toContain(t("en", "insights.tokenUsage.estimateNote"));
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("renders the empty state when the window has no buckets — no charts, honest copy", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" }, () => json(EMPTY));
     try {
       expect(page.container.querySelector("tbody")).toBeNull();
+      expect(page.container.querySelector('svg[role="img"]')).toBeNull();
       expect(page.container.textContent).toContain(t("en", "insights.tokenUsage.empty"));
     } finally {
       await page.close();
     }
   });
 
+  test("a $0 estimate renders as $0.0000, not a hidden or fabricated value", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" }, () => json(ZERO_COST));
+    try {
+      const text = page.container.textContent ?? "";
+      expect(text).toContain(
+        t("en", "insights.tokenUsage.chartSummary", { tokens: 15, cost: "0.0000", attempts: 1 }),
+      );
+    } finally {
+      await page.close();
+    }
+  });
+
   test("a drifted payload is a failed read, not a half-rendered table", async () => {
-    const page = await mount(() => json({ window_days: 30, buckets: "no", total: {} }));
+    const page = await mount(
+      { scope: { kind: "target", targetId: "t-1" }, windowDays: "30" },
+      () => json({ window_days: 30, buckets: "no", total: {} }),
+    );
     try {
       expect(page.container.querySelector("tbody")).toBeNull();
       expect(page.container.textContent).toContain(t("en", "common.loadFailed"));
     } finally {
       await page.close();
     }
+  });
+});
+
+describe("TokenUsageCharts", () => {
+  for (const locale of ["en", "zh_CN"] as const) {
+    test(`${locale} renders translated chart headings and the estimate note`, () => {
+      const html = renderToStaticMarkup(createElement(TokenUsageCharts, { locale, usage: USAGE }));
+      expect(html).toContain(t(locale, "insights.tokenUsage.tokensHeading"));
+      expect(html).toContain(t(locale, "insights.tokenUsage.costHeading"));
+      expect(html).toContain(t(locale, "insights.tokenUsage.estimateNote"));
+    });
+  }
+
+  test("no usage renders nothing — the table owns the empty copy", () => {
+    expect(renderToStaticMarkup(createElement(TokenUsageCharts, { locale: "en", usage: EMPTY }))).toBe("");
   });
 });
 

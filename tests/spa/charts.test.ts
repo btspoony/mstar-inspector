@@ -5,7 +5,7 @@ import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installDom } from "./dom";
 import { CHART_SLOTS, chartClasses, type ChartSlot } from "../../src/spa/components/charts/chartSlots";
-import type { DistributionBucket, StackedSeries } from "../../src/spa/components/charts/StackedBarChart";
+import type { StackedBucket, StackedSeries } from "../../src/spa/components/charts/StackedBarChart";
 import type { TrendPoint } from "../../src/spa/components/charts/TrendChart";
 
 // recharts 3 reads its SSR flag when the module is imported and renders an
@@ -152,11 +152,11 @@ describe("TrendChart render (recharts face)", () => {
 });
 
 describe("StackedBarChart render (stacked face)", () => {
-  const severityBuckets: DistributionBucket[] = [
+  const severityBuckets: StackedBucket[] = [
     {
       bucket_start: "2026-08-17",
       granularity: "day",
-      by_severity: { "must-fix": 7, "should-fix": 5, "may-fix": 4, nit: 3 },
+      values: { "must-fix": 7, "should-fix": 5, "may-fix": 4, nit: 3 },
     },
   ];
   const severitySeries: StackedSeries[] = [
@@ -167,7 +167,7 @@ describe("StackedBarChart render (stacked face)", () => {
   ];
 
   const stackedChart = (
-    buckets: DistributionBucket[],
+    buckets: StackedBucket[],
     series: StackedSeries[],
     overrides: { ariaLabel?: string } = {},
   ) =>
@@ -235,16 +235,16 @@ describe("StackedBarChart render (stacked face)", () => {
   });
 
   test("zero-count buckets stay on the axis (time continuity) without geometry", async () => {
-    const buckets: DistributionBucket[] = [
+    const buckets: StackedBucket[] = [
       {
         bucket_start: "2026-08-17",
         granularity: "day",
-        by_severity: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
+        values: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
       },
       {
         bucket_start: "2026-08-18",
         granularity: "day",
-        by_severity: { "must-fix": 2, "should-fix": 1, "may-fix": 1, nit: 1 },
+        values: { "must-fix": 2, "should-fix": 1, "may-fix": 1, nit: 1 },
       },
     ];
     const html = await stackedChart(buckets, severitySeries);
@@ -254,11 +254,11 @@ describe("StackedBarChart render (stacked face)", () => {
   });
 
   test("day and week buckets share one axis face; the pinned M/D label holds for both", async () => {
-    const weekBuckets: DistributionBucket[] = [
+    const weekBuckets: StackedBucket[] = [
       {
         bucket_start: "2026-08-17",
         granularity: "week",
-        by_severity: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
+        values: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
       },
     ];
     expect(await stackedChart(weekBuckets, severitySeries)).toContain("8/17");
@@ -267,10 +267,10 @@ describe("StackedBarChart render (stacked face)", () => {
 
   test("more than 8 buckets thin to every-other date labels; 8 or fewer keep every label", async () => {
     const days = ["08-10", "08-11", "08-12", "08-13", "08-14", "08-15", "08-16", "08-17", "08-18", "08-19"];
-    const bucket = (bucket_start: string): DistributionBucket => ({
+    const bucket = (bucket_start: string): StackedBucket => ({
       bucket_start,
       granularity: "day",
-      by_severity: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
+      values: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
     });
     const dense = await stackedChart(days.map((day) => bucket(`2026-${day}`)), severitySeries);
     expect(dense).toContain("8/10");
@@ -289,11 +289,11 @@ describe("StackedBarChart render (stacked face)", () => {
       { key: "<img src=x>", label: "<img src=x>", slot: 5 },
       { key: "<script>alert(1)</script>", label: "<script>alert(1)</script>", slot: 1 },
     ];
-    const hostileBuckets: DistributionBucket[] = [
+    const hostileBuckets: StackedBucket[] = [
       {
         bucket_start: "2026-08-17",
         granularity: "day",
-        by_severity: { "<img src=x>": 2, "<script>alert(1)</script>": 5 },
+        values: { "<img src=x>": 2, "<script>alert(1)</script>": 5 },
       },
     ];
     const { container, cleanup: unmount } = await mountDom(
@@ -320,7 +320,7 @@ describe("StackedBarChart render (stacked face)", () => {
         {
           bucket_start: "<script>alert(1)</script>",
           granularity: "day",
-          by_severity: { "must-fix": 2, "should-fix": 0, "may-fix": 0, nit: 0 },
+          values: { "must-fix": 2, "should-fix": 0, "may-fix": 0, nit: 0 },
         },
       ],
       severitySeries,
@@ -343,6 +343,55 @@ describe("StackedBarChart render (stacked face)", () => {
   test("empty buckets or empty series render null — the page owns the readable empty state", async () => {
     expect(await stackedChart([], severitySeries)).toBe("");
     expect(await stackedChart(severityBuckets, [])).toBe("");
+  });
+});
+
+describe("StackedBarChart generic values + value formatting", () => {
+  const tokenSeries: StackedSeries[] = [
+    { key: "input", label: "Input", slot: 1 },
+    { key: "cache_read", label: "Cache read", slot: 2 },
+    { key: "cache_write", label: "Cache write", slot: 5 },
+    { key: "output", label: "Output", slot: 3 },
+  ];
+  const tokenBuckets: StackedBucket[] = [
+    {
+      bucket_start: "2026-08-17",
+      granularity: "day",
+      values: { input: 150, cache_read: 10, cache_write: 5, output: 60 },
+    },
+  ];
+
+  test("arbitrary numeric series keys render in series order with their slot fill faces", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, { buckets: tokenBuckets, series: tokenSeries, ariaLabel: "Tokens" }),
+    );
+    const resolved = new Set(seriesClasses(html).map((classes) => resolveDeclared(classes, "fill")));
+    expect(resolved).toEqual(new Set(tokenSeries.map((series) => `var(--chart-${series.slot})`)));
+    let cursor = -1;
+    for (const label of ["Input", "Cache read", "Cache write", "Output"]) {
+      const at = html.indexOf(`>${label}</span>`, cursor + 1);
+      expect(at, label).toBeGreaterThan(cursor);
+      cursor = at;
+    }
+  });
+
+  test("formatValue formats the value axis with USD decimals", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, {
+        buckets: [{ bucket_start: "2026-08-17", granularity: "day", values: { cost: 0.75 } }],
+        series: [{ key: "cost", label: "Cost", slot: 4 }],
+        ariaLabel: "Estimated cost",
+        formatValue: (value: number) => `$${value.toFixed(2)}`,
+      }),
+    );
+    expect(html).toContain("$0.00");
+  });
+
+  test("without formatValue the axis keeps the plain integer face", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, { buckets: tokenBuckets, series: tokenSeries, ariaLabel: "Tokens" }),
+    );
+    expect(html).not.toContain("$");
   });
 });
 

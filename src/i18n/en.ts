@@ -547,6 +547,11 @@ export const en = {
       cost: "Cost",
       empty: "No token usage recorded in this window.",
       totalSummary: "Total: {tokens} tokens · ${cost}",
+      tokensHeading: "Tokens",
+      costHeading: "Estimated cost (USD)",
+      chartSummary: "Window total: {tokens} tokens · ${cost} estimated · {attempts} attempts",
+      perAttempt: "Per attempt: {tokens} tokens · ${cost}",
+      estimateNote: "Cost is an estimate from catalogue pricing, not an invoice.",
     },
   },
   apps: {
