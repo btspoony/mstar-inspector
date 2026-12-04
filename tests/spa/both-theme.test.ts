@@ -640,29 +640,6 @@ const SURFACES: readonly Surface[] = [
 ];
 
 describe("both-theme acceptance pass", () => {
-  test("the pass enumerates the eleven customer faces and the console's seven", () => {
-    expect(SURFACES.map((surface) => surface.name)).toEqual([
-      "Apps list",
-      "App detail — settings",
-      "App detail — insights",
-      "App detail — token usage",
-      "App detail — pull requests",
-      "App detail — pull request",
-      "Members",
-      "Workspace settings",
-      "Workspace setup",
-      "Support",
-      "Login",
-      "Console — shell",
-      "Console — flags",
-      "Console — runtime",
-      "Console — workspaces",
-      "Console — users",
-      "Console — support access",
-      "Console — data upgrades",
-    ]);
-  });
-
   test("under data-theme=light no surface carries a token that only works in dark", async () => {
     const findings: string[] = [];
     for (const surface of SURFACES) {

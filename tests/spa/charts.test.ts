@@ -15,7 +15,9 @@ const { win, cleanup } = installDom("http://localhost/");
 afterAll(cleanup);
 
 const { TrendChart } = await import("../../src/spa/components/charts/TrendChart");
-const { StackedBarChart } = await import("../../src/spa/components/charts/StackedBarChart");
+const { StackedBarChart, stackedXAxisInterval } = await import(
+  "../../src/spa/components/charts/StackedBarChart"
+);
 
 const CHARTS_CSS = readFileSync(
   join(import.meta.dir, "../../src/spa/components/charts/charts.css"),
@@ -282,6 +284,31 @@ describe("StackedBarChart render (stacked face)", () => {
     expect(full).toContain("8/11");
     expect(full).toContain("8/13");
     expect(full).toContain("8/17");
+  });
+
+  test("a populated 31-point series keeps the first date and thins by measured width (QC3-02)", async () => {
+    const bucket = (day: number): StackedBucket => ({
+      bucket_start: `2026-08-${String(day).padStart(2, "0")}`,
+      granularity: "day",
+      values: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
+    });
+    const days = Array.from({ length: 31 }, (_, i) => bucket(i + 1));
+    const html = await stackedChart(days, severitySeries);
+    // Default measured width: the wide every-other face holds and index 0 stays.
+    expect(html).toContain(">8/1</tspan>");
+    expect(html).toContain(">8/3</tspan>");
+    expect(html).not.toContain(">8/2</tspan>");
+
+    const visible = (interval: number) => Math.ceil(31 / (interval + 1));
+    const narrow = stackedXAxisInterval(31, 320, 64, 8);
+    const wide = stackedXAxisInterval(31, 560, 28, 8);
+    // Narrow measured width: fewer visible labels, each inside its slot.
+    expect(visible(narrow)).toBeLessThan(visible(wide));
+    expect(visible(narrow) * 32).toBeLessThanOrEqual(320 - 64 - 8);
+    // The wide default face keeps the pre-fix cadence exactly.
+    expect(wide).toBe(1);
+    expect(stackedXAxisInterval(10, 560, 28, 8)).toBe(1);
+    expect(stackedXAxisInterval(8, 320, 64, 8)).toBe(0);
   });
 
   test("a hostile series label renders as inert text on every label surface (legend + tooltip name)", async () => {
