@@ -13,7 +13,7 @@ import { PR_REVIEW_NUDGE_CADENCE, PR_REVIEW_TIER_BUDGETS, synthesizeReview, vali
 
 import { RUNNER_MAX_BUDGET_MS, type AgentRuntime, type AgentRuntimeRunInput, type ReviewLevel, type ReviewRunResult } from "../../packages/shared/src/runtime";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../packages/shared/src/budget-exhausted-wire";
-import { servedModel, type SupervisedSeat } from "../../packages/runner/src/runtime-omp";
+import { createSeatProgressReporter, servedModel, type SupervisedSeat } from "../../packages/runner/src/runtime-omp";
 import { anchorRecheckDeadline, RECHECK_OUTPUT_SCHEMA, remainingOuterMs, remainingSoftMinutes, resetRecheckAnchor } from "../../packages/runner/src/recheck";
 import { REPORT_OUTPUT_SCHEMA } from "../../packages/runner/src/report";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
@@ -3577,5 +3577,52 @@ describe("servedModel — the single applied-model rule", () => {
     expect(servedModel(undefined)).toBeUndefined();
     expect(servedModel(null)).toBeUndefined();
     expect(servedModel({})).toBeUndefined();
+  });
+});
+
+describe("seat progress events", () => {
+  test("emits one line per meaningful change with counters and the tool name only", () => {
+    const lines: string[] = [];
+    const report = createSeatProgressReporter("code-seat-1", (line) => lines.push(line));
+    report({ status: "running", requests: 0, toolCount: 0 });
+    report({ status: "running", requests: 0, toolCount: 0 });
+    report({ status: "running", requests: 1, toolCount: 0 });
+    report({ status: "running", requests: 1, toolCount: 2, currentTool: "read" });
+    report({ status: "running", requests: 1, toolCount: 2, currentTool: "read" });
+    report({ status: "completed", requests: 1, toolCount: 2 });
+
+    expect(lines).toHaveLength(4);
+    const events = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(events[0]).toEqual({
+      event: "review_progress",
+      seat: "code-seat-1",
+      status: "running",
+      requests: 0,
+      tool_count: 0,
+    });
+    expect(events[2]).toEqual({
+      event: "review_progress",
+      seat: "code-seat-1",
+      status: "running",
+      requests: 1,
+      tool_count: 2,
+      current_tool: "read",
+    });
+    expect(events[3]).toEqual({
+      event: "review_progress",
+      seat: "code-seat-1",
+      status: "completed",
+      requests: 1,
+      tool_count: 2,
+    });
+    // No prompt, tool arguments, model output or provider text can ride along.
+    expect(Object.keys(events[2]!).sort()).toEqual([
+      "current_tool",
+      "event",
+      "requests",
+      "seat",
+      "status",
+      "tool_count",
+    ]);
   });
 });

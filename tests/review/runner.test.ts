@@ -17,6 +17,7 @@ import { readRecheckStatusCommand } from "../../src/pipeline/gitops";
 import {
   chainAttributionBlock,
   createInMemoryAuthStorage,
+  installFatalHandlers,
   main,
   parseRunnerInput,
   readCredentialStdin,
@@ -1566,5 +1567,39 @@ describe("runner entry — transported credential pool", () => {
     expect(code).toBe(0);
     expect(inFlight?.hadStore).toBe(false);
     expect(agentDirs().filter((dir) => existsSync(join(dir, "agent.db")))).toEqual([]);
+  });
+});
+
+describe("runner entry — fatal evidence", () => {
+  test("a terminal fault emits one structured line and exits 1", () => {
+    const handlers = new Map<string, (reason: unknown) => void>();
+    const lines: string[] = [];
+    const exits: number[] = [];
+    installFatalHandlers(
+      {
+        on: (event, listener) => {
+          handlers.set(event, listener);
+        },
+      },
+      (line) => lines.push(line),
+      (code) => exits.push(code),
+    );
+
+    handlers.get("uncaughtException")!(new Error("boom after token ghp_abcdefghijklmnop"));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toEqual({
+      event: "runner_fatal",
+      kind: "uncaught_exception",
+      message: "Error: boom after token [REDACTED]",
+    });
+    expect(exits).toEqual([1]);
+
+    handlers.get("unhandledRejection")!("plain reason");
+    expect(JSON.parse(lines[1]!)).toEqual({
+      event: "runner_fatal",
+      kind: "unhandled_rejection",
+      message: "plain reason",
+    });
+    expect(exits).toEqual([1, 1]);
   });
 });

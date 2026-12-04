@@ -133,6 +133,7 @@ import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../.
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
 import { type PrContext } from "../../shared/src/report-wire";
 import { TOKEN_USAGE_PATH, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
+import { redactSecretShapes } from "../../shared/src/secret-shapes";
 
 const USAGE =
   `usage: bun run runner.ts --level <${REVIEW_LEVELS.join(", ")}> --input <json-file> ` +
@@ -685,6 +686,47 @@ function clearTokenUsageDoc(path: string): boolean {
 }
 
 /**
+ * The structured evidence one terminal process fault leaves on stderr. The
+ * consumer reads stderr for the last stage; a bare crash otherwise says only
+ * that the runner died. Message only — no stack, never a credential shape.
+ */
+export type RunnerFatalEvent = {
+  event: "runner_fatal";
+  kind: "uncaught_exception" | "unhandled_rejection";
+  message: string;
+};
+
+const FATAL_MESSAGE_MAX_CHARS = 500;
+
+export function runnerFatalEvent(kind: RunnerFatalEvent["kind"], reason: unknown): RunnerFatalEvent {
+  const raw = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
+  return { event: "runner_fatal", kind, message: redactSecretShapes(raw).slice(0, FATAL_MESSAGE_MAX_CHARS) };
+}
+
+type FatalListenerTarget = {
+  on(event: "uncaughtException" | "unhandledRejection", listener: (reason: unknown) => void): unknown;
+};
+
+/**
+ * Terminal-fault evidence. Installed ONLY when this module is the entry
+ * point: an importing test must never take over the host process. The line
+ * goes to stderr (stdout stays the envelope channel) and exits 1 — the
+ * consumer's fail-closed path.
+ */
+export function installFatalHandlers(
+  target: FatalListenerTarget = process,
+  emit: (line: string) => void = (line) => console.error(line),
+  exit: (code: number) => void = (code) => process.exit(code),
+): void {
+  const handle = (kind: RunnerFatalEvent["kind"]) => (reason: unknown): void => {
+    emit(JSON.stringify(runnerFatalEvent(kind, reason)));
+    exit(1);
+  };
+  target.on("uncaughtException", handle("uncaught_exception"));
+  target.on("unhandledRejection", handle("unhandled_rejection"));
+}
+
+/**
  * Run the CLI. Returns the process exit code; prints the mstar.review/v1
  * envelope JSON to stdout and diagnostics to stderr. Exported for
  * deterministic tests, which inject a fake `runtime` AND a fake credential
@@ -929,5 +971,6 @@ export async function main(
 }
 
 if (import.meta.main) {
+  installFatalHandlers();
   process.exitCode = await main(Bun.argv.slice(2));
 }
