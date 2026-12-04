@@ -11,7 +11,8 @@ The shared window-to-bucket contract for `findings_distribution`, `weekly_trend`
 - `windowDays` is integer days, default 30. Values >90 are clamped to 90 by `clampWindow` at the store entry, the only clamp point; downstream queries bind the clamped value.
 - Non-integers and negative values receive route 400; the store does not revalidate.
 - All review aggregations share the window predicate `reviews.reviewed_at >= datetime('now', '-' || ? || ' days')` plus era gate `r.envelope IS NOT NULL`.
-- The token-usage read applies the same clamp to a half-open `[now - windowDays, now)` window over `review_token_usage.occurred_at`, bound as ISO-8601 UTC strings from one supplied clock. Both cuts are UTC; rows at the exact boundary fall consistently on the excluded side.
+- The token-usage read applies the same clamp to a half-open `[now - windowDays, now)` window over `review_token_usage.occurred_at`, bound as ISO-8601 UTC strings from one supplied clock. Both cuts are UTC: the lower bound is inclusive and the upper bound is exclusive, so a row exactly at the lower bound falls inside the window and a row exactly at the upper bound falls outside.
+- The Insights repo selector and `repo=` filter resolve the caller workspace's live `review_targets` identity (`repo_owner`/`repo_name`, `COLLATE NOCASE`), not the historical `reviews.owner/repo` strings. A rename keeps the target id and its history, so the selector offers the current name and both cards stay on one repository.
 
 ### Granularity
 
@@ -44,7 +45,7 @@ The shared window-to-bucket contract for `findings_distribution`, `weekly_trend`
 - Never introduce a second SQL or JavaScript day/week definition: every week-bucketed query builds through `weekBucketSql`, every grid through `dayGrid`/`weekGrid`.
 - All consumers use the one clamped window and Monday-anchored grid.
 - Review counts include zero-finding reviews; findings count actual finding rows.
-- Attempt counts are distinct `attempt_id` values over usage rows; one attempt may carry several provider/model rows, and a retry is a separate attempt.
+- Attempt counts are distinct `attempt_id` values over usage rows; one attempt may carry several provider/model rows, and a retry is a separate attempt. The payload attempt total is the sum of the trend's per-bucket counts — an attempt's rows share one `occurred_at` and are replaced atomically, so each attempt lands in exactly one bucket and no separate count query runs.
 
 ## Where it lives
 
