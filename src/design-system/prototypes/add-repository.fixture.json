@@ -1,0 +1,413 @@
+{
+  "version": 1,
+  "prototype": "src/design-system/prototypes/add-repository.html",
+  "repositoryListCap": 10,
+  "slots": {
+    "required": [
+      "add-repository-body",
+      "add-step-app",
+      "add-app-card",
+      "add-manage-apps",
+      "add-step-repositories",
+      "repo-combobox",
+      "repo-combobox-popover",
+      "repo-combobox-option",
+      "repo-selected-tray",
+      "repo-selected-chip"
+    ],
+    "forbidden": [
+      "add-step-installations"
+    ]
+  },
+  "popoverContract": {
+    "floating": true,
+    "openOnFocus": true,
+    "stayOpenOnSelect": true,
+    "closeOnEscape": true,
+    "closeOnOutsidePointerDown": true,
+    "keyboardNav": [
+      "ArrowDown",
+      "ArrowUp",
+      "Enter",
+      "Escape"
+    ],
+    "maxVisibleRows": 10
+  },
+  "scenarios": {
+    "multi": {
+      "locked": false,
+      "defaultAppId": 170871484,
+      "expectedSelectedAppId": 170871484,
+      "step2Enabled": true,
+      "expectedCardOrder": [170871484, 900102, 900205, 900309],
+      "apps": [
+        {
+          "id": "bot-woods-inspector",
+          "github_app_id": 170871484,
+          "name": "Wood's Inspector",
+          "slug": "woods-inspector",
+          "avatar_url": null,
+          "description": "Workspace owned review app",
+          "owner_workspace_name": "Default",
+          "owned": true,
+          "is_platform": false,
+          "installation": {
+            "state": "installed",
+            "next_step": null,
+            "confirmed": true,
+            "ready_bot_count": 1
+          },
+          "account_logins": ["btspoony"]
+        },
+        {
+          "id": "bot-platform-official",
+          "github_app_id": 900102,
+          "name": "Morning Star Official",
+          "slug": "morning-star-official",
+          "avatar_url": null,
+          "description": "Shared platform review app",
+          "owner_workspace_name": "Official",
+          "owned": false,
+          "is_platform": true,
+          "installation": {
+            "state": "installed",
+            "next_step": null,
+            "confirmed": true,
+            "ready_bot_count": 1
+          },
+          "account_logins": ["acme-org"]
+        },
+        {
+          "id": "bot-security-audit",
+          "github_app_id": 900205,
+          "name": "Security Audit App",
+          "slug": "security-audit-app",
+          "avatar_url": null,
+          "description": "Pending bot binding",
+          "owner_workspace_name": "Default",
+          "owned": true,
+          "is_platform": false,
+          "installation": {
+            "state": "pending",
+            "next_step": "bots",
+            "confirmed": false,
+            "ready_bot_count": 0
+          },
+          "account_logins": [],
+          "expectedInstallRoute": "/apps?install=900205"
+        },
+        {
+          "id": "bot-staging-review",
+          "github_app_id": 900309,
+          "name": "Staging Review Bot",
+          "slug": "staging-review-bot",
+          "avatar_url": null,
+          "description": "Not installed yet",
+          "owner_workspace_name": "Default",
+          "owned": true,
+          "is_platform": false,
+          "installation": {
+            "state": "not_installed",
+            "next_step": "github",
+            "confirmed": false,
+            "ready_bot_count": 0
+          },
+          "account_logins": [],
+          "expectedInstallRoute": "/apps?install=900309"
+        }
+      ],
+      "repositoriesByApp": {
+        "170871484": [
+          { "repo_id": 1, "owner": "btspoony", "name": "urenwu", "added": false, "claimed": false },
+          { "repo_id": 2, "owner": "btspoony", "name": "Guardians", "added": false, "claimed": false },
+          { "repo_id": 3, "owner": "btspoony", "name": "node-oauth", "added": false, "claimed": false },
+          { "repo_id": 4, "owner": "btspoony", "name": "MyRobotlegsBundle", "added": false, "claimed": false },
+          { "repo_id": 5, "owner": "btspoony", "name": "pomelo-scheduler", "added": false, "claimed": false },
+          { "repo_id": 6, "owner": "btspoony", "name": "vue-featherjs-seed", "added": false, "claimed": false },
+          { "repo_id": 7, "owner": "btspoony", "name": "unity_logger", "added": false, "claimed": false },
+          { "repo_id": 8, "owner": "btspoony", "name": "substrate-uniswap-app", "added": false, "claimed": false },
+          { "repo_id": 9, "owner": "btspoony", "name": "substrate", "added": false, "claimed": false },
+          { "repo_id": 10, "owner": "btspoony", "name": "hackathon-2021-summer", "added": false, "claimed": false },
+          { "repo_id": 11, "owner": "btspoony", "name": "mintcraft-ue4-plugin", "added": false, "claimed": false },
+          { "repo_id": 12, "owner": "btspoony", "name": "crypto-dappy-learning-hub", "added": false, "claimed": false },
+          { "repo_id": 13, "owner": "btspoony", "name": "flow-cadut", "added": false, "claimed": false },
+          { "repo_id": 14, "owner": "btspoony", "name": "blocto-auth-discord-bot", "added": false, "claimed": false },
+          { "repo_id": 15, "owner": "btspoony", "name": "nuxt3-flow-dapp-starter", "added": false, "claimed": false },
+          { "repo_id": 16, "owner": "btspoony", "name": "lululand-contracts", "added": false, "claimed": false },
+          { "repo_id": 17, "owner": "btspoony", "name": "lululand-pass-website", "added": false, "claimed": false },
+          { "repo_id": 18, "owner": "btspoony", "name": "flow-quest", "added": false, "claimed": false },
+          { "repo_id": 19, "owner": "btspoony", "name": "hybrid-custody", "added": false, "claimed": false },
+          { "repo_id": 20, "owner": "btspoony", "name": "hybrid-custody-helper", "added": false, "claimed": false },
+          { "repo_id": 21, "owner": "btspoony", "name": "nestjs-oauth2-server", "added": false, "claimed": false },
+          { "repo_id": 22, "owner": "btspoony", "name": "turbine", "added": false, "claimed": false },
+          { "repo_id": 23, "owner": "btspoony", "name": ".github", "added": false, "claimed": false },
+          { "repo_id": 24, "owner": "btspoony", "name": "faucet", "added": false, "claimed": false },
+          { "repo_id": 25, "owner": "btspoony", "name": "multicall", "added": false, "claimed": false },
+          { "repo_id": 26, "owner": "btspoony", "name": "Telegram-Integration-Quickstarts", "added": false, "claimed": false },
+          { "repo_id": 27, "owner": "btspoony", "name": "eliza-plugins-registry", "added": false, "claimed": false },
+          { "repo_id": 28, "owner": "btspoony", "name": "plugin-flow", "added": false, "claimed": false },
+          { "repo_id": 29, "owner": "btspoony", "name": "May-The-Flow-Be-With-You", "added": false, "claimed": false },
+          { "repo_id": 30, "owner": "btspoony", "name": "assets", "added": false, "claimed": false },
+          { "repo_id": 31, "owner": "btspoony", "name": "peggedassets-server", "added": false, "claimed": false },
+          { "repo_id": 32, "owner": "btspoony", "name": "flow-assets", "added": false, "claimed": true },
+          { "repo_id": 33, "owner": "btspoony", "name": "mstar-harness", "added": true, "claimed": false },
+          { "repo_id": 34, "owner": "btspoony", "name": "mstar-inspector", "added": true, "claimed": false },
+          { "repo_id": 35, "owner": "btspoony", "name": "mstar-product-site", "added": true, "claimed": false },
+          { "repo_id": 36, "owner": "btspoony", "name": "mstar-factory", "added": true, "claimed": false }
+        ],
+        "900102": [
+          { "repo_id": 101, "owner": "acme-org", "name": "core-gateway", "added": false, "claimed": false },
+          { "repo_id": 102, "owner": "acme-org", "name": "billing-service", "added": false, "claimed": false },
+          { "repo_id": 103, "owner": "acme-org", "name": "design-tokens", "added": true, "claimed": false },
+          { "repo_id": 104, "owner": "acme-org", "name": "infra-terraform", "added": false, "claimed": false },
+          { "repo_id": 105, "owner": "acme-org", "name": "docs-portal", "added": false, "claimed": false }
+        ]
+      }
+    },
+    "none-installed": {
+      "locked": false,
+      "defaultAppId": null,
+      "expectedSelectedAppId": null,
+      "step2Enabled": false,
+      "expectedBannerKey": "targets.addDialog.noneInstalledHint",
+      "apps": [
+        {
+          "id": "bot-platform-official",
+          "github_app_id": 900102,
+          "name": "Morning Star Official",
+          "slug": "morning-star-official",
+          "avatar_url": null,
+          "description": "Shared platform review app",
+          "owner_workspace_name": "Official",
+          "owned": false,
+          "is_platform": true,
+          "installation": {
+            "state": "not_installed",
+            "next_step": "github",
+            "confirmed": false,
+            "ready_bot_count": 0
+          },
+          "account_logins": [],
+          "expectedInstallRoute": "/apps?install=900102"
+        },
+        {
+          "id": "bot-woods-inspector",
+          "github_app_id": 900205,
+          "name": "Wood's Inspector",
+          "slug": "woods-inspector",
+          "avatar_url": null,
+          "description": "Pending setup",
+          "owner_workspace_name": "Default",
+          "owned": true,
+          "is_platform": false,
+          "installation": {
+            "state": "pending",
+            "next_step": "bots",
+            "confirmed": false,
+            "ready_bot_count": 0
+          },
+          "account_logins": [],
+          "expectedInstallRoute": "/apps?install=900205"
+        }
+      ],
+      "repositoriesByApp": {}
+    },
+    "free-locked": {
+      "locked": true,
+      "variants": {
+        "installed": {
+          "locked": true,
+          "defaultAppId": 900102,
+          "expectedSelectedAppId": 900102,
+          "step2Enabled": true,
+          "expectedBannerKey": "targets.addDialog.platformFixed",
+          "apps": [
+            {
+              "id": "bot-platform-official",
+              "github_app_id": 900102,
+              "name": "Morning Star Official",
+              "slug": "morning-star-official",
+              "avatar_url": null,
+              "description": "Shared platform review app",
+              "owner_workspace_name": "Official",
+              "owned": false,
+              "is_platform": true,
+              "installation": {
+                "state": "installed",
+                "next_step": null,
+                "confirmed": true,
+                "ready_bot_count": 1
+              },
+              "account_logins": ["acme-org"]
+            }
+          ],
+          "repositoriesByApp": {
+            "900102": [
+              { "repo_id": 101, "owner": "acme-org", "name": "core-gateway", "added": false, "claimed": false },
+              { "repo_id": 102, "owner": "acme-org", "name": "billing-service", "added": false, "claimed": false },
+              { "repo_id": 103, "owner": "acme-org", "name": "design-tokens", "added": true, "claimed": false },
+              { "repo_id": 104, "owner": "acme-org", "name": "infra-terraform", "added": false, "claimed": false },
+              { "repo_id": 105, "owner": "acme-org", "name": "docs-portal", "added": false, "claimed": false }
+            ]
+          }
+        },
+        "not_installed": {
+          "locked": true,
+          "defaultAppId": 900102,
+          "expectedSelectedAppId": null,
+          "step2Enabled": false,
+          "expectedBannerKey": "targets.addDialog.platformInstallRequired",
+          "expectedInstallRoute": "/apps?install=900102",
+          "apps": [
+            {
+              "id": "bot-platform-official",
+              "github_app_id": 900102,
+              "name": "Morning Star Official",
+              "slug": "morning-star-official",
+              "avatar_url": null,
+              "description": "Shared platform review app",
+              "owner_workspace_name": "Official",
+              "owned": false,
+              "is_platform": true,
+              "installation": {
+                "state": "not_installed",
+                "next_step": "github",
+                "confirmed": false,
+                "ready_bot_count": 0
+              },
+              "account_logins": [],
+              "expectedInstallRoute": "/apps?install=900102"
+            }
+          ],
+          "repositoriesByApp": {}
+        }
+      }
+    },
+    "empty": {
+      "locked": false,
+      "defaultAppId": null,
+      "expectedSelectedAppId": null,
+      "step2Enabled": false,
+      "expectedEmptyKey": "targets.addDialog.noApps",
+      "expectedAppsRoute": "/apps",
+      "apps": [],
+      "repositoriesByApp": {}
+    }
+  },
+  "interactions": [
+    {
+      "id": "focus-shows-10",
+      "scenario": "multi",
+      "action": "focus",
+      "query": "",
+      "expectedPopoverOpen": true,
+      "expectedVisibleCount": 10,
+      "expectedTotalCount": 36,
+      "truncated": true,
+      "expectedHeaderKey": "targets.addDialog.availableCountTruncated"
+    },
+    {
+      "id": "query-u-truncates-to-10",
+      "scenario": "multi",
+      "action": "type",
+      "query": "u",
+      "expectedPopoverOpen": true,
+      "expectedVisibleCount": 10,
+      "expectedTotalMatches": 30,
+      "truncated": true,
+      "expectedHeaderKey": "targets.addDialog.resultsTruncated"
+    },
+    {
+      "id": "query-ss-shows-5-with-disabled-pills",
+      "scenario": "multi",
+      "action": "type",
+      "query": "ss",
+      "expectedPopoverOpen": true,
+      "expectedVisibleCount": 5,
+      "expectedTotalMatches": 5,
+      "truncated": false,
+      "expectedHeaderKey": "targets.addDialog.resultsCount",
+      "expectedOptions": [
+        { "fullName": "btspoony/lululand-pass-website", "disabled": false, "badgeKey": null },
+        { "fullName": "btspoony/assets", "disabled": false, "badgeKey": null },
+        { "fullName": "btspoony/peggedassets-server", "disabled": false, "badgeKey": null },
+        { "fullName": "btspoony/flow-assets", "disabled": true, "badgeKey": "targets.addDialog.claimedElsewhere" },
+        { "fullName": "btspoony/mstar-harness", "disabled": true, "badgeKey": "targets.addDialog.alreadyAdded" }
+      ]
+    },
+    {
+      "id": "multi-select-chips-and-confirm-count",
+      "scenario": "multi",
+      "action": "select-and-remove",
+      "selectFullNames": [
+        "btspoony/urenwu",
+        "btspoony/Guardians"
+      ],
+      "popoverRemainsOpen": true,
+      "expectedChips": [
+        "btspoony/urenwu",
+        "btspoony/Guardians"
+      ],
+      "expectedConfirmKey": "targets.addDialog.confirmCount",
+      "expectedConfirmCount": 2,
+      "removeFullName": "btspoony/urenwu",
+      "expectedChipsAfterRemove": [
+        "btspoony/Guardians"
+      ],
+      "expectedConfirmCountAfterRemove": 1
+    },
+    {
+      "id": "keyboard-select-and-escape-close",
+      "scenario": "multi",
+      "action": "keyboard",
+      "keysToSelect": ["ArrowDown", "Enter"],
+      "expectedSelectedFullName": "btspoony/urenwu",
+      "expectedPopoverOpenAfterSelect": true,
+      "closeKey": "Escape",
+      "expectedPopoverOpenAfterEscape": false,
+      "expectedChipsAfterEscape": [
+        "btspoony/urenwu"
+      ]
+    },
+    {
+      "id": "pending-and-not-installed-cards-route-to-apps-install",
+      "cases": [
+        {
+          "scenario": "multi",
+          "github_app_id": 900205,
+          "state": "pending",
+          "expectedRouteSuffix": "/apps?install=900205",
+          "closesDialog": true
+        },
+        {
+          "scenario": "multi",
+          "github_app_id": 900309,
+          "state": "not_installed",
+          "expectedRouteSuffix": "/apps?install=900309",
+          "closesDialog": true
+        },
+        {
+          "scenario": "none-installed",
+          "github_app_id": 900102,
+          "state": "not_installed",
+          "expectedRouteSuffix": "/apps?install=900102",
+          "closesDialog": true
+        },
+        {
+          "scenario": "none-installed",
+          "github_app_id": 900205,
+          "state": "pending",
+          "expectedRouteSuffix": "/apps?install=900205",
+          "closesDialog": true
+        },
+        {
+          "scenario": "free-locked.not_installed",
+          "github_app_id": 900102,
+          "state": "not_installed",
+          "expectedRouteSuffix": "/apps?install=900102",
+          "closesDialog": true
+        }
+      ]
+    }
+  ]
+}

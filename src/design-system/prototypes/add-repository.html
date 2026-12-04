@@ -1,0 +1,1623 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="../../spa/styles/tokens.css" />
+<!--
+  Add Repository dialog — 2-step App card + floating 10-item combobox face (proposal).
+
+  Origin: replaces the legacy 3-step Add Repository dialog whose inline 40-row
+  checkbox list stretched off-screen and duplicated the Apps installation view
+  (2026-12-04).
+  Status: proposal. A static reference page — not built, not a shipped component.
+  Companion machine-readable contract: `src/design-system/prototypes/add-repository.fixture.json`.
+
+  Every colour, radius, spacing, elevation and typography rule below reads a
+  declared semantic or component token from `src/spa/styles/tokens.css` via
+  `var(...)`. Dark is the console default (`:root`); light activates via
+  `data-theme="light"` on `<html>`.
+
+  Copy aligns with `targets.addDialog.*` and `apps.*` in `src/i18n/zh-CN.ts`;
+  change one, change both. App names, repository lists and numbers are
+  illustrative fixtures only.
+-->
+<title>添加仓库弹窗原型 — Morning Star Inspector</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--surface-page);
+    color: var(--text-primary);
+    font-family: var(--typo-copy-14-family);
+    font-size: var(--typo-copy-14-size);
+    line-height: var(--typo-copy-14-line);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .hidden { display: none !important; }
+  .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tabular { font-variant-numeric: tabular-nums; }
+
+  .shell {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-page);
+    color: var(--text-primary);
+  }
+
+  /* ---------- Prototype control bar ---------- */
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    padding: var(--spacing-2) var(--spacing-4);
+    background: var(--surface-shell);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .proto-bar-left,
+  .proto-bar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spacing-2);
+  }
+  .proto-title {
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-secondary);
+  }
+  .scenario-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-control);
+    background: var(--surface-inset);
+    border: 1px solid var(--border-subtle);
+  }
+  .scenario-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    padding: var(--spacing-1) var(--spacing-2);
+    border-radius: var(--radius-control);
+    font-family: inherit;
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    cursor: pointer;
+    transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  }
+  .scenario-btn[aria-pressed="true"] {
+    background: var(--surface-card);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-card);
+  }
+
+  /* ---------- Buttons & pills ---------- */
+  .btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-1);
+    height: var(--control-h-md);
+    padding: 0 var(--spacing-4);
+    border-radius: var(--button-radius);
+    border: 1px solid transparent;
+    font-family: var(--typo-button-14-family);
+    font-size: var(--typo-button-14-size);
+    font-weight: var(--typo-button-14-weight);
+    line-height: var(--typo-button-14-line);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+  }
+  .btn-sm {
+    height: var(--control-h-sm);
+    padding: 0 var(--spacing-3);
+    font-size: var(--typo-button-12-size);
+    line-height: var(--typo-button-12-line);
+  }
+  .btn-xs {
+    height: var(--control-h-xs);
+    padding: 0 var(--spacing-2);
+    font-size: var(--typo-button-12-size);
+    line-height: var(--typo-button-12-line);
+  }
+  .btn-primary {
+    background: var(--button-primary-bg);
+    color: var(--button-primary-fg);
+    border-color: var(--button-primary-border);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--button-primary-hover-bg);
+    border-color: var(--button-primary-hover-bg);
+  }
+  .btn-primary:disabled {
+    background: var(--button-disabled-bg);
+    color: var(--button-disabled-fg);
+    border-color: var(--button-disabled-border);
+    cursor: not-allowed;
+  }
+  .btn-secondary {
+    background: var(--button-secondary-bg);
+    color: var(--button-secondary-fg);
+    border-color: var(--button-secondary-border);
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--surface-overlay);
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 var(--spacing-2);
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--tone-neutral-border);
+    background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-fg);
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .pill-accent {
+    background: var(--tone-accent-bg);
+    border-color: var(--tone-accent-border);
+    color: var(--tone-accent-fg);
+  }
+  .pill-success {
+    background: var(--tone-success-bg);
+    border-color: var(--tone-success-border);
+    color: var(--tone-success-fg);
+  }
+  .pill-warn {
+    background: var(--tone-warn-bg);
+    border-color: var(--tone-warn-border);
+    color: var(--tone-warn-fg);
+  }
+
+  /* ---------- Background console canvas ---------- */
+  .canvas {
+    position: relative;
+    flex: 1;
+    display: flex;
+    min-height: 700px;
+  }
+  .sidebar {
+    width: 200px;
+    flex-shrink: 0;
+    padding: var(--spacing-3);
+    background: var(--surface-shell);
+    border-right: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    user-select: none;
+  }
+  @media (max-width: 767.98px) { .sidebar { display: none; } }
+  .sidebar-brand {
+    padding: var(--spacing-2);
+    font-size: var(--typo-label-14-size);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .sidebar-nav {
+    margin-top: var(--spacing-2);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sidebar-item {
+    padding: var(--spacing-2);
+    border-radius: var(--radius-control);
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+  .sidebar-item.active {
+    background: var(--tone-accent-bg);
+    color: var(--tone-accent-fg);
+    font-weight: var(--typo-label-12-weight);
+  }
+
+  .main-bg {
+    flex: 1;
+    max-width: 1024px;
+    margin: 0 auto;
+    padding: var(--spacing-6);
+    width: 100%;
+    user-select: none;
+  }
+  .page-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--spacing-4);
+  }
+  .page-head h1 {
+    margin: 0;
+    font-size: var(--typo-heading-24-size);
+    line-height: var(--typo-heading-24-line);
+    font-weight: var(--typo-heading-24-weight);
+    letter-spacing: var(--typo-heading-24-tracking);
+  }
+  .page-head p {
+    margin: var(--spacing-1) 0 0;
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+  .metric-band {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin-top: var(--spacing-4);
+    padding: var(--spacing-3) 0;
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .metric-cell {
+    text-align: center;
+    padding: 0 var(--spacing-2);
+  }
+  .metric-cell + .metric-cell { border-left: 1px solid var(--border-subtle); }
+  .metric-k { font-size: var(--typo-label-12-size); color: var(--text-faint); }
+  .metric-v {
+    margin-top: 2px;
+    font-size: var(--typo-heading-20-size);
+    font-weight: var(--typo-heading-20-weight);
+    font-variant-numeric: tabular-nums;
+  }
+  .repo-table {
+    margin-top: var(--spacing-4);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-container);
+    background: var(--surface-card);
+    overflow: hidden;
+  }
+  .repo-table-head,
+  .repo-table-row {
+    display: grid;
+    grid-template-columns: 6fr 2fr 2fr 2fr;
+    align-items: center;
+    padding: var(--spacing-3) var(--spacing-4);
+  }
+  .repo-table-head {
+    background: var(--surface-raised);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--text-muted);
+  }
+  .repo-table-row + .repo-table-row { border-top: 1px solid var(--border-subtle); }
+  .repo-table-row .sub { font-size: var(--typo-label-12-size); color: var(--text-muted); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .time-col { text-align: right; font-size: var(--typo-label-12-size); color: var(--text-muted); }
+
+  /* ---------- Modal & fixed-layout dialog ---------- */
+  .modal-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--spacing-4);
+    background: var(--surface-scrim);
+  }
+  .dialog-panel {
+    position: relative;
+    width: 100%;
+    max-width: 512px;
+    padding: var(--spacing-6);
+    border-radius: var(--radius-container);
+    background: var(--surface-page);
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-4);
+  }
+  .dlg-close {
+    position: absolute;
+    top: var(--spacing-4);
+    right: var(--spacing-4);
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-control);
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .dlg-close:hover {
+    background: var(--surface-inset);
+    color: var(--text-primary);
+  }
+  .dlg-header {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-1);
+    padding-right: var(--spacing-6);
+  }
+  .dlg-header h2 {
+    margin: 0;
+    font-size: var(--typo-heading-16-size);
+    line-height: var(--typo-heading-16-line);
+    font-weight: var(--typo-heading-16-weight);
+    color: var(--text-primary);
+  }
+  .dlg-header p {
+    margin: 0;
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+
+  .step-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-2);
+  }
+  .step-section[data-disabled="true"] { opacity: 0.54; }
+  .step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+  }
+  .step-title-group {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+  }
+  .step-badge {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: var(--typo-label-12-size);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    background: var(--tone-accent-bg);
+    color: var(--tone-accent-fg);
+    border: 1px solid var(--tone-accent-border);
+  }
+  .step-section[data-disabled="true"] .step-badge {
+    background: var(--surface-inset);
+    color: var(--text-faint);
+    border-color: var(--border-default);
+  }
+  .step-label {
+    font-size: var(--typo-label-14-size);
+    font-weight: var(--typo-label-14-weight);
+    color: var(--text-primary);
+  }
+  .step-meta {
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .manage-link {
+    appearance: none;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: var(--typo-label-12-size);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-1);
+    cursor: pointer;
+  }
+  .manage-link:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+
+  .step-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-3);
+    border-radius: var(--radius-control);
+    background: var(--surface-inset);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  /* ---------- Step 1: Compact App cards ---------- */
+  .app-cards {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-2);
+    max-height: 212px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .app-card {
+    width: 100%;
+    text-align: left;
+    background: var(--surface-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-control);
+    padding: var(--spacing-2) var(--spacing-3);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+    font-family: inherit;
+    cursor: pointer;
+    transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+  }
+  .app-card:hover {
+    background: var(--surface-inset);
+    border-color: var(--border-strong);
+  }
+  .app-card[data-selected="true"] {
+    background: var(--tone-accent-bg);
+    border-color: var(--tone-accent-border);
+  }
+  .app-card[data-installable="true"] {
+    background: var(--surface-inset);
+    border-style: dashed;
+  }
+  .app-card[data-installable="true"]:hover {
+    border-style: solid;
+    border-color: var(--border-strong);
+    background: var(--surface-overlay);
+  }
+  .app-card-main {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    min-width: 0;
+  }
+  .app-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    font-size: var(--typo-label-12-size);
+    font-weight: 600;
+    border: 1px solid var(--tone-neutral-border);
+    background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-fg);
+  }
+  .app-avatar[data-tone="accent"] {
+    background: var(--tone-accent-bg);
+    border-color: var(--tone-accent-border);
+    color: var(--tone-accent-fg);
+  }
+  .app-avatar[data-tone="warn"] {
+    background: var(--tone-warn-bg);
+    border-color: var(--tone-warn-border);
+    color: var(--tone-warn-fg);
+  }
+  .app-avatar[data-tone="success"] {
+    background: var(--tone-success-bg);
+    border-color: var(--tone-success-border);
+    color: var(--tone-success-fg);
+  }
+  .app-card-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .app-card-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--spacing-1);
+  }
+  .app-card-name {
+    font-size: var(--typo-label-14-size);
+    font-weight: var(--typo-label-14-weight);
+    color: var(--text-primary);
+  }
+  .app-card-meta {
+    margin-top: 2px;
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+  .radio-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: var(--radius-pill);
+    border: 1.5px solid var(--border-strong);
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--on-brand);
+  }
+  .app-card[data-selected="true"] .radio-dot {
+    border-color: var(--tone-accent-solid);
+    background: var(--tone-accent-solid);
+  }
+  .install-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-1);
+    flex-shrink: 0;
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+    color: var(--tone-accent-fg);
+  }
+  .empty-apps-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    padding: var(--spacing-4);
+    border-radius: var(--radius-container);
+    background: var(--surface-inset);
+    border: 1px dashed var(--border-default);
+  }
+  .empty-apps-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .empty-apps-title {
+    font-size: var(--typo-label-14-size);
+    font-weight: var(--typo-label-14-weight);
+    color: var(--text-primary);
+  }
+  .empty-apps-desc {
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+
+  /* ---------- Step 2: Floating repository combobox (max 10 visible) ---------- */
+  .combobox { position: relative; }
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    height: var(--field-height);
+    padding: 0 var(--spacing-3);
+    border-radius: var(--field-radius);
+    background: var(--field-bg);
+    border: 1px solid var(--field-border);
+    transition: border-color var(--duration-fast) var(--ease-out);
+  }
+  .search-box[data-disabled="true"] {
+    background: var(--surface-inset);
+    cursor: not-allowed;
+  }
+  .search-box:focus-within {
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--surface-page), 0 0 0 4px var(--focus-ring);
+  }
+  .search-icon {
+    flex-shrink: 0;
+    color: var(--text-faint);
+  }
+  .search-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--field-fg);
+    font-family: inherit;
+    font-size: var(--typo-copy-14-size);
+  }
+  .search-input::placeholder { color: var(--text-faint); }
+  .search-input:disabled { cursor: not-allowed; }
+  .icon-btn {
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .icon-btn.clear-btn { background: var(--surface-inset); }
+  .icon-btn:disabled { cursor: not-allowed; }
+  .chevron { transition: transform var(--duration-fast) var(--ease-out); }
+  .chevron[data-open="true"] { transform: rotate(180deg); }
+
+  .popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    z-index: 80;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-container);
+    box-shadow: var(--shadow-pop);
+    overflow: hidden;
+  }
+  .popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-3);
+    background: var(--surface-card);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+  .popover-head strong { color: var(--text-primary); }
+  .popover-head-hint { color: var(--text-faint); }
+  .popover-list {
+    padding: var(--spacing-1) 0;
+    max-height: 304px;
+    overflow-y: auto;
+  }
+  .popover-empty {
+    padding: var(--spacing-6) var(--spacing-4);
+    text-align: center;
+    font-size: var(--typo-label-12-size);
+    color: var(--text-muted);
+  }
+  .popover-empty strong { color: var(--text-primary); font-weight: 500; }
+
+  .repo-option {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-2);
+    padding: var(--spacing-2) var(--spacing-3);
+    background: transparent;
+    border: 0;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: var(--typo-copy-14-size);
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--duration-fast) var(--ease-out);
+  }
+  .repo-option:hover:not(:disabled),
+  .repo-option[data-active="true"]:not(:disabled) {
+    background: var(--surface-overlay);
+  }
+  .repo-option:disabled {
+    opacity: 0.56;
+    cursor: not-allowed;
+  }
+  .repo-option-left {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    min-width: 0;
+  }
+  .repo-owner { color: var(--text-muted); }
+  .repo-name { font-weight: 500; }
+  .repo-option mark {
+    background: var(--tone-accent-bg);
+    color: var(--tone-accent-fg);
+    border-radius: 3px;
+    padding: 0 2px;
+  }
+  .checkbox-box {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid var(--border-strong);
+    background: var(--surface-page);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .checkbox-box[data-checked="true"] {
+    background: var(--tone-accent-solid);
+    border-color: var(--tone-accent-solid);
+    color: var(--on-brand);
+  }
+  .checkbox-box[data-locked="true"] {
+    background: var(--surface-inset);
+    border-color: var(--border-default);
+    color: var(--text-muted);
+  }
+
+  /* ---------- Selected chips tray ---------- */
+  .selected-tray {
+    min-height: 34px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spacing-1);
+  }
+  .tray-hint {
+    font-size: var(--typo-label-12-size);
+    color: var(--text-faint);
+  }
+  .selected-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-1);
+    padding: var(--spacing-1) var(--spacing-1) var(--spacing-1) var(--spacing-2);
+    border-radius: var(--radius-control);
+    background: var(--tone-accent-bg);
+    border: 1px solid var(--tone-accent-border);
+    color: var(--tone-accent-fg);
+    font-size: var(--typo-label-12-size);
+    font-weight: var(--typo-label-12-weight);
+  }
+  .chip-remove {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: inherit;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .chip-remove:hover { opacity: 0.72; }
+
+  /* ---------- Dialog footer ---------- */
+  .dlg-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-3);
+    padding-top: var(--spacing-3);
+    border-top: 1px solid var(--border-subtle);
+  }
+  .footer-hint {
+    font-size: var(--typo-label-12-size);
+    color: var(--text-faint);
+  }
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+  }
+
+  /* ---------- Simulated navigation / action toast ---------- */
+  .toast {
+    position: fixed;
+    right: var(--spacing-4);
+    bottom: var(--spacing-4);
+    z-index: 90;
+    max-width: 420px;
+    padding: var(--spacing-2) var(--spacing-3);
+    border-radius: var(--radius-container);
+    background: var(--surface-raised);
+    border: 1px solid var(--tone-accent-border);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-pop);
+    font-size: var(--typo-label-12-size);
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-2);
+  }
+  .toast-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-pill);
+    background: var(--tone-accent-solid);
+    flex-shrink: 0;
+  }
+
+  .scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+  .scroll::-webkit-scrollbar-track { background: transparent; }
+  .scroll::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: var(--radius-pill); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Prototype Control Bar -->
+  <div class="proto-bar">
+    <div class="proto-bar-left">
+      <span class="pill pill-accent">交互原型稿</span>
+      <span class="proto-title">添加仓库弹窗 · 2 步流程 + 弹出搜索框 (≤10 项)</span>
+    </div>
+    <div class="proto-bar-right">
+      <div id="scenario-tabs" class="scenario-tabs" role="group" aria-label="场景切换">
+        <button data-scenario="multi" class="scenario-btn" type="button" aria-pressed="true">多应用（默认）</button>
+        <button data-scenario="none-installed" class="scenario-btn" type="button" aria-pressed="false">均未安装</button>
+        <button data-scenario="free-locked" class="scenario-btn" type="button" aria-pressed="false">Free 套餐</button>
+        <button data-scenario="empty" class="scenario-btn" type="button" aria-pressed="false">无应用</button>
+      </div>
+      <button id="theme-toggle" class="btn btn-secondary btn-sm" type="button">
+        <span id="theme-label">浅色模式</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Simulated Dashboard Canvas -->
+  <div class="canvas">
+    <aside class="sidebar" aria-hidden="true">
+      <div class="sidebar-brand">Morning Star Inspector</div>
+      <div class="sidebar-nav">
+        <div class="sidebar-item active">仓库</div>
+        <div class="sidebar-item">应用</div>
+        <div class="sidebar-item">机器人</div>
+        <div class="sidebar-item">成员</div>
+        <div class="sidebar-item">设置</div>
+      </div>
+    </aside>
+
+    <main class="main-bg">
+      <div class="page-head">
+        <div>
+          <h1>仓库</h1>
+          <p>每一行代表本工作区正在评审的一个仓库。评审配置在各自仓库页里；洞察与拉取请求由整个工作区共享。</p>
+        </div>
+        <button id="reopen-btn" type="button" class="btn btn-primary">添加仓库</button>
+      </div>
+
+      <div class="metric-band">
+        <div class="metric-cell">
+          <div class="metric-k">仓库</div>
+          <div class="metric-v">14</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-k">评审总数</div>
+          <div class="metric-v">2163</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-k">近 7 天评审</div>
+          <div class="metric-v">389</div>
+        </div>
+      </div>
+
+      <div class="repo-table">
+        <div class="repo-table-head">
+          <div>仓库</div>
+          <div class="num">评审数</div>
+          <div class="num">近 7 天</div>
+          <div class="num">最近评审</div>
+        </div>
+        <div class="repo-table-row">
+          <div><div>btspoony/mstar-inspector</div><div class="sub">Wood's Inspector</div></div>
+          <div class="num">900</div>
+          <div class="num">132</div>
+          <div class="time-col">2 小时前</div>
+        </div>
+        <div class="repo-table-row">
+          <div><div>btspoony/mstar-harness</div><div class="sub">Wood's Inspector</div></div>
+          <div class="num">806</div>
+          <div class="num">203</div>
+          <div class="time-col">6 分钟前</div>
+        </div>
+        <div class="repo-table-row">
+          <div><div>btspoony/mstar-factory</div><div class="sub">Wood's Inspector</div></div>
+          <div class="num">45</div>
+          <div class="num">45</div>
+          <div class="time-col">刚刚</div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Modal Backdrop & Fixed-Layout Dialog -->
+    <div id="modal-backdrop" class="modal-backdrop">
+      <div id="dialog-panel" class="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="dlg-title" data-slot="add-repository-body">
+        <button id="dlg-close" type="button" class="dlg-close" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+
+        <div class="dlg-header">
+          <h2 id="dlg-title">添加仓库</h2>
+          <p>选择已安装的应用，再搜索并勾选要审查的仓库。</p>
+        </div>
+
+        <!-- Step 1: Choose Installed App (Compact Cards) -->
+        <section class="step-section" data-slot="add-step-app">
+          <div class="step-head">
+            <div class="step-title-group">
+              <span class="step-badge">1</span>
+              <span class="step-label">选择应用</span>
+            </div>
+            <button id="manage-apps-link" type="button" class="manage-link" data-slot="add-manage-apps">
+              前往应用页管理
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>
+            </button>
+          </div>
+
+          <div id="step1-banner" class="step-banner hidden"></div>
+          <div id="app-cards" class="app-cards scroll"></div>
+        </section>
+
+        <div class="divider"></div>
+
+        <!-- Step 2: Select Repositories (Floating Popover, Cap 10, Fixed Layout) -->
+        <section id="step2-section" class="step-section" data-slot="add-step-repositories" data-disabled="false">
+          <div class="step-head">
+            <div class="step-title-group">
+              <span class="step-badge">2</span>
+              <span class="step-label">选择仓库</span>
+            </div>
+            <span id="selected-counter" class="step-meta"></span>
+          </div>
+
+          <div id="repo-combobox" class="combobox" data-slot="repo-combobox">
+            <div id="search-input-box" class="search-box" data-disabled="false">
+              <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+              <input id="repo-search" type="text" autocomplete="off"
+                role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="repo-dropdown"
+                placeholder="搜索仓库（点击即可展开，或输入所有者/仓库名）…"
+                class="search-input" />
+              <button id="clear-search" type="button" aria-label="清除搜索" class="icon-btn clear-btn hidden">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+              <button id="toggle-dropdown" type="button" aria-label="展开仓库列表" class="icon-btn">
+                <svg id="chevron-icon" class="chevron" data-open="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+
+            <!-- Floating Popover Dropdown (Max 10 rows; never changes dialog height) -->
+            <div id="repo-dropdown" class="popover hidden" role="listbox" aria-multiselectable="true" data-slot="repo-combobox-popover">
+              <div id="dropdown-header" class="popover-head"></div>
+              <div id="dropdown-list" class="popover-list scroll"></div>
+            </div>
+          </div>
+
+          <div id="selected-tray" class="selected-tray" data-slot="repo-selected-tray"></div>
+        </section>
+
+        <div class="dlg-footer">
+          <span class="footer-hint">支持同时勾选多个仓库</span>
+          <div class="footer-actions">
+            <button id="btn-cancel" type="button" class="btn btn-secondary btn-sm">取消</button>
+            <button id="btn-submit" type="button" class="btn btn-primary btn-sm" disabled>添加</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite">
+      <span class="toast-dot"></span>
+      <span id="toast-msg"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+  const REPO_CAP = 10;
+
+  const MOCK_REPOS_BY_APP = {
+    170871484: [
+      { id: 1, owner: "btspoony", name: "urenwu", added: false, claimed: false },
+      { id: 2, owner: "btspoony", name: "Guardians", added: false, claimed: false },
+      { id: 3, owner: "btspoony", name: "node-oauth", added: false, claimed: false },
+      { id: 4, owner: "btspoony", name: "MyRobotlegsBundle", added: false, claimed: false },
+      { id: 5, owner: "btspoony", name: "pomelo-scheduler", added: false, claimed: false },
+      { id: 6, owner: "btspoony", name: "vue-featherjs-seed", added: false, claimed: false },
+      { id: 7, owner: "btspoony", name: "unity_logger", added: false, claimed: false },
+      { id: 8, owner: "btspoony", name: "substrate-uniswap-app", added: false, claimed: false },
+      { id: 9, owner: "btspoony", name: "substrate", added: false, claimed: false },
+      { id: 10, owner: "btspoony", name: "hackathon-2021-summer", added: false, claimed: false },
+      { id: 11, owner: "btspoony", name: "mintcraft-ue4-plugin", added: false, claimed: false },
+      { id: 12, owner: "btspoony", name: "crypto-dappy-learning-hub", added: false, claimed: false },
+      { id: 13, owner: "btspoony", name: "flow-cadut", added: false, claimed: false },
+      { id: 14, owner: "btspoony", name: "blocto-auth-discord-bot", added: false, claimed: false },
+      { id: 15, owner: "btspoony", name: "nuxt3-flow-dapp-starter", added: false, claimed: false },
+      { id: 16, owner: "btspoony", name: "lululand-contracts", added: false, claimed: false },
+      { id: 17, owner: "btspoony", name: "lululand-pass-website", added: false, claimed: false },
+      { id: 18, owner: "btspoony", name: "flow-quest", added: false, claimed: false },
+      { id: 19, owner: "btspoony", name: "hybrid-custody", added: false, claimed: false },
+      { id: 20, owner: "btspoony", name: "hybrid-custody-helper", added: false, claimed: false },
+      { id: 21, owner: "btspoony", name: "nestjs-oauth2-server", added: false, claimed: false },
+      { id: 22, owner: "btspoony", name: "turbine", added: false, claimed: false },
+      { id: 23, owner: "btspoony", name: ".github", added: false, claimed: false },
+      { id: 24, owner: "btspoony", name: "faucet", added: false, claimed: false },
+      { id: 25, owner: "btspoony", name: "multicall", added: false, claimed: false },
+      { id: 26, owner: "btspoony", name: "Telegram-Integration-Quickstarts", added: false, claimed: false },
+      { id: 27, owner: "btspoony", name: "eliza-plugins-registry", added: false, claimed: false },
+      { id: 28, owner: "btspoony", name: "plugin-flow", added: false, claimed: false },
+      { id: 29, owner: "btspoony", name: "May-The-Flow-Be-With-You", added: false, claimed: false },
+      { id: 30, owner: "btspoony", name: "assets", added: false, claimed: false },
+      { id: 31, owner: "btspoony", name: "peggedassets-server", added: false, claimed: false },
+      { id: 32, owner: "btspoony", name: "flow-assets", added: false, claimed: true },
+      { id: 33, owner: "btspoony", name: "mstar-harness", added: true, claimed: false },
+      { id: 34, owner: "btspoony", name: "mstar-inspector", added: true, claimed: false },
+      { id: 35, owner: "btspoony", name: "mstar-product-site", added: true, claimed: false },
+      { id: 36, owner: "btspoony", name: "mstar-factory", added: true, claimed: false }
+    ],
+    900102: [
+      { id: 101, owner: "acme-org", name: "core-gateway", added: false, claimed: false },
+      { id: 102, owner: "acme-org", name: "billing-service", added: false, claimed: false },
+      { id: 103, owner: "acme-org", name: "design-tokens", added: true, claimed: false },
+      { id: 104, owner: "acme-org", name: "infra-terraform", added: false, claimed: false },
+      { id: 105, owner: "acme-org", name: "docs-portal", added: false, claimed: false }
+    ]
+  };
+
+  const SCENARIOS = {
+    multi: {
+      locked: false,
+      banner: null,
+      apps: [
+        {
+          github_app_id: 170871484,
+          name: "Wood's Inspector",
+          is_platform: false,
+          state: "installed",
+          meta: "btspoony · 36 个授权仓库",
+          tone: "warn",
+          initial: "W"
+        },
+        {
+          github_app_id: 900102,
+          name: "Morning Star Official",
+          is_platform: true,
+          state: "installed",
+          meta: "acme-org · 5 个授权仓库",
+          tone: "accent",
+          initial: "M"
+        },
+        {
+          github_app_id: 900205,
+          name: "Security Audit App",
+          is_platform: false,
+          state: "pending",
+          meta: "已完成 GitHub 安装，尚需在应用页绑定机器人",
+          tone: "neutral",
+          initial: "S"
+        },
+        {
+          github_app_id: 900309,
+          name: "Staging Review Bot",
+          is_platform: false,
+          state: "not_installed",
+          meta: "尚未安装到 GitHub 账号",
+          tone: "neutral",
+          initial: "R"
+        }
+      ]
+    },
+    "none-installed": {
+      locked: false,
+      banner: "当前没有已完成安装的应用。点击下方应用卡片将跳转到应用页完成安装与配置。",
+      apps: [
+        {
+          github_app_id: 900102,
+          name: "Morning Star Official",
+          is_platform: true,
+          state: "not_installed",
+          meta: "尚未安装到 GitHub 账号",
+          tone: "accent",
+          initial: "M"
+        },
+        {
+          github_app_id: 900205,
+          name: "Wood's Inspector",
+          is_platform: false,
+          state: "pending",
+          meta: "已完成 GitHub 安装，尚需在应用页绑定机器人",
+          tone: "warn",
+          initial: "W"
+        }
+      ]
+    },
+    "free-locked": {
+      locked: true,
+      variants: {
+        installed: {
+          banner: "此工作区的仓库通过平台应用进行评审。",
+          apps: [
+            {
+              github_app_id: 900102,
+              name: "Morning Star Official",
+              is_platform: true,
+              state: "installed",
+              meta: "acme-org · 5 个授权仓库",
+              tone: "accent",
+              initial: "M"
+            }
+          ]
+        },
+        not_installed: {
+          banner: "此工作区通过平台应用进行评审，请先安装平台应用后继续。",
+          apps: [
+            {
+              github_app_id: 900102,
+              name: "Morning Star Official",
+              is_platform: true,
+              state: "not_installed",
+              meta: "尚未安装到 GitHub 账号",
+              tone: "accent",
+              initial: "M"
+            }
+          ]
+        }
+      }
+    },
+    empty: {
+      locked: false,
+      banner: null,
+      apps: []
+    }
+  };
+
+  let currentScenario = "multi";
+  let freeLockedVariant = "installed";
+  let selectedAppId = 170871484;
+  let selectedRepoIds = new Set();
+  let searchQuery = "";
+  let dropdownOpen = false;
+  let activeIndex = -1;
+  let toastTimer = null;
+
+  const htmlEl = document.documentElement;
+  const themeToggle = document.getElementById("theme-toggle");
+  const themeLabel = document.getElementById("theme-label");
+  const modalBackdrop = document.getElementById("modal-backdrop");
+  const reopenBtn = document.getElementById("reopen-btn");
+  const dlgClose = document.getElementById("dlg-close");
+  const btnCancel = document.getElementById("btn-cancel");
+  const btnSubmit = document.getElementById("btn-submit");
+  const step1Banner = document.getElementById("step1-banner");
+  const appCardsEl = document.getElementById("app-cards");
+  const step2Section = document.getElementById("step2-section");
+  const selectedCounter = document.getElementById("selected-counter");
+  const repoCombobox = document.getElementById("repo-combobox");
+  const searchInputBox = document.getElementById("search-input-box");
+  const repoSearch = document.getElementById("repo-search");
+  const clearSearchBtn = document.getElementById("clear-search");
+  const toggleDropdownBtn = document.getElementById("toggle-dropdown");
+  const chevronIcon = document.getElementById("chevron-icon");
+  const repoDropdown = document.getElementById("repo-dropdown");
+  const dropdownHeader = document.getElementById("dropdown-header");
+  const dropdownList = document.getElementById("dropdown-list");
+  const selectedTray = document.getElementById("selected-tray");
+  const manageAppsLink = document.getElementById("manage-apps-link");
+  const toastEl = document.getElementById("toast");
+  const toastMsg = document.getElementById("toast-msg");
+
+  function activeScenarioData() {
+    const sc = SCENARIOS[currentScenario];
+    if (sc.variants) {
+      const variant = sc.variants[freeLockedVariant];
+      return { locked: sc.locked, banner: variant.banner, apps: variant.apps, hasVariants: true };
+    }
+    return { locked: sc.locked, banner: sc.banner, apps: sc.apps, hasVariants: false };
+  }
+
+  function showToast(msg) {
+    toastMsg.textContent = msg;
+    toastEl.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 3200);
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function highlightMatch(text, needle) {
+    if (!needle) return escapeHtml(text);
+    const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+    if (idx === -1) return escapeHtml(text);
+    return (
+      escapeHtml(text.slice(0, idx)) +
+      `<mark>${escapeHtml(text.slice(idx, idx + needle.length))}</mark>` +
+      escapeHtml(text.slice(idx + needle.length))
+    );
+  }
+
+  function getActiveRepos() {
+    return MOCK_REPOS_BY_APP[selectedAppId] || [];
+  }
+
+  function getFilteredRepos() {
+    const repos = getActiveRepos();
+    const needle = searchQuery.trim().toLowerCase();
+    if (!needle) return repos;
+    return repos.filter((r) => `${r.owner}/${r.name}`.toLowerCase().includes(needle));
+  }
+
+  function syncSelectionForScenario() {
+    const sc = activeScenarioData();
+    const firstInstalled = sc.apps.find((a) => a.state === "installed");
+    selectedAppId = firstInstalled ? firstInstalled.github_app_id : null;
+    selectedRepoIds = new Set();
+    searchQuery = "";
+    repoSearch.value = "";
+    dropdownOpen = false;
+    activeIndex = -1;
+  }
+
+  function setScenario(name) {
+    currentScenario = name;
+    syncSelectionForScenario();
+    modalBackdrop.classList.remove("hidden");
+    renderAll();
+  }
+
+  function renderScenarioTabs() {
+    document.querySelectorAll(".scenario-btn").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.scenario === currentScenario));
+    });
+  }
+
+  function renderStep1() {
+    const sc = activeScenarioData();
+    if (sc.banner) {
+      step1Banner.innerHTML = sc.hasVariants
+        ? `<span>${escapeHtml(sc.banner)}</span><button id="free-variant-toggle" type="button" class="btn btn-secondary btn-xs">${freeLockedVariant === "installed" ? "切换为平台未安装" : "切换为平台已安装"}</button>`
+        : `<span>${escapeHtml(sc.banner)}</span>`;
+      step1Banner.classList.remove("hidden");
+      const variantBtn = document.getElementById("free-variant-toggle");
+      if (variantBtn) {
+        variantBtn.addEventListener("click", () => {
+          freeLockedVariant = freeLockedVariant === "installed" ? "not_installed" : "installed";
+          syncSelectionForScenario();
+          renderAll();
+        });
+      }
+    } else {
+      step1Banner.classList.add("hidden");
+      step1Banner.innerHTML = "";
+    }
+
+    if (sc.apps.length === 0) {
+      appCardsEl.innerHTML = `
+        <div class="empty-apps-card">
+          <div class="empty-apps-copy">
+            <span class="empty-apps-title">本工作区还没有应用</span>
+            <span class="empty-apps-desc">请先前往应用页安装平台应用或创建自有 GitHub App。</span>
+          </div>
+          <button type="button" id="empty-go-apps" class="btn btn-secondary btn-sm">跳转到应用页面</button>
+        </div>
+      `;
+      document.getElementById("empty-go-apps").addEventListener("click", () => {
+        showToast("跳转到 /dashboard/default/apps");
+      });
+      return;
+    }
+
+    appCardsEl.innerHTML = sc.apps.map((app) => {
+      const isInstalled = app.state === "installed";
+      const isSelected = isInstalled && app.github_app_id === selectedAppId;
+      const badgeHtml = isInstalled
+        ? `<span class="pill pill-success">已安装</span>`
+        : app.state === "pending"
+          ? `<span class="pill pill-warn">安装未完成</span>`
+          : `<span class="pill">未安装</span>`;
+      const platformBadge = app.is_platform ? `<span class="pill pill-accent">平台</span>` : "";
+
+      const rightControl = isInstalled
+        ? `<span class="radio-dot">${isSelected ? `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>` : ""}</span>`
+        : `<span class="install-cta">${app.state === "pending" ? "继续配置" : "去安装"}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg></span>`;
+
+      return `
+        <button type="button" class="app-card"
+          data-slot="add-app-card"
+          data-app-id="${app.github_app_id}"
+          data-state="${app.state}"
+          data-selected="${isSelected}"
+          data-installable="${!isInstalled}">
+          <div class="app-card-main">
+            <div class="app-avatar" data-tone="${app.tone}">${escapeHtml(app.initial)}</div>
+            <div class="app-card-text">
+              <div class="app-card-head">
+                <span class="app-card-name truncate">${escapeHtml(app.name)}</span>
+                ${platformBadge}
+                ${badgeHtml}
+              </div>
+              <span class="app-card-meta truncate">${escapeHtml(app.meta)}</span>
+            </div>
+          </div>
+          ${rightControl}
+        </button>
+      `;
+    }).join("");
+
+    appCardsEl.querySelectorAll(".app-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const id = Number(card.dataset.appId);
+        const app = sc.apps.find((a) => a.github_app_id === id);
+        if (!app) return;
+        if (app.state !== "installed") {
+          showToast(`跳转到 /dashboard/default/apps?install=${app.github_app_id}（${app.name}）`);
+          return;
+        }
+        if (selectedAppId !== id) {
+          selectedAppId = id;
+          selectedRepoIds = new Set();
+          searchQuery = "";
+          repoSearch.value = "";
+          dropdownOpen = false;
+          activeIndex = -1;
+          renderAll();
+        }
+      });
+    });
+  }
+
+  function renderStep2() {
+    const enabled = selectedAppId !== null;
+    step2Section.dataset.disabled = String(!enabled);
+    searchInputBox.dataset.disabled = String(!enabled);
+    repoSearch.disabled = !enabled;
+    toggleDropdownBtn.disabled = !enabled;
+    repoSearch.setAttribute("aria-expanded", String(enabled && dropdownOpen));
+
+    if (!enabled) {
+      selectedCounter.textContent = "等待选择已安装应用";
+      repoDropdown.classList.add("hidden");
+      clearSearchBtn.classList.add("hidden");
+      chevronIcon.dataset.open = "false";
+      selectedTray.innerHTML = `<span class="tray-hint">请先在上方选择一个已安装的应用，或点击未安装卡片前往应用页完成安装。</span>`;
+      renderFooter();
+      return;
+    }
+
+    const count = selectedRepoIds.size;
+    selectedCounter.textContent = count > 0 ? `已选 ${count} 个仓库` : "";
+    clearSearchBtn.classList.toggle("hidden", searchQuery.length === 0);
+    chevronIcon.dataset.open = String(dropdownOpen);
+
+    renderDropdown();
+    renderSelectedTray();
+    renderFooter();
+  }
+
+  function renderDropdown() {
+    if (!dropdownOpen || selectedAppId === null) {
+      repoDropdown.classList.add("hidden");
+      repoSearch.removeAttribute("aria-activedescendant");
+      return;
+    }
+    repoDropdown.classList.remove("hidden");
+    const matches = getFilteredRepos();
+    const visible = matches.slice(0, REPO_CAP);
+    const needle = searchQuery.trim();
+
+    if (matches.length === 0) {
+      dropdownHeader.innerHTML = `<span class="tabular">匹配 0 个仓库</span>`;
+      dropdownList.innerHTML = `<div class="popover-empty">没有匹配“<strong>${escapeHtml(needle)}</strong>”的仓库</div>`;
+      repoSearch.removeAttribute("aria-activedescendant");
+      return;
+    }
+
+    if (matches.length > REPO_CAP) {
+      const lead = needle
+        ? `匹配 ${matches.length} 个，显示前 <strong>${REPO_CAP}</strong> 个`
+        : `共 ${matches.length} 个仓库，显示前 <strong>${REPO_CAP}</strong> 个`;
+      dropdownHeader.innerHTML = `<span class="tabular">${lead}</span><span class="popover-head-hint">继续输入可缩小范围</span>`;
+    } else {
+      const lead = needle ? `匹配 ${matches.length} 个仓库` : `共 ${matches.length} 个仓库`;
+      dropdownHeader.innerHTML = `<span class="tabular">${lead}</span><span class="popover-head-hint">点击勾选 · Esc 收起</span>`;
+    }
+
+    dropdownList.innerHTML = visible.map((repo, idx) => {
+      const disabled = repo.added || repo.claimed;
+      const checked = repo.added || selectedRepoIds.has(repo.id);
+      const isActive = idx === activeIndex;
+      const optionId = `repo-opt-${repo.id}`;
+      const statusPill = repo.added
+        ? `<span class="pill">已添加</span>`
+        : repo.claimed
+          ? `<span class="pill pill-warn">已被其他工作区占用</span>`
+          : "";
+
+      return `
+        <button id="${optionId}" type="button" class="repo-option"
+          data-slot="repo-combobox-option"
+          role="option"
+          aria-selected="${checked}"
+          data-repo-id="${repo.id}"
+          data-active="${isActive}"
+          ${disabled ? "disabled" : ""}>
+          <span class="repo-option-left">
+            <span class="checkbox-box" data-checked="${!repo.added && checked}" data-locked="${repo.added}">
+              ${checked ? `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>` : ""}
+            </span>
+            <span class="truncate">
+              <span class="repo-owner">${highlightMatch(repo.owner, needle)}/</span><span class="repo-name">${highlightMatch(repo.name, needle)}</span>
+            </span>
+          </span>
+          ${statusPill}
+        </button>
+      `;
+    }).join("");
+
+    if (activeIndex >= 0 && visible[activeIndex]) {
+      repoSearch.setAttribute("aria-activedescendant", `repo-opt-${visible[activeIndex].id}`);
+    } else {
+      repoSearch.removeAttribute("aria-activedescendant");
+    }
+
+    dropdownList.querySelectorAll(".repo-option").forEach((row) => {
+      row.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+      });
+      row.addEventListener("click", () => {
+        toggleRepo(Number(row.dataset.repoId));
+      });
+    });
+  }
+
+  function renderSelectedTray() {
+    const repos = getActiveRepos();
+    const chosen = repos.filter((r) => selectedRepoIds.has(r.id));
+    if (chosen.length === 0) {
+      selectedTray.innerHTML = `<span class="tray-hint">点击上方搜索框选择仓库，下拉列表最多展示 ${REPO_CAP} 项。</span>`;
+      return;
+    }
+
+    selectedTray.innerHTML = chosen.map((repo) => `
+      <span class="selected-chip" data-slot="repo-selected-chip" data-repo-id="${repo.id}">
+        <span>${escapeHtml(repo.owner)}/${escapeHtml(repo.name)}</span>
+        <button type="button" class="chip-remove" data-remove-id="${repo.id}" aria-label="移除 ${escapeHtml(repo.name)}">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </span>
+    `).join("");
+
+    selectedTray.querySelectorAll("[data-remove-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedRepoIds.delete(Number(btn.dataset.removeId));
+        renderStep2();
+      });
+    });
+  }
+
+  function renderFooter() {
+    const n = selectedRepoIds.size;
+    btnSubmit.disabled = selectedAppId === null || n === 0;
+    btnSubmit.textContent = n > 0 ? `添加 (${n})` : "添加";
+  }
+
+  function toggleRepo(id) {
+    if (selectedRepoIds.has(id)) selectedRepoIds.delete(id);
+    else selectedRepoIds.add(id);
+    renderStep2();
+  }
+
+  function renderAll() {
+    renderScenarioTabs();
+    renderStep1();
+    renderStep2();
+  }
+
+  document.querySelectorAll(".scenario-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setScenario(btn.dataset.scenario));
+  });
+
+  themeToggle.addEventListener("click", () => {
+    const next = htmlEl.dataset.theme === "light" ? "dark" : "light";
+    htmlEl.dataset.theme = next;
+    themeLabel.textContent = next === "light" ? "深色模式" : "浅色模式";
+  });
+
+  repoSearch.addEventListener("focus", () => {
+    if (selectedAppId === null) return;
+    dropdownOpen = true;
+    renderStep2();
+  });
+
+  repoSearch.addEventListener("input", (e) => {
+    searchQuery = e.target.value;
+    dropdownOpen = true;
+    activeIndex = -1;
+    renderStep2();
+  });
+
+  repoSearch.addEventListener("keydown", (e) => {
+    if (!dropdownOpen) {
+      if (e.key === "ArrowDown") {
+        dropdownOpen = true;
+        activeIndex = 0;
+        renderStep2();
+        e.preventDefault();
+      }
+      return;
+    }
+    const visible = getFilteredRepos().slice(0, REPO_CAP);
+    if (e.key === "Escape") {
+      dropdownOpen = false;
+      activeIndex = -1;
+      renderStep2();
+      e.preventDefault();
+    } else if (e.key === "ArrowDown") {
+      activeIndex = Math.min(visible.length - 1, activeIndex + 1);
+      renderDropdown();
+      e.preventDefault();
+    } else if (e.key === "ArrowUp") {
+      activeIndex = Math.max(0, activeIndex - 1);
+      renderDropdown();
+      e.preventDefault();
+    } else if (e.key === "Enter" && activeIndex >= 0 && visible[activeIndex]) {
+      const target = visible[activeIndex];
+      if (!target.added && !target.claimed) toggleRepo(target.id);
+      e.preventDefault();
+    }
+  });
+
+  clearSearchBtn.addEventListener("click", () => {
+    searchQuery = "";
+    repoSearch.value = "";
+    activeIndex = -1;
+    repoSearch.focus();
+    renderStep2();
+  });
+
+  toggleDropdownBtn.addEventListener("click", () => {
+    if (selectedAppId === null) return;
+    dropdownOpen = !dropdownOpen;
+    if (dropdownOpen) repoSearch.focus();
+    renderStep2();
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (dropdownOpen && !repoCombobox.contains(e.target)) {
+      dropdownOpen = false;
+      activeIndex = -1;
+      renderStep2();
+    }
+  });
+
+  manageAppsLink.addEventListener("click", () => {
+    showToast("跳转到 /dashboard/default/apps");
+  });
+
+  btnSubmit.addEventListener("click", () => {
+    const repos = getActiveRepos().filter((r) => selectedRepoIds.has(r.id));
+    const names = repos.map((r) => `${r.owner}/${r.name}`).join("、");
+    showToast(`已提交添加 ${repos.length} 个仓库：${names}`);
+    repos.forEach((r) => { r.added = true; });
+    selectedRepoIds.clear();
+    dropdownOpen = false;
+    renderStep2();
+  });
+
+  const closeModal = () => {
+    dropdownOpen = false;
+    modalBackdrop.classList.add("hidden");
+  };
+  dlgClose.addEventListener("click", closeModal);
+  btnCancel.addEventListener("click", closeModal);
+  reopenBtn.addEventListener("click", () => {
+    modalBackdrop.classList.remove("hidden");
+    renderAll();
+  });
+
+  renderAll();
+</script>
+</body>
+</html>
