@@ -3,9 +3,6 @@ import { ChevronDown, ChevronUp, ExternalLink, Plus } from "lucide-react";
 import { isDictionaryKey, t, type DictionaryKey } from "../../i18n";
 import {
   Button,
-  CardContent,
-  CardDescription,
-  CardHeader,
   FlowSection,
   Input,
   Select,
@@ -24,19 +21,17 @@ import {
 import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
-import { SectionCard, SectionCardTitle } from "../components/SectionCard";
+import { SectionCardTitle } from "../components/SectionCard";
 import { fetchJson, postForm, postJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
 import { requestOwnership } from "../request-ownership";
 import { apiBase, currentOrigin } from "../workspace-base";
-import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
 import { useRenameMembership } from "../workspace-memberships";
 import {
   activeChainTabId,
   appDisplayName,
-  configuredKeySlot,
   DEFAULT_CHAIN_NAME,
   isPaused,
   concurrencySubmitBlocked,
@@ -68,7 +63,6 @@ import {
 } from "./data";
 import { useSaveSignal } from "../components/save-signal";
 import { LoadingNotice, LoadFailedNotice, NoticeRegion, PageNotice, SaveInFlight, type OpNotice } from "./PageNotice";
-import { ProvidersSection } from "./settings-providers";
 export type PendingAction =
   | { kind: "pause" | "resume" | "disable" | "enable" | "delete" }
   | { kind: "share" | "unshare" }
