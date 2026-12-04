@@ -184,7 +184,11 @@ function buildTargetsApiPayload(scenario: FixtureScenario) {
   return { targets: addedTargets };
 }
 
-async function mountScenario(scenario: FixtureScenario, locale: Locale = "en") {
+async function mountScenario(
+  scenario: FixtureScenario,
+  locale: Locale = "en",
+  options?: { onPostTargets?: () => Promise<Response> },
+) {
   const boot: SpaBoot = {
     locale,
     login: "mallory",
@@ -211,7 +215,10 @@ async function mountScenario(scenario: FixtureScenario, locale: Locale = "en") {
     const url = String(input);
     const method = init?.method ?? "GET";
     requests.push({ url, method });
-    if (url.endsWith("/api/targets")) return wireJson(buildTargetsApiPayload(scenario));
+    if (url.endsWith("/api/targets")) {
+      if (method === "POST" && options?.onPostTargets) return options.onPostTargets();
+      return wireJson(buildTargetsApiPayload(scenario));
+    }
     if (url.endsWith("/api/apps")) return wireJson(buildAppsApiPayload(scenario));
     const repoMatch = /\/api\/apps\/(\d+)\/installation-repositories$/.exec(url);
     if (repoMatch) {
@@ -866,5 +873,80 @@ describe("add-repository dialog prototype acceptance contract", () => {
     expect(parsed !== null).toBe(true);
     expect(parsed?.apps[0]?.slug).toBeNull();
     expect(parsed?.apps[0]?.name).toBe("777123");
+  });
+
+  test("installed App cards are disabled and ignore clicks while POST /api/targets is in flight", async () => {
+    const scenario = FIXTURE.scenarios.multi;
+    const deferred: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    const view = await mountScenario(scenario, "en", {
+      onPostTargets: () =>
+        new Promise<Response>((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    });
+    try {
+      const dlg = view.dialog();
+      expect(dlg !== null).toBe(true);
+
+      const primaryCard = () =>
+        view
+          .dialog()
+          ?.querySelector('[data-slot="add-app-card"][data-app-id="170871484"]') as unknown as DomElement | null;
+      const secondaryCard = () =>
+        view
+          .dialog()
+          ?.querySelector('[data-slot="add-app-card"][data-app-id="900102"]') as unknown as DomElement | null;
+
+      expect(primaryCard() !== null).toBe(true);
+      expect(secondaryCard() !== null).toBe(true);
+      expect(primaryCard()?.getAttribute("data-selected")).toBe("true");
+      expect(secondaryCard()?.getAttribute("data-selected")).toBe("false");
+      expect(primaryCard()?.hasAttribute("disabled")).toBe(false);
+      expect(secondaryCard()?.hasAttribute("disabled")).toBe(false);
+
+      await view.focusSearch();
+      const firstEnabledOption = optionsOf(view.win).find((row) => !row.hasAttribute("disabled"));
+      expect(firstEnabledOption !== undefined).toBe(true);
+      await view.click(firstEnabledOption);
+
+      const repoFetchesBeforeSubmit = view.requests.filter((req) =>
+        req.url.endsWith("/installation-repositories"),
+      ).length;
+
+      await view.click(view.confirmButton());
+      expect(
+        view.requests.some((req) => req.method === "POST" && req.url.endsWith("/api/targets")),
+      ).toBe(true);
+      expect(deferred.resolve !== null).toBe(true);
+
+      // While POST /api/targets is in flight, installed App cards are disabled and clicking another App is a no-op.
+      expect(primaryCard()?.hasAttribute("disabled")).toBe(true);
+      expect(secondaryCard()?.hasAttribute("disabled")).toBe(true);
+
+      await view.click(secondaryCard());
+      expect(primaryCard()?.getAttribute("data-selected")).toBe("true");
+      expect(secondaryCard()?.getAttribute("data-selected")).toBe("false");
+      expect(
+        view.requests.filter((req) => req.url.endsWith("/installation-repositories")).length,
+      ).toBe(repoFetchesBeforeSubmit);
+
+      // Resolve the in-flight POST so the dialog closes cleanly.
+      await act(async () => {
+        deferred.resolve?.(
+          wireJson(
+            {
+              created: [{ target_id: "t-new", repo_id: 1001, owner: "acme", name: "repo" }],
+              duplicates: [],
+            },
+            201,
+          ),
+        );
+      });
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(view.dialog() === null).toBe(true);
+    } finally {
+      deferred.resolve?.(wireJson({ created: [], duplicates: [] }, 201));
+      await view.unmount();
+    }
   });
 });

@@ -753,6 +753,7 @@ export function AddRepositoryDialogBody({
                     <button
                       key={app.app_id}
                       type="button"
+                      disabled={busy}
                       data-slot="add-app-card"
                       data-app-id={String(app.app_id)}
                       data-state={app.installation.state}
@@ -760,14 +761,14 @@ export function AddRepositoryDialogBody({
                       data-installable="false"
                       aria-pressed={isSelected}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out)",
+                        "flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60",
                         locked ? "cursor-default" : "cursor-pointer",
                         isSelected
                           ? "border-(--tone-accent-border) bg-(--tone-accent-bg)"
                           : "border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)",
                       )}
                       onClick={() => {
-                        if (!locked && !isSelected) onSelectApp?.(String(app.app_id));
+                        if (!locked && !isSelected && !busy) onSelectApp?.(String(app.app_id));
                       }}
                     >
                       {cardBody}
@@ -1130,6 +1131,7 @@ export function AddRepositoryDialog({
           notice={notice}
           busy={busy}
           onSelectApp={(next) => {
+            if (busy) return;
             setPickedAppId(Number(next));
             setSelected(new Set());
             setNotice(null);

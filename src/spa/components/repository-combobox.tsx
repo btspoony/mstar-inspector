@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import { t, type Locale } from "../../i18n";
 import type { InstallationRepository } from "../pages/data";
@@ -125,6 +125,7 @@ export function RepositoryComboboxPanel({
   locale,
   repositories,
   query,
+  matches: providedMatches,
   existingRepoIds,
   selectedRepoIds,
   listboxId,
@@ -136,6 +137,7 @@ export function RepositoryComboboxPanel({
   locale: Locale;
   repositories: readonly InstallationRepository[];
   query: string;
+  matches?: readonly InstallationRepository[];
   existingRepoIds: ReadonlySet<number>;
   selectedRepoIds: ReadonlySet<number>;
   listboxId: string;
@@ -145,7 +147,7 @@ export function RepositoryComboboxPanel({
   onHoverIndex?: (index: number) => void;
 }) {
   const needle = query.trim();
-  const matches = filterRepositories(repositories, query);
+  const matches = providedMatches ?? filterRepositories(repositories, query);
   const visible = matches.slice(0, REPOSITORY_LIST_CAP);
   const truncated = matches.length > REPOSITORY_LIST_CAP;
 
@@ -292,7 +294,10 @@ export function RepositoryCombobox({
   const listboxId = useId();
 
   const isOpen = !disabled && open;
-  const matches = filterRepositories(repositories, query);
+  const matches = useMemo(
+    () => filterRepositories(repositories, query),
+    [repositories, query],
+  );
   const visible = matches.slice(0, REPOSITORY_LIST_CAP);
   const rawActiveRepo = activeIndex >= 0 ? visible[activeIndex] : undefined;
   const activeRepo =
@@ -471,6 +476,7 @@ export function RepositoryCombobox({
             locale={locale}
             repositories={repositories}
             query={query}
+            matches={matches}
             existingRepoIds={existingRepoIds}
             selectedRepoIds={selectedRepoIds}
             listboxId={listboxId}

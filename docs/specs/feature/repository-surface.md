@@ -127,11 +127,11 @@ Out of scope: review pipeline behaviour, billing and quota faces, cross-workspac
 - `src/i18n/nav.ts` (`NAV_ITEMS`), `src/spa/components/AppSidebar.tsx` (`NAV_ICONS`)
 - `src/spa/routes.ts` (workspace page segments, `settingsTabRedirect`), `src/spa/shell.ts`, `src/spa/components/AppSidebar.tsx`
 - `src/design-system/prototypes/add-repository.html`, `src/design-system/prototypes/add-repository.fixture.json` (add-repository dialog prototype and machine-readable acceptance contract)
-- `src/spa/pages/TargetsPage.tsx` (list, add dialog, three-tab detail), `src/spa/pages/TargetSettingsTab.tsx`, `src/spa/pages/WorkspaceDefaultsTab.tsx`, `src/spa/pages/AppDetailPage.tsx`, `src/spa/pages/BotSettingsPage.tsx` (the 应用设置 tab's body)
+- `src/spa/pages/TargetsPage.tsx` (list, add dialog, three-tab detail), `src/spa/components/repository-combobox.tsx` (floating repository search combobox), `src/spa/pages/TargetSettingsTab.tsx`, `src/spa/pages/WorkspaceDefaultsTab.tsx`, `src/spa/pages/AppDetailPage.tsx`, `src/spa/pages/BotSettingsPage.tsx` (the 应用设置 tab's body)
 - `src/dashboard/index.ts` — `targetListRoute`, `targetCreateRoute`, `appInstallationRepositoriesRoute`, `targetSettingsReadRoute`, `targetSettingsWriteRoute`, `workspaceDefaultsReadRoute`, `workspaceDefaultsWriteRoute`, `workspaceInsightsRoute`, `workspacePullRequestsRoute`; the add dialog's `default_app` block comes from the Apps list route (`defaultAppPayload`)
 - `src/dashboard/apps-store.ts` (`resolveDefaultApp`, `resolveAddRepositoryApp`), `src/dashboard/targets-store.ts` (`listLiveWithApp`, `countLive`, `getInWorkspace`, `readEffectiveTargetSettings`)
 - `migrations/0128_workspace_default_app.sql` (`workspaces.default_app_id`)
-- `tests/spa/targets-page.test.tsx`, `tests/spa/app-detail.test.tsx`, `tests/spa/shell.test.ts`, `tests/dashboard/targets-store.test.ts`, `tests/worker/app-permission-matrix.test.ts`
+- `tests/spa/targets-page.test.tsx`, `tests/spa/add-repository-prototype.test.tsx`, `tests/spa/app-detail.test.tsx`, `tests/spa/shell.test.ts`, `tests/dashboard/targets-store.test.ts`, `tests/worker/app-permission-matrix.test.ts`
 
 ## Change obligations
 
