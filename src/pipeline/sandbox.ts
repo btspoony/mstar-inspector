@@ -134,6 +134,18 @@ const STDERR_LOG_MAX_CHARS = 512;
 /** A progress line is one small JSON object; anything longer is ordinary stderr. */
 const RUNNER_PROGRESS_LINE_MAX_CHARS = 2_048;
 
+/** An unterminated pending line may not grow without bound before its newline. */
+const STDERR_PENDING_MAX_BYTES = 64 * 1024;
+
+/** What an oversized line keeps for retention (redacted, bounded). */
+const STDERR_OVERSIZED_TAIL_CHARS = 4 * 1024;
+
+/** Recent redacted stderr carried by a lost-reply marker. */
+const EXEC_LOST_EVIDENCE_MAX_CHARS = 4 * 1024;
+
+/** Cleanup after a lost reply is best-effort; it may not hold the gate. */
+const CANCEL_BOUND_MS = 1_000;
+
 function isRunnerProgressLine(line: string): boolean {
   if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"review_')) return false;
   try {
@@ -146,6 +158,31 @@ function isRunnerProgressLine(line: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Redact one structured stderr line. A JSON object is decoded FIRST: an exact
+ * credential containing a quote or backslash is escaped by the writer's
+ * `JSON.stringify`, so matching the serialized text alone would miss it. String
+ * values are redacted (exact, then shape) and the object re-serialized.
+ */
+function redactStructuredLine(line: string, redact: readonly string[]): string {
+  if (!line.startsWith("{")) return redactSecrets(redactExactSecrets(line, redact));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return redactSecrets(redactExactSecrets(line, redact));
+  }
+  const redactValue = (value: unknown): unknown => {
+    if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
+    if (Array.isArray(value)) return value.map(redactValue);
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactValue(item)]));
+    }
+    return value;
+  };
+  return JSON.stringify(redactValue(parsed));
 }
 
 /** Locked contract (compass contracts B). */
@@ -613,7 +650,8 @@ export class SandboxV1 extends DurableObject {
    * each redacted stderr line reaches the Worker log before the reply settles.
    * A failure keeps the row's classification unchanged — `reply-lost` with the
    * same bounded cause contract, no `process.kill()`: a lost reply never proves
-   * the child stopped.
+   * the child stopped. The whole operation (streams, stdin delivery, exitCode,
+   * cleanup) stays inside the caller's deadline.
    */
   private async execStreaming(
     process: ExecProcess,
@@ -625,22 +663,27 @@ export class SandboxV1 extends DurableObject {
     const log = (fields: Record<string, unknown>): void => {
       console.log(JSON.stringify({ attempt: observe.attemptId, ...fields }));
     };
-    // Exact values first (SEC-01), then shapes: a credential that evades every
-    // pattern is still removed before the line is cut or forwarded.
-    const redactLine = (line: string): string => redactSecrets(redactExactSecrets(line, observe.redact));
     const retained: string[] = [];
     let retainedStart = 0;
     let retainedBytes = 0;
     let stderrSeen = 0;
     let capped = false;
+    let oversizedReported = false;
     let refused = false;
+    let stderrPending = "";
+    let pendingOversized = false;
 
-    const onStderrLine = (line: string): void => {
-      if (line.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
-      const safe = redactLine(line);
-      retained.push(safe);
-      retainedBytes += utf8Encoder.encode(safe).byteLength + 1;
-      while (retainedBytes > STDERR_RETAIN_MAX_BYTES && retainedStart < retained.length - 1) {
+    const tailByBytes = (text: string, maxBytes: number): string => {
+      const bytes = utf8Encoder.encode(text);
+      if (bytes.byteLength <= maxBytes) return text;
+      return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
+    };
+    const retain = (line: string): void => {
+      // Reserve one byte for the newline this line contributes.
+      const bounded = tailByBytes(line, STDERR_RETAIN_MAX_BYTES - 2);
+      retained.push(bounded);
+      retainedBytes += utf8Encoder.encode(bounded).byteLength + 1;
+      while (retainedBytes > STDERR_RETAIN_MAX_BYTES && retainedStart < retained.length) {
         retainedBytes -= utf8Encoder.encode(retained[retainedStart]!).byteLength + 1;
         retainedStart += 1;
       }
@@ -648,7 +691,34 @@ export class SandboxV1 extends DurableObject {
         retained.splice(0, retainedStart);
         retainedStart = 0;
       }
-      if (isRunnerProgressLine(line)) {
+    };
+    const recentStderr = (): string =>
+      (
+        retained
+          .slice(retainedStart)
+          .map((line) => `${line}\n`)
+          .join("") + redactStructuredLine(stderrPending, observe.redact)
+      ).slice(-EXEC_LOST_EVIDENCE_MAX_CHARS);
+    const lost = (cause: string): ExecReplyLost => {
+      log({ event: "runner_exec_lost", cause, recent_stderr: recentStderr() });
+      return { kind: "reply-lost", cause: constantCause(cause, openedAtMs) };
+    };
+
+    const onStderrLine = (raw: string, oversized: boolean): void => {
+      if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
+      const safe = redactStructuredLine(raw, observe.redact);
+      if (oversized) {
+        // The line's head was already dropped by the pending bound; a marker
+        // replaces it in the log, and only its bounded tail is retained.
+        retain(safe.slice(-STDERR_OVERSIZED_TAIL_CHARS));
+        if (!oversizedReported) {
+          oversizedReported = true;
+          log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+        }
+        return;
+      }
+      retain(safe);
+      if (isRunnerProgressLine(raw)) {
         log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
         return;
       }
@@ -660,6 +730,26 @@ export class SandboxV1 extends DurableObject {
         return;
       }
       log({ event: "runner_stderr", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
+
+    // Split complete lines FIRST: only the not-yet-terminated tail is trimmed,
+    // so a large chunk full of complete lines is never mistaken for one
+    // oversized line and its lines are still forwarded up to the cap.
+    const consume = (text: string): void => {
+      stderrPending += text;
+      let index = stderrPending.indexOf("\n");
+      while (index >= 0) {
+        const line = stderrPending.slice(0, index);
+        stderrPending = stderrPending.slice(index + 1);
+        const oversized = pendingOversized;
+        pendingOversized = false;
+        onStderrLine(line, oversized);
+        index = stderrPending.indexOf("\n");
+      }
+      if (utf8Encoder.encode(stderrPending).byteLength > STDERR_PENDING_MAX_BYTES) {
+        stderrPending = tailByBytes(stderrPending, STDERR_PENDING_MAX_BYTES);
+        pendingOversized = true;
+      }
     };
 
     const stdoutChunks: Uint8Array[] = [];
@@ -676,62 +766,63 @@ export class SandboxV1 extends DurableObject {
     const stderrDone = (async (): Promise<void> => {
       if (stderrReader === null) return;
       const decoder = new TextDecoder();
-      let pending = "";
       for (;;) {
         const { done, value } = await stderrReader.read();
         if (done) {
-          pending += decoder.decode();
+          consume(decoder.decode());
           break;
         }
-        pending += decoder.decode(value, { stream: true });
-        let index = pending.indexOf("\n");
-        while (index >= 0) {
-          onStderrLine(pending.slice(0, index));
-          pending = pending.slice(index + 1);
-          index = pending.indexOf("\n");
-        }
+        consume(decoder.decode(value, { stream: true }));
       }
-      if (pending !== "") onStderrLine(pending);
+      if (stderrPending !== "") {
+        const oversized = pendingOversized;
+        const line = stderrPending;
+        stderrPending = "";
+        onStderrLine(line, oversized);
+      }
     })();
 
+    // Observe the drains BEFORE waiting on stdin: a stalled credential write
+    // must not hide a stream failure, an exit code or the deadline.
     let stdinFailure: Error | undefined;
-    if (stdinPayload !== undefined) {
+    const stdinDone = (async (): Promise<void> => {
+      if (stdinPayload === undefined) return;
       try {
         await writeExecStdin(process.stdin, stdinPayload);
       } catch {
         stdinFailure = new Error("exec stdin closed before the payload was delivered");
       }
-    }
+    })();
+    const streams = Promise.all([stdoutDone, stderrDone, process.exitCode]);
+    const operation = Promise.all([streams, stdinDone]);
+    // The bounded wait may abandon `operation`; its later rejection must not
+    // surface as an unhandled rejection after the reply is already classified.
+    void operation.catch(() => {});
 
-    const all = Promise.all([stdoutDone, stderrDone, process.exitCode]);
-    // The bounded wait may abandon `all`; its later rejection must not surface
-    // as an unhandled rejection after the reply is already classified.
-    void all.catch(() => {});
     const cancelReaders = async (): Promise<void> => {
-      await Promise.allSettled([stdoutReader?.cancel(), stderrReader?.cancel()]);
+      const cancelled = Promise.allSettled([stdoutReader?.cancel(), stderrReader?.cancel()]);
+      await boundedAwait(cancelled, Date.now() + CANCEL_BOUND_MS);
     };
-    let settled: [void, void, number];
+    let exitCode: number;
     try {
-      const joined = deadlineMs === undefined ? await all : await boundedAwait(all, deadlineMs + KILL_GRACE_MS);
+      const joined =
+        deadlineMs === undefined ? await operation : await boundedAwait(operation, deadlineMs + KILL_GRACE_MS);
       if (joined === AWAIT_EXPIRED) {
         await cancelReaders();
-        log({
-          event: "runner_exec_lost",
-          cause: "the host timer expired while the exec output was being drained",
-        });
-        return {
-          kind: "reply-lost",
-          cause: constantCause("the host timer expired while the exec output was being drained", openedAtMs),
-        };
+        return lost("the host timer expired while the exec output was being drained");
       }
-      settled = joined;
+      exitCode = joined[0][2];
     } catch (err) {
       await cancelReaders();
-      log({ event: "runner_exec_lost", cause: "the exec reply stream failed" });
+      log({ event: "runner_exec_lost", cause: "the exec reply stream failed", recent_stderr: recentStderr() });
       throw err;
     }
-    const exitCode = settled[2];
     if (stdinFailure !== undefined && exitCode === 0) {
+      log({
+        event: "runner_exec_lost",
+        cause: "exec stdin closed before the payload was delivered",
+        recent_stderr: recentStderr(),
+      });
       throw stdinFailure;
     }
     if (exitCode === 125 && refused) {

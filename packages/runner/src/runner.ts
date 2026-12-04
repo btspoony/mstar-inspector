@@ -133,7 +133,7 @@ import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../.
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
 import { type PrContext } from "../../shared/src/report-wire";
 import { TOKEN_USAGE_PATH, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
-import { redactSecretShapes } from "../../shared/src/secret-shapes";
+import { REDACTED, redactSecretShapes } from "../../shared/src/secret-shapes";
 
 const USAGE =
   `usage: bun run runner.ts --level <${REVIEW_LEVELS.join(", ")}> --input <json-file> ` +
@@ -698,9 +698,55 @@ export type RunnerFatalEvent = {
 
 const FATAL_MESSAGE_MAX_CHARS = 500;
 
-export function runnerFatalEvent(kind: RunnerFatalEvent["kind"], reason: unknown): RunnerFatalEvent {
+let fatalRedactValues: readonly string[] = [];
+
+/**
+ * Every string leaf of the credential payload (key pools and their custom
+ * provider entries). A key too short to be a credential is skipped: exact
+ * redaction of such a value would rewrite ordinary prose.
+ */
+function credentialValues(payload: string): string[] {
+  const values: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (value.length >= 8) values.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collect(item);
+      return;
+    }
+    if (value !== null && typeof value === "object") {
+      for (const item of Object.values(value)) collect(item);
+    }
+  };
+  try {
+    collect(JSON.parse(payload));
+  } catch {}
+  return values;
+}
+
+/**
+ * The credential values a fatal message must never echo. Set once the runner
+ * has read its credential payload; unshaped keys have no pattern of their own.
+ */
+export function setFatalRedactValues(values: readonly string[]): void {
+  fatalRedactValues = values;
+}
+
+export function runnerFatalEvent(
+  kind: RunnerFatalEvent["kind"],
+  reason: unknown,
+  redact: readonly string[] = fatalRedactValues,
+): RunnerFatalEvent {
   const raw = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
-  return { event: "runner_fatal", kind, message: redactSecretShapes(raw).slice(0, FATAL_MESSAGE_MAX_CHARS) };
+  let exact = raw;
+  for (const value of redact) {
+    if (value !== "") exact = exact.split(value).join(REDACTED);
+  }
+  // Exact before shape and before the cut: a credential crossing the 500-char
+  // boundary must be replaced whole, never survive as a partial fragment.
+  return { event: "runner_fatal", kind, message: redactSecretShapes(exact).slice(0, FATAL_MESSAGE_MAX_CHARS) };
 }
 
 type FatalListenerTarget = {
@@ -804,8 +850,10 @@ export async function main(
           }),
         );
       }
+      const credentialPayload = await readStdin();
+      setFatalRedactValues(credentialValues(credentialPayload));
       try {
-        authStorage = await loadCredentialPool(json, await readStdin());
+        authStorage = await loadCredentialPool(json, credentialPayload);
       } catch (error) {
         console.error(`review: credential pool rejected: ${(error as Error).message}`);
         return 1;

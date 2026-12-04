@@ -21,6 +21,7 @@ import {
   main,
   parseRunnerInput,
   readCredentialStdin,
+  setFatalRedactValues,
   writeRecheckStatus,
 } from "../../packages/runner/src/runner";
 import { sk } from "../helpers/fake-secrets";
@@ -1601,5 +1602,33 @@ describe("runner entry — fatal evidence", () => {
       message: "plain reason",
     });
     expect(exits).toEqual([1, 1]);
+  });
+
+  test("a fatal message exact-redacts credentials before serialization and the message cut", () => {
+    const handlers = new Map<string, (reason: unknown) => void>();
+    const lines: string[] = [];
+    installFatalHandlers(
+      {
+        on: (event, listener) => {
+          handlers.set(event, listener);
+        },
+      },
+      (line) => lines.push(line),
+      () => {},
+    );
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    setFatalRedactValues([secret]);
+    try {
+      // The credential starts near the 500-char cut: a shape-only pass would
+      // leave a partial fragment (quotes/backslashes are escaped by JSON).
+      handlers.get("uncaughtException")!(new Error(`${"x".repeat(460)} ${secret} tail`));
+      const event = JSON.parse(lines[0]!) as { message: string };
+      expect(event.message).toContain("[REDACTED]");
+      expect(event.message).not.toContain(secret);
+      expect(event.message).not.toContain('pa"ss');
+      expect(event.message.length).toBeLessThanOrEqual(500);
+    } finally {
+      setFatalRedactValues([]);
+    }
   });
 });

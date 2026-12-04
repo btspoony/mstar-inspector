@@ -1393,6 +1393,226 @@ describe("SandboxV1 paid exec observer", () => {
     }
   }, 20_000);
 
+  test("a structured stderr line is exact-redacted after JSON decoding", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const structured = JSON.stringify({ event: "review_seat_note", message: `token ${secret}`, path: "a\\b" });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${structured}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-5", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_stderr");
+      expect(forwarded).toHaveLength(1);
+      const inner = JSON.parse(String(forwarded[0]!.line)) as { message?: string; path?: string };
+      expect(inner.message).toBe("token [REDACTED]");
+      expect(inner.path).toBe("a\\b");
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain(secret);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a lost reply keeps recent stderr past the forward cap and the unterminated fragment", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stderrLines = Array.from({ length: 250 }, (_, index) => `line-${index}-${"x".repeat(80)}`);
+    const chunk = encoder.encode(`${stderrLines.join("\n")}\npending-fragment`);
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(chunk);
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-6", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(200);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(lost).toBeDefined();
+      const recent = String(lost!.recent_stderr);
+      expect(recent).toContain("pending-fragment");
+      expect(recent).toContain("line-249-");
+      expect(recent.length).toBeLessThanOrEqual(4 * 1024);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized unterminated line is bounded and replaced by a marker", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const huge = "z".repeat(200_000);
+    let step = 0;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        step += 1;
+        if (step === 1) controller.enqueue(encoder.encode(huge));
+        else if (step === 2) controller.enqueue(encoder.encode("\n"));
+        else controller.close();
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-7", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      expect(encoder.encode(read.stderr).byteLength).toBeLessThanOrEqual(64 * 1024);
+      expect(read.stderr.length).toBeLessThan(huge.length);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+      expect(Math.max(...lines.map((line) => line.length))).toBeLessThan(10_000);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an unterminated stderr tail is kept as the final line", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode("partial-tail")]), Promise.resolve(0)),
+    );
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "att-8", redact: [] },
+    );
+    if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+    expect(read.stderr).toBe("partial-tail\n");
+  });
+
+  test("a stalled credential write cannot hold the paid exec past its deadline", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let writeAttempted = false;
+    const stdin = new WritableStream<Uint8Array>({
+      write() {
+        writeAttempted = true;
+        return new Promise<void>(() => {});
+      },
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: streamOf([]),
+        stderr: streamOf([]),
+        exitCode: Promise.withResolvers<number>().promise,
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { stdin: "credential-payload", deadlineEpochMs: started + 6_000 },
+        { attemptId: "att-9", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/drained/);
+      expect(writeAttempted).toBe(true);
+      expect(parseForwarded(lines).filter((event) => event.event === "runner_exec_lost")).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+    }
+  }, 25_000);
+
+  test("a stalled reader cancellation is bounded and still returns reply-lost", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stalled = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>(() => {});
+        },
+      });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin: null,
+        stdout: stalled(),
+        stderr: stalled(),
+        exitCode: Promise.withResolvers<number>().promise,
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const started = Date.now();
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { deadlineEpochMs: started + 6_000 },
+      { attemptId: "att-10", redact: [] },
+    );
+    if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+    // Deadline grace (11s) plus the bounded cancellation (1s), never the gate.
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 25_000);
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);
