@@ -280,6 +280,40 @@
             }
           ],
           "repositoriesByApp": {}
+        },
+        "pending": {
+          "locked": true,
+          "defaultAppId": 900102,
+          "expectedSelectedAppId": null,
+          "step2Enabled": false,
+          "expectedBannerKey": "targets.addDialog.platformInstallRequired",
+          "expectedInstallRoute": "/apps?install=900102",
+          "platformApp": {
+            "slug": "morning-star-official",
+            "installed": true
+          },
+          "apps": [
+            {
+              "id": "bot-platform-official",
+              "github_app_id": 900102,
+              "name": "Morning Star Official",
+              "slug": "morning-star-official",
+              "avatar_url": null,
+              "description": "Shared platform review app",
+              "owner_workspace_name": "Official",
+              "owned": false,
+              "is_platform": true,
+              "installation": {
+                "state": "pending",
+                "next_step": "bots",
+                "confirmed": false,
+                "ready_bot_count": 0
+              },
+              "account_logins": [],
+              "expectedInstallRoute": "/apps?install=900102"
+            }
+          ],
+          "repositoriesByApp": {}
         }
       }
     },
@@ -404,6 +438,13 @@
           "scenario": "free-locked.not_installed",
           "github_app_id": 900102,
           "state": "not_installed",
+          "expectedRouteSuffix": "/apps?install=900102",
+          "closesDialog": true
+        },
+        {
+          "scenario": "free-locked.pending",
+          "github_app_id": 900102,
+          "state": "pending",
           "expectedRouteSuffix": "/apps?install=900102",
           "closesDialog": true
         }

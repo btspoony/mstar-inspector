@@ -1162,6 +1162,20 @@
               initial: "M"
             }
           ]
+        },
+        pending: {
+          banner: "此工作区通过平台应用进行评审，请先安装平台应用后继续。",
+          apps: [
+            {
+              github_app_id: 900102,
+              name: "Morning Star Official",
+              is_platform: true,
+              state: "pending",
+              meta: "尚未完成平台应用安装与配置",
+              tone: "accent",
+              initial: "M"
+            }
+          ]
         }
       }
     },
@@ -1276,14 +1290,25 @@
   function renderStep1() {
     const sc = activeScenarioData();
     if (sc.banner) {
+      const nextVariantLabel =
+        freeLockedVariant === "installed"
+          ? "切换为平台安装未完成"
+          : freeLockedVariant === "pending"
+            ? "切换为平台未安装"
+            : "切换为平台已安装";
       step1Banner.innerHTML = sc.hasVariants
-        ? `<span>${escapeHtml(sc.banner)}</span><button id="free-variant-toggle" type="button" class="btn btn-secondary btn-xs">${freeLockedVariant === "installed" ? "切换为平台未安装" : "切换为平台已安装"}</button>`
+        ? `<span>${escapeHtml(sc.banner)}</span><button id="free-variant-toggle" type="button" class="btn btn-secondary btn-xs">${nextVariantLabel}</button>`
         : `<span>${escapeHtml(sc.banner)}</span>`;
       step1Banner.classList.remove("hidden");
       const variantBtn = document.getElementById("free-variant-toggle");
       if (variantBtn) {
         variantBtn.addEventListener("click", () => {
-          freeLockedVariant = freeLockedVariant === "installed" ? "not_installed" : "installed";
+          freeLockedVariant =
+            freeLockedVariant === "installed"
+              ? "pending"
+              : freeLockedVariant === "pending"
+                ? "not_installed"
+                : "installed";
           syncSelectionForScenario();
           renderAll();
         });

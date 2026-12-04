@@ -51,6 +51,10 @@ type FixtureScenario = {
   expectedEmptyKey?: DictionaryKey;
   expectedAppsRoute?: string;
   expectedInstallRoute?: string;
+  platformApp?: {
+    slug: string | null;
+    installed: boolean;
+  } | null;
   apps: FixtureApp[];
   repositoriesByApp: Record<string, FixtureRepo[]>;
 };
@@ -80,6 +84,7 @@ type PrototypeFixture = {
       variants: {
         installed: FixtureScenario;
         not_installed: FixtureScenario;
+        pending: FixtureScenario;
       };
     };
     empty: FixtureScenario;
@@ -107,6 +112,9 @@ function scenarioByPath(name: string): FixtureScenario {
   if (name === "free-locked.installed") return FIXTURE.scenarios["free-locked"].variants.installed;
   if (name === "free-locked.not_installed") {
     return FIXTURE.scenarios["free-locked"].variants.not_installed;
+  }
+  if (name === "free-locked.pending") {
+    return FIXTURE.scenarios["free-locked"].variants.pending;
   }
   throw new Error(`unknown fixture scenario: ${name}`);
 }
@@ -146,15 +154,21 @@ function buildAppsApiPayload(scenario: FixtureScenario) {
     default_app: {
       bot_id: defaultCard?.id ?? null,
       github_app_id: scenario.defaultAppId,
-      platform_app: platform
-        ? {
-            id: platform.id,
-            github_app_id: platform.github_app_id,
-            name: platform.name,
-            slug: platform.slug,
-            installed: platform.installation.state === "installed",
-          }
-        : null,
+      platform_app:
+        scenario.platformApp === null
+          ? null
+          : platform
+            ? {
+                id: platform.id,
+                github_app_id: platform.github_app_id,
+                name: platform.name,
+                slug: scenario.platformApp ? scenario.platformApp.slug : platform.slug,
+                installed:
+                  scenario.platformApp !== undefined
+                    ? scenario.platformApp.installed
+                    : platform.installation.state === "installed",
+              }
+            : null,
     },
     shared_bots: [],
   };
@@ -522,6 +536,71 @@ describe("add-repository dialog prototype acceptance contract", () => {
     }
   });
 
+  test("scenario: free-locked.pending shows platformInstallRequired banner, dashed continue card, disables Step 2, and routes on click", async () => {
+    const scenario = FIXTURE.scenarios["free-locked"].variants.pending;
+    expect(scenario.platformApp?.installed).toBe(true);
+    const view = await mountScenario(scenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg !== null).toBe(true);
+      const text = dlg?.textContent ?? "";
+      expect(text).toContain(t("en", scenario.expectedBannerKey!));
+      expect(text).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+      expect(text).not.toContain(t("en", "targets.addDialog.noApps"));
+
+      const cards = [...(dlg?.querySelectorAll('[data-slot="add-app-card"]') ?? [])];
+      expect(cards).toHaveLength(1);
+      const card = cards[0] as unknown as DomElement;
+      expect(card.getAttribute("data-state")).toBe("pending");
+      expect(card.getAttribute("data-installable")).toBe("true");
+      expect(card.getAttribute("href")).toBe(`/dashboard/acme${scenario.expectedInstallRoute}`);
+      expect(card.textContent ?? "").toContain(t("en", "targets.addDialog.cardContinue"));
+
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("true");
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+      expect(view.requests.some((req) => req.url.endsWith("/installation-repositories"))).toBe(
+        false,
+      );
+
+      await view.click(card);
+      expect(view.dialog() === null).toBe(true);
+      expect(`${view.win.location.pathname}${view.win.location.search}`).toBe(
+        `/dashboard/acme${scenario.expectedInstallRoute}`,
+      );
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("Contract A8: Free-plan pending platform App with slug === null fails closed as platformUnavailable", async () => {
+    const baseScenario = FIXTURE.scenarios["free-locked"].variants.pending;
+    const sluglessScenario: FixtureScenario = {
+      ...baseScenario,
+      platformApp: baseScenario.platformApp ? { ...baseScenario.platformApp, slug: null } : null,
+      apps: baseScenario.apps.map((app) => ({ ...app, slug: null })),
+    };
+    const view = await mountScenario(sluglessScenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg?.textContent ?? "").toContain(t("en", "targets.addDialog.platformUnavailable"));
+      expect(dlg?.textContent ?? "").not.toContain(
+        t("en", "targets.addDialog.platformInstallRequired"),
+      );
+      expect(dlg?.querySelectorAll('[data-slot="add-app-card"]')).toHaveLength(0);
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("true");
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+      expect(view.requests.some((req) => req.url.endsWith("/installation-repositories"))).toBe(
+        false,
+      );
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("scenario: empty renders inline empty card in Step 1, disables Step 2, and closes dialog on jump", async () => {
     const scenario = FIXTURE.scenarios.empty;
     const view = await mountScenario(scenario, "en");
@@ -547,56 +626,59 @@ describe("add-repository dialog prototype acceptance contract", () => {
   });
 
   test("fixture interactions: focus-shows-10, query-u-truncates-to-10, query-ss-shows-5-with-disabled-pills", async () => {
+    const focusSpec = FIXTURE.interactions.find((entry) => entry.id === "focus-shows-10");
+    const queryUSpec = FIXTURE.interactions.find((entry) => entry.id === "query-u-truncates-to-10");
+    const querySsSpec = FIXTURE.interactions.find(
+      (entry) => entry.id === "query-ss-shows-5-with-disabled-pills",
+    );
+    expect(focusSpec !== undefined).toBe(true);
+    expect(queryUSpec !== undefined).toBe(true);
+    expect(querySsSpec !== undefined).toBe(true);
     const view = await mountScenario(FIXTURE.scenarios.multi, "zh_CN");
     try {
-      for (const interaction of FIXTURE.interactions) {
-        const id = String(interaction.id);
-        if (id === "focus-shows-10") {
-          await view.focusSearch();
-          expect(popoverOf(view.win) !== null).toBe(true);
-          expect(optionsOf(view.win)).toHaveLength(Number(interaction.expectedVisibleCount));
-          expect(popoverOf(view.win)?.textContent ?? "").toContain(
-            t("zh_CN", interaction.expectedHeaderKey as DictionaryKey, {
-              count: Number(interaction.expectedTotalCount),
-              cap: FIXTURE.repositoryListCap,
-            }),
-          );
-        } else if (id === "query-u-truncates-to-10") {
-          await view.typeQuery(String(interaction.query));
-          expect(popoverOf(view.win) !== null).toBe(true);
-          expect(optionsOf(view.win)).toHaveLength(Number(interaction.expectedVisibleCount));
-          expect(popoverOf(view.win)?.textContent ?? "").toContain(
-            t("zh_CN", interaction.expectedHeaderKey as DictionaryKey, {
-              count: Number(interaction.expectedTotalMatches),
-              cap: FIXTURE.repositoryListCap,
-            }),
-          );
-        } else if (id === "query-ss-shows-5-with-disabled-pills") {
-          await view.typeQuery(String(interaction.query));
-          const rows = optionsOf(view.win);
-          const expectedOptions = interaction.expectedOptions as Array<{
-            fullName: string;
-            disabled: boolean;
-            badgeKey: DictionaryKey | null;
-          }>;
-          expect(rows).toHaveLength(Number(interaction.expectedVisibleCount));
-          expect(popoverOf(view.win)?.textContent ?? "").toContain(
-            t("zh_CN", interaction.expectedHeaderKey as DictionaryKey, {
-              count: Number(interaction.expectedTotalMatches),
-            }),
-          );
-          for (let index = 0; index < expectedOptions.length; index += 1) {
-            const expected = expectedOptions[index]!;
-            const row = rows[index]!;
-            expect(row.textContent ?? "").toContain(expected.fullName);
-            expect(row.hasAttribute("disabled")).toBe(expected.disabled);
-            expect(row.querySelector("mark")?.textContent?.toLowerCase()).toBe(
-              String(interaction.query).toLowerCase(),
-            );
-            if (expected.badgeKey !== null) {
-              expect(row.textContent ?? "").toContain(t("zh_CN", expected.badgeKey));
-            }
-          }
+      await view.focusSearch();
+      expect(popoverOf(view.win) !== null).toBe(true);
+      expect(optionsOf(view.win)).toHaveLength(Number(focusSpec!.expectedVisibleCount));
+      expect(popoverOf(view.win)?.textContent ?? "").toContain(
+        t("zh_CN", focusSpec!.expectedHeaderKey as DictionaryKey, {
+          count: Number(focusSpec!.expectedTotalCount),
+          cap: FIXTURE.repositoryListCap,
+        }),
+      );
+
+      await view.typeQuery(String(queryUSpec!.query));
+      expect(popoverOf(view.win) !== null).toBe(true);
+      expect(optionsOf(view.win)).toHaveLength(Number(queryUSpec!.expectedVisibleCount));
+      expect(popoverOf(view.win)?.textContent ?? "").toContain(
+        t("zh_CN", queryUSpec!.expectedHeaderKey as DictionaryKey, {
+          count: Number(queryUSpec!.expectedTotalMatches),
+          cap: FIXTURE.repositoryListCap,
+        }),
+      );
+
+      await view.typeQuery(String(querySsSpec!.query));
+      const rows = optionsOf(view.win);
+      const expectedOptions = querySsSpec!.expectedOptions as Array<{
+        fullName: string;
+        disabled: boolean;
+        badgeKey: DictionaryKey | null;
+      }>;
+      expect(rows).toHaveLength(Number(querySsSpec!.expectedVisibleCount));
+      expect(popoverOf(view.win)?.textContent ?? "").toContain(
+        t("zh_CN", querySsSpec!.expectedHeaderKey as DictionaryKey, {
+          count: Number(querySsSpec!.expectedTotalMatches),
+        }),
+      );
+      for (let index = 0; index < expectedOptions.length; index += 1) {
+        const expected = expectedOptions[index]!;
+        const row = rows[index]!;
+        expect(row.textContent ?? "").toContain(expected.fullName);
+        expect(row.hasAttribute("disabled")).toBe(expected.disabled);
+        expect(row.querySelector("mark")?.textContent?.toLowerCase()).toBe(
+          String(querySsSpec!.query).toLowerCase(),
+        );
+        if (expected.badgeKey !== null) {
+          expect(row.textContent ?? "").toContain(t("zh_CN", expected.badgeKey));
         }
       }
     } finally {

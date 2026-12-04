@@ -681,6 +681,49 @@ describe("add-repository dialog (static SSR)", () => {
     expect(confirmDisabled(markup)).toBe(true);
   });
 
+  test("Free with a setup-incomplete (pending) platform App: shows platformInstallRequired and dashed continue card", () => {
+    const markup = renderBody({
+      apps: [
+        app({
+          is_platform: true,
+          installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+        }),
+      ],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: "acme-inspector", installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.noApps"));
+    expect(markup).toContain('data-state="pending"');
+    expect(markup).toContain('data-installable="true"');
+    expect(markup).toContain('href="/dashboard/acme/apps?install=9401"');
+    expect(markup).toContain(t("en", "targets.addDialog.cardContinue"));
+    expect(markup).toContain('data-slot="add-step-repositories" data-disabled="true"');
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
+  test("Free with a pending platform App that has no install destination (slug === null) fails closed as platformUnavailable", () => {
+    const markup = renderBody({
+      apps: [
+        app({
+          slug: null,
+          is_platform: true,
+          installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+        }),
+      ],
+      locked: true,
+      defaultAppId: 9401,
+      platformApp: { id: "bot-1", github_app_id: 9401, name: "Acme Inspector", slug: null, installed: true },
+    });
+    expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));
+    expect(markup).not.toContain(t("en", "targets.addDialog.platformInstallRequired"));
+    expect(markup).not.toContain('data-slot="add-app-card"');
+    expect(markup).toContain('data-slot="add-step-repositories" data-disabled="true"');
+    expect(confirmDisabled(markup)).toBe(true);
+  });
+
   test("Free with no platform App: fails closed with platformUnavailable and zero cards", () => {
     const markup = renderBody({ apps: [app()], locked: true, platformApp: null });
     expect(markup).toContain(t("en", "targets.addDialog.platformUnavailable"));

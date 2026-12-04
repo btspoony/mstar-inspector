@@ -506,20 +506,25 @@ export function AddRepositoryDialogBody({
       ? (orderedApps.find((app) => app.is_platform) ?? null)
       : (orderedApps.find((app) => app.app_id === pinnedId) ?? null);
 
-  // Contract A8: Free-plan fail-closed checks. An uninstalled platform App with
-  // no install destination (`slug === null`), an unresolvable platform App, or
-  // an installed platform App absent from the loaded list all fail closed with
-  // `platformUnavailable` while Step 2 and Confirm stay disabled.
-  const platformUnavailable =
-    platformApp === null || (!platformApp.installed && platformApp.slug === null);
+  // Contract A8: Free-plan fail-closed checks. An unresolvable platform App,
+  // a platform App absent from the loaded list while marked installed, or an
+  // uninstalled/setup-incomplete platform App with no install destination
+  // fails closed with `platformUnavailable` while Step 2 and Confirm stay disabled.
   const pinnedMissing =
-    locked &&
+    locked && platformApp !== null && platformApp.installed && pinnedCard === null;
+  const platformNotReady =
     platformApp !== null &&
-    platformApp.installed &&
-    (pinnedCard === null || pinnedCard.installation.state !== "installed");
+    (!platformApp.installed ||
+      (pinnedCard !== null && pinnedCard.installation.state !== "installed"));
+  const hasInstallDestination =
+    platformApp !== null &&
+    (pinnedCard !== null
+      ? pinnedCard.slug !== null
+      : platformApp.slug !== null && typeof platformApp.github_app_id === "number");
+  const platformUnavailable =
+    platformApp === null || (platformNotReady && !hasInstallDestination);
   const platformFailClosed = locked && (platformUnavailable || pinnedMissing);
-  const platformInstallRequired =
-    locked && !platformFailClosed && platformApp !== null && !platformApp.installed;
+  const platformInstallRequired = locked && !platformFailClosed && platformNotReady;
 
   const visibleApps: RepositoryAppOption[] = (() => {
     if (platformFailClosed) return [];
