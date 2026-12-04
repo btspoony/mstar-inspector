@@ -528,6 +528,30 @@ describe("createInsightsStore", () => {
     expect((await readTokenUsage(db, FIXTURE_SCOPE, { repo: { owner: "acme", repo: "old" } })).total.total).toBe(0);
   });
 
+  test("a target-scope summary ignores a stale repo name: the target id is authoritative (QC1-001)", async () => {
+    const db = createMigratedTestD1();
+    insertReview(db, {
+      id: "r-target-old-name",
+      owner: "acme",
+      repo: "old",
+      pr_number: 1,
+      reviewedAt: reviewedAt(1),
+      verdict: "needs fixes",
+      targetId: "target-renamed",
+      findings: [{ id: "f-target-old-name", severity: "must-fix", category: "logic", title: "Null deref risk", fingerprint: FP_X }],
+    });
+    db.raw
+      .prepare("UPDATE review_targets SET repo_owner = 'acme', repo_name = 'new' WHERE id = 'target-renamed'")
+      .run();
+
+    const scope = { kind: "target", targetId: "target-renamed", workspaceId: WORKSPACE } as const;
+    const unfiltered = await createInsightsStore(db, scope);
+    const stale = await createInsightsStore(db, { ...scope, repo: { owner: "acme", repo: "old" } });
+
+    expect(stale).toEqual(unfiltered);
+    expect(stale.reviewsTotal).toBe(1);
+  });
+
 
   test("findingsDistribution: day grid over the default window, zero-filled, ASC", async () => {
     const db = createMigratedTestD1();
