@@ -23,6 +23,7 @@ import {
   parseMembers,
   parseReviewUsage,
   parseSettings,
+  parseTokenUsage,
   parseUsableBots,
   parseProviderCatalog,
   parseSharedBots,
@@ -1497,5 +1498,46 @@ describe("default App payload block", () => {
     expect(calls[0]?.url).toBe("/dashboard/default/api/default-app");
     expect(calls[0]?.init.method).toBe("PATCH");
     expect(calls[0]?.init.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+  });
+});
+
+describe("token usage payload parser", () => {
+  const TOTALS = { requests: 1, input: 10, cache_read: 2, cache_write: 1, output: 5, total: 18, cost_usd: 0.25 };
+  const VALID = {
+    window_days: 30,
+    buckets: [{ provider: "ark", model: "deepseek-v4-flash", ...TOTALS }],
+    total: TOTALS,
+    attempts: 1,
+    trend: {
+      granularity: "day" as const,
+      buckets: [{ bucket_start: "2026-08-17", attempts: 1, ...TOTALS }],
+    },
+  };
+
+  test("accepts a valid payload with attempts and a day/week trend", () => {
+    expect(parseTokenUsage(VALID)).toEqual(VALID);
+    expect(
+      parseTokenUsage({ ...VALID, trend: { granularity: "week", buckets: [] } }),
+    ).not.toBeNull();
+  });
+
+  test("rejects malformed rows instead of half-rendering them", () => {
+    expect(parseTokenUsage(null)).toBeNull();
+    expect(parseTokenUsage({ ...VALID, attempts: "1" })).toBeNull();
+    expect(parseTokenUsage({ ...VALID, trend: { granularity: "month", buckets: [] } })).toBeNull();
+    expect(parseTokenUsage({ ...VALID, trend: { granularity: "day", buckets: "no" } })).toBeNull();
+    expect(
+      parseTokenUsage({
+        ...VALID,
+        trend: { granularity: "day", buckets: [{ ...TOTALS, attempts: 1 }] },
+      }),
+    ).toBeNull();
+    expect(
+      parseTokenUsage({
+        ...VALID,
+        trend: { granularity: "day", buckets: [{ bucket_start: "2026-08-17", ...TOTALS }] },
+      }),
+    ).toBeNull();
+    expect(parseTokenUsage({ ...VALID, buckets: [{ provider: "ark", ...TOTALS }] })).toBeNull();
   });
 });
