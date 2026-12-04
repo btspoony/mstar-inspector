@@ -964,9 +964,15 @@ export class SandboxV1 extends DurableObject {
       if (stdinReleased || stdinWriter === undefined) return;
       stdinReleased = true;
       if (abort) {
-        try {
-          if (atMs > Date.now()) await boundedAwait(stdinWriter.abort(), atMs);
-        } catch {}
+        // Start the abort BEFORE any deadline guard: a spent cleanup budget may
+        // skip WAITING for it, never the abort that releases the pending write.
+        const aborted = stdinWriter.abort().then(
+          () => undefined,
+          () => undefined,
+        );
+        if (atMs > Date.now()) {
+          await boundedAwait(aborted, atMs);
+        }
       }
       try {
         stdinWriter.releaseLock();

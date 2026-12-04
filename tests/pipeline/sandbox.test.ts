@@ -2432,6 +2432,101 @@ describe("SandboxV1 paid exec observer", () => {
     }
   });
 
+  test("the stdin abort starts even when the cleanup deadline is already spent", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let abortRequested = false;
+    let writeSettled = false;
+    let settleWrite: () => void = () => {};
+    const stdin = {
+      getWriter() {
+        return {
+          write() {
+            const pending = new Promise<void>((resolve) => {
+              settleWrite = resolve;
+            });
+            void pending.then(() => {
+              writeSettled = true;
+            });
+            return pending;
+          },
+          close: async () => {},
+          abort: async () => {
+            abortRequested = true;
+            settleWrite();
+          },
+          releaseLock: () => {},
+        };
+      },
+    } as unknown as WritableStream<Uint8Array>;
+    const stalled = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>(() => {});
+        },
+      });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: stalled(),
+        stderr: stalled(),
+        exitCode: Promise.reject(new Error("exit socket closed")),
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    jest.useFakeTimers();
+    try {
+      const cleanupBoundMs = 1_000;
+      let settled = false;
+      const pendingRead = sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { stdin: "{}", deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-32", redact: [] },
+      );
+      void pendingRead.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      const flush = async (): Promise<void> => {
+        for (let tick = 0; tick < 200; tick += 1) await Promise.resolve();
+      };
+      await flush();
+      jest.advanceTimersByTime(cleanupBoundMs);
+      await flush();
+      expect(settled).toBe(true);
+      // The deadline is spent when releaseStdin runs, but the abort must still
+      // be REQUESTED and the pending credential write must settle.
+      expect(abortRequested).toBe(true);
+      expect(writeSettled).toBe(true);
+      const read = await pendingRead;
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(parseForwarded(lines).filter((event) => event.event === "runner_exec_lost")).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+      log.mockRestore();
+    }
+  }, 10_000);
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);
