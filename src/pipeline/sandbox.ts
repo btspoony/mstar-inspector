@@ -184,9 +184,11 @@ function isRunnerProgressLine(line: string): boolean {
 /**
  * Redact one COMPLETE structured stderr line. JSON is decoded FIRST: an exact
  * credential containing a quote or backslash is escaped by the writer's
- * `JSON.stringify`, so matching the serialized text alone would miss it. String
- * values are redacted (exact, then shape) and the value re-serialized.
- * `null` means the line is not complete JSON: the caller must drop its content.
+ * `JSON.stringify`, so matching the serialized text alone would miss it. Keys
+ * and string values are redacted (exact, then shape) and the value
+ * re-serialized. A key that would collide after redaction gets a deterministic
+ * `#n` suffix; `null` means the line is not complete JSON, so the caller must
+ * drop its content.
  */
 function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
   let parsed: unknown;
@@ -199,7 +201,20 @@ function redactCompleteJsonLine(line: string, redact: readonly string[]): string
     if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
     if (Array.isArray(value)) return value.map(redactValue);
     if (value !== null && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactValue(item)]));
+      const out: Record<string, unknown> = {};
+      let index = 0;
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        const base = redactSecrets(redactExactSecrets(key, redact));
+        let safeKey = base;
+        let suffix = index;
+        while (Object.prototype.hasOwnProperty.call(out, safeKey)) {
+          safeKey = `${base}#${suffix}`;
+          suffix += 1;
+        }
+        out[safeKey] = redactValue(item);
+        index += 1;
+      }
+      return out;
     }
     return value;
   };

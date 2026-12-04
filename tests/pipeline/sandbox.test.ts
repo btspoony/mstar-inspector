@@ -1861,6 +1861,47 @@ describe("SandboxV1 paid exec observer", () => {
     }
   });
 
+  test("an escaped credential used as a JSON object key is redacted", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const structured = JSON.stringify({
+      event: "review_seat_note",
+      [secret]: "key-holder",
+      [`${secret}-tail`]: 1,
+      "[REDACTED]-tail": 2,
+    });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${structured}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-17", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_stderr");
+      expect(forwarded).toHaveLength(1);
+      const inner = JSON.parse(String(forwarded[0]!.line)) as Record<string, unknown>;
+      const keys = Object.keys(inner);
+      expect(keys).toContain("[REDACTED]");
+      expect(keys.some((key) => key.includes("credential-9f3a2b"))).toBe(false);
+      expect(keys.filter((key) => key.startsWith("[REDACTED]-tail"))).toHaveLength(2);
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain("credential-9f3a2b");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);
