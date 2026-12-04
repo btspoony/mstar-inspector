@@ -301,6 +301,9 @@ describe("the SPA parser applies the same domain", () => {
     ],
     shared_bots: [],
     pending_installations: [],
+    // C1 made the available catalog a required key; an App with no discovered
+    // installations is the complete shape, not a partial one.
+    available_apps: [],
   });
 
   test("a stored ceiling past the WRITE bound parses; only an unrepresentable one fails", () => {

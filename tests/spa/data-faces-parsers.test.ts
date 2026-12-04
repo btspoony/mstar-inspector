@@ -166,6 +166,7 @@ describe("parseApps — list chain rows", () => {
     viewer: { login: "mallory", role: "member" },
     month_plan_rp: null,
     default_app: null,
+    available_apps: [],
     apps: [
       {
         github_app_id: 123,
@@ -203,13 +204,13 @@ describe("parseApps — list chain rows", () => {
     // The server omits the ceiling ONLY in the declared unknown branch. An
     // absence otherwise would read as a KNOWN unlimited plan through `?? null`,
     // so the payload fails the parse instead of lying about the plan.
-    const absent = parseApps({ viewer: listPayload.viewer, apps: [], default_app: null });
+    const absent = parseApps({ viewer: listPayload.viewer, apps: [], available_apps: [], default_app: null });
     expect(absent).toBeNull();
     // The declared unknown state parses and carries its flag.
-    expect(parseApps({ viewer: listPayload.viewer, apps: [], quota_error: true, default_app: null })?.quota_error).toBe(true);
+    expect(parseApps({ viewer: listPayload.viewer, apps: [], available_apps: [], quota_error: true, default_app: null })?.quota_error).toBe(true);
     // `null` is the KNOWN unlimited spelling and stays valid.
     expect(
-      parseApps({ viewer: listPayload.viewer, apps: [], month_plan_rp: null, default_app: null }),
+      parseApps({ viewer: listPayload.viewer, apps: [], available_apps: [], month_plan_rp: null, default_app: null }),
     ).not.toBeNull();
   });
 
@@ -455,6 +456,7 @@ describe("parseApps — a pending row without can_bind is shown, not dropped", (
   const payload = (rows: unknown[]) => ({
     viewer: { login: "alice", role: "member" },
     apps: [],
+    available_apps: [],
     month_plan_rp: null,
     default_app: null,
     pending_installations: rows,
@@ -576,7 +578,7 @@ describe("amount guards — the parsers apply the writer's domain", () => {
   test("a non-object list row is refused, not rendered", () => {
     const { viewer } = { viewer: { login: "alice", role: "member" } };
     for (const bad of ["row", 7, null, [], undefined]) {
-      expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [bad] }), String(bad)).toBeNull();
+      expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [bad] }), String(bad)).toBeNull();
     }
     // A well-formed row beside a malformed one still fails the whole parse.
     const good = {
@@ -589,8 +591,8 @@ describe("amount guards — the parsers apply the writer's domain", () => {
       created_by: "alice",
       health: { latest: null, rejected24h: 0 },
     };
-    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [good, 42] })).toBeNull();
-    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [good] })).not.toBeNull();
+    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [good, 42] })).toBeNull();
+    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [good] })).not.toBeNull();
   });
 
   test("a list row's month block must carry a recorded spend and a price-bounded chain product", () => {
@@ -606,17 +608,17 @@ describe("amount guards — the parsers apply the writer's domain", () => {
       health: { latest: null, rejected24h: 0 },
       month: { used_rp: 40, owned: false, multiplier: 1 },
     };
-    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [row] })).not.toBeNull();
+    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [row] })).not.toBeNull();
     // The multiplier here is the CHAIN's product and the READ domain is any
     // positive finite number: a legal price edit or a sub-1 removal can lift an
     // admitted chain past the WRITE bound, and that must never fail the list.
-    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [{ ...row, month: { ...row.month, multiplier: 100 * 100 } }] })).not.toBeNull();
-    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [{ ...row, month: { ...row.month, multiplier: 10_000_000 } }] })).not.toBeNull();
+    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [{ ...row, month: { ...row.month, multiplier: 100 * 100 } }] })).not.toBeNull();
+    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [{ ...row, month: { ...row.month, multiplier: 10_000_000 } }] })).not.toBeNull();
     expect(
-      parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [{ ...row, month: { ...row.month, multiplier: CHAIN_MULTIPLIER_MAX + 1 } }] }),
+      parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [{ ...row, month: { ...row.month, multiplier: CHAIN_MULTIPLIER_MAX + 1 } }] }),
     ).not.toBeNull();
     expect(
-      parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [{ ...row, month: { ...row.month, multiplier: CHAIN_MULTIPLIER_MAX } }] }),
+      parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [{ ...row, month: { ...row.month, multiplier: CHAIN_MULTIPLIER_MAX } }] }),
     ).not.toBeNull();
     for (const bad of [
       { used_rp: 1.5, owned: false, multiplier: 1 },
@@ -626,10 +628,10 @@ describe("amount guards — the parsers apply the writer's domain", () => {
       { used_rp: 40, owned: "no", multiplier: 1 },
       "month",
     ]) {
-      expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [{ ...row, month: bad }] }), JSON.stringify(bad)).toBeNull();
+      expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [{ ...row, month: bad }] }), JSON.stringify(bad)).toBeNull();
     }
     // `null` is the "no chain mounted" fact the dash renders.
-    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, apps: [{ ...row, month: null }] })).not.toBeNull();
+    expect(parseApps({ viewer, month_plan_rp: null, default_app: null, available_apps: [], apps: [{ ...row, month: null }] })).not.toBeNull();
   });
 
   test("an overview without effective_ceiling is a failure, while explicit null is 'no ceiling'", () => {
