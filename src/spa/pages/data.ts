@@ -1471,13 +1471,22 @@ export type TokenUsageTotals = {
   total: number;
   cost_usd: number;
 };
-/** One (provider, model) bucket of `GET /api/targets/:targetId/token-usage`. */
+/** One (provider, model) bucket of the scoped token-usage read. */
 export type TokenUsageBucket = TokenUsageTotals & { provider: string; model: string };
-/** The token-usage payload — mirrors the dashboard store's wire shape. */
-export type TargetTokenUsage = {
+/** One zero-filled time bucket of the trend, carrying its own attempt count. */
+export type TokenUsageTrendPoint = TokenUsageTotals & { bucket_start: string; attempts: number };
+/** The window's time buckets, on the shared Insights day/week grid. */
+export type TokenUsageTrend = {
+  granularity: "day" | "week";
+  buckets: TokenUsageTrendPoint[];
+};
+/** The token-usage payload (target and workspace scopes) — mirrors the dashboard store's wire shape. */
+export type TokenUsagePayload = {
   window_days: number;
   buckets: TokenUsageBucket[];
   total: TokenUsageTotals;
+  attempts: number;
+  trend: TokenUsageTrend;
 };
 function isTokenUsageTotals(value: unknown): value is TokenUsageTotals {
   return (
@@ -1499,20 +1508,37 @@ function isTokenUsageBucket(value: unknown): value is TokenUsageBucket {
     isTokenUsageTotals(value)
   );
 }
-/** `GET /api/targets/:targetId/token-usage`'s 200 body, validated field by field — unknown shapes → null. */
-export function parseTargetTokenUsage(data: unknown): TargetTokenUsage | null {
+function isTokenUsageTrendPoint(value: unknown): value is TokenUsageTrendPoint {
+  return (
+    isRecord(value) &&
+    typeof value.bucket_start === "string" &&
+    typeof value.attempts === "number" &&
+    isTokenUsageTotals(value)
+  );
+}
+/** The token-usage routes' 200 body, validated field by field — unknown shapes → null. */
+export function parseTokenUsage(data: unknown): TokenUsagePayload | null {
   if (!isRecord(data) || typeof data.window_days !== "number") return null;
-  if (!Array.isArray(data.buckets) || !isTokenUsageTotals(data.total)) return null;
-  if (!data.buckets.every(isTokenUsageBucket)) return null;
-  return data as TargetTokenUsage;
+  if (!Array.isArray(data.buckets) || !data.buckets.every(isTokenUsageBucket)) return null;
+  if (!isTokenUsageTotals(data.total) || typeof data.attempts !== "number") return null;
+  const trend = data.trend;
+  if (!isRecord(trend) || (trend.granularity !== "day" && trend.granularity !== "week")) return null;
+  if (!Array.isArray(trend.buckets) || !trend.buckets.every(isTokenUsageTrendPoint)) return null;
+  return data as TokenUsagePayload;
 }
 /**
- * Token-usage URL — the target face only (`GET /api/targets/:targetId/
- * token-usage`); the workspace has no token-usage read (the plan defers a
- * workspace aggregate). `window` rides the page's insights window verbatim.
+ * Token-usage URL — `GET /api/targets/:targetId/token-usage` for one target,
+ * `GET /api/insights/token-usage` for the whole workspace. `window` rides the
+ * page's insights window verbatim. The `repo` filter is workspace-only (the
+ * target face is window-only by contract) and omitted when empty.
  */
-export function targetTokenUsageUrl(base: string, targetId: string, window: string): string {
-  return `${base}/api/targets/${encodeURIComponent(targetId)}/token-usage?${new URLSearchParams({ window }).toString()}`;
+export function scopedTokenUsageUrl(base: string, scope: ReadScope, window: string, repo: string): string {
+  const params = new URLSearchParams({ window });
+  if (scope.kind === "workspace") {
+    if (repo !== "") params.set("repo", repo);
+    return `${base}/api/insights/token-usage?${params.toString()}`;
+  }
+  return `${base}/api/targets/${encodeURIComponent(scope.targetId)}/token-usage?${params.toString()}`;
 }
 export type PullRequestState = "open" | "closed" | "merged";
 /**

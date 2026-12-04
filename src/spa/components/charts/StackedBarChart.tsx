@@ -12,15 +12,15 @@ export interface StackedSeries {
 }
 
 /**
- * One findings_distribution row (AD-652 wire shape — mirrors the
- * store type and the data.ts wire guard; the dashboard leaf exports no
- * types). `granularity` is wire-required (the B3 row guard rejects a
- * drifted row) but the chart face is identical for day and week buckets.
+ * One stacked time bucket: the page maps its own wire rows (findings
+ * distribution, token-usage trend) onto this generic face — `values` holds
+ * one number per series key. `granularity` is wire-required but the chart
+ * face is identical for day and week buckets.
  */
-export interface DistributionBucket {
+export interface StackedBucket {
   bucket_start: string;
   granularity: "day" | "week";
-  by_severity: Record<string, number>;
+  values: Record<string, number>;
 }
 
 const LEGEND_H = 24;
@@ -30,16 +30,22 @@ const PAD_R = 8;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
 const X_LABEL_MAX_VISIBLE = 8;
-const STACK_ID = "findings";
+const STACK_ID = "stack";
 
 export function StackedBarChart({
   buckets,
   series,
   ariaLabel,
+  formatValue,
+  axisWidth = Y_AXIS_W,
 }: {
-  buckets: readonly DistributionBucket[];
+  buckets: readonly StackedBucket[];
   series: readonly StackedSeries[];
   ariaLabel: string;
+  /** Optional value formatting (e.g. USD decimals) for the axis ticks and tooltip. */
+  formatValue?: (value: number) => string;
+  /** Y-axis width in px — widen when formatted ticks ("$0.0000", 7-digit token counts) need the room. */
+  axisWidth?: number;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -47,7 +53,7 @@ export function StackedBarChart({
 
   const data = buckets.map((bucket) => ({
     bucket_start: bucket.bucket_start,
-    ...Object.fromEntries(series.map((s): [string, number] => [s.key, bucket.by_severity[s.key] ?? 0])),
+    ...Object.fromEntries(series.map((s): [string, number] => [s.key, bucket.values[s.key] ?? 0])),
   }));
 
   return (
@@ -81,10 +87,16 @@ export function StackedBarChart({
           tickLine={false}
           height={AXIS_H}
         />
-        <YAxis width={Y_AXIS_W} allowDecimals={false} tickLine={false} />
+        <YAxis
+          width={axisWidth}
+          allowDecimals={formatValue !== undefined}
+          tickFormatter={formatValue}
+          tickLine={false}
+        />
         <Tooltip
           cursor={false}
           labelFormatter={(bucket) => formatDateLabel(String(bucket))}
+          formatter={formatValue === undefined ? undefined : (value) => formatValue(Number(value))}
           contentStyle={{
             backgroundColor: "var(--surface-card)",
             border: "1px solid var(--border-default)",
