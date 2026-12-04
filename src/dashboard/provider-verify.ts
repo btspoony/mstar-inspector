@@ -22,9 +22,10 @@
  * PROVIDER_IDS mirror (src/dashboard/app-config-store.ts) and parity-locked
  * by tests — the pipeline's PROVIDERS envName mapping (runner injection
  * surface) is irrelevant here. Built-in specs come from the vendored omp
- * snapshots in scripts/provider-catalog/ (the API-key provider union and its
- * `validate "models-endpoint"` entries), resolved through that snapshot's own
- * alias map; ids omp does not validate keep a hand-documented entry.
+ * catalog contract: the sole builtin (OpenCode) has no omp
+ * `validate "models-endpoint"` rule, so it keeps one documented entry. Every
+ * other Provider is a template row and is verified through its custom
+ * declaration's base URL, never here.
  *
  * Failure reasons are structured and documented per case:
  *   - `invalid_key`        401/403 — the provider refused the key (a 403 billing
@@ -44,8 +45,6 @@
  *                           (per-resource-host providers — see the table)
  */
 
-import ompApiKeyProviders from "../../scripts/provider-catalog/generated/omp-api-key-providers.json";
-import ompProviderVerify from "../../scripts/provider-catalog/generated/omp-provider-verify.json";
 import { PROVIDER_IDS_BUILTIN } from "../contracts/provider-catalog.generated";
 import { type CustomProviderApi } from "./app-config-store";
 
@@ -120,108 +119,39 @@ export type ProviderVerifySpec =
   | { kind: "probe"; url: string; auth: VerifyAuth; keyRejecting?: true }
   | { kind: "unsupported"; note: string };
 
-const OMP_MODELS_ENDPOINTS: Record<string, { url: string; headersHook?: string }> = Object.fromEntries(
-  ompProviderVerify.endpoints.map((entry) => [entry.id, entry]),
-);
-
-const OMP_ID_TO_CATALOG_ID: Record<string, string> = ompApiKeyProviders.excluded.alias;
-
-/** The omp provider id whose validate entry covers this inspector builtin
- *  (exported: the verify suite pins the alias resolution against the union
- *  snapshot). */
-export function ompProviderIdFor(providerId: string): string {
-  for (const [ompId, catalogId] of Object.entries(OMP_ID_TO_CATALOG_ID)) {
-    if (catalogId === providerId) return ompId;
-  }
-  return providerId;
-}
-
-function ompVerifySpec(providerId: string): Extract<ProviderVerifySpec, { kind: "models" }> | undefined {
-  const entry = OMP_MODELS_ENDPOINTS[ompProviderIdFor(providerId)];
-  if (entry === undefined || entry.headersHook !== undefined) return undefined;
-  return { kind: "models", url: entry.url, auth: "bearer", keyRejecting: true };
-}
-
 /**
- * The hand-documented specs for built-in ids omp 18.13.3 has no
+ * The hand-documented specs for builtin ids omp has no
  * `validate "models-endpoint"` entry for (DOCUMENTED_VERIFY_ENDPOINTS).
- * Cross-checked 2026-10-30; every row is a GET against a models or identity
+ * Cross-checked 2026-12-03; every row is a GET against a models or identity
  * endpoint — never an inference call. Each models/probe row carries
- * `keyRejecting: true` unless the endpoint answers a bogus key with 2xx
- * (kilo / umans / openrouter publish their model list, so a 2xx there only
- * proves reachability); that marker, derived below, IS the key-rejecting
- * allow-list — never a second hand-copied URL list.
+ * `keyRejecting: true` unless the endpoint answers a bogus key with 2xx; that
+ * marker, derived below, IS the key-rejecting allow-list — never a second
+ * hand-copied URL list.
  *
  * | provider        | kind     | endpoint (auth)                                 | source |
  * |-----------------|----------|-------------------------------------------------|-------|
- * | anthropic       | models   | https://api.anthropic.com/v1/models (x-api-key + anthropic-version) | documented (docs.anthropic.com); omp's anthropic rule ships no api-key models-endpoint entry |
- * | openai          | models   | https://api.openai.com/v1/models (Bearer)       | documented |
- * | gemini          | models   | https://generativelanguage.googleapis.com/v1beta/models (x-goog-api-key) | documented (ai.google.dev); key in header, never the URL; omp's `google` rule carries no models-endpoint entry |
- * | copilot         | probe    | GET https://api.github.com/user (Bearer)        | COPILOT_GITHUB_TOKEN is a GitHub token; the GitHub REST probe proves token validity (a 401 there means the token is dead). Copilot seat entitlement stays a runner-time check. |
- * | azure-openai    | unsupported | —                                            | Azure resource host is per-deployment (AZURE_OPENAI_ENDPOINT); the dashboard stores only the key — no probeable host. |
- * | groq            | models   | https://api.groq.com/openai/v1/models (Bearer)  | documented, OpenAI shape |
- * | cerebras        | models   | https://api.cerebras.ai/v1/models (Bearer)      | documented, OpenAI shape; omp validates a Cerebras key with a chat completion (inference), which the dashboard must not do |
- * | openrouter      | models   | https://openrouter.ai/api/v1/models (Bearer)    | documented public catalog: it answers 200 for any bearer, so the save records the weaker `reachable` (allow-list below) while the list still fills the chain dropdown. `GET /api/v1/auth/key` is the stricter check omp validates a key with, deliberately NOT this spec — it answers account data, so the verified-model cache would stay empty and OpenRouter would offer no selectable model |
- * | mistral         | models   | https://api.mistral.ai/v1/models (Bearer)       | documented, OpenAI shape |
- * | minimax         | models   | https://api.minimax.io/v1/models (Bearer)       | documented (platform.minimax.io list-models reference) |
  * | opencode        | models   | https://opencode.ai/zen/v1/models (Bearer)      | OpenCode Zen docs list the endpoint; auth presumed Bearer Zen key [INFERENCE] |
- * | cursor          | models   | GET https://api.cursor.com/v1/models (Bearer)   | Cloud Agents API (cursor.com/docs/api) exposes GET /v1/models — a 2xx list is cached (a real dropdown), 401 still maps to invalid_key; CURSOR_ACCESS_TOKEN rides the omp cursor provider (api2.cursor.sh proxy) at review time — a token rejected here but fine there should move this entry to the proxy surface [INFERENCE] |
- * | ai-gateway      | unsupported | —                                            | Cloudflare AI Gateway path needs account + gateway ids; key alone has no fixed host. |
- * | ark             | models   | https://ark.cn-beijing.volces.com/api/v3/models (Bearer) | OpenAI-compatible base confirmed (ark.cn-beijing.volces.com/api/v3); /models is the standard path — if Ark 404s it, move to probe [INFERENCE] |
- * | kilo            | models   | https://api.kilo.ai/api/gateway/models (Bearer) | documented gateway base (models.dev `kilo`); the model list is PUBLIC — a bogus key is answered 200 (probed 2026-10-30), so the probe records the weaker `reachable`, never `ok` |
- * | zai             | models   | https://api.z.ai/api/paas/v4/models (Bearer) | MEASURED, not documented: outside the omp auth rules, a forged key returns 401 (measured 2026-10-30); re-measure if upstream changes. omp validates a Z.AI key with a chat completion, which this module must not do. |
- * | umans           | models   | https://api.code.umans.ai/v1/models (Bearer)    | documented app.umans.ai code base; the model list is PUBLIC — a bogus key is answered 200 (probed 2026-10-30), so the probe records the weaker `reachable`, never `ok` |
- *
- * xai and wafer-serverless are deliberately ABSENT: omp's vendored validate
- * data supplies both URLs, so PROVIDER_VERIFY_ENDPOINTS takes them from
- * ompVerifySpec (a broken derivation then fails the parity test instead of
- * silently leaving a provider unverifiable).
  */
 const DOCUMENTED_VERIFY_ENDPOINTS: Record<string, ProviderVerifySpec> = {
-  anthropic: { kind: "models", url: "https://api.anthropic.com/v1/models", auth: "x-api-key", anthropicVersion: true, keyRejecting: true },
-  openai: { kind: "models", url: "https://api.openai.com/v1/models", auth: "bearer", keyRejecting: true },
-  gemini: { kind: "models", url: "https://generativelanguage.googleapis.com/v1beta/models", auth: "x-goog-api-key", keyRejecting: true },
-  copilot: { kind: "probe", url: "https://api.github.com/user", auth: "bearer", keyRejecting: true },
-  "azure-openai": {
-    kind: "unsupported",
-    note: "Azure resource host is per-deployment (AZURE_OPENAI_ENDPOINT); the dashboard stores only the key — no probeable host",
-  },
-  groq: { kind: "models", url: "https://api.groq.com/openai/v1/models", auth: "bearer", keyRejecting: true },
-  cerebras: { kind: "models", url: "https://api.cerebras.ai/v1/models", auth: "bearer", keyRejecting: true },
-  openrouter: { kind: "models", url: "https://openrouter.ai/api/v1/models", auth: "bearer" },
-  kilo: { kind: "models", url: "https://api.kilo.ai/api/gateway/models", auth: "bearer" },
-  mistral: { kind: "models", url: "https://api.mistral.ai/v1/models", auth: "bearer", keyRejecting: true },
-  zai: { kind: "models", url: "https://api.z.ai/api/paas/v4/models", auth: "bearer", keyRejecting: true },
-  umans: { kind: "models", url: "https://api.code.umans.ai/v1/models", auth: "bearer" },
-  minimax: { kind: "models", url: "https://api.minimax.io/v1/models", auth: "bearer", keyRejecting: true },
   opencode: { kind: "models", url: "https://opencode.ai/zen/v1/models", auth: "bearer", keyRejecting: true },
-  cursor: { kind: "models", url: "https://api.cursor.com/v1/models", auth: "bearer", keyRejecting: true },
-  "ai-gateway": {
-    kind: "unsupported",
-    note: "Cloudflare AI Gateway path needs account + gateway ids; the key alone has no fixed host",
-  },
-  ark: { kind: "models", url: "https://ark.cn-beijing.volces.com/api/v3/models", auth: "bearer", keyRejecting: true },
 };
 
 /**
  * PROVIDER_VERIFY_ENDPOINTS — keyed exactly by the builtin tier's id list
  * (PROVIDER_IDS_BUILTIN, the same sequence the dashboard's PROVIDER_IDS
- * mirrors; parity-locked by tests). The vendored omp validate data answers
- * wherever it covers an id; the documented table answers for the rest. A
- * builtin neither source covers fails loudly at module load instead of
- * shipping a provider the settings face cannot verify.
+ * mirrors; parity-locked by tests). A builtin the documented table does not
+ * cover fails loudly at module load instead of shipping a provider the
+ * settings face cannot verify.
  */
 export const PROVIDER_VERIFY_ENDPOINTS: Record<string, ProviderVerifySpec> = Object.fromEntries(
   PROVIDER_IDS_BUILTIN.map((id) => [id, verifySpecFor(id)]),
 );
 
 function verifySpecFor(id: string): ProviderVerifySpec {
-  const derived = ompVerifySpec(id);
-  if (derived !== undefined) return derived;
   const documented = DOCUMENTED_VERIFY_ENDPOINTS[id];
   if (documented === undefined) {
     throw new Error(
-      `no verify spec for builtin provider ${JSON.stringify(id)} — vendor omp's validate entry or add a documented row`,
+      `no verify spec for builtin provider ${JSON.stringify(id)} — add a documented row`,
     );
   }
   return documented;

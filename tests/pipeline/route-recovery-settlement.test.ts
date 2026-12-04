@@ -110,7 +110,7 @@ async function makeDeps(db: TestD1, failureStore?: FailureStore): Promise<Proces
       [
         TEST_APP_ID,
         {
-          appCfg: { keys: { ark: ["sk-test"] }, modelChain: "ark/deepseek-v4-flash" },
+          appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4.1-flash" },
           modelOverrides: undefined,
           customProviders: undefined,
         },

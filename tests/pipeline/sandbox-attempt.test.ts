@@ -422,7 +422,7 @@ describe("collection refuses an unproven container", () => {
     headSha: SHA,
     token: "ghs_sandbox_read",
     level: "default" as const,
-    appCfg: { keys: {}, modelChain: "ark/deepseek-v4-flash" },
+    appCfg: { keys: {}, modelChain: "opencode/deepseek-v4.1-flash" },
     fields: {},
     reconFacts: [],
     modelOverrides: undefined,
@@ -529,7 +529,7 @@ describe("collection refuses an unproven container", () => {
     };
 
     const input = executionInput(sandbox as never, db);
-    input.appCfg = { keys: { ark: [credential] }, modelChain: "ark/deepseek-v4-flash" };
+    input.appCfg = { keys: { opencode: [credential] }, modelChain: "opencode/deepseek-v4.1-flash" };
     const attemptLog: Array<{ fields: Record<string, unknown>; msg: string | undefined }> = [];
     input.deps.log = {
       info: () => {},

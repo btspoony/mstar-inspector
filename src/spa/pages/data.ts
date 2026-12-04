@@ -450,6 +450,9 @@ export type CatalogProvider = {
   eligibility: ProviderEligibility;
   display_group: "common" | "catalog";
   protocols?: CatalogProtocolOption[];
+  /** Discoverable only: native protocols are not declarable, so the add flow
+   *  uses the console/custom-endpoint branch instead of materialization. */
+  catalog_only?: boolean;
 };
 /** The row's vocabulary for the protocol a declaration materialized: the
  *  matching option's list, else the row's own (the default protocol's). */
@@ -2678,6 +2681,7 @@ function isCatalogProviderList(value: unknown): value is CatalogProvider[] {
         typeof row.verifiable === "boolean" &&
         typeof row.usage_probe === "boolean" &&
         (row.protocols === undefined || isCatalogProtocolOptions(row.protocols)) &&
+        (row.catalog_only === undefined || typeof row.catalog_only === "boolean") &&
         isStringArray(row.models),
     )
   );
@@ -2716,6 +2720,7 @@ export function selectedCatalogProvider(
 }
 /** The selected entry's configuration requirements — the form the add flow transitions to. */
 export function providerFormKind(provider: CatalogProvider): ProviderFormKind {
+  if (provider.catalog_only === true) return "console";
   if (provider.tier === "template") return "template";
   if (!provider.verifiable) return "console";
   return "key";

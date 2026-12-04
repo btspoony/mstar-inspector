@@ -343,13 +343,11 @@ describe("provider combobox", () => {
   });
 
   const catalog: CatalogProvider[] = [
-    commonEntry("anthropic", "Anthropic"),
-    commonEntry("openai", "OpenAI"),
-    commonEntry("gemini", "Google Gemini"),
-    commonEntry("copilot", "GitHub Copilot"),
-    commonEntry("xai", "xAI"),
+    commonEntry("opencode", "OpenCode"),
     catalogEntry("mistral", "Mistral AI", { tier: "template", eligibility: "template" }),
     catalogEntry("workers-ai", "Workers AI", { tier: "template", eligibility: "template" }),
+    catalogEntry("gemini", "Google Gemini", { tier: "template", eligibility: "template" }),
+    catalogEntry("copilot", "GitHub Copilot", { tier: "template", eligibility: "template" }),
     catalogEntry("gemini-image", "Gemini Image", { eligibility: "unavailable" }),
   ];
 
@@ -363,12 +361,12 @@ describe("provider combobox", () => {
     expect(filterCatalogProviders(catalog, "zzz-no-match")).toEqual([]);
   });
 
-  test("the pure grouping puts the frozen common 5 first; catalog holds the rest", () => {
-    expect([...PROVIDER_IDS_COMMON]).toEqual(["anthropic", "openai", "gemini", "copilot", "xai"]);
+  test("the pure grouping puts the sole common row first; catalog holds the rest", () => {
+    expect([...PROVIDER_IDS_COMMON]).toEqual(["opencode"]);
     const groups = groupCatalogProviders(catalog);
     expect(groups.common.map((p) => p.id)).toEqual([...PROVIDER_IDS_COMMON]);
     expect(groups.common.every((p) => p.display_group === "common")).toBe(true);
-    expect(groups.catalog.map((p) => p.id)).toEqual(["mistral", "workers-ai", "gemini-image"]);
+    expect(groups.catalog.map((p) => p.id)).toEqual(["mistral", "workers-ai", "gemini", "copilot", "gemini-image"]);
     expect(groups.catalog.every((p) => p.display_group === "catalog")).toBe(true);
   });
 
@@ -464,18 +462,18 @@ describe("provider combobox", () => {
         }),
       );
     const full = panel();
-    expect(full).toContain('id="lb-option-anthropic"');
+    expect(full).toContain('id="lb-option-opencode"');
     expect(full).toContain('id="lb-option-gemini"');
     expect(full).toContain('id="lb-option-gemini-image"');
-    expect(full.match(/role="option"/g)).toHaveLength(8);
+    expect(full.match(/role="option"/g)).toHaveLength(6);
     expect(full).not.toContain('data-active="true"');
-    const openaiAt = panel({ activeId: "lb-option-openai" });
-    expect(openaiAt.match(/data-active="true"/g)).toHaveLength(1);
-    const openaiRow = openaiAt.slice(
-      openaiAt.indexOf('id="lb-option-openai"'),
-      openaiAt.indexOf("</div>", openaiAt.indexOf('id="lb-option-openai"')),
+    const activeAt = panel({ activeId: "lb-option-mistral" });
+    expect(activeAt.match(/data-active="true"/g)).toHaveLength(1);
+    const activeRow = activeAt.slice(
+      activeAt.indexOf('id="lb-option-mistral"'),
+      activeAt.indexOf("</div>", activeAt.indexOf('id="lb-option-mistral"')),
     );
-    expect(openaiRow).toContain('data-active="true"');
+    expect(activeRow).toContain('data-active="true"');
     const empty = panel({ query: "zzz-no-match" });
     expect(empty).toContain('id="lb"');
     expect(empty).toContain("No providers match");

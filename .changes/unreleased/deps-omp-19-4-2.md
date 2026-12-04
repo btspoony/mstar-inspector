@@ -1,0 +1,8 @@
+---
+category: Changed
+---
+
+- **omp SDK 19.4.2 across root and runner**: the root and `packages/runner` manifests both move `@oh-my-pi/pi-coding-agent` from `19.4.1` to `19.4.2`, and both lockfiles re-resolve so the entire `@oh-my-pi/*` family stays on a single 19.4.2 copy. The harness engine, CLI and image ref stay on 5.1.0. 19.4.2's advertised breaking changes (`CursorExecHandlers.mcpEffect`, `withThinkingLoopGuard` taking the request context, `complete`/`completeSimple` no longer re-sampling a thinking-loop error, and OpenAI-compatible requests omitting `top_k` unless advertised) are not used by this repo's session options or review runner, so no runtime contract change is included. The vendored provider-catalog snapshots are re-extracted from the installed `@oh-my-pi/pi-catalog` 19.4.2 using the existing models.dev 2026-12-03 input; the recorded source version and extraction date move, and the package's vocabulary updates (including newly listed models) are included. The `# image-inputs:` fingerprint is refreshed in the same commit because `packages/runner/package.json` and its lockfile are image inputs.
+
+<!-- CN -->
+- **omp SDK 升至 19.4.2（根与 runner）**：根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 均从 `19.4.1` 升到 `19.4.2`，两个 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.4.2 副本。harness engine、CLI 与镜像 ref 仍停留在 5.1.0。19.4.2 声明的破坏性变更（`CursorExecHandlers.mcpEffect`、`withThinkingLoopGuard` 改为接收 request context、`complete`/`completeSimple` 不再对 thinking-loop 错误重采样，以及 OpenAI 兼容请求仅在路由声明时携带 `top_k`）未被本仓库的 session 选项或 review runner 使用，因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.4.2 按既有 models.dev 2026-12-03 输入重新提取了 vendored provider-catalog 快照；记录的源版本与提取日期更新，并纳入该包带来的词汇更新（含新列出的模型）。同一提交中刷新了 `# image-inputs:` 指纹，因为 `packages/runner/package.json` 及其 lock 是镜像输入。

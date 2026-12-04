@@ -131,15 +131,15 @@ describe("settings 400 key transport", () => {
     rawRun(db, "UPDATE review_bots SET sandbox_image_id = 'legacy-runtime' WHERE id = ?", app.id);
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: sk("ant-123"),
     });
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       key: "settings.error.providerUnavailableOnHarness",
       message:
-        "anthropic is not available under this App's selected runtime harness (legacy-runtime) — nothing was stored.",
-      params: { provider: "anthropic", image: "legacy-runtime" },
+        "opencode is not available under this App's selected runtime harness (legacy-runtime) — nothing was stored.",
+      params: { provider: "opencode", image: "legacy-runtime" },
     });
   });
 
@@ -188,7 +188,7 @@ describe("settings 400 key transport", () => {
     const { db } = await seededWorld();
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-custom-provider",
-      provider_id: "anthropic",
+      provider_id: "opencode",
       base_url: "https://example.com/v1",
       api: "openai-completions",
       model_ids: "local-7b",
@@ -197,8 +197,8 @@ describe("settings 400 key transport", () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       key: "settings.error.providerIdBuiltin",
-      message: "anthropic is a built-in provider — custom providers must use a new id. Nothing was stored.",
-      params: { provider: "anthropic" },
+      message: "opencode is a built-in provider — custom providers must use a new id. Nothing was stored.",
+      params: { provider: "opencode" },
     });
   });
 
@@ -274,7 +274,7 @@ describe("F1: a `!`-prefixed key is refused where the operator types it", () => 
     const { db } = await seededWorld();
     const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
       op: "add-key",
-      provider: "anthropic",
+      provider: "opencode",
       key: COMMAND_KEY,
     });
     expect(res.status).toBe(400);
@@ -288,7 +288,7 @@ describe("F1: a `!`-prefixed key is refused where the operator types it", () => 
 
   test("keys/verify → keyed 400 on the closed reason enum, zero writes", async () => {
     const { db } = await seededWorld();
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: COMMAND_KEY });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: COMMAND_KEY });
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       ok: false,
@@ -333,7 +333,7 @@ describe("F1: a `!`-prefixed key is refused where the operator types it", () => 
     try {
       const res = await postForm(SETTINGS, "mallory", makeEnv(db), {
         op: "add-key",
-        provider: "anthropic",
+        provider: "opencode",
         key: sk("ant-mid!bang-1234"),
       });
       expect(res.status).toBe(200);
@@ -375,15 +375,15 @@ describe("CARRY-2: verify-route eligibility rejection gains the keyed face", () 
   test("/keys/verify precheck → same key as the settings POST family, reason unchanged", async () => {
     const { db, app } = await seededWorld();
     rawRun(db, "UPDATE review_bots SET sandbox_image_id = 'legacy-runtime' WHERE id = ?", app.id);
-    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: sk("ant-123") });
+    const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: sk("ant-123") });
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({
       ok: false,
       reason: "unsupported_provider",
       key: "settings.error.providerUnavailableOnHarness",
       message:
-        "anthropic is not available under this App's selected runtime harness (legacy-runtime) — nothing was stored.",
-      params: { provider: "anthropic", image: "legacy-runtime" },
+        "opencode is not available under this App's selected runtime harness (legacy-runtime) — nothing was stored.",
+      params: { provider: "opencode", image: "legacy-runtime" },
     });
   });
 });
@@ -396,7 +396,7 @@ describe("verify route: a spent provider account keeps its own reason", () => {
         new Response(JSON.stringify({ error: { message: "insufficient credits" } }), { status: 402 })) as unknown as typeof fetch,
     );
     try {
-      const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "anthropic", key: sk("ant-123") });
+      const res = await postForm(VERIFY, "mallory", makeEnv(db), { provider: "opencode", key: sk("ant-123") });
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ ok: false, reason: "quota_exhausted" });
       expect(rawCount(db, "bot_provider_keys")).toBe(0);

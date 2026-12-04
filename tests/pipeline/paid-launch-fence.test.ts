@@ -157,7 +157,7 @@ function executionInput(sandbox: SandboxDouble, db: TestD1) {
     headSha: SHA,
     token: "ghs_sandbox_read",
     level: "default" as const,
-    appCfg: { keys: {}, modelChain: "ark/deepseek-v4-flash" },
+    appCfg: { keys: {}, modelChain: "opencode/deepseek-v4.1-flash" },
     fields: {},
     reconFacts: [],
     modelOverrides: undefined,
@@ -460,7 +460,7 @@ describe("no runner output reaches durable storage before redaction", () => {
 
     const execution = await runReviewAttempt({
       ...executionInput(sandbox, db),
-      appCfg: { keys: { ark: [secret] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [secret] }, modelChain: "opencode/deepseek-v4.1-flash" },
       prContext: { prBody: "", issues: [] },
     });
 
@@ -493,7 +493,7 @@ describe("no runner output reaches durable storage before redaction", () => {
 
     const execution = await runReviewAttempt({
       ...executionInput(sandboxDouble({ marker: "present", paidStdout: stdout }), db),
-      appCfg: { keys: { ark: [secret] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [secret] }, modelChain: "opencode/deepseek-v4.1-flash" },
     });
 
     const stored = db.raw
@@ -532,7 +532,7 @@ describe("no runner output reaches durable storage before redaction", () => {
 
     await runReviewAttempt({
       ...executionInput(sandboxDouble({ marker: "present", paidStdout: stdout }), db),
-      appCfg: { keys: { ark: [key] }, modelChain: "ark/deepseek-v4-flash" },
+      appCfg: { keys: { opencode: [key] }, modelChain: "opencode/deepseek-v4.1-flash" },
     });
 
     const stored = db.raw

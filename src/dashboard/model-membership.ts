@@ -1,3 +1,5 @@
+import { runtimeProviderId } from "../contracts/provider-catalog.generated";
+
 import type { VerifiedModels } from "./app-config-store";
 
 /**
@@ -129,12 +131,15 @@ export function findFailingSelector(
     if (parsed === null) continue;
     const { literal, model } = parsed;
     const holds = (ids: readonly string[]): boolean => ids.includes(literal) || (model !== literal && ids.includes(model));
-    const customDecl = customById.get(parsed.provider);
+    const runtimeProvider = runtimeProviderId(parsed.provider);
+    const customDecl = customById.get(parsed.provider) ?? customById.get(runtimeProvider);
     if (customDecl) {
       if (!customDecl.has_keys || !holds(customDecl.model_ids)) return selector;
       continue;
     }
-    const cache = cacheByProvider.get(parsed.provider);
+    // A stored chain keeps its retired product id; the cache may hold the
+    // upstream runtime id (or vice versa). Membership is canonical.
+    const cache = cacheByProvider.get(parsed.provider) ?? cacheByProvider.get(runtimeProvider);
     if (cache && cache.models.length > 0 && !holds(cache.models)) {
       return selector;
     }

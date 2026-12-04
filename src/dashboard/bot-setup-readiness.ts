@@ -8,12 +8,14 @@ import {
   PROVIDER_IDS,
   assertCustomProviderModelIds,
   assertCustomProviderModelsMeta,
+  isLegacyRuntimeClaimedId,
   isValidCustomProviderBaseUrl,
   parseModelChain,
   readBotSetupConfigs,
   type AppConfigD1,
   type BotSetupConfig,
 } from "./app-config-store";
+import { runtimeProviderId } from "../contracts/provider-catalog.generated";
 import { findFailingSelector, selectorBase } from "./model-membership";
 
 export type BotSetupReadiness = {
@@ -58,8 +60,14 @@ export function classifyBotSetupReadiness(
     for (const selector of selectors) {
       const parsed = selectorBase(selector);
       if (parsed === null || parsed.literal.trim() === "") return notReady("configuration_invalid");
-      if (PROVIDER_IDS.includes(parsed.provider)) {
-        if (!config.providers.includes(parsed.provider)) return notReady("provider_configuration_missing");
+      // The builtin tier is `opencode` alone, but ids it retired keep working
+      // for stored keys and chains; both are compared by runtime id so a
+      // `gemini` selector is satisfied by a stored `google` key.
+      if (PROVIDER_IDS.includes(parsed.provider) || isLegacyRuntimeClaimedId(parsed.provider)) {
+        const runtime = runtimeProviderId(parsed.provider);
+        if (!config.providers.some((provider) => runtimeProviderId(provider) === runtime)) {
+          return notReady("provider_configuration_missing");
+        }
         continue;
       }
       const declaration = custom.get(parsed.provider);

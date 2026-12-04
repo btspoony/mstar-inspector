@@ -1019,7 +1019,16 @@ describe("provider catalog rows + add selection", () => {
       eligibility: "template",
     };
     const consoleRow: CatalogProvider = { ...catalogRow, id: "azure-openai", verifiable: false };
-    const catalog: CatalogProvider[] = [builtinRow, templateRow, consoleRow];
+    const catalogOnlyRow: CatalogProvider = {
+      ...catalogRow,
+      id: "google",
+      label: "Google",
+      tier: "template",
+      eligibility: "template",
+      verifiable: false,
+      catalog_only: true,
+    };
+    const catalog: CatalogProvider[] = [builtinRow, templateRow, consoleRow, catalogOnlyRow];
     expect(selectedCatalogProvider(catalog, "workers-ai")?.id).toBe("workers-ai");
     expect(selectedCatalogProvider(catalog, "not-in-catalog")).toBeNull();
     expect(selectedCatalogProvider(catalog, undefined)).toBeNull();
@@ -1028,6 +1037,7 @@ describe("provider catalog rows + add selection", () => {
     expect(providerFormKind(builtinRow)).toBe("key");
     expect(providerFormKind(templateRow)).toBe("template");
     expect(providerFormKind(consoleRow)).toBe("console");
+    expect(providerFormKind(catalogOnlyRow)).toBe("console");
   });
 
   test("saved provider refresh: stored keys and custom declarations parse as the configured list", () => {

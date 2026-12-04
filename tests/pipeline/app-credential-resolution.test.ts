@@ -67,8 +67,8 @@ async function seedApp(db: ReturnType<typeof createTestD1>, opts: SeedOptions): 
   const configStore = createAppConfigStore(db, TEST_KEY);
   // F12: these seeds own the bot they configure.
   const authority = { botId: id, workspaceId: "default", role: "owner" as const };
-  await configStore.setModelChain(authority, id, "ark/deepseek-v4-flash");
-  await configStore.addProviderKey(authority, id, "ark", "ark-key");
+  await configStore.setModelChain(authority, id, "opencode/deepseek-v4.1-flash");
+  await configStore.addProviderKey(authority, id, "opencode", "opencode-key");
   return { id, targetId };
 }
 
@@ -252,8 +252,8 @@ describe("consumer bot/target resolution (lock L4)", () => {
     await configStore.addProviderKey(
       { botId: appX.id, workspaceId: "default", role: "owner" },
       appX.id,
-      "ark",
-      "second-ark-key",
+      "opencode",
+      "second-opencode-key",
     );
     const consumer = createReviewConsumer(makeEnv({ DB: db as never }), testLog, testOverrides);
 
@@ -264,7 +264,7 @@ describe("consumer bot/target resolution (lock L4)", () => {
     const runnerOptions = runnerCall!.opts as { env: Record<string, string>; stdin?: string };
     expect(runnerOptions.env.ARK_API_KEY).toBeUndefined();
     const { pools } = JSON.parse(runnerOptions.stdin!) as { pools: Record<string, string[]> };
-    expect(pools.ark).toHaveLength(2);
+    expect(pools["opencode-zen"]).toHaveLength(2);
     expect(Object.keys(runnerOptions.env).filter((name) => name.startsWith("MSTAR_POOL_"))).toEqual([]);
     expect(factoryCreds).toHaveLength(1);
     expect(factoryCreds[0]!.cred).toEqual({ APP_ID: "111222", PRIVATE_KEY: PEM_X });
@@ -740,8 +740,8 @@ describe("per-App pause ack-skip (architect lock L4)", () => {
       .run(appX.targetId, row.id, row.name);
     const configStore = createAppConfigStore(db, TEST_KEY);
     const authority = { botId: row.id, workspaceId: "default", role: "owner" as const };
-    await configStore.setModelChain(authority, row.id, "ark/deepseek-v4-flash");
-    await configStore.addProviderKey(authority, row.id, "ark", "ark-key");
+    await configStore.setModelChain(authority, row.id, "opencode/deepseek-v4.1-flash");
+    await configStore.addProviderKey(authority, row.id, "opencode", "opencode-key");
     await consumer(makeBatch(makePayload({ pr_number: 44, botRef: { appId: appX.id, botId: appX.id }, targetId: appX.targetId })));
     expect(factoryCreds).toHaveLength(2);
     expect(factoryCreds[1]!.cred).toEqual({ APP_ID: "111222", PRIVATE_KEY: PEM_X });

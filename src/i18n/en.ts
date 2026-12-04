@@ -961,6 +961,8 @@ export const en = {
       providerIdInvalid:
         "Provider ids are lowercase letters, digits, and hyphens — 1 to 64 characters, starting with a letter or digit. Nothing was stored.",
       providerIdBuiltin: "{provider} is a built-in provider — custom providers must use a new id. Nothing was stored.",
+      providerIdLegacyInUse:
+        "{provider} collides with this App's stored legacy provider {legacy} — remove its keys or chains first, or choose a new custom provider id. Nothing was stored.",
       providerIdBaseConfig:
         "{provider} is already provided by the review environment's base configuration — custom providers must use a new id. Nothing was stored.",
       customProviderMax:
