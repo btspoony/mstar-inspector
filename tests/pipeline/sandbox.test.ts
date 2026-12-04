@@ -1613,6 +1613,124 @@ describe("SandboxV1 paid exec observer", () => {
     expect(Date.now() - started).toBeLessThan(15_000);
   }, 25_000);
 
+  test("an incomplete structured line is replaced by a marker and never leaks", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const full = JSON.stringify({ event: "review_seat_note", message: `token ${secret}` });
+    const partial = full.slice(0, full.length - 8);
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${partial}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-11", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      const incomplete = forwarded.find((event) => event.event === "runner_stderr_incomplete");
+      expect(incomplete?.bytes).toBe(encoder.encode(partial).byteLength);
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(lines.join("\n")).not.toContain("pa\\\"ss\\\\word");
+      expect(read.stderr).not.toContain("credential-9f3a2b");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an interrupted structured pending fragment never reaches lost-reply evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const full = JSON.stringify({ event: "review_seat_note", message: `token ${secret}` });
+    const chunk = encoder.encode(`phase one ok\n${full.slice(0, full.length - 8)}`);
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(chunk);
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-12", redact: [secret] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(1);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      const recent = String(lost!.recent_stderr);
+      expect(recent).toBe("phase one ok\n");
+      expect(recent).not.toContain("credential-9f3a2b");
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized line with a credential across the trimmed head leaks nothing", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const credential = `uniq-${"C".repeat(80_000)}-credential-end`;
+    const huge = `${"A".repeat(10_000)}${credential}`;
+    let step = 0;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        step += 1;
+        if (step === 1) controller.enqueue(encoder.encode(huge));
+        else if (step === 2) controller.enqueue(encoder.encode("\n"));
+        else controller.close();
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-13", redact: [credential] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      // The trimmed head crossed the credential, so nothing from the line may
+      // survive in the reply or the log.
+      expect(read.stderr).not.toContain("credential-end");
+      expect(read.stderr).not.toContain("uniq-");
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(lines.join("\n")).not.toContain("credential-end");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);

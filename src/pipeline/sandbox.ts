@@ -137,14 +137,21 @@ const RUNNER_PROGRESS_LINE_MAX_CHARS = 2_048;
 /** An unterminated pending line may not grow without bound before its newline. */
 const STDERR_PENDING_MAX_BYTES = 64 * 1024;
 
-/** What an oversized line keeps for retention (redacted, bounded). */
-const STDERR_OVERSIZED_TAIL_CHARS = 4 * 1024;
-
 /** Recent redacted stderr carried by a lost-reply marker. */
 const EXEC_LOST_EVIDENCE_MAX_CHARS = 4 * 1024;
 
 /** Cleanup after a lost reply is best-effort; it may not hold the gate. */
 const CANCEL_BOUND_MS = 1_000;
+
+/**
+ * A line that STARTS as JSON/array syntax is treated as structured evidence: it
+ * may carry credentials escaped by JSON, so an incomplete one is never logged
+ * or retained raw (its bytes are reported, its content is dropped).
+ */
+function looksStructured(line: string): boolean {
+  const first = line.trimStart()[0];
+  return first === "{" || first === "[";
+}
 
 function isRunnerProgressLine(line: string): boolean {
   if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"review_')) return false;
@@ -161,18 +168,18 @@ function isRunnerProgressLine(line: string): boolean {
 }
 
 /**
- * Redact one structured stderr line. A JSON object is decoded FIRST: an exact
+ * Redact one COMPLETE structured stderr line. JSON is decoded FIRST: an exact
  * credential containing a quote or backslash is escaped by the writer's
  * `JSON.stringify`, so matching the serialized text alone would miss it. String
- * values are redacted (exact, then shape) and the object re-serialized.
+ * values are redacted (exact, then shape) and the value re-serialized.
+ * `null` means the line is not complete JSON: the caller must drop its content.
  */
-function redactStructuredLine(line: string, redact: readonly string[]): string {
-  if (!line.startsWith("{")) return redactSecrets(redactExactSecrets(line, redact));
+function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
   } catch {
-    return redactSecrets(redactExactSecrets(line, redact));
+    return null;
   }
   const redactValue = (value: unknown): unknown => {
     if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
@@ -672,6 +679,7 @@ export class SandboxV1 extends DurableObject {
     let refused = false;
     let stderrPending = "";
     let pendingOversized = false;
+    let incompletePendingReported = false;
 
     const tailByBytes = (text: string, maxBytes: number): string => {
       const bytes = utf8Encoder.encode(text);
@@ -692,36 +700,32 @@ export class SandboxV1 extends DurableObject {
         retainedStart = 0;
       }
     };
+    const pendingEvidence = (): string => {
+      if (stderrPending === "") return "";
+      if (looksStructured(stderrPending)) {
+        const safe = redactCompleteJsonLine(stderrPending, observe.redact);
+        if (safe !== null) return safe;
+        if (!incompletePendingReported) {
+          incompletePendingReported = true;
+          log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(stderrPending).byteLength });
+        }
+        return "";
+      }
+      return redactSecrets(redactExactSecrets(stderrPending, observe.redact));
+    };
     const recentStderr = (): string =>
       (
         retained
           .slice(retainedStart)
           .map((line) => `${line}\n`)
-          .join("") + redactStructuredLine(stderrPending, observe.redact)
+          .join("") + pendingEvidence()
       ).slice(-EXEC_LOST_EVIDENCE_MAX_CHARS);
     const lost = (cause: string): ExecReplyLost => {
       log({ event: "runner_exec_lost", cause, recent_stderr: recentStderr() });
       return { kind: "reply-lost", cause: constantCause(cause, openedAtMs) };
     };
 
-    const onStderrLine = (raw: string, oversized: boolean): void => {
-      if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
-      const safe = redactStructuredLine(raw, observe.redact);
-      if (oversized) {
-        // The line's head was already dropped by the pending bound; a marker
-        // replaces it in the log, and only its bounded tail is retained.
-        retain(safe.slice(-STDERR_OVERSIZED_TAIL_CHARS));
-        if (!oversizedReported) {
-          oversizedReported = true;
-          log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
-        }
-        return;
-      }
-      retain(safe);
-      if (isRunnerProgressLine(raw)) {
-        log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
-        return;
-      }
+    const forwardStderr = (safe: string): void => {
       if (capped) return;
       stderrSeen += 1;
       if (stderrSeen > STDERR_LOG_MAX_LINES) {
@@ -730,6 +734,36 @@ export class SandboxV1 extends DurableObject {
         return;
       }
       log({ event: "runner_stderr", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
+
+    const onStderrLine = (raw: string, oversized: boolean): void => {
+      if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
+      if (oversized) {
+        // The head was trimmed before any redaction could prove the remainder
+        // safe, so the WHOLE content is dropped: only the marker is evidence.
+        if (!oversizedReported) {
+          oversizedReported = true;
+          log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+        }
+        return;
+      }
+      if (looksStructured(raw)) {
+        const safe = redactCompleteJsonLine(raw, observe.redact);
+        if (safe === null) {
+          log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
+          return;
+        }
+        retain(safe);
+        if (isRunnerProgressLine(raw)) {
+          log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+          return;
+        }
+        forwardStderr(safe);
+        return;
+      }
+      const safe = redactSecrets(redactExactSecrets(raw, observe.redact));
+      retain(safe);
+      forwardStderr(safe);
     };
 
     // Split complete lines FIRST: only the not-yet-terminated tail is trimmed,
