@@ -2335,6 +2335,76 @@ describe("SandboxV1 paid exec observer", () => {
     }
   });
 
+  test("seat progress exhaustion does not starve runner heartbeats", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const seatLines = Array.from({ length: 150 }, (_, index) =>
+      JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: index, tool_count: 0 }),
+    );
+    const heartbeat = JSON.stringify({ event: "runner_heartbeat", elapsed_ms: 30_000, level: "quick" });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${[...seatLines, heartbeat].join("\n")}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-30", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_progress");
+      expect(forwarded.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(100);
+      expect(forwarded.filter((event) => String(event.line).includes('"runner_heartbeat"'))).toHaveLength(1);
+      const all = parseForwarded(lines);
+      expect(all.filter((event) => event.event === "runner_progress_capped")).toHaveLength(1);
+      expect(all.filter((event) => event.event === "runner_heartbeat_capped")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("runner heartbeats have their own 60-line budget", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const heartbeats = Array.from({ length: 100 }, (_, index) =>
+      JSON.stringify({ event: "runner_heartbeat", elapsed_ms: index * 30_000, level: "quick" }),
+    );
+    const seat = JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: 1, tool_count: 0 });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${[...heartbeats, seat].join("\n")}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-31", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const all = parseForwarded(lines);
+      const forwarded = all.filter((event) => event.event === "runner_progress");
+      expect(forwarded.filter((event) => String(event.line).includes('"runner_heartbeat"'))).toHaveLength(60);
+      expect(all.filter((event) => event.event === "runner_heartbeat_capped")).toHaveLength(1);
+      // The seat budget is independent, so a seat line after the heartbeat cap
+      // still forwards.
+      expect(forwarded.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(1);
+      expect(all.filter((event) => event.event === "runner_progress_capped")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);

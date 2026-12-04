@@ -134,6 +134,9 @@ const STDERR_LOG_MAX_CHARS = 512;
 /** Progress lines have their own budget so an active seat stays visible. */
 const PROGRESS_LOG_MAX_LINES = 100;
 
+/** Heartbeats have their own budget so they never starve seat progress. */
+const HEARTBEAT_LOG_MAX_LINES = 60;
+
 /** A progress line is one small JSON object; anything longer is ordinary stderr. */
 const RUNNER_PROGRESS_LINE_MAX_CHARS = 2_048;
 
@@ -170,19 +173,21 @@ function hasJsonEscapes(line: string): boolean {
   return JSON_ESCAPE.test(line);
 }
 
-function isRunnerProgressLine(line: string): boolean {
-  if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"event"')) return false;
+type RunnerLineEvent = "review_stage" | "review_progress" | "runner_heartbeat";
+
+/** The progress family a structured line belongs to, or `null` for non-progress. */
+function runnerLineEvent(line: string): RunnerLineEvent | null {
+  if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"event"')) return null;
   try {
     const parsed = JSON.parse(line) as { event?: unknown } | null;
-    return (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      (parsed.event === "review_stage" ||
-        parsed.event === "review_progress" ||
-        parsed.event === "runner_heartbeat")
-    );
+    if (parsed === null || typeof parsed !== "object") return null;
+    return parsed.event === "review_stage" ||
+      parsed.event === "review_progress" ||
+      parsed.event === "runner_heartbeat"
+      ? parsed.event
+      : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -742,6 +747,8 @@ export class SandboxV1 extends DurableObject {
     let oversizedReported = false;
     let progressSeen = 0;
     let progressCapped = false;
+    let heartbeatSeen = 0;
+    let heartbeatCapped = false;
     let refused = false;
     let stderrPending = "";
     let pendingOversized = false;
@@ -838,6 +845,17 @@ export class SandboxV1 extends DurableObject {
       progressSeen += 1;
       log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
     };
+    const forwardHeartbeat = (safe: string): void => {
+      if (heartbeatSeen >= HEARTBEAT_LOG_MAX_LINES) {
+        if (!heartbeatCapped) {
+          heartbeatCapped = true;
+          log({ event: "runner_heartbeat_capped", max_lines: HEARTBEAT_LOG_MAX_LINES });
+        }
+        return;
+      }
+      heartbeatSeen += 1;
+      log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
 
     const onStderrLine = (raw: string, oversized: boolean): void => {
       if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
@@ -857,7 +875,12 @@ export class SandboxV1 extends DurableObject {
           return;
         }
         retain(safe);
-        if (isRunnerProgressLine(raw)) {
+        const progressEvent = runnerLineEvent(raw);
+        if (progressEvent === "runner_heartbeat") {
+          forwardHeartbeat(safe);
+          return;
+        }
+        if (progressEvent !== null) {
           forwardProgress(safe);
           return;
         }
