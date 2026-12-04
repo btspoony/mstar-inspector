@@ -1,5 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
+import { ArrowLeft, ArrowUpRight, Check } from "lucide-react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -9,12 +17,6 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -22,18 +24,20 @@ import {
   TabsTrigger,
   ToggleGroup,
   ToggleGroupItem,
+  cn,
 } from "@design-system";
 import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
-import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
+import { RepositoryCombobox, REPOSITORY_LIST_CAP } from "../components/repository-combobox";
 import { fetchJson, ApiError, postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
+import { navigate } from "../router";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
@@ -47,9 +51,8 @@ import {
   type TargetPolicyPayload,
 } from "./TargetSettingsTab";
 import {
-  parseAppInstallations,
-  parseDefaultApp,
   parseInstallationRepositories,
+  parseRepositoryApps,
   parseTargetCreate,
   parseTargetDetailTab,
   parseTargets,
@@ -57,8 +60,6 @@ import {
   targetDetailTabQuery,
   type AppDetailSearch,
   type InstallationRepository,
-  type InstallationRepositoryOption,
-  type PendingInstallation,
   type ReadScope,
   type RepositoryAppOption,
   type ResolvedDefaultAppPayload,
@@ -117,42 +118,9 @@ export type RepositoryAppsRead = {
   apps: RepositoryAppOption[];
   defaultApp: ResolvedDefaultAppPayload | null;
 };
-/** The App list the dialog's select is built from — the same `GET /api/apps` face. */
+/** The App list the dialog's cards are built from — the same `GET /api/apps` face. */
 export async function loadRepositoryApps(base: string): Promise<RepositoryAppsRead | null> {
-  const payload = await fetchJson(`${base}/api/apps`);
-  if (typeof payload !== "object" || payload === null) return null;
-  if (!("apps" in payload)) return null;
-  const apps = payload.apps;
-  if (!Array.isArray(apps)) return null;
-  // A present-but-malformed block is not "nothing resolved": it fails the read
-  // closed, the same rule `parseApps` applies to the Apps page.
-  const parsedDefault = "default_app" in payload ? parseDefaultApp(payload.default_app) : null;
-  if (parsedDefault === undefined) return null;
-  const options: RepositoryAppOption[] = [];
-  for (const raw of apps) {
-    if (typeof raw !== "object" || raw === null) continue;
-    if (!("github_app_id" in raw) || !("bot_id" in raw)) continue;
-    const { github_app_id: githubAppId, bot_id: botId } = raw;
-    if (typeof githubAppId !== "number" || typeof botId !== "string") continue;
-    const githubName = "github_name" in raw ? raw.github_name : null;
-    const githubSlug = "github_slug" in raw ? raw.github_slug : null;
-    const name =
-      typeof githubName === "string" && githubName !== ""
-        ? githubName
-        : typeof githubSlug === "string" && githubSlug !== ""
-          ? githubSlug
-          : String(githubAppId);
-    options.push({
-      app_id: githubAppId,
-      bot_id: botId,
-      name,
-      slug: typeof githubSlug === "string" && githubSlug !== "" ? githubSlug : null,
-    });
-  }
-  return {
-    apps: options,
-    defaultApp: parsedDefault,
-  };
+  return parseRepositoryApps(await fetchJson(`${base}/api/apps`));
 }
 /** The fixed first row's count pill. */
 export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): string {
@@ -364,26 +332,123 @@ export function TargetsView({
     </div>
   );
 }
-/**
- * How many matching rows the dialog mounts. An App installed on "All
- * repositories" grants hundreds; the dialog has no virtualizer, so it caps the
- * rows it renders and states the match count above them.
- */
-export const REPOSITORY_LIST_CAP = 40;
+export { REPOSITORY_LIST_CAP } from "../components/repository-combobox";
 /** The dialog's repository read: idle (no App), loading, failed, or loaded. */
 export type RepositoryOptionsState =
   | { state: "loading" }
   | { state: "error" }
   | { state: "ok"; repositories: InstallationRepository[]; degraded: boolean };
-/** The chosen App's live installations (`GET /api/apps/:appId/settings`). */
-export type InstallationsState =
-  | { state: "loading" }
-  | { state: "error" }
-  | { state: "ok"; installations: PendingInstallation[] };
+
+/**
+ * Stable installed-first partition preserving incoming payload order within
+ * each partition (installed cards first, then pending / not_installed).
+ */
+export function orderRepositoryApps(apps: readonly RepositoryAppOption[]): RepositoryAppOption[] {
+  const installed: RepositoryAppOption[] = [];
+  const rest: RepositoryAppOption[] = [];
+  for (const app of apps) {
+    if (app.installation.state === "installed") installed.push(app);
+    else rest.push(app);
+  }
+  return [...installed, ...rest];
+}
+
+function jumpInApp(href: string, event: ReactMouseEvent, closeDialog?: () => void): void {
+  spaClick(href, event);
+  if (
+    !event.defaultPrevented &&
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  ) {
+    event.preventDefault();
+    navigate(href);
+  }
+  if (event.defaultPrevented) closeDialog?.();
+}
+
+function StepTitle({ label, disabled = false }: { label: string; disabled?: boolean }) {
+  const separatorIndex = label.indexOf(" · ");
+  if (separatorIndex === -1) {
+    return <span className="text-sm font-medium text-(--text-primary)">{label}</span>;
+  }
+  const num = label.slice(0, separatorIndex);
+  const text = label.slice(separatorIndex + 3);
+  return (
+    <span className="inline-flex items-center gap-2">
+      <span
+        className={cn(
+          "inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-xs font-semibold tabular-nums",
+          disabled
+            ? "border-(--border-default) bg-(--surface-inset) text-(--text-faint)"
+            : "border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)",
+        )}
+      >
+        {num}
+      </span>
+      <span className="sr-only">{" · "}</span>
+      <span className="text-sm font-medium text-(--text-primary)">{text}</span>
+    </span>
+  );
+}
+
+function AppCardMeta({
+  locale,
+  app,
+  isSelected,
+  repositories,
+}: {
+  locale: SpaBoot["locale"];
+  app: RepositoryAppOption;
+  isSelected: boolean;
+  repositories: RepositoryOptionsState;
+}) {
+  if (app.installation.state === "pending") {
+    return (
+      <span className="truncate text-xs text-(--text-muted)">
+        {t(locale, "targets.addDialog.cardMetaPending")}
+      </span>
+    );
+  }
+  if (app.installation.state === "not_installed") {
+    return (
+      <span className="truncate text-xs text-(--text-muted)">
+        {t(locale, "targets.addDialog.cardMetaNotInstalled")}
+      </span>
+    );
+  }
+  if (isSelected && repositories.state === "ok" && app.account_logins.length > 0) {
+    return (
+      <span className="truncate text-xs text-(--text-muted)">
+        {t(locale, "targets.addDialog.cardMetaAccountRepos", {
+          account: app.account_logins.join(", "),
+          count: repositories.repositories.length,
+        })}
+      </span>
+    );
+  }
+  if (app.account_logins.length > 0) {
+    return <span className="truncate text-xs text-(--text-muted)">{app.account_logins.join(", ")}</span>;
+  }
+  if (app.description !== null && app.description !== "") {
+    return <span className="truncate text-xs text-(--text-muted)">{app.description}</span>;
+  }
+  if (app.owner_workspace_name !== null && app.owner_workspace_name !== "") {
+    return (
+      <span className="truncate text-xs text-(--text-muted)">
+        {t(locale, "apps.cardOwner", { workspace: app.owner_workspace_name })}
+      </span>
+    );
+  }
+  return null;
+}
+
 /**
  * The add-repository dialog's BODY — every state as props, so SSR can pin the
- * zero-app, one-app, multi-app, empty-installation and duplicate faces without a
- * runner. The stateful {@link AddRepositoryDialog} owns the fetches.
+ * zero-app, one-app, multi-app, none-installed, Free-locked and duplicate faces
+ * without a runner. The stateful {@link AddRepositoryDialog} owns the fetches.
  */
 export function AddRepositoryDialogBody({
   locale,
@@ -393,7 +458,6 @@ export function AddRepositoryDialogBody({
   locked,
   appChoiceUnavailable = false,
   defaultAppId,
-  installations,
   repositories,
   existingRepoIds,
   selectedRepoIds,
@@ -401,7 +465,6 @@ export function AddRepositoryDialogBody({
   busy,
   onSelectApp,
   onToggleRepo,
-  onRetryInstallations,
   onRetryRepositories,
   onSubmit,
   onCancel,
@@ -410,14 +473,19 @@ export function AddRepositoryDialogBody({
   apps: readonly RepositoryAppOption[];
   appId: string;
   /** `default_app.platform_app`: null when no platform App is resolvable. */
-  platformApp: { slug: string | null; installed: boolean } | null;
+  platformApp: {
+    id?: string;
+    github_app_id?: number;
+    name?: string;
+    slug: string | null;
+    installed: boolean;
+  } | null;
   /** Free: the platform App decides the App of every repository added here. */
   locked: boolean;
   /** No membership resolves: no plan fact, so neither a selector nor a lock. */
   appChoiceUnavailable?: boolean;
   /** `default_app.github_app_id`, the App a locked dialog is fixed to. */
   defaultAppId: number | null;
-  installations: InstallationsState;
   repositories: RepositoryOptionsState;
   existingRepoIds: ReadonlySet<number>;
   selectedRepoIds: ReadonlySet<number>;
@@ -425,263 +493,376 @@ export function AddRepositoryDialogBody({
   busy: boolean;
   onSelectApp?: (next: string) => void;
   onToggleRepo?: (repoId: number) => void;
-  onRetryInstallations?: () => void;
   onRetryRepositories?: () => void;
   onSubmit?: () => void;
   onCancel?: () => void;
 }) {
   const base = apiBase();
   const appsHref = `${base}/apps`;
-  const selectedApp = apps.find((app) => String(app.app_id) === appId) ?? null;
-  const fixedApp = apps.find((app) => app.app_id === defaultAppId) ?? null;
-  const installed = installations.state === "ok" && installations.installations.length > 0;
-  // S3 (no platform App, or one that still NEEDS installing with no install
-  // destination), S2 (not installed here), or S1's read disagreement (the
-  // locked platform App is absent from the list): nothing the dialog could
-  // submit would pass the server rule, so it explains the block instead. An
-  // installed App proceeds even without a slug — the destination only serves
-  // the install prompt.
-  const platformInstallHref = appInstallHref(platformApp?.slug ?? null);
-  const platformUnavailable = platformApp === null || (!platformApp.installed && platformInstallHref === null);
-  // S1: the locked face is the payload's platform App. A visible-App list that
-  // does not carry it is a read disagreement — block, never fall back to
-  // another App the server would refuse.
-  const pinnedMissing = locked && platformApp !== null && platformApp.installed && fixedApp === null;
-  const platformBlocked = locked && (platformUnavailable || !platformApp.installed || pinnedMissing);
+  const orderedApps = useMemo(() => orderRepositoryApps(apps), [apps]);
+  const pinnedId = defaultAppId ?? platformApp?.github_app_id ?? null;
+  const pinnedCard =
+    pinnedId === null
+      ? (orderedApps.find((app) => app.is_platform) ?? null)
+      : (orderedApps.find((app) => app.app_id === pinnedId) ?? null);
+
+  // Contract A8: Free-plan fail-closed checks. An uninstalled platform App with
+  // no install destination (`slug === null`), an unresolvable platform App, or
+  // an installed platform App absent from the loaded list all fail closed with
+  // `platformUnavailable` while Step 2 and Confirm stay disabled.
+  const platformUnavailable =
+    platformApp === null || (!platformApp.installed && platformApp.slug === null);
+  const pinnedMissing =
+    locked &&
+    platformApp !== null &&
+    platformApp.installed &&
+    (pinnedCard === null || pinnedCard.installation.state !== "installed");
+  const platformFailClosed = locked && (platformUnavailable || pinnedMissing);
+  const platformInstallRequired =
+    locked && !platformFailClosed && platformApp !== null && !platformApp.installed;
+
+  const visibleApps: RepositoryAppOption[] = (() => {
+    if (platformFailClosed) return [];
+    if (platformInstallRequired) {
+      if (pinnedCard !== null) {
+        return [
+          pinnedCard.installation.state === "installed"
+            ? {
+                ...pinnedCard,
+                installation: {
+                  state: "not_installed",
+                  next_step: "github",
+                  confirmed: false,
+                  ready_bot_count: 0,
+                },
+              }
+            : pinnedCard,
+        ];
+      }
+      if (platformApp !== null && typeof platformApp.github_app_id === "number") {
+        return [
+          {
+            app_id: platformApp.github_app_id,
+            bot_id: platformApp.id ?? String(platformApp.github_app_id),
+            name: platformApp.name ?? platformApp.slug ?? String(platformApp.github_app_id),
+            slug: platformApp.slug,
+            avatar_url: null,
+            description: null,
+            owner_workspace_name: null,
+            owned: false,
+            is_platform: true,
+            installation: {
+              state: "not_installed",
+              next_step: "github",
+              confirmed: false,
+              ready_bot_count: 0,
+            },
+            account_logins: [],
+          },
+        ];
+      }
+      return [];
+    }
+    if (locked) {
+      return pinnedCard === null ? [] : [pinnedCard];
+    }
+    return orderedApps;
+  })();
+
+  const selectedApp = appChoiceUnavailable
+    ? null
+    : locked
+      ? platformFailClosed || platformInstallRequired
+        ? null
+        : pinnedCard
+      : (orderedApps.find(
+          (app) => String(app.app_id) === appId && app.installation.state === "installed",
+        ) ?? null);
+
+  const hasInstalledApp = orderedApps.some((app) => app.installation.state === "installed");
+  const step2Enabled =
+    !appChoiceUnavailable &&
+    !platformFailClosed &&
+    !platformInstallRequired &&
+    selectedApp !== null &&
+    selectedApp.installation.state === "installed";
+
   const confirmDisabled =
-    appChoiceUnavailable ||
-    platformBlocked ||
-    apps.length === 0 ||
-    !installed ||
+    !step2Enabled ||
     repositories.state !== "ok" ||
     selectedRepoIds.size === 0 ||
     busy;
-  const [query, setQuery] = useState("");
-  const all = repositories.state === "ok" ? repositories.repositories : [];
-  const needle = query.trim().toLowerCase();
-  const matches =
-    needle === "" ? [] : all.filter((repository) => `${repository.owner}/${repository.name}`.toLowerCase().includes(needle));
-  const visible = matches.slice(0, REPOSITORY_LIST_CAP);
-  const installHref = appInstallHref(selectedApp?.slug ?? null);
+
+  const step1Banner = (() => {
+    if (platformFailClosed) return t(locale, "targets.addDialog.platformUnavailable");
+    if (platformInstallRequired) return t(locale, "targets.addDialog.platformInstallRequired");
+    if (locked) return t(locale, "targets.addDialog.platformFixed");
+    if (orderedApps.length > 0 && !hasInstalledApp) {
+      return t(locale, "targets.addDialog.noneInstalledHint");
+    }
+    return null;
+  })();
+
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
       {appChoiceUnavailable ? (
         <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.workspaceUnknown")}</p>
-      ) : platformBlocked ? (
-        <>
-          <p className="text-sm text-muted-foreground">
-            {t(
-              locale,
-              platformUnavailable || pinnedMissing
-                ? "targets.addDialog.platformUnavailable"
-                : "targets.addDialog.platformInstallRequired",
-            )}
-          </p>
-          {platformUnavailable || pinnedMissing ? null : (
-            <a
-              className="text-sm text-primary underline-offset-4 hover:underline"
-              href={platformInstallHref ?? undefined}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {t(locale, "settings.installLink")}
-            </a>
-          )}
-        </>
-      ) : apps.length === 0 ? (
-        <>
-          <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.noApps")}</p>
-          <a
-            className="text-sm text-primary underline-offset-4 hover:underline"
-            href={appsHref}
-            onClick={(event) => spaClick(appsHref, event)}
-          >
-            {t(locale, "targets.addDialog.goToApps")}
-          </a>
-        </>
       ) : (
         <>
-          <section className="flex flex-col gap-1.5" data-slot="add-step-app">
-            <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepApp")}</span>
-            {locked ? (
-              <>
-                <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.platformFixed")}</p>
-                {fixedApp === null ? null : <p className="text-sm font-medium">{fixedApp.name}</p>}
-              </>
-            ) : (
-              <>
-                <Select value={appId} onValueChange={(next) => onSelectApp?.(next)}>
-                  <SelectTrigger aria-label={t(locale, "targets.addDialog.appLabel")}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {apps.map((app) => (
-                      <SelectItem key={app.app_id} value={String(app.app_id)}>
-                        {app.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.sharedScopeComing")}</p>
-              </>
-            )}
+          <section className="flex flex-col gap-2" data-slot="add-step-app">
+            <div className="flex items-center justify-between gap-2">
+              <StepTitle label={t(locale, "targets.addDialog.stepApp")} />
+              <a
+                data-slot="add-manage-apps"
+                href={appsHref}
+                className="inline-flex items-center gap-1 text-xs text-(--text-muted) no-underline hover:text-(--text-primary) hover:underline"
+                onClick={(event) => jumpInApp(appsHref, event, onCancel)}
+              >
+                {t(locale, "targets.addDialog.manageApps")}
+                <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
+              </a>
+            </div>
+
+            {step1Banner !== null ? (
+              <div
+                data-slot="add-step1-banner"
+                className="rounded-sm border border-(--border-subtle) bg-(--surface-inset) px-3 py-2 text-xs text-(--text-muted)"
+              >
+                {step1Banner}
+              </div>
+            ) : null}
+
+            {!locked && orderedApps.length === 0 ? (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-dashed border-(--border-default) bg-(--surface-inset) p-4">
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-sm font-medium text-(--text-primary)">
+                    {t(locale, "targets.addDialog.noApps")}
+                  </span>
+                  <span className="text-xs text-(--text-muted)">
+                    {t(locale, "targets.addDialog.noAppsDescription")}
+                  </span>
+                </div>
+                <Button asChild type="button" variant="secondary" size="sm">
+                  <a href={appsHref} onClick={(event) => jumpInApp(appsHref, event, onCancel)}>
+                    {t(locale, "targets.addDialog.goToApps")}
+                  </a>
+                </Button>
+              </div>
+            ) : visibleApps.length > 0 ? (
+              <div
+                className="flex max-h-52 flex-col gap-2 overflow-y-auto pr-0.5"
+                role="group"
+                aria-label={t(locale, "targets.addDialog.appLabel")}
+              >
+                {visibleApps.map((app) => {
+                  const isInstalled = app.installation.state === "installed";
+                  const isSelected = isInstalled && selectedApp?.app_id === app.app_id;
+                  const stateBadge =
+                    app.installation.state === "installed"
+                      ? { tone: "success" as const, label: t(locale, "apps.cardStateInstalled") }
+                      : app.installation.state === "pending"
+                        ? { tone: "warn" as const, label: t(locale, "apps.cardStatePending") }
+                        : { tone: "neutral" as const, label: t(locale, "apps.cardStateNotInstalled") };
+                  const avatarInitial = (app.name.trim()[0] ?? "?").toUpperCase();
+                  const cardBody = (
+                    <>
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        {app.avatar_url !== null ? (
+                          <img
+                            src={app.avatar_url}
+                            alt=""
+                            className="size-8 shrink-0 rounded-full border border-(--border-default) object-cover"
+                          />
+                        ) : (
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "inline-flex size-8 shrink-0 items-center justify-center rounded-full border text-xs font-semibold",
+                              app.is_platform
+                                ? "border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)"
+                                : "border-(--tone-neutral-border) bg-(--tone-neutral-bg) text-(--tone-neutral-fg)",
+                            )}
+                          >
+                            {avatarInitial}
+                          </span>
+                        )}
+                        <span className="flex min-w-0 flex-col">
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-(--text-primary)">
+                              {app.name}
+                            </span>
+                            {app.is_platform ? (
+                              <StatusBadge tone="accent">
+                                {t(locale, "apps.cardPlatform")}
+                              </StatusBadge>
+                            ) : null}
+                            <StatusBadge tone={stateBadge.tone}>{stateBadge.label}</StatusBadge>
+                          </span>
+                          <AppCardMeta
+                            locale={locale}
+                            app={app}
+                            isSelected={isSelected}
+                            repositories={repositories}
+                          />
+                        </span>
+                      </span>
+                      {isInstalled ? (
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "inline-flex size-4 shrink-0 items-center justify-center rounded-full border",
+                            isSelected
+                              ? "border-(--tone-accent-solid) bg-(--tone-accent-solid) text-(--on-brand)"
+                              : "border-(--border-strong) bg-transparent",
+                          )}
+                        >
+                          {isSelected ? <Check className="size-2.5" strokeWidth={3} /> : null}
+                        </span>
+                      ) : (
+                        <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-(--tone-accent-fg)">
+                          {app.installation.state === "pending"
+                            ? t(locale, "targets.addDialog.cardContinue")
+                            : t(locale, "targets.addDialog.cardInstall")}
+                          <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
+                        </span>
+                      )}
+                    </>
+                  );
+
+                  if (!isInstalled) {
+                    const installHref =
+                      app.slug !== null ? `${base}/apps?install=${app.app_id}` : appsHref;
+                    return (
+                      <a
+                        key={app.app_id}
+                        href={installHref}
+                        data-slot="add-app-card"
+                        data-app-id={String(app.app_id)}
+                        data-state={app.installation.state}
+                        data-selected="false"
+                        data-installable="true"
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm border border-dashed border-(--border-default) bg-(--surface-inset) px-3 py-2 text-left no-underline transition-colors duration-(--duration-fast) ease-(--ease-out) hover:border-solid hover:border-(--border-strong) hover:bg-(--surface-overlay)"
+                        onClick={(event) => jumpInApp(installHref, event, onCancel)}
+                      >
+                        {cardBody}
+                      </a>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={app.app_id}
+                      type="button"
+                      data-slot="add-app-card"
+                      data-app-id={String(app.app_id)}
+                      data-state={app.installation.state}
+                      data-selected={String(isSelected)}
+                      data-installable="false"
+                      aria-pressed={isSelected}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out)",
+                        locked ? "cursor-default" : "cursor-pointer",
+                        isSelected
+                          ? "border-(--tone-accent-border) bg-(--tone-accent-bg)"
+                          : "border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)",
+                      )}
+                      onClick={() => {
+                        if (!locked && !isSelected) onSelectApp?.(String(app.app_id));
+                      }}
+                    >
+                      {cardBody}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
           </section>
-          <section className="@container flex flex-col gap-1.5" data-slot="add-step-installations">
-            <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepInstall")}</span>
-            <div className="flex flex-col gap-4 @md:flex-row @md:items-start @md:justify-between">
-              <div className="min-w-0">
+
+          <div className="h-px bg-(--border-subtle)" />
+
+          <section
+            className={cn("flex flex-col gap-2", !step2Enabled && "opacity-55")}
+            data-slot="add-step-repositories"
+            data-disabled={String(!step2Enabled)}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <StepTitle label={t(locale, "targets.addDialog.stepRepos")} disabled={!step2Enabled} />
+              {!step2Enabled ? (
+                <span className="text-xs text-(--text-muted)">
+                  {t(locale, "targets.addDialog.waitingForApp")}
+                </span>
+              ) : selectedRepoIds.size > 0 ? (
+                <span className="text-xs text-(--text-muted) tabular-nums">
+                  {t(locale, "targets.addDialog.selectedCount", { count: selectedRepoIds.size })}
+                </span>
+              ) : null}
+            </div>
+
+            {!step2Enabled ? (
+              <RepositoryCombobox
+                locale={locale}
+                repositories={[]}
+                existingRepoIds={existingRepoIds}
+                selectedRepoIds={selectedRepoIds}
+                disabled
+              />
+            ) : repositories.state === "loading" ? (
+              <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.loadingRepos")}</p>
+            ) : repositories.state === "error" ? (
+              <ErrorState
+                locale={locale}
+                message={t(locale, "targets.addDialog.loadReposFailed")}
+                onRetry={onRetryRepositories}
+              />
+            ) : repositories.repositories.length === 0 ? (
+              <div className="flex flex-col gap-1.5">
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "targets.addDialog.noInstallationRepos")}
+                </p>
                 {selectedApp === null ? null : (
-                  <AppInstallIdentity
-                    locale={locale}
-                    name={selectedApp.name}
-                    avatarSrc={null}
-                    appId={selectedApp.app_id}
-                    href={installHref}
-                  />
+                  <a
+                    className="text-sm text-primary underline-offset-4 hover:underline"
+                    href={`${base}/apps/${selectedApp.app_id}?tab=installations`}
+                    onClick={(event) =>
+                      jumpInApp(`${base}/apps/${selectedApp.app_id}?tab=installations`, event, onCancel)
+                    }
+                  >
+                    {t(locale, "targets.addDialog.goToInstalled")}
+                  </a>
                 )}
               </div>
-              <div className="flex flex-col gap-2">
-                {installations.state === "loading" ? (
-                  <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.loadingInstallations")}</p>
-                ) : null}
-                {installations.state === "error" ? (
-                  <ErrorState
-                    locale={locale}
-                    message={t(locale, "targets.addDialog.loadInstallationsFailed")}
-                    onRetry={onRetryInstallations}
-                  />
-                ) : null}
-                {installations.state === "ok" && installations.installations.length === 0 ? (
-                  <>
-                    <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.noInstallations")}</p>
-                    <Button type="button" variant="outline" onClick={() => onRetryInstallations?.()}>
-                      {t(locale, "targets.addDialog.recheck")}
-                    </Button>
-                  </>
-                ) : null}
-                {installations.state === "ok" && installations.installations.length > 0 ? (
-                  <>
-                    <ul className="flex flex-col gap-1 text-sm text-muted-foreground">
-                      {installations.installations.map((row) => (
-                        <li key={row.installation_id}>
-                          {t(locale, "targets.addDialog.installationRow", {
-                            account: row.account_login ?? t(locale, "targets.addDialog.installationNoAccount"),
-                            id: row.installation_id,
-                            time: formatRelativeTime(row.seen_at, locale),
-                          })}
-                        </li>
-                      ))}
-                    </ul>
-                    <Button type="button" variant="outline" onClick={() => onRetryInstallations?.()}>
-                      {t(locale, "targets.addDialog.recheck")}
-                    </Button>
-                  </>
-                ) : null}
-              </div>
-            </div>
-          </section>
-          <section className="flex flex-col gap-2" data-slot="add-step-repositories">
-            <span className="text-sm font-medium">{t(locale, "targets.addDialog.stepRepos")}</span>
-            {!installed ? (
-              <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.searchHint")}</p>
             ) : (
               <>
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-sm font-medium" htmlFor="add-repository-search">
-                    {t(locale, "targets.addDialog.searchLabel")}
-                  </label>
-                  <Input
-                    id="add-repository-search"
-                    type="search"
-                    autoComplete="off"
-                    placeholder={t(locale, "targets.addDialog.searchHint")}
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                  />
-                </div>
-                {repositories.state === "loading" ? (
-                  <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.loadingRepos")}</p>
-                ) : null}
-                {repositories.state === "error" ? (
-                  <ErrorState
-                    locale={locale}
-                    message={t(locale, "targets.addDialog.loadReposFailed")}
-                    onRetry={onRetryRepositories}
-                  />
-                ) : null}
-                {repositories.state === "ok" && repositories.repositories.length === 0 ? (
-                  <>
-                    <p className="text-sm text-muted-foreground">
-                      {t(locale, "targets.addDialog.noInstallationRepos")}
-                    </p>
-                    {selectedApp === null ? null : (
-                      <a
-                        className="text-sm text-primary underline-offset-4 hover:underline"
-                        href={`${base}/apps/${selectedApp.app_id}?tab=installations`}
-                        onClick={(event) => spaClick(`${base}/apps/${selectedApp.app_id}?tab=installations`, event)}
-                      >
-                        {t(locale, "targets.addDialog.goToInstalled")}
-                      </a>
-                    )}
-                  </>
-                ) : null}
-                {repositories.state === "ok" && repositories.degraded ? (
+                {repositories.degraded ? (
                   <p className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.addDialog.degraded")}</p>
                 ) : null}
-                {needle === "" ? null : matches.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
-                    {t(locale, "targets.addDialog.noMatch", { query })}
-                  </p>
-                ) : (
-                  <>
-                    <p className="text-sm text-muted-foreground">
-                      {matches.length > REPOSITORY_LIST_CAP
-                        ? t(locale, "targets.addDialog.resultsTruncated", {
-                            cap: REPOSITORY_LIST_CAP,
-                            count: matches.length,
-                          })
-                        : t(locale, "targets.addDialog.resultsCount", { count: matches.length })}
-                    </p>
-                    <ul className="flex flex-col gap-1.5">
-                      {visible.map((repository) => {
-                        const added = existingRepoIds.has(repository.repo_id);
-                        const taken = added || repository.claimed;
-                        const label = `${repository.owner}/${repository.name}`;
-                        return (
-                          <li key={repository.repo_id} className="flex items-center gap-2">
-                            <label className="flex items-center gap-2 text-sm">
-                              <input
-                                type="checkbox"
-                                checked={added || selectedRepoIds.has(repository.repo_id)}
-                                disabled={taken || busy}
-                                onChange={() => onToggleRepo?.(repository.repo_id)}
-                              />
-                              <span>{label}</span>
-                            </label>
-                            {added ? (
-                              <StatusBadge tone="neutral">{t(locale, "targets.addDialog.alreadyAdded")}</StatusBadge>
-                            ) : repository.claimed ? (
-                              <StatusBadge tone="warn">{t(locale, "targets.addDialog.claimedElsewhere")}</StatusBadge>
-                            ) : null}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </>
-                )}
+                <RepositoryCombobox
+                  key={appId}
+                  locale={locale}
+                  repositories={repositories.repositories}
+                  existingRepoIds={existingRepoIds}
+                  selectedRepoIds={selectedRepoIds}
+                  busy={busy}
+                  onToggleRepo={onToggleRepo}
+                />
               </>
             )}
           </section>
         </>
       )}
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
-      <DialogFooter>
-        <Button type="button" variant="outline" onClick={() => onCancel?.()}>
-          {t(locale, "common.cancel")}
-        </Button>
-        <Button type="button" disabled={confirmDisabled} onClick={() => onSubmit?.()}>
-          {t(locale, "targets.addDialog.confirm")}
-        </Button>
+      <DialogFooter className="border-t border-(--border-subtle) pt-3 sm:items-center sm:justify-between">
+        <span className="text-xs text-(--text-faint)">{t(locale, "targets.addDialog.footerHint")}</span>
+        <div className="flex items-center justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => onCancel?.()}>
+            {t(locale, "common.cancel")}
+          </Button>
+          <Button type="button" size="sm" disabled={confirmDisabled} onClick={() => onSubmit?.()}>
+            {selectedRepoIds.size > 0
+              ? t(locale, "targets.addDialog.confirmCount", { count: selectedRepoIds.size })
+              : t(locale, "targets.addDialog.confirm")}
+          </Button>
+        </div>
       </DialogFooter>
     </div>
   );
@@ -719,23 +900,28 @@ export function AddRepositoryDialog({
 }) {
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
-  // S7: preselect the resolved default when it is still in the loaded list, so
-  // the dialog opens on the same App the Apps page marks. S1: a locked Free
-  // dialog is pinned to the payload's platform App — when the list does not
-  // carry it, select NOTHING (the body blocks) rather than another row the
-  // server would refuse. A stale unlocked default falls through to the first
-  // row (S9).
-  const selectedApp =
-    appChoiceUnavailable
-      ? null
-      : locked
-        ? (apps.find((app) => app.app_id === defaultApp?.github_app_id) ?? null)
-        : (apps.find((app) => app.app_id === pickedAppId) ??
-            apps.find((app) => app.app_id === defaultApp?.github_app_id) ??
-            apps[0] ??
-            null);
+  const orderedApps = useMemo(() => orderRepositoryApps(apps), [apps]);
+  const installedApps = useMemo(
+    () => orderedApps.filter((app) => app.installation.state === "installed"),
+    [orderedApps],
+  );
+  const platformApp = defaultApp?.platform_app ?? null;
+  // Contract A7 & A8: preselect the resolved default when it is installed;
+  // unlocked falls through to the first installed card (or null when none are
+  // installed). A locked Free dialog pins to the installed platform App only.
+  const selectedApp = appChoiceUnavailable
+    ? null
+    : locked
+      ? platformApp !== null && platformApp.installed
+        ? (installedApps.find(
+            (app) => app.app_id === (defaultApp?.github_app_id ?? platformApp.github_app_id),
+          ) ?? null)
+        : null
+      : (installedApps.find((app) => app.app_id === pickedAppId) ??
+          installedApps.find((app) => app.app_id === defaultApp?.github_app_id) ??
+          installedApps[0] ??
+          null);
   const appId = selectedApp === null ? "" : String(selectedApp.app_id);
-  const [installations, setInstallations] = useState<InstallationsState>({ state: "loading" });
   const [repositories, setRepositories] = useState<RepositoryOptionsState>({ state: "loading" });
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
   // Rows this dialog settled, keyed by the App they were submitted under: a
@@ -755,7 +941,6 @@ export function AddRepositoryDialog({
     setNotice(null);
   }, []);
   const requestRef = useRef(0);
-  const installationsRef = useRef(0);
   const loadRepositories = useCallback(
     async (targetAppId: string): Promise<void> => {
       const request = ++requestRef.current;
@@ -780,35 +965,17 @@ export function AddRepositoryDialog({
     },
     [base],
   );
-  const loadInstallations = useCallback(
-    async (targetAppId: string): Promise<void> => {
-      const request = ++installationsRef.current;
-      if (targetAppId === "") {
-        setInstallations({ state: "loading" });
-        return;
-      }
-      setInstallations({ state: "loading" });
-      try {
-        const parsed = parseAppInstallations(
-          await fetchJson(`${base}/api/apps/${targetAppId}`),
-        );
-        if (installationsRef.current !== request) return;
-        setInstallations(parsed === null ? { state: "error" } : { state: "ok", installations: parsed });
-      } catch {
-        if (installationsRef.current === request) setInstallations({ state: "error" });
-      }
-    },
-    [base],
-  );
   useEffect(() => {
     if (!open) return;
+    if (appId === "") {
+      setRepositories({ state: "loading" });
+      return;
+    }
     void loadRepositories(appId);
-    void loadInstallations(appId);
     return () => {
       requestRef.current += 1;
-      installationsRef.current += 1;
     };
-  }, [open, appId, loadRepositories, loadInstallations]);
+  }, [open, appId, loadRepositories]);
   if (!open) return null;
   const submit = async (): Promise<void> => {
     const app = selectedApp;
@@ -938,20 +1105,25 @@ export function AddRepositoryDialog({
         onClose();
       }}
     >
-      <DialogContent>
+      <DialogContent
+        onEscapeKeyDown={(event) => {
+          if (document.querySelector('[data-slot="repo-combobox-popover"]') !== null) {
+            event.preventDefault();
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{t(locale, "targets.addDialog.title")}</DialogTitle>
           <DialogDescription>{t(locale, "targets.addDialog.description")}</DialogDescription>
         </DialogHeader>
         <AddRepositoryDialogBody
           locale={locale}
-          apps={apps}
+          apps={orderedApps}
           appId={appId}
-          platformApp={defaultApp?.platform_app ?? null}
+          platformApp={platformApp}
           locked={locked}
           appChoiceUnavailable={appChoiceUnavailable}
           defaultAppId={defaultApp?.github_app_id ?? null}
-          installations={installations}
           repositories={repositories}
           existingRepoIds={new Set([...existingRepoIds, ...(lockedForSelectedApp ?? [])])}
           selectedRepoIds={selected}
@@ -962,7 +1134,6 @@ export function AddRepositoryDialog({
             setSelected(new Set());
             setNotice(null);
           }}
-          onRetryInstallations={() => void loadInstallations(appId)}
           onToggleRepo={(repoId) => {
             setSelected((current) => {
               const next = new Set(current);

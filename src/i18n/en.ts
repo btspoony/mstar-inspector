@@ -333,7 +333,6 @@ export const en = {
       title: "Add repository",
       description: "Choose an installed App, then search and select the repositories to review.",
       stepApp: "1 · App",
-      stepInstall: "2 · Installation",
       stepRepos: "2 · Repositories",
       appLabel: "Application",
       manageApps: "Manage apps",
@@ -346,18 +345,11 @@ export const en = {
       waitingForApp: "Select an installed App first",
       waitingForAppHint:
         "Choose an installed App above, or click an uninstalled card to finish installation on the Apps page.",
-      sharedScopeComing:
-        "A repository scope shared across several Apps is planned; today each App names its own repositories.",
       noApps: "This workspace has no application yet.",
       noAppsDescription: "Install the platform App or create your own GitHub App on the Apps page first.",
       workspaceUnknown:
         "This page cannot determine the workspace's plan. Open the workspace from the switcher, then add the repository again.",
       goToApps: "Go to the applications page",
-      loadingInstallations: "Checking installations…",
-      loadInstallationsFailed: "Could not read this App's installations.",
-      noInstallations: "This App is not installed on any account yet.",
-      recheck: "Re-check",
-      installationRow: "{account} · installation {id} · seen {time}",
       installationNoAccount: "unknown account",
       searchLabel: "Find repositories",
       searchHint: "Search repositories (click to browse or type owner/name)…",

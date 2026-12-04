@@ -1,0 +1,707 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
+import { t, type DictionaryKey, type Locale } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import {
+  REPOSITORY_LIST_CAP,
+  TargetsPage,
+  orderRepositoryApps,
+} from "../../src/spa/pages/TargetsPage";
+import type { RepositoryAppOption } from "../../src/spa/pages/data";
+import { installDom } from "./dom";
+
+type FixtureApp = {
+  id: string;
+  github_app_id: number;
+  name: string;
+  slug: string | null;
+  avatar_url: string | null;
+  description: string | null;
+  owner_workspace_name: string | null;
+  owned: boolean;
+  is_platform: boolean;
+  installation: {
+    state: "installed" | "pending" | "not_installed";
+    next_step: "github" | "claim" | "bots" | null;
+    confirmed: boolean;
+    ready_bot_count: number;
+  };
+  account_logins: string[];
+  expectedInstallRoute?: string;
+};
+
+type FixtureRepo = {
+  repo_id: number;
+  owner: string;
+  name: string;
+  added: boolean;
+  claimed: boolean;
+};
+
+type FixtureScenario = {
+  locked: boolean;
+  defaultAppId: number | null;
+  expectedSelectedAppId: number | null;
+  step2Enabled: boolean;
+  expectedCardOrder?: number[];
+  expectedBannerKey?: DictionaryKey;
+  expectedEmptyKey?: DictionaryKey;
+  expectedAppsRoute?: string;
+  expectedInstallRoute?: string;
+  apps: FixtureApp[];
+  repositoriesByApp: Record<string, FixtureRepo[]>;
+};
+
+type PrototypeFixture = {
+  version: number;
+  prototype: string;
+  repositoryListCap: number;
+  slots: {
+    required: string[];
+    forbidden: string[];
+  };
+  popoverContract: {
+    floating: boolean;
+    openOnFocus: boolean;
+    stayOpenOnSelect: boolean;
+    closeOnEscape: boolean;
+    closeOnOutsidePointerDown: boolean;
+    keyboardNav: string[];
+    maxVisibleRows: number;
+  };
+  scenarios: {
+    multi: FixtureScenario;
+    "none-installed": FixtureScenario;
+    "free-locked": {
+      locked: true;
+      variants: {
+        installed: FixtureScenario;
+        not_installed: FixtureScenario;
+      };
+    };
+    empty: FixtureScenario;
+  };
+  interactions: Array<Record<string, unknown>>;
+};
+
+const FIXTURE: PrototypeFixture = JSON.parse(
+  readFileSync(
+    new URL("../../src/design-system/prototypes/add-repository.fixture.json", import.meta.url),
+    "utf8",
+  ),
+) as PrototypeFixture;
+
+const wireJson = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+
+function scenarioByPath(name: string): FixtureScenario {
+  if (name === "multi") return FIXTURE.scenarios.multi;
+  if (name === "none-installed") return FIXTURE.scenarios["none-installed"];
+  if (name === "empty") return FIXTURE.scenarios.empty;
+  if (name === "free-locked.installed") return FIXTURE.scenarios["free-locked"].variants.installed;
+  if (name === "free-locked.not_installed") {
+    return FIXTURE.scenarios["free-locked"].variants.not_installed;
+  }
+  throw new Error(`unknown fixture scenario: ${name}`);
+}
+
+function buildAppsApiPayload(scenario: FixtureScenario) {
+  const platform = scenario.apps.find((app) => app.is_platform) ?? null;
+  const defaultCard =
+    scenario.defaultAppId === null
+      ? null
+      : (scenario.apps.find((app) => app.github_app_id === scenario.defaultAppId) ?? null);
+  return {
+    viewer: { login: "mallory", role: "owner" },
+    apps: scenario.apps.map((app) => ({
+      github_app_id: app.github_app_id,
+      bot_id: app.id,
+      github_name: app.name,
+      github_slug: app.slug,
+      installations: app.account_logins.map((login, idx) => ({
+        installation_id: 9000 + idx,
+        account_login: login,
+        seen_at: "2026-01-01 00:00:00",
+      })),
+    })),
+    available_apps: scenario.apps.map((app) => ({
+      id: app.id,
+      github_app_id: app.github_app_id,
+      name: app.name,
+      slug: app.slug,
+      avatar_url: app.avatar_url,
+      description: app.description,
+      owner_workspace_name: app.owner_workspace_name,
+      owned: app.owned,
+      is_platform: app.is_platform,
+      installation: app.installation,
+      pending_installations: [],
+    })),
+    default_app: {
+      bot_id: defaultCard?.id ?? null,
+      github_app_id: scenario.defaultAppId,
+      platform_app: platform
+        ? {
+            id: platform.id,
+            github_app_id: platform.github_app_id,
+            name: platform.name,
+            slug: platform.slug,
+            installed: platform.installation.state === "installed",
+          }
+        : null,
+    },
+    shared_bots: [],
+  };
+}
+
+function buildTargetsApiPayload(scenario: FixtureScenario) {
+  const addedTargets: Array<Record<string, unknown>> = [];
+  for (const [appId, repos] of Object.entries(scenario.repositoriesByApp)) {
+    const app = scenario.apps.find((candidate) => String(candidate.github_app_id) === appId);
+    for (const repo of repos) {
+      if (!repo.added) continue;
+      addedTargets.push({
+        target_id: `t-${repo.repo_id}`,
+        repo_id: repo.repo_id,
+        repo_owner: repo.owner,
+        repo_name: repo.name,
+        bot_id: app?.id ?? "bot-unknown",
+        app_name: app?.name ?? appId,
+        review_enabled: 1,
+        follow_workspace_defaults: 1,
+        last_reviewed_at: null,
+        reviews_total: 0,
+        reviews_7d: 0,
+      });
+    }
+  }
+  return { targets: addedTargets };
+}
+
+async function mountScenario(scenario: FixtureScenario, locale: Locale = "en") {
+  const boot: SpaBoot = {
+    locale,
+    login: "mallory",
+    name: null,
+    workspaceRef: "acme",
+    memberships: [
+      {
+        id: "acme",
+        slug: "acme",
+        name: "Acme",
+        role: "owner",
+        plan: scenario.locked ? "Free" : "Pro",
+        planId: scenario.locked ? "free" : "pro",
+      },
+    ],
+  };
+  const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos");
+  const scope = globalThis as unknown as Record<string, unknown>;
+  const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+  scope.PopStateEvent = (win as unknown as Record<string, unknown>).PopStateEvent ?? win.Event;
+  const realFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string }> = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    requests.push({ url, method });
+    if (url.endsWith("/api/targets")) return wireJson(buildTargetsApiPayload(scenario));
+    if (url.endsWith("/api/apps")) return wireJson(buildAppsApiPayload(scenario));
+    const repoMatch = /\/api\/apps\/(\d+)\/installation-repositories$/.exec(url);
+    if (repoMatch) {
+      const appRepos = scenario.repositoriesByApp[repoMatch[1] ?? ""] ?? [];
+      return wireJson({
+        repositories: appRepos.map((repo) => ({
+          repo_id: repo.repo_id,
+          owner: repo.owner,
+          name: repo.name,
+          claimed: repo.claimed,
+        })),
+        degraded: false,
+      });
+    }
+    return wireJson({});
+  }) as unknown as typeof fetch;
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  const settle = async () => {
+    for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+  };
+  await act(async () => root.render(createElement(TargetsPage, { boot })));
+  await settle();
+
+  const click = async (node: DomElement | null | undefined) => {
+    await act(async () => {
+      node?.dispatchEvent(
+        new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+      );
+    });
+    await settle();
+  };
+
+  const addButton = [...win.document.querySelectorAll("button")].find(
+    (btn) => btn.textContent === t(locale, "targets.add"),
+  );
+  await click(addButton as unknown as DomElement | undefined);
+
+  const dialog = (): DomElement | null =>
+    win.document.querySelector('[role="dialog"]') as unknown as DomElement | null;
+
+  const searchInput = (): DomElement | null =>
+    win.document.querySelector("#add-repository-search") as unknown as DomElement | null;
+
+  const focusSearch = async () => {
+    const input = searchInput();
+    await act(async () => {
+      input?.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }));
+    });
+    await settle();
+  };
+
+  const typeQuery = async (value: string) => {
+    const input = searchInput();
+    const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      input?.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }));
+      setValue?.call(input, value);
+      input?.dispatchEvent(new win.Event("input", { bubbles: true }));
+    });
+    await settle();
+  };
+
+  const pressKey = async (key: string) => {
+    const input = searchInput();
+    await act(async () => {
+      input?.dispatchEvent(
+        new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      );
+    });
+    await settle();
+  };
+
+  const confirmButton = (): DomElement | null => {
+    const baseLabel = t(locale, "targets.addDialog.confirm");
+    const buttons = [...(dialog()?.querySelectorAll("button") ?? [])];
+    return (
+      (buttons.find(
+        (btn) =>
+          btn.textContent === baseLabel || (btn.textContent ?? "").startsWith(`${baseLabel} (`),
+      ) as unknown as DomElement | undefined) ?? null
+    );
+  };
+
+  return {
+    win,
+    requests,
+    dialog,
+    searchInput,
+    focusSearch,
+    typeQuery,
+    pressKey,
+    click,
+    confirmButton,
+    unmount: async () => {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+      cleanup();
+    },
+  };
+}
+
+function popoverOf(win: DomWindow): DomElement | null {
+  return win.document.querySelector('[data-slot="repo-combobox-popover"]') as unknown as DomElement | null;
+}
+
+function optionsOf(win: DomWindow): DomElement[] {
+  return [...win.document.querySelectorAll('[data-slot="repo-combobox-option"]')] as unknown as DomElement[];
+}
+
+function chipsOf(win: DomWindow): DomElement[] {
+  return [...win.document.querySelectorAll('[data-slot="repo-selected-chip"]')] as unknown as DomElement[];
+}
+
+describe("add-repository dialog prototype acceptance contract", () => {
+  test("live REPOSITORY_LIST_CAP matches fixture.repositoryListCap and popoverContract.maxVisibleRows", () => {
+    expect(REPOSITORY_LIST_CAP).toBe(FIXTURE.repositoryListCap);
+    expect(REPOSITORY_LIST_CAP).toBe(FIXTURE.popoverContract.maxVisibleRows);
+  });
+
+  test("orderRepositoryApps stably partitions installed cards ahead of non-installed cards", () => {
+    const sample: RepositoryAppOption[] = FIXTURE.scenarios.multi.apps.map((app) => ({
+      app_id: app.github_app_id,
+      bot_id: app.id,
+      name: app.name,
+      slug: app.slug,
+      avatar_url: app.avatar_url,
+      description: app.description,
+      owner_workspace_name: app.owner_workspace_name,
+      owned: app.owned,
+      is_platform: app.is_platform,
+      installation: app.installation,
+      account_logins: app.account_logins,
+    }));
+    const shuffled = [sample[3]!, sample[0]!, sample[2]!, sample[1]!];
+    expect(orderRepositoryApps(shuffled).map((app) => app.app_id)).toEqual([
+      170871484,
+      900102,
+      900309,
+      900205,
+    ]);
+    expect(orderRepositoryApps(sample).map((app) => app.app_id)).toEqual(
+      FIXTURE.scenarios.multi.expectedCardOrder ?? [],
+    );
+  });
+
+  test("scenario: multi satisfies all required/forbidden slots, card order, preselection, and floating popover contract", async () => {
+    const scenario = FIXTURE.scenarios.multi;
+    const view = await mountScenario(scenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg !== null).toBe(true);
+      expect(view.requests.some((req) => /\/api\/apps\/\d+$/.test(req.url))).toBe(false);
+
+      for (const forbidden of FIXTURE.slots.forbidden) {
+        expect(dlg?.querySelector(`[data-slot="${forbidden}"]`) === null, forbidden).toBe(true);
+      }
+
+      const cards = [...(dlg?.querySelectorAll('[data-slot="add-app-card"]') ?? [])];
+      expect(cards.map((card) => Number(card.getAttribute("data-app-id")))).toEqual(
+        scenario.expectedCardOrder ?? [],
+      );
+
+      const selectedCard = dlg?.querySelector('[data-slot="add-app-card"][data-selected="true"]');
+      expect(Number(selectedCard?.getAttribute("data-app-id"))).toBe(
+        scenario.expectedSelectedAppId ?? -1,
+      );
+
+      const step2 = dlg?.querySelector('[data-slot="add-step-repositories"]');
+      expect(step2?.getAttribute("data-disabled")).toBe(String(!scenario.step2Enabled));
+
+      // Popover opens on focus, floats absolutely, and exposes all required slots once an item is selected.
+      expect(popoverOf(view.win) === null).toBe(true);
+      await view.focusSearch();
+      const pop = popoverOf(view.win);
+      expect(pop !== null).toBe(true);
+      expect(pop?.getAttribute("class") ?? "").toContain("absolute");
+      expect(pop?.getAttribute("class") ?? "").toContain("shadow-(--shadow-pop)");
+      expect(pop?.getAttribute("class") ?? "").toContain("border-(--border-strong)");
+
+      await view.click(optionsOf(view.win)[0]);
+      for (const required of FIXTURE.slots.required) {
+        expect(
+          dlg?.querySelector(`[data-slot="${required}"]`) !== null,
+          `missing required slot ${required}`,
+        ).toBe(true);
+      }
+
+      // Outside pointerdown closes the popover while keeping the dialog open.
+      if (FIXTURE.popoverContract.closeOnOutsidePointerDown) {
+        await act(async () => {
+          view.win.document.body.dispatchEvent(
+            new view.win.PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
+          );
+        });
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+        expect(popoverOf(view.win) === null).toBe(true);
+        expect(view.dialog() !== null).toBe(true);
+      }
+
+      // Top-right manage-apps link closes dialog and navigates to /dashboard/acme/apps.
+      const manageLink = dlg?.querySelector('[data-slot="add-manage-apps"]') as unknown as DomElement | null;
+      expect(manageLink?.getAttribute("href")).toBe("/dashboard/acme/apps");
+      await view.click(manageLink);
+      expect(view.dialog() === null).toBe(true);
+      expect(view.win.location.pathname).toBe("/dashboard/acme/apps");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("scenario: none-installed renders hint banner, disables Step 2 and Confirm, and avoids repo fetch", async () => {
+    const scenario = FIXTURE.scenarios["none-installed"];
+    const view = await mountScenario(scenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg !== null).toBe(true);
+      expect(dlg?.textContent ?? "").toContain(t("en", scenario.expectedBannerKey!));
+      expect(dlg?.querySelector('[data-slot="add-app-card"][data-selected="true"]') === null).toBe(
+        true,
+      );
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("true");
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+      expect(view.requests.some((req) => req.url.endsWith("/installation-repositories"))).toBe(
+        false,
+      );
+      for (const forbidden of FIXTURE.slots.forbidden) {
+        expect(dlg?.querySelector(`[data-slot="${forbidden}"]`) === null).toBe(true);
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("scenario: free-locked.installed locks to the platform App and enables Step 2", async () => {
+    const scenario = FIXTURE.scenarios["free-locked"].variants.installed;
+    const view = await mountScenario(scenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg?.textContent ?? "").toContain(t("en", scenario.expectedBannerKey!));
+      const cards = [...(dlg?.querySelectorAll('[data-slot="add-app-card"]') ?? [])];
+      expect(cards).toHaveLength(1);
+      expect(Number(cards[0]?.getAttribute("data-app-id"))).toBe(
+        scenario.expectedSelectedAppId ?? -1,
+      );
+      expect(cards[0]?.getAttribute("data-selected")).toBe("true");
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("false");
+      await view.focusSearch();
+      expect(optionsOf(view.win)).toHaveLength(5);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("scenario: free-locked.not_installed shows platformInstallRequired banner and disables Step 2", async () => {
+    const scenario = FIXTURE.scenarios["free-locked"].variants.not_installed;
+    const view = await mountScenario(scenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg?.textContent ?? "").toContain(t("en", scenario.expectedBannerKey!));
+      const cards = [...(dlg?.querySelectorAll('[data-slot="add-app-card"]') ?? [])];
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.getAttribute("href")).toBe(`/dashboard/acme${scenario.expectedInstallRoute}`);
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("true");
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("Contract A8: Free-plan uninstalled platform App with slug === null fails closed as platformUnavailable", async () => {
+    const baseScenario = FIXTURE.scenarios["free-locked"].variants.not_installed;
+    const sluglessScenario: FixtureScenario = {
+      ...baseScenario,
+      apps: baseScenario.apps.map((app) => ({ ...app, slug: null })),
+    };
+    const view = await mountScenario(sluglessScenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg?.textContent ?? "").toContain(t("en", "targets.addDialog.platformUnavailable"));
+      expect(dlg?.textContent ?? "").not.toContain(
+        t("en", "targets.addDialog.platformInstallRequired"),
+      );
+      expect(dlg?.querySelectorAll('[data-slot="add-app-card"]')).toHaveLength(0);
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("true");
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("scenario: empty renders inline empty card in Step 1, disables Step 2, and closes dialog on jump", async () => {
+    const scenario = FIXTURE.scenarios.empty;
+    const view = await mountScenario(scenario, "en");
+    try {
+      const dlg = view.dialog();
+      expect(dlg?.querySelector('[data-slot="add-step-app"]') !== null).toBe(true);
+      expect(dlg?.textContent ?? "").toContain(t("en", scenario.expectedEmptyKey!));
+      expect(
+        dlg?.querySelector('[data-slot="add-step-repositories"]')?.getAttribute("data-disabled"),
+      ).toBe("true");
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+      const goLink = [...(dlg?.querySelectorAll("a") ?? [])].find(
+        (anchor) => anchor.textContent === t("en", "targets.addDialog.goToApps"),
+      ) as unknown as DomElement | undefined;
+      expect(goLink?.getAttribute("href")).toBe(`/dashboard/acme${scenario.expectedAppsRoute}`);
+      await view.click(goLink);
+      expect(view.dialog() === null).toBe(true);
+      expect(view.win.location.pathname).toBe(`/dashboard/acme${scenario.expectedAppsRoute}`);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("fixture interactions: focus-shows-10, query-u-truncates-to-10, query-ss-shows-5-with-disabled-pills", async () => {
+    const view = await mountScenario(FIXTURE.scenarios.multi, "zh_CN");
+    try {
+      for (const interaction of FIXTURE.interactions) {
+        const id = String(interaction.id);
+        if (id === "focus-shows-10") {
+          await view.focusSearch();
+          expect(popoverOf(view.win) !== null).toBe(true);
+          expect(optionsOf(view.win)).toHaveLength(Number(interaction.expectedVisibleCount));
+          expect(popoverOf(view.win)?.textContent ?? "").toContain(
+            t("zh_CN", interaction.expectedHeaderKey as DictionaryKey, {
+              count: Number(interaction.expectedTotalCount),
+              cap: FIXTURE.repositoryListCap,
+            }),
+          );
+        } else if (id === "query-u-truncates-to-10") {
+          await view.typeQuery(String(interaction.query));
+          expect(popoverOf(view.win) !== null).toBe(true);
+          expect(optionsOf(view.win)).toHaveLength(Number(interaction.expectedVisibleCount));
+          expect(popoverOf(view.win)?.textContent ?? "").toContain(
+            t("zh_CN", interaction.expectedHeaderKey as DictionaryKey, {
+              count: Number(interaction.expectedTotalMatches),
+              cap: FIXTURE.repositoryListCap,
+            }),
+          );
+        } else if (id === "query-ss-shows-5-with-disabled-pills") {
+          await view.typeQuery(String(interaction.query));
+          const rows = optionsOf(view.win);
+          const expectedOptions = interaction.expectedOptions as Array<{
+            fullName: string;
+            disabled: boolean;
+            badgeKey: DictionaryKey | null;
+          }>;
+          expect(rows).toHaveLength(Number(interaction.expectedVisibleCount));
+          expect(popoverOf(view.win)?.textContent ?? "").toContain(
+            t("zh_CN", interaction.expectedHeaderKey as DictionaryKey, {
+              count: Number(interaction.expectedTotalMatches),
+            }),
+          );
+          for (let index = 0; index < expectedOptions.length; index += 1) {
+            const expected = expectedOptions[index]!;
+            const row = rows[index]!;
+            expect(row.textContent ?? "").toContain(expected.fullName);
+            expect(row.hasAttribute("disabled")).toBe(expected.disabled);
+            expect(row.querySelector("mark")?.textContent?.toLowerCase()).toBe(
+              String(interaction.query).toLowerCase(),
+            );
+            if (expected.badgeKey !== null) {
+              expect(row.textContent ?? "").toContain(t("zh_CN", expected.badgeKey));
+            }
+          }
+        }
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("fixture interaction: multi-select-chips-and-confirm-count", async () => {
+    const spec = FIXTURE.interactions.find(
+      (entry) => entry.id === "multi-select-chips-and-confirm-count",
+    );
+    expect(spec !== undefined).toBe(true);
+    const view = await mountScenario(FIXTURE.scenarios.multi, "zh_CN");
+    try {
+      await view.focusSearch();
+      for (const fullName of spec!.selectFullNames as string[]) {
+        const option = optionsOf(view.win).find((row) => (row.textContent ?? "").includes(fullName));
+        expect(option !== undefined, fullName).toBe(true);
+        await view.click(option);
+      }
+      expect(popoverOf(view.win) !== null).toBe(Boolean(spec!.popoverRemainsOpen));
+      expect(chipsOf(view.win).map((chip) => chip.textContent ?? "")).toEqual(
+        spec!.expectedChips as string[],
+      );
+      expect(view.confirmButton()?.textContent).toBe(
+        t("zh_CN", spec!.expectedConfirmKey as DictionaryKey, {
+          count: Number(spec!.expectedConfirmCount),
+        }),
+      );
+
+      const removeName = String(spec!.removeFullName);
+      const chipToRemove = chipsOf(view.win).find((chip) =>
+        (chip.textContent ?? "").includes(removeName),
+      );
+      const removeBtn = chipToRemove?.querySelector("button") as unknown as DomElement | null;
+      await view.click(removeBtn);
+
+      expect(chipsOf(view.win).map((chip) => chip.textContent ?? "")).toEqual(
+        spec!.expectedChipsAfterRemove as string[],
+      );
+      expect(view.confirmButton()?.textContent).toBe(
+        t("zh_CN", spec!.expectedConfirmKey as DictionaryKey, {
+          count: Number(spec!.expectedConfirmCountAfterRemove),
+        }),
+      );
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("fixture interaction: keyboard-select-and-escape-close", async () => {
+    const spec = FIXTURE.interactions.find(
+      (entry) => entry.id === "keyboard-select-and-escape-close",
+    );
+    expect(spec !== undefined).toBe(true);
+    const view = await mountScenario(FIXTURE.scenarios.multi, "en");
+    try {
+      await view.focusSearch();
+      for (const key of spec!.keysToSelect as string[]) {
+        await view.pressKey(key);
+      }
+      expect(popoverOf(view.win) !== null).toBe(Boolean(spec!.expectedPopoverOpenAfterSelect));
+      expect(chipsOf(view.win).map((chip) => chip.textContent ?? "")).toContain(
+        String(spec!.expectedSelectedFullName),
+      );
+
+      await view.pressKey(String(spec!.closeKey));
+      expect(popoverOf(view.win) !== null).toBe(Boolean(spec!.expectedPopoverOpenAfterEscape));
+      // Pressing Escape while the combobox popover is open closes only the popover, never the dialog.
+      expect(view.dialog() !== null).toBe(true);
+      expect(chipsOf(view.win).map((chip) => chip.textContent ?? "")).toEqual(
+        spec!.expectedChipsAfterEscape as string[],
+      );
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("fixture interaction: pending-and-not-installed-cards-route-to-apps-install", async () => {
+    const spec = FIXTURE.interactions.find(
+      (entry) => entry.id === "pending-and-not-installed-cards-route-to-apps-install",
+    );
+    expect(spec !== undefined).toBe(true);
+    const cases = spec!.cases as Array<{
+      scenario: string;
+      github_app_id: number;
+      state: string;
+      expectedRouteSuffix: string;
+      closesDialog: boolean;
+    }>;
+
+    for (const item of cases) {
+      const view = await mountScenario(scenarioByPath(item.scenario), "en");
+      try {
+        const card = view
+          .dialog()
+          ?.querySelector(
+            `[data-slot="add-app-card"][data-app-id="${item.github_app_id}"]`,
+          ) as unknown as DomElement | null;
+        expect(card !== null, `${item.scenario}:${item.github_app_id}`).toBe(true);
+        expect(card?.getAttribute("data-state")).toBe(item.state);
+        expect(card?.getAttribute("href")).toBe(`/dashboard/acme${item.expectedRouteSuffix}`);
+
+        await view.click(card);
+        if (item.closesDialog) {
+          expect(view.dialog() === null, `${item.scenario}:${item.github_app_id}`).toBe(true);
+        }
+        expect(`${view.win.location.pathname}${view.win.location.search}`).toBe(
+          `/dashboard/acme${item.expectedRouteSuffix}`,
+        );
+      } finally {
+        await view.unmount();
+      }
+    }
+  });
+});

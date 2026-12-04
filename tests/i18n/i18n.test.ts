@@ -288,6 +288,17 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "targets.settings.following").length).toBeGreaterThan(0);
     expect(isDictionaryKey("appDetail.tabInsights")).toBe(false);
     expect(isDictionaryKey("appDetail.tabPullRequests")).toBe(false);
+    for (const retired of [
+      "targets.addDialog.stepInstall",
+      "targets.addDialog.loadingInstallations",
+      "targets.addDialog.loadInstallationsFailed",
+      "targets.addDialog.noInstallations",
+      "targets.addDialog.recheck",
+      "targets.addDialog.installationRow",
+      "targets.addDialog.sharedScopeComing",
+    ] as const) {
+      expect(isDictionaryKey(retired), retired).toBe(false);
+    }
   });
 
   test("the back-to-apps wayfinding key lives under appDetail atomically; the old settings key is removed, not aliased", () => {
