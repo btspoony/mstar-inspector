@@ -70,6 +70,24 @@ hold      : inflight.expires_at > now OR launched-without-outcome
 5. **Read the operator surfaces in evidence order.** Workflow instance history → the D1 handoff observation (`review_attempt_handoffs.payload_json.$.attemptObservation`) → the `review_failures` row after settlement → the pending-settlement block. The pending projection is a read model over durable rows, shipped as `listPullRequestFailures`'s fourth batch statement (`pendingUnknownSettlementsSql` in `src/dashboard/apps-store.ts`) and bound to the `targetId` recorded on the handoff payload at admission — never the current App/repository identity. A legacy payload with no `targetId` joins no target and is excluded under every scope instead of being guessed into one.
 6. **Only then reach for logs.** A dedicated token carrying the documented permission, or a durable export (Logpush or a Tail Worker), is a separate production change; neither is implied by the incident.
 
+## Reading the streamed evidence
+
+A paid attempt that ends without a returned runner still leaves a stream from the exec. Read it as evidence about the process, never as the settlement verdict.
+
+| Channel | What it proves | What it does not prove |
+|---------|----------------|-----------------------|
+| `runner_heartbeat` | the paid process was alive at the last beat | that the model was producing anything |
+| `runner_progress` | the runner reported a stage or model step | that the run will finish; a quiet stretch is not a wedge |
+| `runner_stderr` | what the child wrote to its error stream | that the child stopped |
+| `runner_fatal` | the runner declared its own fatal exit | the settlement class — that stays the launch verdict's answer |
+| `runner_exec_lost` | the host lost the exec reply or its output stream | that the child died |
+| `recent_stderr` | the bounded stderr tail attached to the attempt record | the full run |
+
+- **`Network connection lost` is a transport observation, not a root cause.** It names where the reply channel broke between host and container, not what the paid process did. Record it as the observation it is; the class remains `terminal-unknown` until a launch fact says otherwise.
+- **Liveness is not progress, and silence is not a wedge.** A beating heartbeat beside a quiet `runner_progress` is a running attempt. Declaring a wedged call belongs to the watchdog, not to an operator reading a gap in progress events.
+- **No streamed channel releases capacity or destroys a container.** Only the retention proofs `retained` and `no-paid-work` authorise teardown (`RetentionProof` in `src/pipeline/sandbox.ts`); a lost reply, an output-stream error, a timeout, a fatal event or a DO restart proves nothing about whether the child stopped.
+- **The stream expires; the durable rows do not.** Capture the last heartbeat instant, the fatal text and the stderr tail in the incident note while the incident is open: Worker logs retain at most 7 days and `wrangler tail` is live-only, while the Workflow history and the handoff observation stay readable.
+
 ## Why This Works
 
 The hold is the safety rule, not a leak. When the paid exec's outcome is unobservable, the paid child may still be running; releasing the slot would admit a second paid run against the same pull request and risk paying twice, and destroying the container would discard the only proof that it stopped. Deferring every effect to the lost-reply window is what keeps the attempt retryable and its teardown provable while the paid state is unknown.
