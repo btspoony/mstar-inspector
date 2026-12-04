@@ -16,7 +16,7 @@ export type InsightsScope =
 /** Optional filters for the insights aggregation (AL-22-1). */
 export type InsightsWindow = InsightsScope & {
   windowDays?: number;
-  /** Live-target owner/name; resolved against the caller workspace's targets. */
+  /** Workspace-scope live-target owner/name; a target-scope read ignores it — the id already names one repo. */
   repo?: { owner: string; repo: string };
   includeRepos?: boolean;
 };
@@ -83,10 +83,13 @@ export function weekBucketSql(column: string): string {
 const WEEK_BUCKET_SQL = weekBucketSql("r.reviewed_at");
 
 /**
- * The repo filter matches the LIVE target identity, never the historical
- * owner/repo strings on review rows: a rename updates `repo_owner/repo_name`
- * in place on the same target, so one selection keeps the review and token
- * cards on the same repository. Constant shape — one subquery, one workspace
+ * The workspace-scope repo filter matches the LIVE target identity, never the
+ * historical owner/repo strings on review rows: a rename updates
+ * `repo_owner/repo_name` in place on the same target, so one selection keeps
+ * the review and token cards on the same repository. A target-scope read never
+ * applies it: the target id already names one repository and survives a
+ * rename, so a stale saved name must not zero the target's history.
+ * Constant shape — one subquery, one workspace
  * bind — and the same NOCASE collation as the target store's identity rules.
  */
 const REPO_WHERE_SQL = `r.target_id IN (
@@ -98,8 +101,9 @@ const REPO_WHERE_SQL = `r.target_id IN (
  * Resolve the insights aggregation for the review store behind `db`.
  *
  * @param db   a D1 handle (real D1Database or the bun:sqlite test double)
- * @param opts windowDays (default 30, >90 clamped to 90) + optional
- *             live-target owner/name filter + the REQUIRED tenant `scope` (one
+ * @param opts windowDays (default 30, >90 clamped to 90) + an optional
+ *             workspace-scope live-target owner/name filter (ignored for a
+ *             target-scope read) + the REQUIRED tenant `scope` (one
  *             target, or the workspace's live targets), each applied to EVERY
  *             aggregation; the opt-in `repos` list offers the CURRENT target
  *             names and excludes legacy `target_id` NULL rows. A workspace
@@ -126,7 +130,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
 
   const where: string[] = [tenantWhere];
   const binds: unknown[] = [...tenantBinds];
-  if (repo !== undefined) {
+  if (repo !== undefined && opts.kind === "workspace") {
     where.push(REPO_WHERE_SQL);
     binds.push(opts.workspaceId, repo.owner, repo.repo);
   }
