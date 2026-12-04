@@ -29,6 +29,7 @@ import {
   scopedTokenUsageUrl,
   type TokenUsagePayload,
   type TokenUsageBucket,
+  type TokenUsageTrendPoint,
   verdictLine,
   type AppDetailSearch,
   type FindingsDistributionBucket,
@@ -329,8 +330,40 @@ export function TokenUsageCharts({
         <p>{t(locale, "insights.tokenUsage.perAttempt", { tokens: avgTokens, cost: avgCost.toFixed(4) })}</p>
         <p className="text-xs">{t(locale, "insights.tokenUsage.estimateNote")}</p>
       </div>
+      <details className="text-sm">
+        <summary className="cursor-pointer text-muted-foreground">
+          {t(locale, "insights.tokenUsage.viewData")}
+        </summary>
+        <div className="pt-2">
+          <DataTable
+            columns={chartDataColumns(locale)}
+            rows={usage.trend.buckets}
+            rowKey={(row) => row.bucket_start}
+          />
+        </div>
+      </details>
     </div>
   );
+}
+
+/**
+ * The charts' accessible textual equivalent — one row per trend bucket with
+ * the same values the bars encode, so the series is readable without the
+ * svg. Attempts are labelled as attempts WITH recorded usage (F1): a failed
+ * or interrupted attempt may leave no usage row, so the count never claims
+ * to cover every attempt.
+ */
+function chartDataColumns(locale: SpaBoot["locale"]): DataTableColumn<TokenUsageTrendPoint>[] {
+  return [
+    { header: t(locale, "insights.tokenUsage.date"), cell: (row) => row.bucket_start },
+    { header: t(locale, "insights.tokenUsage.input"), cell: (row) => row.input, align: "right" },
+    { header: t(locale, "insights.tokenUsage.cacheRead"), cell: (row) => row.cache_read, align: "right" },
+    { header: t(locale, "insights.tokenUsage.cacheWrite"), cell: (row) => row.cache_write, align: "right" },
+    { header: t(locale, "insights.tokenUsage.output"), cell: (row) => row.output, align: "right" },
+    { header: t(locale, "insights.tokenUsage.total"), cell: (row) => row.total, align: "right" },
+    { header: t(locale, "insights.tokenUsage.attemptsRecorded"), cell: (row) => row.attempts, align: "right" },
+    { header: t(locale, "insights.tokenUsage.cost"), cell: (row) => `$${row.cost_usd.toFixed(4)}`, align: "right" },
+  ];
 }
 
 /**

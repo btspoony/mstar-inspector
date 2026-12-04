@@ -29,6 +29,8 @@ const PAD_TOP = 4;
 const PAD_R = 8;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
+/** Formatted ticks ("$0.0000") need room the 28px integer axis does not have. */
+const Y_AXIS_W_FORMATTED = 56;
 const X_LABEL_MAX_VISIBLE = 8;
 const STACK_ID = "stack";
 
@@ -85,7 +87,7 @@ export function StackedBarChart({
           height={AXIS_H}
         />
         <YAxis
-          width={Y_AXIS_W}
+          width={formatValue === undefined ? Y_AXIS_W : Y_AXIS_W_FORMATTED}
           allowDecimals={formatValue !== undefined}
           tickFormatter={formatValue}
           tickLine={false}

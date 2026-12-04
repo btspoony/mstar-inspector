@@ -123,11 +123,17 @@ describe("scopedTokenUsageUrl", () => {
   });
 });
 
+/** The provider/model table rows — the table NOT inside the chart-data <details>. */
+const providerRows = (container: DomHTMLElement) =>
+  [...container.querySelectorAll("table")]
+    .filter((table) => table.closest("details") === null)
+    .flatMap((table) => [...table.querySelectorAll("tbody tr")]);
+
 describe("TokenUsageSection", () => {
   test("target scope: table rows, charts, and the attempt summary from one read", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
     try {
-      const rows = [...page.container.querySelectorAll("tbody tr")];
+      const rows = providerRows(page.container);
       expect(rows).toHaveLength(2);
       const cells = rows.map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
       expect(cells[0]).toEqual(["ark", "deepseek-v4-flash", "5", "150", "10", "5", "60", "225", "$0.7500"]);
@@ -148,7 +154,7 @@ describe("TokenUsageSection", () => {
     );
     try {
       expect(page.calls).toEqual(["/dashboard/ws_two/api/insights/token-usage?window=30&repo=o%2Fr"]);
-      expect(page.container.querySelectorAll("tbody tr")).toHaveLength(2);
+      expect(providerRows(page.container)).toHaveLength(2);
     } finally {
       await page.close();
     }
@@ -193,11 +199,44 @@ describe("TokenUsageSection", () => {
     }
   });
 
+  test("the attempt copy is scoped to attempts WITH recorded usage — the API count is unchanged", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+    try {
+      const text = page.container.textContent ?? "";
+      // Failed/interrupted attempts may leave no usage row, so every attempt
+      // mention says "recorded usage" rather than claiming all attempts.
+      expect(text).toContain("4 attempts with recorded usage");
+      expect(text).toContain("Per attempt with recorded usage:");
+      expect(text).not.toMatch(/(?<!recorded usage(?::| · ))\battempts\b(?! with recorded usage)/);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("the collapsible chart-data table exposes every bucket value accessibly", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+    try {
+      const details = page.container.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details?.querySelector("summary")?.textContent).toBe(t("en", "insights.tokenUsage.viewData"));
+      const rows = [...(details?.querySelectorAll("tbody tr") ?? [])];
+      expect(rows).toHaveLength(2);
+      const cells = rows.map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
+      expect(cells[0]).toEqual(["2026-08-17", "100", "8", "4", "40", "152", "3", "$0.5000"]);
+      expect(cells[1]).toEqual(["2026-08-18", "57", "2", "1", "23", "83", "1", "$0.3750"]);
+      const headers = [...(details?.querySelectorAll("thead th") ?? [])].map((th) => th.textContent);
+      expect(headers).toContain(t("en", "insights.tokenUsage.attemptsRecorded"));
+    } finally {
+      await page.close();
+    }
+  });
+
   test("renders the empty state when the window has no buckets — no charts, honest copy", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" }, () => json(EMPTY));
     try {
       expect(page.container.querySelector("tbody")).toBeNull();
       expect(page.container.querySelector('svg[role="img"]')).toBeNull();
+      expect(page.container.querySelector("details")).toBeNull();
       expect(page.container.textContent).toContain(t("en", "insights.tokenUsage.empty"));
     } finally {
       await page.close();

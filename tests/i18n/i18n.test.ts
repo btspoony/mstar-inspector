@@ -383,12 +383,16 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "insights.tokenUsage.costHeading")).toBe("预估费用（USD）");
     expect(
       t("en", "insights.tokenUsage.chartSummary", { tokens: 10, cost: "0.5000", attempts: 2 }),
-    ).toBe("Window total: 10 tokens · $0.5000 estimated · 2 attempts");
+    ).toBe("Window total: 10 tokens · $0.5000 estimated · 2 attempts with recorded usage");
     expect(t("zh_CN", "insights.tokenUsage.perAttempt", { tokens: 5, cost: "0.2500" })).toBe(
-      "平均每次尝试：5 个 Token · $0.2500",
+      "平均每次有用量记录的尝试：5 个 Token · $0.2500",
     );
     expect(t("en", "insights.tokenUsage.estimateNote")).toContain("estimate");
     expect(t("zh_CN", "insights.tokenUsage.estimateNote")).toContain("估算");
+    expect(t("en", "insights.tokenUsage.viewData")).toBe("View chart data");
+    expect(t("zh_CN", "insights.tokenUsage.viewData")).toBe("查看图表数据");
+    expect(t("en", "insights.tokenUsage.attemptsRecorded")).toBe("Attempts (recorded usage)");
+    expect(t("zh_CN", "insights.tokenUsage.attemptsRecorded")).toBe("尝试次数（有用量记录）");
   });
 });
 

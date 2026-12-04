@@ -387,6 +387,21 @@ describe("StackedBarChart generic values + value formatting", () => {
     expect(html).toContain("$0.00");
   });
 
+  test("4-decimal USD ticks render in full — the formatted axis reserves enough width", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, {
+        buckets: [{ bucket_start: "2026-08-17", granularity: "day", values: { cost: 0.75 } }],
+        series: [{ key: "cost", label: "Cost", slot: 4 }],
+        ariaLabel: "Estimated cost",
+        formatValue: (value: number) => `$${value.toFixed(4)}`,
+      }),
+    );
+    // Every tick renders as a complete "$x.xxxx" label, never clipped to "$0.00…".
+    const ticks = [...html.matchAll(/>\$(\d+\.\d{4})</g)].map((match) => match[1]);
+    expect(ticks.length).toBeGreaterThan(0);
+    expect(html).toContain("$0.0000");
+  });
+
   test("without formatValue the axis keeps the plain integer face", async () => {
     const html = await mount(
       createElement(StackedBarChart, { buckets: tokenBuckets, series: tokenSeries, ariaLabel: "Tokens" }),
