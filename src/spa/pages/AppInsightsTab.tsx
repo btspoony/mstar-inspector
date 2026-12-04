@@ -58,8 +58,9 @@ import { TrendChart } from "@/components/charts/TrendChart";
  * edit flows back through `onSearch` → the shell's `replaceState` commit —
  * loop-free by contract (knowledge spa-url-state-resync-popstate). This
  * component therefore owns only the fetch + presentation; the window/repo
- * segments reuse the 7/30/90 semantics and the repo filter is scoped to the
- * scope's own repos.
+ * segments reuse the 7/30/90 semantics and the repo filter is workspace-only
+ * (QC1-001: the target id is authoritative, so the target face renders no
+ * repo Select and sends no repo query).
  * Toolbar first, then the summary, the severity stacked bar time series
  * from `findings_distribution` (AD-652 face carried over verbatim) and the
  * trend card as the grouped bucket chart at the window's granularity
@@ -85,11 +86,14 @@ export function AppInsightsTab({
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [reloadNonce, setReloadNonce] = useState(0);
   const scopeKey = readScopeKey(scope);
+  // Target id is authoritative: the target face has no repo filter, so stale
+  // search state never reaches the wire or the selector (QC1-001).
+  const repo = scope.kind === "workspace" ? search.repo : "";
 
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedInsightsSummaryUrl(apiBase(), scope, search.window, search.repo))
+    fetchJson(scopedInsightsSummaryUrl(apiBase(), scope, search.window, repo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseInsights(raw);
@@ -106,7 +110,7 @@ export function AppInsightsTab({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, search.window, search.repo, reloadNonce]);
+  }, [scopeKey, search.window, repo, reloadNonce]);
 
   function onWindowChange(next: string): void {
     if (!(INSIGHTS_WINDOWS as readonly string[]).includes(next)) return;
@@ -118,7 +122,7 @@ export function AppInsightsTab({
     onSearch({ ...search, repo: insightsRepoFromSelect(next) });
   }
 
-  const repoChoices = insightsRepoOptions(data?.repos ?? [], search.repo);
+  const repoChoices = insightsRepoOptions(data?.repos ?? [], repo);
   const repoSelectDisabled = state === "ok" && repoChoices.length === 0;
 
   return (
@@ -138,23 +142,25 @@ export function AppInsightsTab({
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
-        <Select
-          value={insightsRepoSelectValue(search.repo)}
-          onValueChange={onRepoChange}
-          disabled={repoSelectDisabled}
-        >
-          <SelectTrigger className="min-w-48" size="sm" aria-label={t(locale, "insights.filterRepo")}>
-            <SelectValue placeholder={t(locale, "insights.filterRepoAll")} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={INSIGHTS_REPO_ALL}>{t(locale, "insights.filterRepoAll")}</SelectItem>
-            {repoChoices.map((repo) => (
-              <SelectItem key={repo} value={repo}>
-                {repo}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {scope.kind === "workspace" ? (
+          <Select
+            value={insightsRepoSelectValue(repo)}
+            onValueChange={onRepoChange}
+            disabled={repoSelectDisabled}
+          >
+            <SelectTrigger className="min-w-48" size="sm" aria-label={t(locale, "insights.filterRepo")}>
+              <SelectValue placeholder={t(locale, "insights.filterRepoAll")} />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={INSIGHTS_REPO_ALL}>{t(locale, "insights.filterRepoAll")}</SelectItem>
+              {repoChoices.map((repo) => (
+                <SelectItem key={repo} value={repo}>
+                  {repo}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : null}
       </div>
       {state === "loading" && data === null ? (
         <p role="status" className="text-sm text-muted-foreground">
@@ -175,7 +181,7 @@ export function AppInsightsTab({
         </p>
       ) : null}
       {data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
-      <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={search.repo} />
+      <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
     </div>
   );
 }

@@ -4,9 +4,10 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HTMLElement as DomHTMLElement } from "happy-dom";
 import { t } from "../../src/i18n";
-import { TokenUsageCharts, TokenUsageSection, TokenUsageTable } from "../../src/spa/pages/AppInsightsTab";
+import { AppInsightsTab, TokenUsageCharts, TokenUsageSection, TokenUsageTable } from "../../src/spa/pages/AppInsightsTab";
 import {
   scopedTokenUsageUrl,
+  type AppDetailSearch,
   type ReadScope,
   type TokenUsagePayload,
 } from "../../src/spa/pages/data";
@@ -344,5 +345,84 @@ describe("TokenUsageTable locales", () => {
   test("zh-CN renders the empty copy", () => {
     const html = renderToStaticMarkup(createElement(TokenUsageTable, { locale: "zh_CN", usage: EMPTY }));
     expect(html).toContain(t("zh_CN", "insights.tokenUsage.empty"));
+  });
+});
+
+describe("AppInsightsTab repo filter scope (QC1-001)", () => {
+  const SUMMARY = {
+    window_days: 30,
+    reviews_total: 0,
+    findings_by_severity: [],
+    verdict_distribution: [],
+    weekly_trend: [],
+    daily_trend: [],
+    findings_distribution: [],
+    repos: ["acme/web"],
+  };
+
+  async function mountTab(
+    scope: ReadScope,
+    search: AppDetailSearch,
+  ): Promise<{ container: DomHTMLElement; calls: string[]; close: () => Promise<void> }> {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/apps/1");
+    const realFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      return url.includes("token-usage") ? json(USAGE) : json(SUMMARY);
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () =>
+      root.render(createElement(AppInsightsTab, { locale: "en", scope, search, onSearch: () => {} })),
+    );
+    await act(async () => {});
+    return {
+      container,
+      calls,
+      close: async () => {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      },
+    };
+  }
+
+  test("target scope renders no repo Select and omits repo from both reads despite stale search state", async () => {
+    const page = await mountTab(
+      { kind: "target", targetId: "t-1" },
+      { tab: "settings", window: "30", repo: "acme/web", pr: "" },
+    );
+    try {
+      expect(page.calls).toEqual([
+        "/dashboard/ws_two/api/targets/t-1/token-usage?window=30",
+        "/dashboard/ws_two/api/targets/t-1/insights/summary?window=30&include=repos",
+      ]);
+      expect(
+        page.container.querySelector(`[aria-label="${t("en", "insights.filterRepo")}"]`),
+      ).toBeNull();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("workspace scope keeps the repo Select and sends the repo filter", async () => {
+    const page = await mountTab(
+      { kind: "workspace" },
+      { tab: "settings", window: "30", repo: "acme/web", pr: "" },
+    );
+    try {
+      expect(page.calls).toEqual([
+        "/dashboard/ws_two/api/insights/token-usage?window=30&repo=acme%2Fweb",
+        "/dashboard/ws_two/api/insights/summary?window=30&include=repos&repo=acme%2Fweb",
+      ]);
+      expect(
+        page.container.querySelector(`[aria-label="${t("en", "insights.filterRepo")}"]`),
+      ).not.toBeNull();
+    } finally {
+      await page.close();
+    }
   });
 });
