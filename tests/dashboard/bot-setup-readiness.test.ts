@@ -70,6 +70,19 @@ describe("Bot setup classifier", () => {
     }), image)).toEqual(unready("provider_configuration_missing"));
   });
 
+  test("a retired builtin id is satisfied by a stored key under either product id", () => {
+    // The runner canonicalizes `gemini` to `google`; a chain stored under the
+    // retired id and a key stored under the surviving one are the same pool.
+    expect(classifyBotSetupReadiness(config({
+      chains: [{ name: "default", chain: "gemini/example", is_default: 1 }],
+      providers: ["google"],
+    }), image)).toEqual(ready);
+    expect(classifyBotSetupReadiness(config({
+      chains: [{ name: "default", chain: "gemini/example", is_default: 1 }],
+      providers: ["openai"],
+    }), image)).toEqual(unready("provider_configuration_missing"));
+  });
+
   test("malformed selectors and custom declarations fail closed", () => {
     for (const chain of ["model-without-provider", "/model", "openai/"]) {
       expect(classifyBotSetupReadiness(config({ chains: [{ name: "default", chain, is_default: 1 }] }), image))
