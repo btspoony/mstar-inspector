@@ -3,7 +3,7 @@ import worker from "../../src/worker/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { tokenUsageStatements, type TokenUsageRow } from "../../src/store/token-usage-store";
-import { readTokenUsage } from "../../src/dashboard/token-usage-store";
+import { readTokenUsage, type TokenUsageD1 } from "../../src/dashboard/token-usage-store";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
 
@@ -329,20 +329,66 @@ describe("token-usage trend (additive fields)", () => {
 
     expect(payload.attempts).toBe(2);
     expect(payload.attempts).toBe(payload.trend.buckets.reduce((sum, bucket) => sum + bucket.attempts, 0));
-    const trendTotal = payload.trend.buckets.reduce(
-      (sum, bucket) => ({
-        requests: sum.requests + bucket.requests,
-        input: sum.input + bucket.input,
-        cache_read: sum.cache_read + bucket.cache_read,
-        cache_write: sum.cache_write + bucket.cache_write,
-        output: sum.output + bucket.output,
-        total: sum.total + bucket.total,
-        cost_usd: sum.cost_usd + bucket.cost_usd,
-      }),
-      { requests: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, total: 0, cost_usd: 0 },
-    );
-    expect(payload.total).toEqual(trendTotal);
+    expect(payload.total).toEqual({
+      requests: 6,
+      input: 157,
+      cache_read: 10,
+      cache_write: 5,
+      output: 63,
+      total: 235,
+      cost_usd: 0.875,
+    });
     expect(statements.filter((query) => query.includes("attempt_id"))).toHaveLength(1);
+  });
+
+  test("total and attempts follow the trend rows, not the provider/model aggregate (QC3-03)", async () => {
+    const aggregateRow = {
+      provider: "ark",
+      model: "deepseek-v4-flash",
+      requests: 900,
+      input: 900,
+      cache_read: 90,
+      cache_write: 90,
+      output: 90,
+      total: 900,
+      cost_usd: 90,
+    };
+    const trendRow = {
+      bucket_start: "2026-01-01",
+      requests: 2,
+      input: 10,
+      cache_read: 1,
+      cache_write: 2,
+      output: 3,
+      total: 16,
+      cost_usd: 0.5,
+      attempts: 2,
+    };
+    const fakeDb = {
+      prepare(query: string) {
+        const results = query.includes("COUNT(DISTINCT u.attempt_id)") ? [trendRow] : [aggregateRow];
+        return { bind: () => ({ all: async () => ({ results }) }) };
+      },
+    } as unknown as TokenUsageD1;
+
+    const payload = await readTokenUsage(
+      fakeDb,
+      { kind: "target", targetId: "t-fake", workspaceId: "ws-fake" },
+      { windowDays: 30, nowMs: Date.UTC(2026, 0, 2) },
+    );
+
+    // The aggregate still owns `buckets`; the headline follows the trend rows.
+    expect(payload.buckets).toEqual([aggregateRow]);
+    expect(payload.total).toEqual({
+      requests: 2,
+      input: 10,
+      cache_read: 1,
+      cache_write: 2,
+      output: 3,
+      total: 16,
+      cost_usd: 0.5,
+    });
+    expect(payload.attempts).toBe(2);
   });
 });
 
