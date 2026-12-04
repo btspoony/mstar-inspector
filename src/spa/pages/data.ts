@@ -2377,19 +2377,22 @@ export function parseRepositoryApps(data: unknown): {
       if (typeof raw.github_app_id === "number") loginsByAppId.set(raw.github_app_id, logins);
     }
   }
-  const apps: RepositoryAppOption[] = data.available_apps.map((card) => ({
-    app_id: card.github_app_id,
-    bot_id: card.id,
-    name: card.name !== "" ? card.name : (card.slug ?? String(card.github_app_id)),
-    slug: card.slug !== null && card.slug !== "" ? card.slug : null,
-    avatar_url: card.avatar_url,
-    description: card.description,
-    owner_workspace_name: card.owner_workspace_name,
-    owned: card.owned,
-    is_platform: card.is_platform,
-    installation: card.installation,
-    account_logins: loginsByBotId.get(card.id) ?? loginsByAppId.get(card.github_app_id) ?? [],
-  }));
+  const apps: RepositoryAppOption[] = data.available_apps.map((card) => {
+    const slug = card.slug !== null && card.slug !== "" ? card.slug : null;
+    return {
+      app_id: card.github_app_id,
+      bot_id: card.id,
+      name: card.name !== "" ? card.name : (slug ?? String(card.github_app_id)),
+      slug,
+      avatar_url: card.avatar_url,
+      description: card.description,
+      owner_workspace_name: card.owner_workspace_name,
+      owned: card.owned,
+      is_platform: card.is_platform,
+      installation: card.installation,
+      account_logins: loginsByBotId.get(card.id) ?? loginsByAppId.get(card.github_app_id) ?? [],
+    };
+  });
   return { apps, defaultApp: parsedDefault };
 }
 /**

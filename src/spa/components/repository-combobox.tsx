@@ -31,6 +31,38 @@ function optionId(listboxId: string, repoId: number): string {
   return `${listboxId}-option-${repoId}`;
 }
 
+function isRowDisabled(
+  repo: InstallationRepository,
+  existingRepoIds: ReadonlySet<number>,
+): boolean {
+  return existingRepoIds.has(repo.repo_id) || repo.claimed;
+}
+
+function stepEnabledIndex(
+  visible: readonly InstallationRepository[],
+  existingRepoIds: ReadonlySet<number>,
+  current: number,
+  step: 1 | -1,
+): number {
+  const start =
+    current < 0 || current >= visible.length
+      ? step === 1
+        ? -1
+        : visible.length
+      : current;
+  for (let index = start + step; index >= 0 && index < visible.length; index += step) {
+    if (!isRowDisabled(visible[index]!, existingRepoIds)) return index;
+  }
+  if (
+    current >= 0 &&
+    current < visible.length &&
+    !isRowDisabled(visible[current]!, existingRepoIds)
+  ) {
+    return current;
+  }
+  return -1;
+}
+
 function renderHighlightedSegment(
   segment: string,
   segmentStart: number,
@@ -148,6 +180,7 @@ export function RepositoryComboboxPanel({
       aria-multiselectable="true"
       data-slot="repo-combobox-popover"
       className="absolute inset-x-0 top-[calc(100%+6px)] z-50 overflow-hidden rounded-lg border border-(--border-strong) bg-(--surface-raised) shadow-(--shadow-pop)"
+      onMouseDown={(event) => event.preventDefault()}
     >
       <div
         role="presentation"
@@ -186,7 +219,6 @@ export function RepositoryComboboxPanel({
                   isActive && "bg-(--surface-overlay)",
                   (rowDisabled || busy) && "cursor-not-allowed opacity-55",
                 )}
-                onMouseDown={(event) => event.preventDefault()}
                 onMouseMove={() => {
                   if (!rowDisabled && !busy) onHoverIndex?.(idx);
                 }}
@@ -262,7 +294,11 @@ export function RepositoryCombobox({
   const isOpen = !disabled && open;
   const matches = filterRepositories(repositories, query);
   const visible = matches.slice(0, REPOSITORY_LIST_CAP);
-  const activeRepo = activeIndex >= 0 ? visible[activeIndex] : undefined;
+  const rawActiveRepo = activeIndex >= 0 ? visible[activeIndex] : undefined;
+  const activeRepo =
+    rawActiveRepo !== undefined && !isRowDisabled(rawActiveRepo, existingRepoIds)
+      ? rawActiveRepo
+      : undefined;
 
   useEffect(() => {
     if (disabled) {
@@ -279,6 +315,12 @@ export function RepositoryCombobox({
         setActiveIndex(-1);
       }
     }
+    function onFocusIn(event: FocusEvent) {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false);
+        setActiveIndex(-1);
+      }
+    }
     function onCaptureKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -288,9 +330,11 @@ export function RepositoryCombobox({
       setActiveIndex(-1);
     }
     document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onFocusIn);
     document.addEventListener("keydown", onCaptureKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("keydown", onCaptureKeyDown, true);
     };
   }, [isOpen]);
@@ -351,7 +395,12 @@ export function RepositoryCombobox({
                   event.preventDefault();
                   setOpen(true);
                   setActiveIndex(
-                    event.key === "ArrowDown" ? (visible.length > 0 ? 0 : -1) : visible.length - 1,
+                    stepEnabledIndex(
+                      visible,
+                      existingRepoIds,
+                      -1,
+                      event.key === "ArrowDown" ? 1 : -1,
+                    ),
                   );
                 }
                 return;
@@ -364,24 +413,14 @@ export function RepositoryCombobox({
                 setActiveIndex(-1);
               } else if (event.key === "ArrowDown") {
                 event.preventDefault();
-                if (visible.length > 0) {
-                  setActiveIndex((index) => Math.min(visible.length - 1, index + 1));
-                }
+                setActiveIndex((index) => stepEnabledIndex(visible, existingRepoIds, index, 1));
               } else if (event.key === "ArrowUp") {
                 event.preventDefault();
-                if (visible.length > 0) {
-                  setActiveIndex((index) => Math.max(0, index - 1));
-                }
-              } else if (event.key === "Enter" && activeIndex >= 0) {
+                setActiveIndex((index) => stepEnabledIndex(visible, existingRepoIds, index, -1));
+              } else if (event.key === "Enter" && activeRepo !== undefined) {
                 event.preventDefault();
-                const target = visible[activeIndex];
-                if (
-                  target &&
-                  !busy &&
-                  !existingRepoIds.has(target.repo_id) &&
-                  !target.claimed
-                ) {
-                  onToggleRepo?.(target.repo_id);
+                if (!busy) {
+                  onToggleRepo?.(activeRepo.repo_id);
                 }
               }
             }}

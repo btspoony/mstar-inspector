@@ -10,7 +10,7 @@ import {
   TargetsPage,
   orderRepositoryApps,
 } from "../../src/spa/pages/TargetsPage";
-import type { RepositoryAppOption } from "../../src/spa/pages/data";
+import { parseRepositoryApps, type RepositoryAppOption } from "../../src/spa/pages/data";
 import { installDom } from "./dom";
 
 type FixtureApp = {
@@ -530,6 +530,7 @@ describe("add-repository dialog prototype acceptance contract", () => {
         (anchor) => anchor.textContent === t("en", "targets.addDialog.goToApps"),
       ) as unknown as DomElement | undefined;
       expect(goLink?.getAttribute("href")).toBe(`/dashboard/acme${scenario.expectedAppsRoute}`);
+      expect(goLink?.hasAttribute("type")).toBe(false);
       await view.click(goLink);
       expect(view.dialog() === null).toBe(true);
       expect(view.win.location.pathname).toBe(`/dashboard/acme${scenario.expectedAppsRoute}`);
@@ -703,5 +704,167 @@ describe("add-repository dialog prototype acceptance contract", () => {
         await view.unmount();
       }
     }
+  });
+
+  test("focusin leaving combobox closes the floating popover without closing the dialog, while popover mousedown keeps input focus", async () => {
+    const view = await mountScenario(FIXTURE.scenarios.multi, "en");
+    try {
+      await view.focusSearch();
+      const pop = popoverOf(view.win);
+      expect(pop !== null).toBe(true);
+
+      // Clicking the popover header strip / container must preventDefault on mousedown so input focus is preserved.
+      const header = pop?.querySelector('[role="presentation"]') as unknown as DomElement | null;
+      expect(header !== null).toBe(true);
+      let headerMouseDownPrevented = false;
+      await act(async () => {
+        const event = new view.win.MouseEvent("mousedown", { bubbles: true, cancelable: true });
+        header?.dispatchEvent(event);
+        headerMouseDownPrevented = event.defaultPrevented;
+      });
+      expect(headerMouseDownPrevented).toBe(true);
+      expect(popoverOf(view.win) !== null).toBe(true);
+
+      // Highlight an option so we also confirm activeIndex resets when focus leaves.
+      await view.pressKey("ArrowDown");
+      expect(view.searchInput()?.hasAttribute("aria-activedescendant")).toBe(true);
+
+      // Tabbing backwards to a Step 1 App card moves focusin outside rootRef and dismisses the popover.
+      const appCard = view.dialog()?.querySelector('[data-slot="add-app-card"]') as unknown as DomElement | null;
+      expect(appCard !== null).toBe(true);
+      await act(async () => {
+        appCard?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(popoverOf(view.win) === null).toBe(true);
+      expect(view.dialog() !== null).toBe(true);
+      expect(view.searchInput()?.getAttribute("aria-expanded")).toBe("false");
+      expect(view.searchInput()?.hasAttribute("aria-activedescendant")).toBe(false);
+
+      // Re-open, activate a row, and simulate Tab moving focus forward to the footer Cancel button.
+      await view.focusSearch();
+      await view.pressKey("ArrowDown");
+      expect(popoverOf(view.win) !== null).toBe(true);
+      expect(view.searchInput()?.hasAttribute("aria-activedescendant")).toBe(true);
+      const cancelBtn = [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (btn) => btn.textContent === t("en", "common.cancel"),
+      ) as unknown as DomElement | undefined;
+      expect(cancelBtn !== undefined).toBe(true);
+      await act(async () => {
+        cancelBtn?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(popoverOf(view.win) === null).toBe(true);
+      expect(view.dialog() !== null).toBe(true);
+      expect(view.searchInput()?.hasAttribute("aria-activedescendant")).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("ArrowDown and ArrowUp skip disabled rows and keep aria-activedescendant aligned to enabled options only", async () => {
+    const baseMulti = FIXTURE.scenarios.multi;
+    const mixedScenario: FixtureScenario = {
+      ...baseMulti,
+      repositoriesByApp: {
+        ...baseMulti.repositoriesByApp,
+        "170871484": [
+          { repo_id: 501, owner: "acme", name: "already-added-first", added: true, claimed: false },
+          { repo_id: 502, owner: "acme", name: "enabled-alpha", added: false, claimed: false },
+          { repo_id: 503, owner: "acme", name: "claimed-middle", added: false, claimed: true },
+          { repo_id: 504, owner: "acme", name: "enabled-beta", added: false, claimed: false },
+          { repo_id: 505, owner: "acme", name: "already-added-last", added: true, claimed: false },
+        ],
+      },
+    };
+    const view = await mountScenario(mixedScenario, "en");
+    try {
+      const optionByRepoId = (repoId: number): DomElement | undefined =>
+        optionsOf(view.win).find((row) => row.getAttribute("data-repo-id") === String(repoId));
+
+      // Closed + ArrowDown opens and jumps straight past leading disabled row 501 to enabled row 502.
+      await view.pressKey("ArrowDown");
+      expect(popoverOf(view.win) !== null).toBe(true);
+      const alpha = optionByRepoId(502);
+      const beta = optionByRepoId(504);
+      expect(alpha?.getAttribute("data-active")).toBe("true");
+      expect(view.searchInput()?.getAttribute("aria-activedescendant")).toBe(alpha?.getAttribute("id"));
+
+      // ArrowDown skips middle claimed row 503 and lands on enabled row 504.
+      await view.pressKey("ArrowDown");
+      expect(beta?.getAttribute("data-active")).toBe("true");
+      expect(alpha?.getAttribute("data-active")).toBe("false");
+      expect(view.searchInput()?.getAttribute("aria-activedescendant")).toBe(beta?.getAttribute("id"));
+
+      // ArrowDown at last enabled row does not step onto trailing disabled row 505.
+      await view.pressKey("ArrowDown");
+      expect(beta?.getAttribute("data-active")).toBe("true");
+      expect(optionByRepoId(505)?.getAttribute("data-active")).toBe("false");
+      expect(view.searchInput()?.getAttribute("aria-activedescendant")).toBe(beta?.getAttribute("id"));
+
+      // ArrowUp skips middle claimed row 503 back to enabled row 502.
+      await view.pressKey("ArrowUp");
+      expect(alpha?.getAttribute("data-active")).toBe("true");
+      expect(view.searchInput()?.getAttribute("aria-activedescendant")).toBe(alpha?.getAttribute("id"));
+
+      // ArrowUp at first enabled row does not step onto leading disabled row 501.
+      await view.pressKey("ArrowUp");
+      expect(alpha?.getAttribute("data-active")).toBe("true");
+      expect(optionByRepoId(501)?.getAttribute("data-active")).toBe("false");
+      expect(view.searchInput()?.getAttribute("aria-activedescendant")).toBe(alpha?.getAttribute("id"));
+
+      // Closing and opening with ArrowUp jumps directly to last enabled row 504 (skipping trailing 505).
+      await view.pressKey("Escape");
+      expect(popoverOf(view.win) === null).toBe(true);
+      await view.pressKey("ArrowUp");
+      expect(popoverOf(view.win) !== null).toBe(true);
+      const betaAfterReopen = optionByRepoId(504);
+      expect(betaAfterReopen?.getAttribute("data-active")).toBe("true");
+      expect(view.searchInput()?.getAttribute("aria-activedescendant")).toBe(
+        betaAfterReopen?.getAttribute("id"),
+      );
+
+      // Filtering so every visible row is disabled leaves aria-activedescendant unset on ArrowDown/ArrowUp.
+      await view.typeQuery("already-added");
+      expect(optionsOf(view.win)).toHaveLength(2);
+      await view.pressKey("ArrowDown");
+      expect(view.searchInput()?.hasAttribute("aria-activedescendant")).toBe(false);
+      expect(optionsOf(view.win).some((row) => row.getAttribute("data-active") === "true")).toBe(false);
+      await view.pressKey("ArrowUp");
+      expect(view.searchInput()?.hasAttribute("aria-activedescendant")).toBe(false);
+      expect(optionsOf(view.win).some((row) => row.getAttribute("data-active") === "true")).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("parseRepositoryApps normalizes empty-string slug to null before falling back to github_app_id for name", () => {
+    const parsed = parseRepositoryApps({
+      available_apps: [
+        {
+          id: "bot-empty-slug",
+          github_app_id: 777123,
+          name: "",
+          slug: "",
+          avatar_url: null,
+          description: null,
+          owner_workspace_name: null,
+          owned: true,
+          is_platform: false,
+          installation: {
+            state: "not_installed",
+            next_step: "github",
+            confirmed: false,
+            ready_bot_count: 0,
+          },
+          pending_installations: [],
+        },
+      ],
+      default_app: null,
+      apps: [],
+    });
+    expect(parsed !== null).toBe(true);
+    expect(parsed?.apps[0]?.slug).toBeNull();
+    expect(parsed?.apps[0]?.name).toBe("777123");
   });
 });

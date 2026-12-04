@@ -642,7 +642,7 @@ export function AddRepositoryDialogBody({
                     {t(locale, "targets.addDialog.noAppsDescription")}
                   </span>
                 </div>
-                <Button asChild type="button" variant="secondary" size="sm">
+                <Button asChild variant="secondary" size="sm">
                   <a href={appsHref} onClick={(event) => jumpInApp(appsHref, event, onCancel)}>
                     {t(locale, "targets.addDialog.goToApps")}
                   </a>
