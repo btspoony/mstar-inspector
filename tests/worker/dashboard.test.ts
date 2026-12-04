@@ -4307,33 +4307,33 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
   test("OAuth callback and login bounce honor a valid last-workspace cookie and ignore cross-user cookies", async () => {
     const db = twoWorkspaceDb();
     const env = makeDbEnv(db);
-    const betaCookie = await createLastWorkspaceValue("octocat", "ws_beta", SESSION_SECRET);
-    const otherUserCookie = await createLastWorkspaceValue("otheruser", "ws_beta", SESSION_SECRET);
+    const defaultCookie = await createLastWorkspaceValue("octocat", "default", SESSION_SECRET);
+    const foreignDefaultCookie = await createLastWorkspaceValue("stranger", "default", SESSION_SECRET);
 
-    // Already-signed-in /dashboard/login honors octocat's saved workspace
+    // Already-signed-in /dashboard/login honors octocat's saved workspace ("default"), overriding alphabetical-first "Beta" (ws_beta)
     const session = await createSessionValue("octocat", null, SESSION_SECRET);
     const bounce = await worker.fetch(
       dashboardRequest(
         "/dashboard/login",
-        `${SESSION_COOKIE}=${session}; ${LAST_WORKSPACE_COOKIE}=${betaCookie}`,
+        `${SESSION_COOKIE}=${session}; ${LAST_WORKSPACE_COOKIE}=${defaultCookie}`,
       ),
       env,
     );
     expect(bounce.status).toBe(302);
-    expect(bounce.headers.get("Location")).toBe("/dashboard/ws_beta/repos");
+    expect(bounce.headers.get("Location")).toBe("/dashboard/default/repos");
 
-    // Cross-user cookie on /dashboard/login is ignored (falls back to memberships[0] = ws_beta vs default; let's check Beta vs Default alphabetical)
+    // Cross-user cookie on /dashboard/login is ignored and falls back to alphabetical-first membership (ws_beta)
     const bounceCrossUser = await worker.fetch(
       dashboardRequest(
         "/dashboard/login",
-        `${SESSION_COOKIE}=${session}; ${LAST_WORKSPACE_COOKIE}=${otherUserCookie}`,
+        `${SESSION_COOKIE}=${session}; ${LAST_WORKSPACE_COOKIE}=${foreignDefaultCookie}`,
       ),
       env,
     );
     expect(bounceCrossUser.status).toBe(302);
+    expect(bounceCrossUser.headers.get("Location")).toBe("/dashboard/ws_beta/repos");
 
     // OAuth callback honors valid cookie for octocat (choosing "default" even though "Beta" sorts first alphabetically)
-    const defaultCookie = await createLastWorkspaceValue("octocat", "default", SESSION_SECRET);
     const state = await createStateValue(SESSION_SECRET, null);
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (input: string | URL | Request) => {

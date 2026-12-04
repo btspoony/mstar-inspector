@@ -73,8 +73,6 @@ async function readShellAuth(c: SpaContext): Promise<ShellAuth> {
         login: session.login,
       }),
     );
-    c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
-    c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
     if (c.req.path === "/dashboard/login") {
       return {
         kind: "shell",
@@ -82,6 +80,8 @@ async function readShellAuth(c: SpaContext): Promise<ShellAuth> {
         setCookies: [expireCookie(SESSION_COOKIE), expireCookie(LAST_WORKSPACE_COOKIE)],
       };
     }
+    c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
+    c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
     const response = wantsHtml(c.req.header("Accept") ?? null)
       ? c.redirect("/dashboard/login", 302)
       : c.html(removedPage(session.login, locale), 403);

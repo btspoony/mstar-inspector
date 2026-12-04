@@ -568,9 +568,11 @@ function workspaceFloorUnreadablePage(
  * A login with NO live membership never lands on a workspace page: it would
  * answer the outsider 404, so sign-in ends on `/dashboard`, whose shell offers
  * workspace creation. A multi-workspace deployment has no sole workspace, so
- * the landing names the login's OWN first membership — a real route, and the
- * order (`name`, then `id`) is stable, so the same login lands in the same
- * place. The switcher keeps offering every other membership from there.
+ * when `preferredWorkspaceId` matches one of the login's live memberships the
+ * landing honors it; otherwise it falls back to the login's OWN first
+ * membership — a real route, and the order (`name`, then `id`) is stable, so
+ * the same login lands in the same place. The switcher keeps offering every
+ * other membership from there.
  */
 export async function signedInLanding(
   env: Env,
@@ -1130,6 +1132,7 @@ dashboardApp.post("/api/workspaces", async (c) => {
           c.header(
             "Set-Cookie",
             serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC),
+            { append: true },
           );
         }
         return c.json(
@@ -1903,7 +1906,9 @@ const workspacePreferenceRoute = async (c: DashboardContext): Promise<Response> 
     member.scope.workspaceId,
     sessionSecret,
   );
-  c.header("Set-Cookie", serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC));
+  c.header("Set-Cookie", serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC), {
+    append: true,
+  });
   return c.body(null, 204);
 };
 
