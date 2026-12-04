@@ -1604,6 +1604,28 @@ describe("runner entry — fatal evidence", () => {
     expect(exits).toEqual([1, 1]);
   });
 
+  test("the real fatal handler writes runner_fatal to stderr and exits 1", () => {
+    const dir = mkdtempSync(join(tmpdir(), "runner-fatal-"));
+    const scriptPath = join(dir, "fatal.ts");
+    const runnerUrl = new URL("../../packages/runner/src/runner.ts", import.meta.url).href;
+    writeFileSync(
+      scriptPath,
+      `import { installFatalHandlers } from ${JSON.stringify(runnerUrl)};\n` +
+        'installFatalHandlers();\n' +
+        'throw new Error("boom ghp_abcdefghijklmnop");\n',
+    );
+    try {
+      const result = Bun.spawnSync([process.execPath, scriptPath], { cwd: process.cwd() });
+      expect(result.exitCode).toBe(1);
+      const stderr = result.stderr.toString();
+      expect(stderr).toContain('"event":"runner_fatal"');
+      expect(stderr).toContain('"kind":"uncaught_exception"');
+      expect(stderr).not.toContain("ghp_abcdefghijklmnop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("a fatal message exact-redacts credentials before serialization and the message cut", () => {
     const handlers = new Map<string, (reason: unknown) => void>();
     const lines: string[] = [];

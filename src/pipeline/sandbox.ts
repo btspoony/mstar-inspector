@@ -131,6 +131,9 @@ const STDERR_LOG_MAX_LINES = 200;
 /** One forwarded line's bound (redaction happens first, then this cut). */
 const STDERR_LOG_MAX_CHARS = 512;
 
+/** Progress lines have their own budget so an active seat stays visible. */
+const PROGRESS_LOG_MAX_LINES = 100;
+
 /** A progress line is one small JSON object; anything longer is ordinary stderr. */
 const RUNNER_PROGRESS_LINE_MAX_CHARS = 2_048;
 
@@ -184,12 +187,16 @@ function isRunnerProgressLine(line: string): boolean {
 /**
  * Redact one COMPLETE structured stderr line. JSON is decoded FIRST: an exact
  * credential containing a quote or backslash is escaped by the writer's
- * `JSON.stringify`, so matching the serialized text alone would miss it. Keys
- * and string values are redacted (exact, then shape) and the value
- * re-serialized. A key that would collide after redaction gets a deterministic
- * `#n` suffix; `null` means the line is not complete JSON, so the caller must
- * drop its content.
+ * `JSON.stringify`, so matching the serialized text alone would miss it. Keys,
+ * string values, and scalar TEXT are redacted (exact, then shape) and the
+ * value re-serialized. Traversal is depth/work bounded and any failure returns
+ * `null` (the caller drops that line and emits a marker), so a diagnostic can
+ * never turn a completed exec into a lost reply. A key that collides after
+ * redaction gets a deterministic `#n` suffix.
  */
+const JSON_MAX_DEPTH = 32;
+const JSON_MAX_NODES = 4_096;
+
 function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
   let parsed: unknown;
   try {
@@ -197,11 +204,22 @@ function redactCompleteJsonLine(line: string, redact: readonly string[]): string
   } catch {
     return null;
   }
-  const redactValue = (value: unknown): unknown => {
+  const budget = { nodes: JSON_MAX_NODES };
+  const redactValue = (value: unknown, depth: number): unknown => {
+    if (budget.nodes <= 0 || depth > JSON_MAX_DEPTH) throw new Error("diagnostic exceeds sanitizer bounds");
+    budget.nodes -= 1;
     if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
-    if (Array.isArray(value)) return value.map(redactValue);
-    if (value !== null && typeof value === "object") {
-      const out: Record<string, unknown> = {};
+    if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      // A digit-only credential can be represented as a JSON number; redact the
+      // emitted scalar text, not the (already type-changed) value.
+      const text = value === null ? "null" : String(value);
+      const safe = redactSecrets(redactExactSecrets(text, redact));
+      return safe === text ? value : safe;
+    }
+    if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+    if (typeof value === "object") {
+      // Own-key-only dictionary, so an own `__proto__` field survives as data.
+      const out = Object.create(null) as Record<string, unknown>;
       let index = 0;
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
         const base = redactSecrets(redactExactSecrets(key, redact));
@@ -211,14 +229,25 @@ function redactCompleteJsonLine(line: string, redact: readonly string[]): string
           safeKey = `${base}#${suffix}`;
           suffix += 1;
         }
-        out[safeKey] = redactValue(item);
+        out[safeKey] = redactValue(item, depth + 1);
         index += 1;
       }
       return out;
     }
     return value;
   };
-  return JSON.stringify(redactValue(parsed));
+  try {
+    return JSON.stringify(redactValue(parsed, 0));
+  } catch {
+    return null;
+  }
+}
+
+/** Terminal event for a paid exec whose dispatch never produced a process. */
+function emitExecLost(observe: ExecObserve, cause: string): void {
+  console.log(
+    JSON.stringify({ attempt: observe.attemptId, event: "runner_exec_lost", cause, recent_stderr: "" }),
+  );
 }
 
 /** Locked contract (compass contracts B). */
@@ -618,25 +647,28 @@ export class SandboxV1 extends DurableObject {
       ...(observe === undefined ? {} : { stdout: "pipe" as const, stderr: "pipe" as const }),
     };
     const openedAtMs = Date.now();
-    const opened =
-      deadlineMs === undefined
-        ? await container.exec(argv, execOptions)
-        : await boundedAwait(container.exec(argv, execOptions), deadlineMs);
+    const describeError = (err: unknown): string => execCause(err, openedAtMs, execSensitiveValues(command, opts));
+    let opened: ExecProcess | typeof AWAIT_EXPIRED;
+    try {
+      opened =
+        deadlineMs === undefined
+          ? await container.exec(argv, execOptions)
+          : await boundedAwait(container.exec(argv, execOptions), deadlineMs);
+    } catch (err) {
+      if (observe !== undefined) emitExecLost(observe, describeError(err));
+      throw err;
+    }
     if (opened === AWAIT_EXPIRED) {
-      return {
-        kind: "reply-lost",
-        cause: constantCause("the host timer expired before the exec dispatch answered", openedAtMs),
-      };
+      const cause = constantCause("the host timer expired before the exec dispatch answered", openedAtMs);
+      if (observe !== undefined) emitExecLost(observe, cause);
+      return { kind: "reply-lost", cause };
     }
     const process = opened;
     if (observe !== undefined) {
       try {
-        return await this.execStreaming(process, openedAtMs, deadlineMs, stdinPayload, observe);
+        return await this.execStreaming(process, openedAtMs, deadlineMs, stdinPayload, observe, describeError);
       } catch (err) {
-        return {
-          kind: "reply-lost",
-          cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)),
-        };
+        return { kind: "reply-lost", cause: describeError(err) };
       }
     }
     const drained = process.output();
@@ -695,6 +727,7 @@ export class SandboxV1 extends DurableObject {
     deadlineMs: number | undefined,
     stdinPayload: Uint8Array | undefined,
     observe: ExecObserve,
+    describeError: (err: unknown) => string,
   ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
     const log = (fields: Record<string, unknown>): void => {
       console.log(JSON.stringify({ attempt: observe.attemptId, ...fields }));
@@ -705,6 +738,8 @@ export class SandboxV1 extends DurableObject {
     let stderrSeen = 0;
     let capped = false;
     let oversizedReported = false;
+    let progressSeen = 0;
+    let progressCapped = false;
     let refused = false;
     let stderrPending = "";
     let pendingOversized = false;
@@ -731,7 +766,10 @@ export class SandboxV1 extends DurableObject {
       retained.push(bounded);
       retainedBytes += utf8Encoder.encode(bounded).byteLength + 1;
       while (retainedBytes > STDERR_RETAIN_MAX_BYTES && retainedStart < retained.length) {
-        retainedBytes -= utf8Encoder.encode(retained[retainedStart]!).byteLength + 1;
+        const evicted = retained[retainedStart]!;
+        retainedBytes -= utf8Encoder.encode(evicted).byteLength + 1;
+        // Release the reference immediately; compaction can wait.
+        retained[retainedStart] = "";
         retainedStart += 1;
       }
       if (retainedStart > 512) {
@@ -774,7 +812,7 @@ export class SandboxV1 extends DurableObject {
       return { kind: "reply-lost", cause: constantCause(cause, openedAtMs) };
     };
 
-    const forwardStderr = (safe: string): void => {
+    const forwardNotice = (fields: Record<string, unknown>): void => {
       if (capped) return;
       stderrSeen += 1;
       if (stderrSeen > STDERR_LOG_MAX_LINES) {
@@ -782,7 +820,21 @@ export class SandboxV1 extends DurableObject {
         log({ event: "runner_stderr_capped", max_lines: STDERR_LOG_MAX_LINES });
         return;
       }
-      log({ event: "runner_stderr", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+      log(fields);
+    };
+    const forwardStderr = (safe: string): void => {
+      forwardNotice({ event: "runner_stderr", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
+    const forwardProgress = (safe: string): void => {
+      if (progressSeen >= PROGRESS_LOG_MAX_LINES) {
+        if (!progressCapped) {
+          progressCapped = true;
+          log({ event: "runner_progress_capped", max_lines: PROGRESS_LOG_MAX_LINES });
+        }
+        return;
+      }
+      progressSeen += 1;
+      log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
     };
 
     const onStderrLine = (raw: string, oversized: boolean): void => {
@@ -799,12 +851,12 @@ export class SandboxV1 extends DurableObject {
       if (looksStructured(raw) || hasJsonEscapes(raw)) {
         const safe = looksStructured(raw) ? redactCompleteJsonLine(raw, exactValues) : null;
         if (safe === null) {
-          log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
+          forwardNotice({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
           return;
         }
         retain(safe);
         if (isRunnerProgressLine(raw)) {
-          log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+          forwardProgress(safe);
           return;
         }
         forwardStderr(safe);
@@ -815,16 +867,16 @@ export class SandboxV1 extends DurableObject {
       forwardStderr(safe);
     };
 
-    // Split complete lines FIRST: only the not-yet-terminated tail is trimmed,
-    // so a large chunk full of complete lines is never mistaken for one
-    // oversized line and its lines are still forwarded up to the cap.
+    // Split complete lines FIRST, then apply the logical-line byte ceiling
+    // before ANY sanitizer runs: the same bytes get the same disposition no
+    // matter how the stream chunked them. Only the unterminated tail is trimmed.
     const consume = (text: string): void => {
       stderrPending += text;
       let index = stderrPending.indexOf("\n");
       while (index >= 0) {
         const line = stderrPending.slice(0, index);
         stderrPending = stderrPending.slice(index + 1);
-        const oversized = pendingOversized;
+        const oversized = pendingOversized || utf8Encoder.encode(line).byteLength > STDERR_PENDING_MAX_BYTES;
         pendingOversized = false;
         onStderrLine(line, oversized);
         index = stderrPending.indexOf("\n");
@@ -868,14 +920,33 @@ export class SandboxV1 extends DurableObject {
     // Observe the drains BEFORE waiting on stdin: a stalled credential write
     // must not hide a stream failure, an exit code or the deadline.
     let stdinFailure: Error | undefined;
+    let stdinWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+    let stdinReleased = false;
     const stdinDone = (async (): Promise<void> => {
       if (stdinPayload === undefined) return;
       try {
-        await writeExecStdin(process.stdin, stdinPayload);
+        stdinWriter = (process.stdin?.getWriter() ?? undefined) as
+          | WritableStreamDefaultWriter<Uint8Array>
+          | undefined;
+        if (stdinWriter === undefined) throw new Error("the container exec opened no stdin stream");
+        await stdinWriter.write(stdinPayload);
+        await stdinWriter.close();
       } catch {
         stdinFailure = new Error("exec stdin closed before the payload was delivered");
       }
     })();
+    const releaseStdin = async (abort: boolean): Promise<void> => {
+      if (stdinReleased || stdinWriter === undefined) return;
+      stdinReleased = true;
+      if (abort) {
+        try {
+          await boundedAwait(stdinWriter.abort(), Date.now() + CANCEL_BOUND_MS);
+        } catch {}
+      }
+      try {
+        stdinWriter.releaseLock();
+      } catch {}
+    };
     const streams = Promise.all([stdoutDone, stderrDone, process.exitCode]);
     const operation = Promise.all([streams, stdinDone]);
     // The bounded wait may abandon `operation`; its later rejection must not
@@ -891,15 +962,21 @@ export class SandboxV1 extends DurableObject {
       const joined =
         deadlineMs === undefined ? await operation : await boundedAwait(operation, deadlineMs + KILL_GRACE_MS);
       if (joined === AWAIT_EXPIRED) {
+        await releaseStdin(true);
         await cancelReaders();
         return lost("the host timer expired while the exec output was being drained");
       }
       exitCode = joined[0][2];
     } catch (err) {
+      // An early exitCode/stdout failure must not discard stderr bytes already
+      // queued: give the healthy reader one bounded drain opportunity first.
+      await boundedAwait(stderrDone.catch(() => undefined), Date.now() + CANCEL_BOUND_MS);
+      await releaseStdin(true);
       await cancelReaders();
-      log({ event: "runner_exec_lost", cause: "the exec reply stream failed", recent_stderr: recentStderr() });
+      log({ event: "runner_exec_lost", cause: describeError(err), recent_stderr: recentStderr() });
       throw err;
     }
+    await releaseStdin(false);
     if (stdinFailure !== undefined && exitCode === 0) {
       log({
         event: "runner_exec_lost",
@@ -923,14 +1000,15 @@ export class SandboxV1 extends DurableObject {
       .map((line) => `${line}\n`)
       .join("");
     const stdinNote = stdinFailure === undefined ? "" : `exec stdin: ${stdinFailure.message}`;
+    const combined =
+      stdinNote === ""
+        ? stderrText
+        : stderrText.trimEnd() === ""
+          ? stdinNote
+          : `${stderrText.trimEnd()}\n${stdinNote}`;
     return {
       stdout: utf8.decode(merged),
-      stderr:
-        stdinNote === ""
-          ? stderrText
-          : stderrText.trimEnd() === ""
-            ? stdinNote
-            : `${stderrText.trimEnd()}\n${stdinNote}`,
+      stderr: combined === "" ? "" : tailByBytes(combined, STDERR_RETAIN_MAX_BYTES),
       exitCode,
     };
   }
