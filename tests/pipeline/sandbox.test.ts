@@ -1805,17 +1805,57 @@ describe("SandboxV1 paid exec observer", () => {
       );
       if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
       const forwarded = parseForwarded(lines);
-      const stderrEvents = forwarded.filter((event) => event.event === "runner_stderr");
-      expect(stderrEvents).toHaveLength(2);
-      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(1);
-      for (const event of stderrEvents) {
-        const inner = String(event.line);
-        expect(inner).not.toContain("credential-9f3a2b");
-        expect(inner).not.toContain('pa\\"ss');
-      }
+      // Every line carries JSON escapes but is not complete JSON, so all of it
+      // is dropped wholesale; only the safe markers remain.
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(3);
       expect(lines.join("\n")).not.toContain("credential-9f3a2b");
       expect(read.stderr).not.toContain("credential-9f3a2b");
       expect(read.stderr).not.toContain('pa\\"ss');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a writer-truncated prefixed escaped credential is discarded before logs and evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    const truncated = escaped.slice(0, escaped.length - 6);
+    const prefixed = `console.log: ${truncated}`;
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(encoder.encode(`${prefixed}\n${prefixed}`));
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-16", redact: [secret] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete").length).toBeGreaterThanOrEqual(1);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toBe("");
+      expect(lines.join("\n")).not.toContain("credential-");
+      expect(lines.join("\n")).not.toContain('pa\\"ss');
     } finally {
       log.mockRestore();
     }

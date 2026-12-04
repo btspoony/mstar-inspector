@@ -156,6 +156,17 @@ function looksStructured(line: string): boolean {
   return first === "{" || first === "[";
 }
 
+/**
+ * A JSON escape sequence inside a line that is NOT complete JSON. It may be a
+ * prefixed or writer-truncated payload, so its boundary (and therefore any
+ * credential inside it) cannot be proven: the content is dropped.
+ */
+const JSON_ESCAPE = /\\["\\/bfnrt]|\\u[0-9a-fA-F]{4}/;
+
+function hasJsonEscapes(line: string): boolean {
+  return JSON_ESCAPE.test(line);
+}
+
 function isRunnerProgressLine(line: string): boolean {
   if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"review_')) return false;
   try {
@@ -723,8 +734,10 @@ export class SandboxV1 extends DurableObject {
         }
         return PENDING_TRUNCATED_MARKER;
       }
-      if (looksStructured(stderrPending)) {
-        const safe = redactCompleteJsonLine(stderrPending, exactValues);
+      if (looksStructured(stderrPending) || hasJsonEscapes(stderrPending)) {
+        const safe = looksStructured(stderrPending)
+          ? redactCompleteJsonLine(stderrPending, exactValues)
+          : null;
         if (safe !== null) return safe;
         if (!incompletePendingReported) {
           incompletePendingReported = true;
@@ -768,8 +781,8 @@ export class SandboxV1 extends DurableObject {
         }
         return;
       }
-      if (looksStructured(raw)) {
-        const safe = redactCompleteJsonLine(raw, exactValues);
+      if (looksStructured(raw) || hasJsonEscapes(raw)) {
+        const safe = looksStructured(raw) ? redactCompleteJsonLine(raw, exactValues) : null;
         if (safe === null) {
           log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
           return;
