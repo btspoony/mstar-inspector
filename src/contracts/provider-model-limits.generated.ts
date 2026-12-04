@@ -9,14 +9,14 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 318 of 334 catalog providers, 8620 model entries.
+ * Coverage: 318 of 334 catalog providers, 8636 model entries.
  * A row is registered only when its vocabulary overlaps the models.dev key's
  * limits; the omitted 16 providers state no number here because either
  * their id dialect does not match the directory's model ids (an omp-owned row
  * whose vocabulary comes from the vendored omp snapshot), or the row is
  * catalog-only/local-only metadata. The table states no number it does not
  * have instead of inventing one:
- *   openrouter, google, umans, qwen-portal, firepass, cline-pass, helmcode, qianfan, wafer-serverless, coreweave, cloudflare-ai-gateway, yolo-auto, typesafe, liquid, ollama-cloud, azure
+ *   openrouter, google, qwen-portal, umans, firepass, cline-pass, helmcode, qianfan, wafer-serverless, coreweave, cloudflare-ai-gateway, yolo-auto, typesafe, liquid, ollama-cloud, azure
  *
  * Static data, zero imports, zero network: the Worker, the dashboard and the
  * sandbox image only ever import this module.
@@ -30409,6 +30409,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     }
   },
   "aiand": {
+    "amazon-fmr/ergo": {
+      "contextWindow": 1048576,
+      "maxTokens": 131072
+    },
     "deepseek-ai/deepseek-v4-pro-0813": {
       "contextWindow": 1048576,
       "maxTokens": 384000
@@ -31141,6 +31145,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 65536
     },
+    "nvidia/nemotron-3.5-bolt-e4b": {
+      "contextWindow": 65536,
+      "maxTokens": 65536
+    },
     "nvidia/nemotron-3.5-content-safety": {
       "contextWindow": 128000,
       "maxTokens": 8192
@@ -31379,10 +31387,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 131072,
       "maxTokens": 131072
     },
-    "microsoft/phi-4": {
-      "contextWindow": 16384,
-      "maxTokens": 16384
-    },
     "mistralai/Mistral-Nemo-Instruct-2407": {
       "contextWindow": 131072,
       "maxTokens": 128000
@@ -31477,6 +31481,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     }
   },
   "huggingface": {
+    "Amazon-FMR/Ergo": {
+      "contextWindow": 1048576,
+      "maxTokens": 131072
+    },
     "CohereLabs/command-a-plus-05-2026-bf16": {
       "contextWindow": 192000,
       "maxTokens": 64000
@@ -31866,6 +31874,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "aion-labs-aion-3-5-mini": {
       "contextWindow": 262144,
       "maxTokens": 32768
+    },
+    "amazon-ergo-1-0": {
+      "contextWindow": 1048568,
+      "maxTokens": 131072
     },
     "claude-fable-5": {
       "contextWindow": 1000000,
@@ -32399,6 +32411,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 32768,
       "maxTokens": 29491
     },
+    "amazon/ergo-1.0": {
+      "contextWindow": 1048568,
+      "maxTokens": 131072
+    },
     "amazon/nova-2-lite-v1": {
       "contextWindow": 1000000,
       "maxTokens": 65535
@@ -32622,6 +32638,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "deepseek/deepseek-v4.1-flash-1017-ultrafast": {
       "contextWindow": 1048576,
       "maxTokens": 1048576
+    },
+    "deepseek/deepseek-v4.1-flash-1017:tee": {
+      "contextWindow": 1048576,
+      "maxTokens": 943718
     },
     "deepseek/deepseek-v4.1-flash-fast": {
       "contextWindow": 1048576,
@@ -33767,7 +33787,19 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 262144,
       "maxTokens": 262144
     },
+    "recursive/flint-v1.1": {
+      "contextWindow": 262144,
+      "maxTokens": 262144
+    },
+    "recursive/flint-v1.1:free": {
+      "contextWindow": 262144,
+      "maxTokens": 235929
+    },
     "reflection/beam-1.0-501b-a23b": {
+      "contextWindow": 1048576,
+      "maxTokens": 131072
+    },
+    "reflection/beam-contributor": {
       "contextWindow": 1048576,
       "maxTokens": 131072
     },
@@ -33827,6 +33859,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 4000
     },
+    "scaledown/toolcall:free": {
+      "contextWindow": 1000000,
+      "maxTokens": 900000
+    },
     "stealth/glyph-cluster": {
       "contextWindow": 256000,
       "maxTokens": 256000
@@ -33842,6 +33878,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "stepfun/step-5-preview": {
       "contextWindow": 262144,
       "maxTokens": 32768
+    },
+    "subquadratic/subq-savant-1.4": {
+      "contextWindow": 4194304,
+      "maxTokens": 4194304
     },
     "tencent/hy-mt2-1.8b": {
       "contextWindow": 8192,
@@ -34059,6 +34099,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1048576,
       "maxTokens": 943718
     },
+    "z-ai/glm-5.3-flash:tee": {
+      "contextWindow": 1048576,
+      "maxTokens": 943718
+    },
     "z-ai/glm-5.3-flashx": {
       "contextWindow": 1048576,
       "maxTokens": 131072
@@ -34070,6 +34114,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "z-ai/glm-5.3-prime": {
       "contextWindow": 1000000,
       "maxTokens": 131072
+    },
+    "z-ai/glm-5.4": {
+      "contextWindow": 1048576,
+      "maxTokens": 943718
     },
     "z-ai/glm-5v-turbo": {
       "contextWindow": 202752,
@@ -34094,6 +34142,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "~deepseek/deepseek-flash-latest": {
       "contextWindow": 1048576,
       "maxTokens": 384000
+    },
+    "~deepseek/deepseek-flash-latest:tee": {
+      "contextWindow": 1048576,
+      "maxTokens": 943718
     },
     "~deepseek/deepseek-pro-latest": {
       "contextWindow": 1048576,
@@ -34158,6 +34210,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "~z-ai/glm-flash-latest": {
       "contextWindow": 1048576,
       "maxTokens": 131072
+    },
+    "~z-ai/glm-flash-latest:tee": {
+      "contextWindow": 1048576,
+      "maxTokens": 943718
     },
     "~z-ai/glm-latest": {
       "contextWindow": 1048576,
@@ -34559,6 +34615,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     }
   },
   "opencode-go": {
+    "beam-contributor": {
+      "contextWindow": 1048576,
+      "maxTokens": 131072
+    },
     "beam-free": {
       "contextWindow": 1048576,
       "maxTokens": 131072
@@ -34844,6 +34904,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     "zai-glm-5-3-flash": {
       "contextWindow": 1048576,
       "maxTokens": 131072
+    },
+    "zai-glm-5-4": {
+      "contextWindow": 1048576,
+      "maxTokens": 128000
     }
   },
   "scaleway": {
