@@ -1731,6 +1731,96 @@ describe("SandboxV1 paid exec observer", () => {
     }
   });
 
+  test("an oversized pending line that errors keeps no suffix in lost-reply evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const credential = `uniq-${"D".repeat(80_000)}-oversized-pending-end`;
+    const chunk = encoder.encode(`${"A".repeat(5_000)}${credential}`);
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(chunk);
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-14", redact: [credential] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toBe("[runner_stderr_oversized]");
+      expect(lines.join("\n")).not.toContain("oversized-pending-end");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("prefixed and incomplete JSON diagnostics never expose raw or escaped credentials", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    const complete = JSON.stringify({ event: "review_seat_note", message: `token ${secret}` });
+    const prefixed = `console.log: ${escaped} done`;
+    // The document is incomplete (its closing brace is gone) but the credential
+    // itself is whole: both the prefixed and the bare forms carry the escaped
+    // value in full.
+    const truncatedDocument = complete.slice(0, complete.length - 1);
+    const prefixedIncomplete = `note ${truncatedDocument}`;
+    const incomplete = truncatedDocument;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [],
+        streamOf([encoder.encode(`${prefixed}\n${prefixedIncomplete}\n${incomplete}\n`)]),
+        Promise.resolve(0),
+      ),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-15", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      const stderrEvents = forwarded.filter((event) => event.event === "runner_stderr");
+      expect(stderrEvents).toHaveLength(2);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(1);
+      for (const event of stderrEvents) {
+        const inner = String(event.line);
+        expect(inner).not.toContain("credential-9f3a2b");
+        expect(inner).not.toContain('pa\\"ss');
+      }
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain('pa\\"ss');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);

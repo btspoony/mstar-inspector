@@ -143,6 +143,9 @@ const EXEC_LOST_EVIDENCE_MAX_CHARS = 4 * 1024;
 /** Cleanup after a lost reply is best-effort; it may not hold the gate. */
 const CANCEL_BOUND_MS = 1_000;
 
+/** Evidence text standing in for a pending line whose head was trimmed. */
+const PENDING_TRUNCATED_MARKER = "[runner_stderr_oversized]";
+
 /**
  * A line that STARTS as JSON/array syntax is treated as structured evidence: it
  * may carry credentials escaped by JSON, so an incomplete one is never logged
@@ -680,6 +683,16 @@ export class SandboxV1 extends DurableObject {
     let stderrPending = "";
     let pendingOversized = false;
     let incompletePendingReported = false;
+    // Both the raw and the JSON-escaped form of every exact secret: a prefixed
+    // or writer-truncated diagnostic may carry either, and we cannot know which
+    // parse boundary it crossed.
+    const exactValues: string[] = [];
+    for (const value of observe.redact) {
+      if (value === "") continue;
+      exactValues.push(value);
+      const escaped = JSON.stringify(value).slice(1, -1);
+      if (escaped !== "" && escaped !== value) exactValues.push(escaped);
+    }
 
     const tailByBytes = (text: string, maxBytes: number): string => {
       const bytes = utf8Encoder.encode(text);
@@ -702,8 +715,16 @@ export class SandboxV1 extends DurableObject {
     };
     const pendingEvidence = (): string => {
       if (stderrPending === "") return "";
+      if (pendingOversized) {
+        // The head was trimmed before redaction could prove the remainder safe.
+        if (!oversizedReported) {
+          oversizedReported = true;
+          log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+        }
+        return PENDING_TRUNCATED_MARKER;
+      }
       if (looksStructured(stderrPending)) {
-        const safe = redactCompleteJsonLine(stderrPending, observe.redact);
+        const safe = redactCompleteJsonLine(stderrPending, exactValues);
         if (safe !== null) return safe;
         if (!incompletePendingReported) {
           incompletePendingReported = true;
@@ -711,7 +732,7 @@ export class SandboxV1 extends DurableObject {
         }
         return "";
       }
-      return redactSecrets(redactExactSecrets(stderrPending, observe.redact));
+      return redactSecrets(redactExactSecrets(stderrPending, exactValues));
     };
     const recentStderr = (): string =>
       (
@@ -748,7 +769,7 @@ export class SandboxV1 extends DurableObject {
         return;
       }
       if (looksStructured(raw)) {
-        const safe = redactCompleteJsonLine(raw, observe.redact);
+        const safe = redactCompleteJsonLine(raw, exactValues);
         if (safe === null) {
           log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
           return;
@@ -761,7 +782,7 @@ export class SandboxV1 extends DurableObject {
         forwardStderr(safe);
         return;
       }
-      const safe = redactSecrets(redactExactSecrets(raw, observe.redact));
+      const safe = redactSecrets(redactExactSecrets(raw, exactValues));
       retain(safe);
       forwardStderr(safe);
     };

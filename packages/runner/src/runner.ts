@@ -740,10 +740,17 @@ export function runnerFatalEvent(
   redact: readonly string[] = fatalRedactValues,
 ): RunnerFatalEvent {
   const raw = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
-  let exact = raw;
+  // A fatal message may embed a serialized payload, so remove both the raw and
+  // the JSON-escaped form of every known credential before the cut.
+  const forms = new Set<string>();
   for (const value of redact) {
-    if (value !== "") exact = exact.split(value).join(REDACTED);
+    if (value === "") continue;
+    forms.add(value);
+    const escaped = JSON.stringify(value).slice(1, -1);
+    if (escaped !== "") forms.add(escaped);
   }
+  let exact = raw;
+  for (const form of forms) exact = exact.split(form).join(REDACTED);
   // Exact before shape and before the cut: a credential crossing the 500-char
   // boundary must be replaced whole, never survive as a partial fragment.
   return { event: "runner_fatal", kind, message: redactSecretShapes(exact).slice(0, FATAL_MESSAGE_MAX_CHARS) };
