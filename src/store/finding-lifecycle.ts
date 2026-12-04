@@ -9,7 +9,6 @@ import type {
   D1StatementLike,
   ReviewFindingRow,
   ReviewPublicationRow,
-  ReviewThreadRow,
 } from "./types";
 
 /** The authenticated routing scope (spec §7.0) — wire copy lives in the

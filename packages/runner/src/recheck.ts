@@ -58,7 +58,6 @@ import {
   RECHECK_MIN_REMAINING_MS,
   RECHECK_STATUS_ERROR_MAX_CHARS,
   validateRecheckDoc,
-  type EvidenceSlice,
   type RecheckDoc,
   type RecheckGateResult,
   type RecheckInput,

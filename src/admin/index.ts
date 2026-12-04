@@ -68,10 +68,9 @@ import {
   reviewRunState,
   type CheckBudgetValues,
   type CommentClaimValues,
-  type ReviewsRunAnswer,
 } from "../dashboard/runtime-config-store";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
-import { resolveLocale, t, type Locale } from "../i18n";
+import { resolveLocale, t } from "../i18n";
 import { injectSpaBoot } from "../spa/boot";
 import { localizeDocument } from "../worker/document-locale";
 import { ADMIN_PAGES } from "../spa/admin/pages";
