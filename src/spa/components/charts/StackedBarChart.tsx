@@ -36,11 +36,12 @@ const STACK_ID = "stack";
 
 /**
  * X-axis tick interval (recharts `interval` = skipped ticks between visible
- * labels). 8 or fewer points keep every label; denser series start from the
- * wide-chart every-other face and skip further until the visible labels fit
- * the measured plot width (`width - axisWidth - padRight`) at one
- * `X_TICK_LABEL_W` slot each. recharts always keeps tick index 0, so the
- * first date stays visible at any cadence.
+ * labels). Wide-chart face is unchanged: 8 or fewer points show every label,
+ * denser series start from every-other. From that base the step widens until
+ * the visible labels fit the measured plot width (`width - axisWidth -
+ * padRight`) at one `X_TICK_LABEL_W` slot each — so even 8 points thin at a
+ * narrow measured width. recharts always keeps tick index 0, so the first
+ * date stays visible at any cadence.
  */
 export function stackedXAxisInterval(
   pointCount: number,
@@ -48,9 +49,8 @@ export function stackedXAxisInterval(
   axisWidth: number,
   padRight: number,
 ): number {
-  if (pointCount <= X_LABEL_MAX_VISIBLE) return 0;
   const plotWidth = width - axisWidth - padRight;
-  let step = 2;
+  let step = pointCount > X_LABEL_MAX_VISIBLE ? 2 : 1;
   while (step < pointCount && Math.ceil(pointCount / step) * X_TICK_LABEL_W > plotWidth) step += 1;
   return step - 1;
 }

@@ -308,7 +308,19 @@ describe("StackedBarChart render (stacked face)", () => {
     // The wide default face keeps the pre-fix cadence exactly.
     expect(wide).toBe(1);
     expect(stackedXAxisInterval(10, 560, 28, 8)).toBe(1);
-    expect(stackedXAxisInterval(8, 320, 64, 8)).toBe(0);
+    expect(stackedXAxisInterval(8, 560, 28, 8)).toBe(0);
+  });
+
+  test("8 points thin at a 320 px width with a 64 px axis — interval 0 only when every label fits", () => {
+    // The 7-day window's 8 buckets at the token card's narrow face: 8 × 32 px
+    // does not fit the 248 px plot, so the cadence must thin (QC fix round 2).
+    const narrow = stackedXAxisInterval(8, 320, 64, 8);
+    expect(narrow).toBeGreaterThan(0);
+    expect(Math.ceil(8 / (narrow + 1)) * 32).toBeLessThanOrEqual(320 - 64 - 8);
+    // Wide default face: 8 labels still all show.
+    expect(stackedXAxisInterval(8, 560, 28, 8)).toBe(0);
+    // Narrow width with the small default axis is roomier but still honest.
+    expect(stackedXAxisInterval(8, 560, 64, 8)).toBe(0);
   });
 
   test("a hostile series label renders as inert text on every label surface (legend + tooltip name)", async () => {
