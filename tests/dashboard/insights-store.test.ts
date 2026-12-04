@@ -536,6 +536,28 @@ describe("createInsightsStore", () => {
     expect(grid.reduce((acc, b) => acc + sum(b.by_severity), 0)).toBe(5);
   });
 
+  test("dayGrid/weekGrid follow an injected clock (the token read's window instant)", () => {
+    // 2026-12-05T10:00Z is a Saturday; its Monday-anchored week starts 11-30.
+    const fixed = Date.UTC(2026, 11, 5, 10, 0, 0);
+
+    expect(dayGrid(0, fixed)).toEqual(["2026-12-05"]);
+    const days = dayGrid(7, fixed);
+    expect(days).toHaveLength(8);
+    expect(days[0]).toBe("2026-11-28");
+    expect(days[days.length - 1]).toBe("2026-12-05");
+    // Same UTC day, different time-of-day → identical grid.
+    expect(dayGrid(7, Date.UTC(2026, 11, 5, 23, 59, 59, 999))).toEqual(days);
+
+    const weeks = weekGrid(90, fixed);
+    expect(weeks[0]).toBe("2026-08-31");
+    expect(weeks[weeks.length - 1]).toBe("2026-11-30");
+    for (const monday of weeks) {
+      expect(new Date(`${monday}T00:00:00Z`).getUTCDay()).toBe(1);
+    }
+    // A one-day clock shift moves the day grid's last key with it.
+    expect(dayGrid(1, fixed + 86_400_000).at(-1)).toBe("2026-12-06");
+  });
+
   test("findingsDistribution: granularity derives only from the clamped window", async () => {
     const db = createMigratedTestD1();
 

@@ -70,7 +70,16 @@ export function clampWindow(windowDays: number | undefined): number {
   return windowDays === undefined ? 30 : Math.min(windowDays, 90);
 }
 
-const WEEK_BUCKET_SQL = "date(r.reviewed_at, '-' || ((strftime('%w', r.reviewed_at)+6)%7) || ' days')";
+/**
+ * The one Monday-anchored UTC week expression, for any ISO-8601 text column
+ * (`reviewed_at`, `occurred_at`). Every week-bucketed face builds its SQL
+ * through here, so the repository never grows a second week definition.
+ */
+export function weekBucketSql(column: string): string {
+  return `date(${column}, '-' || ((strftime('%w', ${column})+6)%7) || ' days')`;
+}
+
+const WEEK_BUCKET_SQL = weekBucketSql("r.reviewed_at");
 
 /**
  * Resolve the insights aggregation for the review store behind `db`.

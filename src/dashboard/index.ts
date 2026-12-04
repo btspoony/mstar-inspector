@@ -258,7 +258,7 @@ import {
   type DegradedReason,
   type MaintenanceMode,
 } from "./runtime-config-store";
-import { readTargetTokenUsage } from "./token-usage-store";
+import { readTokenUsage } from "./token-usage-store";
 import { isReviewLevel, type ReviewLevel } from "../../packages/shared/src/runtime";
 import {
   CHECK_MIN_SCORE_MAX,
@@ -5279,7 +5279,7 @@ const targetTokenUsageRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const params = parseInsightsParams({ window: c.req.query("window") });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return c.json(await readTargetTokenUsage(gate.db, gate.scope, params.windowDays));
+  return c.json(await readTokenUsage(gate.db, gate.scope, { windowDays: params.windowDays }));
 };
 
 async function requireWorkspaceManagerJson(
@@ -5311,6 +5311,18 @@ const workspaceInsightsRoute = async (c: DashboardContext) => {
   return insightsSummaryJson(c, params, gate.scope, gate.db);
 };
 
+const workspaceTokenUsageRoute = async (c: DashboardContext) => {
+  const gate = await requireWorkspaceManagerJson(c);
+  if (!gate.ok) return gate.response;
+  const params = parseInsightsParams({ window: c.req.query("window"), repo: c.req.query("repo") });
+  if (!params.ok) return c.json({ error: params.reason }, 400);
+  return c.json(
+    await readTokenUsage(gate.db, gate.scope, {
+      windowDays: params.windowDays,
+      repo: params.repoFilter,
+    }),
+  );
+};
 
 async function requireTargetManagerJson(
   c: DashboardContext,
@@ -8113,6 +8125,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/targets/:targetId/pull-requests/:owner/:repo/:number/reviews", handler: (c) => pullRequestRecordsRoute(c, () => requireTargetManagerJson(c), "reviews"), access: "write" },
   { method: "get", path: "/api/targets/:targetId/pull-requests/:owner/:repo/:number/failures", handler: (c) => pullRequestRecordsRoute(c, () => requireTargetManagerJson(c), "failures"), access: "write" },
   { method: "get", path: "/api/insights/summary", handler: workspaceInsightsRoute, access: "write" },
+  { method: "get", path: "/api/insights/token-usage", handler: workspaceTokenUsageRoute, access: "write" },
   { method: "get", path: "/api/pull-requests", handler: workspacePullRequestsRoute, access: "write" },
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number", handler: (c) => pullRequestDetailRoute(c, () => requireWorkspaceManagerJson(c)), access: "write" },
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/findings", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "findings"), access: "write" },
