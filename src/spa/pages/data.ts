@@ -2329,13 +2329,72 @@ export type TargetListRow = {
   reviews_total: number;
   reviews_7d: number;
 };
-/** The add-repository dialog's application option (one row of `GET /api/apps`). */
+/** The add-repository dialog's application option (derived from `GET /api/apps`). */
 export type RepositoryAppOption = {
   app_id: number;
   bot_id: string;
   name: string;
   slug: string | null;
+  avatar_url: string | null;
+  description: string | null;
+  owner_workspace_name: string | null;
+  owned: boolean;
+  is_platform: boolean;
+  installation: AppInstallation;
+  account_logins: string[];
 };
+/**
+ * Parses `GET /api/apps` for the add-repository dialog: validates
+ * `available_apps` with the same strict `AvailableAppCard` guard the Apps page
+ * uses, parses `default_app` (failing closed on a present-but-unreadable
+ * block), and merges installation `account_login` context from `apps[]` by
+ * `bot_id` / `github_app_id`.
+ */
+export function parseRepositoryApps(data: unknown): {
+  apps: RepositoryAppOption[];
+  defaultApp: ResolvedDefaultAppPayload | null;
+} | null {
+  if (!isRecord(data)) return null;
+  const parsedDefault = "default_app" in data ? parseDefaultApp(data.default_app) : null;
+  if (parsedDefault === undefined) return null;
+  if (!Array.isArray(data.available_apps) || !data.available_apps.every(isAvailableAppCard)) {
+    return null;
+  }
+  const loginsByBotId = new Map<string, string[]>();
+  const loginsByAppId = new Map<number, string[]>();
+  if (Array.isArray(data.apps)) {
+    for (const raw of data.apps) {
+      if (!isRecord(raw) || !Array.isArray(raw.installations)) continue;
+      const seen = new Set<string>();
+      for (const inst of raw.installations) {
+        if (isRecord(inst) && typeof inst.account_login === "string" && inst.account_login.length > 0) {
+          seen.add(inst.account_login);
+        }
+      }
+      if (seen.size === 0) continue;
+      const logins = [...seen];
+      if (typeof raw.bot_id === "string" && raw.bot_id.length > 0) loginsByBotId.set(raw.bot_id, logins);
+      if (typeof raw.github_app_id === "number") loginsByAppId.set(raw.github_app_id, logins);
+    }
+  }
+  const apps: RepositoryAppOption[] = data.available_apps.map((card) => {
+    const slug = card.slug !== null && card.slug !== "" ? card.slug : null;
+    return {
+      app_id: card.github_app_id,
+      bot_id: card.id,
+      name: card.name !== "" ? card.name : (slug ?? String(card.github_app_id)),
+      slug,
+      avatar_url: card.avatar_url,
+      description: card.description,
+      owner_workspace_name: card.owner_workspace_name,
+      owned: card.owned,
+      is_platform: card.is_platform,
+      installation: card.installation,
+      account_logins: loginsByBotId.get(card.id) ?? loginsByAppId.get(card.github_app_id) ?? [],
+    };
+  });
+  return { apps, defaultApp: parsedDefault };
+}
 /**
  * The resolved default App and the platform App beside it — the one
  * `default_app` block both Apps routes answer. `platform_app` is NULL exactly
@@ -2426,17 +2485,6 @@ export function parseTargets(data: unknown): TargetListRow[] | null {
     rows.push(row);
   }
   return rows;
-}
-/**
- * The chosen App's live installations, read off the settings payload the add
- * dialog already asks for (`installations[]` — the `bot_installations` rows).
- * Its own lean parser, because the dialog needs this ONE section: the full
- * settings parse is the settings page's contract and needs a manager face.
- */
-export function parseAppInstallations(data: unknown): PendingInstallation[] | null {
-  if (!isRecord(data)) return null;
-  if (!isPendingInstallationList(data.installations)) return null;
-  return data.installations;
 }
 /**
  * The installation-repositories face. `degraded` says some installation failed
