@@ -59,8 +59,8 @@ import {
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
 import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
-import { ContainerNotRunningError, execCause, execSensitiveValues } from "./sandbox-errors";
-import { shellCommand, type ShellCommand } from "./shell-command";
+import { execCause, execSensitiveValues } from "./sandbox-errors";
+import type { ShellCommand } from "./shell-command";
 
 /**
  * The attempt token's exact bytes: literal prefix, lowercase attempt id, one

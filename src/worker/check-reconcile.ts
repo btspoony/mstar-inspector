@@ -54,10 +54,8 @@ import {
 } from "../pipeline/checks";
 import type { ReviewCommenter } from "../pipeline/comment";
 import { createReviewCommenter } from "../pipeline/comment";
-import { createReviewBotsStore } from "../dashboard/apps-store";
 import {
   checkGateOf,
-  createTargetsStore,
   readEffectiveTargetSettings,
   type ReviewTargetRow,
 } from "../dashboard/targets-store";

@@ -1,7 +1,7 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.4.2",
+    "version": "19.4.3",
     "extracted": "2026-12-04",
     "upstream": [
       "src/compat/rules.json — `providers.<id>` seed rows (model ids, api, baseUrl) and `auth.providers` (login kind, display name, env keys)",
@@ -1837,6 +1837,7 @@
         "minimax/minimax-m3.1-flash:free",
         "minimax/minimax-m3:discounted",
         "minimax/minimax-m3:free",
+        "minimax/minimax-m4",
         "mistralai/codestral",
         "mistralai/codestral-2508",
         "mistralai/devstral-2512",
@@ -2363,7 +2364,27 @@
         "MiniMax-M2.7",
         "MiniMax-M2.7-highspeed",
         "MiniMax-M3",
-        "MiniMax-M3.1-Flash"
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M4"
+      ]
+    },
+    {
+      "id": "minimax-cn",
+      "label": "MiniMax (China)",
+      "env": "MINIMAX_CN_API_KEY",
+      "baseUrl": "https://api.minimaxi.com/anthropic",
+      "api": "anthropic-messages",
+      "models": [
+        "MiniMax-M2",
+        "MiniMax-M2.1",
+        "MiniMax-M2.5",
+        "MiniMax-M2.5-highspeed",
+        "MiniMax-M2.5-lightning",
+        "MiniMax-M2.7",
+        "MiniMax-M2.7-highspeed",
+        "MiniMax-M3",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M4"
       ]
     },
     {
@@ -2609,6 +2630,7 @@
         "stepfun-ai/step-5-preview",
         "stockmark/stockmark-2-100b-instruct",
         "thinkingmachines/inkling",
+        "thinkingmachines/inkling-2-small",
         "upstage/solar-10.7b-instruct",
         "upstage/solar-10_7b-instruct",
         "writer/palmyra-creative-122b",
@@ -2646,6 +2668,7 @@
         "deepseek-v4.1-flash:1017",
         "devstral-2:123b",
         "devstral-small-2:24b",
+        "ergo",
         "gemini-3-flash-preview",
         "gemma3:12b",
         "gemma3:27b",
@@ -2823,6 +2846,7 @@
         "minimax-m3",
         "minimax-m3.1-flash",
         "minimax-m3.1-flash-free",
+        "minimax-m4",
         "ox-alpha-free",
         "qwen3.5-plus",
         "qwen3.6-plus",
@@ -3181,6 +3205,7 @@
         "minimax/minimax-m3",
         "minimax/minimax-m3.1-flash",
         "minimax/minimax-m3:batch",
+        "minimax/minimax-m4",
         "mistralai/codestral-2508",
         "mistralai/codestral-2508:batch",
         "mistralai/devstral-2512",
@@ -3714,6 +3739,7 @@
         "minimax-m3",
         "minimax-m3-1-flash",
         "minimax-m3-preview",
+        "minimax-m4",
         "mistral-31-24b",
         "mistral-small-2603",
         "mistral-small-3-2-24b-instruct",
@@ -4458,6 +4484,7 @@
     "groq",
     "local",
     "minimax",
+    "minimax-cn",
     "openai",
     "web"
   ],
@@ -4507,6 +4534,7 @@
     "azure",
     "groq",
     "minimax",
+    "minimax-cn",
     "openai"
   ],
   "excluded": {

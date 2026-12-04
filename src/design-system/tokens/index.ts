@@ -18,7 +18,6 @@
 import type { ThemeName } from "./primitives";
 import { primitives } from "./primitives";
 import { semanticTokens } from "./semantic";
-import type { SemanticName } from "./semantic";
 import { components } from "./components";
 
 export type { ThemeName } from "./primitives";
