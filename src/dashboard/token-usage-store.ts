@@ -185,7 +185,7 @@ export async function readTokenUsage(
   // Zero-fill the full shared grid and union observed bucket starts — the
   // clock-drift guard the findings distribution uses. Observed rows carry
   // real aggregates, so the union can only add observed buckets.
-  const grid = granularity === "week" ? weekGrid(days) : dayGrid(days);
+  const grid = granularity === "week" ? weekGrid(days, nowMs) : dayGrid(days, nowMs);
   const starts = [
     ...new Set([...grid, ...trendRows.results.map((row) => row.bucket_start)]),
   ].sort();
