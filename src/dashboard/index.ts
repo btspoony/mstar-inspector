@@ -5251,7 +5251,7 @@ async function insightsSummaryJson(
   });
   return c.json({
     window_days: clampWindow(params.windowDays),
-    ...(params.repoFilter !== undefined ? { repo: params.rawRepo } : {}),
+    ...(scope.kind === "workspace" && params.repoFilter !== undefined ? { repo: params.rawRepo } : {}),
     reviews_total: insights.reviewsTotal,
     findings_by_severity: insights.findingsBySeverity,
     verdict_distribution: insights.verdictDistribution,

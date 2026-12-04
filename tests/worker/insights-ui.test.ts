@@ -209,26 +209,43 @@ describe("GET /dashboard/api/targets/:targetId/insights/summary", () => {
     }
   });
 
-  test("include=repos is target-scoped: another target's repo never appears", async () => {
-    const { env, targetId } = await insightsWorld();
+  test("target summary is target-id authoritative: a historical repo name stays in the total, include=repos lists the current name", async () => {
+    const { db, env, targetId, daysAgo } = await insightsWorld();
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, envelope, app_id, target_id)
+         VALUES ('r-legacy-repo', 123, 'acme', 'widgets-archive', 9, 'sha', ?, 'approve', 's', '{}',
+                 (SELECT app_id FROM review_targets WHERE id = ?), ?)`,
+      )
+      .run(daysAgo(3), targetId, targetId);
+
     const res = await targetInsightsGet(env, targetId, await apiCookie(SESSION_SECRET_API, "mallory"), "include=repos");
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { repos: string[] };
+    const body = (await res.json()) as { reviews_total: number; repos: string[] };
+    expect(body.reviews_total).toBe(4);
     expect(body.repos).toEqual(["acme/widgets"]);
   });
 
-  test("repo= filter: valid owner/repo echoed AND applied — the other-repo review drops out", async () => {
+  test("repo= is ignored and unechoed for target summaries, while workspace summaries echo and apply it", async () => {
     const { env, targetId } = await insightsWorld();
-    const res = await targetInsightsGet(
+    const cookie = await apiCookie(SESSION_SECRET_API, "mallory");
+
+    const target = await targetInsightsGet(env, targetId, cookie, "repo=globex/gadgets");
+    expect(target.status).toBe(200);
+    const targetBody = (await target.json()) as { repo?: string; reviews_total: number };
+    expect("repo" in targetBody).toBe(false);
+    expect(targetBody.reviews_total).toBe(3);
+
+    const workspace = await worker.fetch(
+      new Request("https://worker.local/dashboard/default/api/insights/summary?repo=acme%2Fwidgets", {
+        headers: { Cookie: `${SESSION_COOKIE}=${cookie}` },
+      }),
       env,
-      targetId,
-      await apiCookie(SESSION_SECRET_API, "mallory"),
-      "repo=acme/widgets&include=repos",
     );
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { repo: string; reviews_total: number };
-    expect(body.repo).toBe("acme/widgets");
-    expect(body.reviews_total).toBe(3);
+    expect(workspace.status).toBe(200);
+    const workspaceBody = (await workspace.json()) as { repo?: string; reviews_total: number };
+    expect(workspaceBody.repo).toBe("acme/widgets");
+    expect(workspaceBody.reviews_total).toBe(3);
   });
 
   test("malformed repo= → 400 (parseInsightsParams owner/repo semantics)", async () => {

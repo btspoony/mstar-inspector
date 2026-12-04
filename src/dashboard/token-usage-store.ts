@@ -167,8 +167,12 @@ export async function readTokenUsage(
       .all<TokenUsageTrendPoint>(),
   ]);
 
+  // `total` and `attempts` come from the trend result set, so the displayed
+  // arithmetic shares one snapshot; the provider/model aggregate only feeds
+  // `buckets`.
   const total = zeroTotals();
-  for (const bucket of aggregate.results) {
+  let attempts = 0;
+  for (const bucket of trendRows.results) {
     total.requests += bucket.requests;
     total.input += bucket.input;
     total.cache_read += bucket.cache_read;
@@ -176,6 +180,7 @@ export async function readTokenUsage(
     total.output += bucket.output;
     total.total += bucket.total;
     total.cost_usd += bucket.cost_usd;
+    attempts += bucket.attempts;
   }
 
   // Zero-fill the full shared grid and union observed bucket starts — the
@@ -196,7 +201,7 @@ export async function readTokenUsage(
     window_days: days,
     buckets: aggregate.results,
     total,
-    attempts: trendRows.results.reduce((sum, point) => sum + point.attempts, 0),
+    attempts,
     trend: { granularity, buckets: starts.map((bucket_start) => trendBuckets.get(bucket_start)!) },
   };
 }

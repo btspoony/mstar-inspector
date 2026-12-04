@@ -297,8 +297,23 @@ describe("token-usage trend (additive fields)", () => {
     expect(buckets.reduce((sum, bucket) => sum + (bucket.attempts as number), 0)).toBe(1);
   });
 
-  test("the attempt headline is the trend's sum, with no separate count statement (QC3-03)", async () => {
-    const db = createMigratedTestD1();
+  test("the attempt headline derives from the trend rows, with no separate count statement (QC3-03)", async () => {
+    const { db, widgets } = fixture();
+    const now = Date.now();
+    // One attempt across two provider/model rows, then a retry.
+    await seedUsage(
+      db,
+      widgets,
+      "ws-two",
+      [
+        { ...ARK, input: 100, output: 40, cacheRead: 10, cacheWrite: 5, total: 155, requests: 3, costUsd: 0.5 },
+        { ...OPENAI, input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10, requests: 1, costUsd: 0.125 },
+      ],
+      1,
+      now,
+    );
+    await seedUsage(db, widgets, "ws-two", { ...ARK, input: 50, output: 20, cacheRead: 0, cacheWrite: 0, total: 70, requests: 2, costUsd: 0.25 }, 2, now);
+
     const statements: string[] = [];
     const counting = {
       prepare(query: string) {
@@ -306,9 +321,27 @@ describe("token-usage trend (additive fields)", () => {
         return db.prepare(query);
       },
     };
-    const payload = await readTokenUsage(counting, { kind: "workspace", workspaceId: "ws-none" }, { windowDays: 30 });
+    const payload = await readTokenUsage(
+      counting,
+      { kind: "target", targetId: widgets, workspaceId: "ws-two" },
+      { windowDays: 30, nowMs: now },
+    );
 
+    expect(payload.attempts).toBe(2);
     expect(payload.attempts).toBe(payload.trend.buckets.reduce((sum, bucket) => sum + bucket.attempts, 0));
+    const trendTotal = payload.trend.buckets.reduce(
+      (sum, bucket) => ({
+        requests: sum.requests + bucket.requests,
+        input: sum.input + bucket.input,
+        cache_read: sum.cache_read + bucket.cache_read,
+        cache_write: sum.cache_write + bucket.cache_write,
+        output: sum.output + bucket.output,
+        total: sum.total + bucket.total,
+        cost_usd: sum.cost_usd + bucket.cost_usd,
+      }),
+      { requests: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, total: 0, cost_usd: 0 },
+    );
+    expect(payload.total).toEqual(trendTotal);
     expect(statements.filter((query) => query.includes("attempt_id"))).toHaveLength(1);
   });
 });
