@@ -8,8 +8,8 @@
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.4.1,
- * extracted 2026-12-03). Runtime is fully static: zero network,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.4.2,
+ * extracted 2026-12-04). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
  * zero imports of any kind.
@@ -57,16 +57,16 @@
  *   - catalog-only omp rows (6) — the vendor's native protocols are
  *     outside the custom-declaration set, so the row is discoverable but never materializable:
  *     openrouter, google, cloudflare-ai-gateway, liquid, ollama-cloud, azure
- * omp provider union (omp 19.4.1, vendored 2026-12-03 — every omp
+ * omp provider union (omp 19.4.2, vendored 2026-12-04 — every omp
  * API-key provider id names its rule; 113 providers → 55 template rows):
  *   - (a) already in the catalog (builtin or template) (8): zai-coding-plan, perplexity, modal, siliconflow, siliconflow-cn, cloudflare-workers-ai, amazon-bedrock, google-vertex
  *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
- *     (14): abliteration → abliteration-ai, zhipu-coding-plan → zhipuai-coding-plan, minimax-code → minimax-coding-plan, minimax-code-cn → minimax-cn-coding-plan, charm-hyper → hyper, moonshot → moonshotai, fireworks → fireworks-ai, together → togetherai, novita → novita-ai, nanogpt → nano-gpt, vercel-ai-gateway → vercel, opencode-zen → opencode, lm-studio → lmstudio, gmi-cloud → gmicloud
+ *     (14): zhipu-coding-plan → zhipuai-coding-plan, moonshot → moonshotai, abliteration → abliteration-ai, minimax-code → minimax-coding-plan, minimax-code-cn → minimax-cn-coding-plan, fireworks → fireworks-ai, charm-hyper → hyper, together → togetherai, novita → novita-ai, nanogpt → nano-gpt, vercel-ai-gateway → vercel, opencode-zen → opencode, lm-studio → lmstudio, gmi-cloud → gmicloud
  *   - (c) non-model — no API-key env, search or local-inference surface (17):
  *     arkanecloud, litellm, bifrost, tavily, kagi, exa, parallel, nace, ollama, llama.cpp, vllm, singularityapi-dev, singularityapi-tech, apple, bedrock-mantle, local, web
  *   - (d) not materializable — id grammar, protocol outside the custom-provider set, or a
  *     non-{account_id} URL placeholder (19):
- *     openai-codex (oauth/device-code login), anthropic-long-lived (oauth/device-code login), kimi-code-global (oauth/device-code login), kimi-code (oauth/device-code login), cursor (oauth/device-code login), devin (oauth/device-code login), devin-cli (oauth/device-code login), devin-windsurf (oauth/device-code login), antigravity-cli (oauth/device-code login), openai-codex-device (oauth/device-code login), xai-oauth (oauth/device-code login), kiro (oauth/device-code login), gitlab-duo (oauth/device-code login), gitlab-duo-agent (oauth/device-code login), factory-droid (oauth/device-code login), muse-code (oauth/device-code login), snowflake (oauth/device-code login), stencil (oauth/device-code login), otari (oauth/device-code login)
+ *     openai-codex (oauth/device-code login), openai-codex-device (oauth/device-code login), anthropic-long-lived (oauth/device-code login), kimi-code-global (oauth/device-code login), kimi-code (oauth/device-code login), cursor (oauth/device-code login), devin (oauth/device-code login), devin-cli (oauth/device-code login), devin-windsurf (oauth/device-code login), antigravity-cli (oauth/device-code login), xai-oauth (oauth/device-code login), kiro (oauth/device-code login), gitlab-duo (oauth/device-code login), gitlab-duo-agent (oauth/device-code login), factory-droid (oauth/device-code login), muse-code (oauth/device-code login), snowflake (oauth/device-code login), stencil (oauth/device-code login), otari (oauth/device-code login)
  *   - union rows are `template` tier with a null envName; prefill is the omp seed
  *     vocabulary verbatim (empty when omp ships none)
  *   - a mixed-protocol omp provider ships ONE row under its provider id, whose
@@ -10698,6 +10698,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "aion-labs/aion-3.0-mini",
       "aion-labs/aion-3.5",
       "aion-labs/aion-3.5-mini",
+      "amazon/ergo-1.0",
       "amazon/nova-2-lite-v1",
       "amazon/nova-lite-v1",
       "amazon/nova-micro-v1",
@@ -10751,12 +10752,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek/deepseek-v4.1-flash",
       "deepseek/deepseek-v4.1-flash-1017",
       "deepseek/deepseek-v4.1-flash-1017:batch",
+      "deepseek/deepseek-v4.1-flash-1017:tee",
       "deepseek/deepseek-v4.1-flash:batch",
       "elorian/glimpse",
       "fireworks/ember-1",
-      "google/gemini-2.5-flash",
       "google/gemini-2.5-flash-lite",
-      "google/gemini-2.5-pro",
       "google/gemini-2.5-pro-preview",
       "google/gemini-3-flash-preview",
       "google/gemini-3-flash-preview:batch",
@@ -10795,7 +10795,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "inclusionai/ling-3.0-flash-vl",
       "inclusionai/ling-3.1-flash",
       "inclusionai/ling-3.2-air",
-      "inclusionai/ling-3.2-flash",
       "inclusionai/lingsante-3.1-air-vl",
       "kt/midm-k-3.0-pro",
       "liquid/lfm-2.5-24b-a2b",
@@ -10843,7 +10842,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "mistralai/mistral-small-3.2-24b-instruct",
       "mistralai/mixtral-8x22b-instruct",
       "mistralai/voxtral-small-24b-2507",
-      "moonshotai/kimi-k2-0905",
       "moonshotai/kimi-k2.5",
       "moonshotai/kimi-k2.6",
       "moonshotai/kimi-k2.7-code",
@@ -10993,7 +10991,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "qwen/qwen3.8-omni-flash",
       "qwen/qwen4-max",
       "radixark/daisyrose-27b",
-      "recursive/flint-v1.0:free",
+      "recursive/flint-v1.1:free",
       "reflection/beam-1.0-501b-a23b",
       "rekaai/reka-edge",
       "relace/relace-search",
@@ -11002,9 +11000,9 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "sakana/fugu-ultra",
       "sakana/fugu-ultra-v2",
       "sakana/sakana-namazu",
+      "scaledown/toolcall:free",
       "stepfun/step-3.7-flash",
       "stepfun/step-5",
-      "stepfun/step-5-preview",
       "tencent/hy3",
       "tencent/hy4",
       "tencent/hy4-flash",
@@ -11016,7 +11014,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "thinkingmachines/inkling-small:batch",
       "typesafe/jev-router",
       "upstage/solar-mini-4-5",
-      "upstage/solar-mini4",
       "upstage/solar-pro-4-contributor",
       "upstage/solar-pro4",
       "x-ai/grok-4.20",
@@ -11045,16 +11042,19 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "z-ai/glm-5.3",
       "z-ai/glm-5.3-flash",
       "z-ai/glm-5.3-flash:batch",
+      "z-ai/glm-5.3-flash:tee",
       "z-ai/glm-5.3-flashx",
       "z-ai/glm-5.3-flashx-legal",
       "z-ai/glm-5.3-prime",
       "z-ai/glm-5.3:batch",
+      "z-ai/glm-5.4",
       "z-ai/glm-5v-turbo",
       "~anthropic/claude-fable-latest",
       "~anthropic/claude-haiku-latest",
       "~anthropic/claude-opus-latest",
       "~anthropic/claude-sonnet-latest",
       "~deepseek/deepseek-flash-latest",
+      "~deepseek/deepseek-flash-latest:tee",
       "~deepseek/deepseek-pro-latest",
       "~deepseek/deepseek-v4-flash-latest",
       "~google/gemini-carbon-latest",
@@ -11069,8 +11069,10 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "~openai/gpt-mini-latest",
       "~openai/gpt-sol-latest",
       "~openai/gpt-terra-latest",
+      "~recursive/flint-latest:free",
       "~x-ai/grok-latest",
       "~z-ai/glm-flash-latest",
+      "~z-ai/glm-flash-latest:tee",
       "~z-ai/glm-latest"
     ],
     "doc": null,
@@ -11097,18 +11099,30 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "gpt-5.4-nano",
       "gpt-5.5",
       "gpt-5.6-luna",
+      "gpt-5.6-luna-1m",
       "gpt-5.6-sol",
+      "gpt-5.6-sol-1m",
       "gpt-5.6-terra",
       "gpt-6-astra",
+      "gpt-6-astra-1m",
       "gpt-6-luna",
+      "gpt-6-luna-1m",
       "gpt-6-sol",
+      "gpt-6-sol-1m",
       "gpt-6.1-sol",
+      "gpt-6.1-sol-1m",
       "gpt-6.1-terra",
+      "gpt-6.1-terra-1m",
       "gpt-6.2-astra",
+      "gpt-6.2-astra-1m",
       "gpt-6.2-sol",
+      "gpt-6.2-sol-1m",
       "grok-4.5",
+      "grok-4.5-1m",
       "grok-4.6",
+      "grok-4.6-1m",
       "grok-4.7",
+      "grok-4.7-1m",
       "mai-code-1-flash-picker",
       "mai-code-1.1-flash",
       "mai-code-2",
@@ -11134,18 +11148,30 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "gpt-5.4-nano",
           "gpt-5.5",
           "gpt-5.6-luna",
+          "gpt-5.6-luna-1m",
           "gpt-5.6-sol",
+          "gpt-5.6-sol-1m",
           "gpt-5.6-terra",
           "gpt-6-astra",
+          "gpt-6-astra-1m",
           "gpt-6-luna",
+          "gpt-6-luna-1m",
           "gpt-6-sol",
+          "gpt-6-sol-1m",
           "gpt-6.1-sol",
+          "gpt-6.1-sol-1m",
           "gpt-6.1-terra",
+          "gpt-6.1-terra-1m",
           "gpt-6.2-astra",
+          "gpt-6.2-astra-1m",
           "gpt-6.2-sol",
+          "gpt-6.2-sol-1m",
           "grok-4.5",
+          "grok-4.5-1m",
           "grok-4.6",
+          "grok-4.6-1m",
           "grok-4.7",
+          "grok-4.7-1m",
           "mai-code-1-flash-picker",
           "mai-code-1.1-flash",
           "mai-code-2",
@@ -11161,6 +11187,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "claude-fable-5.2",
           "claude-haiku-4.5",
           "claude-haiku-5.5",
+          "claude-haiku-5.5-1m",
           "claude-opus-4.5",
           "claude-opus-4.6",
           "claude-opus-4.7",
@@ -11201,7 +11228,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     ]
   },
   "google": {
-    "label": "Google Gemini",
+    "label": "Gemini API key",
     "tier": "template",
     "envName": null,
     "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
@@ -11347,6 +11374,18 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     ],
     "doc": null
   },
+  "qwen-portal": {
+    "label": "Qwen Portal",
+    "tier": "template",
+    "envName": null,
+    "baseUrl": "https://portal.qwen.ai/v1",
+    "api": "openai-completions",
+    "models": [
+      "coder-model",
+      "vision-model"
+    ],
+    "doc": null
+  },
   "aiand": {
     "label": "ai&",
     "tier": "template",
@@ -11354,7 +11393,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://api.aiand.com/v1",
     "api": "openai-completions",
     "models": [
-      "deepseek-ai/deepseek-v4-pro",
+      "amazon-fmr/ergo",
       "deepseek-ai/deepseek-v4-pro-0813",
       "deepseek-ai/deepseek-v4.1-flash-1017",
       "google/gemma-4-31b-it",
@@ -11364,11 +11403,12 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "motif-technologies/motif-3",
       "nvidia/nvidia-nemotron-3.5-transcribe-30b-a4b",
       "openai/gpt-oss-120b",
-      "qwen/qwen3.6-27b",
       "qwen/qwen3.8-27b",
       "zai-org/glm-5.3",
       "zai-org/glm-5.3-flash",
+      "qwen/qwen3.6-27b",
       "deepseek-ai/deepseek-v4-flash",
+      "deepseek-ai/deepseek-v4-pro",
       "moonshotai/kimi-k2.7-code",
       "moonshotai/kimi-k2.6",
       "zai-org/glm-5.2",
@@ -11405,21 +11445,10 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "umans-coder",
       "umans-deepseek-v4.1-flash",
       "umans-deepseek-v4.1-flash-1017",
+      "umans-ergo-lab",
       "umans-flash",
       "umans-glm-5.3",
       "umans-kimi-k3.1-pro"
-    ],
-    "doc": null
-  },
-  "qwen-portal": {
-    "label": "Qwen Portal",
-    "tier": "template",
-    "envName": null,
-    "baseUrl": "https://portal.qwen.ai/v1",
-    "api": "openai-completions",
-    "models": [
-      "coder-model",
-      "vision-model"
     ],
     "doc": null
   },
@@ -12132,6 +12161,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
       "nvidia/nemotron-3-super-120b-a12b",
       "nvidia/nemotron-3-ultra-550b-a55b",
+      "nvidia/nemotron-3.5-bolt-e4b",
       "nvidia/nemotron-3.5-content-safety",
       "nvidia/nemotron-3.5-lightning-30b-a3b",
       "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -12261,7 +12291,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "meta-llama/Llama-Guard-4-12B",
       "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
       "meta-models/Muse-Glimmer-30B",
-      "microsoft/phi-4",
       "mistralai/Mistral-Nemo-Instruct-2407",
       "mistralai/Mistral-Small-24B-Instruct-2501",
       "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
@@ -12295,6 +12324,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://router.huggingface.co/v1",
     "api": "openai-completions",
     "models": [
+      "Amazon-FMR/Ergo",
       "CohereLabs/command-a-plus-05-2026-bf16",
       "LiquidAI/LFM2.5-24B-A2B",
       "MiniMaxAI/MiniMax-M1-80k",
@@ -12449,6 +12479,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "aion-labs-aion-3-5",
       "aion-labs-aion-3-5-mini",
       "aion-labs.aion-2-0",
+      "amazon-ergo-1-0",
       "arcee-trinity-large-thinking",
       "claude-fable-5",
       "claude-fable-5-1",
@@ -12884,7 +12915,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "xai/grok-4.5",
       "xai/grok-4.6",
       "xai/grok-4.7",
-      "xiaomi/mimo-v2.6-pro"
+      "xiaomi/mimo-v2.6-pro",
+      "z-ai/glm-5.3"
     ],
     "doc": null,
     "catalogOnly": true
@@ -12915,6 +12947,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "allenai/olmo-3.1-32b-instruct",
       "allenai/olmo-3.1-32b-think",
       "alpindale/goliath-120b",
+      "amazon/ergo-1.0",
       "amazon/nova-2-lite",
       "amazon/nova-2-lite-v1",
       "amazon/nova-lite",
@@ -13017,6 +13050,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek/deepseek-v4.1-flash-1017",
       "deepseek/deepseek-v4.1-flash-1017-fast",
       "deepseek/deepseek-v4.1-flash-1017-ultrafast",
+      "deepseek/deepseek-v4.1-flash-1017:tee",
       "deepseek/deepseek-v4.1-flash-fast",
       "dots-studio/dots-3-note-preview:free",
       "eleutherai/llemma_7b",
@@ -13495,7 +13529,10 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "raifle/sorcererlm-8x22b",
       "recursive/flint-v1.0",
       "recursive/flint-v1.0:free",
+      "recursive/flint-v1.1",
+      "recursive/flint-v1.1:free",
       "reflection/beam-1.0-501b-a23b",
+      "reflection/beam-contributor",
       "reflection/beam-free",
       "reka/reka-edge",
       "rekaai/reka-edge",
@@ -13516,6 +13553,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "scaledown/scaledown-extract-1",
       "scaledown/scaledown-summarize-1",
       "scaledown/summarize",
+      "scaledown/toolcall",
+      "scaledown/toolcall:free",
       "stealth/claude-opus-4.6",
       "stealth/claude-opus-4.7",
       "stealth/claude-opus-4.8",
@@ -13532,6 +13571,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "stepfun/step-5",
       "stepfun/step-5-preview",
       "stepfun/step-5-preview-free",
+      "subquadratic/subq-savant-1.4",
       "switchpoint/router",
       "tencent/hunyuan-a13b-instruct",
       "tencent/hy-mt2-1.8b",
@@ -13623,15 +13663,18 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "z-ai/glm-5.3",
       "z-ai/glm-5.3-fast",
       "z-ai/glm-5.3-flash",
+      "z-ai/glm-5.3-flash:tee",
       "z-ai/glm-5.3-flashx",
       "z-ai/glm-5.3-flashx-legal",
       "z-ai/glm-5.3-prime",
+      "z-ai/glm-5.4",
       "z-ai/glm-5v-turbo",
       "~anthropic/claude-fable-latest",
       "~anthropic/claude-haiku-latest",
       "~anthropic/claude-opus-latest",
       "~anthropic/claude-sonnet-latest",
       "~deepseek/deepseek-flash-latest",
+      "~deepseek/deepseek-flash-latest:tee",
       "~deepseek/deepseek-pro-latest",
       "~deepseek/deepseek-v4-flash-latest",
       "~google/gemini-carbon-latest",
@@ -13650,6 +13693,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "~unbiased/pareto-latest",
       "~x-ai/grok-latest",
       "~z-ai/glm-flash-latest",
+      "~z-ai/glm-flash-latest:tee",
       "~z-ai/glm-latest"
     ],
     "doc": null
@@ -13681,6 +13725,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "bytedance/doubao-seed-character",
       "bytedance/doubao-seed-code",
       "bytedance/doubao-seed-evolving",
+      "bytedance/doubao-seed-tts-3.0",
       "bytedance/doubao-seedance-2.0",
       "bytedance/doubao-seedance-2.5",
       "bytedance/doubao-seedance-2.5-flash",
@@ -13757,6 +13802,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "klingai/kling-3.0-omni",
       "klingai/kling-3.0-turbo",
       "klingai/kling-4.0",
+      "klingai/kling-4.0-flash",
       "kuaishou/kat-coder-air-v2.5",
       "kuaishou/kat-coder-pro-v1",
       "kuaishou/kat-coder-pro-v1-free",
@@ -13962,6 +14008,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "z-ai/glm-5.3-flashx",
       "z-ai/glm-5.3-free",
       "z-ai/glm-5.3-prime",
+      "z-ai/glm-5.4",
       "z-ai/glm-5v-turbo"
     ],
     "doc": null,
@@ -13990,6 +14037,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "bytedance/doubao-seed-character",
           "bytedance/doubao-seed-code",
           "bytedance/doubao-seed-evolving",
+          "bytedance/doubao-seed-tts-3.0",
           "bytedance/doubao-seedance-2.0",
           "bytedance/doubao-seedance-2.5",
           "bytedance/doubao-seedance-2.5-flash",
@@ -14066,6 +14114,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "klingai/kling-3.0-omni",
           "klingai/kling-3.0-turbo",
           "klingai/kling-4.0",
+          "klingai/kling-4.0-flash",
           "kuaishou/kat-coder-air-v2.5",
           "kuaishou/kat-coder-pro-v1",
           "kuaishou/kat-coder-pro-v1-free",
@@ -14271,6 +14320,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "z-ai/glm-5.3-flashx",
           "z-ai/glm-5.3-free",
           "z-ai/glm-5.3-prime",
+          "z-ai/glm-5.4",
           "z-ai/glm-5v-turbo"
         ]
       },
@@ -14312,6 +14362,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "baseUrl": "https://opencode.ai/inference/go/v1",
     "api": "openai-completions",
     "models": [
+      "beam-contributor",
       "beam-free",
       "cat-jam-free",
       "deepseek-v4-flash-vision-exp",
@@ -14322,6 +14373,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.2",
       "glm-5.3",
       "glm-5.3-flash",
+      "glm-5.4",
       "hungerg-free",
       "hy3",
       "hy4",
@@ -14364,6 +14416,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
         "api": "openai-completions",
         "baseUrl": "https://opencode.ai/inference/go/v1",
         "models": [
+          "beam-contributor",
           "beam-free",
           "cat-jam-free",
           "deepseek-v4-flash-vision-exp",
@@ -14374,6 +14427,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "glm-5.2",
           "glm-5.3",
           "glm-5.3-flash",
+          "glm-5.4",
           "hungerg-free",
           "hy3",
           "hy4",
@@ -14521,6 +14575,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.2",
       "glm-5.3",
       "glm-5.3-flash",
+      "glm-5.4",
       "gpt-oss:120b",
       "gpt-oss:20b",
       "hy4",
@@ -14640,7 +14695,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "voxtral-small-latest",
       "zai-glm-5-2",
       "zai-glm-5-3",
-      "zai-glm-5-3-flash"
+      "zai-glm-5-3-flash",
+      "zai-glm-5-4"
     ],
     "doc": null
   },
