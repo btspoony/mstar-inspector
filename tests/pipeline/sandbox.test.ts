@@ -2235,6 +2235,76 @@ describe("SandboxV1 paid exec observer", () => {
     expect(read).toEqual({ kind: "deadline-spent", remainingMs: 0 });
   });
 
+  test("all cleanup steps share one absolute bound on a stream failure", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let stderrPulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (stderrPulled) return new Promise<void>(() => {});
+        stderrPulled = true;
+        controller.enqueue(encoder.encode("phase one\n"));
+      },
+      cancel() {
+        return new Promise<void>(() => {});
+      },
+    });
+    const stalled = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>(() => {});
+        },
+      });
+    const stdin = new WritableStream<Uint8Array>({
+      write() {
+        return new Promise<void>(() => {});
+      },
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: stalled(),
+        stderr,
+        exitCode: Promise.reject(new Error("exit socket closed")),
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { stdin: "{}", deadlineEpochMs: started + 60_000 },
+        { attemptId: "att-28", redact: [] },
+      );
+      const elapsed = Date.now() - started;
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/exit socket closed/);
+      // Drain (would be 1s) + stdin release + cancellation share ONE instant.
+      expect(elapsed).toBeLessThan(1_800);
+      const forwarded = parseForwarded(lines);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toContain("phase one");
+    } finally {
+      log.mockRestore();
+    }
+  }, 10_000);
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);

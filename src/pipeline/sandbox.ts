@@ -935,12 +935,12 @@ export class SandboxV1 extends DurableObject {
         stdinFailure = new Error("exec stdin closed before the payload was delivered");
       }
     })();
-    const releaseStdin = async (abort: boolean): Promise<void> => {
+    const releaseStdin = async (abort: boolean, atMs: number = Date.now()): Promise<void> => {
       if (stdinReleased || stdinWriter === undefined) return;
       stdinReleased = true;
       if (abort) {
         try {
-          await boundedAwait(stdinWriter.abort(), Date.now() + CANCEL_BOUND_MS);
+          await boundedAwait(stdinWriter.abort(), atMs);
         } catch {}
       }
       try {
@@ -953,26 +953,33 @@ export class SandboxV1 extends DurableObject {
     // surface as an unhandled rejection after the reply is already classified.
     void operation.catch(() => {});
 
-    const cancelReaders = async (): Promise<void> => {
+    const cancelReaders = async (atMs: number = Date.now()): Promise<void> => {
       const cancelled = Promise.allSettled([stdoutReader?.cancel(), stderrReader?.cancel()]);
-      await boundedAwait(cancelled, Date.now() + CANCEL_BOUND_MS);
+      await boundedAwait(cancelled, atMs);
     };
     let exitCode: number;
     try {
       const joined =
         deadlineMs === undefined ? await operation : await boundedAwait(operation, deadlineMs + KILL_GRACE_MS);
       if (joined === AWAIT_EXPIRED) {
-        await releaseStdin(true);
-        await cancelReaders();
+        // ONE absolute cleanup instant for every pipe: drain, abort, cancel
+        // share it and can never add their own full bounds.
+        const cleanupDeadline = Date.now() + CANCEL_BOUND_MS;
+        await releaseStdin(true, cleanupDeadline);
+        await cancelReaders(cleanupDeadline);
         return lost("the host timer expired while the exec output was being drained");
       }
       exitCode = joined[0][2];
     } catch (err) {
+      // One absolute cleanup instant, fixed when the failure is observed: the
+      // healthy-reader drain, the stdin abort/release and the reader
+      // cancellation all draw from it, so cleanup never costs N × the bound.
+      const cleanupDeadline = Date.now() + CANCEL_BOUND_MS;
       // An early exitCode/stdout failure must not discard stderr bytes already
       // queued: give the healthy reader one bounded drain opportunity first.
-      await boundedAwait(stderrDone.catch(() => undefined), Date.now() + CANCEL_BOUND_MS);
-      await releaseStdin(true);
-      await cancelReaders();
+      await boundedAwait(stderrDone.catch(() => undefined), cleanupDeadline);
+      await releaseStdin(true, cleanupDeadline);
+      await cancelReaders(cleanupDeadline);
       log({ event: "runner_exec_lost", cause: describeError(err), recent_stderr: recentStderr() });
       throw err;
     }
