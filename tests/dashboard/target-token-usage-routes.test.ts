@@ -3,6 +3,7 @@ import worker from "../../src/worker/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { tokenUsageStatements, type TokenUsageRow } from "../../src/store/token-usage-store";
+import { readTokenUsage } from "../../src/dashboard/token-usage-store";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
 
@@ -379,5 +380,57 @@ describe("GET /dashboard/<ref>/api/insights/token-usage (workspace scope)", () =
     const res = await get(db, "ws-member/api/insights/token-usage", "gina");
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "forbidden" });
+  });
+});
+
+describe("readTokenUsage clock propagation", () => {
+  const EMPTY_TOTALS = { requests: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, total: 0, cost_usd: 0 };
+
+  test("both trend grids come from the injected instant, not wall time", async () => {
+    const db = createMigratedTestD1();
+    // 2024-03-15T10:00Z is years away from wall time: a grid built from
+    // Date.now() cannot produce these keys.
+    const nowMs = Date.UTC(2024, 2, 15, 10);
+    const scope = { kind: "target" as const, targetId: "t-none", workspaceId: "ws-none" };
+
+    const week = await readTokenUsage(db, scope, { windowDays: 7, nowMs });
+    expect(week.trend.granularity).toBe("day");
+    expect(week.trend.buckets.map((bucket) => bucket.bucket_start)).toEqual([
+      "2024-03-08",
+      "2024-03-09",
+      "2024-03-10",
+      "2024-03-11",
+      "2024-03-12",
+      "2024-03-13",
+      "2024-03-14",
+      "2024-03-15",
+    ]);
+    expect(week.trend.buckets.every((bucket) => bucket.total === 0 && bucket.attempts === 0)).toBe(true);
+    expect(week.buckets).toEqual([]);
+    expect(week.total).toEqual(EMPTY_TOTALS);
+    expect(week.attempts).toBe(0);
+
+    const quarter = await readTokenUsage(db, scope, { windowDays: 90, nowMs });
+    expect(quarter.trend.granularity).toBe("week");
+    expect(quarter.trend.buckets.map((bucket) => bucket.bucket_start)).toEqual([
+      "2023-12-11",
+      "2023-12-18",
+      "2023-12-25",
+      "2024-01-01",
+      "2024-01-08",
+      "2024-01-15",
+      "2024-01-22",
+      "2024-01-29",
+      "2024-02-05",
+      "2024-02-12",
+      "2024-02-19",
+      "2024-02-26",
+      "2024-03-04",
+      "2024-03-11",
+    ]);
+    expect(quarter.trend.buckets.every((bucket) => bucket.total === 0 && bucket.attempts === 0)).toBe(true);
+    expect(quarter.buckets).toEqual([]);
+    expect(quarter.total).toEqual(EMPTY_TOTALS);
+    expect(quarter.attempts).toBe(0);
   });
 });
