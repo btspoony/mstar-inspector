@@ -511,7 +511,7 @@ export const zhCN: Dictionary = {
       costHeading: "预估费用（USD）",
       chartSummary: "窗口合计：{tokens} 个 Token · 预估 ${cost} · {attempts} 次有用量记录的尝试",
       perAttempt: "平均每次有用量记录的尝试：{tokens} 个 Token · ${cost}",
-      estimateNote: "费用为目录定价估算值，并非账单。",
+      estimateNote: "费用为目录定价估算值，并非账单。部分用量没有目录价格，即使并非免费也可能显示为 $0。",
       viewData: "查看图表数据",
       date: "日期",
       attemptsRecorded: "尝试次数（有用量记录）",
