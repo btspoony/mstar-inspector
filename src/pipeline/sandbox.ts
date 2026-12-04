@@ -171,13 +171,15 @@ function hasJsonEscapes(line: string): boolean {
 }
 
 function isRunnerProgressLine(line: string): boolean {
-  if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"review_')) return false;
+  if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"event"')) return false;
   try {
     const parsed = JSON.parse(line) as { event?: unknown } | null;
     return (
       parsed !== null &&
       typeof parsed === "object" &&
-      (parsed.event === "review_stage" || parsed.event === "review_progress")
+      (parsed.event === "review_stage" ||
+        parsed.event === "review_progress" ||
+        parsed.event === "runner_heartbeat")
     );
   } catch {
     return false;

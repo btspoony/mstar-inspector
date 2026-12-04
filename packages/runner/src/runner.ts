@@ -756,6 +756,43 @@ export function runnerFatalEvent(
   return { event: "runner_fatal", kind, message: redactSecretShapes(exact).slice(0, FATAL_MESSAGE_MAX_CHARS) };
 }
 
+/**
+ * A liveness line for the WHOLE executable review: a long model call can leave
+ * stderr silent while the exec channel is otherwise healthy. The interval is
+ * unref'd so it can never keep the process alive on its own; the caller stops
+ * it in `finally`.
+ */
+export type RunnerHeartbeatEvent = {
+  event: "runner_heartbeat";
+  elapsed_ms: number;
+  level?: string;
+};
+
+const RUNNER_HEARTBEAT_INTERVAL_MS = 30_000;
+
+export function startRunnerHeartbeat(
+  level?: string,
+  emit: (line: string) => void = (line) => console.error(line),
+): () => void {
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    const event: RunnerHeartbeatEvent = {
+      event: "runner_heartbeat",
+      elapsed_ms: Date.now() - startedAt,
+      ...(level === undefined || level === "" ? {} : { level }),
+    };
+    emit(JSON.stringify(event));
+  }, RUNNER_HEARTBEAT_INTERVAL_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+/** The tier flag the heartbeat labels itself with, when argv carries one. */
+function argvLevel(argv: readonly string[]): string | undefined {
+  const index = argv.indexOf("--level");
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
 type FatalListenerTarget = {
   on(event: "uncaughtException" | "unhandledRejection", listener: (reason: unknown) => void): unknown;
 };
@@ -1027,5 +1064,11 @@ export async function main(
 
 if (import.meta.main) {
   installFatalHandlers();
-  process.exitCode = await main(Bun.argv.slice(2));
+  const argv = Bun.argv.slice(2);
+  const stopHeartbeat = startRunnerHeartbeat(argvLevel(argv));
+  try {
+    process.exitCode = await main(argv);
+  } finally {
+    stopHeartbeat();
+  }
 }

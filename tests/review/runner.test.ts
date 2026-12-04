@@ -1,5 +1,5 @@
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +22,7 @@ import {
   parseRunnerInput,
   readCredentialStdin,
   setFatalRedactValues,
+  startRunnerHeartbeat,
   writeRecheckStatus,
 } from "../../packages/runner/src/runner";
 import { sk } from "../helpers/fake-secrets";
@@ -1568,6 +1569,31 @@ describe("runner entry — transported credential pool", () => {
     expect(code).toBe(0);
     expect(inFlight?.hadStore).toBe(false);
     expect(agentDirs().filter((dir) => existsSync(join(dir, "agent.db")))).toEqual([]);
+  });
+});
+
+describe("runner entry — heartbeat", () => {
+  test("emits runner_heartbeat every 30s and stops on request", () => {
+    jest.useFakeTimers();
+    try {
+      const lines: string[] = [];
+      const stop = startRunnerHeartbeat("quick", (line) => lines.push(line));
+      jest.advanceTimersByTime(29_999);
+      expect(lines).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(lines).toHaveLength(1);
+      const first = JSON.parse(lines[0]!) as { event: string; elapsed_ms: number; level?: string };
+      expect(first.event).toBe("runner_heartbeat");
+      expect(first.level).toBe("quick");
+      expect(first.elapsed_ms).toBeGreaterThanOrEqual(0);
+      jest.advanceTimersByTime(30_000);
+      expect(lines).toHaveLength(2);
+      stop();
+      jest.advanceTimersByTime(120_000);
+      expect(lines).toHaveLength(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 

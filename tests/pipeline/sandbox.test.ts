@@ -2305,6 +2305,36 @@ describe("SandboxV1 paid exec observer", () => {
     }
   }, 10_000);
 
+  test("a runner heartbeat is forwarded as progress evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const heartbeat = JSON.stringify({ event: "runner_heartbeat", elapsed_ms: 30_000, level: "quick" });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${heartbeat}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-29", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      const progress = forwarded.filter((event) => event.event === "runner_progress");
+      expect(progress).toHaveLength(1);
+      expect(String(progress[0]!.line)).toContain("runner_heartbeat");
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
     reset();
     const { sandbox, container } = makeDo(true);
