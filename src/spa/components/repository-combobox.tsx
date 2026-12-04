@@ -181,7 +181,7 @@ export function RepositoryComboboxPanel({
       role="listbox"
       aria-multiselectable="true"
       data-slot="repo-combobox-popover"
-      className="absolute inset-x-0 top-[calc(100%+6px)] z-50 overflow-hidden rounded-lg border border-(--border-strong) bg-(--surface-raised) shadow-(--shadow-pop)"
+      className="absolute inset-x-0 top-full z-50 mt-1.5 overflow-hidden rounded-lg border border-(--border-strong) bg-(--surface-raised) shadow-(--shadow-pop)"
       onMouseDown={(event) => event.preventDefault()}
     >
       <div
@@ -234,12 +234,12 @@ export function RepositoryComboboxPanel({
                     data-checked={String(!added && checked)}
                     data-locked={String(added)}
                     className={cn(
-                      "inline-flex size-4 shrink-0 items-center justify-center rounded-xs border",
+                      "inline-flex size-4 shrink-0 items-center justify-center rounded-xs",
                       added
-                        ? "border-(--border-default) bg-(--surface-inset) text-(--text-muted)"
+                        ? "border border-(--border-default) bg-(--surface-inset) text-(--text-muted)"
                         : checked
-                          ? "border-(--tone-accent-solid) bg-(--tone-accent-solid) text-(--on-brand)"
-                          : "border-(--border-strong) bg-(--surface-page)",
+                          ? "border border-(--tone-accent-solid) bg-(--tone-accent-solid) text-(--on-brand)"
+                          : "border border-(--border-strong) bg-(--surface-page)",
                     )}
                   >
                     {checked ? <Check className="size-3" strokeWidth={3} /> : null}

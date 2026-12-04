@@ -380,10 +380,10 @@ function StepTitle({ label, disabled = false }: { label: string; disabled?: bool
     <span className="inline-flex items-center gap-2">
       <span
         className={cn(
-          "inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-xs font-semibold tabular-nums",
+          "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold tabular-nums",
           disabled
-            ? "border-(--border-default) bg-(--surface-inset) text-(--text-faint)"
-            : "border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)",
+            ? "border border-(--border-default) bg-(--surface-inset) text-(--text-faint)"
+            : "border border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)",
         )}
       >
         {num}
@@ -682,10 +682,10 @@ export function AddRepositoryDialogBody({
                           <span
                             aria-hidden="true"
                             className={cn(
-                              "inline-flex size-8 shrink-0 items-center justify-center rounded-full border text-xs font-semibold",
+                              "inline-flex size-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
                               app.is_platform
-                                ? "border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)"
-                                : "border-(--tone-neutral-border) bg-(--tone-neutral-bg) text-(--tone-neutral-fg)",
+                                ? "border border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)"
+                                : "border border-(--tone-neutral-border) bg-(--tone-neutral-bg) text-(--tone-neutral-fg)",
                             )}
                           >
                             {avatarInitial}
@@ -715,10 +715,10 @@ export function AddRepositoryDialogBody({
                         <span
                           aria-hidden="true"
                           className={cn(
-                            "inline-flex size-4 shrink-0 items-center justify-center rounded-full border",
+                            "inline-flex size-4 shrink-0 items-center justify-center rounded-full",
                             isSelected
-                              ? "border-(--tone-accent-solid) bg-(--tone-accent-solid) text-(--on-brand)"
-                              : "border-(--border-strong) bg-transparent",
+                              ? "border border-(--tone-accent-solid) bg-(--tone-accent-solid) text-(--on-brand)"
+                              : "border border-(--border-strong) bg-transparent",
                           )}
                         >
                           {isSelected ? <Check className="size-2.5" strokeWidth={3} /> : null}
@@ -766,11 +766,11 @@ export function AddRepositoryDialogBody({
                       data-installable="false"
                       aria-pressed={isSelected}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60",
+                        "flex w-full items-center justify-between gap-2 rounded-sm px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60",
                         locked ? "cursor-default" : "cursor-pointer",
                         isSelected
-                          ? "border-(--tone-accent-border) bg-(--tone-accent-bg)"
-                          : "border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)",
+                          ? "border border-(--tone-accent-border) bg-(--tone-accent-bg)"
+                          : "border border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)",
                       )}
                       onClick={() => {
                         if (!locked && !isSelected && !busy) onSelectApp?.(String(app.app_id));
