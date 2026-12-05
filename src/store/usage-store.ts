@@ -45,15 +45,6 @@ export function countUsageEventsSinceStatement(
     .bind(workspaceId, sinceIso);
 }
 
-export async function countUsageEventsSince(
-  db: D1Like,
-  workspaceId: string,
-  sinceIso: string,
-): Promise<number> {
-  const row = await countUsageEventsSinceStatement(db, workspaceId, sinceIso).first<{ n: number }>();
-  return row?.n ?? 0;
-}
-
 /** One workspace's month in RP, with the source split the card shows. */
 export type MonthlyRpUsage = {
   workspaceId: string;
