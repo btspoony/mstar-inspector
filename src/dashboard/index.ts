@@ -4268,14 +4268,11 @@ async function loadDeclaredVocabulary(
       }),
     };
   }
-  const keys = await store.listCustomProviderKeys(gate.app.id, providerId);
-  const first = keys[0];
-  const stored =
-    first === undefined ? null : await store.getProviderKeyPlaintext(gate.app.id, providerId, first.keyId);
+  const plainKey = await store.getFirstCustomProviderKeyPlaintext(gate.app.id, providerId);
   const fetched = await fetchDeclaredProviderModels(
     { fetch: verifyFetch },
     { baseUrl: declared.base_url, api: declared.api },
-    stored?.plainKey ?? null,
+    plainKey,
   );
   if (!fetched.ok) {
     if (fetched.keyless && (fetched.reason === "invalid_key" || fetched.reason === "quota_exhausted")) {

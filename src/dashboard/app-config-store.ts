@@ -197,6 +197,7 @@ export type AppProviderKeyRow = {
   provider: string;
   key_id: string;
   key_enc: string;
+  last4?: string | null;
   created_at: string;
   updated_at: string | null;
   verified_at: string | null;
@@ -1276,6 +1277,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     const plain = await box.decryptSecret(row.key_enc, spec.legacyAad(row.bot_id, row.provider));
     const keyId = await providerKeyId(plain);
     const keyEnc = await box.encryptSecret(plain, spec.aad(row.bot_id, row.provider, keyId));
+    const last4 = maskTail(plain);
     const live = `EXISTS (SELECT 1 FROM review_bots b
                            WHERE b.id = ${spec.table}.bot_id
                              AND b.deleted_at IS NULL AND b.archived_at IS NULL)`;
@@ -1289,11 +1291,11 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         .bind(row.bot_id, row.provider, LEGACY_KEY_ID, row.bot_id, row.provider, keyId),
       db
         .prepare(
-          `UPDATE ${spec.table} SET key_id = ?, key_enc = ? WHERE bot_id = ? AND provider = ? AND key_id = ? AND ${live}`,
+          `UPDATE ${spec.table} SET key_id = ?, key_enc = ?, last4 = ? WHERE bot_id = ? AND provider = ? AND key_id = ? AND ${live}`,
         )
-        .bind(keyId, keyEnc, row.bot_id, row.provider, LEGACY_KEY_ID),
+        .bind(keyId, keyEnc, last4, row.bot_id, row.provider, LEGACY_KEY_ID),
     ]);
-    return { ...row, key_id: keyId, key_enc: keyEnc };
+    return { ...row, key_id: keyId, key_enc: keyEnc, last4 };
   }
 
   async function readKeyRows(spec: KeyTable, appId: string, provider?: string): Promise<AppProviderKeyRow[]> {
@@ -1333,6 +1335,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     provider: string,
     keyId: string,
     keyEnc: string,
+    last4: string,
     opts: { verifiedStatus: VerifiedStatus | null; newDeclaration?: boolean; endpoint?: { base_url: string; api: string } },
   ): AppConfigStatement {
     const verifiedAt = opts.verifiedStatus === null ? "NULL" : "(SELECT ts FROM now)";
@@ -1350,7 +1353,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       }
     }
     const growth = opts.newDeclaration === true ? ` AND ${declarationGrowthAdmission()}` : "";
-    const bind = [appId, provider, keyId, keyEnc, appId, provider, appId, provider, keyId];
+    const bind = [appId, provider, keyId, keyEnc, last4, appId, provider, appId, provider, keyId];
     if (spec.owner !== undefined) {
       bind.push(appId, provider);
       if (opts.endpoint !== undefined) bind.push(opts.endpoint.base_url, opts.endpoint.api);
@@ -1360,11 +1363,12 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     return db
       .prepare(
         `WITH now AS (SELECT datetime('now') AS ts)
-         INSERT INTO ${spec.table} (bot_id, provider, key_id, key_enc, created_at, updated_at, verified_at, verified_status)
-         SELECT ?, ?, ?, ?, (SELECT ts FROM now), (SELECT ts FROM now), ${verifiedAt}, ${verifiedStatus}
+         INSERT INTO ${spec.table} (bot_id, provider, key_id, key_enc, last4, created_at, updated_at, verified_at, verified_status)
+         SELECT ?, ?, ?, ?, ?, (SELECT ts FROM now), (SELECT ts FROM now), ${verifiedAt}, ${verifiedStatus}
          WHERE ${poolAdmission(spec)}${ownership}${growth} AND ${LIVE_BOT_BY_PARAM}
          ON CONFLICT (bot_id, provider, key_id) DO UPDATE SET
            key_enc = excluded.key_enc,
+           last4 = excluded.last4,
            updated_at = excluded.updated_at,
            verified_at = excluded.verified_at,
            verified_status = excluded.verified_status`,
@@ -1450,8 +1454,9 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
     }
     await readKeyRows(spec, appId, provider);
     const keyId = await providerKeyId(plainKey);
+    const last4 = maskTail(plainKey);
     const keyEnc = await box.encryptSecret(plainKey, spec.aad(appId, provider, keyId));
-    const statements = [keyInsertStatement(spec, appId, provider, keyId, keyEnc, opts)];
+    const statements = [keyInsertStatement(spec, appId, provider, keyId, keyEnc, last4, opts)];
     if (opts.models !== undefined) {
       statements.push(
         db
@@ -1486,11 +1491,14 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
   }
 
   async function summarizeKeyRow(spec: KeyTable, row: AppProviderKeyRow): Promise<ProviderKeySummary> {
-    const plain = await box.decryptSecret(row.key_enc, spec.aad(row.bot_id, row.provider, row.key_id));
+    const last4 =
+      row.last4 != null
+        ? row.last4
+        : maskTail(await box.decryptSecret(row.key_enc, spec.aad(row.bot_id, row.provider, row.key_id)));
     return {
       provider: row.provider,
       keyId: row.key_id,
-      last4: maskTail(plain),
+      last4,
       updatedAt: row.updated_at,
       verifiedAt: row.verified_at,
       verifiedStatus: row.verified_status,
@@ -1655,6 +1663,24 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         };
       }
       return null;
+    },
+
+    async getFirstCustomProviderKeyPlaintext(appId: string, providerId: string): Promise<string | null> {
+      const row = await db
+        .prepare(
+          `SELECT * FROM bot_custom_provider_keys
+            WHERE bot_id = ? AND provider = ?
+            ORDER BY created_at ASC, key_id ASC
+            LIMIT 1`,
+        )
+        .bind(appId, providerId)
+        .first<AppProviderKeyRow>();
+      if (row === null) return null;
+      const resolved = row.key_id === LEGACY_KEY_ID ? await promoteLegacyKeyRow(CUSTOM_KEY_TABLE, row) : row;
+      return box.decryptSecret(
+        resolved.key_enc,
+        CUSTOM_KEY_TABLE.aad(resolved.bot_id, resolved.provider, resolved.key_id),
+      );
     },
 
     async setModelChain(authority: BotWriteAuthority, appId: string, chain: string | null): Promise<void> {
@@ -1878,6 +1904,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
         }
       }
       const keyId = await providerKeyId(plainKey);
+      const last4 = maskTail(plainKey);
       const keyEnc = await box.encryptSecret(plainKey, CUSTOM_KEY_TABLE.aad(appId, decl.provider_id, keyId));
       const admissionBinds = [appId, decl.provider_id, appId, decl.provider_id, keyId];
       const declaration = isNew
@@ -1938,7 +1965,7 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
               appId,
               decl.provider_id,
             );
-      const key = keyInsertStatement(CUSTOM_KEY_TABLE, appId, decl.provider_id, keyId, keyEnc, {
+      const key = keyInsertStatement(CUSTOM_KEY_TABLE, appId, decl.provider_id, keyId, keyEnc, last4, {
         verifiedStatus: customProbeCanRejectKey(decl.base_url) ? "ok" : "reachable",
         newDeclaration: isNew,
         endpoint: { base_url: decl.base_url, api: decl.api },
