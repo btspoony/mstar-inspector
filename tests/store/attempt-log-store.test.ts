@@ -204,6 +204,64 @@ describe("appendAttemptEvents budgets", () => {
     ]);
   });
 
+  test("the handoff marker's cap counts bound rows only; backfill still respects the attempt total", async () => {
+    const db = createMigratedTestD1();
+    const PRE = "delivery-pre";
+    const ordinary = Array.from({ length: ORDINARY_CAP }, (_, index) =>
+      stepEvent(ATTEMPT, NOW + index),
+    );
+    expect(await appendAttemptEvents(db, ordinary)).toBe(ORDINARY_CAP);
+    // Pre-admission rows for a delivery key with no handoff yet: truly unbound,
+    // so they do not consume the marker's BOUND-row cap (scope: bound rows only).
+    const unbound = Array.from({ length: 10 }, (_, index) =>
+      stepEvent(null, NOW + 900 + index, { delivery_key: PRE }),
+    );
+    expect(await appendAttemptEvents(db, unbound)).toBe(10);
+
+    const boundCount = () =>
+      rowsOf(
+        db,
+        "SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?",
+        ATTEMPT,
+      )[0]!.n as number;
+    const tableCount = () =>
+      rowsOf(db, "SELECT COUNT(*) AS n FROM review_attempt_events")[0]!.n as number;
+    expect(boundCount()).toBe(ORDINARY_CAP);
+    expect(tableCount()).toBe(ORDINARY_CAP + 10);
+
+    const handoff: AttemptEventInput = {
+      source: "log",
+      event: "log_budget_exhausted",
+      attempt_id: ATTEMPT,
+      ts_ms: NOW + 1_000,
+      data: { cut: "handoff", limit: 262_144, events: 4 },
+    };
+    // Bound rows (508) are under 512 even though the table holds 518 rows.
+    expect(await appendAttemptEvents(db, [handoff])).toBe(1);
+    expect(boundCount()).toBe(ORDINARY_CAP + 1);
+
+    // Admission binds the delivery key; later backfill may take at most the
+    // remaining capacity. The ordinary budget is spent, so the trigger row is
+    // refused (stating the event cut), all unbound rows are dropped, and the
+    // cut is stated as its own marker.
+    seedHandoff(db, ATTEMPT, PRE);
+    expect(
+      await appendAttemptEvents(
+        db,
+        [stepEvent(ATTEMPT, NOW + 1_100, { delivery_key: PRE })],
+        { backfillDeliveryKey: true },
+      ),
+    ).toBe(1);
+    expect(tableCount()).toBe(ORDINARY_CAP + 3);
+    expect(boundCount()).toBe(ORDINARY_CAP + 3);
+    expect(markersOf(db, ATTEMPT).map((row) => row.cut)).toEqual([
+      "backfill",
+      "events",
+      "handoff",
+    ]);
+    expect(boundCount()).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+  });
+
   test("an explicit handoff marker is unique per attempt and cut", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);

@@ -777,6 +777,56 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(log.persisted).toBeGreaterThan(0);
   });
 
+  test("a multi-MiB thrown message is truncated and the terminal wrapper still fits", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    let sandboxCalls = 0;
+    const hugeMessage = "z".repeat(2_000_000);
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        getSandbox: async (binding: unknown, id: string) => {
+          sandboxCalls += 1;
+          if (sandboxCalls === 2) throw new Error(hugeMessage);
+          return h.overrides.getSandbox(binding, id);
+        },
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const review = steps.find((step) => step.name === "review")!.result as {
+      status: string;
+      recorded: {
+        error: { name: string; message: string };
+        failure: { class: string; code?: string; message: string } | null;
+      } | null;
+    };
+    expect(review.status).toBe("thrown");
+    // The complete terminal wrapper is under the platform limit because every
+    // variable-length recorded text was truncated by UTF-8 bytes.
+    const serialized = JSON.stringify(review);
+    expect(new TextEncoder().encode(serialized).byteLength).toBeLessThanOrEqual(1_048_576);
+    expect(serialized.length).toBeLessThan(500_000);
+    expect(review.recorded!.error.message.endsWith("…[truncated]")).toBe(true);
+    expect(review.recorded!.failure!.message.endsWith("…[truncated]")).toBe(true);
+    // Classification is untouched by the truncation.
+    expect(review.recorded!.failure!.class).toBe("unknown");
+    expect(review.recorded!.failure!.code).toBe("review.container.unavailable");
+    // Terminal: the failure is settled, not retried.
+    const names = steps.map((step) => step.name);
+    expect(names.indexOf("attempt-log")).toBeGreaterThan(names.indexOf("review"));
+    expect(names.indexOf("attempt-log")).toBeLessThan(names.indexOf("settle-failure"));
+  });
+
   test("a replayed prepare result persists its recorded batches with an empty buffer", async () => {
     const db = await createSeededTestD1();
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];

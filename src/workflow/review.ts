@@ -100,6 +100,28 @@ class RecordedFailureError extends Error {
 }
 
 const handoffEncoder = new TextEncoder();
+const handoffDecoder = new TextDecoder();
+
+/** Conservative per-field cap so the terminal thrown wrapper always fits. */
+const RECORDED_TEXT_MAX_BYTES = 16 * 1024;
+const RECORDED_TRUNCATION_MARKER = "…[truncated]";
+
+/**
+ * Truncate one variable-length recorded string to its byte budget, keeping a
+ * valid UTF-8 prefix and an explicit marker. A multi-MiB upstream error message
+ * therefore cannot make the terminal thrown wrapper cross the step-result
+ * bound, while classification fields (`class`, `code`, `phase`, `stage`,
+ * `headSha`, flags) are never touched.
+ */
+function boundRecordedText(text: string): string {
+  const bytes = handoffEncoder.encode(text);
+  if (bytes.byteLength <= RECORDED_TEXT_MAX_BYTES) return text;
+  const budget =
+    RECORDED_TEXT_MAX_BYTES - handoffEncoder.encode(RECORDED_TRUNCATION_MARKER).byteLength;
+  if (budget <= 0) return RECORDED_TRUNCATION_MARKER;
+  const prefix = handoffDecoder.decode(bytes.subarray(0, budget)).replace(/\uFFFD+$/, "");
+  return `${prefix}${RECORDED_TRUNCATION_MARKER}`;
+}
 
 function serializedBytes(value: unknown): number {
   return handoffEncoder.encode(JSON.stringify(value) ?? "").byteLength;
@@ -285,12 +307,30 @@ function recordThrownFailure(
     },
     effective,
   );
+  const boundedFailure =
+    failure === null
+      ? null
+      : {
+          ...failure,
+          message: boundRecordedText(failure.message),
+          ...(failure.cause === undefined ? {} : { cause: boundRecordedText(failure.cause) }),
+          ...(failure.lastStage === undefined ? {} : { lastStage: boundRecordedText(failure.lastStage) }),
+          ...(failure.errorClass === undefined ? {} : { errorClass: boundRecordedText(failure.errorClass) }),
+        };
+  const boundedTransient =
+    transient === undefined
+      ? undefined
+      : {
+          ...transient,
+          ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(transient.lastStage) }),
+          ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
+        };
   return {
-    failure,
-    transient,
+    failure: boundedFailure,
+    transient: boundedTransient,
     error: {
-      name: effective instanceof Error ? effective.name : "Error",
-      message: effective instanceof Error ? effective.message : String(effective),
+      name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
+      message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
     },
   };
 }
