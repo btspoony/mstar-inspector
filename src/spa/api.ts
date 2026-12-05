@@ -1,4 +1,46 @@
 import { SPA_POST_FORM_HEADER, SPA_POST_FORM_VALUE } from "./post-form-headers";
+import { clearQueryCache, invalidateApiPrefix } from "./query-cache";
+
+/**
+ * Mutation-to-read invalidation map. A successful write drops exactly the
+ * snapshots whose facts it moved; unrelated reads stay warm.
+ */
+const MUTATION_INVALIDATIONS: ReadonlyArray<{ match: RegExp; prefixes: readonly string[] }> = [
+  {
+    match: /\/api\/targets(?:\/|$|\?)/,
+    prefixes: ["/api/targets", "/api/insights", "/api/pull-requests"],
+  },
+  {
+    match: /\/api\/(?:apps|default-app)(?:\/|$|\?)/,
+    prefixes: ["/api/apps", "/api/review-bots", "/api/targets"],
+  },
+  {
+    match: /\/api\/review-bots(?:\/|$|\?)/,
+    prefixes: ["/api/review-bots", "/api/apps"],
+  },
+  {
+    match: /\/api\/members(?:\/|$|\?)|\/members\/(?:role|remove)(?:\/|$|\?)/,
+    prefixes: ["/api/members"],
+  },
+  {
+    match: /\/api\/settings\//,
+    prefixes: ["/api/settings/"],
+  },
+];
+
+const CLEARS_CACHE = /\/api\/workspace\/delete(?:\/|$|\?)/;
+
+function invalidateAfterMutation(url: string, status: number): void {
+  if (status < 200 || status >= 300) return;
+  if (CLEARS_CACHE.test(url)) {
+    clearQueryCache();
+    return;
+  }
+  for (const rule of MUTATION_INVALIDATIONS) {
+    if (!rule.match.test(url)) continue;
+    for (const prefix of rule.prefixes) invalidateApiPrefix(prefix);
+  }
+}
 
 /**
  * Same-origin JSON fetch for SPA pages.
@@ -56,7 +98,9 @@ export async function postForm(
     body: new URLSearchParams(body),
   });
   handleRedirect(res);
-  return { status: res.status, body: await res.text() };
+  const text = await res.text();
+  invalidateAfterMutation(url, res.status);
+  return { status: res.status, body: text };
 }
 
 /** PUT a JSON body on a settings path; the 4xx body comes back for its keyed `code`/`key`. */
@@ -69,7 +113,9 @@ export async function putJson(url: string, body: unknown): Promise<{ status: num
     body: JSON.stringify(body),
   });
   handleRedirect(res);
-  return { status: res.status, body: await res.text() };
+  const text = await res.text();
+  invalidateAfterMutation(url, res.status);
+  return { status: res.status, body: text };
 }
 
 /** PATCH a JSON body (the bot-scope transition); the 4xx body comes back for its `error` cause. */
@@ -82,7 +128,9 @@ export async function patchJson(url: string, body: unknown): Promise<{ status: n
     body: JSON.stringify(body),
   });
   handleRedirect(res);
-  return { status: res.status, body: await res.text() };
+  const text = await res.text();
+  invalidateAfterMutation(url, res.status);
+  return { status: res.status, body: text };
 }
 
 /**
@@ -111,5 +159,7 @@ export async function postJson(url: string, body: unknown): Promise<{ status: nu
     body: JSON.stringify(body),
   });
   handleRedirect(res);
-  return { status: res.status, body: await res.text() };
+  const text = await res.text();
+  invalidateAfterMutation(url, res.status);
+  return { status: res.status, body: text };
 }

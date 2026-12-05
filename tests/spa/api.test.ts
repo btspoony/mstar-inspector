@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { ApiError, fetchJson, postForm, postJson, putJson } from "../../src/spa/api";
+import { ApiError, fetchJson, patchJson, postForm, postJson, putJson } from "../../src/spa/api";
+import { setFlag } from "../../src/spa/admin/api";
+import { cachedApiJson } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 
 const originalFetch = globalThis.fetch;
@@ -62,4 +64,78 @@ test("a readable redirect retains its server-provided destination", async () => 
 test("an empty successful form response remains successful", async () => {
   globalThis.fetch = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
   expect(await postForm("/dashboard/acme/settings", {})).toEqual({ status: 204, body: "" });
+});
+
+async function warm(url: string): Promise<void> {
+  await cachedApiJson(url).promise;
+}
+
+function ok(): void {
+  globalThis.fetch = (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
+}
+
+test("a successful targets write drops exactly the reads it moved", async () => {
+  ok();
+  await warm("/dashboard/acme/api/targets");
+  await warm("/dashboard/acme/api/insights?window=30");
+  await warm("/dashboard/acme/api/pull-requests");
+  await warm("/dashboard/acme/api/apps");
+  await postJson("/dashboard/acme/api/targets", { repo_id: 1 });
+  expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/insights?window=30").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/pull-requests").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).not.toBeNull();
+});
+
+test("the default-App write drops the App and bot reads", async () => {
+  ok();
+  await warm("/dashboard/acme/api/apps");
+  await warm("/dashboard/acme/api/review-bots");
+  await patchJson("/dashboard/acme/api/default-app", { bot_id: "bot_1" });
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/review-bots").snapshot).toBeNull();
+});
+
+test("a settings write drops the settings prefix only", async () => {
+  ok();
+  await warm("/dashboard/acme/api/settings/concurrency");
+  await warm("/dashboard/acme/api/settings/check-min-score");
+  await warm("/dashboard/acme/api/apps");
+  await putJson("/dashboard/acme/api/settings/name", { name: "Acme" });
+  expect(cachedApiJson("/dashboard/acme/api/settings/concurrency").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/settings/check-min-score").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).not.toBeNull();
+});
+
+test("a member write drops the member read and leaves Apps warm", async () => {
+  ok();
+  await warm("/dashboard/acme/api/members");
+  await warm("/dashboard/acme/api/apps");
+  await postForm("/dashboard/acme/members/remove", { userId: "u_1" });
+  expect(cachedApiJson("/dashboard/acme/api/members").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).not.toBeNull();
+});
+
+test("deleting the workspace clears every cached read", async () => {
+  ok();
+  await warm("/dashboard/acme/api/apps");
+  await warm("/dashboard/acme/api/targets");
+  await postForm("/dashboard/acme/api/workspace/delete", {});
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).toBeNull();
+});
+
+test("a refused write leaves the cache warm", async () => {
+  ok();
+  await warm("/dashboard/acme/api/targets");
+  globalThis.fetch = (async () => new Response('{"error":"no"}', { status: 403 })) as unknown as typeof fetch;
+  expect(await postJson("/dashboard/acme/api/targets", {})).toEqual({ status: 403, body: '{"error":"no"}' });
+  expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).not.toBeNull();
+});
+
+test("an operator write drops the console read prefix", async () => {
+  ok();
+  await warm("/_internal_admin/api/flags");
+  await setFlag("review_global", false);
+  expect(cachedApiJson("/_internal_admin/api/flags").snapshot).toBeNull();
 });

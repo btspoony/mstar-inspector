@@ -13,7 +13,8 @@ import {
 } from "@design-system";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
-import { fetchJson, saveDefaultApp } from "../api";
+import { saveDefaultApp } from "../api";
+import { cachedApiJson, prefetchApiJson } from "../query-cache";
 import { settingsErrorMessage } from "./settings-helpers";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
@@ -95,14 +96,29 @@ export function canManageWorkspaceFor(boot: SpaBoot, addressedRef: string | null
  * `apiBase()` inside, so the caller decides which workspace is read — the
  * page derives it per render and a test can drive both pathnames.
  */
-export async function loadApps(base: string): Promise<AppsPayload | null> {
-  return parseApps(await fetchJson(`${base}/api/apps`));
+export async function loadApps(
+  base: string,
+  options?: { force?: boolean },
+): Promise<AppsPayload | null> {
+  return parseApps(await cachedApiJson<unknown>(`${base}/api/apps`, options).promise);
 }
 /** One "Bots I can use" read — the server already serves the D18 ordering. */
-export async function loadUsableBots(base: string): Promise<UsableBotsPayload> {
-  const parsed = parseUsableBots(await fetchJson(`${base}/api/review-bots`));
+export async function loadUsableBots(
+  base: string,
+  options?: { force?: boolean },
+): Promise<UsableBotsPayload> {
+  const parsed = parseUsableBots(
+    await cachedApiJson<unknown>(`${base}/api/review-bots`, options).promise,
+  );
   if (parsed === null) throw new Error("unreadable bot list");
   return parsed;
+}
+/** The warm snapshot the page may paint without a skeleton. */
+export function cachedUsableBots(base: string): UsableBotsPayload | null {
+  return parseUsableBots(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot);
+}
+function cachedApps(base: string): AppsPayload | null {
+  return parseApps(cachedApiJson<unknown>(`${base}/api/apps`).snapshot);
 }
 /**
  * The write's re-resolved `default_app` block — the same shape the read
@@ -282,7 +298,10 @@ export function DefaultAppSelector({
 }
 export function AppsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
-  const [apps, setApps] = useState<AppsReadState>({ kind: "loading" });
+  const [apps, setApps] = useState<AppsReadState>(() => {
+    const snapshot = cachedApps(apiBase());
+    return snapshot === null ? { kind: "loading" } : { kind: "ok", payload: snapshot };
+  });
   /**
    * The panel this address asks for, read from the address itself (the router
    * tracks the pathname only, and a continuation may be reached by Back or by a
@@ -306,17 +325,19 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const appsRequestRef = useRef(0);
   const [loadNotice, setLoadNotice] = useState<OpNotice | null>(null);
   const load = useCallback(
-    async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
+    async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
       const request = ++appsRequestRef.current;
       const addressed = base;
-      if (!background) setApps({ kind: "loading" });
+      const snapshot = cachedApps(base);
+      if (snapshot !== null) setApps({ kind: "ok", payload: snapshot });
+      else if (!background) setApps({ kind: "loading" });
       try {
-        const parsed = await loadApps(base);
+        const parsed = await loadApps(base, { force });
         // A late read from a previous workspace must not replace this one's list.
         if (appsRequestRef.current !== request || apiBase() !== addressed) return;
         if (parsed === null) {
-          // An unreadable answer is a failed background read: keep the tree.
-          if (background) setLoadNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+          const keepTree = background || snapshot !== null;
+          if (keepTree) setLoadNotice({ kind: "error", message: t(locale, "common.loadFailed") });
           else setApps({ kind: "error", message: t(locale, "common.loadFailed") });
           return;
         }
@@ -327,7 +348,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         const message =
           err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
         // A background failure rides the page notice; the loaded tree stays.
-        if (background) setLoadNotice({ kind: "error", message });
+        if (background || snapshot !== null) setLoadNotice({ kind: "error", message });
         else setApps({ kind: "error", message });
       }
     },
@@ -751,6 +772,10 @@ function AvailableAppCardView({
                 data-slot="app-card-open"
                 href={detailHref}
                 onClick={(event) => spaClick(detailHref, event)}
+                onMouseEnter={() =>
+                  prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)
+                }
+                onFocus={() => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)}
               >
                 {t(locale, "apps.cardOpen")}
               </a>
@@ -905,6 +930,8 @@ export function AppsList({
               href={hrefOf(app.github_app_id)}
               aria-label={t(locale, "apps.openAria", { name: appDisplayName(app) })}
               onClick={(event) => spaClick(hrefOf(app.github_app_id), event)}
+              onMouseEnter={() => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)}
+              onFocus={() => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)}
             >
               {appDisplayName(app)}
             </a>
@@ -949,6 +976,7 @@ export function AppsList({
       rowProps={(app) => ({
         className: "cursor-pointer",
         onClick: (event) => spaClick(hrefOf(app.github_app_id), event),
+        onMouseEnter: () => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`),
       })}
     />
   );

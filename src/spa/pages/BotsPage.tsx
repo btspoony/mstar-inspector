@@ -26,9 +26,10 @@ import { PageHeader } from "@/components/PageHeader";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { PageNotice } from "./PageNotice";
+import { prefetchApiJson } from "../query-cache";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
-import { canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
+import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMultiplier, usageCeilingCell } from "./credits";
 import type { UsableBotRow, UsableBotsPayload } from "./data";
 export type BotsReadState =
@@ -38,21 +39,26 @@ export type BotsReadState =
 export function BotsPage({ boot }: { boot: SpaBoot }) {
   const { locale } = boot;
   const base = apiBase();
-  const [state, setState] = useState<BotsReadState>({ kind: "loading" });
+  const [state, setState] = useState<BotsReadState>(() => {
+    const snapshot = cachedUsableBots(base);
+    return snapshot === null ? { kind: "loading" } : { kind: "ok", payload: snapshot };
+  });
   const [notice, setNotice] = useState<string | null>(null);
   // Bot creation is role-gated: Free managers may create one to mount.
   const canCreate = canManageWorkspaceFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
   const load = useCallback(
-    async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
-      if (!background) setState({ kind: "loading" });
+    async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
+      const snapshot = cachedUsableBots(base);
+      if (snapshot !== null) setState({ kind: "ok", payload: snapshot });
+      else if (!background) setState({ kind: "loading" });
       try {
-        setState({ kind: "ok", payload: await loadUsableBots(base) });
+        setState({ kind: "ok", payload: await loadUsableBots(base, { force }) });
         setNotice(null);
       } catch (err) {
         const message =
           err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
-        // A background failure keeps the loaded table and states the problem.
-        if (background) setNotice(message);
+        // A warm snapshot or background read keeps the loaded table.
+        if (background || snapshot !== null) setNotice(message);
         else setState({ kind: "error", message });
       }
     },
@@ -251,6 +257,10 @@ function botColumns(
           }
           href={hrefOf(bot.id)}
           onClick={(event) => spaClick(hrefOf(bot.id), event)}
+          onMouseEnter={() =>
+            prefetchApiJson(`${base}/api/review-bots/${encodeURIComponent(bot.id)}/bot`)
+          }
+          onFocus={() => prefetchApiJson(`${base}/api/review-bots/${encodeURIComponent(bot.id)}/bot`)}
         >
           {bot.name}
         </a>

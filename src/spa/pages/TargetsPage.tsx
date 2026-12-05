@@ -35,7 +35,8 @@ import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { RepositoryCombobox } from "../components/repository-combobox";
-import { fetchJson, ApiError, postJson } from "../api";
+import { ApiError, fetchJson, postJson } from "../api";
+import { cachedApiJson, prefetchApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
@@ -112,8 +113,11 @@ export function TargetDetailShell({
   );
 }
 /** One repository target read under the given base (the caller owns the workspace). */
-export async function loadTargets(base: string): Promise<TargetListRow[] | null> {
-  return parseTargets(await fetchJson(`${base}/api/targets`));
+export async function loadTargets(
+  base: string,
+  options?: { force?: boolean },
+): Promise<TargetListRow[] | null> {
+  return parseTargets(await cachedApiJson<unknown>(`${base}/api/targets`, options).promise);
 }
 /**
  * The `GET /api/apps` face the dialog reads. A present-but-unreadable
@@ -217,6 +221,8 @@ export function TargetsView({
               className="text-sm font-semibold text-foreground no-underline hover:underline"
               href={allHref}
               onClick={(event) => spaClick(allHref, event)}
+              onMouseEnter={() => prefetchApiJson(`${base}/api/targets/all`)}
+              onFocus={() => prefetchApiJson(`${base}/api/targets/all`)}
             >
               {t(locale, "targets.allRepositories")}
             </a>
@@ -228,6 +234,12 @@ export function TargetsView({
             className="text-sm font-semibold text-foreground no-underline hover:underline"
             href={href}
             onClick={(event) => spaClick(href, event)}
+            onMouseEnter={() =>
+              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+            }
+            onFocus={() =>
+              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+            }
           >
             {targetRepositoryName(row.target) || "—"}
           </a>
@@ -309,9 +321,14 @@ export function TargetsView({
             rowKey={(row) => (row.kind === "all" ? "all" : row.target.target_id)}
             rowProps={(row) => {
               const href = row.kind === "all" ? allHref : `${base}/repos/${row.target.target_id}`;
+              const read =
+                row.kind === "all"
+                  ? `${base}/api/targets/all`
+                  : `${base}/api/targets/${encodeURIComponent(row.target.target_id)}`;
               return {
                 className: "cursor-pointer",
                 onClick: (event) => spaClick(href, event),
+                onMouseEnter: () => prefetchApiJson(read),
               };
             }}
           />
@@ -1212,29 +1229,39 @@ function canManageHere(boot: SpaBoot): boolean {
 export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const base = apiBase();
-  const [targets, setTargets] = useState<TargetListRow[] | null>(null);
+  const [targets, setTargets] = useState<TargetListRow[] | null>(() =>
+    parseTargets(cachedApiJson<unknown>(`${base}/api/targets`).snapshot),
+  );
   const [apps, setApps] = useState<RepositoryAppOption[]>([]);
   const [defaultApp, setDefaultApp] = useState<ResolvedDefaultAppPayload | null>(null);
   const [appsFailed, setAppsFailed] = useState(false);
   const [appsLoading, setAppsLoading] = useState(false);
-  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [state, setState] = useState<"loading" | "ok" | "error">(
+    targets === null ? "loading" : "ok",
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
   const requestRef = useRef(0);
   const appsRequestRef = useRef(0);
-  const load = useCallback(async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
+  const load = useCallback(async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
-    if (!background) setState("loading");
+    const snapshot = parseTargets(cachedApiJson<unknown>(`${base}/api/targets`).snapshot);
+    if (snapshot !== null) {
+      setTargets(snapshot);
+      setState("ok");
+    } else if (!background) {
+      setState("loading");
+    }
     let loaded: TargetListRow[] | null;
     try {
-      loaded = await loadTargets(base);
+      loaded = await loadTargets(base, { force });
     } catch {
       if (stamp !== requestRef.current) return;
-      if (!background) setState("error");
+      if (!background && snapshot === null) setState("error");
       return;
     }
     if (stamp !== requestRef.current) return;
     if (loaded === null) {
-      if (!background) setState("error");
+      if (!background && snapshot === null) setState("error");
       return;
     }
     setTargets(loaded);
@@ -1328,16 +1355,39 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   );
 }
 /** One repository target's policy read: what it runs with plus the workspace defaults. */
-export async function loadTargetDetail(base: string, targetId: string): Promise<TargetPolicyPayload | null> {
-  return parseTargetPolicyPayload(await fetchJson(`${base}/api/targets/${encodeURIComponent(targetId)}`));
+export async function loadTargetDetail(
+  base: string,
+  targetId: string,
+  options?: { force?: boolean },
+): Promise<TargetPolicyPayload | null> {
+  return parseTargetPolicyPayload(
+    await cachedApiJson<unknown>(`${base}/api/targets/${encodeURIComponent(targetId)}`, options).promise,
+  );
 }
 /** The 所有仓库 entry's read: the workspace defaults themselves plus the live count. */
-export async function loadWorkspaceDefaults(base: string): Promise<WorkspaceDefaultsPayload | null> {
-  return parseWorkspaceDefaults(await fetchJson(`${base}/api/targets/all`));
+export async function loadWorkspaceDefaults(
+  base: string,
+  options?: { force?: boolean },
+): Promise<WorkspaceDefaultsPayload | null> {
+  return parseWorkspaceDefaults(
+    await cachedApiJson<unknown>(`${base}/api/targets/all`, options).promise,
+  );
 }
 type TargetDetailData =
   | { kind: "target"; payload: TargetPolicyPayload }
   | { kind: "all"; payload: WorkspaceDefaultsPayload };
+function cachedTargetDetail(base: string, targetId: string, all: boolean): TargetDetailData | null {
+  const url = all
+    ? `${base}/api/targets/all`
+    : `${base}/api/targets/${encodeURIComponent(targetId)}`;
+  const raw = cachedApiJson<unknown>(url).snapshot;
+  if (all) {
+    const payload = parseWorkspaceDefaults(raw);
+    return payload === null ? null : { kind: "all", payload };
+  }
+  const payload = parseTargetPolicyPayload(raw);
+  return payload === null ? null : { kind: "target", payload };
+}
 const ALL_TARGETS = "all";
 /**
  * The repository detail page, one component for BOTH variants:
@@ -1359,8 +1409,12 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   const locale = boot.locale;
   const base = apiBase();
   const all = targetId === ALL_TARGETS;
-  const [data, setData] = useState<TargetDetailData | null>(null);
-  const [state, setState] = useState<"loading" | "ok" | "missing" | "error">("loading");
+  const [data, setData] = useState<TargetDetailData | null>(() =>
+    cachedTargetDetail(base, targetId, all),
+  );
+  const [state, setState] = useState<"loading" | "ok" | "missing" | "error">(
+    data === null ? "loading" : "ok",
+  );
   const [notice, setNotice] = useState<OpNotice | null>(null);
   const [tab, setTab] = useState<TargetDetailTab>(() =>
     parseTargetDetailTab(window.location.search),
@@ -1374,20 +1428,26 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   });
   const requestRef = useRef(0);
   const load = useCallback(
-    async ({ background = false }: { background?: boolean } = {}): Promise<boolean> => {
+    async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<boolean> => {
       const stamp = ++requestRef.current;
-      if (!background) setState("loading");
+      const snapshot = cachedTargetDetail(base, targetId, all);
+      if (snapshot !== null) {
+        setData(snapshot);
+        setState("ok");
+      } else if (!background) {
+        setState("loading");
+      }
       try {
         const loaded: TargetDetailData | null = all
-          ? await loadWorkspaceDefaults(base).then((payload) =>
+          ? await loadWorkspaceDefaults(base, { force }).then((payload) =>
               payload === null ? null : { kind: "all" as const, payload },
             )
-          : await loadTargetDetail(base, targetId).then((payload) =>
+          : await loadTargetDetail(base, targetId, { force }).then((payload) =>
               payload === null ? null : { kind: "target" as const, payload },
             );
         if (stamp !== requestRef.current) return false;
         if (loaded === null) {
-          if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+          if (background || snapshot !== null) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
           else setState("error");
           return false;
         }
@@ -1398,7 +1458,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       } catch (error) {
         if (stamp !== requestRef.current) return false;
         if (!background && !all && error instanceof ApiError && error.status === 404) setState("missing");
-        else if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+        else if (background || snapshot !== null) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
         else setState("error");
         return false;
       }

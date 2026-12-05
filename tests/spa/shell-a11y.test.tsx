@@ -61,6 +61,35 @@ describe("dashboard shell accessibility", () => {
     }
   });
 
+  test("hovering a sidebar destination warms its page reads", async () => {
+    const realFetch = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(shell("/dashboard/acme/apps")));
+      const link = [...container.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/apps",
+      );
+      expect(link).toBeDefined();
+      await act(async () => {
+        link?.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(requested).toContain("/dashboard/acme/api/apps");
+      expect(requested).toContain("/dashboard/acme/api/review-bots");
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+
   test("a client-side navigation names the destination and moves focus into it", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
     const container = win.document.createElement("div");

@@ -10,7 +10,7 @@ import {
   SelectValue,
   StatusBadge,
 } from "@design-system";
-import { fetchJson } from "../api";
+import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
@@ -53,26 +53,38 @@ export function AppDeliveryTab({
 }) {
   const [filters, setFilters] = useState<DeliveryFilters>(EMPTY_FILTERS);
   const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<DeliveryStatusPage | null>(null);
-  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [page, setPage] = useState<DeliveryStatusPage | null>(() =>
+    parseDeliveryPage(
+      cachedApiJson<unknown>(appDeliveriesUrl(apiBase(), appId, EMPTY_FILTERS, 0)).snapshot,
+    ),
+  );
+  const [state, setState] = useState<"loading" | "ok" | "error">(
+    page === null ? "loading" : "ok",
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    setState("loading");
-    fetchJson(appDeliveriesUrl(apiBase(), appId, filters, offset))
+    const cached = cachedApiJson<unknown>(appDeliveriesUrl(apiBase(), appId, filters, offset));
+    const snapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
+    if (snapshot === null) setState("loading");
+    else {
+      setPage(snapshot);
+      setState("ok");
+    }
+    cached.promise
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseDeliveryPage(raw);
         if (parsed === null) {
-          setState("error");
+          if (snapshot === null) setState("error");
           return;
         }
         setPage(parsed);
         setState("ok");
       })
       .catch(() => {
-        if (!cancelled) setState("error");
+        if (!cancelled && snapshot === null) setState("error");
       });
     return () => {
       cancelled = true;

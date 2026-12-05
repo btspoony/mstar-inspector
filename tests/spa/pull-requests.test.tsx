@@ -554,8 +554,8 @@ describe("pull requests tab (mounted)", () => {
 
       const allOptions = await openOptions();
       await press(win, allOptions[0] as unknown as Element);
-      expect(unfilteredReads()).toHaveLength(2);
-      await act(async () => resolve("/pull-requests", jsonResponse(payload)));
+      // The unfiltered list is still warm: no new read, and its row is back.
+      expect(unfilteredReads()).toHaveLength(1);
       await act(async () => {});
       expect(container.textContent ?? "").toContain("Add the export button");
     } finally {
@@ -597,8 +597,8 @@ describe("pull requests tab (mounted)", () => {
         "acme/web",
       ]);
       await press(win, options[0] as unknown as Element);
-      expect(unfilteredReads()).toHaveLength(2);
-      await act(async () => resolve("/pull-requests", jsonResponse(payload)));
+      // The unfiltered list is still warm: no new read, and its row is back.
+      expect(unfilteredReads()).toHaveLength(1);
       await act(async () => {});
       expect(container.textContent ?? "").toContain("Add the export button");
     } finally {
@@ -684,6 +684,15 @@ describe("pull requests tab (mounted)", () => {
           (button) => button.textContent === t("en", "pullRequests.backToList"),
         ),
       );
+      // The list is warm: Back paints it without a read.
+      expect(listReads()).toHaveLength(1);
+      expect(text()).toContain("Add the export button");
+
+      // An explicit refresh forces the read, and this one fails.
+      const refresh = [...container.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === t("en", "pullRequests.refreshAria"),
+      );
+      await press(win, refresh);
       expect(listReads()).toHaveLength(2);
       await act(async () => resolve("/pull-requests", new Response("boom", { status: 500 })));
       await act(async () => {});

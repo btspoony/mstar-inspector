@@ -17,6 +17,7 @@ import {
   TabsTrigger,
 } from "@design-system";
 import { fetchJson } from "../api";
+import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
@@ -269,7 +270,14 @@ export function PullRequestDetail({
 }) {
   const { owner, repo, number } = prRef;
   const scopeKey = readScopeKey(scope);
-  const [read, setRead] = useState<DetailRead | null>(null);
+  const [read, setRead] = useState<DetailRead | null>(() => {
+    const snapshot = parsePullRequestDetail(
+      cachedApiJson<unknown>(
+        scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }),
+      ).snapshot,
+    );
+    return snapshot === null ? null : { pr: prKey, kind: "ok", data: snapshot };
+  });
   const [nonce, setNonce] = useState(0);
   const current = currentDetailRead(read, prKey);
   const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
@@ -324,19 +332,27 @@ export function PullRequestDetail({
     // so they start alongside it; only the default family waits for the counts.
     ensureSection("reviews");
     ensureSection("failures");
-    fetchJson(scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }))
+    const cached = cachedApiJson<unknown>(
+      scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }),
+    );
+    const snapshot = cached.snapshot === null ? null : parsePullRequestDetail(cached.snapshot);
+    if (snapshot !== null) {
+      setRead({ pr: prKey, kind: "ok", data: snapshot });
+      ensureSection(defaultFamily(snapshot.counts));
+    }
+    cached.promise
       .then((raw) => {
         if (cancelled) return;
         const parsed = parsePullRequestDetail(raw);
         if (parsed === null) {
-          setRead({ pr: prKey, kind: "error" });
+          if (snapshot === null) setRead({ pr: prKey, kind: "error" });
           return;
         }
         setRead({ pr: prKey, kind: "ok", data: parsed });
         ensureSection(defaultFamily(parsed.counts));
       })
       .catch(() => {
-        if (!cancelled) setRead({ pr: prKey, kind: "error" });
+        if (!cancelled && snapshot === null) setRead({ pr: prKey, kind: "error" });
       });
     return () => {
       cancelled = true;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -13,7 +13,7 @@ import {
   SelectValue,
   StatusBadge,
 } from "@design-system";
-import { fetchJson } from "../api";
+import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
@@ -89,9 +89,17 @@ export function AppPullRequestsTab({
   onSearch: (next: AppDetailSearch) => void;
 }) {
   const scopeKey = readScopeKey(scope);
-  const [read, setRead] = useState<ListRead>({ scope: scopeKey, rows: null, repos: null, kind: "loading" });
+  const [read, setRead] = useState<ListRead>(() => {
+    const snapshot = parsePullRequestList(
+      cachedApiJson<unknown>(scopedPullRequestsUrl(apiBase(), scope)).snapshot,
+    );
+    return snapshot === null
+      ? { scope: scopeKey, rows: null, repos: null, kind: "loading" }
+      : { scope: scopeKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" };
+  });
   const current = currentListRead(read, scopeKey);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const forceNextRead = useRef(false);
   const [repoFilter, setRepoFilter] = useState<{ scope: string; value: string }>({
     scope: scopeKey,
     value: "",
@@ -107,19 +115,37 @@ export function AppPullRequestsTab({
       previous.scope === scopeKey
         ? { rows: previous.rows, repos: previous.repos }
         : { rows: null, repos: null };
-    setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "loading" }));
-    fetchJson(scopedPullRequestsUrl(apiBase(), scope, repoFilterValue === "" ? undefined : repoFilterValue))
+    const url = scopedPullRequestsUrl(
+      apiBase(),
+      scope,
+      repoFilterValue === "" ? undefined : repoFilterValue,
+    );
+    const force = forceNextRead.current;
+    forceNextRead.current = false;
+    const cached = cachedApiJson<unknown>(url, { force });
+    const snapshot =
+      force || cached.snapshot === null ? null : parsePullRequestList(cached.snapshot);
+    if (snapshot === null) {
+      setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "loading" }));
+    } else {
+      setRead({ scope: scopeKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" });
+    }
+    cached.promise
       .then((raw) => {
         if (cancelled) return;
         const parsed = parsePullRequestList(raw);
         if (!parsed) {
-          setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+          if (snapshot === null) {
+            setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+          }
           return;
         }
         setRead({ scope: scopeKey, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
       })
       .catch(() => {
-        if (!cancelled) setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+        if (!cancelled && snapshot === null) {
+          setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+        }
       });
     return () => {
       cancelled = true;
@@ -179,13 +205,22 @@ export function AppPullRequestsTab({
           size="sm"
           aria-label={t(locale, "pullRequests.refreshAria")}
           disabled={current.kind === "loading"}
-          onClick={() => setReloadNonce((nonce) => nonce + 1)}
+          onClick={() => {
+            forceNextRead.current = true;
+            setReloadNonce((nonce) => nonce + 1);
+          }}
         >
           <RefreshCw aria-hidden="true" />
         </Button>
       </div>
       {current.kind === "error" ? (
-        <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
+        <ErrorState
+          locale={locale}
+          onRetry={() => {
+            forceNextRead.current = true;
+            setReloadNonce((nonce) => nonce + 1);
+          }}
+        />
       ) : current.rows !== null ? (
         <PullRequestsListView locale={locale} rows={current.rows} onOpen={openPr} />
       ) : null}
