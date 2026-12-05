@@ -386,7 +386,7 @@ export const en = {
     appsReadFailed: "Could not read this workspace's applications — adding a repository is unavailable for now.",
   },
   botSettings: {
-    sandboxCopy: "Runtime harness used for this bot's reviews.",
+    sandboxCopy: "Runtime harness used for reviews by this bot.",
     shareTitle: "Share this bot",
     shareCopy:
       "Let other workspaces use this bot on their own repositories. Its credentials and model chains stay configured here.",
@@ -1201,7 +1201,7 @@ export const en = {
     providersCopy:
       "Configured providers and masked keys. Use Add Provider to add one; keys save only after verification.",
     noConfiguredProviders:
-      "No providers configured yet — reviews fail closed until a key is verified.",
+      "No providers configured yet — use Add Provider to verify a key before reviews can run.",
     addProvider: "Add provider",
     addProviderCopy:
       "Pick a catalog provider; entries unsupported by this runtime can't be saved — use a custom declaration instead.",

@@ -1121,7 +1121,7 @@ export const zhCN: Dictionary = {
     },
     providersCopy:
       "已配置的模型提供方与密钥。通过「添加模型提供方」新增，密钥验证通过后才会保存。",
-    noConfiguredProviders: "尚未配置模型提供方，验证密钥前审查不会执行。",
+    noConfiguredProviders: "尚未配置模型提供方，点击「添加模型提供方」验证密钥后审查才会执行。",
     addProvider: "添加模型提供方",
     addProviderCopy: "从目录选择模型提供方；当前运行时不支持的条目无法保存，其余可使用自定义声明。",
     catalogProvenance:
