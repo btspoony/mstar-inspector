@@ -453,6 +453,207 @@ describe("review route — a confirmed stop releases what it held", () => {
   });
 });
 
+describe("review route — workflow step results stay bound and survive throws", () => {
+  function stepResults(steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }>) {
+    return steps.filter((step) => step.name === "attempt-log").map((step) => step.result);
+  }
+
+  test("a large prepare result drops diagnostic batches explicitly and warns", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const hunk = `+${"z".repeat(100)}\n`.repeat(9_000);
+    h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      diagnostics: { diagnostics: unknown[]; dropped_batches: number; dropped_events: number; dropped_bytes: number };
+      outcome: { kind: string };
+    };
+    // The complete recorded result is under the platform limit…
+    expect(new TextEncoder().encode(JSON.stringify(prepare)).byteLength).toBeLessThanOrEqual(1_048_576);
+    // …by dropping whole batches, explicitly.
+    expect(prepare.diagnostics.dropped_batches).toBeGreaterThan(0);
+    expect(prepare.diagnostics.dropped_events).toBeGreaterThan(0);
+    expect(prepare.diagnostics.dropped_bytes).toBeGreaterThan(0);
+    const [log] = stepResults(steps) as Array<{
+      persisted: number;
+      dropped_batches: number;
+      dropped_events: number;
+      dropped_bytes: number;
+    }>;
+    expect(log!.dropped_batches).toBe(prepare.diagnostics.dropped_batches);
+    expect(log!.dropped_events).toBe(prepare.diagnostics.dropped_events);
+    expect(log!.dropped_bytes).toBe(prepare.diagnostics.dropped_bytes);
+    expect(h.logLines.some((line) => line.msg.includes("diagnostic batches dropped"))).toBe(true);
+    expect(started).toHaveLength(1);
+  });
+
+  test("a thrown prepare failure hands its diagnostics over with the failure record", async () => {
+    h.sandbox.cloneExitCode = 1;
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    // The thrown prepare failure keeps its existing classification: the same
+    // transient rethrow reaches the queue after settlement.
+    await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/clone failed/);
+
+    const prepare = steps.find((step) => step.name === "prepare")!.result as {
+      status: string;
+      recorded: { failure: { message: string } | null; error: { message: string } } | null;
+      diagnostics: { diagnostics: unknown[][] };
+    };
+    expect(prepare.status).toBe("thrown");
+    // A plain thrown error keeps the null-failure classification path: the
+    // message survives in the record and the queue sees the same rethrow.
+    expect(prepare.recorded?.error.message).toContain("clone failed");
+    expect(prepare.diagnostics.diagnostics.length).toBeGreaterThan(0);
+    const names = steps.map((step) => step.name);
+    expect(names).not.toContain("review");
+    expect(names.indexOf("attempt-log")).toBeGreaterThan(-1);
+    const [log] = stepResults(steps) as Array<{ persisted: number }>;
+    expect(log!.persisted).toBeGreaterThan(0);
+    const attemptId = started[0]!.attemptId;
+    const rows = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
+      .get(attemptId) as { n: number };
+    expect(rows.n).toBeGreaterThan(0);
+  });
+
+  test("a thrown review failure hands its diagnostics over before settlement", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    let sandboxCalls = 0;
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        getSandbox: async (binding: unknown, id: string) => {
+          sandboxCalls += 1;
+          if (sandboxCalls === 2) throw new Error("sandbox handle unavailable");
+          return h.overrides.getSandbox(binding, id);
+        },
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const review = steps.find((step) => step.name === "review")!.result as {
+      status: string;
+      recorded: { failure: { message: string } | null } | null;
+    };
+    expect(review.status).toBe("thrown");
+    expect(String(review.recorded?.failure?.message)).toContain("sandbox handle unavailable");
+    const names = steps.map((step) => step.name);
+    expect(names.indexOf("attempt-log")).toBeGreaterThan(names.indexOf("review"));
+    expect(names.indexOf("attempt-log")).toBeLessThan(names.indexOf("settle-failure"));
+    const log = steps.find((step) => step.name === "attempt-log")!.result as { persisted: number };
+    expect(log.persisted).toBeGreaterThan(0);
+  });
+
+  test("a replayed prepare result persists its recorded batches with an empty buffer", async () => {
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    let recordedRef: AttemptRef | null = null;
+    const replayingStep: WorkflowStep = {
+      ...base,
+      do: async (name, configOrCallback, maybeCallback) => {
+        if (name === "prepare") {
+          // A replay: the callback does NOT run; its recorded result is reused.
+          return {
+            status: "ok",
+            outcome: { kind: "settled", outcome: { kind: "ok" } },
+            diagnostics: {
+              diagnostics: [
+                [
+                  {
+                    source: "sandbox",
+                    event: "sandbox_command_finished",
+                    attempt_id: recordedRef!.attemptId,
+                    data: { method: "provision", paid: false, result: "provisioned", evidence_status: "none" },
+                  },
+                ],
+              ],
+              dropped_batches: 0,
+              dropped_events: 0,
+              dropped_bytes: 0,
+            },
+            recorded: null,
+          };
+        }
+        const config = typeof configOrCallback === "function" ? undefined : (configOrCallback as WorkflowStepConfig);
+        const result = await doStep(name, configOrCallback, maybeCallback);
+        steps.push({ name, config, result });
+        return result;
+      },
+    } as WorkflowStep;
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          recordedRef = ref;
+          steps.push({ name: "prepare", config: undefined });
+          await runReviewAttemptWorkflow(deps, ref, replayingStep, async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    expect(steps.filter((step) => step.name === "review")).toHaveLength(0);
+    expect(h.sandbox.calls).toHaveLength(0);
+    const log = steps.find((step) => step.name === "attempt-log")!.result as { persisted: number };
+    expect(log.persisted).toBe(1);
+    const attemptId = started[0]!.attemptId;
+    const rows = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
+      .get(attemptId) as { n: number };
+    expect(rows.n).toBe(1);
+  });
+});
+
 describe("review route — a conflict is resolved by the exact instance", () => {
   function ref(): AttemptRef {
     return { attemptId: "attempt-create-fence", payload: makePayload() } as unknown as AttemptRef;
