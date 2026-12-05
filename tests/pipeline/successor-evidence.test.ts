@@ -8,6 +8,7 @@ import {
   type InflightKey,
 } from "../../src/store/inflight-store";
 import { CHECK_NAME, attachCheckRunId, setCheckCreateState, setCheckDesired } from "../../src/store/review-checks";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withFrozenClock } from "../helpers/clock";
 import { VALID_OUTPUT, createSeededTestD1 } from "../helpers/consumer-fixtures";
@@ -484,13 +485,13 @@ describe("§7.9 admission is the successor's one gate", () => {
 type PostDeadlinePrior = { attemptId: string; sandboxId: string };
 
 /**
- * The post-deadline fixture: a paid attempt whose frozen deadline has elapsed,
- * a terminal Check on its frozen pair, and the live guard row that attempt
- * still holds (so only the hard-stop proof can make the probe due).
+ * One attempt with a frozen deadline, a terminal Check on its frozen pair, and
+ * the activation row the probe reads. `activated: false` models an attempt that
+ * never created a container.
  */
-async function seedPostDeadlinePrior(
+async function seedHardStopAttempt(
   db: TestD1,
-  { deadlineMs }: { deadlineMs: number | null },
+  { deadlineMs, activated = true }: { deadlineMs: number | null; activated?: boolean },
 ): Promise<PostDeadlinePrior> {
   const { attempt } = await claim(db);
   const attemptId = attempt.identity.attemptId;
@@ -514,19 +515,39 @@ async function seedPostDeadlinePrior(
          (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms, sandbox_id, activated_ms)
        VALUES (?, ?, ?, 'launched', ?, ?, ?, ?)`,
     )
-    .run(attemptId, identity.attempt_key, identity.generation, T0 - 1000, T0 - 900, sandboxId, T0 - 800);
+    .run(
+      attemptId,
+      identity.attempt_key,
+      identity.generation,
+      T0 - 1000,
+      T0 - 900,
+      sandboxId,
+      activated ? T0 - 800 : null,
+    );
+  return { attemptId, sandboxId };
+}
+
+/**
+ * The post-deadline fixture: a hard-stopped attempt plus the live guard row it
+ * still holds, so only the hard-stop proof can make the probe due.
+ */
+async function seedPostDeadlinePrior(
+  db: TestD1,
+  { deadlineMs, activated }: { deadlineMs: number | null; activated?: boolean },
+): Promise<PostDeadlinePrior> {
+  const prior = await seedHardStopAttempt(db, { deadlineMs, activated });
   expect(
     await acquireInflight(db, PRIOR_KEY, {
       systemCap: 32,
       workspaceCap: 16,
-      attemptId,
+      attemptId: prior.attemptId,
       ttlSeconds: 1_320,
       headSha: SHA,
       now: new Date().toISOString(),
     }),
   ).toEqual({ ok: true });
-  expect(await readAttemptCheckProof(db, attemptId)).toBe("remote-observed");
-  return { attemptId, sandboxId };
+  expect(await readAttemptCheckProof(db, prior.attemptId)).toBe("remote-observed");
+  return prior;
 }
 
 function probeDouble(
@@ -539,6 +560,32 @@ function probeDouble(
     return { ...h.fakeSandbox, revoke } as never;
   };
   return { addressed, getSandbox };
+}
+
+/**
+ * Advance the frozen clock once the INITIAL admission write completes, so a
+ * deadline that passes inside that round trip is deterministic.
+ */
+function dbCrossingDeadlineOnAdmission(db: TestD1, advance: () => void): D1Like {
+  let armed = true;
+  const handle: D1Like = {
+    batch: (statements) => db.batch(statements),
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      if (!armed || !query.includes("INSERT INTO review_inflight")) return statement;
+      const wrapped: D1StatementLike = {
+        ...statement,
+        async run<T = Record<string, unknown>>() {
+          armed = false;
+          const result = await statement.run<T>();
+          advance();
+          return result;
+        },
+      };
+      return wrapped;
+    },
+  };
+  return handle;
 }
 
 describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () => {
@@ -625,6 +672,9 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     const h = createConsumerHarness();
     const db = await createSeededTestD1();
     const prior = await seedPostDeadlinePrior(db, { deadlineMs: Date.now() + 3_600_000 });
+    // Another attempt's elapsed deadline must never authorize this attempt's
+    // probe: a shadowed handoff alias would make that read answer true.
+    await seedHardStopAttempt(db, { deadlineMs: Date.now() - 3_600_000 });
     const { addressed, getSandbox } = probeDouble(h, async () => {
       throw new Error("a pre-deadline delivery must not address the container");
     });
@@ -645,5 +695,68 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     expect(rowsOf(db)).toEqual([prior.attemptId]);
     expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
     expect(h.logLines.some((line) => line.fields.event === "review_succession_refused")).toBe(false);
+  });
+
+  test("an attempt that never activated is claimed without addressing a container", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const prior = await seedPostDeadlinePrior(db, { deadlineMs: Date.now() - 60_000, activated: false });
+    const { addressed, getSandbox } = probeDouble(h, async () => {
+      throw new Error("that attempt never activated a container");
+    });
+    const started: string[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      getSandbox,
+      startAttempt: async (_deps, ref) => {
+        started.push(ref.attemptId);
+        return "created";
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    expect(addressed).toEqual([]);
+    expect(started).toHaveLength(1);
+    expect(rowsOf(db)).toEqual([started[0]!]);
+    expect(revokedAtOf(db, prior.attemptId)).not.toBeNull();
+    expect(h.messageRetryCalls).toHaveLength(0);
+  });
+
+  test("a deadline crossed during the initial admission still takes over in that delivery", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+
+    await withFrozenClock(async (clock) => {
+      // The deadline is 1ms out at admission and elapsed by the probe: the
+      // write must reuse the probe's sample, not the pre-admission one.
+      const prior = await seedPostDeadlinePrior(db, { deadlineMs: clock.now + 1 });
+      const { addressed, getSandbox } = probeDouble(h, async () => ({ revoked: true, running: false }));
+      const started: string[] = [];
+      const consumer = createReviewConsumer(
+        await h.makeEnv({
+          DB: dbCrossingDeadlineOnAdmission(db, () => {
+            clock.now += 1;
+          }) as never,
+        }),
+        h.testLog,
+        {
+          ...h.overrides,
+          getSandbox,
+          startAttempt: async (_deps, ref) => {
+            started.push(ref.attemptId);
+            return "created";
+          },
+        },
+      );
+
+      await consumer(h.makeBatch(makePayload()));
+
+      expect(addressed).toEqual([prior.sandboxId]);
+      expect(started).toHaveLength(1);
+      expect(rowsOf(db)).toEqual([started[0]!]);
+      expect(revokedAtOf(db, prior.attemptId)).not.toBeNull();
+      expect(h.messageRetryCalls).toHaveLength(0);
+    });
   });
 });

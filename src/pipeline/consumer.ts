@@ -1637,10 +1637,15 @@ async function processMessage(
       now: new Date(Date.now()).toISOString(),
     };
     let admission = await acquireInflight(deps.env.DB, inflightKey, admissionOpts);
+    // One clock sample decides the probe AND its re-acquire: a deadline that
+    // passes while the initial admission is in flight must not authorize the
+    // probe and then fail the same delivery's takeover against the earlier
+    // instant.
+    const probeNowMs = Date.now();
     if (
       !admission.ok &&
       admission.reason === "pr-held" &&
-      (await priorAttemptProbeDue(deps.env.DB, admission, Date.now()))
+      (await priorAttemptProbeDue(deps.env.DB, admission, probeNowMs))
     ) {
       const priorAttemptId = admission.heldAttemptId;
       const evidence = await priorAttemptStopEvidence(
@@ -1652,6 +1657,7 @@ async function processMessage(
       if (evidence === "no-container" || evidence === "revoked") {
         admission = await acquireInflight(deps.env.DB, inflightKey, {
           ...admissionOpts,
+          now: new Date(probeNowMs).toISOString(),
           priorStopped: { attemptId: priorAttemptId },
         });
       } else {
