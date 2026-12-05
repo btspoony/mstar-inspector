@@ -168,7 +168,7 @@ import {
   resolveWorkspaceQuotaProfile,
   workspaceQuotaProfileWithPlansStatement,
 } from "../store/quota-store";
-import { countUsageEventsSince, countUsageEventsSinceStatement } from "../store/usage-store";
+import { countUsageEventsSinceStatement } from "../store/usage-store";
 import {
   type AcceptInviteOutcome,
   InvitePendingExistsError,
@@ -298,8 +298,6 @@ import {
   officialWorkspaceIdStatement,
   parseDefaultReviewLevelRows,
   parseMaintenanceModeRows,
-  readDefaultReviewLevel,
-  readOfficialWorkspaceId,
   setWorkspaceConcurrency,
   type DegradedReason,
   type MaintenanceMode,
@@ -5933,47 +5931,7 @@ async function installationsVisibleTo(
   ];
 }
 
-/**
- * The App-detail roster: the same visible set, each row naming the live
- * workspace that claimed it. This is a DISPLAY read and never feeds a GitHub
- * call — the App's owner sees every row so it learns an installation is taken
- * by another workspace; anyone else sees the rows it claimed. Uninstalled rows
- * are out: the roster is install state, and the install block carries a bound
- * row GitHub no longer has.
- */
-async function installationsRosterVisibleTo(
-  apps: ReturnType<typeof createReviewBotsStore>,
-  app: Pick<GithubAppRow, "id">,
-  workspaceId: string,
-) {
-  const rows = await apps.listInstallationsWithClaim(app.id, workspaceId);
-  return rows
-    .filter((row) => row.removed_at === null)
-    .map(({ installation_id, account_login, seen_at, bound_workspace_id, bound_workspace_name }) => ({
-      installation_id,
-      account_login,
-      seen_at,
-      // The name is the "taken by ANOTHER workspace" fact: this workspace's own
-      // claim is already the install block's state, never a conflict here.
-      bound_workspace_name: bound_workspace_id === workspaceId ? null : bound_workspace_name,
-    }));
-}
-
 export type ViewerRelation = "both" | "created" | "installed";
-
-async function viewerRelationRead(
-  db: DashboardDb,
-  app: Pick<GithubAppRow, "id" | "workspace_id">,
-  workspaceId: string,
-  hasLiveTarget: boolean,
-): Promise<{ relation: ViewerRelation; installed: boolean }> {
-  const installedRow = await db
-    .prepare(`SELECT 1 AS present FROM app_installations WHERE github_app_id = ?1 AND workspace_id = ?2`)
-    .bind(app.id, workspaceId)
-    .first<{ present: number }>();
-  const installed = installedRow !== null;
-  return { relation: viewerRelationOf(app.workspace_id === workspaceId, installed || hasLiveTarget), installed };
-}
 
 type AppDetailChainCapability = { can_edit_chain: boolean };
 
