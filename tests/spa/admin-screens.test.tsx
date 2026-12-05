@@ -1754,6 +1754,54 @@ describe("Workspaces screen", () => {
     await surface.close();
   });
 
+  test("an overlong query is clipped to the server's bound and keeps the screen", async () => {
+    const surface = await workspacesScreen((request) =>
+      json({
+        workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+      }),
+    );
+    await surface.type('input[type="search"]', "x".repeat(201));
+
+    const sentQ = new URL(surface.sent.at(-1)?.url ?? "", "http://localhost").searchParams.get("q") ?? "";
+    expect(sentQ.length).toBe(200);
+    const input = surface.container.querySelector('input[type="search"]') as unknown as HTMLInputElement | null;
+    expect(input?.value.length).toBe(200);
+    expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    await surface.close();
+  });
+
+  test("a failed search keeps the input and stale rows, and Retry recovers", async () => {
+    let failing = false;
+    const surface = await workspacesScreen((request) =>
+      failing
+        ? failed()
+        : json({
+            workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+          }),
+    );
+    failing = true;
+    await surface.type('input[type="search"]', "guild");
+
+    expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    expect(surface.container.querySelector('input[type="search"]')).not.toBeNull();
+    expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Could not load the workspace list.",
+    );
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
+
+    failing = false;
+    const retry = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Retry",
+    );
+    await surface.click(retry ?? null);
+
+    expect(surface.container.querySelector('[role="alert"]')).toBeNull();
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(surface.text()).toContain("Guild");
+    expect(surface.text()).toContain("1 / 1");
+    await surface.close();
+  });
+
   test("a zh_CN render shows Chinese copy for the page and the search control", async () => {
     const surface = await workspacesScreen(
       (request) =>
@@ -2102,6 +2150,36 @@ describe("Workspaces screen — official workspace card", () => {
     expect(surface.container.querySelector('[role="status"]')?.textContent).toContain(
       "Shares already granted stay revocable.",
     );
+    await surface.close();
+  });
+
+  test("Clear stays available when a search leaves the page with no rows", async () => {
+    const surface = await mount(createElement(WorkspacesPage, { locale: "en" }), (request) => {
+      if (request.method === "PATCH") return json({ workspaceId: null });
+      const q = new URL(request.url, "http://localhost").searchParams.get("q") ?? "";
+      const rows = q === "" ? WORKSPACES : [];
+      return json({
+        workspaces: rows,
+        officialWorkspaceId: "ws_1",
+        pagination: { page: 1, limit: 50, total: rows.length, totalPages: rows.length === 0 ? 0 : 1 },
+      });
+    });
+
+    expect((button(surface, "Clear") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.type('input[type="search"]', "zzz");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
+
+    const clear = button(surface, "Clear");
+    expect(clear).not.toBeNull();
+    expect((clear as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.click(clear);
+
+    const patches = surface.sent.filter((request) => request.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toEqual({ workspaceId: null });
+    expect(
+      surface.container.querySelector('[data-official-workspace="none"]')?.textContent,
+    ).toBe("Not specified");
     await surface.close();
   });
 
@@ -2562,6 +2640,47 @@ describe("Support access screen", () => {
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain(
       "No open support windows",
     );
+    await surface.close();
+  });
+
+  test("the workspace picker searches past the first 200 workspaces", async () => {
+    const many = Array.from({ length: 205 }, (_, index) => ({
+      ...WORKSPACES[0]!,
+      id: `ws-${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    const surface = await supportScreen((request) => {
+      if (request.url.endsWith("/support-grants")) return json({ grants: [] });
+      const url = new URL(request.url, "http://localhost");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const limit = Number(url.searchParams.get("limit") ?? "50");
+      const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+      const matches = many.filter((row) => q === "" || row.name.toLowerCase().includes(q));
+      return json({
+        workspaces: matches.slice((page - 1) * limit, page * limit),
+        pagination: { page, limit, total: matches.length, totalPages: Math.ceil(matches.length / limit) },
+      });
+    });
+
+    expect(surface.text()).toContain("Page 1 / 5");
+    await surface.type('input[type="search"]', "Workspace 205");
+    expect(surface.sent.some((request) => request.url.includes("q=Workspace%20205"))).toBe(true);
+
+    await surface.openSelect(surface.container.querySelector("#grant-workspace"));
+    expect(await surface.pickOption("Workspace 205")).not.toBeNull();
+    await surface.type("#grant-operator", "ops");
+    await surface.type("#grant-reason", "incident 42");
+    await act(async () => {
+      surface.container
+        .querySelector("form")
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+
+    const posts = surface.sent.filter((request) => request.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect((posts[0]?.body as { workspaceId?: string } | undefined)?.workspaceId).toBe("ws-205");
     await surface.close();
   });
 

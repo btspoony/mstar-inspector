@@ -39,7 +39,9 @@ export type GrantRow = {
 export type Loaded<T> =
   | { status: "loading" }
   | { status: "error"; detail: string }
-  | { status: "ready"; data: T };
+  // `refreshError` keeps the last good data on a failed reload: the screen stays
+  // operable and its retry runs the same read again.
+  | { status: "ready"; data: T; refreshError?: string };
 /**
  * The operator console is the surface that explains a broken deployment, so a
  * failed read carries the status and the server's own sentence — never a bare
@@ -1242,7 +1244,13 @@ export function useLoaded<T>(read: () => Promise<T>) {
         if (live) setState({ status: "ready", data });
       },
       (error: unknown) => {
-        if (live) setState({ status: "error", detail: errorDetail(error) });
+        if (!live) return;
+        const detail = errorDetail(error);
+        setState((previous) =>
+          previous.status === "ready"
+            ? { status: "ready", data: previous.data, refreshError: detail }
+            : { status: "error", detail },
+        );
       },
     );
     return () => {

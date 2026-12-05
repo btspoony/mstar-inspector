@@ -62,17 +62,12 @@ const REVIEW_USAGE_PAGE_SQL = `${REVIEW_USAGE_SELECT}
    WHERE w.deleted_at IS NULL AND ${usageSearchSql("?3")}${REVIEW_USAGE_GROUP_ORDER}
    LIMIT ?4 OFFSET ?5`;
 
+// The total counts live workspaces matching the query, so it reads that table
+// alone: the page's review joins cannot change the number.
 const REVIEW_USAGE_COUNT_SQL = `
-  SELECT COUNT(*) AS n FROM (
-    SELECT w.id
-      FROM workspaces w
-      LEFT JOIN review_targets t ON t.workspace_id = w.id
-      LEFT JOIN reviews r
-             ON r.target_id = t.id
-            AND r.reviewed_at >= ?1 AND r.reviewed_at < ?2
-      LEFT JOIN review_bots b ON b.id = t.app_id
-     WHERE w.deleted_at IS NULL AND ${usageSearchSql("?3")}
-     GROUP BY w.id, w.name, w.slug)`;
+  SELECT COUNT(*) AS n
+    FROM workspaces w
+   WHERE w.deleted_at IS NULL AND ${usageSearchSql("?1")}`;
 
 type ReviewUsageRow = {
   workspace_id: string;
@@ -113,9 +108,7 @@ export async function readReviewUsagePage(
 ): Promise<{ rows: WorkspaceReviewUsage[]; total: number }> {
   const offset = (query.page - 1) * query.limit;
   const [countResult, pageResult] = await db.batch([
-    db
-      .prepare(REVIEW_USAGE_COUNT_SQL)
-      .bind(window.start, window.end, query.q),
+    db.prepare(REVIEW_USAGE_COUNT_SQL).bind(query.q),
     db
       .prepare(REVIEW_USAGE_PAGE_SQL)
       .bind(window.start, window.end, query.q, query.limit, offset),

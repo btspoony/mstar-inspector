@@ -163,16 +163,18 @@ function OfficialWorkspaceCard({
             <Button type="submit" disabled={busy || draft === null || draft === current}>
               {t(locale, "admin.workspaces.officialSave")}
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy || current === null}
-              onClick={() => void commit(null)}
-            >
-              {t(locale, "admin.workspaces.officialClear")}
-            </Button>
           </form>
         )}
+        {/* Clearing reads the stored designation, never the filtered page. */}
+        <Button
+          type="button"
+          variant="outline"
+          className="mt-4"
+          disabled={busy || current === null}
+          onClick={() => void commit(null)}
+        >
+          {t(locale, "admin.workspaces.officialClear")}
+        </Button>
       </CardContent>
     </SectionCard>
   );

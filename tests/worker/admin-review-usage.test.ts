@@ -183,6 +183,18 @@ describe("GET /_internal_admin/api/usage paging", () => {
     expect(bySlug.workspaces.map((row) => row.workspaceId)).toEqual(["ws-beta"]);
   });
 
+  test("the total counts live workspaces without the page's review joins", async () => {
+    const db = fixture();
+    const captured = capturingDb(db);
+    const body = await usageBody(captured.db, "?page=1&limit=2&q=ws-");
+    expect(body.pagination.total).toBe(3);
+    const countSql = captured.sqls.find((sql) => /^\s*SELECT COUNT\(\*\)/i.test(sql)) ?? "";
+    expect(countSql).toContain("FROM workspaces w");
+    expect(countSql).not.toMatch(/review_targets|review_bots|\breviews\b|GROUP BY/i);
+    const pageSql = captured.sqls.find((sql) => /GROUP BY/i.test(sql)) ?? "";
+    expect(pageSql).toMatch(/review_targets/i);
+  });
+
   test("q never matches a retired workspace", async () => {
     const db = fixture();
     const body = await usageBody(db, "?q=retired");
