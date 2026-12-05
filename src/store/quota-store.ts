@@ -197,22 +197,18 @@ export async function readBotMultiplier(
   workspaceId: string,
 ): Promise<number | null> {
   const row = await db
-    // shortcut: tenant-bypass — addressed by the bot's own id, and the
-    // projection is that single price column: no identity, no ownership.
-    // upgrade: collapse this read and the ownership probe below into one
-    // workspace-scoped statement.
-    .prepare(`SELECT multiplier FROM review_bots WHERE id = ? AND deleted_at IS NULL`)
-    .bind(botId)
-    .first<{ multiplier: number }>();
-  if (row === null || row === undefined) return null;
-  const own = await db
-    // shortcut: tenant-bypass — by the bot's own id, plus the caller's own
-    // workspace; the projection is one constant flag. upgrade: same collapse —
-    // one workspace-scoped statement answers both price and ownership.
-    .prepare(`SELECT 1 AS owned FROM review_bots WHERE id = ?1 AND workspace_id = ?2 AND deleted_at IS NULL`)
+    // shortcut: tenant-bypass — addressed by the bot's own id plus the caller's
+    // own workspace, and the projection is the price column and one ownership
+    // flag: no identity beyond the id the caller supplied.
+    // upgrade: none — the owner-vs-consumer rule needs both columns.
+    .prepare(
+      `SELECT multiplier AS multiplier, CASE WHEN workspace_id = ?2 THEN 1 ELSE 0 END AS owned
+         FROM review_bots WHERE id = ?1 AND deleted_at IS NULL`,
+    )
     .bind(botId, workspaceId)
-    .first<{ owned: number }>();
-  return own === null || own === undefined ? row.multiplier : 1;
+    .first<{ multiplier: number; owned: number }>();
+  if (row === null || row === undefined) return null;
+  return row.owned === 1 ? 1 : row.multiplier;
 }
 
 /**
@@ -251,12 +247,32 @@ export async function resolveWorkspaceMonthlyQuota(
     throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
   }
   const profile = quotaProfile(row);
-  if (row.matched_plan_id === null) {
-    throw new Error(
-      `quota profile ${profile.id} has no ceiling for plan '${planId}'; publish a profile that covers it`,
-    );
-  }
+  if (row.matched_plan_id === null) throw missingCeilingError(profile.id, planId);
   return { profile, monthlyRp: row.monthlyRp };
+}
+
+/** The one configuration defect a ceiling lookup can name. */
+function missingCeilingError(profileId: string, planId: string): Error {
+  return new Error(
+    `quota profile ${profileId} has no ceiling for plan '${planId}'; publish a profile that covers it`,
+  );
+}
+
+/**
+ * The month ceiling a profile publishes for `planId`; `null` means unlimited.
+ * A profile's plan set is closed and complete, so a plan it does not list is a
+ * configuration defect, never "no ceiling". The same rule as
+ * {@link resolveWorkspaceMonthlyQuota}, for a caller already holding the
+ * profile's whole plan map.
+ */
+export function planMonthlyRp(
+  profileId: string,
+  ceilings: Readonly<Record<string, number | null>>,
+  planId: string,
+): number | null {
+  const value = ceilings[planId];
+  if (value === undefined) throw missingCeilingError(profileId, planId);
+  return value;
 }
 
 /**

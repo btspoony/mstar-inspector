@@ -316,3 +316,84 @@ describe("readChain", () => {
     db.raw.close();
   });
 });
+
+/**
+ * A D1 face that counts ROUND TRIPS, not statements: one standalone execution
+ * is one trip, and a `batch()` is one trip for all of its members. The shared
+ * bot's ceiling is stated in round trips — plan, profile, overrides and per-bot
+ * usage ride in ONE batch — so a statement prepared for a batch must not be
+ * counted twice.
+ */
+function roundTripDb(db: TestD1): { d1: DashboardD1; trips: () => string[][] } {
+  const log: string[][] = [];
+  const sqlOf = new WeakMap<object, string>();
+  const innerOf = new WeakMap<object, D1StatementLike>();
+  const wrap = (statement: D1StatementLike, sql: string): D1StatementLike => {
+    const wrapped = {
+      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
+      async first<T = Record<string, unknown>>(): Promise<T | null> {
+        log.push([sql]);
+        return statement.first<T>();
+      },
+      async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+        log.push([sql]);
+        return statement.all<T>();
+      },
+      async run<T = Record<string, unknown>>() {
+        log.push([sql]);
+        return statement.run<T>();
+      },
+    } as D1StatementLike;
+    sqlOf.set(wrapped, sql);
+    innerOf.set(wrapped, statement);
+    return wrapped;
+  };
+  const d1 = {
+    prepare(query: string): DashboardD1Statement {
+      const wrapped = wrap(db.prepare(query) as unknown as D1StatementLike, query.replace(/\s+/g, " ").trim());
+      return wrapped as unknown as DashboardD1Statement;
+    },
+    async batch(statements: DashboardD1Statement[]) {
+      log.push(statements.map((statement) => sqlOf.get(statement) ?? "<unknown>"));
+      return db.batch(statements.map((statement) => innerOf.get(statement) ?? (statement as unknown as D1StatementLike)));
+    },
+  } as unknown as DashboardD1;
+  return { d1, trips: () => log };
+}
+
+describe("selectReviewBot — a shared-bot saas chain reads the workspace snapshot once", () => {
+  test("a two-bot shared chain takes at most 4 round trips and never joins an override on the chain", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    // bot-a is over its OWN ceiling, so the walk judges bot-a and then bot-b:
+    // two candidates, still one snapshot of the workspace's plan/quota reads.
+    seedBot(db, { id: "bot-a", workspaceId: "provider", scope: "shared", multiplier: 10, monthlyRp: 1 });
+    seedBot(db, { id: "bot-b", workspaceId: "provider", scope: "shared", multiplier: 10 });
+    mountChain(db, "app-1", "default", ["bot-a", "bot-b"]);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', ?, ?)`,
+      )
+      .run(TS, TS);
+
+    const { d1, trips } = roundTripDb(db);
+    expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
+      kind: "selected",
+      botId: "bot-b",
+    });
+
+    const issued = trips();
+    // CHAIN_SQL + one hoisted batch + the workspace's shared-RP statement.
+    expect(issued.length).toBeLessThanOrEqual(4);
+    expect(issued[0]).toHaveLength(1);
+    expect(issued[0]![0]).toContain("app_install_bots");
+    // The chain statement projects review_bots only: no quota table, and in
+    // particular no bot_quota_overrides join (D15's zero-read shape).
+    expect(issued[0]![0]).not.toMatch(QUOTA_TABLE);
+    // The override read happens ONCE for the whole chain, never per candidate.
+    expect(issued.flat().filter((sql) => sql.includes("bot_quota_overrides"))).toHaveLength(1);
+    db.raw.close();
+  });
+});

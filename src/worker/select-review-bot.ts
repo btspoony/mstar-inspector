@@ -1,14 +1,17 @@
 import type { BotScope } from "../dashboard/apps-store";
 import type { DashboardD1 } from "../dashboard/users";
+import { decodeWorkspacePlanRows, workspacePlanStatement, type PlanLimits } from "../dashboard/entitlement";
 import type { ReviewTargetRow } from "../dashboard/targets-store";
-import { checkEntitlement } from "../dashboard/entitlement";
 import {
+  decodeWorkspaceQuotaProfileWithPlans,
+  planMonthlyRp,
+  QUOTA_PROFILES_EMPTY_ERROR,
   quotaMonth,
-  readBotMultiplier,
-  resolveWorkspaceQuotaProfile,
+  quotaSpent,
   rpFor,
+  workspaceQuotaProfileWithPlansStatement,
+  type QuotaProfile,
 } from "../store/quota-store";
-import { sumMonthlyRp } from "../store/usage-store";
 
 /** One row of the install's chain, as the relay walks it. */
 export type ChainBot = {
@@ -17,6 +20,7 @@ export type ChainBot = {
   workspaceId: string;
   scope: BotScope;
   monthlyRp: number | null;
+  multiplier: number;
 };
 
 /** Why a delivery was refused. One value per delivery (D30). */
@@ -46,7 +50,7 @@ export type RelayInput = {
 
 const CHAIN_SQL = `
   SELECT ib.bot_id AS bot_id, ib.position AS position, r.workspace_id AS workspace_id,
-         r.scope AS scope, r.monthly_rp AS monthly_rp
+         r.scope AS scope, r.monthly_rp AS monthly_rp, r.multiplier AS multiplier
     FROM app_install_bots ib
     JOIN review_bots r ON r.id = ib.bot_id AND r.deleted_at IS NULL AND r.archived_at IS NULL
    WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2
@@ -64,35 +68,98 @@ export async function readChain(
     // upgrade: tenant-filter it once a caller reads the chain without naming its workspace.
     .prepare(CHAIN_SQL)
     .bind(appId, workspaceId)
-    .all<{ bot_id: string; position: number; workspace_id: string; scope: BotScope; monthly_rp: number | null }>();
+    .all<{
+      bot_id: string;
+      position: number;
+      workspace_id: string;
+      scope: BotScope;
+      monthly_rp: number | null;
+      multiplier: number;
+    }>();
   return res.results.map((row) => ({
     botId: row.bot_id,
     position: row.position,
     workspaceId: row.workspace_id,
     scope: row.scope,
     monthlyRp: row.monthly_rp,
+    multiplier: row.multiplier,
   }));
 }
 
-/** This workspace's ceiling for one bot: the override, else the bot's default. */
-export async function readBotCeiling(
+/** Everything a shared-bot candidate is judged against, read once per delivery. */
+type SharedBotReads = {
+  plan: PlanLimits;
+  profile: QuotaProfile;
+  monthlyRp: number | null;
+  /** Present (possibly with a NULL ceiling) only for bots that carry an override. */
+  overrides: ReadonlyMap<string, number | null>;
+  botUsage: ReadonlyMap<string, number>;
+  sharedUsed: number;
+};
+
+/**
+ * The workspace-level facts every shared-bot candidate is judged against: its
+ * plan, its pinned profile and that plan's ceiling, each chain bot's override
+ * and month usage, and the month's shared RP. ONE batch plus one statement,
+ * read lazily on the first shared candidate — the Own-bot (D15) and
+ * `self-hosted` paths return before this is ever called, so their chains stay
+ * zero-quota-read.
+ */
+async function readSharedBotReads(
   db: DashboardD1,
-  botId: string,
   workspaceId: string,
-): Promise<number | null> {
-  const override = await db
-    .prepare(`SELECT monthly_rp AS monthlyRp FROM bot_quota_overrides WHERE bot_id = ?1 AND workspace_id = ?2`)
-    .bind(botId, workspaceId)
-    .first<{ monthlyRp: number }>();
-  if (override !== null) return override.monthlyRp;
-  const row = await db
-    // shortcut: tenant-bypass — addressed by the bot's own id; the projection is
-    // one price column, no identity or ownership.
-    // upgrade: tenant-filter it once this price is read outside the consuming workspace's walk.
-    .prepare(`SELECT monthly_rp AS monthlyRp FROM review_bots WHERE id = ?1 AND deleted_at IS NULL`)
-    .bind(botId)
-    .first<{ monthlyRp: number | null }>();
-  return row?.monthlyRp ?? null;
+  month: { month: string; startIso: string; endIso: string },
+  botIds: readonly string[],
+  at: string,
+): Promise<SharedBotReads> {
+  // shortcut: D1 caps a statement at 100 bound parameters; a chain is operator
+  // configuration and stays far below it. upgrade: chunk by 100 if a chain can
+  // ever be machine-generated.
+  const overridePlaceholders = botIds.map((_, index) => `?${index + 2}`).join(", ");
+  const usagePlaceholders = botIds.map((_, index) => `?${index + 4}`).join(", ");
+  const [planRows, profileRows, overrideRows, usageRows] = await db.batch([
+    workspacePlanStatement(db, workspaceId),
+    workspaceQuotaProfileWithPlansStatement(db, workspaceId, month.month, at),
+    db
+      .prepare(
+        `SELECT bot_id AS bot_id, monthly_rp AS monthly_rp FROM bot_quota_overrides
+          WHERE workspace_id = ?1 AND bot_id IN (${overridePlaceholders})`,
+      )
+      .bind(workspaceId, ...botIds),
+    db
+      .prepare(
+        `SELECT bot_id AS bot_id, COALESCE(SUM(rp), 0) AS total FROM usage_events
+          WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3
+            AND bot_id IN (${usagePlaceholders})
+          GROUP BY bot_id`,
+      )
+      .bind(workspaceId, month.startIso, month.endIso, ...botIds),
+  ]);
+
+  const plan = decodeWorkspacePlanRows(planRows!.results, "saas");
+  const decoded = decodeWorkspaceQuotaProfileWithPlans(
+    profileRows!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
+  );
+  if (decoded === null) throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
+
+  const overrides = new Map<string, number | null>();
+  for (const row of overrideRows!.results as Array<{ bot_id: string; monthly_rp: number | null }>) {
+    overrides.set(row.bot_id, row.monthly_rp);
+  }
+  const botUsage = new Map<string, number>();
+  for (const row of usageRows!.results as Array<{ bot_id: string; total: number }>) {
+    botUsage.set(row.bot_id, Number(row.total));
+  }
+
+  return {
+    plan,
+    profile: decoded.profile,
+    monthlyRp: planMonthlyRp(decoded.profile.id, decoded.monthlyRpByPlan, plan.id),
+    overrides,
+    botUsage,
+    // The whole workspace's month, not the chain's: its own statement.
+    sharedUsed: await sharedMonthlyRp(db, workspaceId, month),
+  };
 }
 
 /**
@@ -109,12 +176,23 @@ export async function readBotCeiling(
  * month. A bot whose owner stopped sharing is SKIPPED, not refused: it stays in
  * the chain as an unavailable row (D29), and skip-on-unavailable is what makes
  * an own bot further down reachable.
+ *
+ * A chain's shared candidates are judged against ONE snapshot
+ * ({@link readSharedBotReads}): the plan, profile, ceilings and month sums do
+ * not vary by candidate, so re-reading them per bot was pure round-trip cost.
  */
 export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
   const { db, mode, target, now, level } = input;
   const chain = await readChain(db, target.app_id, target.workspace_id);
   if (chain.length === 0) return { kind: "refused", refusal: { kind: "no-review-bot" } };
 
+  const month = quotaMonth(now);
+  // Every bot a shared-bot read can be about: shared, and not the caller's own.
+  const sharedBotIds = chain
+    .filter((bot) => bot.scope === "shared" && bot.workspaceId !== target.workspace_id)
+    .map((bot) => bot.botId);
+
+  let reads: SharedBotReads | null = null;
   let planBlocked = false;
   let capabilityBlocked = false;
   let botBlocked: string | null = null;
@@ -130,42 +208,28 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
       return { kind: "selected", botId: bot.botId };
     }
 
-    const capability = await checkEntitlement({
+    reads ??= await readSharedBotReads(
       db,
-      mode,
-      workspaceId: target.workspace_id,
-      kind: "shared-bot",
-      botScope: "shared",
-    });
-    if (!capability.ok && capability.refusal.kind === "shared-bot") {
+      target.workspace_id,
+      month,
+      sharedBotIds,
+      now.toISOString(),
+    );
+
+    if (!reads.plan.sharedBotAllowed) {
       capabilityBlocked = true;
       continue;
     }
 
-    const month = quotaMonth(now);
-    const profile = await resolveWorkspaceQuotaProfile(db, target.workspace_id, month.month, now.toISOString());
-    const multiplier = await readBotMultiplier(db, bot.botId, target.workspace_id);
-    if (multiplier === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-    const cost = rpFor(level, multiplier, profile);
+    const cost = rpFor(level, bot.multiplier, reads.profile);
     if (cost === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-
-    const sharedUsed = await sharedMonthlyRp(db, target.workspace_id, month);
-    const planMonth = await checkEntitlement({
-      db,
-      mode,
-      workspaceId: target.workspace_id,
-      kind: "review-quota",
-      now,
-      usedRp: sharedUsed,
-      costRp: cost,
-    });
-    if (!planMonth.ok && planMonth.refusal.kind === "review-quota") {
+    if (quotaSpent(reads.sharedUsed, reads.monthlyRp, cost)) {
       planBlocked = true;
       continue;
     }
 
-    const ceiling = await readBotCeiling(db, bot.botId, target.workspace_id);
-    const botUsed = await sumMonthlyRp(db, target.workspace_id, month.startIso, month.endIso, bot.botId);
+    const ceiling = reads.overrides.has(bot.botId) ? reads.overrides.get(bot.botId)! : bot.monthlyRp;
+    const botUsed = reads.botUsage.get(bot.botId) ?? 0;
     if (ceiling !== null && botUsed + cost > ceiling) {
       botBlocked = botBlocked ?? bot.botId;
       continue;
@@ -194,4 +258,3 @@ async function sharedMonthlyRp(
     .first<{ total: number }>();
   return Number(row?.total ?? 0);
 }
-

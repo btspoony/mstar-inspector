@@ -258,23 +258,28 @@ function webhookInfo(event: string, detail: string, msg: string): void {
   defaultLog.info({ event, reason: event, detail }, msg);
 }
 
-async function recordInstallation(
+/** One best-effort bookkeeping write: a fault is a warn, never the response. */
+async function bestEffortBookkeeping(event: string, msg: string, work: () => Promise<unknown>): Promise<void> {
+  try {
+    await work();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    webhookWarn(event, detail, msg);
+  }
+}
+
+function recordInstallation(
   appsStore: ReturnType<typeof createReviewBotsStore>,
   appId: string,
   installationId: number,
   accountLogin: string | null,
   authoritative: boolean,
 ): Promise<void> {
-  try {
-    await appsStore.upsertInstallation({ appId, installationId, accountLogin, authoritative });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    webhookWarn(
-      "installation_upsert_failed",
-      detail,
-      "installation upsert failed — webhook response and enqueue unaffected",
-    );
-  }
+  return bestEffortBookkeeping(
+    "installation_upsert_failed",
+    "installation upsert failed — webhook response and enqueue unaffected",
+    () => appsStore.upsertInstallation({ appId, installationId, accountLogin, authoritative }),
+  );
 }
 
 async function readBodyWithinLimit(request: Request, limit: number): Promise<string | null> {
@@ -726,26 +731,32 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       );
     }
   }
-  try {
-    await appsStore.recordDelivery({
-      appId: row.id,
-      eventName,
-      outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
-      statusCode: settled.kind === "reject" ? settled.status : null,
-      repositoryFullName: webhookRepositoryFullName(classified),
-      reason:
-        settled.kind === "reject"
-          ? settled.reason
-          : refusal === null
-            ? null
-            : deliveryRefusalReason(refusal),
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    webhookWarn("delivery_record_failed", detail, "webhook delivery record failed — webhook response unaffected");
-  }
+  // The bookkeeping writes are independent and best-effort: ONE concurrent
+  // group instead of four sequential round trips. Each keeps its own warn
+  // event, so a fault is neither silent nor able to change the response.
+  const bookkeeping: Promise<void>[] = [
+    bestEffortBookkeeping(
+      "delivery_record_failed",
+      "webhook delivery record failed — webhook response unaffected",
+      () =>
+        appsStore.recordDelivery({
+          appId: row.id,
+          eventName,
+          outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
+          statusCode: settled.kind === "reject" ? settled.status : null,
+          repositoryFullName: webhookRepositoryFullName(classified),
+          reason:
+            settled.kind === "reject"
+              ? settled.reason
+              : refusal === null
+                ? null
+                : deliveryRefusalReason(refusal),
+        }),
+    ),
+  ];
 
   if (settled.kind === "reject") {
+    await Promise.all(bookkeeping);
     return c.text(settled.reason, settled.status);
   }
 
@@ -758,44 +769,55 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
         "pull_request not recorded — payload carried no owner/repo/number/state",
       );
     } else {
-      try {
-        await appsStore.upsertPullRequest({ appId: row.id, targetId: target.id, ...record });
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        webhookWarn("pull_request_record_failed", detail, "pull_request record failed — webhook response unaffected");
-      }
+      bookkeeping.push(
+        bestEffortBookkeeping(
+          "pull_request_record_failed",
+          "pull_request record failed — webhook response unaffected",
+          () => appsStore.upsertPullRequest({ appId: row.id, targetId: target.id, ...record }),
+        ),
+      );
     }
   }
 
-  try {
-    await appsStore.touchLastWebhook(row.id);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    webhookWarn("last_webhook_touch_failed", detail, "last_webhook_at touch failed — webhook response unaffected");
+  bookkeeping.push(
+    bestEffortBookkeeping(
+      "last_webhook_touch_failed",
+      "last_webhook_at touch failed — webhook response unaffected",
+      () => appsStore.touchLastWebhook(row.id),
+    ),
+  );
+
+  if (settled.kind === "job") {
+    bookkeeping.push(
+      recordInstallation(
+        appsStore,
+        row.id,
+        settled.payload.installation_id,
+        settled.installationAccount,
+        settled.accountAuthoritative,
+      ),
+    );
   }
+
+  if (settled.kind === "installation") {
+    bookkeeping.push(
+      recordInstallation(
+        appsStore,
+        row.id,
+        settled.installationId,
+        settled.accountLogin,
+        settled.accountAuthoritative,
+      ),
+    );
+  }
+
+  await Promise.all(bookkeeping);
 
   if (settled.kind === "ignore") {
     return c.text("ignored", 200);
   }
 
-  if (settled.kind === "job") {
-    await recordInstallation(
-      appsStore,
-      row.id,
-      settled.payload.installation_id,
-      settled.installationAccount,
-      settled.accountAuthoritative,
-    );
-  }
-
   if (settled.kind === "installation") {
-    await recordInstallation(
-      appsStore,
-      row.id,
-      settled.installationId,
-      settled.accountLogin,
-      settled.accountAuthoritative,
-    );
     return c.text("accepted", 200);
   }
 

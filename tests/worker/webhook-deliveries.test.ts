@@ -950,6 +950,37 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(fields.event).toBe("delivery_record_failed");
   });
 
+  test("bookkeeping: the delivery record and the last_webhook touch are ONE concurrent group", async () => {
+    const db = createMigratedD1();
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue } = makeQueue();
+    const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
+    const body = JSON.stringify(PR_PAYLOAD);
+
+    const originalPrepare = db.prepare.bind(db);
+    let touchPrepared = false;
+    let overlapped = false;
+    db.prepare = ((query: string) => {
+      const statement = originalPrepare(query);
+      if (query.includes("INSERT INTO webhook_deliveries")) {
+        const originalRun = statement.run.bind(statement);
+        statement.run = (async () => {
+          // Yield once: a SEQUENTIAL write would not have reached the touch yet.
+          await Promise.resolve();
+          overlapped = touchPrepared;
+          return originalRun();
+        }) as typeof statement.run;
+      }
+      if (query.includes("SET last_webhook_at")) touchPrepared = true;
+      return statement;
+    }) as typeof db.prepare;
+
+    const res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env);
+
+    expect(res.status).toBe(200);
+    expect(overlapped).toBe(true);
+  });
+
   test("best-effort: a store failure on a REJECTED record still returns the classifier's status (401), never a 500", async () => {
     const db = createMigratedD1(false);
     await seedApp(db, { slug: "app-x", secret: "secret-x" });
