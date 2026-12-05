@@ -1,6 +1,6 @@
 import { RECONCILE_LIMITS } from "../contracts/reconcile-settings";
 import { Hono } from "hono";
-import { isPlatformOperator, workspaceBoot } from "../dashboard/index";
+import { invalidateInstallationReposCacheFor, isPlatformOperator, workspaceBoot } from "../dashboard/index";
 import {
   listBotScopes,
   readBotOwnerWorkspace,
@@ -743,6 +743,10 @@ function assignScopeSwitch(kind: "app" | "bot") {
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "unsharing requires confirm: true" }, 400);
     }
+    // The same base-binding generation the dashboard switch advances: the
+    // operator mount opens its own primary session, and a session-keyed
+    // invalidation would miss the entry the picker serves.
+    if (kind === "app") invalidateInstallationReposCacheFor(c.env.DB ?? null, botId);
     return c.json({ botId, scope: outcome.scope, sharedAt: outcome.sharedAt });
   };
 }

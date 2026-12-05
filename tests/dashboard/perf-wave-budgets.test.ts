@@ -603,6 +603,24 @@ async function authedPost(path: string, login = OWNER): Promise<Request> {
   });
 }
 
+/** The operator console's App share switch, as the admin route serves it. */
+async function operatorScope(
+  db: TestD1,
+  appId: string,
+  scope: "owned" | "shared",
+  confirm = false,
+): Promise<Response> {
+  const session = await createSessionValue(OWNER, null, SESSION_SECRET);
+  return worker.fetch(
+    new Request(`https://worker.local/_internal_admin/api/bots/${appId}/scope`, {
+      method: "PATCH",
+      headers: { Cookie: `${SESSION_COOKIE}=${session}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ scope, confirm }),
+    }),
+    { ...envFor(db), PLATFORM_OPERATORS: OWNER } as Env,
+  );
+}
+
 describe("installation repository cache ownership", () => {
   const PICKER = "/dashboard/acme/api/apps/9101/installation-repositories";
 
@@ -683,6 +701,36 @@ describe("installation repository cache ownership", () => {
     expect(github.listings()).toBe(1);
 
     // The pre-invalidation walk is not a cache entry: this read must walk.
+    expect((await readPicker(db)).repositories).toHaveLength(1);
+    expect(github.listings()).toBe(2);
+  });
+
+  test("an operator App scope change advances the base-binding generation, so a held walk cannot republish", async () => {
+    const { db: baseDb, appId } = await warmWorld();
+    baseDb.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'ws-acme', ?, 'fixture')`,
+      )
+      .run("2026-10-01T00:00:00.000Z");
+    const { db } = withSessionSpy(baseDb);
+    const hold = Promise.withResolvers<void>();
+    const listingReached = Promise.withResolvers<void>();
+    const github = stubInstallationWalk({ hold: hold.promise, holdAfter: listingReached.resolve });
+
+    // The held walk is the App's `owned`-scope answer.
+    const pending = worker.fetch(await authedGet(PICKER), envFor(db));
+    await listingReached.promise;
+    expect((await operatorScope(db, appId, "shared")).status).toBe(200);
+    hold.resolve();
+    expect((await pending).status).toBe(200);
+    expect(github.listings()).toBe(1);
+
+    // Sharing seeded the official default; release it so the switch may unshare.
+    baseDb.raw.prepare("UPDATE workspaces SET default_app_id = NULL WHERE id = 'ws-acme'").run();
+    expect((await operatorScope(db, appId, "owned", true)).status).toBe(200);
+
+    // Back on the held walk's own scope: its answer must not be republished.
     expect((await readPicker(db)).repositories).toHaveLength(1);
     expect(github.listings()).toBe(2);
   });

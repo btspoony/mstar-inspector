@@ -258,14 +258,25 @@ export type SessionSpyD1 = TestD1 & {
   };
 };
 
+/** Options for {@link withSessionSpy}, which needs no seam by default. */
+export type SessionSpyOptions = {
+  /**
+   * Answer one query from the session instead of the database — a replica that
+   * has not caught up with the primary binding the route also reads.
+   */
+  sessionPrepare?: (query: string) => D1StatementLike | null;
+};
+
 /** Wrap `db` with a `withSession` that records each constraint it is opened with. */
 export function withSessionSpy(
   db: TestD1,
   bookmark: string | null = "bm-session-1",
+  options: SessionSpyOptions = {},
 ): { db: SessionSpyD1; constraints: string[] } {
   const constraints: string[] = [];
   const session = {
-    prepare: (query: string): D1StatementLike => db.prepare(query),
+    prepare: (query: string): D1StatementLike =>
+      options.sessionPrepare?.(query) ?? db.prepare(query),
     batch: (statements: D1StatementLike[]): Promise<D1BatchResult[]> => db.batch(statements),
     getBookmark: (): string | null => bookmark,
   };
@@ -280,6 +291,26 @@ export function withSessionSpy(
     },
   };
   return { db: handle, constraints };
+}
+
+/**
+ * The runtime-settings answer of a replica that has not yet seen the operator
+ * close the window: no maintenance rows, so the window reads as off.
+ */
+export function staleMaintenanceStatement(): D1StatementLike {
+  const statement: D1StatementLike = {
+    bind: () => statement,
+    async first<T>() {
+      return null as T | null;
+    },
+    async all<T>() {
+      return { results: [] as T[] };
+    },
+    async run<T>() {
+      return { results: [] as T[], meta: { changes: 0, last_row_id: 0 } };
+    },
+  };
+  return statement;
 }
 
 /**

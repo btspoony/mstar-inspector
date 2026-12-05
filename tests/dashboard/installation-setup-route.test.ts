@@ -20,9 +20,15 @@ import {
   verifyStateValue,
   verifyValue,
 } from "../../src/dashboard/session";
-import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
+import { MAINTENANCE_MODE_SQL, setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { t } from "../../src/i18n";
-import { createMigratedTestD1, seedWorkspaceMember, withSessionSpy, type TestD1 } from "../store/helpers";
+import {
+  createMigratedTestD1,
+  seedWorkspaceMember,
+  staleMaintenanceStatement,
+  withSessionSpy,
+  type TestD1,
+} from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { adminRepoProbe } from "../../src/dashboard/index";
 import { probeRepoAdmin } from "../../src/dashboard/github-app-metadata";
@@ -1071,6 +1077,43 @@ describe("the setup step-up completes the claim", () => {
     );
     expect(refused.status).toBe(400);
     expect(refused.headers.getSetCookie().some((value) => value.startsWith("X-D1-Bookmark="))).toBe(false);
+  });
+
+  test("a late maintenance close refuses the bind when only the raw primary sees it", async () => {
+    const base = await world({ scope: "shared", second: true });
+    const form = await formOf(base, "alice", SECOND);
+    const started = await confirm(base, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    stubInstallationAccount("reports");
+    await setMaintenanceMode(
+      base,
+      { enabled: true, reason: "window", actor: "ops" },
+      new Date().toISOString(),
+    );
+    const before = written(base);
+    // The replica behind the write session still reports the window open, so
+    // only a read of the raw primary binding can refuse this bind.
+    const { db, constraints } = withSessionSpy(base, "bm-bind-8", {
+      sessionPrepare: (query) => (query === MAINTENANCE_MODE_SQL ? staleMaintenanceStatement() : null),
+    });
+    const callback = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`,
+        {
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+          },
+        },
+      ),
+      makeEnv(db),
+    );
+    expect(callback.status).toBe(503);
+    // The primary session is still the write session's identity...
+    expect(constraints).toEqual(["first-primary"]);
+    // ...but nothing was written and no bookmark was advanced.
+    expect(written(base)).toBe(before);
+    expect(callback.headers.getSetCookie().some((value) => value.startsWith("X-D1-Bookmark="))).toBe(false);
   });
 
   test("a repeat setup visit after the claim answers the fully-claimed notice, no new write", async () => {

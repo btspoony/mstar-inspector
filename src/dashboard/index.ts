@@ -7554,7 +7554,10 @@ async function completeInstallationBind(
       }),
     );
   }
-  const maintenance = await getMaintenanceMode(db);
+  // The window is a LIVE gate: read it on the raw primary binding. The write
+  // session above pins only its first statement, so a later read may still hit
+  // a replica that has not seen the operator's close.
+  const maintenance = await getMaintenanceMode(rawDb);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
   const actorUserId = await manager();
   if (actorUserId === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
@@ -7734,8 +7737,10 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
     );
   }
 
-  // 12. The window is checked right before the write, as the bind does.
-  const maintenance = await getMaintenanceMode(db);
+  // 12. The window is checked right before the write, as the bind does — on
+  // the raw primary binding, because the write session pins only its first
+  // statement and a later read may hit a replica that has not seen the close.
+  const maintenance = await getMaintenanceMode(rawDb);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
 
   // 13. One batch: the claims, the install state and the owner's chain (each
@@ -8059,11 +8064,10 @@ const installationReposCache = new WeakMap<object, InstallationReposCacheBucket>
 
 /**
  * The cache host is the STABLE base binding, never a request's session handle:
- * a `first-primary` session keys its own WeakMap entry, so an invalidation
- * through it would miss the entry the next picker read serves.
+ * a `first-primary` session keys its own WeakMap entry, and an entry written
+ * under one is invisible to the other.
  */
-function installationReposCacheHost(c: DashboardContext): object | null {
-  const base = dashboardD1(c.env);
+function cacheHostOf(base: object | null): object | null {
   if (base === null) return null;
   if ("raw" in base) {
     const raw = base.raw;
@@ -8081,8 +8085,13 @@ function installationReposCacheBucket(host: object): InstallationReposCacheBucke
   return bucket;
 }
 
-function invalidateInstallationReposCache(c: DashboardContext, appId: string): void {
-  const host = installationReposCacheHost(c);
+/**
+ * Advance the base-binding generation and drop this App's entries. Exported
+ * for the operator console: its App scope switch writes the same column from a
+ * different mount, so it must reach this same generation.
+ */
+export function invalidateInstallationReposCacheFor(base: object | null, appId: string): void {
+  const host = cacheHostOf(base);
   if (host === null) return;
   const bucket = installationReposCacheBucket(host);
   bucket.version += 1;
@@ -8090,6 +8099,10 @@ function invalidateInstallationReposCache(c: DashboardContext, appId: string): v
   for (const key of bucket.entries.keys()) {
     if (key.includes(suffix)) bucket.entries.delete(key);
   }
+}
+
+function invalidateInstallationReposCache(c: DashboardContext, appId: string): void {
+  invalidateInstallationReposCacheFor(dashboardD1(c.env), appId);
 }
 
 async function mapBounded<T, R>(
@@ -8237,7 +8250,7 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     app,
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
-    { refresh, cacheHost: installationReposCacheHost(c) },
+    { refresh, cacheHost: cacheHostOf(dashboardD1(c.env)) },
   );
   if (walked === null || (walked.installations.length > 0 && walked.failures === walked.installations.length)) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
@@ -8319,7 +8332,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     app,
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
-    { refresh: true, cacheHost: installationReposCacheHost(c) },
+    { refresh: true, cacheHost: cacheHostOf(dashboardD1(c.env)) },
   );
   if (walked === null || walked.failures > 0) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);

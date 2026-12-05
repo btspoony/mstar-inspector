@@ -23,9 +23,16 @@ import worker from "../../src/worker/index";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue, signValue, verifyValue } from "../../src/dashboard/session";
 import { mintAppUserState } from "../../src/dashboard/index";
-import { createMigratedTestD1, seedWorkspaceMember, withSessionSpy, type TestD1 } from "../store/helpers";
+import {
+  createMigratedTestD1,
+  seedWorkspaceMember,
+  staleMaintenanceStatement,
+  withSessionSpy,
+  type TestD1,
+} from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
+import { MAINTENANCE_MODE_SQL, setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { t } from "../../src/i18n";
 import type { Env } from "../../src/worker/env";
 
@@ -553,6 +560,33 @@ describe("AC-1: a repository admin who is no org owner claims through the setup 
 });
 
 describe("read-your-writes bookmark propagation", () => {
+  test("a late maintenance close refuses the claim when only the raw primary sees it", async () => {
+    const db = await world();
+    stubGithub();
+    const flow = await startFlow(db, "alice", { workspaceId: WS_A });
+    await setMaintenanceMode(
+      db,
+      { enabled: true, reason: "window", actor: "ops" },
+      new Date().toISOString(),
+    );
+    const before = claimSurfaces(db, WS_A);
+    // The replica behind the write session still reports the window open, so
+    // only a read of the raw primary binding can refuse this claim.
+    const { db: spyDb } = withSessionSpy(db, "bm-claim-4", {
+      sessionPrepare: (query) => (query === MAINTENANCE_MODE_SQL ? staleMaintenanceStatement() : null),
+    });
+    gh.answers.set("code-maint", { login: "alice", repos: [repo(11)] });
+    const res = await request(
+      spyDb,
+      `/dashboard/oauth/app-callback?code=code-maint&state=${encodeURIComponent(flow.state)}`,
+      { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
+    );
+    expect(res.status).toBe(503);
+    expect(claimSurfaces(db, WS_A)).toBe(before);
+    expect(claimRows(db)).toEqual([]);
+    expect(res.headers.getSetCookie().some((value) => value.startsWith("X-D1-Bookmark="))).toBe(false);
+  });
+
   test("a successful claim opens a primary session and advances X-D1-Bookmark", async () => {
     const base = await world();
     stubGithub();
