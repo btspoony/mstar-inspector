@@ -17,7 +17,8 @@ import type { D1Like } from "../../src/store/types";
 
 const NOW = Date.UTC(2026, 11, 5, 12, 0, 0);
 const DAY_MS = 24 * 60 * 60 * 1000;
-const ORDINARY_CAP = ATTEMPT_MAX_EVENTS - 2;
+/** Three marker slots (events, chunks, backfill) are reserved inside the 512-row cap. */
+const ORDINARY_CAP = ATTEMPT_MAX_EVENTS - 3;
 const ATTEMPT = "attempt-a";
 const OTHER = "attempt-b";
 const DELIVERY = "delivery-a";
@@ -46,7 +47,7 @@ function stepEvent(
   };
 }
 
-function chunkEvent(attemptId: string, tsMs: number, content = "chunk"): AttemptEventInput {
+function chunkEvent(attemptId: string | null, tsMs: number, content = "chunk"): AttemptEventInput {
   return {
     source: "sandbox",
     event: "sandbox_output",
@@ -64,14 +65,27 @@ function rowsOf(
   return db.raw.prepare(sql).all(...args) as Array<Record<string, unknown>>;
 }
 
-function markersOf(db: TestD1, attemptId: string): Array<{ limit: number; events: number }> {
+function markersOf(
+  db: TestD1,
+  attemptId: string,
+): Array<{ cut: string; limit: number; events: number }> {
   return rowsOf(
     db,
     `SELECT data_json FROM review_attempt_events
       WHERE attempt_id = ? AND event = 'log_budget_exhausted'
-      ORDER BY json_extract(data_json, '$.limit')`,
+      ORDER BY json_extract(data_json, '$.cut')`,
     attemptId,
-  ).map((row) => JSON.parse(row.data_json as string) as { limit: number; events: number });
+  ).map((row) => JSON.parse(row.data_json as string) as { cut: string; limit: number; events: number });
+}
+
+function seedOrdinaryRows(db: TestD1, attemptId: string, count: number): void {
+  const insert = db.raw.prepare(
+    `INSERT INTO review_attempt_events (attempt_id, ts_ms, source, event, data_json)
+     VALUES (?, ?, 'workflow', 'workflow_step_started', '{"step":"review"}')`,
+  );
+  db.raw.run("BEGIN");
+  for (let index = 0; index < count; index += 1) insert.run(attemptId, NOW + index);
+  db.raw.run("COMMIT");
 }
 
 /** D1 has one writer; this wrapper serializes batches so overlapping callers behave as in production. */
@@ -154,7 +168,9 @@ describe("appendAttemptEvents budgets", () => {
     expect(rows).toHaveLength(ORDINARY_CAP + 1);
     expect(rows.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
     expect(rows.filter((row) => row.event === "workflow_step_started")).toHaveLength(ORDINARY_CAP);
-    expect(markersOf(db, ATTEMPT)).toEqual([{ limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP }]);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
     const read = await readAttemptEvents(db, ATTEMPT);
     expect(read).toHaveLength(ORDINARY_CAP + 1);
     expect(read.at(-1)?.event).toBe("log_budget_exhausted");
@@ -178,38 +194,130 @@ describe("appendAttemptEvents budgets", () => {
     expect(chunks).toHaveLength(ATTEMPT_MAX_CHUNKS);
     expect(chunks.map((row) => row.content)).not.toContain("chunk-9");
     expect(markersOf(db, ATTEMPT)).toEqual([
-      { limit: ATTEMPT_MAX_CHUNKS, events: ATTEMPT_MAX_CHUNKS },
+      { cut: "chunks", limit: ATTEMPT_MAX_CHUNKS, events: ATTEMPT_MAX_CHUNKS },
     ]);
   });
 
-  test("tracks the event cut and the chunk cut independently within the 512-row cap", async () => {
+  test("tracks the event cut and the chunk cut independently, each at its own timestamp", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
     const chunks = Array.from({ length: ATTEMPT_MAX_CHUNKS }, (_, index) =>
       chunkEvent(ATTEMPT, NOW + index, `chunk-${index}`),
     );
     expect(await appendAttemptEvents(db, chunks)).toBe(ATTEMPT_MAX_CHUNKS);
-
-    // 501 ordinary events leave one ordinary slot and BOTH marker slots free.
-    const events = Array.from({ length: 501 }, (_, index) =>
-      stepEvent(ATTEMPT, NOW + 100 + index, { data: { step: "review", step_attempt: index } }),
+    const events = Array.from({ length: ORDINARY_CAP - ATTEMPT_MAX_CHUNKS - 1 }, (_, index) =>
+      stepEvent(ATTEMPT, NOW + 100 + index),
     );
-    expect(await appendAttemptEvents(db, events)).toBe(501);
+    expect(await appendAttemptEvents(db, events)).toBe(ORDINARY_CAP - ATTEMPT_MAX_CHUNKS - 1);
 
-    // The chunk cut writes its own marker without spending the ordinary budget.
+    // The chunk cut writes only its marker: ordinary capacity is untouched.
     expect(await appendAttemptEvents(db, [chunkEvent(ATTEMPT, NOW + 1_000)])).toBe(1);
     expect(await appendAttemptEvents(db, [stepEvent(ATTEMPT, NOW + 1_001)])).toBe(1);
-
-    // The event cut still gets its marker: the chunk marker cannot mask it.
+    // The later event cut still gets its own marker and timestamp.
     expect(await appendAttemptEvents(db, [stepEvent(ATTEMPT, NOW + 1_002)])).toBe(1);
+
     expect(markersOf(db, ATTEMPT)).toEqual([
-      { limit: ATTEMPT_MAX_CHUNKS, events: ATTEMPT_MAX_CHUNKS },
-      { limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+      { cut: "chunks", limit: ATTEMPT_MAX_CHUNKS, events: ATTEMPT_MAX_CHUNKS },
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
     ]);
-    const rows = rowsOf(db, "SELECT id FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT);
-    expect(rows).toHaveLength(ATTEMPT_MAX_EVENTS);
+    const chunkMarker = rowsOf(
+      db,
+      `SELECT ts_ms FROM review_attempt_events
+        WHERE attempt_id = ? AND json_extract(data_json, '$.cut') = 'chunks'`,
+      ATTEMPT,
+    );
+    const eventMarker = rowsOf(
+      db,
+      `SELECT ts_ms FROM review_attempt_events
+        WHERE attempt_id = ? AND json_extract(data_json, '$.cut') = 'events'`,
+      ATTEMPT,
+    );
+    expect(chunkMarker[0]?.ts_ms).toBe(NOW + 1_000);
+    expect(eventMarker[0]?.ts_ms).toBe(NOW + 1_002);
+    expect(rowsOf(db, "SELECT id FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT)).toHaveLength(
+      ATTEMPT_MAX_EVENTS - 1,
+    );
   });
 
+  test("budgets delivery-key-only rows against the owning attempt after admission", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const fill = Array.from({ length: ATTEMPT_MAX_EVENTS + 1 }, (_, index) => stepEvent(ATTEMPT, NOW + index));
+    await appendAttemptEvents(db, fill);
+    expect(await readAttemptEvents(db, ATTEMPT)).toHaveLength(ORDINARY_CAP + 1);
+
+    const later = await appendAttemptEvents(db, [
+      stepEvent(null, NOW + 2_000, { delivery_key: DELIVERY }),
+      stepEvent(null, NOW + 2_001, { delivery_key: DELIVERY }),
+    ]);
+    expect(later).toBe(0);
+    const rows = rowsOf(
+      db,
+      `SELECT id FROM review_attempt_events
+        WHERE attempt_id = ? OR (attempt_id IS NULL AND delivery_key = ?)`,
+      ATTEMPT,
+      DELIVERY,
+    );
+    expect(rows).toHaveLength(ORDINARY_CAP + 1);
+    expect(rows.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+    expect((await readAttemptEvents(db, ATTEMPT)).some((event) => event.event === "log_budget_exhausted")).toBe(
+      true,
+    );
+  });
+
+  test("attributes markers to their own attempt in a mixed batch", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    seedHandoff(db, OTHER, "delivery-b");
+    seedOrdinaryRows(db, ATTEMPT, ORDINARY_CAP);
+    seedOrdinaryRows(db, OTHER, ORDINARY_CAP);
+
+    expect(
+      await appendAttemptEvents(db, [
+        stepEvent(ATTEMPT, NOW + 5_000),
+        stepEvent(OTHER, NOW + 6_000),
+      ]),
+    ).toBe(2);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
+    expect(markersOf(db, OTHER)).toEqual([
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
+    const markerTs = (attemptId: string) =>
+      rowsOf(
+        db,
+        `SELECT ts_ms FROM review_attempt_events
+          WHERE attempt_id = ? AND event = 'log_budget_exhausted'`,
+        attemptId,
+      )[0]?.ts_ms;
+    expect(markerTs(ATTEMPT)).toBe(NOW + 5_000);
+    expect(markerTs(OTHER)).toBe(NOW + 6_000);
+  });
+
+  test("two overlapping writers cannot spend the same remaining capacity", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const writer = singleWriter(db);
+    expect(await appendAttemptEvents(writer, Array.from({ length: ORDINARY_CAP - 2 }, (_, index) =>
+      stepEvent(ATTEMPT, NOW + index),
+    ))).toBe(ORDINARY_CAP - 2);
+
+    const [first, second] = await Promise.all([
+      appendAttemptEvents(writer, [stepEvent(ATTEMPT, NOW + 1_000), stepEvent(ATTEMPT, NOW + 1_001)]),
+      appendAttemptEvents(writer, [stepEvent(ATTEMPT, NOW + 1_002), stepEvent(ATTEMPT, NOW + 1_003)]),
+    ]);
+    expect(first + second).toBe(3);
+    const rows = rowsOf(db, "SELECT event FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT);
+    expect(rows.filter((row) => row.event !== "log_budget_exhausted")).toHaveLength(ORDINARY_CAP);
+    expect(rows).toHaveLength(ORDINARY_CAP + 1);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
+  });
+});
+
+describe("backfill", () => {
   test("backfillDeliveryKey sets attempt_id on the stored events of the delivery key", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
@@ -234,7 +342,7 @@ describe("appendAttemptEvents budgets", () => {
     expect(await readAttemptEvents(db, ATTEMPT)).toHaveLength(2);
   });
 
-  test("backfill binds only the remaining capacity and permanently drops the excess", async () => {
+  test("backfill binds only the remaining capacity, states the cut durably, and drops the excess", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
     const insert = db.raw.prepare(
@@ -263,9 +371,9 @@ describe("appendAttemptEvents budgets", () => {
         ],
         { backfillDeliveryKey: true },
       );
-      expect(written).toBe(1);
+      expect(written).toBe(2);
       const bound = rowsOf(db, "SELECT event FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT);
-      expect(bound).toHaveLength(ORDINARY_CAP);
+      expect(bound.filter((row) => row.event !== "log_budget_exhausted")).toHaveLength(ORDINARY_CAP);
       expect(bound.filter((row) => row.event === "sandbox_output")).toHaveLength(ATTEMPT_MAX_CHUNKS);
       expect(
         rowsOf(
@@ -274,6 +382,10 @@ describe("appendAttemptEvents budgets", () => {
           DELIVERY,
         ),
       ).toHaveLength(0);
+      expect(markersOf(db, ATTEMPT)).toEqual([
+        { cut: "backfill", limit: ATTEMPT_MAX_EVENTS, events: 600 - (ORDINARY_CAP - 1) },
+      ]);
+      expect(bound.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
       const dropped = warn.mock.calls
         .map((call) => call[0] as { event?: string; dropped?: number })
         .find((payload) => payload?.event === "attempt_log_backfill_dropped");
@@ -283,42 +395,144 @@ describe("appendAttemptEvents budgets", () => {
     }
   });
 
-  test("two overlapping writers cannot spend the same remaining capacity", async () => {
+  test("never binds a ninth chunk when the attempt already holds eight", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
-    const writer = singleWriter(db);
-    const seed = Array.from({ length: ORDINARY_CAP - 2 }, (_, index) =>
-      stepEvent(ATTEMPT, NOW + index),
+    const chunks = Array.from({ length: ATTEMPT_MAX_CHUNKS }, (_, index) =>
+      chunkEvent(ATTEMPT, NOW + index, `chunk-${index}`),
     );
-    expect(await appendAttemptEvents(writer, seed)).toBe(ORDINARY_CAP - 2);
+    await appendAttemptEvents(db, chunks);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_events (attempt_id, ts_ms, source, event, delivery_key, data_json, content)
+         VALUES (NULL, ?, 'sandbox', 'sandbox_output', ?, '{}', 'late-chunk')`,
+      )
+      .run(NOW + 100, DELIVERY);
 
-    const [first, second] = await Promise.all([
-      appendAttemptEvents(writer, [stepEvent(ATTEMPT, NOW + 1_000), stepEvent(ATTEMPT, NOW + 1_001)]),
-      appendAttemptEvents(writer, [stepEvent(ATTEMPT, NOW + 1_002), stepEvent(ATTEMPT, NOW + 1_003)]),
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await appendAttemptEvents(
+        db,
+        [
+          {
+            source: "consumer",
+            event: "consumer_handoff_created",
+            attempt_id: ATTEMPT,
+            delivery_key: DELIVERY,
+            data: { deadline_ms: null, created_ms: NOW, enqueued_ms: null },
+            ts_ms: NOW + 101,
+          },
+        ],
+        { backfillDeliveryKey: true },
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    const boundChunks = rowsOf(
+      db,
+      "SELECT content FROM review_attempt_events WHERE attempt_id = ? AND event = 'sandbox_output'",
+      ATTEMPT,
+    );
+    expect(boundChunks).toHaveLength(ATTEMPT_MAX_CHUNKS);
+    expect(boundChunks.map((row) => row.content)).not.toContain("late-chunk");
+    expect(markersOf(db, ATTEMPT)).toContainEqual({
+      cut: "backfill",
+      limit: ATTEMPT_MAX_EVENTS,
+      events: 1,
+    });
+  });
+
+  test("a backfill cut stays durable beside an existing event cut", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    await appendAttemptEvents(
+      db,
+      Array.from({ length: ATTEMPT_MAX_EVENTS + 1 }, (_, index) => stepEvent(ATTEMPT, NOW + index)),
+    );
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events (attempt_id, ts_ms, source, event, delivery_key, data_json)
+       VALUES (NULL, ?, 'workflow', 'workflow_step_started', ?, '{"step":"review"}')`,
+    );
+    db.raw.run("BEGIN");
+    for (let index = 0; index < 5; index += 1) insert.run(NOW - 100 + index, DELIVERY);
+    db.raw.run("COMMIT");
+
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await appendAttemptEvents(
+        db,
+        [
+          {
+            source: "consumer",
+            event: "consumer_handoff_created",
+            attempt_id: ATTEMPT,
+            delivery_key: DELIVERY,
+            data: { deadline_ms: null, created_ms: NOW, enqueued_ms: null },
+            ts_ms: NOW + 10_000,
+          },
+        ],
+        { backfillDeliveryKey: true },
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "backfill", limit: ATTEMPT_MAX_EVENTS, events: 5 },
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
     ]);
-    expect(first + second).toBe(3);
-    const rows = rowsOf(db, "SELECT event FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT);
-    expect(rows.filter((row) => row.event !== "log_budget_exhausted")).toHaveLength(ORDINARY_CAP);
-    expect(rows).toHaveLength(ORDINARY_CAP + 1);
-    expect(markersOf(db, ATTEMPT)).toEqual([{ limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP }]);
+    const rows = rowsOf(db, "SELECT id FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT);
+    expect(rows).toHaveLength(ORDINARY_CAP + 2);
+    expect(rows.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
   });
 });
 
 describe("appendAttemptEvents failure and latency", () => {
-  test("a throwing batch returns 0, does not throw, and warns once", async () => {
+  test("a thrown batch persists a side_store_fault row and does not warn", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    let calls = 0;
+    const failingOnce: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: (statements) => {
+        calls += 1;
+        if (calls === 1) throw new Error("D1 is down");
+        return db.batch(statements);
+      },
+    };
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await appendAttemptEvents(failingOnce, [stepEvent(ATTEMPT, NOW)])).toBe(0);
+      expect(warn).toHaveBeenCalledTimes(0);
+    } finally {
+      warn.mockRestore();
+    }
+    const faults = rowsOf(
+      db,
+      "SELECT data_json, attempt_id FROM review_attempt_events WHERE event = 'side_store_fault'",
+    );
+    expect(faults).toHaveLength(1);
+    expect(faults[0]?.attempt_id).toBe(ATTEMPT);
+    const data = JSON.parse(faults[0]!.data_json as string) as Record<string, unknown>;
+    expect(data.store).toBe("attempt_log");
+    expect(data.op).toBe("write");
+    expect(typeof data.detail).toBe("string");
+  });
+
+  test("warns when the fault row cannot be persisted either", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const failing: D1Like = {
+      const alwaysFails: D1Like = {
         prepare: (query) => db.prepare(query),
         batch: async () => {
           throw new Error("D1 is down");
         },
       };
-      expect(await appendAttemptEvents(failing, [stepEvent(ATTEMPT, NOW)])).toBe(0);
+      expect(await appendAttemptEvents(alwaysFails, [stepEvent(ATTEMPT, NOW)])).toBe(0);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0]?.[0]).toMatchObject({ event: "attempt_log_persist_failed" });
+      expect(rowsOf(db, "SELECT id FROM review_attempt_events")).toHaveLength(0);
     } finally {
       warn.mockRestore();
     }
@@ -344,34 +558,30 @@ describe("appendAttemptEvents failure and latency", () => {
     }
   });
 
-  test("the deadline covers the cut-marker phase too", async () => {
+  test("preparation that spends the budget starts no persistence", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
-    const insert = db.raw.prepare(
-      `INSERT INTO review_attempt_events (attempt_id, ts_ms, source, event, data_json)
-       VALUES (?, ?, 'workflow', 'workflow_step_started', '{"step":"review"}')`,
-    );
-    db.raw.run("BEGIN");
-    for (let index = 0; index < ORDINARY_CAP; index += 1) insert.run(ATTEMPT, NOW + index);
-    db.raw.run("COMMIT");
-
-    let calls = 0;
-    const stalledMarkerPhase: D1Like = {
-      prepare: (query) => db.prepare(query),
+    let batchCalls = 0;
+    const slowPrepare: D1Like = {
+      prepare: (query) => {
+        const until = Date.now() + 550;
+        while (Date.now() < until) {
+          // simulate synchronous envelope/statement preparation
+        }
+        return db.prepare(query);
+      },
       batch: (statements) => {
-        calls += 1;
-        return calls === 1 ? db.batch(statements) : new Promise(() => {});
+        batchCalls += 1;
+        return db.batch(statements);
       },
     };
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const started = Date.now();
-      expect(await appendAttemptEvents(stalledMarkerPhase, [stepEvent(ATTEMPT, NOW + 1_000)])).toBe(0);
-      const elapsed = Date.now() - started;
-      expect(elapsed).toBeGreaterThanOrEqual(EVENT_WRITE_WAIT_MS - 20);
-      expect(elapsed).toBeLessThan(5_000);
-      expect(calls).toBe(2);
+      expect(await appendAttemptEvents(slowPrepare, [stepEvent(ATTEMPT, NOW)])).toBe(0);
+      expect(batchCalls).toBe(0);
       expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toMatchObject({ event: "attempt_log_persist_failed" });
+      expect(rowsOf(db, "SELECT id FROM review_attempt_events")).toHaveLength(0);
     } finally {
       warn.mockRestore();
     }

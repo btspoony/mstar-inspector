@@ -179,7 +179,10 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     probe: ["comment_claim_replay", "live_head_unreadable", "live_head_chosen"],
   },
   consumer_delivery_thrown: { handler: ["process_message", "maintenance"] },
-  consumer_succession_probed: { probe_due: ["guard_expired", "hard_stop"] },
+  consumer_succession_probed: {
+    probe_due: ["guard_expired", "hard_stop"],
+    evidence: ["no-container", "revoked", "running", "unavailable"],
+  },
   consumer_workflow_create: { outcome: ["created", "ambiguous", "failed"] },
   consumer_guard_retry: { reason: ["guard_held", "maintenance"] },
   consumer_settings_degraded: {
@@ -323,6 +326,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
       "publication_proof",
       "completion_kv",
       "line_comment_ids",
+      "attempt_log",
     ],
   },
   check_update_finished: {
@@ -348,6 +352,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     ],
   },
   reconcile_settlement_replayed: { lane: ["incomplete", "unpublished"] },
+  log_budget_exhausted: { cut: ["events", "chunks", "backfill"] },
   reconcile_publication_finished: {
     lane: ["publication", "line"],
     outcome: [

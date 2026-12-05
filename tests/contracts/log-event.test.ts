@@ -199,6 +199,35 @@ describe("attempt event envelope", () => {
         NOW,
       ),
     ).toBeNull();
+
+    const succession: AttemptEventInput = { source: "consumer", event: "consumer_succession_probed" };
+    for (const evidence of ["no-container", "revoked", "running", "unavailable"]) {
+      expect(
+        built({ ...succession, data: { prior_attempt_id: "a", evidence, probe_due: "hard_stop" } }).data
+          .evidence,
+      ).toBe(evidence);
+    }
+    expect(
+      buildAttemptEvent({ ...succession, data: { prior_attempt_id: "a", evidence: "invented" } }, NOW),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent(
+        { source: "consumer", event: "side_store_fault", data: { store: "attempt_log", op: "write" } },
+        NOW,
+      ),
+    ).not.toBeNull();
+    expect(
+      buildAttemptEvent(
+        { source: "log", event: "log_budget_exhausted", data: { cut: "backfill", limit: 512, events: 1 } },
+        NOW,
+      ),
+    ).not.toBeNull();
+    expect(
+      buildAttemptEvent(
+        { source: "log", event: "log_budget_exhausted", data: { cut: "invented", limit: 512, events: 1 } },
+        NOW,
+      ),
+    ).toBeNull();
   });
 });
 
