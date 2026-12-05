@@ -32,7 +32,7 @@ import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
-import { RepositoryCombobox, REPOSITORY_LIST_CAP } from "../components/repository-combobox";
+import { RepositoryCombobox } from "../components/repository-combobox";
 import { fetchJson, ApiError, postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
