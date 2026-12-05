@@ -572,4 +572,39 @@ describe("data upgrade screen — mounted", () => {
     );
     await surface.close();
   });
+
+  test("a completed card offers Re-check and adopts the counts it recomputes", async () => {
+    const done: DataUpgradeRow[] = [
+      {
+        ...UPGRADES[1]!,
+        state: state({ status: "completed", processed: 40, finishedAt: "2026-11-16T09:00:00.000Z" }),
+        preflight: {},
+      },
+    ];
+    const surface = await mount((request) => {
+      if (request.method === "POST" && request.url.endsWith("/quota-reprice/preflight")) {
+        return json({ id: "quota-reprice", preflight: { rows: 3 } });
+      }
+      return readStub(done)(request);
+    });
+
+    await surface.click(
+      control(surface.container, "quota-reprice", t("en", "admin.dataUpgrades.showDetails")),
+    );
+    await surface.settle();
+    expect(
+      control(surface.container, "quota-reprice", t("en", "admin.dataUpgrades.preflightAction")),
+    ).toBeNull();
+    const recheck = control(
+      surface.container,
+      "quota-reprice",
+      t("en", "admin.dataUpgrades.recheckAction"),
+    );
+    expect(recheck).not.toBeNull();
+    await surface.click(recheck);
+    await surface.settle();
+
+    expect(card(surface.container, "quota-reprice")?.textContent).toContain("rows 3");
+    await surface.close();
+  });
 });

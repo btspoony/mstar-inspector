@@ -1,6 +1,7 @@
 import { Input } from "@design-system";
 import { t, type DictionaryKey } from "../../i18n";
 import type { Locale } from "../../i18n";
+import { ADMIN_LIST_Q_MAX } from "../../admin/list-page";
 
 export function TableSearch({
   locale,
@@ -28,8 +29,11 @@ export function TableSearch({
         className="max-w-xs"
         aria-label={placeholder}
         placeholder={placeholder}
+        maxLength={ADMIN_LIST_Q_MAX}
         value={value}
-        onChange={(event) => onChange(event.target.value)}
+        // A pasted value the server would refuse is clipped here, so the
+        // search stays usable instead of turning the screen into a 400.
+        onChange={(event) => onChange(event.target.value.slice(0, ADMIN_LIST_Q_MAX))}
       />
       <span className="text-sm tabular-nums text-muted-foreground">
         {t(locale, "admin.search.counter", { shown, total })}

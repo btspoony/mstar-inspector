@@ -2,13 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   quotaMonth,
+  planMonthlyRp,
   resolveWorkspaceMonthlyQuota,
   resolveWorkspaceQuotaProfile,
   quotaSpent,
   resolveQuotaProfile,
+  readBotMultiplier,
   rpFor,
   type QuotaProfile,
 } from "../../src/store/quota-store";
+import type { D1Like } from "../../src/store/types";
 import { resolveWorkspacePlan } from "../../src/dashboard/entitlement";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
 
@@ -355,5 +358,61 @@ describe("quotaSpent", () => {
   test("a NULL ceiling is unlimited and can never be spent, at any cost", () => {
     expect(quotaSpent(1_000_000, null)).toBe(false);
     expect(quotaSpent(1_000_000, null, 1_000_000)).toBe(false);
+  });
+});
+
+describe("the price and ceiling reads answer from ONE statement", () => {
+  function counting(db: TestD1): { d1: D1Like; log: string[] } {
+    const log: string[] = [];
+    const d1 = {
+      prepare(query: string) {
+        log.push(query.replace(/\s+/g, " ").trim());
+        return db.prepare(query);
+      },
+      batch: db.batch.bind(db),
+    } as unknown as D1Like;
+    return { d1, log };
+  }
+
+  test("readBotMultiplier: one statement for the owner's ×1 and one for a consumer's stored factor", async () => {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES ('consumer', 'consumer', 'Consumer', ?)")
+      .run(V1_AT);
+    db.raw
+      .prepare(
+        `INSERT INTO review_bots (id, workspace_id, name, scope, multiplier, created_at, updated_at)
+         VALUES ('bot-1', 'default', 'bot-1', 'shared', 4, ?, ?)`,
+      )
+      .run(V1_AT, V1_AT);
+
+    const { d1, log } = counting(db);
+    expect(await readBotMultiplier(d1, "bot-1", "default")).toBe(1);
+    expect(await readBotMultiplier(d1, "bot-1", "consumer")).toBe(4);
+    // One round trip each: the owner's rule and the stored factor come back
+    // with the price column, not from a second ownership probe.
+    expect(log).toHaveLength(2);
+    expect(await readBotMultiplier(d1, "bot-missing", "default")).toBeNull();
+    expect(log).toHaveLength(3);
+    db.raw.close();
+  });
+
+  test("resolveWorkspaceMonthlyQuota: one statement answers the profile and that plan's ceiling", async () => {
+    const db = createMigratedTestD1();
+    const { d1, log } = counting(db);
+    expect(
+      (await resolveWorkspaceMonthlyQuota(d1, "default", "pro", new Date("2026-11-20T00:00:00.000Z"))).monthlyRp,
+    ).toBe(20000);
+    expect(log).toHaveLength(1);
+    db.raw.close();
+  });
+
+  test("planMonthlyRp: an inherited property name is a missing ceiling, never unlimited", () => {
+    expect(planMonthlyRp("quota-v1", { free: 1000, pro: null }, "pro")).toBeNull();
+    for (const planId of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(() => planMonthlyRp("quota-v1", { free: 1000 }, planId)).toThrow(
+        "has no ceiling for plan",
+      );
+    }
   });
 });

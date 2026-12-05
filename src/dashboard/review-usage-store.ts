@@ -53,6 +53,22 @@ const REVIEW_USAGE_ALL_SQL = `${REVIEW_USAGE_SELECT}
 const REVIEW_USAGE_ONE_SQL = `${REVIEW_USAGE_SELECT}
    WHERE w.id = ?3 AND w.deleted_at IS NULL${REVIEW_USAGE_GROUP_ORDER}`;
 
+/** `instr` on the lowercased name and slug, never `LIKE` (D1 pattern 500). */
+const usageSearchSql = (ref: string) => `(${ref} = ''
+        OR instr(lower(w.name), lower(${ref})) > 0
+        OR instr(lower(w.slug), lower(${ref})) > 0)`;
+
+const REVIEW_USAGE_PAGE_SQL = `${REVIEW_USAGE_SELECT}
+   WHERE w.deleted_at IS NULL AND ${usageSearchSql("?3")}${REVIEW_USAGE_GROUP_ORDER}
+   LIMIT ?4 OFFSET ?5`;
+
+// The total counts live workspaces matching the query, so it reads that table
+// alone: the page's review joins cannot change the number.
+const REVIEW_USAGE_COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM workspaces w
+   WHERE w.deleted_at IS NULL AND ${usageSearchSql("?1")}`;
+
 type ReviewUsageRow = {
   workspace_id: string;
   workspace_name: string;
@@ -81,11 +97,35 @@ export async function readReviewUsage(
           .prepare(REVIEW_USAGE_ALL_SQL)
           .bind(window.start, window.end)
           .all<ReviewUsageRow>();
-  return res.results.map((row) => ({
+  return res.results.map(mapUsageRow);
+}
+
+/** One Admin page of the month's usage; `q` matches the workspace name or slug. */
+export async function readReviewUsagePage(
+  db: DashboardD1,
+  window: ReviewUsageMonth,
+  query: { page: number; limit: number; q: string },
+): Promise<{ rows: WorkspaceReviewUsage[]; total: number }> {
+  const offset = (query.page - 1) * query.limit;
+  const [countResult, pageResult] = await db.batch([
+    db.prepare(REVIEW_USAGE_COUNT_SQL).bind(query.q),
+    db
+      .prepare(REVIEW_USAGE_PAGE_SQL)
+      .bind(window.start, window.end, query.q, query.limit, offset),
+  ]);
+  const total = Number((countResult?.results[0] as { n?: number } | undefined)?.n ?? 0);
+  return {
+    rows: ((pageResult?.results ?? []) as ReviewUsageRow[]).map(mapUsageRow),
+    total,
+  };
+}
+
+function mapUsageRow(row: ReviewUsageRow): WorkspaceReviewUsage {
+  return {
     workspaceId: row.workspace_id,
     workspaceName: row.workspace_name,
     workspaceSlug: row.workspace_slug,
     sharedReviews: Number(row.shared_reviews),
     ownReviews: Number(row.own_reviews),
-  }));
+  };
 }

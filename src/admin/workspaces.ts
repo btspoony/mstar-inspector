@@ -1,5 +1,6 @@
 import { FREE_PLAN_ID, resolveWorkspacePlan } from "../dashboard/entitlement";
 import type { DashboardD1, DashboardD1BatchResult } from "../dashboard/users";
+import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
 /** One `GET /_internal_admin/api/workspaces` row (spec §3.3). */
 export type AdminWorkspaceRow = {
@@ -14,6 +15,27 @@ export type AdminWorkspaceRow = {
   includedMembers: number | null;
   createdAt: string;
 };
+
+const LIST_FROM = `
+    FROM workspaces w
+    LEFT JOIN workspace_subscriptions s
+           ON s.workspace_id = w.id AND s.status = 'active'
+    LEFT JOIN plans p ON p.id = COALESCE(s.plan_id, ?2)`;
+
+/**
+ * The `q` predicate. `instr` on lowercased columns, never `LIKE`: a wildcard
+ * pattern over a long value makes D1 answer `LIKE or GLOB pattern too complex`.
+ */
+const searchSql = (ref: string) => `(${ref} = ''
+        OR instr(lower(w.name), lower(${ref})) > 0
+        OR instr(lower(w.slug), lower(${ref})) > 0
+        OR instr(lower(w.id), lower(${ref})) > 0
+        OR instr(lower(COALESCE((SELECT u.github_login
+            FROM workspace_members m
+            JOIN users u ON u.id = m.user_id
+           WHERE m.workspace_id = w.id AND m.role = 'owner'
+           ORDER BY m.created_at, u.github_login
+           LIMIT 1), '')), lower(${ref})) > 0)`;
 
 const LIST_SQL = `
   SELECT w.id         AS id,
@@ -34,17 +56,32 @@ const LIST_SQL = `
          COALESCE(s.plan_id, ?2) AS planId,
          p.name AS planName,
          p.included_members AS includedMembers
-    FROM workspaces w
-    LEFT JOIN workspace_subscriptions s
-           ON s.workspace_id = w.id AND s.status = 'active'
-    LEFT JOIN plans p ON p.id = COALESCE(s.plan_id, ?2)
-   WHERE w.deleted_at IS NULL
-   ORDER BY w.created_at DESC, w.id ASC`;
+    ${LIST_FROM}
+   WHERE w.deleted_at IS NULL AND ${searchSql("?3")}
+   ORDER BY w.created_at DESC, w.id ASC
+   LIMIT ?4 OFFSET ?5`;
 
-/** Live workspaces with their SQL-side counts, owner and resolved plan limits. */
-export async function listWorkspaces(db: DashboardD1, now: string): Promise<AdminWorkspaceRow[]> {
-  const rows = await db.prepare(LIST_SQL).bind(now, FREE_PLAN_ID).all<AdminWorkspaceRow>();
-  return rows.results;
+const COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM workspaces w
+   WHERE w.deleted_at IS NULL AND ${searchSql("?1")}`;
+
+/** One page of live workspaces plus the matching total the pager counts against. */
+export async function listWorkspaces(
+  db: DashboardD1,
+  now: string,
+  query: AdminListQuery,
+): Promise<{ rows: AdminWorkspaceRow[]; total: number }> {
+  const [countResult, pageResult] = await db.batch([
+    db.prepare(COUNT_SQL).bind(query.q),
+    db
+      .prepare(LIST_SQL)
+      .bind(now, FREE_PLAN_ID, query.q, query.limit, pageOffset(query)),
+  ]);
+  return {
+    rows: (pageResult?.results ?? []) as AdminWorkspaceRow[],
+    total: batchCount(countResult),
+  };
 }
 
 /**

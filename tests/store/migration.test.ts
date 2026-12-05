@@ -3517,7 +3517,7 @@ describe("migrations/0073_maintenance_replay_rotation_index.sql", () => {
     const db = createMigratedTestD1();
     const plan = db.raw
       .query(`EXPLAIN QUERY PLAN ${MAINTENANCE_REPLAY_OUTBOX_SQL}`)
-      .all(JSON.stringify([]), 1) as Array<{ detail: string }>;
+      .all(1) as Array<{ detail: string }>;
     const details = plan.map((row) => row.detail).join("\n");
     expect(details).toContain("USING INDEX idx_review_failures_maintenance_replay_rotation");
     expect(details).not.toContain("TEMP B-TREE");

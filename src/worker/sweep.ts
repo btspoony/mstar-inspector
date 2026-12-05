@@ -11,6 +11,7 @@ import { createReviewBotsStore } from "../dashboard/apps-store";
 import { expireLapsedInvites } from "../dashboard/invite-store";
 import { getMaintenanceMode, getSweepSettings, maintenanceClosed, reviewRunState } from "../dashboard/runtime-config-store";
 import { retryMaintenanceReplay } from "../admin/maintenance-replay";
+import { pruneExpiredInflight } from "../store/inflight-store";
 import {
   MAINTENANCE_DEFERRED_STAGE,
   PAGING_EXCLUDED_STAGES,
@@ -51,13 +52,16 @@ export const COMMENT_CLAIM_OUTBOX_SQL = `SELECT installation_id, owner, repo, pr
  * (migration 0073): same predicate, same key order, so `LIMIT` stops the scan
  * instead of the backlog being read and sorted on every selection.
  *
- * Binds: `tried` (JSON array of ids), `limit`.
+ * The sweep reads the whole capped slice in ONE statement and attempts those
+ * rows, so a pass is one read instead of one per row. A row attempted now is
+ * stamped, which is what keeps it out of the NEXT slice.
+ *
+ * Binds: `limit`.
  */
 export const MAINTENANCE_REPLAY_OUTBOX_SQL = `SELECT id FROM review_failures
             WHERE stage = '${MAINTENANCE_DEFERRED_STAGE}'
               AND maintenance_replay_requested_at IS NOT NULL
               AND maintenance_replay_sent_at IS NULL
-              AND id NOT IN (SELECT value FROM json_each(?))
             ORDER BY COALESCE(maintenance_replay_last_attempt_at, '') ASC,
                      maintenance_replay_requested_at ASC,
                      id ASC
@@ -158,6 +162,14 @@ export type SweepMaintenanceReplayFields =
   | { event: "maintenance_replay_pending_unreadable"; detail: string };
 
 /**
+ * Expired `review_inflight` lease fields: the settlement path only shortens a
+ * lease, so the sweep is what deletes rows nothing holds any more.
+ */
+export type SweepInflightFields =
+  | { event: "inflight_pruned"; deleted: number }
+  | { event: "inflight_prune_failed"; detail: string };
+
+/**
  * The sweep only ever warns: a quiet system logs nothing. A warn-only view
  * of the consumer log channel — the `msg` parameter type is derived from
  * `ConsumerLog["warn"]` so the call shape cannot drift; the field union is
@@ -175,6 +187,7 @@ export type SweepLog = {
       | SweepInviteLapseFields
       | SweepCommentClaimFields
       | SweepMaintenanceReplayFields
+      | SweepInflightFields
       | CommentClaimSettingsLogFields,
     msg?: Parameters<ConsumerLog["warn"]>[1],
   ) => void;
@@ -372,10 +385,22 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       "workspace invite lapse sweep failed — continuing",
     );
   }
+  try {
+    const pruned = await pruneExpiredInflight(db, Date.now(), settings.inflightPruneCap);
+    if (pruned > 0) {
+      log.warn({ event: "inflight_pruned", deleted: pruned }, "review_inflight expired lease purge");
+    }
+  } catch (error) {
+    log.warn(
+      { event: "inflight_prune_failed", detail: warnDetail(error, deps.alertUrl) },
+      "review_inflight purge failed — continuing",
+    );
+  }
   if (deps.queue !== undefined) {
     const queue = deps.queue;
     const settings = await readCommentClaimSettings(db, log);
-    const replayOpen = !maintenanceClosed(await getMaintenanceMode(db));
+    const maintenance = await getMaintenanceMode(db);
+    const replayOpen = !maintenanceClosed(maintenance);
     let replayWaiting = false;
     if (replayOpen) {
       try {
@@ -440,21 +465,18 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
         "comment trigger outbox sweep failed — continuing",
       );
     }
-    const reviewsRunning = replayOpen && (await reviewRunState(db)).state === "running";
+    const reviewsRunning = replayOpen && (await reviewRunState(db, maintenance)).state === "running";
     if (outboxRemaining > 0 && replayOpen && reviewsRunning) {
       try {
         const now = new Date().toISOString();
-        const tried: string[] = [];
         let sent = 0;
         let failed = 0;
         let unavailable = 0;
-        while (outboxRemaining > 0) {
-          const row = await db
-            .prepare(MAINTENANCE_REPLAY_OUTBOX_SQL)
-            .bind(JSON.stringify(tried), outboxRemaining)
-            .first<{ id: string }>();
-          if (row === null) break;
-          tried.push(row.id);
+        const rows = await db
+          .prepare(MAINTENANCE_REPLAY_OUTBOX_SQL)
+          .bind(outboxRemaining)
+          .all<{ id: string }>();
+        for (const row of rows.results) {
           outboxRemaining -= 1;
           try {
             const outcome = await retryMaintenanceReplay(db, queue, row.id, now);

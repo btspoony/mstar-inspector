@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useMemo, useState, type SubmitEvent } from "react";
+import { memo, useCallback, useDeferredValue, useState, type SubmitEvent } from "react";
 import {
   Button,
   CardContent,
@@ -25,7 +25,6 @@ import { EmptyState } from "../components/state/EmptyState";
 import { PageNotice } from "../pages/PageNotice";
 import {
   AdminWriteError,
-  readRuntime,
   readWorkspaces,
   setOfficialWorkspace,
   setPlan,
@@ -33,7 +32,8 @@ import {
   useLoaded,
   type WorkspaceRow,
 } from "./api";
-import { ConsolePath, Screen, withDetail } from "./screen";
+import { ConsolePath, Screen } from "./screen";
+import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
@@ -66,16 +66,19 @@ function seatHeadroom(row: WorkspaceRow): string {
 function OfficialWorkspaceCard({
   locale,
   workspaces,
+  officialWorkspaceId,
+  onSaved,
 }: {
   locale: Locale;
   workspaces: readonly WorkspaceRow[];
+  officialWorkspaceId: string | null;
+  onSaved: (workspaceId: string | null) => void;
 }) {
-  const { state, reload, update } = useLoaded(readRuntime);
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
 
-  const current = state.status === "ready" ? state.data.officialWorkspaceId : null;
+  const current = officialWorkspaceId;
   const currentName = current === null ? null : (workspaces.find((row) => row.id === current)?.name ?? current);
   // No designation stays unselected; nothing is written until the operator picks.
   const selection = draft ?? current;
@@ -85,7 +88,7 @@ function OfficialWorkspaceCard({
     setNotice(null);
     try {
       const stored = await setOfficialWorkspace(workspaceId);
-      update((data) => ({ ...data, officialWorkspaceId: stored }));
+      onSaved(stored);
       setDraft(null);
       setNotice({
         kind: "success",
@@ -119,72 +122,59 @@ function OfficialWorkspaceCard({
             <PageNotice kind={notice.kind} message={notice.message} />
           </div>
         ) : null}
-        {state.status === "error" ? (
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <PageNotice
-              kind="error"
-              message={withDetail(locale, t(locale, "admin.workspaces.officialLoadFailed"), state.detail)}
-            />
-            <Button type="button" variant="secondary" size="sm" onClick={reload}>
-              {t(locale, "common.retry")}
-            </Button>
-          </div>
-        ) : null}
-        {state.status === "ready" ? (
-          <>
-            <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
-              <span className="text-muted-foreground">{t(locale, "admin.workspaces.officialCurrent")}</span>
-              <strong data-official-workspace={current ?? "none"}>
-                {currentName ?? t(locale, "admin.workspaces.officialNone")}
-              </strong>
-              {current === null ? null : <code className="text-xs text-muted-foreground">{current}</code>}
-            </div>
-            {workspaces.length === 0 ? null : (
-              <form
-                className="mt-4 flex flex-wrap items-end gap-2"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (draft === null || draft === current) return;
-                  void commit(draft);
-                }}
-              >
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-sm font-medium" htmlFor="official-workspace">
-                    {t(locale, "admin.workspaces.officialSelectLabel")}
-                  </label>
-                  <Select value={selection ?? ""} disabled={busy} onValueChange={setDraft}>
-                    <SelectTrigger
-                      id="official-workspace"
-                      size="sm"
-                      className="w-64"
-                      aria-label={t(locale, "admin.workspaces.officialSelectAria")}
-                    >
-                      <SelectValue placeholder={t(locale, "admin.workspaces.officialSelectPlaceholder")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {workspaces.map((row) => (
-                        <SelectItem key={row.id} value={row.id}>
-                          {row.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <Button type="submit" disabled={busy || draft === null || draft === current}>
-                  {t(locale, "admin.workspaces.officialSave")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy || current === null}
-                  onClick={() => void commit(null)}
+        <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-muted-foreground">{t(locale, "admin.workspaces.officialCurrent")}</span>
+          <strong data-official-workspace={current ?? "none"}>
+            {currentName ?? t(locale, "admin.workspaces.officialNone")}
+          </strong>
+          {current === null ? null : <code className="text-xs text-muted-foreground">{current}</code>}
+        </div>
+        {workspaces.length === 0 ? null : (
+          <form
+            className="mt-4 flex flex-wrap items-end gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (draft === null || draft === current) return;
+              void commit(draft);
+            }}
+          >
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-medium" htmlFor="official-workspace">
+                {t(locale, "admin.workspaces.officialSelectLabel")}
+              </label>
+              <Select value={selection ?? ""} disabled={busy} onValueChange={setDraft}>
+                <SelectTrigger
+                  id="official-workspace"
+                  size="sm"
+                  className="w-64"
+                  aria-label={t(locale, "admin.workspaces.officialSelectAria")}
                 >
-                  {t(locale, "admin.workspaces.officialClear")}
-                </Button>
-              </form>
-            )}
-          </>
-        ) : null}
+                  <SelectValue placeholder={t(locale, "admin.workspaces.officialSelectPlaceholder")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {workspaces.map((row) => (
+                    <SelectItem key={row.id} value={row.id}>
+                      {row.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <Button type="submit" disabled={busy || draft === null || draft === current}>
+              {t(locale, "admin.workspaces.officialSave")}
+            </Button>
+          </form>
+        )}
+        {/* Clearing reads the stored designation, never the filtered page. */}
+        <Button
+          type="button"
+          variant="outline"
+          className="mt-4"
+          disabled={busy || current === null}
+          onClick={() => void commit(null)}
+        >
+          {t(locale, "admin.workspaces.officialClear")}
+        </Button>
       </CardContent>
     </SectionCard>
   );
@@ -200,7 +190,6 @@ function OfficialWorkspaceCard({
 export const WorkspacesTable = memo(function WorkspacesTable({
   locale,
   rows,
-  total,
   query,
   busy,
   onPlanChange,
@@ -208,7 +197,6 @@ export const WorkspacesTable = memo(function WorkspacesTable({
 }: {
   locale: Locale;
   rows: readonly WorkspaceRow[];
-  total: number;
   query: string;
   busy: boolean;
   onPlanChange: (row: WorkspaceRow, planId: string) => void;
@@ -286,7 +274,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
       rows={rows}
       rowKey={(row) => row.id}
       empty={
-        query !== "" && total > 0 ? (
+        query !== "" ? (
           <EmptyState
             title={t(locale, "admin.search.emptyTitle")}
             description={t(locale, "admin.search.emptyDescription")}
@@ -303,13 +291,16 @@ export const WorkspacesTable = memo(function WorkspacesTable({
 });
 
 export function WorkspacesPage({ locale }: { locale: Locale }) {
-  const { state, reload, update } = useLoaded(readWorkspaces);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
   // Radix-backed plan selectors make every row expensive; the input stays
-  // immediate while filtering follows the settled keystroke.
+  // immediate while the server query follows the settled keystroke.
   const deferredSearch = useDeferredValue(search);
+  const query = deferredSearch.trim();
+  const read = useCallback(() => readWorkspaces({ page, q: query }), [page, query]);
+  const { state, reload, update } = useLoaded(read);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [slugTarget, setSlugTarget] = useState<WorkspaceRow | null>(null);
   const [slugDraft, setSlugDraft] = useState("");
   const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
@@ -322,9 +313,12 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
       setBusy(target.id);
       setRefusal(null);
       const apply = (id: string, name: string) =>
-        update((workspaces) =>
-          workspaces.map((item) => (item.id === target.id ? { ...item, planId: id, planName: name } : item)),
-        );
+        update((data) => ({
+          ...data,
+          workspaces: data.workspaces.map((item) =>
+            item.id === target.id ? { ...item, planId: id, planName: name } : item,
+          ),
+        }));
       apply(planId, planLabel(locale, planId));
       try {
         await setPlan(target.id, planId);
@@ -350,18 +344,6 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setSlugRefusal(null);
   }, []);
 
-  const workspaces = state.status === "ready" ? state.data : null;
-  const query = deferredSearch.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (workspaces === null) return [];
-    if (query === "") return workspaces;
-    return workspaces.filter((row) =>
-      [row.name, row.id, row.slug, row.ownerLogin ?? ""].some((field) =>
-        field.toLowerCase().includes(query),
-      ),
-    );
-  }, [workspaces, query]);
-
   async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const target = slugTarget;
@@ -370,12 +352,12 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setSlugRefusal(null);
     try {
       await setWorkspaceSlug(target.id, slugDraft.trim());
-      update((workspaces) =>
-        workspaces.map((item) =>
-          item.id === target.id ? { ...item, slug: slugDraft.trim() } : item,
-        ),
-      );
+      // The slug is a search predicate: refetch the server-owned rows and total
+      // so a row that no longer matches the active query leaves the page. A
+      // rename can also empty the current page, so restart on a valid one.
       setSlugTarget(null);
+      setPage(1);
+      reload();
     } catch (error) {
       const generic = t(locale, "admin.workspaces.slugChangeFailed", { name: target.name });
       setSlugRefusal(
@@ -398,25 +380,40 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
       <Screen state={state} failed={t(locale, "admin.workspaces.loadFailed")} onRetry={reload} locale={locale}>
         {(loaded) => (
           <div className="flex flex-col gap-4">
-            <OfficialWorkspaceCard locale={locale} workspaces={loaded} />
+            <OfficialWorkspaceCard
+              locale={locale}
+              workspaces={loaded.workspaces}
+              officialWorkspaceId={loaded.officialWorkspaceId}
+              onSaved={(stored) =>
+                update((data) => ({ ...data, officialWorkspaceId: stored }))
+              }
+            />
             <TableSearch
               locale={locale}
               value={search}
-              onChange={setSearch}
-              shown={filtered.length}
-              total={loaded.length}
+              onChange={(value) => {
+                setSearch(value);
+                setPage(1);
+              }}
+              shown={loaded.workspaces.length}
+              total={loaded.pagination.total}
               placeholderKey="admin.search.placeholder"
-              pending={deferredSearch !== search}
+              pending={deferredSearch !== search || loaded.pagination.page !== page}
             />
             {refusal ? <PageNotice kind="error" message={refusal} /> : null}
             <WorkspacesTable
               locale={locale}
-              rows={filtered}
-              total={loaded.length}
+              rows={loaded.workspaces}
               query={query}
               busy={busy !== null}
               onPlanChange={changePlan}
               onEditSlug={editSlug}
+            />
+            <Pagination
+              locale={locale}
+              pagination={loaded.pagination}
+              pending={loaded.pagination.page !== page}
+              onPage={setPage}
             />
           </div>
         )}

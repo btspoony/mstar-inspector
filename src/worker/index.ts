@@ -29,6 +29,7 @@ import {
   createReviewBotsStore,
   type DeliveryOutcome,
   type GithubAppTenantRow,
+  type UpsertPullRequestInput,
 } from "../dashboard/apps-store";
 import {
   createTargetsStore,
@@ -258,22 +259,13 @@ function webhookInfo(event: string, detail: string, msg: string): void {
   defaultLog.info({ event, reason: event, detail }, msg);
 }
 
-async function recordInstallation(
-  appsStore: ReturnType<typeof createReviewBotsStore>,
-  appId: string,
-  installationId: number,
-  accountLogin: string | null,
-  authoritative: boolean,
-): Promise<void> {
+/** One best-effort bookkeeping write: a fault is a warn, never the response. */
+async function bestEffortBookkeeping(event: string, msg: string, work: () => Promise<unknown>): Promise<void> {
   try {
-    await appsStore.upsertInstallation({ appId, installationId, accountLogin, authoritative });
+    await work();
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    webhookWarn(
-      "installation_upsert_failed",
-      detail,
-      "installation upsert failed — webhook response and enqueue unaffected",
-    );
+    webhookWarn(event, detail, msg);
   }
 }
 
@@ -726,29 +718,33 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       );
     }
   }
-  try {
-    await appsStore.recordDelivery({
-      appId: row.id,
-      eventName,
-      outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
-      statusCode: settled.kind === "reject" ? settled.status : null,
-      repositoryFullName: webhookRepositoryFullName(classified),
-      reason:
-        settled.kind === "reject"
-          ? settled.reason
-          : refusal === null
-            ? null
-            : deliveryRefusalReason(refusal),
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    webhookWarn("delivery_record_failed", detail, "webhook delivery record failed — webhook response unaffected");
-  }
+  const deliveryRecord = {
+    appId: row.id,
+    eventName,
+    outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
+    statusCode: settled.kind === "reject" ? settled.status : null,
+    repositoryFullName: webhookRepositoryFullName(classified),
+    reason:
+      settled.kind === "reject" ? settled.reason : refusal === null ? null : deliveryRefusalReason(refusal),
+  };
 
   if (settled.kind === "reject") {
+    await bestEffortBookkeeping(
+      "delivery_record_failed",
+      "webhook delivery record failed — webhook response unaffected",
+      () => appsStore.recordDelivery(deliveryRecord),
+    );
     return c.text(settled.reason, settled.status);
   }
 
+  // The bookkeeping writes are ONE grouped database operation (QC wave: a
+  // store-owned batch). The group is a transaction, so a fault leaves every
+  // part unwritten — each pending write reports under its own warn event and
+  // none of it can change the response.
+  const bookkeepingEvents = [
+    { event: "delivery_record_failed", msg: "webhook delivery record failed — webhook response unaffected" },
+  ];
+  let pullRequest: UpsertPullRequestInput | null = null;
   if (eventName === "pull_request" && target !== null) {
     const record = pullRequestRecord(classified);
     if (record === null) {
@@ -758,44 +754,52 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
         "pull_request not recorded — payload carried no owner/repo/number/state",
       );
     } else {
-      try {
-        await appsStore.upsertPullRequest({ appId: row.id, targetId: target.id, ...record });
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        webhookWarn("pull_request_record_failed", detail, "pull_request record failed — webhook response unaffected");
-      }
+      pullRequest = { appId: row.id, targetId: target.id, ...record };
+      bookkeepingEvents.push({
+        event: "pull_request_record_failed",
+        msg: "pull_request record failed — webhook response unaffected",
+      });
     }
+  }
+  bookkeepingEvents.push({
+    event: "last_webhook_touch_failed",
+    msg: "last_webhook_at touch failed — webhook response unaffected",
+  });
+  const installation =
+    settled.kind === "job"
+      ? {
+          appId: row.id,
+          installationId: settled.payload.installation_id,
+          accountLogin: settled.installationAccount,
+          authoritative: settled.accountAuthoritative,
+        }
+      : settled.kind === "installation"
+        ? {
+            appId: row.id,
+            installationId: settled.installationId,
+            accountLogin: settled.accountLogin,
+            authoritative: settled.accountAuthoritative,
+          }
+        : null;
+  if (installation !== null) {
+    bookkeepingEvents.push({
+      event: "installation_upsert_failed",
+      msg: "installation upsert failed — webhook response and enqueue unaffected",
+    });
   }
 
   try {
-    await appsStore.touchLastWebhook(row.id);
+    await appsStore.recordWebhookBookkeeping({ delivery: deliveryRecord, pullRequest, installation });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    webhookWarn("last_webhook_touch_failed", detail, "last_webhook_at touch failed — webhook response unaffected");
+    for (const entry of bookkeepingEvents) webhookWarn(entry.event, detail, entry.msg);
   }
 
   if (settled.kind === "ignore") {
     return c.text("ignored", 200);
   }
 
-  if (settled.kind === "job") {
-    await recordInstallation(
-      appsStore,
-      row.id,
-      settled.payload.installation_id,
-      settled.installationAccount,
-      settled.accountAuthoritative,
-    );
-  }
-
   if (settled.kind === "installation") {
-    await recordInstallation(
-      appsStore,
-      row.id,
-      settled.installationId,
-      settled.accountLogin,
-      settled.accountAuthoritative,
-    );
     return c.text("accepted", 200);
   }
 

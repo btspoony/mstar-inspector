@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from "react";
+import { useCallback, useDeferredValue, useState, type SubmitEvent } from "react";
 import {
   Button,
   CardContent,
@@ -27,11 +27,82 @@ import {
   type WorkspaceRow,
 } from "./api";
 import { ConsolePath, Screen } from "./screen";
+import { Pagination } from "./Pagination";
+import { TableSearch } from "./TableSearch";
 
 async function readSupportPage(): Promise<{ grants: GrantRow[]; workspaces: WorkspaceRow[] }> {
-  const [grants, workspaces] = await Promise.all([readGrants(), readWorkspaces()]);
-  return { grants, workspaces };
+  const [grants, page] = await Promise.all([
+    readGrants(),
+    readWorkspaces({ page: 1, q: "", limit: 200 }),
+  ]);
+  return { grants, workspaces: page.workspaces };
 }
+
+/**
+ * The grant form's workspace choice. It searches and pages on the server, so a
+ * deployment past the first page is still reachable — a plain `limit=200`
+ * first page is not.
+ */
+function WorkspacePicker({
+  locale,
+  value,
+  onChange,
+}: {
+  locale: Locale;
+  value: string;
+  onChange: (workspaceId: string) => void;
+}) {
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
+  const query = deferredSearch.trim();
+  const read = useCallback(() => readWorkspaces({ page, q: query }), [page, query]);
+  const { state, reload } = useLoaded(read);
+  return (
+    <Screen
+      state={state}
+      failed={t(locale, "admin.workspaces.loadFailed")}
+      onRetry={reload}
+      locale={locale}
+    >
+      {(loaded) => (
+        <div className="flex flex-col gap-2">
+          <TableSearch
+            locale={locale}
+            value={search}
+            onChange={(next) => {
+              setSearch(next);
+              setPage(1);
+            }}
+            shown={loaded.workspaces.length}
+            total={loaded.pagination.total}
+            placeholderKey="admin.search.placeholder"
+            pending={deferredSearch !== search || loaded.pagination.page !== page}
+          />
+          <Select value={value} onValueChange={onChange}>
+            <SelectTrigger id="grant-workspace" aria-label={t(locale, "admin.supportGrants.workspaceLabel")}>
+              <SelectValue placeholder={t(locale, "admin.supportGrants.workspacePlaceholder")} />
+            </SelectTrigger>
+            <SelectContent>
+              {loaded.workspaces.map((row) => (
+                <SelectItem key={row.id} value={row.id}>
+                  {row.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Pagination
+            locale={locale}
+            pagination={loaded.pagination}
+            pending={loaded.pagination.page !== page}
+            onPage={setPage}
+          />
+        </div>
+      )}
+    </Screen>
+  );
+}
+
 
 function windowStamp(iso: string): string {
   return `${iso.slice(0, 16).replace("T", " ")} UTC`;
@@ -146,21 +217,10 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
                 </CardHeader>
                 <CardContent>
                   <form className="grid gap-4 sm:grid-cols-2" onSubmit={(event) => void submit(event)}>
-                    <label className="flex flex-col gap-1.5 text-sm" htmlFor="grant-workspace">
-                      {t(locale, "admin.supportGrants.workspaceLabel")}
-                      <Select value={workspaceId} onValueChange={setWorkspaceId}>
-                        <SelectTrigger id="grant-workspace" aria-label={t(locale, "admin.supportGrants.workspaceLabel")}>
-                          <SelectValue placeholder={t(locale, "admin.supportGrants.workspacePlaceholder")} />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {workspaces.map((row) => (
-                            <SelectItem key={row.id} value={row.id}>
-                              {row.name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </label>
+                    <div className="flex flex-col gap-1.5 text-sm">
+                      <span>{t(locale, "admin.supportGrants.workspaceLabel")}</span>
+                      <WorkspacePicker locale={locale} value={workspaceId} onChange={setWorkspaceId} />
+                    </div>
                     <label className="flex flex-col gap-1.5 text-sm" htmlFor="grant-operator">
                       {t(locale, "admin.supportGrants.operatorLabel")}
                       <Input

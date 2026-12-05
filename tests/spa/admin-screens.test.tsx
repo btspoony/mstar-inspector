@@ -21,6 +21,25 @@ type Respond = (request: Sent) => Response | Promise<Response>;
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+const LIST_KEYS = ["workspaces", "users", "bots"] as const;
+
+/**
+ * Fill in the paging envelope a list fixture did not spell out, so tests that
+ * care only about rows stay focused; a fixture that sets `pagination` keeps it.
+ */
+async function withListPagination(response: Response): Promise<Response> {
+  if (response.status !== 200) return response;
+  const body = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as Record<string, unknown> | null;
+  if (body === null || "pagination" in body) return response;
+  const key = LIST_KEYS.find((name) => Array.isArray(body[name]));
+  if (key === undefined) return response;
+  const total = (body[key] as unknown[]).length;
+  return json({ ...body, pagination: { page: 1, limit: 50, total, totalPages: 1 } });
+}
+
 type Surface = {
   win: Window;
   container: DomElement;
@@ -43,7 +62,7 @@ async function mount(element: ReactElement, respond: Respond): Promise<Surface> 
       body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
     };
     sent.push(request);
-    return respond(request);
+    return withListPagination(await respond(request));
   }) as typeof fetch;
 
   const container = win.document.createElement("div");
@@ -91,6 +110,7 @@ async function mount(element: ReactElement, respond: Respond): Promise<Surface> 
         setValue?.call(input, value);
         input?.dispatchEvent(new win.Event("input", { bubbles: true }));
       });
+      await act(async () => {});
     },
     async close() {
       await act(async () => root.unmount());
@@ -125,18 +145,8 @@ async function runtimeScreen(
   );
 }
 
-const RUNTIME = {
-  concurrency: 2,
-  min: 1,
-  max: 250,
-  degraded: false,
-  officialWorkspaceId: null as string | null,
-};
-
 async function workspacesScreen(respond: Respond, locale: "en" | "zh_CN" = "en"): Promise<Surface> {
-  return mount(createElement(WorkspacesPage, { locale }), (request) =>
-    request.url.endsWith("/api/runtime") ? json(RUNTIME) : respond(request),
-  );
+  return mount(createElement(WorkspacesPage, { locale }), respond);
 }
 
 async function botsScreen(respond: Respond, locale: "en" | "zh_CN" = "en"): Promise<Surface> {
@@ -162,6 +172,19 @@ type Gate = { promise: Promise<Response>; resolve: (value: Response) => void };
 
 function rowContaining(surface: Surface, needle: string): DomElement | null {
   return [...surface.container.querySelectorAll("tr")].find((row) => row.textContent?.includes(needle)) ?? null;
+}
+
+/** The rows a server-side `q` would answer with, so fixtures mirror the API. */
+function serverFiltered<T>(
+  rows: readonly T[],
+  request: Sent,
+  fields: (row: T) => Array<string | null>,
+): T[] {
+  const q = (new URL(request.url, "http://localhost").searchParams.get("q") ?? "").trim().toLowerCase();
+  if (q === "") return [...rows];
+  return rows.filter((row) =>
+    fields(row).some((field) => (field ?? "").toLowerCase().includes(q)),
+  );
 }
 
 const FLAGS = [
@@ -514,6 +537,7 @@ describe("Runtime screen", () => {
     inviteLapseCap: { min: 1, max: 500 },
     pullRequestRetentionDays: { min: 1, max: 365 },
     pullRequestRetentionCap: { min: 1, max: 500 },
+    inflightPruneCap: { min: 1, max: 500 },
   };
   const SWEEP_STORED = {
     failureThreshold: 7,
@@ -524,6 +548,7 @@ describe("Runtime screen", () => {
     inviteLapseCap: 100,
     pullRequestRetentionDays: 60,
     pullRequestRetentionCap: 250,
+    inflightPruneCap: 75,
   };
   const sweepInput = (surface: Surface, field: string) =>
     surface.container.querySelector(`#sweep-${field}`) as unknown as HTMLInputElement;
@@ -538,6 +563,7 @@ describe("Runtime screen", () => {
     expect(sweepInput(surface, "windowHours").value).toBe("48");
     expect(sweepInput(surface, "retentionCap").value).toBe("200");
     expect(sweepInput(surface, "inviteLapseCap").value).toBe("100");
+    expect(sweepInput(surface, "inflightPruneCap").value).toBe("75");
     expect(sweepInput(surface, "retentionDays").value).toBe("");
     expect(sweepInput(surface, "retentionDays").getAttribute("aria-invalid")).toBe("true");
     expect(sweepInput(surface, "windowHours").getAttribute("aria-invalid")).toBeNull();
@@ -1213,10 +1239,24 @@ describe("Runtime screen", () => {
       json({
         ...RUNTIME,
         queue: { backlogCount: 12, backlogBytes: 4096, oldestMessageTimestamp: oldest },
+        githubRateLimited24h: 0,
       }),
     );
     expect(surface.text()).toContain("Queue backlog and GitHub rate limits");
     expect(queueCells(surface)).toEqual({ backlog: "12", oldest: "2 hours ago", "rate-limited": "0" });
+    await surface.close();
+  });
+
+  test("an unread rate-limit count reads as not readable, never as a measured zero", async () => {
+    const surface = await runtimeScreen(() =>
+      json({
+        ...RUNTIME,
+        queue: { backlogCount: 0, backlogBytes: 0, oldestMessageTimestamp: null },
+        githubRateLimited24h: null,
+      }),
+    );
+    expect(queueCells(surface)["rate-limited"]).toBe("Not readable");
+    expect(queueCells(surface)["rate-limited"]).not.toBe("0");
     await surface.close();
   });
 
@@ -1679,23 +1719,37 @@ describe("Workspaces screen", () => {
     await surface.close();
   });
 
-  test("search filters the loaded rows and shows the N / M counter", async () => {
-    const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const respond = (request: Sent) =>
+      json({
+        workspaces: serverFiltered(WORKSPACES, request, (row) => [
+          row.name,
+          row.id,
+          row.slug,
+          row.ownerLogin,
+        ]),
+      });
+    const surface = await workspacesScreen(respond);
     expect(surface.text()).toContain("2 / 2");
     await surface.type('input[type="search"]', "guild");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Guild");
     expect(surface.container.querySelector("tbody")?.textContent).not.toContain("Acme");
-    expect(surface.text()).toContain("1 / 2");
+    expect(surface.text()).toContain("1 / 1");
+    expect(surface.sent.at(-1)?.url).toContain("q=guild");
     await surface.type('input[type="search"]', "octocat");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Acme");
-    expect(surface.text()).toContain("1 / 2");
+    expect(surface.text()).toContain("1 / 1");
     await surface.close();
   });
 
   test("a non-matching search shows the shared empty state, not the page one", async () => {
-    const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
+    const surface = await workspacesScreen((request) =>
+      json({
+        workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+      }),
+    );
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).not.toContain("No workspaces");
@@ -1708,23 +1762,205 @@ describe("Workspaces screen", () => {
     await surface.close();
   });
 
-  test("an empty list plus a typed query keeps the page empty state", async () => {
+  test("a typed query over an empty table reads as no matches", async () => {
     const surface = await workspacesScreen(() => json({ workspaces: [] }));
     await surface.type('input[type="search"]', "zzz");
     const empty = surface.container.querySelector('[data-slot="empty-state"]');
-    expect(empty?.textContent).toContain("No workspaces");
-    expect(empty?.textContent).not.toContain("No matches");
+    expect(empty?.textContent).toContain("No matches");
+    expect(empty?.textContent).not.toContain("No workspaces");
+    await surface.close();
+  });
+
+  test("an overlong query is clipped to the server's bound and keeps the screen", async () => {
+    const surface = await workspacesScreen((request) =>
+      json({
+        workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+      }),
+    );
+    await surface.type('input[type="search"]', "x".repeat(201));
+
+    const sentQ = new URL(surface.sent.at(-1)?.url ?? "", "http://localhost").searchParams.get("q") ?? "";
+    expect(sentQ.length).toBe(200);
+    const input = surface.container.querySelector('input[type="search"]') as unknown as HTMLInputElement | null;
+    expect(input?.value.length).toBe(200);
+    expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    await surface.close();
+  });
+
+  test("a failed search keeps the input and stale rows, and Retry recovers", async () => {
+    let failing = false;
+    const surface = await workspacesScreen((request) =>
+      failing
+        ? failed()
+        : json({
+            workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+          }),
+    );
+    failing = true;
+    await surface.type('input[type="search"]', "guild");
+
+    expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    expect(surface.container.querySelector('input[type="search"]')).not.toBeNull();
+    expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Could not load the workspace list.",
+    );
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
+
+    failing = false;
+    const retry = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Retry",
+    );
+    await surface.click(retry ?? null);
+
+    expect(surface.container.querySelector('[role="alert"]')).toBeNull();
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(surface.text()).toContain("Guild");
+    expect(surface.text()).toContain("1 / 1");
+    await surface.close();
+  });
+
+  test("a successful slug change refetches the filtered rows, so a row that no longer matches leaves", async () => {
+    const row = {
+      ...WORKSPACES[0]!,
+      id: "ws_old",
+      name: "Northwind",
+      slug: "old-co",
+    };
+    let slug = "old-co";
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "PATCH") {
+        slug = "fresh-co";
+        return json({ workspaceId: "ws_old", slug });
+      }
+      return json({
+        workspaces: serverFiltered([{ ...row, slug }, WORKSPACES[1]!], request, (item) => [
+          item.name,
+          item.id,
+          item.slug,
+        ]),
+      });
+    });
+
+    await surface.type('input[type="search"]', "old-co");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(surface.text()).toContain("1 / 1");
+
+    const action = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Edit slug",
+    );
+    await surface.click(action ?? null);
+    await surface.type('[data-slot="dialog-content"] input', "fresh-co");
+    await act(async () => {
+      surface.win.document
+        .querySelector('[data-slot="dialog-content"] form')
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+
+    // The server-owned search result is refetched under the active query: the
+    // renamed row cannot match it, and the total no longer counts it.
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
+    expect(surface.text()).not.toContain("Northwind");
+    expect(surface.text()).toContain("0 / 0");
+    expect(surface.sent.at(-1)?.url).toContain("q=old-co");
+    await surface.close();
+  });
+
+  test("a slug rename that empties the last page restarts on a valid page with q kept", async () => {
+    let slug = "co-guild";
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "PATCH") {
+        slug = "guild";
+        return json({ workspaceId: "ws_2", slug });
+      }
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      const matching = serverFiltered(
+        [{ ...WORKSPACES[0]!, slug: "co-alpha" }, { ...WORKSPACES[1]!, slug }],
+        request,
+        (row) => [row.name, row.id, row.slug],
+      );
+      return json({
+        workspaces: matching.slice(page - 1, page),
+        officialWorkspaceId: null,
+        pagination: { page, limit: 1, total: matching.length, totalPages: Math.ceil(matching.length) },
+      });
+    });
+    const button = (label: string) =>
+      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
+
+    await surface.type('input[type="search"]', "co");
+    expect(rowContaining(surface, "Acme")).not.toBeNull();
+    expect(surface.text()).toContain("Page 1 / 2");
+    await surface.click(button("Next"));
+    expect(rowContaining(surface, "Guild")).not.toBeNull();
+    expect(surface.text()).toContain("Page 2 / 2");
+
+    // The only row on page 2 stops matching the active query, so page 2 no
+    // longer exists: the screen must land on a page that still has rows.
+    await surface.click(button("Edit slug"));
+    await surface.type('[data-slot="dialog-content"] input', "guild");
+    await act(async () => {
+      surface.win.document
+        .querySelector('[data-slot="dialog-content"] form')
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+
+    expect(surface.text()).toContain("Page 1 / 1");
+    expect(rowContaining(surface, "Acme")).not.toBeNull();
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    const last = surface.sent.filter((request) => request.method === "GET").at(-1)?.url ?? "";
+    expect(last).toContain("page=1");
+    expect(last).toContain("q=co");
     await surface.close();
   });
 
   test("a zh_CN render shows Chinese copy for the page and the search control", async () => {
-    const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }), "zh_CN");
+    const surface = await workspacesScreen(
+      (request) =>
+        json({
+          workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+        }),
+      "zh_CN",
+    );
     expect(surface.text()).toContain("所有在线工作区。");
     const input = surface.container.querySelector('input[type="search"]');
     expect(input?.getAttribute("placeholder")).toBe("搜索");
     expect(surface.text()).toContain("2 / 2");
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("无匹配结果");
+    await surface.close();
+  });
+
+  test("the pager asks the server for the next page and keeps the document", async () => {
+    const surface = await workspacesScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      return json({
+        workspaces: page === 2 ? [WORKSPACES[1]!] : [WORKSPACES[0]!],
+        officialWorkspaceId: null,
+        pagination: { page, limit: 1, total: 2, totalPages: 2 },
+      });
+    });
+    const navButton = (label: string) =>
+      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ??
+      null;
+    const disabled = (label: string): boolean | undefined =>
+      (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
+
+    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.text()).toContain("1 / 2");
+    expect(rowContaining(surface, "Acme")).not.toBeNull();
+    expect(disabled("Previous")).toBe(true);
+
+    await surface.click(navButton("Next"));
+    expect(surface.sent.filter((request) => request.method === "GET").at(-1)?.url).toContain(
+      "page=2",
+    );
+    expect(rowContaining(surface, "Guild")).not.toBeNull();
+    expect(rowContaining(surface, "Acme")).toBeNull();
+    expect(surface.text()).toContain("Page 2 / 2");
+    expect(disabled("Previous")).toBe(false);
+    expect(disabled("Next")).toBe(true);
     await surface.close();
   });
 
@@ -1890,7 +2126,6 @@ describe("Workspaces screen", () => {
         createElement(WorkspacesTable, {
           locale: "en" as const,
           rows: nextRows,
-          total: nextRows.length,
           query: "",
           busy: false,
           onPlanChange: noop,
@@ -1918,19 +2153,14 @@ describe("Workspaces screen", () => {
 });
 
 describe("Workspaces screen — official workspace card", () => {
-  const runtimeWith = (officialWorkspaceId: string | null) => ({ ...RUNTIME, officialWorkspaceId });
-
   async function page(
-    runtime: "ok" | "failed",
     officialWorkspaceId: string | null,
     respond: Respond = () => json({ workspaces: WORKSPACES }),
     locale: "en" | "zh_CN" = "en",
   ): Promise<Surface> {
     return mount(createElement(WorkspacesPage, { locale }), (request) =>
-      request.url.endsWith("/api/runtime") && request.method === "GET"
-        ? runtime === "ok"
-          ? json(runtimeWith(officialWorkspaceId))
-          : failed()
+      request.method === "GET" && new URL(request.url, "http://localhost").pathname.endsWith("/api/workspaces")
+        ? json({ workspaces: WORKSPACES, officialWorkspaceId })
         : respond(request),
     );
   }
@@ -1942,7 +2172,7 @@ describe("Workspaces screen — official workspace card", () => {
     [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
 
   test("the card names the designated workspace and its id", async () => {
-    const surface = await page("ok", "ws_1");
+    const surface = await page("ws_1");
     expect(surface.text()).toContain("Official workspace");
     expect(designation(surface)).toBe("Acme");
     expect(
@@ -1952,7 +2182,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("no designation paints no selection and withholds Save until the selector changes", async () => {
-    const surface = await page("ok", null);
+    const surface = await page(null);
     const trigger = surface.container.querySelector("#official-workspace");
     expect(trigger?.hasAttribute("data-placeholder")).toBe(true);
     expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
@@ -1972,7 +2202,7 @@ describe("Workspaces screen — official workspace card", () => {
       await act(async () => {});
     };
 
-    const designated = await page("ok", "ws_1");
+    const designated = await page("ws_1");
     await submit(designated);
     expect(designated.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
     expect(designation(designated)).toBe("Acme");
@@ -1984,7 +2214,7 @@ describe("Workspaces screen — official workspace card", () => {
     expect(designated.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
     await designated.close();
 
-    const empty = await page("ok", null);
+    const empty = await page(null);
     await submit(empty);
     expect(empty.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
     expect(designation(empty)).toBe("Not specified");
@@ -1992,7 +2222,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("no designation reads as the empty state and withholds Clear", async () => {
-    const surface = await page("ok", null);
+    const surface = await page(null);
     expect(
       surface.container.querySelector('[data-official-workspace="none"]')?.textContent,
     ).toBe("Not specified");
@@ -2001,7 +2231,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("Save writes the selected workspace with one PATCH and updates the card", async () => {
-    const surface = await page("ok", "ws_1");
+    const surface = await page("ws_1");
     expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
 
     await surface.openSelect(surface.container.querySelector("#official-workspace"));
@@ -2020,7 +2250,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("Clear writes null — an explicit action, never an empty save", async () => {
-    const surface = await page("ok", "ws_1");
+    const surface = await page("ws_1");
     await surface.click(button(surface, "Clear"));
 
     const patches = surface.sent.filter((request) => request.method === "PATCH");
@@ -2036,8 +2266,38 @@ describe("Workspaces screen — official workspace card", () => {
     await surface.close();
   });
 
+  test("Clear stays available when a search leaves the page with no rows", async () => {
+    const surface = await mount(createElement(WorkspacesPage, { locale: "en" }), (request) => {
+      if (request.method === "PATCH") return json({ workspaceId: null });
+      const q = new URL(request.url, "http://localhost").searchParams.get("q") ?? "";
+      const rows = q === "" ? WORKSPACES : [];
+      return json({
+        workspaces: rows,
+        officialWorkspaceId: "ws_1",
+        pagination: { page: 1, limit: 50, total: rows.length, totalPages: rows.length === 0 ? 0 : 1 },
+      });
+    });
+
+    expect((button(surface, "Clear") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.type('input[type="search"]', "zzz");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
+
+    const clear = button(surface, "Clear");
+    expect(clear).not.toBeNull();
+    expect((clear as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.click(clear);
+
+    const patches = surface.sent.filter((request) => request.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toEqual({ workspaceId: null });
+    expect(
+      surface.container.querySelector('[data-official-workspace="none"]')?.textContent,
+    ).toBe("Not specified");
+    await surface.close();
+  });
+
   test("a refused write keeps the localised primary message with the server detail secondary", async () => {
-    const surface = await page("ok", "ws_1", (request) =>
+    const surface = await page("ws_1", (request) =>
       request.method === "PATCH"
         ? json({ error: "workspace not found" }, 400)
         : json({ workspaces: WORKSPACES }),
@@ -2051,12 +2311,10 @@ describe("Workspaces screen — official workspace card", () => {
     await surface.close();
   });
 
-  test("a failed runtime read states it inside the card and keeps the table", async () => {
-    const surface = await page("failed", null);
-    expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
-      "Could not load the official workspace.",
-    );
-    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
+  test("the card is fed by the list read, never a second runtime request", async () => {
+    const surface = await page("ws_1");
+    expect(designation(surface)).toBe("Acme");
+    expect(surface.sent.filter((request) => request.url.endsWith("/api/runtime"))).toHaveLength(0);
     await surface.close();
   });
 });
@@ -2173,18 +2431,46 @@ describe("Bots screen", () => {
     await surface.close();
   });
 
-  test("search filters on the bot name with the N / M counter", async () => {
-    const surface = await botsScreen(() => json({ bots: BOTS }));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const surface = await botsScreen((request) =>
+      json({ bots: serverFiltered(BOTS, request, (row) => [row.name]) }),
+    );
     expect(surface.text()).toContain("3 / 3");
     await surface.type('input[type="search"]', "team");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(rowContaining(surface, "team-a-reviewer")).not.toBeNull();
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
+    expect(surface.sent.at(-1)?.url).toContain("q=team");
 
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain(
       "No matches",
     );
+    await surface.close();
+  });
+
+  test("the pager moves a bot table between server pages", async () => {
+    const surface = await botsScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      return json({
+        bots: page === 2 ? [BOTS[2]!] : [BOTS[0]!, BOTS[1]!],
+        pagination: { page, limit: 2, total: 3, totalPages: 2 },
+      });
+    });
+    const navButton = (label: string) =>
+      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ??
+      null;
+    const disabled = (label: string): boolean | undefined =>
+      (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
+
+    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
+    expect(disabled("Next")).toBe(false);
+    await surface.click(navButton("Next"));
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(rowContaining(surface, "acme-bot")).not.toBeNull();
+    expect(surface.text()).toContain("Page 2 / 2");
+    expect(disabled("Next")).toBe(true);
     await surface.close();
   });
 
@@ -2239,12 +2525,15 @@ describe("Users screen", () => {
     await surface.close();
   });
 
-  test("search filters on the GitHub login with the N / M counter", async () => {
-    const surface = await usersScreen(() => json({ users: USERS }));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const surface = await usersScreen((request) =>
+      json({ users: serverFiltered(USERS, request, (row) => [row.login]) }),
+    );
     expect(surface.text()).toContain("3 / 3");
     await surface.type('input[type="search"]', "yuki");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
+    expect(surface.sent.at(-1)?.url).toContain("q=yuki");
     await surface.type('input[type="search"]', "OCTO");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(rowContaining(surface, "octocat")).not.toBeNull();
@@ -2252,29 +2541,34 @@ describe("Users screen", () => {
   });
 
   test("a non-matching search shows the shared empty state", async () => {
-    const surface = await usersScreen(() => json({ users: USERS }));
+    const surface = await usersScreen((request) =>
+      json({ users: serverFiltered(USERS, request, (row) => [row.login]) }),
+    );
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).not.toContain("No users");
     await surface.close();
   });
 
-  test("an empty list plus a typed query keeps the page empty state", async () => {
+  test("a typed query over an empty table reads as no matches", async () => {
     const surface = await usersScreen(() => json({ users: [] }));
     await surface.type('input[type="search"]', "zzz");
     const empty = surface.container.querySelector('[data-slot="empty-state"]');
-    expect(empty?.textContent).toContain("No users");
-    expect(empty?.textContent).not.toContain("No matches");
+    expect(empty?.textContent).toContain("No matches");
+    expect(empty?.textContent).not.toContain("No users");
     await surface.close();
   });
 
   test("a zh_CN render shows Chinese copy for the page and the search control", async () => {
-    const surface = await usersScreen(() => json({ users: USERS }), "zh_CN");
+    const surface = await usersScreen(
+      (request) => json({ users: serverFiltered(USERS, request, (row) => [row.login]) }),
+      "zh_CN",
+    );
     expect(surface.text()).toContain("此平台上的所有账号。");
     const input = surface.container.querySelector('input[type="search"]');
     expect(input?.getAttribute("placeholder")).toBe("搜索");
     await surface.type('input[type="search"]', "yuki");
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
     await surface.close();
   });
 });
@@ -2462,6 +2756,98 @@ describe("Support access screen", () => {
     await surface.close();
   });
 
+  test("the workspace picker searches past the first 200 workspaces", async () => {
+    const many = Array.from({ length: 205 }, (_, index) => ({
+      ...WORKSPACES[0]!,
+      id: `ws-${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    const surface = await supportScreen((request) => {
+      if (request.url.endsWith("/support-grants")) return json({ grants: [] });
+      const url = new URL(request.url, "http://localhost");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const limit = Number(url.searchParams.get("limit") ?? "50");
+      const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+      const matches = many.filter((row) => q === "" || row.name.toLowerCase().includes(q));
+      return json({
+        workspaces: matches.slice((page - 1) * limit, page * limit),
+        pagination: { page, limit, total: matches.length, totalPages: Math.ceil(matches.length / limit) },
+      });
+    });
+
+    expect(surface.text()).toContain("Page 1 / 5");
+    await surface.type('input[type="search"]', "Workspace 205");
+    expect(surface.sent.some((request) => request.url.includes("q=Workspace%20205"))).toBe(true);
+
+    await surface.openSelect(surface.container.querySelector("#grant-workspace"));
+    expect(await surface.pickOption("Workspace 205")).not.toBeNull();
+    await surface.type("#grant-operator", "ops");
+    await surface.type("#grant-reason", "incident 42");
+    await act(async () => {
+      surface.container
+        .querySelector("form")
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+
+    const posts = surface.sent.filter((request) => request.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect((posts[0]?.body as { workspaceId?: string } | undefined)?.workspaceId).toBe("ws-205");
+    await surface.close();
+  });
+
+  test("a failed picker page refresh reports it and Retry loads the requested page", async () => {
+    const many = Array.from({ length: 120 }, (_, index) => ({
+      ...WORKSPACES[0]!,
+      id: `ws-${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    let failing = false;
+    const surface = await supportScreen((request) => {
+      if (request.url.endsWith("/support-grants")) return json({ grants: [] });
+      if (failing) return failed();
+      const url = new URL(request.url, "http://localhost");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const limit = Number(url.searchParams.get("limit") ?? "50");
+      return json({
+        workspaces: many.slice((page - 1) * limit, page * limit),
+        pagination: { page, limit, total: many.length, totalPages: Math.ceil(many.length / limit) },
+      });
+    });
+
+    expect(surface.text()).toContain("Page 1 / 3");
+    failing = true;
+    const next = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Next",
+    );
+    await surface.click(next ?? null);
+
+    expect(surface.sent.some((request) => request.url.includes("page=2"))).toBe(true);
+    expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Could not load the workspace list.",
+    );
+    // The stale page stays labelled as page 1, not as the requested page 2.
+    expect(surface.text()).toContain("Page 1 / 3");
+    expect(next?.disabled).toBe(true);
+
+    failing = false;
+    const retry = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Retry",
+    );
+    await surface.click(retry ?? null);
+
+    expect(surface.container.querySelector('[role="alert"]')).toBeNull();
+    expect(surface.text()).toContain("Page 2 / 3");
+    const nextAfterRetry = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Next",
+    );
+    expect(nextAfterRetry?.disabled).toBe(false);
+    await surface.close();
+  });
+
   test("a zh_CN render shows the page's dictionary copy", async () => {
     const surface = await supportScreen(respondWith(() => []), "zh_CN");
     expect(surface.text()).toContain("支持访问");
@@ -2511,18 +2897,34 @@ describe("Usage screen", () => {
     await surface.close();
   });
 
-  test("search filters the loaded rows with the N / M counter", async () => {
-    const surface = await usageScreen(() => json(USAGE));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const surface = await usageScreen((request) =>
+      json({
+        month: USAGE.month,
+        workspaces: serverFiltered(USAGE.workspaces, request, (row) => [
+          row.workspaceName,
+          row.workspaceSlug,
+        ]),
+      }),
+    );
     expect(surface.text()).toContain("3 / 3");
     await surface.type('input[type="search"]', "guild");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
     expect(rowContaining(surface, "Gamma")).not.toBeNull();
     await surface.close();
   });
 
   test("a non-matching search and an empty deployment borrow the existing empty states", async () => {
-    const surface = await usageScreen(() => json(USAGE));
+    const surface = await usageScreen((request) =>
+      json({
+        month: USAGE.month,
+        workspaces: serverFiltered(USAGE.workspaces, request, (row) => [
+          row.workspaceName,
+          row.workspaceSlug,
+        ]),
+      }),
+    );
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     await surface.close();

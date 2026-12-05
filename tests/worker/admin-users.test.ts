@@ -167,3 +167,82 @@ describe("GET /_internal_admin/api/users", () => {
     expect((await api(db, null)).status).toBe(404);
   });
 });
+
+
+type UsersBody = {
+  users: UserRow[];
+  pagination: { page: number; limit: number; total: number; totalPages: number };
+};
+
+async function usersPage(db: TestD1, query = ""): Promise<Response> {
+  const headers: Record<string, string> = {
+    Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}`,
+  };
+  return worker.fetch(
+    new Request(`https://worker.local/_internal_admin/api/users${query}`, { headers }),
+    envFor(db, { DEPLOYMENT_MODE: "saas" }),
+  );
+}
+
+async function usersBody(db: TestD1, query = ""): Promise<UsersBody> {
+  const res = await usersPage(db, query);
+  expect(res.status).toBe(200);
+  return (await res.json()) as UsersBody;
+}
+
+function capturingDb(db: TestD1): { db: TestD1; sqls: string[] } {
+  const sqls: string[] = [];
+  return {
+    db: {
+      ...db,
+      prepare(query: string) {
+        sqls.push(query);
+        return db.prepare(query);
+      },
+    },
+    sqls,
+  };
+}
+
+describe("GET /_internal_admin/api/users paging", () => {
+  function pagedFixture(): TestD1 {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertUser(db, "zeta");
+    insertUser(db, "Alpha");
+    return db;
+  }
+
+  test("defaults to page 1 / limit 50 and answers the paging envelope", async () => {
+    const db = pagedFixture();
+    const body = await usersBody(db);
+    expect(body.pagination).toEqual({ page: 1, limit: 50, total: 3, totalPages: 1 });
+    expect(body.users.map((row) => row.login)).toEqual(["Alpha", OPERATOR, "zeta"]);
+  });
+
+  test("a page slices the rows and keeps the matching total", async () => {
+    const db = pagedFixture();
+    const body = await usersBody(db, "?page=2&limit=2");
+    expect(body.users.map((row) => row.login)).toEqual(["zeta"]);
+    expect(body.pagination).toEqual({ page: 2, limit: 2, total: 3, totalPages: 2 });
+  });
+
+  test("q filters the login case-insensitively through instr", async () => {
+    const db = pagedFixture();
+    const captured = capturingDb(db);
+    const body = await usersBody(captured.db, "?q=ALP");
+    expect(body.users.map((row) => row.login)).toEqual(["Alpha"]);
+    expect(body.pagination.total).toBe(1);
+    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
+    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+  });
+
+  test("invalid page, limit and an oversized q are 400", async () => {
+    const db = pagedFixture();
+    expect((await usersPage(db, "?page=0")).status).toBe(400);
+    expect((await usersPage(db, "?page=x")).status).toBe(400);
+    expect((await usersPage(db, "?limit=0")).status).toBe(400);
+    expect((await usersPage(db, `?q=${"x".repeat(201)}`)).status).toBe(400);
+    expect((await usersPage(db, "?limit=1000")).status).toBe(200);
+  });
+});

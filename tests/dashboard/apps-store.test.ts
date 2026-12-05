@@ -806,7 +806,7 @@ describe("bot scope transitions (contract § 7.1)", () => {
     seedScopedBot(db, "bot-a", { workspaceId: WS, name: "Zulu" });
     seedScopedBot(db, "bot-dead", { workspaceId: WS, deleted: true, name: "Alpha" });
 
-    const rows = await listBotScopes(db);
+    const { rows } = await listBotScopes(db, { page: 1, limit: 50, q: "" });
     expect(rows.map((row) => row.id)).toEqual(["bot-b", "bot-a"]);
     expect(rows[0]).toMatchObject({
       id: "bot-b",
