@@ -27,6 +27,9 @@ import {
   type AdapterScript,
 } from "../worker/helpers/check-reconcile";
 import { readAttemptCheckProof } from "../../src/store/review-route-store";
+import { readAttemptEvents } from "../../src/store/attempt-log-store";
+import { deliveryKeyOf } from "../../src/store/review-route-store";
+import { REVIEW_LEVEL_KEY } from "../../src/dashboard/runtime-config-store";
 
 const { createReviewConsumer, priorAttemptStopEvidence } = await import("../../src/pipeline/consumer");
 const { attemptSandboxId, markAttemptRevoked, readAttemptActivation, reviewAttemptSandbox } = await import(
@@ -638,6 +641,16 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
     expect(refusal?.fields.prior_attempt_id).toBe(prior.attemptId);
     expect(refusal?.fields.succession).toBe("running");
+    const probe = db.raw
+      .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = 'consumer_succession_probed'")
+      .get() as { attempt_id: string | null; delivery_key: string; data_json: string };
+    expect(probe.attempt_id).toBeNull();
+    expect(probe.delivery_key).toBe(deliveryKeyOf(makePayload()));
+    expect(JSON.parse(probe.data_json)).toEqual({
+      prior_attempt_id: prior.attemptId,
+      evidence: "running",
+      probe_due: "hard_stop",
+    });
   });
 
   test("a thrown revoke keeps the PR and its row", async () => {
@@ -757,6 +770,65 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
       expect(rowsOf(db)).toEqual([started[0]!]);
       expect(revokedAtOf(db, prior.attemptId)).not.toBeNull();
       expect(h.messageRetryCalls).toHaveLength(0);
+    });
+  });
+});
+
+describe("attempt-correlated delivery events", () => {
+  test("a handoff binds the delivery's earlier events to the attempt and its final outcome follows it", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(payload)));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    const handoff = db.raw
+      .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+      .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+    expect(handoff).toBeDefined();
+    const events = await readAttemptEvents(db, handoff!.attempt_id);
+    const eventsOf = (name: string) => events.filter((event) => event.event === name);
+
+    expect(eventsOf("consumer_handoff_created")).toHaveLength(1);
+    expect(eventsOf("consumer_handoff_created")[0]!.attempt_id).toBe(handoff!.attempt_id);
+    // Written before the handoff, bound to the attempt by its backfill.
+    expect(eventsOf("consumer_admission_decided")).toHaveLength(1);
+    expect(eventsOf("consumer_admission_decided")[0]!.attempt_id).toBe(handoff!.attempt_id);
+    expect(eventsOf("consumer_workflow_create")[0]!.data.outcome).toBe("created");
+    const finished = eventsOf("consumer_delivery_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]!.data.kind).toBe("routed");
+    expect(finished[0]!.attempt_id).toBeNull();
+    expect(finished[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+  });
+
+  test("a degraded operator default stores one consumer_settings_degraded", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, ?, datetime('now'), 'tester')",
+      )
+      .run(REVIEW_LEVEL_KEY, "sideways");
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    const rows = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_settings_degraded'")
+      .all() as Array<{ data_json: string }>;
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!.data_json)).toEqual({
+      setting: "default_review_level",
+      fallback: "default",
     });
   });
 });

@@ -832,3 +832,64 @@ describe("claimIdempotency", () => {
     expect(log.warn.mock.calls[0]?.[1]).toContain("D1 fallback");
   });
 });
+
+/** A DB whose attempt-event batch write fails: a log write must change no outcome. */
+function eventWriteFaultDb(db: D1Database): D1Database {
+  const doomed = new WeakSet<object>();
+  return {
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      if (query.includes("review_attempt_events")) doomed.add(statement as unknown as object);
+      return statement;
+    },
+    batch(statements: Parameters<D1Database["batch"]>[0]) {
+      if (statements.some((statement) => doomed.has(statement as unknown as object))) {
+        return Promise.reject(new Error("attempt event store down (test injection)"));
+      }
+      return db.batch(statements);
+    },
+  } as unknown as D1Database;
+}
+
+describe("handleReviewJob — the enqueued delivery is a durable fact", () => {
+  test("webhook_enqueued stores the delivery key and a null attempt id", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1();
+
+    const outcome = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kv, queue, db as unknown as D1Database),
+      log: makeLog(),
+    });
+
+    expect(outcome.kind).toBe("enqueued");
+    const rows = db.raw
+      .query("SELECT attempt_id, delivery_key, outcome, data_json FROM review_attempt_events WHERE event = 'webhook_enqueued'")
+      .all() as Array<{ attempt_id: string | null; delivery_key: string; outcome: string; data_json: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.attempt_id).toBeNull();
+    expect(rows[0]!.delivery_key).toBe(deliveryKeyOf(sent[0]!));
+    expect(rows[0]!.outcome).toBe("ok");
+    expect(JSON.parse(rows[0]!.data_json)).toEqual({
+      github_delivery_id: null,
+      event: "pull_request",
+      action: "opened",
+      attach_delivery_id: null,
+    });
+  });
+
+  test("a failed event write never changes the enqueue", async () => {
+    const { kv, store } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    const outcome = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kv, queue, eventWriteFaultDb(db)),
+      log: makeLog(),
+    });
+
+    expect(outcome.kind).toBe("enqueued");
+    expect(sent).toHaveLength(1);
+    expect(store.size).toBe(1);
+  });
+});

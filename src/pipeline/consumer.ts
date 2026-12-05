@@ -128,6 +128,7 @@ import { createArtifactStore } from "../store/artifact-store";
 import { createFailureStore, QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { type PublicationRow } from "../store/finding-lifecycle";
 import { rerunCheckRunIdOfAttemptKey } from "../store/review-checks";
+import { appendAttemptEvents } from "../store/attempt-log-store";
 import { type Scope } from "../../packages/shared/src/recheck-wire";
 import type { D1Like } from "../store/types";
 import { getSandbox, type ReviewSandbox } from "./sandbox";
@@ -245,6 +246,27 @@ export const defaultConsumerLog: ConsumerLog = {
   error: (fields, msg) => console.error(JSON.stringify({ ...fields, msg: msg ?? "" })),
 };
 
+/**
+ * A reader's fallback is a durable fact. The reader's `warn` callback is
+ * synchronous, so this write is fire-and-forget: a fault is swallowed by the
+ * store and can never change the read or the delivery.
+ */
+function emitSettingsDegraded(
+  deps: ProcessDeps,
+  payload: ReviewJobPayload,
+  setting: "check_budgets" | "concurrency" | "attempt_cap",
+  fallback: unknown,
+): void {
+  void appendAttemptEvents(deps.env.DB, [
+    {
+      source: "consumer",
+      event: "consumer_settings_degraded",
+      delivery_key: deliveryKeyOf(payload),
+      data: { setting, fallback },
+    },
+  ]);
+}
+
 
 
 const GUARD_RETRY_DELAYS_SECONDS: Record<ReviewLevel, readonly number[]> = {
@@ -275,7 +297,13 @@ async function markQueuedBehindInflightRow(
   try {
     const read = await boundedBestEffort(
       readCheckBudgets(deps.env.DB, {
-        warn: (readerFields, msg) => deps.log.warn({ ...payloadIdentityFields(payload), ...readerFields }, msg),
+        warn: (readerFields, msg) => {
+          deps.log.warn({ ...payloadIdentityFields(payload), ...readerFields }, msg);
+          emitSettingsDegraded(deps, payload, "check_budgets", {
+            update_ms: readerFields.update_ms,
+            terminalize_ms: readerFields.terminalize_ms,
+          });
+        },
       }),
       CHECK_UPDATE_DEFAULT,
     );
@@ -329,6 +357,7 @@ async function handleGuardHeld(
   commentClaimConsumed: boolean,
 ): Promise<void> {
   const fields = { ...toBaseFields(message.body), ...admission };
+  const deliveryKey = deliveryKeyOf(message.body);
   const cause = admission.error_cause === undefined ? "" : `; cause ${admission.error_cause}`;
   const heldBecause = `held by ${admission.reason} (system_cap ${admission.system_cap}, workspace_cap ${admission.workspace_cap}${cause})`;
   const what = admission.reason === "pr-held" ? "review already in flight" : "review not admitted";
@@ -372,6 +401,20 @@ async function handleGuardHeld(
         fields,
         `${what} — scheduling delayed retry in ${delaySeconds}s (attempt ${message.attempts}; ${heldBecause})`,
       );
+      await appendAttemptEvents(deps.env.DB, [
+        {
+          source: "consumer",
+          event: "consumer_guard_retry",
+          delivery_key: deliveryKey,
+          data: {
+            delay_s: delaySeconds,
+            delivery_attempt: message.attempts,
+            held_head_sha: heldHeadSha,
+            claim_restored: claim === "none" ? null : claim === "restored",
+            reason: "guard_held",
+          },
+        },
+      ]);
       message.retry({ delaySeconds });
       return;
     }
@@ -397,6 +440,14 @@ async function handleGuardHeld(
       });
     }
     message.ack();
+    await appendAttemptEvents(deps.env.DB, [
+      {
+        source: "consumer",
+        event: "consumer_delivery_dropped",
+        delivery_key: deliveryKey,
+        data: { delivery_attempt: message.attempts, kind: "benign_duplicate", reason: admission.reason },
+      },
+    ]);
     return;
   }
   try {
@@ -416,6 +467,14 @@ async function handleGuardHeld(
     );
   }
   message.ack();
+  await appendAttemptEvents(deps.env.DB, [
+    {
+      source: "consumer",
+      event: "consumer_delivery_dropped",
+      delivery_key: deliveryKey,
+      data: { delivery_attempt: message.attempts, kind: "owed", reason: admission.reason },
+    },
+  ]);
   const headSha = payloadSha ?? "";
   if (headSha !== "") {
     const claimKey = kvClaimKey(message.body, headSha);
@@ -1342,6 +1401,17 @@ export function createReviewConsumer(
       // keeps an absent stamp absent.
       const sentAtMs = queueStampOf(message.timestamp);
       const outcome = await processMessage(message.body, deps, message.attempts, starter, sentAtMs);
+      // A throw ends the delivery without a return and writes no finished event.
+      // No attempt id is known here, so the read path selects it by the
+      // delivery key the handoff row carries.
+      await appendAttemptEvents(env.DB, [
+        {
+          source: "consumer",
+          event: "consumer_delivery_finished",
+          delivery_key: deliveryKeyOf(message.body),
+          data: { kind: outcome.kind, reason: null },
+        },
+      ]);
       if (outcome.kind === "guard-held") {
         await handleGuardHeld(
           message,
@@ -1588,6 +1658,14 @@ async function processMessage(
           { ...baseFields, event: "review_level_degraded", level: fallback.value },
           "operator default review level read degraded — using the documented default",
         );
+        await appendAttemptEvents(deps.env.DB, [
+          {
+            source: "consumer",
+            event: "consumer_settings_degraded",
+            delivery_key: deliveryKey,
+            data: { setting: "default_review_level", fallback: fallback.value },
+          },
+        ]);
       }
     }
     const appCfg = await resolveAppConfig(payload, deps);
@@ -1597,7 +1675,10 @@ async function processMessage(
     assertAppConfigComplete(appCfg, customProviders, modelOverrides, payload.botRef.appId);
     const admissionFields = baseFields;
     const concurrency = await readReviewConcurrency(deps.env.DB, workspaceId, {
-      warn: (readerFields, msg) => deps.log.warn({ ...admissionFields, ...readerFields }, msg),
+      warn: (readerFields, msg) => {
+        deps.log.warn({ ...admissionFields, ...readerFields }, msg);
+        emitSettingsDegraded(deps, payload, "concurrency", readerFields.effective);
+      },
     });
     const lifecycleScope: Scope = {
       appId: payload.botRef.appId,
@@ -1622,8 +1703,10 @@ async function processMessage(
       const capMs =
         deps.attemptCapMs ??
         (await readReviewAttemptCapMs(deps.env.DB, {
-          warn: (readerFields, msg) =>
-            deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg),
+          warn: (readerFields, msg) => {
+            deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg);
+            emitSettingsDegraded(deps, payload, "attempt_cap", null);
+          },
         }));
       deadlineMs = (previousHandoff?.createdMs ?? roundStartedAt) + capMs;
     }
@@ -1648,12 +1731,21 @@ async function processMessage(
       (await priorAttemptProbeDue(deps.env.DB, admission, probeNowMs))
     ) {
       const priorAttemptId = admission.heldAttemptId;
+      const probeDue = admission.heldExpired ? "guard_expired" : "hard_stop";
       const evidence = await priorAttemptStopEvidence(
         deps.env.DB,
         deps.getSandbox,
         deps.env.SANDBOX,
         priorAttemptId,
       );
+      await appendAttemptEvents(deps.env.DB, [
+        {
+          source: "consumer",
+          event: "consumer_succession_probed",
+          delivery_key: deliveryKey,
+          data: { prior_attempt_id: priorAttemptId, evidence, probe_due: probeDue },
+        },
+      ]);
       if (evidence === "no-container" || evidence === "revoked") {
         admission = await acquireInflight(deps.env.DB, inflightKey, {
           ...admissionOpts,
@@ -1669,6 +1761,21 @@ async function processMessage(
         );
       }
     }
+    const heldRefusal = !admission.ok && admission.reason === "pr-held" ? admission : null;
+    await appendAttemptEvents(deps.env.DB, [
+      {
+        source: "consumer",
+        event: "consumer_admission_decided",
+        delivery_key: deliveryKey,
+        data: {
+          reason: admission.ok ? "ok" : admission.reason,
+          held_attempt_id: heldRefusal?.heldAttemptId ?? null,
+          held_expired: heldRefusal?.heldExpired ?? null,
+          guard_ttl_s: ttlSeconds,
+          deadline_ms: deadlineMs,
+        },
+      },
+    ]);
     if (!admission.ok) {
       const errorCause = admission.reason === "error" ? describeInflightError(admission.cause) : undefined;
       const refusal: AdmissionRefusalFields = {
@@ -1695,8 +1802,13 @@ async function processMessage(
     inflight = { key: inflightKey, attemptId, ttlSeconds };
     if (deps.checks !== undefined) {
       checkBudgets = await readCheckBudgets(deps.env.DB, {
-        warn: (readerFields, msg) =>
-          deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg),
+        warn: (readerFields, msg) => {
+          deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg);
+          emitSettingsDegraded(deps, payload, "check_budgets", {
+            update_ms: readerFields.update_ms,
+            terminalize_ms: readerFields.terminalize_ms,
+          });
+        },
       });
       const earlyHeadSha = payload.head_sha || (await readWatermark("fail-open: reviewing normally"))?.headSha || null;
       if (earlyHeadSha !== null) {
@@ -1817,6 +1929,26 @@ async function processMessage(
       );
       return { kind: "routed" };
     }
+    // The one write that binds this delivery's pre-admission rows to the
+    // attempt (spec § Correlation): without the option they never join the
+    // attempt's budget or read.
+    await appendAttemptEvents(
+      deps.env.DB,
+      [
+        {
+          source: "consumer",
+          event: "consumer_handoff_created",
+          attempt_id: attemptId,
+          delivery_key: deliveryKey,
+          data: {
+            deadline_ms: handoff.deadlineMs ?? deadlineMs,
+            created_ms: handoff.createdMs,
+            enqueued_ms: handoff.enqueuedMs,
+          },
+        },
+      ],
+      { backfillDeliveryKey: true },
+    );
     if (commentClaimConsumed) {
       await clearCommentClaimPayload(deps.env.DB, payload).catch((err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
@@ -1854,6 +1986,16 @@ async function processMessage(
     };
     try {
       const verdict = await startAttempt(deps, attemptRef);
+      await appendAttemptEvents(deps.env.DB, [
+        {
+          source: "consumer",
+          event: "consumer_workflow_create",
+          attempt_id: attemptId,
+          delivery_key: deliveryKey,
+          workflow_instance: attemptId,
+          data: { outcome: "created" },
+        },
+      ]);
       await markAttemptHandoff(deps.env.DB, deliveryKey, "created", Date.now());
       if (verdict !== "exists") {
         inflight = null;
@@ -1873,10 +2015,28 @@ async function processMessage(
           },
           `workflow instance creation was not confirmed — acked without a retry, the handoff stays for recovery (${err.message})`,
         );
+        await appendAttemptEvents(deps.env.DB, [
+          {
+            source: "consumer",
+            event: "consumer_workflow_create",
+            attempt_id: attemptId,
+            delivery_key: deliveryKey,
+            data: { outcome: "ambiguous" },
+          },
+        ]);
         return { kind: "routed" };
       }
       if (err instanceof WorkflowCreateFailedError) {
         await markAttemptHandoff(deps.env.DB, deliveryKey, "failed", Date.now());
+        await appendAttemptEvents(deps.env.DB, [
+          {
+            source: "consumer",
+            event: "consumer_workflow_create",
+            attempt_id: attemptId,
+            delivery_key: deliveryKey,
+            data: { outcome: "failed" },
+          },
+        ]);
         throw err;
       }
       inflight = null;

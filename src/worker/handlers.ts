@@ -14,6 +14,7 @@ import type { SharedBotRefusal } from "../dashboard/entitlement";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
+import { appendAttemptEvents } from "../store/attempt-log-store";
 import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
 
@@ -477,6 +478,23 @@ export async function handleReviewJob(
   if (key !== null) {
     await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log);
   }
+  // Best-effort: the delivery is already on the queue, so a log-write fault must
+  // never turn a successful enqueue into a retry.
+  await appendAttemptEvents(deps.env.DB, [
+    {
+      source: "webhook",
+      event: "webhook_enqueued",
+      delivery_key: deliveryKeyOf(outgoing),
+      outcome: "ok",
+      data: {
+        // The webhook face holds GitHub's delivery id, not this handler.
+        github_delivery_id: null,
+        event: outgoing.triggered_by,
+        action: outgoing.action,
+        attach_delivery_id: outgoing.attachDeliveryId ?? null,
+      },
+    },
+  ]);
   deps.log.info(fields, "review job enqueued");
   return { kind: "enqueued", payload: outgoing };
 }
