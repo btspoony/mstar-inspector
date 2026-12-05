@@ -1,0 +1,181 @@
+import { describe, expect, test } from "bun:test";
+import {
+  ATTEMPT_PHASES,
+  CHUNK_MAX_BYTES,
+  EVENT_DATA_MAX_BYTES,
+  LOG_EVENT_KEYS,
+  LOG_EVENT_VERSION,
+  REVIEW_HALT_STATES,
+  WEBHOOK_PREPARE_STEPS,
+  buildAttemptEvent,
+  type AttemptEventEnvelope,
+  type AttemptEventInput,
+  type AttemptEventSource,
+} from "../../src/contracts/log-event";
+import type { ReviewHaltState } from "../../src/pipeline/consumer";
+import type { AttemptPhase as PipelineAttemptPhase } from "../../src/pipeline/review-attempt-execution";
+
+const NOW = Date.UTC(2026, 11, 5, 15, 29, 51, 535);
+
+/**
+ * Compile-time parity with the owners of the two vocabularies the contract
+ * duplicates to stay pure: `HALT_SETTLEMENT`'s keys and `AttemptPhase`. A new
+ * member on either side that this contract does not carry breaks typecheck.
+ */
+const haltParity: readonly ReviewHaltState[] = REVIEW_HALT_STATES;
+const phaseParity: readonly PipelineAttemptPhase[] = ATTEMPT_PHASES;
+type MissingHalt = Exclude<ReviewHaltState, (typeof REVIEW_HALT_STATES)[number]>;
+type MissingPhase = Exclude<PipelineAttemptPhase, (typeof ATTEMPT_PHASES)[number]>;
+const haltIsComplete: MissingHalt extends never ? true : never = true;
+const phaseIsComplete: MissingPhase extends never ? true : never = true;
+
+const BASE: AttemptEventInput = { source: "consumer", event: "consumer_delivery_finished" };
+
+function built(input: AttemptEventInput, nowMs = NOW): AttemptEventEnvelope {
+  const event = buildAttemptEvent(input, nowMs);
+  if (event === null) throw new Error(`expected an envelope for ${input.event}`);
+  return event;
+}
+
+describe("attempt event envelope", () => {
+  test("carries every always-present key, with an explicit null for the unobserved ones", () => {
+    const event = built(BASE);
+    const alwaysPresent = LOG_EVENT_KEYS.filter((key) => key !== "content");
+    expect(new Set(Object.keys(event))).toEqual(new Set(alwaysPresent));
+    expect("content" in event).toBe(false);
+    expect(event.v).toBe(LOG_EVENT_VERSION);
+    expect(event.ts).toBe(new Date(NOW).toISOString());
+    expect(event.source).toBe("consumer");
+    expect(event.event).toBe("consumer_delivery_finished");
+    for (const key of [
+      "attempt_id",
+      "delivery_key",
+      "workflow_instance",
+      "phase",
+      "stage",
+      "outcome",
+      "error_code",
+      "duration_ms",
+    ] as const) {
+      expect(event[key]).toBeNull();
+    }
+    expect(event.data).toEqual({});
+  });
+
+  test("rejects an unknown top-level input key", () => {
+    const input = { ...BASE, extra: true } as unknown as AttemptEventInput;
+    expect(buildAttemptEvent(input, NOW)).toBeNull();
+  });
+
+  test("rejects an unknown member of any envelope enum", () => {
+    expect(buildAttemptEvent({ ...BASE, source: "mystery" as AttemptEventSource }, NOW)).toBeNull();
+    expect(
+      buildAttemptEvent({ ...BASE, event: "mystery" as AttemptEventInput["event"] }, NOW),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent({ ...BASE, outcome: "mystery" as AttemptEventInput["outcome"] }, NOW),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent({ ...BASE, phase: "mystery" as AttemptEventInput["phase"] }, NOW),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent({ ...BASE, stage: "mystery" as AttemptEventInput["stage"] }, NOW),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent({ ...BASE, error_code: "review.mystery" as AttemptEventInput["error_code"] }, NOW),
+    ).toBeNull();
+  });
+
+  test("rejects a negative or fractional duration_ms", () => {
+    expect(buildAttemptEvent({ ...BASE, duration_ms: -1 }, NOW)).toBeNull();
+    expect(buildAttemptEvent({ ...BASE, duration_ms: 1.5 }, NOW)).toBeNull();
+    expect(buildAttemptEvent({ ...BASE, duration_ms: Number.NaN }, NOW)).toBeNull();
+    expect(built({ ...BASE, duration_ms: 0 }).duration_ms).toBe(0);
+    expect(built({ ...BASE, duration_ms: 298_671 }).duration_ms).toBe(298_671);
+  });
+
+  test("cuts an over-bound data value and names its key in data.truncated", () => {
+    // Non-hex on purpose: a 40+ hex run is itself secret-shaped and would be
+    // redacted before the byte bound applies.
+    const event = built({ ...BASE, data: { detail: "x".repeat(EVENT_DATA_MAX_BYTES) } });
+    expect(event.data.truncated).toEqual(["detail"]);
+    expect(typeof event.data.detail).toBe("string");
+    expect(new TextEncoder().encode(JSON.stringify(event.data)).length).toBeLessThanOrEqual(
+      EVENT_DATA_MAX_BYTES,
+    );
+  });
+
+  test("replaces a reserved-key value with the redaction marker", () => {
+    const event = built({ ...BASE, data: { access_token: "ghp_abcdefghijklmnopqrst", detail: "kept" } });
+    expect(event.data.access_token).toBe("[REDACTED]");
+    expect(event.data.detail).toBe("kept");
+  });
+
+  test("removes a secret shape and an exact secret from a data string", () => {
+    const shaped = built({ ...BASE, data: { detail: "token is ghp_abcdefghijklmnopqrst" } });
+    expect(shaped.data.detail).not.toContain("ghp_");
+    expect(shaped.data.detail).toContain("[REDACTED]");
+    const exact = built({
+      ...BASE,
+      data: { detail: "value=exact-secret-value" },
+      secrets: ["exact-secret-value"],
+    });
+    expect(exact.data.detail).not.toContain("exact-secret-value");
+  });
+
+  test("carries content only on sandbox_output, cut to the chunk bound", () => {
+    const chunk = built({
+      ...BASE,
+      source: "sandbox",
+      event: "sandbox_output",
+      content: "x".repeat(CHUNK_MAX_BYTES + 32),
+    });
+    expect(typeof chunk.content).toBe("string");
+    expect(new TextEncoder().encode(chunk.content!).length).toBeLessThanOrEqual(CHUNK_MAX_BYTES);
+    const other = built({ ...BASE, content: "not a stream" });
+    expect("content" in other).toBe(false);
+  });
+});
+
+describe("enums closed by the emit-point inventory", () => {
+  test("halt is exactly HALT_SETTLEMENT's keys", () => {
+    expect(REVIEW_HALT_STATES).toEqual(["paused-platform", "blocked-deployment-gate"]);
+    expect(haltParity).toEqual(REVIEW_HALT_STATES);
+    expect(haltIsComplete).toBe(true);
+    for (const halt of REVIEW_HALT_STATES) {
+      expect(
+        built({ source: "consumer", event: "consumer_batch_halted", data: { halt, batch_size: 1 } }).data
+          .halt,
+      ).toBe(halt);
+      expect(
+        built({ source: "consumer", event: "consumer_halt_settle_failed", data: { halt, detail: "x" } })
+          .data.halt,
+      ).toBe(halt);
+    }
+    expect(
+      buildAttemptEvent(
+        { source: "consumer", event: "consumer_batch_halted", data: { halt: "halted" } },
+        NOW,
+      ),
+    ).toBeNull();
+  });
+
+  test("webhook_prepare_failed.step is the closed set of runBeforeEnqueue labels", () => {
+    expect(WEBHOOK_PREPARE_STEPS).toEqual([
+      "pre-enqueue hook failed — the refusal still holds",
+      "pre-enqueue hook failed — enqueueing anyway",
+    ]);
+    for (const step of WEBHOOK_PREPARE_STEPS) {
+      expect(
+        built({ source: "webhook", event: "webhook_prepare_failed", data: { step, detail: "x" } }).data
+          .step,
+      ).toBe(step);
+    }
+    expect(
+      buildAttemptEvent(
+        { source: "webhook", event: "webhook_prepare_failed", data: { step: "anything else" } },
+        NOW,
+      ),
+    ).toBeNull();
+  });
+});
