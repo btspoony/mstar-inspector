@@ -55,6 +55,7 @@ import { injectSpaBoot, type SpaBoot } from "../spa/boot";
 import { documentFaceOf, pageDocumentTitle } from "../spa/document-title";
 import { localizeDocument } from "./document-locale";
 import {
+  APP_ASSET_CACHE_CONTROL,
   DASHBOARD_ROOT_PATHS,
   isSpaAssetPath,
   matchSpaRoute,
@@ -432,7 +433,17 @@ export function spaDispatch(): MiddlewareHandler<{ Bindings: Env; Variables: Das
       return serveSpaIndex(c);
     }
     if (pathname === "/index.html") return serveSpaIndex(c);
-    if (isSpaAssetPath(pathname)) return assets.fetch(new URL(c.req.url)) as unknown as Promise<Response>;
+    if (isSpaAssetPath(pathname)) {
+      const asset = await assets.fetch(new URL(c.req.url));
+      if (!asset.ok) return asset as unknown as Response;
+      // A fetch response's headers are immutable; rebuild them with the policy.
+      const headers: Record<string, string> = {};
+      asset.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+      headers["cache-control"] = APP_ASSET_CACHE_CONTROL;
+      return new Response(asset.body, { status: asset.status, headers });
+    }
     return next();
   };
 }
