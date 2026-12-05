@@ -3,6 +3,12 @@
  * one prune primitive. Persistence is best-effort and never changes a review
  * outcome — `appendAttemptEvents` reports a refused or abandoned write, never
  * throws (spec § Persistence failure and latency, I6).
+ *
+ * The per-attempt budget is enforced INSIDE the write statements: an event
+ * insert is a guarded `INSERT ... SELECT` whose guard reads the committed row
+ * count, so two concurrent writers can never both spend the same remaining
+ * capacity. Two slots of `ATTEMPT_MAX_EVENTS` are reserved for the cut markers,
+ * which keeps every stored attempt at or under the published cap.
  */
 import {
   ATTEMPT_LOG_RETENTION_DAYS,
@@ -26,6 +32,10 @@ import type { D1Like, D1StatementLike } from "./types";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PERSIST_FAILED_EVENT = "attempt_log_persist_failed";
+const BACKFILL_DROPPED_EVENT = "attempt_log_backfill_dropped";
+const MARKER_EVENT = "log_budget_exhausted";
+/** One slot for the event cut, one for the chunk cut; ordinary rows get the rest. */
+const ORDINARY_EVENT_CAP = ATTEMPT_MAX_EVENTS - 2;
 
 type EventRow = {
   id: number;
@@ -44,163 +54,226 @@ type EventRow = {
   content: string | null;
 };
 
-type AttemptBudget = { events: number; chunks: number; exhausted: number };
+const PLAIN_INSERT_SQL = `INSERT INTO review_attempt_events
+  (attempt_id, ts_ms, source, event, delivery_key, workflow_instance,
+   phase, stage, outcome, error_code, duration_ms, data_json, content)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-function warnPersistFailed(detail: string): void {
-  console.warn({ event: PERSIST_FAILED_EVENT, detail });
-}
+/**
+ * The atomic budget boundary: the guard is evaluated inside the write, against
+ * committed rows, so no read-then-write window exists. A null attempt id is
+ * pre-admission and unbudgeted; a chunk additionally needs chunk capacity.
+ */
+const GUARDED_INSERT_SQL = `INSERT INTO review_attempt_events
+  (attempt_id, ts_ms, source, event, delivery_key, workflow_instance,
+   phase, stage, outcome, error_code, duration_ms, data_json, content)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+ WHERE (SELECT COUNT(*) FROM review_attempt_events
+         WHERE attempt_id = ? AND event <> 'log_budget_exhausted') < ?
+   AND (? <> 'sandbox_output'
+        OR (SELECT COUNT(*) FROM review_attempt_events
+             WHERE attempt_id = ? AND event = 'sandbox_output') < ?)`;
 
-/** One indexed count answers every attempt's stored events, chunks and budget marker. */
-async function readAttemptBudgets(
-  db: D1Like,
-  attemptIds: readonly string[],
-): Promise<Map<string, AttemptBudget>> {
-  if (attemptIds.length === 0) return new Map();
-  const placeholders = attemptIds.map(() => "?").join(", ");
-  const rows = await db
-    .prepare(
-      `SELECT attempt_id,
-              COUNT(*) AS events,
-              SUM(CASE WHEN event = 'sandbox_output' THEN 1 ELSE 0 END) AS chunks,
-              SUM(CASE WHEN event = 'log_budget_exhausted' THEN 1 ELSE 0 END) AS exhausted
-         FROM review_attempt_events
-        WHERE attempt_id IN (${placeholders})
-        GROUP BY attempt_id`,
-    )
-    .bind(...attemptIds)
-    .all<{ attempt_id: string; events: number; chunks: number; exhausted: number }>();
-  return new Map(
-    rows.results.map((row) => [
-      row.attempt_id,
-      { events: row.events, chunks: row.chunks, exhausted: row.exhausted },
-    ]),
-  );
+/**
+ * Bind at most the remaining capacity of the delivery key's pre-admission rows
+ * (oldest first) to the attempt. Rows already bound to the attempt are counted
+ * first; excess chunks are skipped rather than spending the whole remaining
+ * capacity, so later non-chunk facts still bind.
+ */
+const BACKFILL_BIND_SQL = `UPDATE review_attempt_events SET attempt_id = ?
+ WHERE id IN (
+   SELECT id FROM (
+     SELECT id, ROW_NUMBER() OVER (ORDER BY ts_ms, id) AS rn
+       FROM (
+         SELECT id, ts_ms, event,
+                SUM(CASE WHEN event = 'sandbox_output' THEN 1 ELSE 0 END)
+                  OVER (ORDER BY ts_ms, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS chunk_rank
+           FROM review_attempt_events
+          WHERE delivery_key = ? AND attempt_id IS NULL
+       )
+      WHERE event <> 'sandbox_output' OR chunk_rank <= ?
+   )
+    WHERE rn <= MAX(0, ? - (SELECT COUNT(*) FROM review_attempt_events
+                              WHERE attempt_id = ? AND event <> 'log_budget_exhausted'))
+ )`;
+
+/** Whatever the bind could not take is excess for this delivery: it never bonds to an attempt. */
+const BACKFILL_DROP_SQL = `DELETE FROM review_attempt_events WHERE delivery_key = ? AND attempt_id IS NULL`;
+
+const EVENT_MARKER_SQL = markerSql(`event <> 'log_budget_exhausted'`);
+const CHUNK_MARKER_SQL = markerSql(`event = 'sandbox_output'`);
+
+/**
+ * One cut marker, idempotent per `(attempt_id, limit)`: the guard re-checks the
+ * spent budget and the absence of that marker inside the same statement. `events`
+ * is the count at the cut, computed by SQL at insert time.
+ */
+function markerSql(countPredicate: string): string {
+  return `INSERT INTO review_attempt_events
+  (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, data_json)
+SELECT ?, ?, 'log', '${MARKER_EVENT}', ?, ?,
+       json_object('limit', ?, 'events',
+         (SELECT COUNT(*) FROM review_attempt_events WHERE attempt_id = ? AND ${countPredicate}))
+ WHERE (SELECT COUNT(*) FROM review_attempt_events WHERE attempt_id = ? AND ${countPredicate}) >= ?
+   AND NOT EXISTS (SELECT 1 FROM review_attempt_events
+                    WHERE attempt_id = ? AND event = '${MARKER_EVENT}'
+                      AND json_extract(data_json, '$.limit') = ?)`;
 }
 
 function insertStatement(db: D1Like, envelope: AttemptEventEnvelope): D1StatementLike {
+  const values = [
+    envelope.attempt_id,
+    Date.parse(envelope.ts),
+    envelope.source,
+    envelope.event,
+    envelope.delivery_key,
+    envelope.workflow_instance,
+    envelope.phase,
+    envelope.stage,
+    envelope.outcome,
+    envelope.error_code,
+    envelope.duration_ms,
+    JSON.stringify(envelope.data),
+    envelope.content ?? null,
+  ] as const;
+  if (envelope.attempt_id === null) {
+    return db.prepare(PLAIN_INSERT_SQL).bind(...values);
+  }
   return db
-    .prepare(
-      `INSERT INTO review_attempt_events
-         (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage,
-          outcome, error_code, duration_ms, data_json, content)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
+    .prepare(GUARDED_INSERT_SQL)
+    .bind(...values, envelope.attempt_id, ORDINARY_EVENT_CAP, envelope.event, envelope.attempt_id, ATTEMPT_MAX_CHUNKS);
+}
+
+function markerStatement(
+  db: D1Like,
+  sql: string,
+  source: AttemptEventEnvelope,
+  limit: number,
+  threshold: number,
+): D1StatementLike {
+  return db
+    .prepare(sql)
     .bind(
-      envelope.attempt_id,
-      Date.parse(envelope.ts),
-      envelope.source,
-      envelope.event,
-      envelope.delivery_key,
-      envelope.workflow_instance,
-      envelope.phase,
-      envelope.stage,
-      envelope.outcome,
-      envelope.error_code,
-      envelope.duration_ms,
-      JSON.stringify(envelope.data),
-      envelope.content ?? null,
+      source.attempt_id,
+      Date.parse(source.ts),
+      source.delivery_key,
+      source.workflow_instance,
+      limit,
+      source.attempt_id,
+      source.attempt_id,
+      threshold,
+      source.attempt_id,
+      limit,
     );
 }
 
-/** The attempt's handoff row names its delivery key; the same batch rebinds the key's rows. */
-function backfillStatement(
-  db: D1Like,
-  rows: readonly AttemptEventEnvelope[],
-): D1StatementLike | null {
-  const source = rows.find((row) => row.attempt_id !== null && row.delivery_key !== null);
-  if (source === undefined) return null;
-  return db
-    .prepare(
-      `UPDATE review_attempt_events SET attempt_id = ? WHERE delivery_key = ? AND attempt_id IS NULL`,
-    )
-    .bind(source.attempt_id, source.delivery_key);
+function reportOnce(): (detail: string) => void {
+  let warned = false;
+  return (detail: string) => {
+    if (warned) return;
+    warned = true;
+    console.warn({ event: PERSIST_FAILED_EVENT, detail });
+  };
 }
 
-/** `true` when the batch settled inside `EVENT_WRITE_WAIT_MS`; the timer never keeps the runtime alive. */
-function writtenWithinDeadline(batch: Promise<unknown>): Promise<boolean> {
-  const { promise, resolve } = Promise.withResolvers<boolean>();
-  const timer = setTimeout(() => resolve(false), EVENT_WRITE_WAIT_MS);
-  return Promise.race([batch.then(() => true), promise]).finally(() => clearTimeout(timer));
+/** One deadline for the WHOLE write chain: first batch, markers included. */
+function withinDeadline<T>(work: Promise<T>): Promise<T | null> {
+  const { promise, resolve } = Promise.withResolvers<null>();
+  const timer = setTimeout(() => resolve(null), EVENT_WRITE_WAIT_MS);
+  return Promise.race([work, promise]).finally(() => clearTimeout(timer));
 }
 
 /**
  * Build, bound and insert one batch. A spent per-attempt budget drops the
- * event and writes one `log_budget_exhausted` in its place (once per batch),
- * so a cut is always stated. Returns the number of rows written; a build
- * refusal, a rejected batch, an abandoned write or a faulted count returns
- * `0` after one live-tail warning.
+ * event and writes a cut marker in the reserved slot — the chunk cut and the
+ * event cut are tracked separately, so one never masks the other. Returns the
+ * number of rows written; a build refusal, a rejected batch, an abandoned
+ * write or a fault returns `0` after one live-tail warning.
  */
 export async function appendAttemptEvents(
   db: D1Like,
   events: readonly AttemptEventInput[],
   opts: { backfillDeliveryKey?: boolean } = {},
 ): Promise<number> {
-  const nowMs = Date.now();
+  const report = reportOnce();
   try {
+    const nowMs = Date.now();
     const envelopes: AttemptEventEnvelope[] = [];
+    let rejectedBuilds = 0;
     for (const input of events) {
       const envelope = buildAttemptEvent(input, nowMs);
-      if (envelope !== null) envelopes.push(envelope);
+      if (envelope === null) rejectedBuilds += 1;
+      else envelopes.push(envelope);
+    }
+    if (rejectedBuilds > 0) {
+      report(`${rejectedBuilds} event(s) refused by the envelope validator`);
     }
     if (envelopes.length === 0) return 0;
 
-    const attemptIds = [
-      ...new Set(envelopes.flatMap((envelope) => (envelope.attempt_id === null ? [] : [envelope.attempt_id]))),
-    ];
-    const budgets = await readAttemptBudgets(db, attemptIds);
-    const rows: AttemptEventEnvelope[] = [];
-    for (const envelope of envelopes) {
-      if (envelope.attempt_id === null) {
-        rows.push(envelope);
-        continue;
-      }
-      const budget = budgets.get(envelope.attempt_id) ?? { events: 0, chunks: 0, exhausted: 0 };
-      budgets.set(envelope.attempt_id, budget);
-      const chunk = envelope.event === "sandbox_output";
-      const chunksSpent = chunk && budget.chunks >= ATTEMPT_MAX_CHUNKS;
-      const eventsSpent = budget.events >= ATTEMPT_MAX_EVENTS;
-      if (chunksSpent || eventsSpent) {
-        if (budget.exhausted === 0) {
-          const chunkBound = chunksSpent && !eventsSpent;
-          const marker = buildAttemptEvent(
-            {
-              source: "log",
-              event: "log_budget_exhausted",
-              attempt_id: envelope.attempt_id,
-              delivery_key: envelope.delivery_key,
-              workflow_instance: envelope.workflow_instance,
-              data: {
-                limit: chunkBound ? ATTEMPT_MAX_CHUNKS : ATTEMPT_MAX_EVENTS,
-                events: chunkBound ? budget.chunks : budget.events,
-              },
-              ts_ms: nowMs,
-            },
-            nowMs,
-          );
-          if (marker !== null) {
-            rows.push(marker);
-            budget.events += 1;
-          }
-          budget.exhausted = 1;
-        }
-        continue;
-      }
-      rows.push(envelope);
-      budget.events += 1;
-      if (chunk) budget.chunks += 1;
+    const backfillSource = opts.backfillDeliveryKey
+      ? envelopes.find((row) => row.attempt_id !== null && row.delivery_key !== null)
+      : undefined;
+    const statements = envelopes.map((envelope) => insertStatement(db, envelope));
+    if (backfillSource !== undefined) {
+      statements.push(
+        db
+          .prepare(BACKFILL_BIND_SQL)
+          .bind(
+            backfillSource.attempt_id,
+            backfillSource.delivery_key,
+            ATTEMPT_MAX_CHUNKS,
+            ORDINARY_EVENT_CAP,
+            backfillSource.attempt_id,
+          ),
+        db.prepare(BACKFILL_DROP_SQL).bind(backfillSource.delivery_key),
+      );
     }
-    if (rows.length === 0) return 0;
 
-    const statements = rows.map((row) => insertStatement(db, row));
-    const backfill = opts.backfillDeliveryKey ? backfillStatement(db, rows) : null;
-    if (backfill !== null) statements.push(backfill);
-    if (!(await writtenWithinDeadline(db.batch(statements)))) {
-      warnPersistFailed("write exceeded EVENT_WRITE_WAIT_MS");
+    const written = await withinDeadline(
+      (async (): Promise<number> => {
+        const results = await db.batch(statements);
+        let rows = 0;
+        const refused: AttemptEventEnvelope[] = [];
+        for (const [index, envelope] of envelopes.entries()) {
+          if ((results[index]?.meta.changes ?? 0) > 0) rows += 1;
+          else refused.push(envelope);
+        }
+        if (backfillSource !== undefined) {
+          const dropped = results[envelopes.length + 1]?.meta.changes ?? 0;
+          if (dropped > 0) {
+            console.warn({
+              event: BACKFILL_DROPPED_EVENT,
+              attempt_id: backfillSource.attempt_id,
+              dropped,
+            });
+          }
+        }
+        if (refused.length > 0) {
+          const source = refused[0];
+          if (source !== undefined) {
+            const markers = [markerStatement(db, EVENT_MARKER_SQL, source, ATTEMPT_MAX_EVENTS, ORDINARY_EVENT_CAP)];
+            // A refused chunk may have spent either budget; its own guard decides.
+            if (refused.some((row) => row.event === "sandbox_output")) {
+              markers.unshift(
+                markerStatement(db, CHUNK_MARKER_SQL, source, ATTEMPT_MAX_CHUNKS, ATTEMPT_MAX_CHUNKS),
+              );
+            }
+            const writtenMarkers = await db.batch(markers);
+            for (const marker of writtenMarkers) {
+              if (marker.meta.changes > 0) rows += 1;
+            }
+          }
+        }
+        return rows;
+      })(),
+    );
+    if (written === null) {
+      report("write exceeded EVENT_WRITE_WAIT_MS");
       return 0;
     }
-    return rows.length;
+    return written;
   } catch (error) {
-    warnPersistFailed(error instanceof Error ? error.message : String(error));
+    report(error instanceof Error ? error.message : String(error));
     return 0;
   }
 }
@@ -228,7 +301,8 @@ function toEnvelope(row: EventRow): AttemptEventEnvelope {
 /**
  * Every event of one attempt: its `attempt_id` rows plus the rows a later
  * delivery-key write left unbound, which the handoff row's key still resolves
- * (I1). Never another attempt's rows; bounded by `ATTEMPT_MAX_EVENTS`.
+ * (I1). Never another attempt's rows; bounded by `ATTEMPT_MAX_EVENTS`, which
+ * the write path never exceeds, so a cut marker is always in the answer.
  */
 export async function readAttemptEvents(
   db: D1Like,

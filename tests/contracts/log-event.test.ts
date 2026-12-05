@@ -131,9 +131,74 @@ describe("attempt event envelope", () => {
       content: "x".repeat(CHUNK_MAX_BYTES + 32),
     });
     expect(typeof chunk.content).toBe("string");
-    expect(new TextEncoder().encode(chunk.content!).length).toBeLessThanOrEqual(CHUNK_MAX_BYTES);
+    const kept = new TextEncoder().encode(chunk.content!).length;
+    expect(kept).toBeLessThanOrEqual(CHUNK_MAX_BYTES);
+    expect(chunk.data.truncated).toBe(true);
+    expect(chunk.data.bytes_kept).toBe(kept);
     const other = built({ ...BASE, content: "not a stream" });
     expect("content" in other).toBe(false);
+  });
+
+  test("keeps the stream's boolean truncated and names a generic cut under truncated_keys", () => {
+    const event = built({
+      ...BASE,
+      source: "sandbox",
+      event: "sandbox_output",
+      data: {
+        stream: "stdout",
+        truncated: false,
+        bytes_total: 9_000,
+        bytes_kept: 9_000,
+        stdout_tail: "x".repeat(9_000),
+      },
+    });
+    expect(event.data.truncated).toBe(false);
+    expect(event.data.truncated_keys).toEqual(["stdout_tail"]);
+    expect(new TextEncoder().encode(JSON.stringify(event.data)).length).toBeLessThanOrEqual(
+      EVENT_DATA_MAX_BYTES,
+    );
+  });
+
+  test("cuts escaping-heavy text instead of dropping the event", () => {
+    const event = built({ ...BASE, data: { detail: '"\n\\'.repeat(4_000) } });
+    expect(event.data.truncated).toEqual(["detail"]);
+    expect(typeof event.data.detail).toBe("string");
+    expect((event.data.detail as string).length).toBeGreaterThan(0);
+    expect(new TextEncoder().encode(JSON.stringify(event.data)).length).toBeLessThanOrEqual(
+      EVENT_DATA_MAX_BYTES,
+    );
+  });
+
+  test("rejects an unknown member of a closed data enum", () => {
+    expect(buildAttemptEvent({ ...BASE, data: { kind: "ok" } }, NOW)).not.toBeNull();
+    expect(buildAttemptEvent({ ...BASE, data: { kind: "invented" } }, NOW)).toBeNull();
+
+    const command: AttemptEventInput = { source: "sandbox", event: "sandbox_command_finished" };
+    const commandOk = built({
+      ...command,
+      data: { method: "run_marked", result: "reply_lost", evidence_status: "captured" },
+    });
+    expect(commandOk.data.result).toBe("reply_lost");
+    expect(buildAttemptEvent({ ...command, data: { result: "invented" } }, NOW)).toBeNull();
+
+    expect(
+      buildAttemptEvent(
+        { source: "consumer", event: "side_store_fault", data: { store: "reviews", op: "mixed" } },
+        NOW,
+      ),
+    ).not.toBeNull();
+    expect(
+      buildAttemptEvent(
+        { source: "consumer", event: "side_store_fault", data: { store: "reviews", op: "invented" } },
+        NOW,
+      ),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent(
+        { source: "workflow", event: "workflow_step_started", data: { step: "not-a-step" } },
+        NOW,
+      ),
+    ).toBeNull();
   });
 });
 

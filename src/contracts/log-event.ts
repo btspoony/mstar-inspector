@@ -152,14 +152,221 @@ export const WEBHOOK_PREPARE_STEPS = Object.freeze([
 ] as const);
 export type WebhookPrepareStep = (typeof WEBHOOK_PREPARE_STEPS)[number];
 
+const WORKFLOW_STEPS = Object.freeze([
+  "prepare",
+  "review",
+  "collect",
+  "publish",
+  "settle-failure",
+  "successor",
+  "cleanup",
+] as const);
+
 /**
- * The closed `data` enums a stored event must satisfy. The envelope enums are
- * always checked; an event absent here has no closed data enum yet.
+ * The closed `data` enums of the catalog. A present value outside its set
+ * refuses the whole event; an absent or `null` value is the caller's "not
+ * applicable". Conditional cross-field rules (a `workflow_settlement_path`
+ * reason only on `stop_unrecorded`, a `reconcile_publication_finished` outcome
+ * pair per lane) stay the emit point's contract: the set below is the union.
  */
-const EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, readonly string[]>>> = {
+const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, readonly string[]>>> = {
+  consumer_delivery_finished: {
+    kind: ["ok", "routed", "guard-held", "paused", "degraded", "superseded", "budget-exhausted", "unknown"],
+  },
+  consumer_delivery_dropped: { kind: ["benign_duplicate", "owed"] },
+  consumer_drop_decided: { cause: ["retries_exhausted", "claim_restore_failed"] },
+  consumer_delivery_probe: {
+    probe: ["comment_claim_replay", "live_head_unreadable", "live_head_chosen"],
+  },
+  consumer_delivery_thrown: { handler: ["process_message", "maintenance"] },
+  consumer_succession_probed: { probe_due: ["guard_expired", "hard_stop"] },
+  consumer_workflow_create: { outcome: ["created", "ambiguous", "failed"] },
+  consumer_guard_retry: { reason: ["guard_held", "maintenance"] },
+  consumer_settings_degraded: {
+    setting: ["check_budgets", "concurrency", "default_review_level", "seat", "recheck_assignment", "attempt_cap"],
+  },
   consumer_batch_halted: { halt: REVIEW_HALT_STATES },
   consumer_halt_settle_failed: { halt: REVIEW_HALT_STATES },
+  workflow_step_started: { step: WORKFLOW_STEPS },
+  workflow_step_completed: { step: WORKFLOW_STEPS },
+  workflow_step_failed: { step: WORKFLOW_STEPS },
+  workflow_review_classified: {
+    class: [
+      "no_diff",
+      "no_increment",
+      "recheck_no_fit",
+      "moved_head",
+      "check_superseded",
+      "already_reviewed",
+      "publication_exists",
+    ],
+  },
+  workflow_settlement_path: {
+    class: ["unresolved", "unobservable", "failed", "budget_exhausted", "stop_unrecorded"],
+    reason: ["no_handoff_or_already_recorded", "no_check_pair"],
+  },
+  workflow_settlement_finished: { kind: ["ok", "unknown", "budget-exhausted"] },
+  workflow_successor_recorded: { outcome: ["enqueued", "owed", "none"] },
+  workflow_credential_pool: { state: ["accepted", "dropped", "empty"] },
+  workflow_input_capture: {
+    input: [
+      "report_context",
+      "lifecycle_journal",
+      "increment_base",
+      "increment_diff",
+      "diff",
+      "discussion",
+      "thread_binding",
+    ],
+    fallback: ["full_diff", "local_clone", "context_unavailable", "later_round", "declined", "none"],
+  },
+  workflow_usage_applied: { reason: ["row_not_written", "already_charged"] },
+  workflow_review_degraded: { reason: ["schema_invalid", "settlement_started"], phase: ATTEMPT_PHASES },
+  workflow_publication_recorded: {
+    surface: ["overall", "line_comments", "inline_resolve", "degraded_cleanup"],
+    outcome: [
+      "staged",
+      "not_staged",
+      "journal_conflict",
+      "discovery_only",
+      "not_dispatchable",
+      "handed_to_recovery",
+      "rejected",
+      "proof_unwritten",
+      "apply_pending",
+      "apply_failed",
+      "line_fallback",
+      "resolve_enqueued",
+      "resolve_deferred",
+      "resolve_done",
+      "resolve_failed",
+      "cleanup_done",
+      "cleanup_skipped",
+      "cleanup_failed",
+    ],
+  },
+  sandbox_command_finished: {
+    method: ["provision", "run_command", "run_marked"],
+    result: [
+      "ran",
+      "timeout_kill",
+      "deadline_spent",
+      "reply_lost",
+      "not_running",
+      "marker_mismatch",
+      "marker_unreadable",
+      "retired",
+      "threw",
+      "provisioned",
+      "unavailable",
+      "misconfigured",
+    ],
+    evidence_status: ["captured", "unavailable", "none"],
+  },
+  sandbox_stream_notice: {
+    notice: ["stderr_capped", "progress_capped", "heartbeat_capped", "stderr_oversized", "stderr_incomplete", "truncated"],
+  },
+  sandbox_teardown: {
+    result: ["destroyed", "stopped", "unknown", "unproven"],
+    retention: ["retained", "no-paid-work", "unknown"],
+  },
+  runner_result: { result_kind: ["review_envelope", "budget_exhausted_signal"] },
+  runner_fact: {
+    fact: [
+      "recheck_skipped",
+      "recheck_fitted",
+      "recheck_seat_aborted",
+      "recheck_seat_failed",
+      "report_skipped",
+      "report_seat_aborted",
+      "report_seat_failed",
+      "credential_pool",
+      "custom_provider_collision",
+      "seat_stopped",
+      "seat_lost",
+      "no_usable_seat",
+      "fatal",
+      "truncated",
+    ],
+  },
+  runner_document_read: {
+    document: ["applied_model", "report"],
+    status: ["read", "overflow", "unreadable", "absent", "read_failed", "invalid_json", "invalid_document", "empty", "stale_head"],
+  },
+  runner_token_usage: {
+    status: ["applied", "read_failed", "overflow", "unreadable", "invalid_json", "invalid_document", "foreign_nonce"],
+  },
+  webhook_delivery_refused: { outcome: ["skipped", "retry", "failed"] },
   webhook_prepare_failed: { step: WEBHOOK_PREPARE_STEPS },
+  side_store_fault: {
+    op: ["read", "write", "mixed"],
+    store: [
+      "idempotency_kv",
+      "comment_claim",
+      "delivery_refusal",
+      "review_failures",
+      "pr_head_watermark",
+      "publication_journal",
+      "reviews",
+      "review_checks",
+      "supersede_probe",
+      "review_threads",
+      "inflight",
+      "attempt_settlement",
+      "attempt_observation",
+      "usage_events",
+      "degraded_claim",
+      "launch",
+      "check_generation",
+      "recheck_accounting",
+      "publication_claim",
+      "publication_proof",
+      "completion_kv",
+      "line_comment_ids",
+    ],
+  },
+  check_update_finished: {
+    action: ["begin", "queued_relabel", "in_progress", "terminalize", "abandon", "settle"],
+  },
+  check_recovery_finished: {
+    outcome: [
+      "concluded",
+      "deferred_pending_publication",
+      "deferred_paused",
+      "deferred_dispatch_pending",
+      "deferred_budget",
+      "correction_dropped",
+      "correction_held",
+      "correction_replaced",
+      "correction_reopened",
+      "correction_remote_replacement_planned",
+      "unconfirmed",
+      "stop_unreadable",
+      "gave_up",
+      "row_failed",
+      "claim_moved",
+    ],
+  },
+  reconcile_settlement_replayed: { lane: ["incomplete", "unpublished"] },
+  reconcile_publication_finished: {
+    lane: ["publication", "line"],
+    outcome: [
+      "sent",
+      "superseded",
+      "target_busy",
+      "authority_busy",
+      "claim_moved",
+      "failed",
+      "budget_refused",
+      "discovered",
+      "discovery_deferred",
+      "discovery_failed",
+      "capture_failed",
+      "send_failed",
+      "unresolved",
+      "unresolvable",
+    ],
+  },
 };
 
 const RESERVED_DATA_KEYS: ReadonlySet<string> = new Set([
@@ -197,6 +404,15 @@ const INPUT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const MAX_DATA_DEPTH = 4;
+
+/**
+ * The key a generic data cut names its cut keys under. `sandbox_output` keeps
+ * its catalog boolean `data.truncated` for the stream itself, so its cut-key
+ * list rides beside it under this key instead of replacing the boolean.
+ */
+const STREAM_TRUNCATED_KEYS = "truncated_keys";
+const DATA_TRUNCATED_KEYS = "truncated";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -257,9 +473,13 @@ function cutToBytes(text: string, maxBytes: number): string {
   return decoder.decode(bytes.subarray(0, end));
 }
 
-function withTruncated(data: Record<string, unknown>, keys: Iterable<string>): Record<string, unknown> {
+function withCutList(
+  data: Record<string, unknown>,
+  keys: Iterable<string>,
+  listKey: string,
+): Record<string, unknown> {
   const list = [...keys].sort();
-  return list.length === 0 ? data : { ...data, truncated: list };
+  return list.length === 0 ? data : { ...data, [listKey]: list };
 }
 
 function sanitizeValue(
@@ -305,15 +525,41 @@ function sanitizeData(
   return { data, cut: [...cut] };
 }
 
-/** Cut the heaviest top-level value once; `truncated` is writer-owned and never cut. */
+/**
+ * The longest prefix of `value` whose SERIALIZED form keeps the whole `data`
+ * object under `EVENT_DATA_MAX_BYTES`. Measuring the serialized object is what
+ * keeps quotes, backslashes and newlines from defeating the byte budget.
+ */
+function cutStringToFit(
+  data: Record<string, unknown>,
+  key: string,
+  value: string,
+  cut: ReadonlySet<string>,
+  listKey: string,
+): string {
+  const fits = (text: string): boolean =>
+    jsonBytes(withCutList({ ...data, [key]: text }, new Set([...cut, key]), listKey)) <=
+    EVENT_DATA_MAX_BYTES;
+  let low = 0;
+  let high = encoder.encode(value).length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(cutToBytes(value, mid))) low = mid;
+    else high = mid - 1;
+  }
+  return cutToBytes(value, low);
+}
+
+/** Cut the heaviest top-level value once; the cut-key list is writer-owned and never cut. */
 function cutHeaviestValue(
   data: Record<string, unknown>,
   cut: ReadonlySet<string>,
+  listKey: string,
 ): { data: Record<string, unknown>; key: string } | null {
   let heaviest: string | null = null;
   let heaviestBytes = -1;
   for (const [key, value] of Object.entries(data)) {
-    if (key === "truncated") continue;
+    if (key === listKey) continue;
     const bytes = jsonBytes(value);
     if (bytes > heaviestBytes) {
       heaviest = key;
@@ -322,29 +568,32 @@ function cutHeaviestValue(
   }
   if (heaviest === null) return null;
   const value = data[heaviest];
-  if (typeof value !== "string") return { data: { ...data, [heaviest]: null }, key: heaviest };
-  const headroom =
-    EVENT_DATA_MAX_BYTES -
-    jsonBytes(withTruncated({ ...data, [heaviest]: "" }, new Set([...cut, heaviest])));
+  if (typeof value !== "string" || value === "") {
+    return { data: { ...data, [heaviest]: null }, key: heaviest };
+  }
   return {
-    data: { ...data, [heaviest]: cutToBytes(value, Math.max(0, headroom)) },
+    data: { ...data, [heaviest]: cutStringToFit(data, heaviest, value, cut, listKey) },
     key: heaviest,
   };
 }
 
 /**
- * Every `data` value over `EVENT_DATA_MAX_BYTES` is cut and its key listed in
- * `data.truncated`. A key dropped for depth or a non-string value replaced by
- * `null` is listed the same way, so a cut is never silent. `null` when no cut
- * can bring the object under the bound.
+ * Every `data` value over `EVENT_DATA_MAX_BYTES` is cut against its serialized
+ * size and its key listed under `listKey`, so a cut is never silent. A key
+ * dropped for depth or a value reduced to `null` is listed the same way.
+ * `null` only when no cut can bring the object under the bound at all.
  */
-function boundData(input: Record<string, unknown>, initialCut: readonly string[]): Record<string, unknown> | null {
+function boundData(
+  input: Record<string, unknown>,
+  initialCut: readonly string[],
+  listKey: string,
+): Record<string, unknown> | null {
   const cut = new Set(initialCut);
   let data = input;
   for (let guard = 0; guard < 64; guard += 1) {
-    const candidate = withTruncated(data, cut);
+    const candidate = withCutList(data, cut, listKey);
     if (jsonBytes(candidate) <= EVENT_DATA_MAX_BYTES) return candidate;
-    const next = cutHeaviestValue(data, cut);
+    const next = cutHeaviestValue(data, cut, listKey);
     if (next === null) return null;
     cut.add(next.key);
     data = next.data;
@@ -393,11 +642,25 @@ export function buildAttemptEvent(
     return null;
   }
   const secrets = input.secrets ?? [];
-  const sanitized = sanitizeData(input.data ?? {}, secrets);
-  const data = boundData(sanitized.data, sanitized.cut);
+
+  // The stream's own metadata is writer-owned: a cut content states `truncated`
+  // and the bytes actually kept, never a shorter chunk with stale metadata.
+  let content: string | undefined;
+  let streamPatch: Record<string, unknown> = {};
+  if (input.event === "sandbox_output" && typeof input.content === "string") {
+    const redacted = redact(input.content, secrets);
+    content = cutToBytes(redacted, CHUNK_MAX_BYTES);
+    if (content !== redacted) {
+      streamPatch = { truncated: true, bytes_kept: encoder.encode(content).length };
+    }
+  }
+
+  const sanitized = sanitizeData({ ...(input.data ?? {}), ...streamPatch }, secrets);
+  const listKey = input.event === "sandbox_output" ? STREAM_TRUNCATED_KEYS : DATA_TRUNCATED_KEYS;
+  const data = boundData(sanitized.data, sanitized.cut, listKey);
   if (data === null) return null;
 
-  const enums = EVENT_DATA_ENUMS[input.event];
+  const enums = ATTEMPT_EVENT_DATA_ENUMS[input.event];
   if (enums !== undefined) {
     for (const [key, allowed] of Object.entries(enums)) {
       const value = data[key];
@@ -422,8 +685,6 @@ export function buildAttemptEvent(
     duration_ms: durationMs,
     data,
   };
-  if (input.event === "sandbox_output" && typeof input.content === "string") {
-    envelope.content = cutToBytes(redact(input.content, secrets), CHUNK_MAX_BYTES);
-  }
+  if (content !== undefined) envelope.content = content;
   return envelope;
 }
