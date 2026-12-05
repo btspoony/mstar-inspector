@@ -4,6 +4,7 @@ import type { ClientRoute } from "./router";
 import { t } from "../i18n";
 import styles from "./pages.module.css";
 import { PageSkeleton } from "./components/state/PageSkeleton";
+import { WorkspaceSetupPage } from "./pages/WorkspaceSetupPage";
 
 // Every page is its own chunk: the shell paints first, then the addressed
 // route's code arrives. The dynamic imports are literal so Vite can see them.
@@ -33,9 +34,6 @@ const TargetsPage = lazy(() =>
 );
 const TargetDetailPage = lazy(() =>
   import("./pages/TargetsPage").then((module) => ({ default: module.TargetDetailPage })),
-);
-const WorkspaceSetupPage = lazy(() =>
-  import("./pages/WorkspaceSetupPage").then((module) => ({ default: module.WorkspaceSetupPage })),
 );
 const WorkspaceSettingsPage = lazy(() =>
   import("./pages/WorkspaceSettingsPage").then((module) => ({
