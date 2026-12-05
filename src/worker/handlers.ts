@@ -55,6 +55,8 @@ export type HandlerDeps = {
   beforeEnqueue?: (payload: ReviewJobPayload) => Promise<ReviewJobPayload | void>;
   /** The invocation's lifetime: queued diagnostic writes must outlive the answer. */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /** The delivery's real GitHub delivery id, when the webhook face carried one. */
+  githubDeliveryId?: string;
 };
 
 export type HandleOutcome =
@@ -607,7 +609,7 @@ export async function handleReviewJob(
         outcome: "ok",
         data: {
           // The webhook face holds GitHub's delivery id, not this handler.
-          github_delivery_id: null,
+          github_delivery_id: deps.githubDeliveryId ?? null,
           event: outgoing.triggered_by,
           action: outgoing.action,
           attach_delivery_id: outgoing.attachDeliveryId ?? null,

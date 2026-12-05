@@ -254,13 +254,22 @@ export const defaultConsumerLog: ConsumerLog = {
  */
 let eventWriteTail: Promise<unknown> = Promise.resolve();
 
+/** A delivery's facts are stamped strictly after the queue message that caused them. */
+type DeliveryDeps = ProcessDeps & { eventFloorMs?: number };
+
+function withQueueFloor(deps: ProcessDeps, queueTsMs: number | null): DeliveryDeps {
+  return queueTsMs === null ? deps : { ...deps, eventFloorMs: queueTsMs + 1 };
+}
+
 function queueAttemptEvents(
   deps: ProcessDeps,
   events: readonly AttemptEventInput[],
   opts?: { backfillDeliveryKey?: boolean },
 ): void {
-  // The fact's time is fixed here, at submission, not when the queue reaches it.
-  const submittedAt = Date.now();
+  // The fact's time is fixed here, at submission, not when the queue reaches it;
+  // a queue-derived fact is never older than its message's enqueue instant.
+  const floorMs = (deps as DeliveryDeps).eventFloorMs ?? 0;
+  const submittedAt = Math.max(Date.now(), floorMs);
   const stamped = events.map((event) =>
     event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
   );
@@ -1243,6 +1252,7 @@ async function settleHaltedDelivery(
   log: ConsumerLog,
 ): Promise<void> {
   const payload = message.body;
+  const deliveryDeps = withQueueFloor(deps, queueStampOf(message.timestamp));
   const fields = { ...payloadIdentityFields(payload), event: halt.event };
   if (payload.head_sha) {
     try {
@@ -1261,7 +1271,7 @@ async function settleHaltedDelivery(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       log.warn(fields, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
-      void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+      void emitConsumerEvent(deliveryDeps, "side_store_fault", deliveryKeyOf(payload), {
         store: "idempotency_kv",
         op: "write",
         detail,
@@ -1324,8 +1334,9 @@ export async function settleHaltedBatch(
   state: ReviewHaltState,
   log: ConsumerLog = defaultConsumerLog,
   overrides: ConsumerOverrides = {},
+  background?: CheckBackgroundSink,
 ): Promise<void> {
-  const deps = createProcessDeps(env, log, overrides);
+  const deps = createProcessDeps(env, log, overrides, background);
   const first = batch.messages[0];
   if (first === undefined) return;
   const halt = HALT_SETTLEMENT[state];
@@ -1338,7 +1349,7 @@ export async function settleHaltedBatch(
     },
     halt.line,
   );
-  void emitConsumerEvent(deps, "consumer_batch_halted", deliveryKeyOf(first.body), {
+  void emitConsumerEvent(withQueueFloor(deps, queueStampOf(first.timestamp)), "consumer_batch_halted", deliveryKeyOf(first.body), {
     halt: state,
     error_code: null,
     queue: batch.queue,
@@ -1358,11 +1369,18 @@ export async function settleHaltedBatch(
           { ...payloadIdentityFields(message.body), event: "review_halt_settle_failed" },
           `halted-batch settlement failed for this delivery (it stays unacked for redelivery): ${detail}`,
         );
-        void emitConsumerEvent(deps, "consumer_halt_settle_failed", deliveryKeyOf(message.body), {
-          halt: state,
-          error_code: null,
-          detail,
-        }, null, "failed");
+        void emitConsumerEvent(
+          withQueueFloor(deps, queueStampOf(message.timestamp)),
+          "consumer_halt_settle_failed",
+          deliveryKeyOf(message.body),
+          {
+            halt: state,
+            error_code: null,
+            detail,
+          },
+          null,
+          "failed",
+        );
         throw err;
       }
     }
@@ -1424,8 +1442,9 @@ export async function deferMaintenanceBatch(
   deps.log.warn(deferral, "delivery deferred — the platform is in its maintenance window");
   for (const message of batch.messages) {
     const deliveryKey = deliveryKeyOf(message.body);
+    const deliveryDeps = withQueueFloor(deps, queueStampOf(message.timestamp));
     if (typeof message.retry === "function" && message.attempts < QUEUE_MAX_ATTEMPTS) {
-      void emitConsumerEvent(deps, "consumer_guard_retry", deliveryKey, {
+      void emitConsumerEvent(deliveryDeps, "consumer_guard_retry", deliveryKey, {
         delay_s: 300,
         delivery_attempt: message.attempts,
         held_head_sha: null,
@@ -1440,7 +1459,7 @@ export async function deferMaintenanceBatch(
     const identity = `${body.owner}/${body.repo}#${body.pr_number}`;
     const headSha = body.head_sha ?? "";
     const rowId = settled === null ? undefined : `${settled.cause}:${haltRowIdentity(body)}`;
-    await deps.failureStore
+    await deliveryDeps.failureStore
       .record({
         ...(rowId === undefined ? {} : { id: rowId }),
         target_id: body.targetId,
@@ -1462,14 +1481,14 @@ export async function deferMaintenanceBatch(
       })
       .catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(deferral, `review_failures insert failed (leaving deferred delivery unacked): ${detail}`);
-        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        deliveryDeps.log.warn(deferral, `review_failures insert failed (leaving deferred delivery unacked): ${detail}`);
+        void emitConsumerEvent(deliveryDeps, "side_store_fault", deliveryKey, {
           store: "review_failures",
           op: "write",
           detail,
         });
         void emitConsumerEvent(
-          deps,
+          deliveryDeps,
           "consumer_delivery_thrown",
           deliveryKey,
           { handler: "maintenance", error_code: null, detail },
@@ -1483,7 +1502,7 @@ export async function deferMaintenanceBatch(
         if (body.head_sha) {
           try {
             await putAbandonClaim(
-              deps.env.IDEMPOTENCY_KV,
+              deliveryDeps.env.IDEMPOTENCY_KV,
               idemKey({
                 installation_id: body.installation_id,
                 owner: body.owner,
@@ -1496,19 +1515,19 @@ export async function deferMaintenanceBatch(
             );
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
-            deps.log.warn(deferral, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
-            void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            deliveryDeps.log.warn(deferral, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+            void emitConsumerEvent(deliveryDeps, "side_store_fault", deliveryKey, {
               store: "idempotency_kv",
               op: "write",
               detail,
             });
           }
         }
-        await deps.env.DB.prepare("UPDATE review_failures SET maintenance_replay_requested_at = ? WHERE id = ?")
+        await deliveryDeps.env.DB.prepare("UPDATE review_failures SET maintenance_replay_requested_at = ? WHERE id = ?")
           .bind(new Date().toISOString(), rowId)
           .run();
-        await settleSkippedRow(deps, body, body.head_sha, settled.checkReason, { paused: true });
-        await closeCommentClaim(deps.env.DB, body);
+        await settleSkippedRow(deliveryDeps, body, body.head_sha, settled.checkReason, { paused: true });
+        await closeCommentClaim(deliveryDeps.env.DB, body);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         void emitConsumerEvent(
@@ -1523,7 +1542,7 @@ export async function deferMaintenanceBatch(
       }
     }
     message.ack();
-    void emitConsumerEvent(deps, "consumer_maintenance_settled", deliveryKey, {
+    void emitConsumerEvent(deliveryDeps, "consumer_maintenance_settled", deliveryKey, {
       failure_id: rowId ?? null,
       attempts: message.attempts,
       detail: settled === null ? "review.delivery.deferred" : settled.cause,
@@ -1571,11 +1590,12 @@ export function createReviewConsumer(
       // platform and may be absent in a hand-built test batch; normalization
       // keeps an absent stamp absent.
       const sentAtMs = queueStampOf(message.timestamp);
-      const outcome = await processMessage(message.body, deps, message.attempts, starter, sentAtMs);
+      const deliveryDeps = withQueueFloor(deps, sentAtMs);
+      const outcome = await processMessage(message.body, deliveryDeps, message.attempts, starter, sentAtMs);
       if (outcome.kind === "guard-held") {
         await handleGuardHeld(
           message,
-          deps,
+          deliveryDeps,
           outcome.admission,
           outcome.heldHeadSha,
           outcome.level,

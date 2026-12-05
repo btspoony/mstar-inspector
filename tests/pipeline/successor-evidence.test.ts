@@ -1277,37 +1277,44 @@ describe("consumer delivery correlation and non-blocking logs", () => {
     };
     const pending: Promise<unknown>[] = [];
     const sent: ReviewJobPayload[] = [];
-    const outcome = await handleReviewJob(payload, {
-      env: {
-        IDEMPOTENCY_KV: { get: async () => null, put: async () => {}, delete: async () => {} } as never,
-        REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
-        DB: handle as never,
-      },
-      log: { info: () => {}, warn: () => {} },
-      waitUntil: (promise) => pending.push(promise),
-    });
-    expect(outcome.kind).toBe("enqueued");
-    expect(pending).toHaveLength(1);
-
-    // A few milliseconds later the consumer processes the sent message while the
-    // webhook write is still blocked.
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
       startAttempt: async () => {},
     });
-    await withFrozenClock(() => consumer(h.makeBatch(sent[0]!)));
-    const handoff = db.raw
-      .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
-      .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
-    expect(handoff).toBeDefined();
 
-    release();
-    await Promise.allSettled(pending);
-    const events = await readAttemptEvents(db, handoff!.attempt_id);
-    expect(events.filter((event) => event.event === "webhook_enqueued")).toHaveLength(1);
-    expect(events[0]!.event).toBe("webhook_enqueued");
-    expect(Date.parse(events[0]!.ts)).toBeLessThan(Date.parse(events[1]!.ts));
+    // Frozen clock: the webhook submission and the consumer message share one
+    // millisecond, so only the causal floor can keep the order.
+    await withFrozenClock(async (clock) => {
+      const outcome = await handleReviewJob(payload, {
+        env: {
+          IDEMPOTENCY_KV: { get: async () => null, put: async () => {}, delete: async () => {} } as never,
+          REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
+          DB: handle as never,
+        },
+        log: { info: () => {}, warn: () => {} },
+        waitUntil: (promise) => pending.push(promise),
+      });
+      expect(outcome.kind).toBe("enqueued");
+      expect(pending).toHaveLength(1);
+
+      // The consumer processes the sent message while the webhook write is blocked.
+      await consumer(h.makeBatch(sent[0]!));
+      const handoff = db.raw
+        .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+        .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+      expect(handoff).toBeDefined();
+
+      release();
+      await Promise.allSettled(pending);
+      const events = await readAttemptEvents(db, handoff!.attempt_id);
+      expect(events.filter((event) => event.event === "webhook_enqueued")).toHaveLength(1);
+      expect(events[0]!.event).toBe("webhook_enqueued");
+      expect(Date.parse(events[0]!.ts)).toBe(clock.now);
+      const admissionTs = Date.parse(
+        events.find((event) => event.event === "consumer_admission_decided")!.ts,
+      );
+      expect(admissionTs).toBeGreaterThan(clock.now);
+    });
   });
 
   test("a pre-handoff throw is delivery-key correlated and a recovered attempt reads it", async () => {

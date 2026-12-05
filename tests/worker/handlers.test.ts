@@ -874,6 +874,7 @@ describe("handleReviewJob — the enqueued delivery is a durable fact", () => {
     const outcome = await handleReviewJob(prPayload(), {
       env: handlerEnv(kv, queue, db as unknown as D1Database),
       log: makeLog(),
+      githubDeliveryId: "delivery-0123456789",
     });
 
     expect(outcome.kind).toBe("enqueued");
@@ -885,7 +886,7 @@ describe("handleReviewJob — the enqueued delivery is a durable fact", () => {
     expect(rows[0]!.delivery_key).toBe(deliveryKeyOf(sent[0]!));
     expect(rows[0]!.outcome).toBe("ok");
     expect(JSON.parse(rows[0]!.data_json)).toEqual({
-      github_delivery_id: null,
+      github_delivery_id: "delivery-0123456789",
       event: "pull_request",
       action: "opened",
       attach_delivery_id: null,

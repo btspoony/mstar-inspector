@@ -973,6 +973,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
+    githubDeliveryId: githubDeliveryId ?? undefined,
     waitUntil: executionCtx === undefined ? undefined : (promise) => executionCtx!.waitUntil(promise),
     beforeEnqueue: async (payload) => {
       const attachDeliveryId = payload.attachDeliveryId ?? crypto.randomUUID();
@@ -1147,16 +1148,17 @@ export async function runReviewQueueBatch(
     );
   }
   const consumer = await loadConsumer();
+  const background = { waitUntil: (promise: Promise<unknown>) => ctx.waitUntil(promise) };
   if (run.state === "paused-maintenance") {
-    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env), undefined);
+    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env, undefined, {}, background), undefined);
     return;
   }
   if (maintenanceClosed(await getMaintenanceMode(env.DB))) {
-    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env), run.state);
+    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env, undefined, {}, background), run.state);
     return;
   }
   if (run.state === "paused-platform") {
-    await consumer.settleHaltedBatch(batch, env, run.state);
+    await consumer.settleHaltedBatch(batch, env, run.state, undefined, {}, background);
     return;
   }
   console.log(
@@ -1165,7 +1167,7 @@ export async function runReviewQueueBatch(
       msg: `review route is closed (${REVIEW_ROUTE_WORKFLOW_KEY}) — every delivery in this batch is settled with a durable failure row and acked`,
     }),
   );
-  await consumer.settleHaltedBatch(batch, env, run.state);
+  await consumer.settleHaltedBatch(batch, env, run.state, undefined, {}, background);
 }
 
 export default {

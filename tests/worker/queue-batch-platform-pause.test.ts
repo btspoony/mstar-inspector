@@ -642,3 +642,62 @@ describe("the platform switch ends a queued batch visibly", () => {
     expect(new Set(failures.map((row) => row.id)).size).toBe(2);
   });
 });
+
+describe("every queue branch keeps its diagnostic writes alive", () => {
+  function collectingCtx(pending: Promise<unknown>[]): ExecutionContext {
+    return {
+      waitUntil: (promise: Promise<unknown>) => pending.push(promise),
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+  }
+
+  test("a paused-maintenance deferral registers its event write with waitUntil", async () => {
+    const db = await createSeededTestD1();
+    openRouteGate(db);
+    storeSwitch(db, 1);
+    await setMaintenanceMode(
+      db,
+      { enabled: true, reason: "repository backfill", actor: "tester" },
+      "2026-11-17T09:00:00.000Z",
+    );
+    const payload = makePayload();
+    const { batch, retries } = batchOf(payload);
+    const { kv } = kvDouble();
+    const pending: Promise<unknown>[] = [];
+
+    await runReviewQueueBatch(
+      batch,
+      { DB: db as never, IDEMPOTENCY_KV: kv, REVIEW_WORKFLOW: { create: async () => ({}) } } as never,
+      collectingCtx(pending),
+    );
+
+    expect(retries).toHaveLength(1);
+    expect(pending.length).toBeGreaterThan(0);
+    await Promise.allSettled(pending);
+    const events = db.raw.query("SELECT event FROM review_attempt_events").all() as Array<{ event: string }>;
+    expect(events.map((event) => event.event)).toContain("consumer_guard_retry");
+  });
+
+  test("a halted batch registers its event writes with waitUntil", async () => {
+    const db = await createSeededTestD1();
+    openRouteGate(db);
+    storeSwitch(db, 0);
+    const payload = makePayload();
+    await attachRun(db, payload, "pause-delivery-lifetime");
+    const { batch, acks } = batchOf(payload);
+    const { kv } = kvDouble();
+    const pending: Promise<unknown>[] = [];
+
+    await runReviewQueueBatch(
+      batch,
+      { DB: db as never, IDEMPOTENCY_KV: kv, REVIEW_WORKFLOW: { create: async () => ({}) } } as never,
+      collectingCtx(pending),
+    );
+
+    expect(acks).toHaveLength(1);
+    expect(pending.length).toBeGreaterThan(0);
+    await Promise.allSettled(pending);
+    const events = db.raw.query("SELECT event FROM review_attempt_events").all() as Array<{ event: string }>;
+    expect(events.map((event) => event.event)).toContain("consumer_batch_halted");
+  });
+});
