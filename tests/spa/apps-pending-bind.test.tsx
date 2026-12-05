@@ -394,30 +394,48 @@ describe("the App install block settles its own bind", () => {
 });
 
 /**
- * AC-6 on the Apps list: the candidate speaks in claim terms — it says the
- * installation is available to claim and that GitHub comes back here, so the
- * reader knows the click finishes an install they just started.
+ * Pending installation candidates on the Apps list state concise claim terms
+ * matching the App's claim mode (repo-level vs legacy whole-installation) and
+ * gate the claim action on manager authority.
  */
 describe("claim copy on the candidate", () => {
   test("a repo-claim candidate reads as claimable with concise repo-level claim terms", () => {
     const html = render(payload([card({ pending_installations: [pendingRow({ claim_mode: "repo" })] })]));
     expect(html).toContain(t("en", "settings.installPending"));
     // The card states the repo-level claim's terms concisely — never the legacy
-    // whole-installation exclusivity copy, which a repo claim does not honour.
+    // whole-installation exclusivity/conflict copy, which a repo claim does not honour.
     expect(html).toContain(t("en", "settings.claimRepoEligibility"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
     expect(html).not.toContain(t("en", "settings.claimExclusive"));
+    expect(html).not.toContain(t("en", "settings.claimConflict"));
     expect(bindActions(html)).toBe(1);
   });
 
   test("a legacy candidate speaks in whole-installation terms, never the repo copy", () => {
     // An App without a stored client secret still takes the installation-wide
-    // bind, so its card states exclusivity/conflict and irreversibility concisely.
+    // bind, so its card states exclusivity, conflict, and irreversibility concisely.
     const html = render(payload([card({ pending_installations: [pendingRow()] })]));
     expect(html).toContain(t("en", "settings.claimExclusive"));
+    expect(html).toContain(t("en", "settings.claimConflict"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
     expect(html).not.toContain(t("en", "settings.claimRepoEligibility"));
     expect(bindActions(html)).toBe(1);
+
+    const zhHtml = withLocation("/dashboard/acme/apps", () =>
+      renderToStaticMarkup(
+        createElement(AppsView, {
+          locale: "zh_CN",
+          state: "ok",
+          payload: payload([card({ pending_installations: [pendingRow()] })]),
+          canCreate: true,
+          claimWorkspaceId: "ws_a",
+          onRetry: () => {},
+        }),
+      ),
+    );
+    expect(zhHtml).toContain(
+      `${t("zh_CN", "settings.claimExclusive")}${t("zh_CN", "settings.claimConflict")}${t("zh_CN", "settings.claimIrreversible")}`,
+    );
   });
 
   test("the claim action is the one control, and only when the server says so", () => {

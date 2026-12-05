@@ -3973,7 +3973,7 @@ export type DefaultAppPlatform = {
  * so the route never resolves again after commit.
  */
 export type DefaultAppOutcome =
-  | { outcome: "ok"; app: GithubAppRow; platform: DefaultAppPlatform | null }
+  | { outcome: "ok"; app: GithubAppRow; platform: DefaultAppPlatform | null; official: boolean }
   | { outcome: "plan_default_app_fixed" }
   | { outcome: "app_not_visible" }
   | { outcome: "official_app_not_shared" }
@@ -4276,9 +4276,11 @@ export async function setDefaultApp(
     const app = payload?.results[0] as GithubAppRow | undefined;
     if (app === undefined) return { outcome: "app_row_missing_after_write" };
     const platformRow = platform?.results[0] as (Omit<DefaultAppPlatform, "installed"> & { installed: number }) | undefined;
+    const afterFacts = trailing?.results[0] as WriteFacts | undefined;
     return {
       outcome: "ok",
       app,
+      official: afterFacts?.official === 1,
       platform:
         platformRow === undefined
           ? null

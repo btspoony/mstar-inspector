@@ -1926,6 +1926,7 @@ describe("the default-App write (contract § 7.2)", () => {
     const outcome = await setDefaultApp(db, { workspaceId: WS, appId: "app-newer", mode: "saas" });
     expect(outcome.outcome).toBe("ok");
     expect(outcome.outcome === "ok" ? outcome.app.id : null).toBe("app-newer");
+    expect(outcome.outcome === "ok" ? outcome.official : null).toBe(false);
     expect(storedDefaultApp(db, WS)).toBe("app-newer");
   });
 
@@ -1970,6 +1971,7 @@ describe("the default-App write (contract § 7.2)", () => {
     db.raw.prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = 'app-own'").run(NOW);
     expect(await setDefaultApp(db, { workspaceId: WS, appId: "app-own", mode: "saas" })).toMatchObject({
       outcome: "ok",
+      official: true,
     });
     expect((await resolvePlatformApp(db))?.id).toBe("app-own");
   });

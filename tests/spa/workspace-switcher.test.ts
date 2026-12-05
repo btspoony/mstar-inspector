@@ -153,6 +153,22 @@ describe("workspace switcher — URL-only switch", () => {
     expect(rec.pushed).toEqual(["/dashboard/ws_7d41/repos"]);
     expect(rec.requests).toHaveLength(1);
   });
+
+  test("aborts any previous in-flight preference POST when a second workspace switch fires", () => {
+    const rec = withBrowser(
+      "/dashboard/acme/repos",
+      "",
+      () => {
+        expect(switchWorkspace("ws_7d41")).toBe(true);
+        expect(switchWorkspace("ws_acme")).toBe(true);
+      },
+      "",
+      () => new Promise<Response>(() => {}),
+    );
+    expect(rec.requests).toHaveLength(2);
+    expect(rec.requests[0]?.init?.signal?.aborted).toBe(true);
+    expect(rec.requests[1]?.init?.signal?.aborted).toBe(false);
+  });
 });
 
 describe("workspace switcher — the control's list", () => {

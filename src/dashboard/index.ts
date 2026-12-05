@@ -2694,12 +2694,11 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   if (outcome.outcome === "app_row_missing_after_write") {
     return c.json({ error: "default App write landed without its row" }, 500);
   }
-  const officialWorkspaceId = await readOfficialWorkspaceId(gate.db);
   return c.json({
     default_app: {
       bot_id: outcome.app.id,
       github_app_id: outcome.app.github_app_id,
-      official_workspace: officialWorkspaceId !== null && officialWorkspaceId === gate.scope.workspaceId,
+      official_workspace: outcome.official,
       platform_app: outcome.platform,
     },
   });

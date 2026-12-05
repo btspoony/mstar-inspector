@@ -820,6 +820,58 @@ describe("default-App selector (mounted)", () => {
     }
   });
 
+  test("multi-App official workspace with unstored platform default also offers 1-click save beside the dropdown", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "First App",
+            owned: true,
+            scope: "shared",
+            status: "active",
+          }),
+          app({
+            github_app_id: 102,
+            bot_id: "bot-2",
+            github_name: "Second App",
+            owned: true,
+            scope: "owned",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      }),
+      {
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 101,
+          official_workspace: true,
+          platform_app: { id: "bot-1", github_app_id: 101, name: "First App", slug: "first", installed: true },
+        },
+      },
+    );
+    try {
+      expect(view.trigger()).toContain("First App");
+      const saveBtn = view.win.document.querySelector('[data-slot="default-app-save"]');
+      expect(saveBtn).not.toBeNull();
+      await act(async () => {
+        saveBtn?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(view.win.document.querySelector('[data-slot="default-app-save"]')).toBeNull();
+      expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("non-official or self-hosted single-App workspace with platform_app null renders plain display with no save button", async () => {
     const view = await mountApps(
       PRO_BOOT,

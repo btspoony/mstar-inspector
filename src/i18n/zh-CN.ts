@@ -1168,7 +1168,7 @@ export const zhCN: Dictionary = {
     installPending: "可认领",
     installPendingUnknownAccount: "安装 {id}（GitHub 尚未报告其账号）",
     claimPendingHeading: "此安装可被认领",
-    claimExclusive: "此安装认领后归本工作区独占；若被其他工作区先认领则会被拒绝。",
+    claimExclusive: "此安装认领后归本工作区独占。",
     claimIrreversible: "认领后无法在此解绑或转移。",
     claimAction: "认领到本工作区",
     claimConflict: "若其他工作区先认领，此次认领会被拒绝。",

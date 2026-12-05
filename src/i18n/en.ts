@@ -1254,7 +1254,7 @@ export const en = {
     installPending: "Available to claim",
     installPendingUnknownAccount: "Installation {id} (account not reported yet)",
     claimPendingHeading: "This installation is available to claim",
-    claimExclusive: "Exclusive to one workspace; refused if claimed elsewhere first.",
+    claimExclusive: "Exclusive to one workspace.",
     claimIrreversible: "Cannot be undone, unbound, or transferred here.",
     claimAction: "Claim for this workspace",
     claimConflict: "Refused if another workspace claims it first.",

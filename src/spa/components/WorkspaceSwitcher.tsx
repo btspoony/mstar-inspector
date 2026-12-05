@@ -26,14 +26,20 @@ const BLOCKED_REASON_KEY: Record<BlockedReason, DictionaryKey> = {
   flag: "nav.newWorkspaceBlockedFlag",
 };
 
+let preferenceAbort: AbortController | null = null;
+
 function persistWorkspacePreference(nextRef: string): void {
   if (typeof fetch !== "function") return;
   try {
+    preferenceAbort?.abort();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    preferenceAbort = controller;
     void Promise.resolve(
       fetch(`/dashboard/${encodeURIComponent(nextRef)}/api/workspace-preference`, {
         method: "POST",
         credentials: "same-origin",
         keepalive: true,
+        ...(controller === null ? {} : { signal: controller.signal }),
         headers: { [SPA_POST_FORM_HEADER]: SPA_POST_FORM_VALUE },
       }),
     ).catch(() => {});

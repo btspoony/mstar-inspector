@@ -204,16 +204,16 @@ export function DefaultAppSelector({
   if (first === undefined) return null;
   const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
   const label = t(locale, "apps.defaultApp.label");
+  const needsOfficialDefaultSave =
+    defaultApp?.official_workspace === true &&
+    defaultApp.platform_app === null &&
+    current.owned !== false &&
+    current.scope === "shared" &&
+    current.status === "active";
   // No dropdown choice to make for a single App. Offer a 1-click save button
   // only when the official workspace has a shared active App not yet stored as
   // the platform App, or when the resolved default differs from this App.
   if (options.length === 1) {
-    const needsOfficialDefaultSave =
-      defaultApp?.official_workspace === true &&
-      defaultApp.platform_app === null &&
-      current.owned !== false &&
-      current.scope === "shared" &&
-      current.status === "active";
     const needsResolvedDefaultSave =
       defaultApp !== null &&
       defaultApp.bot_id !== current.bot_id &&
@@ -260,6 +260,18 @@ export function DefaultAppSelector({
           ))}
         </SelectContent>
       </Select>
+      {needsOfficialDefaultSave ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          data-slot="default-app-save"
+          disabled={write.saving}
+          onClick={() => write.onChoose(current.bot_id)}
+        >
+          {t(locale, "apps.defaultApp.save")}
+        </Button>
+      ) : null}
       {write.failure !== null ? (
         <p className="text-sm text-(--tone-warn-fg)">{write.failure}</p>
       ) : write.saved ? (
@@ -836,8 +848,14 @@ function PendingCandidateLine({
         ) : null}
       </div>
       <p className="text-xs text-muted-foreground">
-        {t(locale, repoClaim ? "settings.claimRepoEligibility" : "settings.claimExclusive")}{" "}
-        {t(locale, "settings.claimIrreversible")}
+        {(repoClaim
+          ? [t(locale, "settings.claimRepoEligibility"), t(locale, "settings.claimIrreversible")]
+          : [
+              t(locale, "settings.claimExclusive"),
+              t(locale, "settings.claimConflict"),
+              t(locale, "settings.claimIrreversible"),
+            ]
+        ).join(locale === "zh_CN" ? "" : " ")}
       </p>
     </li>
   );
