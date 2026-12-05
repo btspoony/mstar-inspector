@@ -3,7 +3,7 @@ import {
   DEFAULT_CHECK_MIN_SCORE,
   isCheckMinScoreValue,
 } from "../contracts/review-gate";
-import type { DashboardD1 } from "./users";
+import type { DashboardD1, DashboardD1Statement } from "./users";
 import type { DeploymentMode } from "../worker/env";
 import { SWEEP_FIELDS, type SweepField, type SweepLimits, type SweepValues } from "../contracts/sweep-settings";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
@@ -1799,6 +1799,27 @@ export function maintenanceClosed(mode: MaintenanceMode): boolean {
   return mode.enabled || mode.unreadable;
 }
 
+export const MAINTENANCE_MODE_SQL =
+  "SELECT key, value FROM review_runtime_settings WHERE key IN (?1, ?2, ?3)";
+
+export function maintenanceModeStatement(db: Pick<DashboardD1, "prepare">): DashboardD1Statement {
+  return db
+    .prepare(MAINTENANCE_MODE_SQL)
+    .bind(MAINTENANCE_ENABLED_KEY, MAINTENANCE_REASON_KEY, MAINTENANCE_SINCE_KEY);
+}
+
+export function parseMaintenanceModeRows(
+  rows: ReadonlyArray<{ key: string; value: string }>,
+): MaintenanceMode {
+  const stored = new Map(rows.map((row) => [row.key, row.value]));
+  return {
+    enabled: stored.get(MAINTENANCE_ENABLED_KEY) === "1",
+    reason: stored.get(MAINTENANCE_REASON_KEY) ?? null,
+    since: stored.get(MAINTENANCE_SINCE_KEY) ?? null,
+    unreadable: false,
+  };
+}
+
 /**
  * The maintenance window in ONE statement. Only an ABSENT `enabled` row is the
  * documented default — off. `reason` / `since` describe a running window only,
@@ -1812,17 +1833,8 @@ export function maintenanceClosed(mode: MaintenanceMode): boolean {
  */
 export async function getMaintenanceMode(db: DashboardD1): Promise<MaintenanceMode> {
   try {
-    const rows = await db
-      .prepare("SELECT key, value FROM review_runtime_settings WHERE key IN (?1, ?2, ?3)")
-      .bind(MAINTENANCE_ENABLED_KEY, MAINTENANCE_REASON_KEY, MAINTENANCE_SINCE_KEY)
-      .all<{ key: string; value: string }>();
-    const stored = new Map(rows.results.map((row) => [row.key, row.value]));
-    return {
-      enabled: stored.get(MAINTENANCE_ENABLED_KEY) === "1",
-      reason: stored.get(MAINTENANCE_REASON_KEY) ?? null,
-      since: stored.get(MAINTENANCE_SINCE_KEY) ?? null,
-      unreadable: false,
-    };
+    const rows = await maintenanceModeStatement(db).all<{ key: string; value: string }>();
+    return parseMaintenanceModeRows(rows.results);
   } catch (error) {
     console.warn(
       JSON.stringify({

@@ -108,9 +108,12 @@ import {
   getWorkspaceRequestAccess,
   listWorkspaceMembers,
   listWorkspaceMembershipOptions,
+  parseWorkspaceRequestAccessRows,
   setWorkspaceName,
+  workspaceRequestAccessStatement,
   type WorkspaceAccess,
   type WorkspaceMembershipOption,
+  type WorkspaceRequestAccessRow,
   type WorkspaceRole,
   type WorkspaceRow,
 } from "./workspace-store";
@@ -220,6 +223,7 @@ import {
   parseLoginList,
   signInDashboardUser,
   updateWorkspaceMemberRole,
+  userByLoginStatement,
   type DashboardD1,
   type DashboardUserRow,
 } from "./users";
@@ -256,6 +260,8 @@ import {
   getWorkspaceConcurrency,
   isConcurrencyValue,
   maintenanceClosed,
+  maintenanceModeStatement,
+  parseMaintenanceModeRows,
   readDefaultReviewLevel,
   readOfficialWorkspaceId,
   setWorkspaceConcurrency,
@@ -271,8 +277,10 @@ import {
 } from "../contracts/review-gate";
 import { isLocale, resolveLocale, serializeLocaleCookie, t, type DictionaryKey, type Locale } from "../i18n";
 import {
+  DASHBOARD_ROOT_PATHS,
   RESERVED_WORKSPACE_SLUGS,
   WORKSPACE_FAMILY_SEGMENTS,
+  matchSpaRoute,
   reposHomePath,
   wantsHtml,
 } from "../spa/routes";
@@ -294,6 +302,13 @@ type WorkspacePrincipal =
  * `workspaceScope` then resolves the live workspace and the caller's principal
  * after the session and user row are known.
  */
+export type PreloadedAuth = {
+  login: string;
+  user: DashboardUserRow | null;
+  ref: string | null;
+  access?: { user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null;
+};
+
 export type DashboardVariables = {
   tenant?: {
     ref: string;
@@ -305,6 +320,7 @@ export type DashboardVariables = {
   authUser?: DashboardUserRow;
   authSession?: SessionPayload;
   authWorkspace?: { workspace: WorkspaceRow; role: WorkspaceRole | null };
+  preloadedAuth?: PreloadedAuth;
   workspaceScope?: WorkspaceScope | null;
   maintenance?: MaintenanceMode;
 };
@@ -394,6 +410,27 @@ export type WorkspaceBoot = {
  * (QC F-005), and confirm keeps the hold. Reporting `canCreateApp: false` here
  * would 403 a storage outage and burn the only copy of the App credentials.
  */
+export function assembleWorkspaceBoot(
+  access: WorkspaceAccess | null,
+  memberships: WorkspaceMembershipOption[],
+  liveWorkspaceCount?: number,
+): WorkspaceBoot {
+  const boot = { access, memberships };
+  if (memberships.length === 0) return { ...boot, canCreateApp: false, needsWorkspace: true };
+  if (access !== null) {
+    return {
+      ...boot,
+      workspaceRef: access.id,
+      canCreateApp: canManageRole(access.role),
+    };
+  }
+  if (liveWorkspaceCount === undefined) return { ...boot, canCreateApp: false };
+  if (liveWorkspaceCount > 1) {
+    return { ...boot, workspaceRequired: true, canCreateApp: false };
+  }
+  return { ...boot, canCreateApp: false };
+}
+
 export async function workspaceBoot(
   env: Env,
   login: string,
@@ -407,20 +444,10 @@ export async function workspaceBoot(
       : getWorkspaceAccessByRef(db, requestedRef, login),
     listWorkspaceMembershipOptions(db, login),
   ]);
-  const boot = { access, memberships };
-  if (memberships.length === 0) return { ...boot, canCreateApp: false, needsWorkspace: true };
-  if (access !== null) {
-    return {
-      ...boot,
-      workspaceRef: access.id,
-      canCreateApp: canManageRole(access.role),
-    };
+  if (memberships.length > 0 && access === null && requestedRef === undefined) {
+    return assembleWorkspaceBoot(access, memberships, await countLiveWorkspaces(db));
   }
-  if (requestedRef !== undefined) return { ...boot, canCreateApp: false };
-  if ((await countLiveWorkspaces(db)) > 1) {
-    return { ...boot, workspaceRequired: true, canCreateApp: false };
-  }
-  return { ...boot, canCreateApp: false };
+  return assembleWorkspaceBoot(access, memberships);
 }
 
 /**
@@ -451,6 +478,7 @@ export async function workspaceMembershipsWithPlans(
     db,
     rows.map((row) => row.id),
     mode,
+    { includeAppCaps: false },
   );
   return rows.map((row) => {
     const plan = plans.get(row.id)!;
@@ -740,6 +768,68 @@ export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode):
  * window (`getMaintenanceMode`) counts as CLOSED — the fence around the
  * destructive backfill must not vanish because a settings read broke.
  */
+function isSpaShellNavigation(c: DashboardContext): boolean {
+  const method = c.req.method;
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (!c.env.ASSETS) return false;
+  const pathname = c.req.path;
+  if (DASHBOARD_ROOT_PATHS.has(pathname) || pathname === "/index.html") return true;
+  return matchSpaRoute(pathname) !== null && wantsHtml(c.req.header("Accept") ?? null);
+}
+
+async function readBatchedMaintenanceAndAuth(
+  db: DashboardDb,
+  login: string,
+  tenantRef: string | null,
+): Promise<{ mode: MaintenanceMode; preloaded: PreloadedAuth }> {
+  try {
+    const maintenanceStmt = maintenanceModeStatement(db);
+    const authStmt =
+      tenantRef !== null
+        ? workspaceRequestAccessStatement(db, login, tenantRef)
+        : userByLoginStatement(db, login);
+    const results = await db.batch([maintenanceStmt, authStmt]);
+    const mode = parseMaintenanceModeRows(
+      (results[0]?.results ?? []) as Array<{ key: string; value: string }>,
+    );
+    if (tenantRef !== null) {
+      const access = parseWorkspaceRequestAccessRows(
+        (results[1]?.results ?? []) as WorkspaceRequestAccessRow[],
+        tenantRef,
+      );
+      return {
+        mode,
+        preloaded: {
+          login,
+          user: access?.user ?? null,
+          ref: tenantRef,
+          access,
+        },
+      };
+    }
+    const user = ((results[1]?.results ?? [])[0] as DashboardUserRow | undefined) ?? null;
+    return {
+      mode,
+      preloaded: {
+        login,
+        user,
+        ref: null,
+      },
+    };
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "maintenance_read_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return {
+      mode: { enabled: false, reason: null, since: null, unreadable: true },
+      preloaded: { login, user: null, ref: null },
+    };
+  }
+}
+
 export const dashboardMaintenanceGate: Handler<{
   Bindings: Env;
   Variables: DashboardVariables;
@@ -747,10 +837,23 @@ export const dashboardMaintenanceGate: Handler<{
   if (c.get("maintenance") !== undefined) return next();
   if (WINDOW_OPEN_PATHS.has(c.req.path)) return next();
   const db = dashboardD1(c.env);
-  const mode =
-    db === null
-      ? { enabled: false, reason: null, since: null, unreadable: false }
-      : await getMaintenanceMode(db);
+  if (db === null) {
+    c.set("maintenance", { enabled: false, reason: null, since: null, unreadable: false });
+    return next();
+  }
+  const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
+  const session = sessionSecret
+    ? await readSessionValue(getCookie(c, SESSION_COOKIE), sessionSecret)
+    : null;
+  if (session !== null && typeof db.batch === "function") {
+    const tenantRef = !isSpaShellNavigation(c) ? (c.get("tenant")?.ref ?? null) : null;
+    const { mode, preloaded } = await readBatchedMaintenanceAndAuth(db, session.login, tenantRef);
+    c.set("maintenance", mode);
+    if (maintenanceClosed(mode)) return maintenanceResponse(c, mode);
+    c.set("preloadedAuth", preloaded);
+    return next();
+  }
+  const mode = await getMaintenanceMode(db);
   c.set("maintenance", mode);
   return maintenanceClosed(mode) ? maintenanceResponse(c, mode) : next();
 };
@@ -813,8 +916,34 @@ dashboardApp.use("*", async (c, next) => {
     return c.text("dashboard storage is not configured", 500);
   }
   const tenant = c.get("tenant");
-  const access = tenant ? await getWorkspaceRequestAccess(db, session.login, tenant.ref) : null;
-  const user = tenant ? access?.user : await getUserByLogin(db, session.login);
+  const preloaded = c.get("preloadedAuth");
+  let access: { user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null;
+  let user: DashboardUserRow | null | undefined;
+  if (
+    preloaded &&
+    preloaded.login === session.login &&
+    (!tenant || (preloaded.ref === tenant.ref && preloaded.access !== undefined))
+  ) {
+    access = tenant ? (preloaded.access ?? null) : null;
+    user = tenant ? access?.user : (preloaded.user ?? undefined);
+  } else if (
+    c.get("maintenance") === undefined &&
+    !WINDOW_OPEN_PATHS.has(c.req.path) &&
+    typeof db.batch === "function"
+  ) {
+    const { mode, preloaded: batched } = await readBatchedMaintenanceAndAuth(
+      db,
+      session.login,
+      tenant ? tenant.ref : null,
+    );
+    c.set("maintenance", mode);
+    if (maintenanceClosed(mode)) return maintenanceResponse(c, mode);
+    access = tenant ? (batched.access ?? null) : null;
+    user = tenant ? access?.user : (batched.user ?? undefined);
+  } else {
+    access = tenant ? await getWorkspaceRequestAccess(db, session.login, tenant.ref) : null;
+    user = tenant ? access?.user : await getUserByLogin(db, session.login);
+  }
   if (!user) {
     console.warn(
       JSON.stringify({

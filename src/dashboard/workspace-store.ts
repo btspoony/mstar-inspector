@@ -4,6 +4,8 @@ import {
   FREE_PLAN_ID,
   FREE_SLOT_REFUSAL,
   FreeWorkspaceSlotError,
+  UNLIMITED_PLAN_ID,
+  UNLIMITED_PLAN_NAME,
 } from "./entitlement";
 import { OFFICIAL_WORKSPACE_KEY } from "./runtime-config-store";
 import type { DashboardUserRow } from "./users";
@@ -70,17 +72,24 @@ export async function getWorkspaceByRef(
   return null;
 }
 
-/**
- * Resolve the active user, live ref and workspace role in a single snapshot.
- * A removed user is distinct from a live user addressing an unknown or
- * ambiguous ref: the guard must still invalidate the removed user's cookie.
- */
-export async function getWorkspaceRequestAccess(
+export type WorkspaceRequestAccessRow = DashboardUserRow &
+  (
+    | { workspace_id: null }
+    | {
+        workspace_id: string;
+        workspace_slug: string;
+        workspace_name: string;
+        workspace_created_at: string;
+        workspace_role: WorkspaceRole | null;
+      }
+  );
+
+export function workspaceRequestAccessStatement(
   db: WorkspaceStoreD1,
   login: string,
   ref: string,
-): Promise<{ user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null> {
-  const { results } = await db
+): WorkspaceStoreStatement {
+  return db
     .prepare(
       `SELECT u.*, w.id AS workspace_id, w.slug AS workspace_slug,
               w.name AS workspace_name, w.created_at AS workspace_created_at, wm.role AS workspace_role
@@ -90,20 +99,13 @@ export async function getWorkspaceRequestAccess(
         WHERE u.github_login = ?1 COLLATE NOCASE
         LIMIT 2`,
     )
-    .bind(login, ref)
-    .all<
-      DashboardUserRow &
-        (
-          | { workspace_id: null }
-          | {
-              workspace_id: string;
-              workspace_slug: string;
-              workspace_name: string;
-              workspace_created_at: string;
-              workspace_role: WorkspaceRole | null;
-            }
-        )
-    >();
+    .bind(login, ref);
+}
+
+export function parseWorkspaceRequestAccessRows(
+  results: ReadonlyArray<WorkspaceRequestAccessRow>,
+  ref: string,
+): { user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null {
   const row = results[0];
   if (row === undefined) return null;
   const { id, github_login, role, created_at, invited_by } = row;
@@ -123,6 +125,20 @@ export async function getWorkspaceRequestAccess(
     },
     role: row.workspace_role,
   };
+}
+
+/**
+ * Resolve the active user, live ref and workspace role in a single snapshot.
+ * A removed user is distinct from a live user addressing an unknown or
+ * ambiguous ref: the guard must still invalidate the removed user's cookie.
+ */
+export async function getWorkspaceRequestAccess(
+  db: WorkspaceStoreD1,
+  login: string,
+  ref: string,
+): Promise<{ user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null> {
+  const { results } = await workspaceRequestAccessStatement(db, login, ref).all<WorkspaceRequestAccessRow>();
+  return parseWorkspaceRequestAccessRows(results, ref);
 }
 
 /**
@@ -197,6 +213,32 @@ function workspaceAccessOf(row: WorkspaceAccessRow): WorkspaceAccess {
   };
 }
 
+export type { WorkspaceAccessRow };
+
+export function soleWorkspaceAccessStatement(
+  db: WorkspaceStoreD1,
+  login: string,
+): WorkspaceStoreStatement {
+  return db
+    .prepare(
+      `SELECT w.id AS id, w.slug AS slug, wm.role AS role,
+              u.id AS user_id, u.github_login AS user_login
+         FROM workspaces w
+         LEFT JOIN users u ON u.github_login = ? COLLATE NOCASE
+         LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = u.id
+        WHERE w.deleted_at IS NULL
+        LIMIT 2`,
+    )
+    .bind(login);
+}
+
+export function parseSoleWorkspaceAccessRows(
+  results: ReadonlyArray<WorkspaceAccessRow>,
+): WorkspaceAccess | null {
+  const row = results.length === 1 ? results[0]! : null;
+  return row === null ? null : workspaceAccessOf(row);
+}
+
 /**
  * The sole live workspace's id + slug plus the login's role and users row
  * inside it. Null when the deployment does not carry exactly one live
@@ -207,20 +249,8 @@ export async function getSoleWorkspaceAccess(
   db: WorkspaceStoreD1,
   login: string,
 ): Promise<WorkspaceAccess | null> {
-  const rows = await db
-    .prepare(
-      `SELECT w.id AS id, w.slug AS slug, wm.role AS role,
-              u.id AS user_id, u.github_login AS user_login
-         FROM workspaces w
-         LEFT JOIN users u ON u.github_login = ? COLLATE NOCASE
-         LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = u.id
-        WHERE w.deleted_at IS NULL
-        LIMIT 2`,
-    )
-    .bind(login)
-    .all<WorkspaceAccessRow>();
-  const row = rows.results.length === 1 ? rows.results[0]! : null;
-  return row === null ? null : workspaceAccessOf(row);
+  const rows = await soleWorkspaceAccessStatement(db, login).all<WorkspaceAccessRow>();
+  return parseSoleWorkspaceAccessRows(rows.results);
 }
 
 /**
@@ -249,6 +279,36 @@ export async function getWorkspaceAccessById(
   return row === null ? null : workspaceAccessOf(row);
 }
 
+export function workspaceAccessByRefStatement(
+  db: WorkspaceStoreD1,
+  ref: string,
+  login: string,
+): WorkspaceStoreStatement {
+  return db
+    .prepare(
+      `SELECT w.id AS id, w.slug AS slug, wm.role AS role,
+              u.id AS user_id, u.github_login AS user_login
+         FROM workspaces w
+         LEFT JOIN users u ON u.github_login = ?2 COLLATE NOCASE
+         LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = u.id
+        WHERE (w.slug = ?1 OR w.id = ?1) AND w.deleted_at IS NULL
+        LIMIT 2`,
+    )
+    .bind(ref, login);
+}
+
+export function parseWorkspaceAccessByRefRows(
+  results: ReadonlyArray<WorkspaceAccessRow>,
+  ref: string,
+): WorkspaceAccess | null {
+  if (results.length > 1) {
+    console.warn(JSON.stringify({ event: "workspace_ref_ambiguous", ref }));
+    return null;
+  }
+  const row = results[0];
+  return row === undefined ? null : workspaceAccessOf(row);
+}
+
 /**
  * The workspace a path/flow ref names (an id or a slug, the same predicate as
  * {@link getWorkspaceByRef}) plus the login's role inside it — the addressed
@@ -262,24 +322,12 @@ export async function getWorkspaceAccessByRef(
   ref: string,
   login: string,
 ): Promise<WorkspaceAccess | null> {
-  const rows = await db
-    .prepare(
-      `SELECT w.id AS id, w.slug AS slug, wm.role AS role,
-              u.id AS user_id, u.github_login AS user_login
-         FROM workspaces w
-         LEFT JOIN users u ON u.github_login = ?2 COLLATE NOCASE
-         LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = u.id
-        WHERE (w.slug = ?1 OR w.id = ?1) AND w.deleted_at IS NULL
-        LIMIT 2`,
-    )
-    .bind(ref, login)
-    .all<WorkspaceAccessRow>();
-  if (rows.results.length > 1) {
-    console.warn(JSON.stringify({ event: "workspace_ref_ambiguous", ref }));
-    return null;
-  }
-  const row = rows.results[0];
-  return row === undefined ? null : workspaceAccessOf(row);
+  const rows = await workspaceAccessByRefStatement(db, ref, login).all<WorkspaceAccessRow>();
+  return parseWorkspaceAccessByRefRows(rows.results, ref);
+}
+
+export function countLiveWorkspacesStatement(db: WorkspaceStoreD1): WorkspaceStoreStatement {
+  return db.prepare(`SELECT COUNT(*) AS n FROM workspaces WHERE deleted_at IS NULL`);
 }
 
 /**
@@ -289,9 +337,7 @@ export async function getWorkspaceAccessByRef(
  * answer at all. Soft-deleted workspaces do not count.
  */
 export async function countLiveWorkspaces(db: WorkspaceStoreD1): Promise<number> {
-  const row = await db
-    .prepare(`SELECT COUNT(*) AS n FROM workspaces WHERE deleted_at IS NULL`)
-    .first<{ n: number }>();
+  const row = await countLiveWorkspacesStatement(db).first<{ n: number }>();
   return row?.n ?? 0;
 }
 
@@ -355,6 +401,78 @@ export type WorkspaceMembershipOption = {
   role: WorkspaceRole;
 };
 
+export type WorkspaceMembershipWithPlanRow = WorkspaceMembershipOption & {
+  planId: string | null;
+  plan: string | null;
+};
+
+export function workspaceMembershipOptionsStatement(
+  db: WorkspaceStoreD1,
+  login: string,
+): WorkspaceStoreStatement {
+  return db
+    .prepare(
+      `SELECT w.id AS id, w.slug AS slug, w.name AS name, wm.role AS role
+         FROM workspace_members wm
+         JOIN users u ON u.id = wm.user_id
+         JOIN workspaces w ON w.id = wm.workspace_id
+        WHERE u.github_login = ? COLLATE NOCASE AND w.deleted_at IS NULL
+        ORDER BY w.name ASC, w.id ASC`,
+    )
+    .bind(login);
+}
+
+export function workspaceMembershipsWithPlanNamesStatement(
+  db: WorkspaceStoreD1,
+  login: string,
+): WorkspaceStoreStatement {
+  return db
+    .prepare(
+      `SELECT w.id AS id, w.slug AS slug, w.name AS name, wm.role AS role,
+              COALESCE(p.id, pf.id) AS planId,
+              COALESCE(p.name, pf.name) AS plan
+         FROM workspace_members wm
+         JOIN users u ON u.id = wm.user_id
+         JOIN workspaces w ON w.id = wm.workspace_id
+         LEFT JOIN workspace_subscriptions s ON s.workspace_id = w.id AND s.status = 'active'
+         LEFT JOIN plans p ON p.id = s.plan_id
+         LEFT JOIN plans pf ON pf.id = ?2
+        WHERE u.github_login = ?1 COLLATE NOCASE AND w.deleted_at IS NULL
+        ORDER BY w.name ASC, w.id ASC`,
+    )
+    .bind(login, FREE_PLAN_ID);
+}
+
+export function parseWorkspaceMembershipsWithPlans(
+  rows: ReadonlyArray<WorkspaceMembershipOption | WorkspaceMembershipWithPlanRow>,
+  mode: DeploymentMode,
+): Array<WorkspaceMembershipOption & { plan: string; planId: string }> {
+  if (mode === "self-hosted") {
+    return rows.map((row) => ({
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      role: row.role,
+      plan: UNLIMITED_PLAN_NAME,
+      planId: UNLIMITED_PLAN_ID,
+    }));
+  }
+  return rows.map((row) => {
+    const withPlan = row as WorkspaceMembershipWithPlanRow;
+    if (withPlan.planId == null || withPlan.plan == null) {
+      throw new Error("plans is missing the seeded 'free' row; apply migration 0031_plans_usage.sql");
+    }
+    return {
+      id: withPlan.id,
+      slug: withPlan.slug,
+      name: withPlan.name,
+      role: withPlan.role,
+      plan: withPlan.plan,
+      planId: withPlan.planId,
+    };
+  });
+}
+
 /**
  * Every live workspace this login belongs to, as the SPA boot's switcher rows.
  * Both identifiers ride the row: the path segment may be the stable `id` or the
@@ -367,17 +485,7 @@ export async function listWorkspaceMembershipOptions(
   db: WorkspaceStoreD1,
   login: string,
 ): Promise<WorkspaceMembershipOption[]> {
-  const rows = await db
-    .prepare(
-      `SELECT w.id AS id, w.slug AS slug, w.name AS name, wm.role AS role
-         FROM workspace_members wm
-         JOIN users u ON u.id = wm.user_id
-         JOIN workspaces w ON w.id = wm.workspace_id
-        WHERE u.github_login = ? COLLATE NOCASE AND w.deleted_at IS NULL
-        ORDER BY w.name ASC, w.id ASC`,
-    )
-    .bind(login)
-    .all<WorkspaceMembershipOption>();
+  const rows = await workspaceMembershipOptionsStatement(db, login).all<WorkspaceMembershipOption>();
   return rows.results;
 }
 

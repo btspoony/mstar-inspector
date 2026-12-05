@@ -48,6 +48,9 @@ export const FREE_PLAN_ID = "free";
 /** The no-seat-cap plan id; its `included_members` is NULL by design. */
 export const UNLIMITED_PLAN_ID = "unlimited";
 
+/** Display name of the unlimited plan (also used in self-hosted boot). */
+export const UNLIMITED_PLAN_NAME = "Unlimited";
+
 /** The tier whose App cap is an operator setting rather than a catalogue column. */
 export const PRO_PLAN_ID = "pro";
 
@@ -62,7 +65,7 @@ export function isFreeTierPlan(planId: string | null | undefined): boolean {
 
 const UNLIMITED_LIMITS: PlanLimits = {
   id: UNLIMITED_PLAN_ID,
-  name: "Unlimited",
+  name: UNLIMITED_PLAN_NAME,
   includedMembers: null,
   sharedBotAllowed: true,
   appsPerWorkspace: null,
@@ -129,6 +132,7 @@ export async function resolveWorkspacePlans(
   db: WorkspaceStoreD1,
   workspaceIds: readonly string[],
   mode: DeploymentMode,
+  options?: { includeAppCaps?: boolean },
 ): Promise<Map<string, PlanLimits>> {
   const resolved = new Map<string, PlanLimits>();
   if (workspaceIds.length === 0) return resolved;
@@ -180,10 +184,12 @@ export async function resolveWorkspacePlans(
   // only when a pro row resolved. `checkEntitlement` compares against `0`
   // directly — no sentinel — so Free refuses at any live count.
   let proApps: number | null = null;
-  for (const limits of resolved.values()) {
-    if (limits.id !== PRO_PLAN_ID) continue;
-    proApps = (await getProAppLimit(db)).value;
-    break;
+  if (options?.includeAppCaps !== false) {
+    for (const limits of resolved.values()) {
+      if (limits.id !== PRO_PLAN_ID) continue;
+      proApps = (await getProAppLimit(db)).value;
+      break;
+    }
   }
   for (const [id, limits] of resolved) resolved.set(id, withAppCap(limits, proApps));
   return resolved;
