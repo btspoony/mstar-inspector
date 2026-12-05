@@ -15,6 +15,7 @@ import { CHECK_SUMMARIES } from "../pipeline/checks";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import type { AttemptEventName } from "../contracts/log-event";
 import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
 
@@ -66,6 +67,21 @@ export const defaultLog: HandlerLog = {
   info: (fields, msg) => console.log(JSON.stringify({ ...fields, msg: msg ?? "" })),
   warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
 };
+
+/**
+ * One cataloged webhook-face event. `appendAttemptEvents` never throws, so a
+ * log-write fault cannot change the delivery.
+ */
+function emitWebhookEvent(
+  deps: HandlerDeps,
+  event: AttemptEventName,
+  deliveryKey: string,
+  data: Record<string, unknown>,
+): Promise<number> {
+  return appendAttemptEvents(deps.env.DB, [
+    { source: "webhook", event, delivery_key: deliveryKey, data },
+  ]);
+}
 
 function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
   return {
@@ -121,6 +137,16 @@ export async function idempotencyHit(
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — reading the abandonment without a claim (D1 fallback): ${detail}`);
     value = null;
+    if (abandoned !== undefined) {
+      await appendAttemptEvents(abandoned.db, [
+        {
+          source: "webhook",
+          event: "side_store_fault",
+          delivery_key: abandoned.deliveryKey,
+          data: { store: "idempotency_kv", op: "read", detail },
+        },
+      ]);
+    }
   }
   // `done` outranks any abandonment: the review completed.
   if (value === IDEM_DONE) return { hit: true, abandonedDelivery: false };
@@ -144,12 +170,23 @@ export async function claimIdempotency(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
+  identity?: { db: D1Database; deliveryKey: string },
 ): Promise<void> {
   try {
     await kv.put(key, IDEM_ENQUEUED, { expirationTtl: IDEMPOTENCY_SECONDS });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
+    if (identity !== undefined) {
+      await appendAttemptEvents(identity.db, [
+        {
+          source: "webhook",
+          event: "side_store_fault",
+          delivery_key: identity.deliveryKey,
+          data: { store: "idempotency_kv", op: "write", detail },
+        },
+      ]);
+    }
   }
 }
 
@@ -165,6 +202,10 @@ async function runBeforeEnqueue(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `${onFailure}: ${detail}`);
+    await emitWebhookEvent(deps, "webhook_prepare_failed", deliveryKeyOf(payload), {
+      step: onFailure,
+      detail,
+    });
     return payload;
   }
 }
@@ -306,6 +347,11 @@ async function refuseDelivery(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `delivery refusal not recorded — delivery still skipped: ${detail}`);
+    await emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+      store: "review_failures",
+      op: "write",
+      detail,
+    });
   }
 
   const { quotaScope, quotaBotId } = quotaScopeOf(refusal);
@@ -315,6 +361,11 @@ async function refuseDelivery(
     fields,
     `delivery refused (${refusal.kind})${scopePart}${botPart} — skipping enqueue`,
   );
+  await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+    outcome: "skipped",
+    reason: deliveryRefusalReason(refusal),
+    gate_degraded: null,
+  });
   return { kind: "skipped", reason: deliveryRefusalReason(refusal) };
 }
 
@@ -378,10 +429,20 @@ export async function handleReviewJob(
         fields,
         `review admission: the delivery's abandonment could not be read (${detail}) — no send; redeliver this event to retry (manual GitHub redelivery)`,
       );
+      await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "retry",
+        reason: "abandonment read fault",
+        gate_degraded: null,
+      });
       return { kind: "retry", reason: "abandonment read fault" };
     }
     if (decision.hit) {
       deps.log.info(fields, "idempotency hit — skipping enqueue");
+      await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "skipped",
+        reason: "idempotency hit",
+        gate_degraded: null,
+      });
       return { kind: "skipped", reason: "idempotency hit" };
     }
     if (decision.abandonedDelivery) {
@@ -400,6 +461,11 @@ export async function handleReviewJob(
           fields,
           `review admission: the replacement claim faulted (${detail}) — no send; redeliver this event to reuse the persisted replacement (manual GitHub redelivery)`,
         );
+        await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+          outcome: "retry",
+          reason: "replacement claim fault",
+          gate_degraded: null,
+        });
         return { kind: "retry", reason: "replacement claim fault" };
       }
     }
@@ -437,6 +503,11 @@ export async function handleReviewJob(
       .run();
     if (claim.meta.changes === 0) {
       deps.log.info(fields, "duplicate comment trigger — skipping enqueue");
+      await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "skipped",
+        reason: "duplicate comment trigger",
+        gate_degraded: null,
+      });
       return { kind: "skipped", reason: "duplicate comment trigger" };
     }
   }
@@ -469,14 +540,27 @@ export async function handleReviewJob(
       } catch (deleteErr) {
         const detail = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
         deps.log.warn(fields, `comment claim release failed — the sweep will re-send: ${detail}`);
+        await emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(outgoing), {
+          store: "comment_claim",
+          op: "write",
+          detail,
+        });
       }
     }
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `queue send failed — 500 for GitHub retry: ${detail}`);
+    await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(outgoing), {
+      outcome: "failed",
+      reason: "queue send failed",
+      gate_degraded: null,
+    });
     throw err;
   }
   if (key !== null) {
-    await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log);
+    await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
+      db: deps.env.DB,
+      deliveryKey: deliveryKeyOf(outgoing),
+    });
   }
   // Best-effort: the delivery is already on the queue, so a log-write fault must
   // never turn a successful enqueue into a retry.

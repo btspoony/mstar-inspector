@@ -411,6 +411,24 @@ const INPUT_KEYS: ReadonlySet<string> = new Set([
 const MAX_DATA_DEPTH = 4;
 
 /**
+ * `data` keys whose value is a validated SHA identity. Only a bare 40- or
+ * 64-hex value under one of these keys skips the bare-hex secret shape; every
+ * other shape, and every exact secret, still redacts (a malformed value keeps
+ * the normal hex redaction).
+ */
+const SHA_IDENTITY_KEYS: Readonly<Record<string, true>> = {
+  head_sha: true,
+  held_head_sha: true,
+  keyed_head_sha: true,
+  live_head_sha: true,
+  claimed_head_sha: true,
+  checked_out_head_sha: true,
+  base_sha: true,
+  merge_sha: true,
+};
+const BARE_SHA_IDENTITY = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
+
+/**
  * The key a generic data cut names its cut keys under. `sandbox_output` keeps
  * its catalog boolean `data.truncated` for the stream itself, so its cut-key
  * list rides beside it under this key instead of replacing the boolean.
@@ -456,8 +474,8 @@ export type AttemptEventInput = {
   ts_ms?: number;
 };
 
-function redact(text: string, secrets: readonly string[]): string {
-  let out = redactSecretShapes(text);
+function redact(text: string, secrets: readonly string[], skipBareHex = false): string {
+  let out = skipBareHex ? redactSecretShapes(text, { skipBareHex: true }) : redactSecretShapes(text);
   for (const secret of new Set(secrets)) {
     if (secret === "") continue;
     out = out.split(secret).join(REDACTED);
@@ -499,7 +517,11 @@ function sanitizeValue(
   cut: Set<string>,
   key: string,
 ): unknown {
-  if (typeof value === "string") return redact(value, secrets);
+  if (typeof value === "string") {
+    return SHA_IDENTITY_KEYS[key] === true && BARE_SHA_IDENTITY.test(value)
+      ? redact(value, secrets, true)
+      : redact(value, secrets);
+  }
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (depth >= MAX_DATA_DEPTH) {

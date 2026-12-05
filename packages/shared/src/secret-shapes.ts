@@ -11,6 +11,9 @@
 /** Redaction marker replacing every matched secret-shaped span. */
 export const REDACTED = '[REDACTED]';
 
+/** The bare-hex-run pattern, kept addressable for the validated-identity exemption. */
+const BARE_HEX = /\b[0-9a-fA-F]{40,}\b/g;
+
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]+/g,
@@ -23,8 +26,18 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z_-]{30,}/g,
   /gsk_[A-Za-z0-9]{20,}/g,
   /xai-[A-Za-z0-9]{20,}/g,
-  /\b[0-9a-fA-F]{40,}\b/g,
+  BARE_HEX,
 ];
+
+/**
+ * Caller-declared exclusions. `skipBareHex` skips ONLY the bare-hex-run
+ * pattern — the call site must have validated the whole value as a SHA
+ * identity (40 or 64 hex characters) first; every other secret shape (and every
+ * exact secret a caller applies on top) still redacts.
+ */
+export type RedactSecretShapesOptions = {
+  skipBareHex?: boolean;
+};
 
 /**
  * Replace every secret-shaped span in `text` with `[REDACTED]`.
@@ -32,9 +45,12 @@ const SECRET_PATTERNS: readonly RegExp[] = [
  * A non-string (a caller that coerced wrong) cannot be proven secret-free, so
  * it becomes the marker itself rather than riding through unredacted.
  */
-export function redactSecretShapes(text: string): string {
+export function redactSecretShapes(text: string, options: RedactSecretShapesOptions = {}): string {
   if (typeof text !== 'string') return REDACTED;
   let out = text;
-  for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, REDACTED);
+  for (const pattern of SECRET_PATTERNS) {
+    if (options.skipBareHex === true && pattern === BARE_HEX) continue;
+    out = out.replace(pattern, REDACTED);
+  }
   return out;
 }

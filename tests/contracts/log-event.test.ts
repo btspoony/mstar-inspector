@@ -295,3 +295,47 @@ describe("enums closed by the emit-point inventory", () => {
     ).toBeNull();
   });
 });
+
+describe("SHA identity redaction", () => {
+  const SHA40 = "0123456789abcdef0123456789abcdef01234567";
+  const SHA64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  test("a bare 40- or 64-hex value under a SHA-named data key survives", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { keyed_head_sha: SHA40, live_head_sha: SHA64 },
+    });
+    expect(event.data.keyed_head_sha).toBe(SHA40);
+    expect(event.data.live_head_sha).toBe(SHA64);
+  });
+
+  test("an exact secret still redacts a SHA-named value", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { keyed_head_sha: SHA40 },
+      secrets: [SHA40],
+    });
+    expect(event.data.keyed_head_sha).toBe("[REDACTED]");
+  });
+
+  test("free text and non-SHA keys keep the hex redaction", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { detail: `head ${SHA40}`, head_sha_reason: SHA40 },
+    });
+    expect(event.data.detail).toBe("head [REDACTED]");
+    expect(event.data.head_sha_reason).toBe("[REDACTED]");
+  });
+
+  test("a malformed identity value keeps the normal hex redaction", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { held_head_sha: `sha:${SHA40}` },
+    });
+    expect(event.data.held_head_sha).toBe("sha:[REDACTED]");
+  });
+});

@@ -218,6 +218,17 @@ describe("the platform switch ends a queued batch visibly", () => {
     const pauseLines = linesOf("review_paused");
     expect(pauseLines).toHaveLength(1);
     expect(pauseLines[0]!.batch_size).toBe(1);
+
+    const halted = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_batch_halted'")
+      .all() as Array<{ data_json: string }>;
+    expect(halted).toHaveLength(1);
+    expect(JSON.parse(halted[0]!.data_json)).toEqual({
+      halt: "paused-platform",
+      error_code: null,
+      queue: "review-queue",
+      batch_size: 1,
+    });
   });
 
   test("switch off twice for the same delivery appends no second row", async () => {
@@ -405,6 +416,15 @@ describe("the platform switch ends a queued batch visibly", () => {
     // The row was attempted BEFORE the Check settlement, so the Check is still open.
     expect(checkRow(db).desired).toBe("in_progress");
     expect(checkRow(db).terminal_failure_status).toBeNull();
+    const failed = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_halt_settle_failed'")
+      .all() as Array<{ data_json: string }>;
+    expect(failed).toHaveLength(1);
+    expect(JSON.parse(failed[0]!.data_json)).toMatchObject({
+      halt: "paused-platform",
+      error_code: null,
+      detail: "failure store unavailable",
+    });
   });
 
   test("the per-App pause path keeps its own settlement, with no platform code", async () => {
