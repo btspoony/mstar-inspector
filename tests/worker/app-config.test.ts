@@ -1293,8 +1293,9 @@ describe("app-config store (createAppConfigStore) — model chain + getAppConfig
     const store = configStore(db);
     await store.addProviderKey(authority(app.id), app.id, "anthropic", PLAIN_ANTHROPIC_KEY);
     rawRun(db, "UPDATE bot_provider_keys SET key_enc = 'v1.primary.aXZpdi.dGFtcGVyZWQ='");
-    await expect(store.listProviderKeys(app.id)).rejects.toThrow(/secretbox/);
     await expect(store.getAppConfig(app.id)).rejects.toThrow(/secretbox/);
+    rawRun(db, "UPDATE bot_provider_keys SET last4 = NULL");
+    await expect(store.listProviderKeys(app.id)).rejects.toThrow(/secretbox/);
   });
 });
 

@@ -1,5 +1,6 @@
 import { FINDING_SEVERITIES } from "../contracts/finding-severity";
-import { dayGrid, weekGrid } from "./insights-dates";
+import { runD1Batch } from "../store/d1-batch";
+import { dayGrid, mondayOf, weekGrid } from "./insights-dates";
 
 /**
  * The tenant scope of an aggregation, mirroring `LedgerScope` in the ledger
@@ -64,6 +65,7 @@ type InsightsStatement = {
 /** Narrow D1 face the insights store depends on (read-only). */
 export type InsightsD1 = {
   prepare(query: string): InsightsStatement;
+  batch?(statements: InsightsStatement[]): Promise<Array<{ results?: unknown[] }>>;
 };
 
 /** The clamped window (default 30, >90 → 90) — the single clamp point. */
@@ -138,21 +140,27 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   binds.push(windowDays);
   const whereSql = where.join(" AND ");
 
-  const repoQuery = includeRepos
-    ? db
-        .prepare(
-          `SELECT DISTINCT rt.repo_owner || '/' || rt.repo_name AS repo
-           FROM reviews r JOIN review_targets rt ON rt.id = r.target_id
-           WHERE ${tenantWhere} AND ${windowEraWhere}
-             AND rt.repo_owner IS NOT NULL AND rt.repo_name IS NOT NULL
-           ORDER BY repo ASC`,
-        )
-        .bind(...tenantBinds, windowDays)
-        .all<{ repo: string }>()
-    : Promise.resolve({ results: [] as { repo: string }[] });
-
   type DayTrendRow = { day_start: string; reviews: number; findings: number };
-  const dailyTrendQuery =
+  type DistributionRow = { bucket_start: string; severity: string; count: number };
+
+  const statements: InsightsStatement[] = [
+    db
+      .prepare(
+        `SELECT r.verdict AS verdict, COUNT(*) AS count
+         FROM reviews r
+         WHERE ${whereSql}
+         GROUP BY r.verdict
+         ORDER BY count DESC, r.verdict ASC`,
+      )
+      .bind(...binds),
+    db
+      .prepare(
+        `SELECT ${bucketSql} AS bucket_start, f.severity AS severity, COUNT(*) AS count
+         FROM findings f JOIN reviews r ON r.id = f.review_id
+         WHERE ${whereSql}
+         GROUP BY bucket_start, f.severity`,
+      )
+      .bind(...binds),
     granularity === "day"
       ? db
           .prepare(
@@ -166,65 +174,53 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
              GROUP BY day_start`,
           )
           .bind(...binds)
-          .all<DayTrendRow>()
-      : Promise.resolve({ results: [] as DayTrendRow[] });
+      : db
+          .prepare(
+            `SELECT
+               ${WEEK_BUCKET_SQL} AS week_start,
+               COUNT(DISTINCT r.id) AS reviews,
+               COUNT(f.id) AS findings
+             FROM reviews r
+             LEFT JOIN findings f ON f.review_id = r.id
+             WHERE ${whereSql}
+             GROUP BY week_start
+             ORDER BY week_start ASC`,
+          )
+          .bind(...binds),
+  ];
+  if (includeRepos) {
+    statements.push(
+      db
+        .prepare(
+          `SELECT DISTINCT rt.repo_owner || '/' || rt.repo_name AS repo
+           FROM reviews r JOIN review_targets rt ON rt.id = r.target_id
+           WHERE ${tenantWhere} AND ${windowEraWhere}
+             AND rt.repo_owner IS NOT NULL AND rt.repo_name IS NOT NULL
+           ORDER BY repo ASC`,
+        )
+        .bind(...tenantBinds, windowDays),
+    );
+  }
 
-  const [total, severities, verdicts, trend, distributionSeverities, repoRows, dailyTrendRows] =
-    await Promise.all([
-    db
-      .prepare(`SELECT COUNT(*) AS total FROM reviews r WHERE ${whereSql}`)
-      .bind(...binds)
-      .first<{ total: number }>(),
-    db
-      .prepare(
-        `SELECT f.severity AS severity, COUNT(*) AS count
-         FROM findings f JOIN reviews r ON r.id = f.review_id
-         WHERE ${whereSql}
-         GROUP BY f.severity
-         ORDER BY count DESC, f.severity ASC`,
-      )
-      .bind(...binds)
-      .all<{ severity: string; count: number }>(),
-    db
-      .prepare(
-        `SELECT r.verdict AS verdict, COUNT(*) AS count
-         FROM reviews r
-         WHERE ${whereSql}
-         GROUP BY r.verdict
-         ORDER BY count DESC, r.verdict ASC`,
-      )
-      .bind(...binds)
-      .all<{ verdict: string; count: number }>(),
-    db
-      .prepare(
-        `SELECT
-           ${WEEK_BUCKET_SQL} AS week_start,
-           COUNT(DISTINCT r.id) AS reviews,
-           COUNT(f.id) AS findings
-         FROM reviews r
-         LEFT JOIN findings f ON f.review_id = r.id
-         WHERE ${whereSql}
-         GROUP BY week_start
-         ORDER BY week_start ASC`,
-      )
-      .bind(...binds)
-      .all<{ week_start: string; reviews: number; findings: number }>(),
-    db
-      .prepare(
-        `SELECT ${bucketSql} AS bucket_start, f.severity AS severity, COUNT(*) AS count
-         FROM findings f JOIN reviews r ON r.id = f.review_id
-         WHERE ${whereSql}
-         GROUP BY bucket_start, f.severity`,
-      )
-      .bind(...binds)
-      .all<{ bucket_start: string; severity: string; count: number }>(),
-    repoQuery,
-    dailyTrendQuery,
-  ]);
+  const batchResults = await runD1Batch(db, statements);
+  const verdictRows = batchResults[0]!.results as VerdictCount[];
+  const distributionRows = batchResults[1]!.results as DistributionRow[];
+  const trendRaw = batchResults[2]!.results;
+  const repoRaw = includeRepos ? (batchResults[3]!.results as Array<{ repo: string }>) : [];
+
+  const reviewsTotal = verdictRows.reduce((sum, row) => sum + Number(row.count), 0);
+
+  const severityTotals = new Map<string, number>();
+  for (const row of distributionRows) {
+    severityTotals.set(row.severity, (severityTotals.get(row.severity) ?? 0) + Number(row.count));
+  }
+  const findingsBySeverity: SeverityCount[] = [...severityTotals.entries()]
+    .map(([severity, count]) => ({ severity, count }))
+    .sort((a, b) => b.count - a.count || (a.severity < b.severity ? -1 : a.severity > b.severity ? 1 : 0));
 
   const grid = granularity === "week" ? weekGrid(windowDays) : dayGrid(windowDays);
   const starts = [
-    ...new Set([...grid, ...distributionSeverities.results.map((row) => row.bucket_start)]),
+    ...new Set([...grid, ...distributionRows.map((row) => row.bucket_start)]),
   ].sort();
   const distributionBuckets = new Map<string, FindingsDistributionBucket>(
     starts.map((bucket_start) => [
@@ -236,34 +232,53 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       },
     ]),
   );
-  for (const row of distributionSeverities.results) {
+  for (const row of distributionRows) {
     const bucket = distributionBuckets.get(row.bucket_start)!;
     bucket.by_severity[row.severity] = (bucket.by_severity[row.severity] ?? 0) + row.count;
   }
 
+  let weeklyTrend: WeekBucket[];
   let dailyTrend: DayBucket[] = [];
   if (granularity === "day") {
+    const dailyRows = trendRaw as DayTrendRow[];
+    const weeklyByStart = new Map<string, WeekBucket>();
+    for (const row of dailyRows) {
+      const week_start = mondayOf(row.day_start);
+      const existing = weeklyByStart.get(week_start);
+      if (existing === undefined) {
+        weeklyByStart.set(week_start, { week_start, reviews: row.reviews, findings: row.findings });
+      } else {
+        existing.reviews += row.reviews;
+        existing.findings += row.findings;
+      }
+    }
+    weeklyTrend = [...weeklyByStart.values()].sort((a, b) =>
+      a.week_start < b.week_start ? -1 : a.week_start > b.week_start ? 1 : 0,
+    );
+
     const dayStarts = [
-      ...new Set([...dayGrid(windowDays), ...dailyTrendRows.results.map((row) => row.day_start)]),
+      ...new Set([...grid, ...dailyRows.map((row) => row.day_start)]),
     ].sort();
     const dailyBuckets = new Map(
       dayStarts.map((day_start) => [day_start, { day_start, reviews: 0, findings: 0 }]),
     );
-    for (const row of dailyTrendRows.results) {
+    for (const row of dailyRows) {
       const bucket = dailyBuckets.get(row.day_start)!;
       bucket.reviews = row.reviews;
       bucket.findings = row.findings;
     }
     dailyTrend = dayStarts.map((day_start) => dailyBuckets.get(day_start)!);
+  } else {
+    weeklyTrend = trendRaw as WeekBucket[];
   }
 
   return {
-    reviewsTotal: total?.total ?? 0,
-    findingsBySeverity: severities.results,
-    verdictDistribution: verdicts.results,
-    weeklyTrend: trend.results,
+    reviewsTotal,
+    findingsBySeverity,
+    verdictDistribution: verdictRows,
+    weeklyTrend,
     dailyTrend,
-    repos: repoRows.results.map((row) => row.repo).filter((name) => name.length > 0),
+    repos: repoRaw.map((row) => row.repo).filter((name) => name.length > 0),
     findingsDistribution: starts.map((bucket_start) => distributionBuckets.get(bucket_start)!),
   };
 }

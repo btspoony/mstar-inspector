@@ -8,11 +8,14 @@ import {
   PROVIDER_IDS,
   assertCustomProviderModelIds,
   assertCustomProviderModelsMeta,
+  botSetupConfigsStatements,
+  decodeBotSetupConfigs,
   isLegacyRuntimeClaimedId,
   isValidCustomProviderBaseUrl,
   parseModelChain,
-  readBotSetupConfigs,
+  type AppConfigBatchResult,
   type AppConfigD1,
+  type AppConfigStatement,
   type BotSetupConfig,
 } from "./app-config-store";
 import { runtimeProviderId } from "../contracts/provider-catalog.generated";
@@ -99,29 +102,57 @@ type AccessibleBot = {
   archived_at: string | null;
 };
 
+export function botSetupReadinessStatements(
+  db: AppConfigD1,
+  workspaceId: string,
+  botIds: readonly string[],
+): AppConfigStatement[] {
+  const ids = [...new Set(botIds)];
+  if (ids.length === 0) return [];
+  return [
+    db
+      .prepare(
+        `SELECT b.id, b.workspace_id, b.sandbox_image_id, b.archived_at
+           FROM review_bots b
+           JOIN workspaces owner ON owner.id = b.workspace_id AND owner.deleted_at IS NULL
+          WHERE b.id IN (SELECT value FROM json_each(?1))
+            AND b.deleted_at IS NULL
+            AND (b.workspace_id = ?2 OR b.scope = 'shared')
+            AND EXISTS (SELECT 1 FROM workspaces viewer WHERE viewer.id = ?2 AND viewer.deleted_at IS NULL)`,
+      )
+      .bind(JSON.stringify(ids), workspaceId),
+    ...botSetupConfigsStatements(db, ids),
+  ];
+}
+
+export function decodeBotSetupReadiness(
+  workspaceId: string,
+  botIds: readonly string[],
+  results: readonly Pick<AppConfigBatchResult, "results">[],
+): Map<string, BotSetupReadiness> {
+  const ids = [...new Set(botIds)];
+  const readiness = new Map(ids.map((id) => [id, notReady("unavailable")]));
+  if (ids.length === 0) return readiness;
+  const botRows = (results[0]?.results ?? []) as AccessibleBot[];
+  const unarchivedIds = botRows.filter((bot) => bot.archived_at === null).map((bot) => bot.id);
+  const configs = decodeBotSetupConfigs(unarchivedIds, results.slice(1));
+  for (const bot of botRows) {
+    const status =
+      bot.archived_at !== null
+        ? notReady("archived")
+        : classifyBotSetupReadiness(configs.get(bot.id) ?? null, getSandboxImage(bot.sandbox_image_id));
+    readiness.set(bot.id, bot.workspace_id === workspaceId || status.ready ? status : notReady("unavailable"));
+  }
+  return readiness;
+}
+
 export async function readBotSetupReadiness(
   db: AppConfigD1,
   workspaceId: string,
   botIds: readonly string[],
 ): Promise<Map<string, BotSetupReadiness>> {
-  const ids = [...new Set(botIds)];
-  const readiness = new Map(ids.map((id) => [id, notReady("unavailable")]));
-  if (ids.length === 0) return readiness;
-  const bots = await db.prepare(
-    `SELECT b.id, b.workspace_id, b.sandbox_image_id, b.archived_at
-       FROM review_bots b
-       JOIN workspaces owner ON owner.id = b.workspace_id AND owner.deleted_at IS NULL
-      WHERE b.id IN (SELECT value FROM json_each(?1))
-        AND b.deleted_at IS NULL
-        AND (b.workspace_id = ?2 OR b.scope = 'shared')
-        AND EXISTS (SELECT 1 FROM workspaces viewer WHERE viewer.id = ?2 AND viewer.deleted_at IS NULL)`,
-  ).bind(JSON.stringify(ids), workspaceId).all<AccessibleBot>();
-  const configs = await readBotSetupConfigs(db, bots.results.filter((bot) => bot.archived_at === null).map((bot) => bot.id));
-  for (const bot of bots.results) {
-    const status = bot.archived_at !== null
-      ? notReady("archived")
-      : classifyBotSetupReadiness(configs.get(bot.id) ?? null, getSandboxImage(bot.sandbox_image_id));
-    readiness.set(bot.id, bot.workspace_id === workspaceId || status.ready ? status : notReady("unavailable"));
-  }
-  return readiness;
+  const statements = botSetupReadinessStatements(db, workspaceId, botIds);
+  if (statements.length === 0) return new Map();
+  const results = await db.batch(statements);
+  return decodeBotSetupReadiness(workspaceId, botIds, results);
 }

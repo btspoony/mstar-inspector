@@ -1,4 +1,5 @@
 import type { Locale } from "../i18n";
+import type { SupportGrantRow } from "./pages/data";
 
 export type SpaBoot = {
   locale: Locale;
@@ -30,6 +31,7 @@ export type SpaBoot = {
   needsWorkspace?: boolean;
   supportOnly?: boolean;
   emptyInstance?: boolean;
+  supportGrants?: SupportGrantRow[];
 };
 
 export const EMPTY_BOOT: SpaBoot = { locale: "en", login: null, name: null };
