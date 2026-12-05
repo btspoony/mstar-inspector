@@ -1534,14 +1534,25 @@ describe("the list failure face", () => {
     }
   });
 
-  test("a failed Apps read degrades the add panel instead of blanking the list", async () => {
+  test("a failed Apps read shows its failure and retry inside the open dialog, not noApps", async () => {
+    let appsReads = 0;
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
-      if (wire.url.endsWith("/api/apps")) return wireJson({ error: "boom" }, 500);
+      if (wire.url.endsWith("/api/apps")) {
+        appsReads += 1;
+        return appsReads === 1 ? wireJson({ error: "boom" }, 500) : appsWirePayload();
+      }
       if (wire.url.endsWith("/api/targets")) {
         return wireJson({ targets: [row({ repo_id: 501, repo_name: "api" })] });
       }
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
       return wireJson({});
     });
+    const retryInDialog = () =>
+      [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
     try {
       expect(view.text()).toContain("acme/api");
       expect(view.text()).not.toContain(t("en", "common.loadFailed"));
@@ -1551,15 +1562,17 @@ describe("the list failure face", () => {
       );
       expect(addButton).toBeDefined();
       await view.click(addButton as unknown as DomElement | undefined);
-      // The failed read degrades the panel and leaves the list mounted.
+
+      // The failed read degrades the dialog itself and leaves the list mounted.
       expect(view.text()).toContain("acme/api");
-      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
-      expect(
-        [...view.win.document.querySelectorAll("button")].some(
-          (button) => button.textContent === t("en", "common.retry"),
-        ),
-      ).toBe(true);
-      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.noApps"));
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
+      expect(retryInDialog()).toBeDefined();
+
+      await view.click(retryInDialog() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(2);
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.querySelectorAll('[data-slot="add-app-card"]').length).toBeGreaterThan(0);
     } finally {
       await view.unmount();
     }
@@ -1831,6 +1844,8 @@ describe("the Free add-repository face (mounted)", () => {
       );
       await view.click(addButton as unknown as DomElement | undefined);
       expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
       expect(view.dialog()?.querySelector('[data-slot="add-app-card"]')).toBeNull();
       expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
     } finally {

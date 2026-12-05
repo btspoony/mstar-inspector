@@ -782,6 +782,31 @@ describe("confirm outcomes", () => {
     }
   });
 
+  test("an unreadable background answer keeps the Apps face mounted and says the re-read failed", async () => {
+    let listReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => {
+        listReads += 1;
+        return listReads === 1 ? json(listPayload()) : json({ viewer: { role: "admin" }, apps: "nope" });
+      },
+      setup: () => json(CONNECTED_READY),
+      patch: () => json(chainAnswer(["ready-bot"])),
+    });
+    try {
+      expect(page.node('[data-slot="available-app-card"]')).not.toBeNull();
+      await page.click(confirmButton(page));
+
+      // The parse failed, but the page it would replace stays: the list face is
+      // still the frame and the failure is stated as a notice.
+      expect(listReads).toBe(2);
+      expect(page.node('[data-slot="page-skeleton"]')).toBeNull();
+      expect(page.node('[data-slot="available-app-card"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "common.loadFailed"));
+    } finally {
+      await page.cleanup();
+    }
+  });
+
   test("a saved-but-stale answer keeps the panel open and retries the read only", async () => {
     let setupReads = 0;
     let patchCalls = 0;

@@ -314,11 +314,13 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         const parsed = await loadApps(base);
         // A late read from a previous workspace must not replace this one's list.
         if (appsRequestRef.current !== request || apiBase() !== addressed) return;
-        setApps(
-          parsed === null
-            ? { kind: "error", message: t(locale, "common.loadFailed") }
-            : { kind: "ok", payload: parsed },
-        );
+        if (parsed === null) {
+          // An unreadable answer is a failed background read: keep the tree.
+          if (background) setLoadNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+          else setApps({ kind: "error", message: t(locale, "common.loadFailed") });
+          return;
+        }
+        setApps({ kind: "ok", payload: parsed });
         setLoadNotice(null);
       } catch (err) {
         if (appsRequestRef.current !== request || apiBase() !== addressed) return;

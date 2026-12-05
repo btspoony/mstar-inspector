@@ -7,6 +7,7 @@ import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src
 import {
   DETAIL,
   FAILURES,
+  REVIEWS,
   detailFetch,
   jsonResponse,
   mountDetailView,
@@ -85,6 +86,38 @@ describe("detail fetch stub (pure)", () => {
 });
 
 describe("pull request detail (mounted)", () => {
+  test("a default family that already landed is not requested again when the head arrives", async () => {
+    const sceneValue = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
+    const base = detailFetch(() => sceneValue);
+    let releaseHead: () => void = () => {};
+    const headHeld = new Promise<void>((resolve) => {
+      releaseHead = resolve;
+    });
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (/\/pull-requests\/[^/]+\/[^/]+\/\d+$/.test(url.pathname)) await headHeld;
+      return base.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const { container, fetches, unmount } = await mountDetailView(sceneValue, undefined, { fetch: fetchImpl });
+    try {
+      // The speculative families answered while the head is still pending.
+      const sectionReads = (section: string) =>
+        fetches.filter((url) => url.includes(`/${section}?`)).length;
+      expect(sectionReads("reviews")).toBe(1);
+      expect(sectionReads("failures")).toBe(1);
+
+      releaseHead();
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      // The head selects reviews (no findings, no failures): already fetched.
+      expect(sectionReads("reviews")).toBe(1);
+      expect(sectionReads("failures")).toBe(1);
+      expect(container.textContent ?? "").toContain(t("en", "pullRequests.reviewRound", { round: 2 }));
+    } finally {
+      await unmount();
+    }
+  });
+
   test("each family trigger answers to its announced name, separator included", async () => {
     const { container, win, unmount } = await mountDetailView(scene());
     try {

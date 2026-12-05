@@ -268,21 +268,27 @@ export function PullRequestDetail({
     return page.history === true ? `${url}&scope=all` : url;
   });
   const records: RecordSections = { findings, reviews, failures };
+  // The head callback and the pagers read the CURRENT section state, never the
+  // state of the render that created them: a speculative family that landed (or
+  // is in flight) must not be requested a second time when the head picks it.
+  const latestRecords = useRef<RecordSections>(records);
+  latestRecords.current = records;
   const loadPage = (section: RecordSection, page: Partial<PageRequest>): void => {
+    const state = latestRecords.current[section];
     if (section === "findings") {
-      loadFindings({ offset: page.offset ?? findings.offset, severity: page.severity ?? findings.severity });
+      loadFindings({ offset: page.offset ?? state.offset, severity: page.severity ?? state.severity });
     } else if (section === "reviews") {
-      loadReviews({ offset: page.offset ?? reviews.offset, severity: page.severity ?? reviews.severity });
+      loadReviews({ offset: page.offset ?? state.offset, severity: page.severity ?? state.severity });
     } else {
       loadFailures({
-        offset: page.offset ?? failures.offset,
-        severity: page.severity ?? failures.severity,
-        history: page.history ?? (failures.history === true),
+        offset: page.offset ?? state.offset,
+        severity: page.severity ?? state.severity,
+        history: page.history ?? (state.history === true),
       });
     }
   };
   const ensureSection = (section: RecordSection): void => {
-    const state = section === "findings" ? findings : section === "reviews" ? reviews : failures;
+    const state = latestRecords.current[section];
     if (state.page !== null || state.status === "loading") return;
     loadPage(section, { offset: state.offset, severity: state.severity });
   };

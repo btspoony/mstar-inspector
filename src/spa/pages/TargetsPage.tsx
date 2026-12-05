@@ -460,6 +460,7 @@ export function AddRepositoryDialogBody({
   locale,
   apps,
   appsLoading = false,
+  appsFailed = false,
   appId,
   platformApp,
   locked,
@@ -473,12 +474,14 @@ export function AddRepositoryDialogBody({
   onSelectApp,
   onToggleRepo,
   onRetryRepositories,
+  onRetryApps,
   onSubmit,
   onCancel,
 }: {
   locale: SpaBoot["locale"];
   apps: readonly RepositoryAppOption[];
   appsLoading?: boolean;
+  appsFailed?: boolean;
   appId: string;
   /** `default_app.platform_app`: null when no platform App is resolvable. */
   platformApp: {
@@ -499,6 +502,7 @@ export function AddRepositoryDialogBody({
   selectedRepoIds: ReadonlySet<number>;
   notice: { kind: NoticeKind; message: string } | null;
   busy: boolean;
+  onRetryApps?: () => void;
   onSelectApp?: (next: string) => void;
   onToggleRepo?: (repoId: number) => void;
   onRetryRepositories?: () => void;
@@ -645,7 +649,16 @@ export function AddRepositoryDialogBody({
               </div>
             ) : null}
 
-            {!locked && appsLoading ? (
+            {!locked && appsFailed ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--tone-warn-border) bg-(--tone-warn-bg) p-4">
+                <span className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.appsReadFailed")}</span>
+                {onRetryApps === undefined ? null : (
+                  <Button type="button" variant="secondary" size="sm" onClick={onRetryApps}>
+                    {t(locale, "common.retry")}
+                  </Button>
+                )}
+              </div>
+            ) : !locked && appsLoading ? (
               <p role="status" className="p-4 text-sm text-muted-foreground">
                 {t(locale, "common.loading")}
               </p>
@@ -899,17 +912,20 @@ export function AddRepositoryDialog({
   onClose,
   apps,
   appsLoading = false,
+  appsFailed = false,
   defaultApp,
   locked,
   appChoiceUnavailable = false,
   existingRepoIds,
   onAdded,
+  onRetryApps,
 }: {
   locale: SpaBoot["locale"];
   open: boolean;
   onClose: () => void;
   apps: readonly RepositoryAppOption[];
   appsLoading?: boolean;
+  appsFailed?: boolean;
   defaultApp: ResolvedDefaultAppPayload | null;
   /** Free: the platform App is the only App this dialog may add through. */
   locked: boolean;
@@ -917,6 +933,7 @@ export function AddRepositoryDialog({
   appChoiceUnavailable?: boolean;
   existingRepoIds: ReadonlySet<number>;
   onAdded: () => void;
+  onRetryApps?: () => void;
 }) {
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
@@ -1140,6 +1157,8 @@ export function AddRepositoryDialog({
           locale={locale}
           apps={orderedApps}
           appsLoading={appsLoading}
+          appsFailed={appsFailed}
+          onRetryApps={onRetryApps}
           appId={appId}
           platformApp={platformApp}
           locked={locked}
@@ -1284,6 +1303,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           onClose={() => setDialogOpen(false)}
           apps={apps}
           appsLoading={appsLoading}
+          appsFailed={appsFailed}
           defaultApp={defaultApp}
           // An absent block means this read knows no platform fact; the POST is
           // still refused, so the dialog is left exactly as it was.
@@ -1291,6 +1311,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           appChoiceUnavailable={membership === undefined}
           existingRepoIds={existingRepoIds}
           onAdded={() => void load({ background: true })}
+          onRetryApps={() => void loadApps()}
         />
       ) : null}
     </>

@@ -158,6 +158,60 @@ describe("members page shadcn rebuild", () => {
     }
   });
 
+  test("an invite failure that lands before the member list is handled, not unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const realFetch = globalThis.fetch;
+    let releaseMembers: () => void = () => {};
+    const membersHeld = new Promise<void>((resolve) => {
+      releaseMembers = resolve;
+    });
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.endsWith("/api/members/invites")) throw new Error("invites down");
+      await membersHeld;
+      return new Response(
+        JSON.stringify({ viewer: { role: "owner" }, workspace: WORKSPACE, members: [] }),
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const pending = loadMembersPage("/dashboard/acme", "owner");
+      // The rejection lands while the member list is still unanswered.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toHaveLength(0);
+
+      releaseMembers();
+      // The authoritative role needs the list, so the failure still propagates.
+      await expect(pending).rejects.toThrow("invites down");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("a member-list rejection leaves no speculative invite rejection unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.endsWith("/api/members/invites")) throw new Error("invites down");
+      throw new Error("members down");
+    }) as unknown as typeof fetch;
+    try {
+      await expect(loadMembersPage("/dashboard/acme", "owner")).rejects.toThrow("members down");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      globalThis.fetch = realFetch;
+    }
+  });
+
   test("the first paint is the loading face, not an empty page waiting for an effect", () => {
     const markup = withLocation("/dashboard/acme/members", () =>
       renderToStaticMarkup(createElement(MembersPage, { boot: { locale: "en", login: "octocat", name: null } })),

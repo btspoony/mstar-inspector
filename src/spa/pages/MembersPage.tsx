@@ -77,15 +77,23 @@ export async function loadMembersPage(
 ): Promise<MembersPageData | null> {
   const invitesUrl = `${base}/api/members/invites`;
   const membersRead = fetchJson(`${base}/api/members`);
-  const parallelInvites = canInviteMembers(knownRole) ? fetchJson(invitesUrl) : null;
+  // The speculative read carries its own rejection handler from the start, so a
+  // failure that lands before the member list never becomes an unhandled
+  // rejection; the awaited result still propagates it when the role needs it.
+  const settled = (request: Promise<unknown>) =>
+    request.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+  const parallelInvites = canInviteMembers(knownRole) ? settled(fetchJson(invitesUrl)) : null;
   const payload = parseMembers(await membersRead);
   if (!payload || !canInviteMembers(payload.viewer.role)) {
-    // A speculative read is no longer needed; keep its rejection handled.
-    if (parallelInvites !== null) void parallelInvites.catch(() => null);
     if (!payload) return null;
     return { members: payload.members, role: payload.viewer.role, invites: [], workspace: payload.workspace };
   }
-  const invites = parseInvites(await (parallelInvites ?? fetchJson(invitesUrl))) ?? [];
+  const invitesRead = await (parallelInvites ?? settled(fetchJson(invitesUrl)));
+  if (!invitesRead.ok) throw invitesRead.error;
+  const invites = parseInvites(invitesRead.value) ?? [];
   return {
     members: payload.members,
     role: payload.viewer.role,
