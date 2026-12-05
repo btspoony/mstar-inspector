@@ -299,6 +299,8 @@ async function sha256Hex(text: string): Promise<string> {
 const OMITTED_SEAT_MAX_ENTRIES = 16;
 /** Hex characters of a seat's SHA-256 digest kept as its stable omission id. */
 const OMITTED_HASH_CHARS = 12;
+/** Space always reserved for the `u:+<count>:<digest>` overflow record. */
+const OMITTED_OVERFLOW_RESERVE_BYTES = 48;
 
 /**
  * Cut the summary to `RESULT_SUMMARY_MAX_BYTES`, naming every cut: an
@@ -306,12 +308,17 @@ const OMITTED_HASH_CHARS = 12;
  * `coverage` and `findings` labels are always kept when those fields go, and
  * once the named seats hit their cap the remaining drops collapse into ONE
  * explicit `u:+<count>:<digest>` record with `omission_complete = false`.
- * The omission metadata is bounded (~350 bytes), so trimming content — never
- * the omission truth — is what makes the summary fit.
+ *
+ * The overflow record's space is RESERVED while content is trimmed, so
+ * appending it can never push the serialized summary back over the bound; the
+ * omission truth is never trimmed (its metadata is bounded).
+ *
+ * Exported for the boundary regression.
  */
-async function boundResultSummary(summary: ResultSummary): Promise<ResultSummary> {
+export async function boundResultSummary(summary: ResultSummary): Promise<ResultSummary> {
   const fits = (): boolean =>
-    utf8Encoder.encode(JSON.stringify(summary)).byteLength <= RESULT_SUMMARY_MAX_BYTES;
+    utf8Encoder.encode(JSON.stringify(summary)).byteLength + OMITTED_OVERFLOW_RESERVE_BYTES <=
+    RESULT_SUMMARY_MAX_BYTES;
   const unnamedSeats: string[] = [];
   let namedSeats = 0;
   while (!fits()) {
@@ -1063,10 +1070,13 @@ export class SandboxV1 extends DurableObject {
     };
     const retain = (text: string, rawBytes: number, clean: boolean): void => {
       const bounded = tailByBytes(text, STDERR_RETAIN_MAX_BYTES);
+      const cut = bounded !== text;
       retained.push({
         text: bounded,
-        rawBytes: bounded === text ? rawBytes : Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength),
-        clean: clean && bounded === text,
+        // A redaction-changed segment that had to be cut cannot be mapped to an
+        // original suffix at all: credit nothing. A clean one keeps its suffix.
+        rawBytes: cut ? (clean ? Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength) : 0) : rawBytes,
+        clean: clean && !cut,
       });
       retainedBytes += utf8Encoder.encode(bounded).byteLength;
       const boundedState = enforceRetainedBound(retained, retainedStart, retainedBytes, STDERR_RETAIN_MAX_BYTES);
@@ -1079,10 +1089,11 @@ export class SandboxV1 extends DurableObject {
     };
     const retainStdout = (text: string, rawBytes: number, clean: boolean): void => {
       const bounded = tailByBytes(text, STDOUT_TAIL_BYTES);
+      const cut = bounded !== text;
       stdoutSegments.push({
         text: bounded,
-        rawBytes: bounded === text ? rawBytes : Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength),
-        clean: clean && bounded === text,
+        rawBytes: cut ? (clean ? Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength) : 0) : rawBytes,
+        clean: clean && !cut,
       });
       stdoutTailBytes += utf8Encoder.encode(bounded).byteLength;
       const boundedState = enforceRetainedBound(stdoutSegments, stdoutTailStart, stdoutTailBytes, STDOUT_TAIL_BYTES);

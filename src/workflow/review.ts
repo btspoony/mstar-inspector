@@ -62,29 +62,38 @@ export class PhaseFailed extends Error {
 }
 
 /**
- * Persist the attempt's buffered command events in their own best-effort step.
+ * Persist the attempt's buffered command batches in their own best-effort step.
  *
- * They were drained from the observer INSIDE the paid step (see the `review`
- * callback) and handed over as plain data. This step is outside that step's
- * timeout, so a slow or stalled write can never change the paid result or fail
- * the review step; a failed step is swallowed and only the live-tail fallback
- * applies. It runs after a successful review and, on the failure path, before
- * settlement.
+ * The batches are drained inside `prepare`/`review` and returned as those
+ * steps' RECORDED results, so a checkpoint replay still hands them over; they
+ * are never a process-local handoff. Each command keeps its own
+ * `appendAttemptEvents` call (and its own 500 ms store budget), and the step's
+ * checkpoint reports the real number of rows written. The step is outside the
+ * paid step's timeout, a failed write or step changes no outcome, and an empty
+ * handoff records no step.
+ *
+ * Tradeoff: the batches live in Workflow state between the two steps. Their
+ * payloads are already bounded (per-command head/tails, at most one paid
+ * evidence set) and redacted, so the state cost is one bounded attempt log,
+ * not a copy of the stream.
  */
 async function persistAttemptDiagnostics(
   deps: ProcessDeps,
   step: WorkflowStep,
-  events: AttemptEventInput[],
+  batches: ReadonlyArray<ReadonlyArray<AttemptEventInput>>,
 ): Promise<void> {
-  if (events.length === 0) return;
+  if (batches.length === 0) return;
   try {
     await step.do("attempt-log", { retries: { limit: 0, delay: 0 }, timeout: "1 minute" }, async () => {
-      try {
-        await appendAttemptEvents(deps.env.DB, events);
-      } catch {
-        // Best-effort: `appendAttemptEvents` never throws; this is belt and braces.
+      let persisted = 0;
+      for (const batch of batches) {
+        try {
+          persisted += await appendAttemptEvents(deps.env.DB, batch);
+        } catch {
+          // Best-effort: `appendAttemptEvents` never throws; this is belt and braces.
+        }
       }
-      return { persisted: events.length };
+      return { persisted };
     });
   } catch {
     // A diagnostic step failure must not change the attempt's outcome.
@@ -116,8 +125,11 @@ export async function runReviewAttemptWorkflow(
   const cleanup: CleanupInput = {};
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
-  /** Events buffered by the observer; drained at the end of the paid step. */
-  let drained: AttemptEventInput[] = [];
+  /** Recorded prepare batch set; a review throw still persists it. */
+  let recordedBatches: AttemptEventInput[][] = [];
+  let diagnosticsPersisted = false;
+  /** In-memory fallback only; the recorded step results carry the real handoff. */
+  let fallback: AttemptEventInput[][] = [];
   try {
     if ((await ensureHostChannel(deps, ref)) === "paused") {
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
@@ -140,14 +152,28 @@ export async function runReviewAttemptWorkflow(
           },
           new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
         );
-        if (failure !== null) return { kind: "failed" as const, failure };
+        if (failure !== null) {
+          return { outcome: { kind: "failed" as const, failure }, diagnostics: drainSandboxDiagnostics(ref.attemptId) };
+        }
         throw err;
       }
-      return prepareAttempt(deps, ref);
+      const outcome = await prepareAttempt(deps, ref);
+      // The recorded step result is the durable handoff: a replay reuses it.
+      return { outcome, diagnostics: drainSandboxDiagnostics(ref.attemptId) };
     });
-    if (step1.kind === "settled") return;
-    if (step1.kind === "failed") throw new PhaseFailed(step1.failure);
-    prepared = step1.prepared;
+    recordedBatches = step1.diagnostics;
+    if (step1.outcome.kind === "settled") {
+      // Every command batch the prepare phase issued is still persisted.
+      await persistAttemptDiagnostics(deps, step, step1.diagnostics);
+      diagnosticsPersisted = true;
+      return;
+    }
+    if (step1.outcome.kind === "failed") {
+      await persistAttemptDiagnostics(deps, step, step1.diagnostics);
+      diagnosticsPersisted = true;
+      throw new PhaseFailed(step1.outcome.failure);
+    }
+    prepared = step1.outcome.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
     const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
@@ -159,20 +185,17 @@ export async function runReviewAttemptWorkflow(
         timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
       },
       async () => {
-        try {
-          if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
-            await ensureRunnerConfig(ref.payload, deps);
-          }
-          return await reviewAttempt(deps, ref, handoff);
-        } finally {
-          // Synchronous handoff: the paid step never waits for a log write.
-          drained = drainSandboxDiagnostics(ref.attemptId);
+        if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
+          await ensureRunnerConfig(ref.payload, deps);
         }
+        const outcome = await reviewAttempt(deps, ref, handoff);
+        // Handoff with the outcome: a returned failure result still records it.
+        return { outcome, diagnostics: drainSandboxDiagnostics(ref.attemptId) };
       },
     );
-    await persistAttemptDiagnostics(deps, step, drained);
-    drained = [];
-    if ("failure" in reviewed) throw new PhaseFailed(reviewed.failure);
+    await persistAttemptDiagnostics(deps, step, [...step1.diagnostics, ...reviewed.diagnostics]);
+    diagnosticsPersisted = true;
+    if ("failure" in reviewed.outcome) throw new PhaseFailed(reviewed.outcome.failure);
     inPhase = "collect";
     const collected = await step.do("collect", () => collectAttempt(deps, ref, handoff));
     if (collected.kind === "settled") return;
@@ -204,11 +227,16 @@ export async function runReviewAttemptWorkflow(
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
-    // A prepare-phase failure never entered the review callback: drain here so
-    // the diagnostics are still persisted before settlement.
-    if (drained.length === 0) drained = drainSandboxDiagnostics(ref.attemptId);
-    await persistAttemptDiagnostics(deps, step, drained);
-    drained = [];
+    // A callback that threw before returning its recorded handoff (an
+    // unexpected fault) still leaves its batch in this isolate's buffer; the
+    // prepare batches already recorded in the step result are added back, and
+    // nothing is persisted twice when the normal path already ran.
+    fallback = drainSandboxDiagnostics(ref.attemptId);
+    if (!diagnosticsPersisted) {
+      await persistAttemptDiagnostics(deps, step, [...recordedBatches, ...fallback]);
+      diagnosticsPersisted = true;
+    }
+    fallback = [];
     await step.do(
       "settle-failure",
       { retries: { limit: 1, delay: 1 }, timeout: "5 minutes" },

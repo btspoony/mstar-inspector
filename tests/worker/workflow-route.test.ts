@@ -149,7 +149,7 @@ describe("review route — the workflow is the only paid route", () => {
   test("one admitted attempt runs prepare → review → collect → publish, pinning the paid step's zero-retry override", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
-    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined }> = [];
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
@@ -176,6 +176,8 @@ describe("review route — the workflow is the only paid route", () => {
     ]);
     expect(steps.find((step) => step.name === "review")!.config?.retries?.limit).toBe(0);
     expect(steps.find((step) => step.name === "attempt-log")!.config?.retries?.limit).toBe(0);
+    const logStep = steps.find((step) => step.name === "attempt-log")!.result as { persisted: number };
+    expect(logStep.persisted).toBeGreaterThan(0);
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     const launch = db.raw
       .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
@@ -348,7 +350,9 @@ describe("review route — every handoff is a durable record", () => {
   });
 });
 
-function recordingStep(steps: Array<{ name: string; config: WorkflowStepConfig | undefined }>): WorkflowStep {
+function recordingStep(
+  steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }>,
+): WorkflowStep {
   const base = inlineWorkflowStep();
   const doStep = base.do.bind(base) as (
     name: string,
@@ -359,8 +363,9 @@ function recordingStep(steps: Array<{ name: string; config: WorkflowStepConfig |
     ...base,
     do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
       const config = typeof configOrCallback === "function" ? undefined : (configOrCallback as WorkflowStepConfig);
-      steps.push({ name, config });
-      return doStep(name, configOrCallback, maybeCallback);
+      const result = await doStep(name, configOrCallback, maybeCallback);
+      steps.push({ name, config, result });
+      return result;
     },
   } as unknown as WorkflowStep;
 }
@@ -373,6 +378,7 @@ describe("review route — a confirmed stop releases what it held", () => {
       seatsStopped: 1,
     });
     const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
@@ -381,7 +387,7 @@ describe("review route — a confirmed stop releases what it held", () => {
         ...h.overrides,
         startAttempt: async (deps, ref) => {
           started.push(ref);
-          await runReviewAttemptWorkflow(deps, ref, recordingStep([]), async () => {});
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
         },
       },
     );
@@ -393,9 +399,57 @@ describe("review route — a confirmed stop releases what it held", () => {
       .prepare("SELECT state, result_outcome FROM review_launches WHERE attempt_id = ?")
       .get(attemptId) as { state: string; result_outcome: string | null };
     expect(launch).toEqual({ state: "failed", result_outcome: "failed" });
+    // The failure result carried the diagnostics; attempt-log ran before settlement.
+    const names = steps.map((step) => step.name);
+    expect(names.indexOf("attempt-log")).toBeGreaterThan(-1);
+    expect(names.indexOf("attempt-log")).toBeLessThan(names.indexOf("settle-failure"));
+    const logStep = steps.find((step) => step.name === "attempt-log")!.result as { persisted: number };
+    expect(logStep.persisted).toBeGreaterThan(0);
+    const logged = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
+      .get(attemptId) as { n: number };
+    expect(logged.n).toBeGreaterThan(0);
     expect(h.sandbox.destroyCalls).toBe(1);
     const held = db.raw.prepare("SELECT COUNT(*) AS n FROM review_inflight").get() as { n: number };
     expect(held.n).toBe(0);
+  });
+
+  test("a settled prepare still persists the command batches it issued", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    // An empty increment against a known base settles after the prepare commands.
+    h.sandbox.compareStatus = "ahead";
+    h.sandbox.compareMerges = 0;
+    h.sandbox.incrementDiffStdout = "";
+    h.sandbox.diffReadStdout = "";
+    h.sandbox.numstatStdout = "";
+    const db = await createSeededTestD1();
+    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
+    const started: AttemptRef[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        findIncrementBase: async () => "a".repeat(40),
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const attemptId = started[0]!.attemptId;
+    // No review step: the prepare phase settled after issuing commands.
+    expect(steps.map((step) => step.name)).toEqual(["prepare", "attempt-log", "cleanup"]);
+    const logStep = steps.find((step) => step.name === "attempt-log")!.result as { persisted: number };
+    expect(logStep.persisted).toBeGreaterThan(0);
+    const logged = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
+      .get(attemptId) as { n: number };
+    expect(logged.n).toBeGreaterThan(0);
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
   });
 });
 

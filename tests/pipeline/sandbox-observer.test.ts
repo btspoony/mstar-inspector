@@ -67,10 +67,9 @@ function evidenceOf(overrides: Partial<ExecStreamEvidence> = {}): ExecStreamEvid
   };
 }
 
-/** The Workflow's diagnostic step: drain the buffer, then persist it later. */
+/** The Workflow's diagnostic step: drain the batches, then persist each. */
 async function persisted(db: D1Like, attemptId: string): Promise<AttemptEventEnvelope[]> {
-  const events = drainSandboxDiagnostics(attemptId);
-  await appendAttemptEvents(db, events);
+  for (const batch of drainSandboxDiagnostics(attemptId)) await appendAttemptEvents(db, batch);
   return readAttemptEvents(db, attemptId);
 }
 
@@ -181,11 +180,31 @@ describe("observeSandbox transparency", () => {
     expect(result).toBe(returned);
     expect(elapsed).toBeLessThan(250);
     // The paid step only hands the batch over; the diagnostic step persists it.
-    const events = drainSandboxDiagnostics(attemptId);
-    expect(events).toHaveLength(1);
-    await appendAttemptEvents(raw, events);
+    const batches = drainSandboxDiagnostics(attemptId);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(1);
+    await appendAttemptEvents(raw, batches[0]!);
     const [command] = only(await readAttemptEvents(raw, attemptId), "sandbox_command_finished");
     expect(command!.data).toMatchObject({ method: "run_command", result: "ran" });
+  });
+
+  test("a replayed reader persists the recorded batch after the buffer is gone", async () => {
+    const attemptId = "att-replay";
+    const raw = createMigratedTestD1();
+    const observed = observeSandbox(
+      handleOf({ runCommand: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }) }),
+      { attemptId, progress: progressOf() },
+    );
+    await observed.runCommand(shellCommand("git status"));
+
+    // What the Workflow records in the step result…
+    const recorded = drainSandboxDiagnostics(attemptId);
+    expect(recorded).toHaveLength(1);
+    // …is all a replay gets: the process-global buffer is gone.
+    expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
+
+    for (const batch of recorded) await appendAttemptEvents(raw, batch);
+    expect(only(await readAttemptEvents(raw, attemptId), "sandbox_command_finished")).toHaveLength(1);
   });
 
   test("a stalled persistence target never reaches the command path", async () => {
@@ -206,11 +225,12 @@ describe("observeSandbox transparency", () => {
     });
 
     expect(await observed.runCommand(shellCommand("git status"))).toBe(returned);
-    const events = drainSandboxDiagnostics(attemptId);
-    expect(events).toHaveLength(1);
+    const batches = drainSandboxDiagnostics(attemptId);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(1);
     // The later diagnostic step is where the stalled write lives; it is bounded
     // by the store and never throws.
-    await appendAttemptEvents(stalled, events);
+    for (const batch of batches) await appendAttemptEvents(stalled, batch);
   });
 
   test("a failing persistence target leaves the command result and error identity intact", async () => {
@@ -244,9 +264,9 @@ describe("observeSandbox transparency", () => {
       }
       expect(caught).toBe(failure);
 
-      const events = drainSandboxDiagnostics(attemptId);
-      expect(events).toHaveLength(2);
-      expect(await appendAttemptEvents(broken, events)).toBe(0);
+      const batches = drainSandboxDiagnostics(attemptId);
+      expect(batches).toHaveLength(2);
+      for (const batch of batches) expect(await appendAttemptEvents(broken, batch)).toBe(0);
     } finally {
       warn.mockRestore();
     }

@@ -164,9 +164,10 @@ const {
   MAX_EXEC_STDIN_BYTES,
   shellCommand,
   ContainerNotRunningError,
+  boundResultSummary,
 } = await import("../../src/pipeline/sandbox");
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
-import type { ReviewSandbox } from "../../src/pipeline/sandbox";
+import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 const MARKER = "mstar.review-attempt/v1:abc\n";
@@ -2749,7 +2750,7 @@ describe("SandboxV1 paid exec observer", () => {
         },
       );
       await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [secret] });
-      await appendAttemptEvents(db, drainSandboxDiagnostics(attemptId));
+      for (const batch of drainSandboxDiagnostics(attemptId)) await appendAttemptEvents(db, batch);
       const events = await readAttemptEvents(db, attemptId);
       const summary = events.find((event) => event.event === "runner_result")!;
       const coverage = summary.data.coverage as { unreviewed: Array<{ scope: string }> };
@@ -2762,6 +2763,110 @@ describe("SandboxV1 paid exec observer", () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  test("redaction-expanded streams over their caps credit zero raw bytes and persist truncation", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const attemptId = "att-expansion";
+    const secret = "abc";
+    const stdoutText = `${secret.repeat(3_000)}\n`;
+    const stderrText = `${secret.repeat(10_000)}\n`;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [encoder.encode(stdoutText)],
+        streamOf([encoder.encode(stderrText)]),
+        Promise.resolve(0),
+      ),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId, redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      // Redaction expanded each line past its cap; the retained suffix cannot be
+      // mapped back to original bytes, so nothing is credited.
+      expect(evidence.stdout_bytes).toBe(9_001);
+      expect(evidence.stdout_kept_bytes).toBe(0);
+      expect(evidence.stderr_bytes).toBe(30_001);
+      expect(evidence.stderr_kept_bytes).toBe(0);
+
+      const db = createMigratedTestD1();
+      const observed = observeSandbox(
+        {
+          provision: async () => ({ kind: "provisioned" }),
+          runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+          runMarked: async () => read,
+          destroyMarked: async () => "destroyed",
+          destroy: async () => {},
+        },
+        {
+          attemptId,
+          progress: {
+            failureStage: "sandbox",
+            secretValues: [secret],
+            runnerStartedAt: undefined,
+            runnerReturned: true,
+          },
+        },
+      );
+      await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [secret] });
+      for (const batch of drainSandboxDiagnostics(attemptId)) await appendAttemptEvents(db, batch);
+      const events = await readAttemptEvents(db, attemptId);
+      const outputs = events.filter((event) => event.event === "sandbox_output");
+      const stdout = outputs.find((event) => event.data.stream === "stdout")!;
+      const stderr = outputs.find((event) => event.data.stream === "stderr")!;
+      expect(stdout.data).toMatchObject({ bytes_total: 9_001, bytes_kept: 0, truncated: true });
+      expect(stderr.data).toMatchObject({ bytes_total: 30_001, bytes_kept: 0, truncated: true });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("the overflow record is reserved so the summary always fits", async () => {
+    const base = (entries: number): ResultSummary => ({
+      result_kind: "review_envelope",
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      score_pct: 90,
+      findings: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
+      coverage: {
+        seatsTotal: entries + 1,
+        seatsCompleted: 1,
+        stoppedReason: "cap",
+        unreviewed: Array.from({ length: entries }, (_, index) => ({
+          seat: `seat-${index}`,
+          // Long scopes leave the trimming loop a shallow slack margin.
+          scope: `["src/${"p".repeat(200)}-${index}.ts"]`,
+          reason: "cap",
+        })),
+      },
+      budget: null,
+      applied_model: null,
+      bytes: 1,
+      sha256: "a".repeat(64),
+      exit_code: 0,
+      omitted: ["applied_model"],
+      omission_complete: true,
+    });
+
+    let sawOverflow = false;
+    for (const entries of [20, 24, 28, 32, 36, 40]) {
+      const bounded = await boundResultSummary(base(entries));
+      const bytes = encoder.encode(JSON.stringify(bounded)).byteLength;
+      expect(bytes).toBeLessThanOrEqual(4_096);
+      if (bounded.omission_complete === false) {
+        sawOverflow = true;
+        expect(bounded.omitted.some((entry) => /^u:\+\d+:[0-9a-f]{12}$/.test(entry))).toBe(true);
+      }
+    }
+    expect(sawOverflow).toBe(true);
   });
 
   test("all cleanup steps share one absolute bound on a stream failure", async () => {

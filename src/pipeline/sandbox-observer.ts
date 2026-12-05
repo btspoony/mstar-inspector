@@ -33,37 +33,41 @@ export type SandboxObserve = {
 };
 
 /**
- * The attempt's drained-but-unpersisted diagnostic events. Keyed by attempt so
- * every proxy over one attempt — prepare and review — appends to the same list.
+ * The attempt's drained-but-unpersisted diagnostic batches. One inner array is
+ * one proxied call (the writer's own batch); keyed by attempt so every proxy
+ * over it — prepare and review — appends to the same list.
  */
-const pending = new Map<string, AttemptEventInput[]>();
+const pending = new Map<string, AttemptEventInput[][]>();
 
 /**
- * Append one batch to the attempt's diagnostic buffer. Purely synchronous: the
- * command path never waits for (or touches) persistence.
+ * Append one command's batch to the attempt's diagnostic buffer. Purely
+ * synchronous: the command path never waits for (or touches) persistence.
  */
 export function enqueueSandboxDiagnostics(attemptId: string, events: AttemptEventInput[]): void {
   if (events.length === 0) return;
   const list = pending.get(attemptId);
-  if (list === undefined) pending.set(attemptId, events);
-  else list.push(...events);
+  if (list === undefined) pending.set(attemptId, [events]);
+  else list.push(events);
 }
 
 /**
- * Take everything buffered for the attempt and clear it. The caller (the
- * Workflow's diagnostic step) persists it outside the paid step. Exact secret
- * values never leave this isolate: every stored string was redacted at
- * construction, so the handed-off events carry no `secrets`.
+ * Take every buffered batch for the attempt and clear it. The caller records
+ * them in a Workflow step result so they survive checkpoint replay, and a later
+ * step persists each batch with its own store budget. Exact secret values never
+ * leave this isolate: every stored string was redacted at construction, so the
+ * handed-off events carry no `secrets`.
  */
-export function drainSandboxDiagnostics(attemptId: string): AttemptEventInput[] {
-  const events = pending.get(attemptId);
-  if (events === undefined) return [];
+export function drainSandboxDiagnostics(attemptId: string): AttemptEventInput[][] {
+  const batches = pending.get(attemptId);
+  if (batches === undefined) return [];
   pending.delete(attemptId);
-  return events.map((event) => {
-    const copy = { ...event };
-    delete copy.secrets;
-    return copy;
-  });
+  return batches.map((batch) =>
+    batch.map((event) => {
+      const copy = { ...event };
+      delete copy.secrets;
+      return copy;
+    }),
+  );
 }
 
 function tailByBytes(text: string, maxBytes: number): string {
