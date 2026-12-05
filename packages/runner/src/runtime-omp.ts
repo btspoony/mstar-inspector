@@ -601,6 +601,46 @@ export function startsFirstTurn(progress: { status: string; requests?: number })
   return progress.status === "running" && (progress.requests ?? 0) >= 1;
 }
 
+/** The fields one seat-progress event may carry: counters and a tool NAME only. */
+export type SeatProgressEvent = {
+  event: "review_progress";
+  seat: string;
+  status: string;
+  requests: number;
+  tool_count: number;
+  current_tool?: string;
+};
+
+/**
+ * A seat's progress reporter: one structured stderr line per meaningful
+ * change, deduplicated by status / request count / tool count / current tool.
+ * The line carries counters and the tool NAME — never prompts, tool arguments,
+ * model output or provider error text.
+ */
+export function createSeatProgressReporter(
+  seat: string,
+  emit: (line: string) => void = (line) => console.error(line),
+): (progress: { status: string; requests?: number; toolCount?: number; currentTool?: string }) => void {
+  let lastKey: string | undefined;
+  return (progress) => {
+    const requests = progress.requests ?? 0;
+    const toolCount = progress.toolCount ?? 0;
+    const currentTool = progress.currentTool;
+    const key = `${progress.status}|${requests}|${toolCount}|${currentTool ?? ""}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    const event: SeatProgressEvent = {
+      event: "review_progress",
+      seat,
+      status: progress.status,
+      requests,
+      tool_count: toolCount,
+      ...(currentTool === undefined ? {} : { current_tool: currentTool.slice(0, 60) }),
+    };
+    emit(JSON.stringify(event));
+  };
+}
+
 export function startSeatWatch(level: ReviewLevel, startedMs = Date.now()): SeatWatch {
   const controller = new AbortController();
   let firstTurnMs: number | undefined;
@@ -1489,6 +1529,7 @@ export const ompAgentRuntime: AgentRuntime = {
       const group = Promise.allSettled(
         seats.map(async ({ plan, index, id }) => {
           const watch = startSeatWatch(input.level);
+          const reportProgress = createSeatProgressReporter(id);
           const traceId = seatTraceId(index, id);
           let terminalStage = seatFailedStage(traceId, "seat did not settle");
           traceStage(seatStartStage(traceId));
@@ -1508,6 +1549,7 @@ export const ompAgentRuntime: AgentRuntime = {
               signal: watch.controller.signal,
               onProgress: (progress) => {
                 if (startsFirstTurn(progress)) watch.markFirstTurn();
+                reportProgress(progress);
               },
             });
             seatSingles.push(result.result);

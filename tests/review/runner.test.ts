@@ -1,5 +1,5 @@
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -17,9 +17,12 @@ import { readRecheckStatusCommand } from "../../src/pipeline/gitops";
 import {
   chainAttributionBlock,
   createInMemoryAuthStorage,
+  installFatalHandlers,
   main,
   parseRunnerInput,
   readCredentialStdin,
+  setFatalRedactValues,
+  startRunnerHeartbeat,
   writeRecheckStatus,
 } from "../../packages/runner/src/runner";
 import { sk } from "../helpers/fake-secrets";
@@ -1566,5 +1569,114 @@ describe("runner entry — transported credential pool", () => {
     expect(code).toBe(0);
     expect(inFlight?.hadStore).toBe(false);
     expect(agentDirs().filter((dir) => existsSync(join(dir, "agent.db")))).toEqual([]);
+  });
+});
+
+describe("runner entry — heartbeat", () => {
+  test("emits runner_heartbeat every 30s and stops on request", () => {
+    jest.useFakeTimers();
+    try {
+      const lines: string[] = [];
+      const stop = startRunnerHeartbeat("quick", (line) => lines.push(line));
+      jest.advanceTimersByTime(29_999);
+      expect(lines).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(lines).toHaveLength(1);
+      const first = JSON.parse(lines[0]!) as { event: string; elapsed_ms: number; level?: string };
+      expect(first.event).toBe("runner_heartbeat");
+      expect(first.level).toBe("quick");
+      expect(first.elapsed_ms).toBeGreaterThanOrEqual(0);
+      jest.advanceTimersByTime(30_000);
+      expect(lines).toHaveLength(2);
+      stop();
+      jest.advanceTimersByTime(120_000);
+      expect(lines).toHaveLength(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe("runner entry — fatal evidence", () => {
+  test("a terminal fault emits one structured line and exits 1", () => {
+    const handlers = new Map<string, (reason: unknown) => void>();
+    const lines: string[] = [];
+    const exits: number[] = [];
+    installFatalHandlers(
+      {
+        on: (event, listener) => {
+          handlers.set(event, listener);
+        },
+      },
+      (line) => lines.push(line),
+      (code) => exits.push(code),
+    );
+
+    handlers.get("uncaughtException")!(new Error("boom after token ghp_abcdefghijklmnop"));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toEqual({
+      event: "runner_fatal",
+      kind: "uncaught_exception",
+      message: "Error: boom after token [REDACTED]",
+    });
+    expect(exits).toEqual([1]);
+
+    handlers.get("unhandledRejection")!("plain reason");
+    expect(JSON.parse(lines[1]!)).toEqual({
+      event: "runner_fatal",
+      kind: "unhandled_rejection",
+      message: "plain reason",
+    });
+    expect(exits).toEqual([1, 1]);
+  });
+
+  test("the real fatal handler writes runner_fatal to stderr and exits 1", () => {
+    const dir = mkdtempSync(join(tmpdir(), "runner-fatal-"));
+    const scriptPath = join(dir, "fatal.ts");
+    const runnerUrl = new URL("../../packages/runner/src/runner.ts", import.meta.url).href;
+    writeFileSync(
+      scriptPath,
+      `import { installFatalHandlers } from ${JSON.stringify(runnerUrl)};\n` +
+        'installFatalHandlers();\n' +
+        'throw new Error("boom ghp_abcdefghijklmnop");\n',
+    );
+    try {
+      const result = Bun.spawnSync([process.execPath, scriptPath], { cwd: process.cwd() });
+      expect(result.exitCode).toBe(1);
+      const stderr = result.stderr.toString();
+      expect(stderr).toContain('"event":"runner_fatal"');
+      expect(stderr).toContain('"kind":"uncaught_exception"');
+      expect(stderr).not.toContain("ghp_abcdefghijklmnop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("a fatal message exact-redacts credentials before serialization and the message cut", () => {
+    const handlers = new Map<string, (reason: unknown) => void>();
+    const lines: string[] = [];
+    installFatalHandlers(
+      {
+        on: (event, listener) => {
+          handlers.set(event, listener);
+        },
+      },
+      (line) => lines.push(line),
+      () => {},
+    );
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    setFatalRedactValues([secret]);
+    try {
+      // The credential starts near the 500-char cut: a shape-only pass would
+      // leave a partial fragment (quotes/backslashes are escaped by JSON).
+      handlers.get("uncaughtException")!(new Error(`${"x".repeat(460)} ${secret} tail`));
+      const event = JSON.parse(lines[0]!) as { message: string };
+      expect(event.message).toContain("[REDACTED]");
+      expect(event.message).not.toContain(secret);
+      expect(event.message).not.toContain('pa"ss');
+      expect(event.message.length).toBeLessThanOrEqual(500);
+    } finally {
+      setFatalRedactValues([]);
+    }
   });
 });

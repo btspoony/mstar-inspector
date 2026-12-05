@@ -133,6 +133,7 @@ import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../.
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
 import { type PrContext } from "../../shared/src/report-wire";
 import { TOKEN_USAGE_PATH, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
+import { REDACTED, redactSecretShapes } from "../../shared/src/secret-shapes";
 
 const USAGE =
   `usage: bun run runner.ts --level <${REVIEW_LEVELS.join(", ")}> --input <json-file> ` +
@@ -685,6 +686,137 @@ function clearTokenUsageDoc(path: string): boolean {
 }
 
 /**
+ * The structured evidence one terminal process fault leaves on stderr. The
+ * consumer reads stderr for the last stage; a bare crash otherwise says only
+ * that the runner died. Message only — no stack, never a credential shape.
+ */
+export type RunnerFatalEvent = {
+  event: "runner_fatal";
+  kind: "uncaught_exception" | "unhandled_rejection";
+  message: string;
+};
+
+const FATAL_MESSAGE_MAX_CHARS = 500;
+
+let fatalRedactValues: readonly string[] = [];
+
+/**
+ * Every string leaf of the credential payload (key pools and their custom
+ * provider entries). A key too short to be a credential is skipped: exact
+ * redaction of such a value would rewrite ordinary prose.
+ */
+function credentialValues(payload: string): string[] {
+  const values: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (value.length >= 8) values.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collect(item);
+      return;
+    }
+    if (value !== null && typeof value === "object") {
+      for (const item of Object.values(value)) collect(item);
+    }
+  };
+  try {
+    collect(JSON.parse(payload));
+  } catch {}
+  return values;
+}
+
+/**
+ * The credential values a fatal message must never echo. Set once the runner
+ * has read its credential payload; unshaped keys have no pattern of their own.
+ */
+export function setFatalRedactValues(values: readonly string[]): void {
+  fatalRedactValues = values;
+}
+
+export function runnerFatalEvent(
+  kind: RunnerFatalEvent["kind"],
+  reason: unknown,
+  redact: readonly string[] = fatalRedactValues,
+): RunnerFatalEvent {
+  const raw = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
+  // A fatal message may embed a serialized payload, so remove both the raw and
+  // the JSON-escaped form of every known credential before the cut.
+  const forms = new Set<string>();
+  for (const value of redact) {
+    if (value === "") continue;
+    forms.add(value);
+    const escaped = JSON.stringify(value).slice(1, -1);
+    if (escaped !== "") forms.add(escaped);
+  }
+  let exact = raw;
+  for (const form of forms) exact = exact.split(form).join(REDACTED);
+  // Exact before shape and before the cut: a credential crossing the 500-char
+  // boundary must be replaced whole, never survive as a partial fragment.
+  return { event: "runner_fatal", kind, message: redactSecretShapes(exact).slice(0, FATAL_MESSAGE_MAX_CHARS) };
+}
+
+/**
+ * A liveness line for the WHOLE executable review: a long model call can leave
+ * stderr silent while the exec channel is otherwise healthy. The interval is
+ * unref'd so it can never keep the process alive on its own; the caller stops
+ * it in `finally`.
+ */
+export type RunnerHeartbeatEvent = {
+  event: "runner_heartbeat";
+  elapsed_ms: number;
+  level?: string;
+};
+
+const RUNNER_HEARTBEAT_INTERVAL_MS = 30_000;
+
+export function startRunnerHeartbeat(
+  level?: string,
+  emit: (line: string) => void = (line) => console.error(line),
+): () => void {
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    const event: RunnerHeartbeatEvent = {
+      event: "runner_heartbeat",
+      elapsed_ms: Date.now() - startedAt,
+      ...(level === undefined || level === "" ? {} : { level }),
+    };
+    emit(JSON.stringify(event));
+  }, RUNNER_HEARTBEAT_INTERVAL_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+/** The tier flag the heartbeat labels itself with, when argv carries one. */
+function argvLevel(argv: readonly string[]): string | undefined {
+  const index = argv.indexOf("--level");
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
+type FatalListenerTarget = {
+  on(event: "uncaughtException" | "unhandledRejection", listener: (reason: unknown) => void): unknown;
+};
+
+/**
+ * Terminal-fault evidence. Installed ONLY when this module is the entry
+ * point: an importing test must never take over the host process. The line
+ * goes to stderr (stdout stays the envelope channel) and exits 1 — the
+ * consumer's fail-closed path.
+ */
+export function installFatalHandlers(
+  target: FatalListenerTarget = process,
+  emit: (line: string) => void = (line) => console.error(line),
+  exit: (code: number) => void = (code) => process.exit(code),
+): void {
+  const handle = (kind: RunnerFatalEvent["kind"]) => (reason: unknown): void => {
+    emit(JSON.stringify(runnerFatalEvent(kind, reason)));
+    exit(1);
+  };
+  target.on("uncaughtException", handle("uncaught_exception"));
+  target.on("unhandledRejection", handle("unhandled_rejection"));
+}
+
+/**
  * Run the CLI. Returns the process exit code; prints the mstar.review/v1
  * envelope JSON to stdout and diagnostics to stderr. Exported for
  * deterministic tests, which inject a fake `runtime` AND a fake credential
@@ -762,8 +894,10 @@ export async function main(
           }),
         );
       }
+      const credentialPayload = await readStdin();
+      setFatalRedactValues(credentialValues(credentialPayload));
       try {
-        authStorage = await loadCredentialPool(json, await readStdin());
+        authStorage = await loadCredentialPool(json, credentialPayload);
       } catch (error) {
         console.error(`review: credential pool rejected: ${(error as Error).message}`);
         return 1;
@@ -929,5 +1063,12 @@ export async function main(
 }
 
 if (import.meta.main) {
-  process.exitCode = await main(Bun.argv.slice(2));
+  installFatalHandlers();
+  const argv = Bun.argv.slice(2);
+  const stopHeartbeat = startRunnerHeartbeat(argvLevel(argv));
+  try {
+    process.exitCode = await main(argv);
+  } finally {
+    stopHeartbeat();
+  }
 }

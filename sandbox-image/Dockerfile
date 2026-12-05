@@ -1,4 +1,4 @@
-# image-inputs: 76fd121992385eb9c847ec960cc85288
+# image-inputs: 601378917554735cd9ba65a62be2bbb5
 # mstar-inspector review sandbox image (review-runner containerization).
 #
 # IMAGE INPUTS: this Dockerfile COPYs packages/{runner,shared}/src, but the

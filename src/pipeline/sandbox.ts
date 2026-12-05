@@ -1,6 +1,7 @@
 
 import { DurableObject } from "cloudflare:workers";
-import type { Container, DurableObjectState } from "@cloudflare/workers-types";
+import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
+import { redactExactSecrets, redactSecrets } from "./redact";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import { shellCommand, type ShellCommand } from "./shell-command";
 
@@ -110,6 +111,152 @@ export type DestroyOutcome = "destroyed" | "stopped" | "unknown";
  */
 export { ContainerNotRunningError } from "./sandbox-errors";
 
+/**
+ * Structured correlation and redaction for the ONE paid exec. Only
+ * `runPaidCommand` supplies it: a non-paid command keeps the buffered path.
+ */
+export type ExecObserve = {
+  /** The attempt whose rows a forwarded line correlates with. */
+  attemptId: string;
+  /** Exact secret values removed before any line reaches a log (SEC-01). */
+  redact: readonly string[];
+};
+
+/** The last N bytes of redacted stderr kept for the caller's own evidence. */
+const STDERR_RETAIN_MAX_BYTES = 64 * 1024;
+
+/** Forwarded arbitrary stderr lines; one `runner_stderr_capped` marker follows. */
+const STDERR_LOG_MAX_LINES = 200;
+
+/** One forwarded line's bound (redaction happens first, then this cut). */
+const STDERR_LOG_MAX_CHARS = 512;
+
+/** Progress lines have their own budget so an active seat stays visible. */
+const PROGRESS_LOG_MAX_LINES = 100;
+
+/** Heartbeats have their own budget so they never starve seat progress. */
+const HEARTBEAT_LOG_MAX_LINES = 60;
+
+/** A progress line is one small JSON object; anything longer is ordinary stderr. */
+const RUNNER_PROGRESS_LINE_MAX_CHARS = 2_048;
+
+/** An unterminated pending line may not grow without bound before its newline. */
+const STDERR_PENDING_MAX_BYTES = 64 * 1024;
+
+/** Recent redacted stderr carried by a lost-reply marker. */
+const EXEC_LOST_EVIDENCE_MAX_CHARS = 4 * 1024;
+
+/** Cleanup after a lost reply is best-effort; it may not hold the gate. */
+const CANCEL_BOUND_MS = 1_000;
+
+/** Evidence text standing in for a pending line whose head was trimmed. */
+const PENDING_TRUNCATED_MARKER = "[runner_stderr_oversized]";
+
+/**
+ * A line that STARTS as JSON/array syntax is treated as structured evidence: it
+ * may carry credentials escaped by JSON, so an incomplete one is never logged
+ * or retained raw (its bytes are reported, its content is dropped).
+ */
+function looksStructured(line: string): boolean {
+  const first = line.trimStart()[0];
+  return first === "{" || first === "[";
+}
+
+/**
+ * A JSON escape sequence inside a line that is NOT complete JSON. It may be a
+ * prefixed or writer-truncated payload, so its boundary (and therefore any
+ * credential inside it) cannot be proven: the content is dropped.
+ */
+const JSON_ESCAPE = /\\["\\/bfnrt]|\\u[0-9a-fA-F]{4}/;
+
+function hasJsonEscapes(line: string): boolean {
+  return JSON_ESCAPE.test(line);
+}
+
+type RunnerLineEvent = "review_stage" | "review_progress" | "runner_heartbeat";
+
+/** The progress family a structured line belongs to, or `null` for non-progress. */
+function runnerLineEvent(line: string): RunnerLineEvent | null {
+  if (line.length > RUNNER_PROGRESS_LINE_MAX_CHARS || !line.includes('"event"')) return null;
+  try {
+    const parsed = JSON.parse(line) as { event?: unknown } | null;
+    if (parsed === null || typeof parsed !== "object") return null;
+    return parsed.event === "review_stage" ||
+      parsed.event === "review_progress" ||
+      parsed.event === "runner_heartbeat"
+      ? parsed.event
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Redact one COMPLETE structured stderr line. JSON is decoded FIRST: an exact
+ * credential containing a quote or backslash is escaped by the writer's
+ * `JSON.stringify`, so matching the serialized text alone would miss it. Keys,
+ * string values, and scalar TEXT are redacted (exact, then shape) and the
+ * value re-serialized. Traversal is depth/work bounded and any failure returns
+ * `null` (the caller drops that line and emits a marker), so a diagnostic can
+ * never turn a completed exec into a lost reply. A key that collides after
+ * redaction gets a deterministic `#n` suffix.
+ */
+const JSON_MAX_DEPTH = 32;
+const JSON_MAX_NODES = 4_096;
+
+function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const budget = { nodes: JSON_MAX_NODES };
+  const redactValue = (value: unknown, depth: number): unknown => {
+    if (budget.nodes <= 0 || depth > JSON_MAX_DEPTH) throw new Error("diagnostic exceeds sanitizer bounds");
+    budget.nodes -= 1;
+    if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
+    if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      // A digit-only credential can be represented as a JSON number; redact the
+      // emitted scalar text, not the (already type-changed) value.
+      const text = value === null ? "null" : String(value);
+      const safe = redactSecrets(redactExactSecrets(text, redact));
+      return safe === text ? value : safe;
+    }
+    if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+    if (typeof value === "object") {
+      // Own-key-only dictionary, so an own `__proto__` field survives as data.
+      const out = Object.create(null) as Record<string, unknown>;
+      let index = 0;
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        const base = redactSecrets(redactExactSecrets(key, redact));
+        let safeKey = base;
+        let suffix = index;
+        while (Object.prototype.hasOwnProperty.call(out, safeKey)) {
+          safeKey = `${base}#${suffix}`;
+          suffix += 1;
+        }
+        out[safeKey] = redactValue(item, depth + 1);
+        index += 1;
+      }
+      return out;
+    }
+    return value;
+  };
+  try {
+    return JSON.stringify(redactValue(parsed, 0));
+  } catch {
+    return null;
+  }
+}
+
+/** Terminal event for a paid exec whose dispatch never produced a process. */
+function emitExecLost(observe: ExecObserve, cause: string): void {
+  console.log(
+    JSON.stringify({ attempt: observe.attemptId, event: "runner_exec_lost", cause, recent_stderr: "" }),
+  );
+}
+
 /** Locked contract (compass contracts B). */
 export type ReviewSandbox = {
   provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome>;
@@ -117,7 +264,7 @@ export type ReviewSandbox = {
     command: ShellCommand,
     opts?: CommandOpts,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
-  runMarked(marker: string, command: ShellCommand, opts?: CommandOpts): Promise<MarkedRun>;
+  runMarked(marker: string, command: ShellCommand, opts?: CommandOpts, observe?: ExecObserve): Promise<MarkedRun>;
   destroyMarked(marker: string, retention: RetentionProof): Promise<DestroyOutcome>;
   destroy(): Promise<void>;
   revoke?(): Promise<{ revoked: boolean; running: boolean }>;
@@ -349,7 +496,12 @@ export class SandboxV1 extends DurableObject {
    * the ONE budget — the marker read and the command share it, and the proof
    * gets none of its own.
    */
-  async runMarked(marker: string, command: ShellCommand, opts?: CommandOpts): Promise<MarkedRun> {
+  async runMarked(
+    marker: string,
+    command: ShellCommand,
+    opts?: CommandOpts,
+    observe?: ExecObserve,
+  ): Promise<MarkedRun> {
     return this.exclusive(async () => {
       if (this.revoked) return { kind: "retired" };
       const container = this.container;
@@ -367,7 +519,7 @@ export class SandboxV1 extends DurableObject {
       }
       const openedAtMs = Date.now();
       try {
-        const ran = await this.execCommand(container, command, { ...opts, deadlineEpochMs });
+        const ran = await this.execCommand(container, command, { ...opts, deadlineEpochMs }, undefined, observe);
         return "kind" in ran ? ran : ({ kind: "ran", ...ran } as const);
       } catch (err) {
         return {
@@ -466,6 +618,7 @@ export class SandboxV1 extends DurableObject {
     command: ShellCommand,
     opts: CommandOpts | undefined,
     prepared?: { stdin: Uint8Array | undefined },
+    observe?: ExecObserve,
   ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
     const stdinPayload = prepared === undefined ? this.assertBounds(command, opts) : prepared.stdin;
     const deadlineMs = opts?.deadlineEpochMs;
@@ -498,19 +651,33 @@ export class SandboxV1 extends DurableObject {
       cwd: opts?.cwd,
       env: opts?.env,
       ...(stdinPayload === undefined ? {} : { stdin: "pipe" as const }),
+      ...(observe === undefined ? {} : { stdout: "pipe" as const, stderr: "pipe" as const }),
     };
     const openedAtMs = Date.now();
-    const opened =
-      deadlineMs === undefined
-        ? await container.exec(argv, execOptions)
-        : await boundedAwait(container.exec(argv, execOptions), deadlineMs);
+    const describeError = (err: unknown): string => execCause(err, openedAtMs, execSensitiveValues(command, opts));
+    let opened: ExecProcess | typeof AWAIT_EXPIRED;
+    try {
+      opened =
+        deadlineMs === undefined
+          ? await container.exec(argv, execOptions)
+          : await boundedAwait(container.exec(argv, execOptions), deadlineMs);
+    } catch (err) {
+      if (observe !== undefined) emitExecLost(observe, describeError(err));
+      throw err;
+    }
     if (opened === AWAIT_EXPIRED) {
-      return {
-        kind: "reply-lost",
-        cause: constantCause("the host timer expired before the exec dispatch answered", openedAtMs),
-      };
+      const cause = constantCause("the host timer expired before the exec dispatch answered", openedAtMs);
+      if (observe !== undefined) emitExecLost(observe, cause);
+      return { kind: "reply-lost", cause };
     }
     const process = opened;
+    if (observe !== undefined) {
+      try {
+        return await this.execStreaming(process, openedAtMs, deadlineMs, stdinPayload, observe, describeError);
+      } catch (err) {
+        return { kind: "reply-lost", cause: describeError(err) };
+      }
+    }
     const drained = process.output();
     let stdinFailure: Error | undefined;
     if (stdinPayload !== undefined) {
@@ -550,6 +717,337 @@ export class SandboxV1 extends DurableObject {
             ? stdinNote
             : `${stderrText.trimEnd()}\n${stdinNote}`,
       exitCode: output.exitCode,
+    };
+  }
+
+  /**
+   * The PAID exec's drain: both pipes are consumed WHILE the child runs, so
+   * each redacted stderr line reaches the Worker log before the reply settles.
+   * A failure keeps the row's classification unchanged — `reply-lost` with the
+   * same bounded cause contract, no `process.kill()`: a lost reply never proves
+   * the child stopped. The whole operation (streams, stdin delivery, exitCode,
+   * cleanup) stays inside the caller's deadline.
+   */
+  private async execStreaming(
+    process: ExecProcess,
+    openedAtMs: number,
+    deadlineMs: number | undefined,
+    stdinPayload: Uint8Array | undefined,
+    observe: ExecObserve,
+    describeError: (err: unknown) => string,
+  ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
+    const log = (fields: Record<string, unknown>): void => {
+      console.log(JSON.stringify({ attempt: observe.attemptId, ...fields }));
+    };
+    const retained: string[] = [];
+    let retainedStart = 0;
+    let retainedBytes = 0;
+    let stderrSeen = 0;
+    let capped = false;
+    let oversizedReported = false;
+    let progressSeen = 0;
+    let progressCapped = false;
+    let heartbeatSeen = 0;
+    let heartbeatCapped = false;
+    let refused = false;
+    let stderrPending = "";
+    let pendingOversized = false;
+    let incompletePendingReported = false;
+    // Both the raw and the JSON-escaped form of every exact secret: a prefixed
+    // or writer-truncated diagnostic may carry either, and we cannot know which
+    // parse boundary it crossed.
+    const exactValues: string[] = [];
+    for (const value of observe.redact) {
+      if (value === "") continue;
+      exactValues.push(value);
+      const escaped = JSON.stringify(value).slice(1, -1);
+      if (escaped !== "" && escaped !== value) exactValues.push(escaped);
+    }
+
+    const tailByBytes = (text: string, maxBytes: number): string => {
+      const bytes = utf8Encoder.encode(text);
+      if (bytes.byteLength <= maxBytes) return text;
+      return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
+    };
+    const retain = (line: string): void => {
+      // Reserve one byte for the newline this line contributes.
+      const bounded = tailByBytes(line, STDERR_RETAIN_MAX_BYTES - 2);
+      retained.push(bounded);
+      retainedBytes += utf8Encoder.encode(bounded).byteLength + 1;
+      while (retainedBytes > STDERR_RETAIN_MAX_BYTES && retainedStart < retained.length) {
+        const evicted = retained[retainedStart]!;
+        retainedBytes -= utf8Encoder.encode(evicted).byteLength + 1;
+        // Release the reference immediately; compaction can wait.
+        retained[retainedStart] = "";
+        retainedStart += 1;
+      }
+      if (retainedStart > 512) {
+        retained.splice(0, retainedStart);
+        retainedStart = 0;
+      }
+    };
+    const pendingEvidence = (): string => {
+      if (stderrPending === "") return "";
+      if (pendingOversized) {
+        // The head was trimmed before redaction could prove the remainder safe.
+        if (!oversizedReported) {
+          oversizedReported = true;
+          log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+        }
+        return PENDING_TRUNCATED_MARKER;
+      }
+      if (looksStructured(stderrPending) || hasJsonEscapes(stderrPending)) {
+        const safe = looksStructured(stderrPending)
+          ? redactCompleteJsonLine(stderrPending, exactValues)
+          : null;
+        if (safe !== null) return safe;
+        if (!incompletePendingReported) {
+          incompletePendingReported = true;
+          log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(stderrPending).byteLength });
+        }
+        return "";
+      }
+      return redactSecrets(redactExactSecrets(stderrPending, exactValues));
+    };
+    const recentStderr = (): string =>
+      (
+        retained
+          .slice(retainedStart)
+          .map((line) => `${line}\n`)
+          .join("") + pendingEvidence()
+      ).slice(-EXEC_LOST_EVIDENCE_MAX_CHARS);
+    const lost = (cause: string): ExecReplyLost => {
+      log({ event: "runner_exec_lost", cause, recent_stderr: recentStderr() });
+      return { kind: "reply-lost", cause: constantCause(cause, openedAtMs) };
+    };
+
+    const forwardNotice = (fields: Record<string, unknown>): void => {
+      if (capped) return;
+      stderrSeen += 1;
+      if (stderrSeen > STDERR_LOG_MAX_LINES) {
+        capped = true;
+        log({ event: "runner_stderr_capped", max_lines: STDERR_LOG_MAX_LINES });
+        return;
+      }
+      log(fields);
+    };
+    const forwardStderr = (safe: string): void => {
+      forwardNotice({ event: "runner_stderr", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
+    const forwardProgress = (safe: string): void => {
+      if (progressSeen >= PROGRESS_LOG_MAX_LINES) {
+        if (!progressCapped) {
+          progressCapped = true;
+          log({ event: "runner_progress_capped", max_lines: PROGRESS_LOG_MAX_LINES });
+        }
+        return;
+      }
+      progressSeen += 1;
+      log({ event: "runner_progress", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
+    const forwardHeartbeat = (safe: string): void => {
+      if (heartbeatSeen >= HEARTBEAT_LOG_MAX_LINES) {
+        if (!heartbeatCapped) {
+          heartbeatCapped = true;
+          log({ event: "runner_heartbeat_capped", max_lines: HEARTBEAT_LOG_MAX_LINES });
+        }
+        return;
+      }
+      heartbeatSeen += 1;
+      log({ event: "runner_heartbeat", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
+    };
+
+    const onStderrLine = (raw: string, oversized: boolean): void => {
+      if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
+      if (oversized) {
+        // The head was trimmed before any redaction could prove the remainder
+        // safe, so the WHOLE content is dropped: only the marker is evidence.
+        if (!oversizedReported) {
+          oversizedReported = true;
+          log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+        }
+        return;
+      }
+      if (looksStructured(raw) || hasJsonEscapes(raw)) {
+        const safe = looksStructured(raw) ? redactCompleteJsonLine(raw, exactValues) : null;
+        if (safe === null) {
+          forwardNotice({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
+          return;
+        }
+        retain(safe);
+        const progressEvent = runnerLineEvent(raw);
+        if (progressEvent === "runner_heartbeat") {
+          forwardHeartbeat(safe);
+          return;
+        }
+        if (progressEvent !== null) {
+          forwardProgress(safe);
+          return;
+        }
+        forwardStderr(safe);
+        return;
+      }
+      const safe = redactSecrets(redactExactSecrets(raw, exactValues));
+      retain(safe);
+      forwardStderr(safe);
+    };
+
+    // Split complete lines FIRST, then apply the logical-line byte ceiling
+    // before ANY sanitizer runs: the same bytes get the same disposition no
+    // matter how the stream chunked them. Only the unterminated tail is trimmed.
+    const consume = (text: string): void => {
+      stderrPending += text;
+      let index = stderrPending.indexOf("\n");
+      while (index >= 0) {
+        const line = stderrPending.slice(0, index);
+        stderrPending = stderrPending.slice(index + 1);
+        const oversized = pendingOversized || utf8Encoder.encode(line).byteLength > STDERR_PENDING_MAX_BYTES;
+        pendingOversized = false;
+        onStderrLine(line, oversized);
+        index = stderrPending.indexOf("\n");
+      }
+      if (utf8Encoder.encode(stderrPending).byteLength > STDERR_PENDING_MAX_BYTES) {
+        stderrPending = tailByBytes(stderrPending, STDERR_PENDING_MAX_BYTES);
+        pendingOversized = true;
+      }
+    };
+
+    const stdoutChunks: Uint8Array[] = [];
+    const stdoutReader = process.stdout?.getReader() ?? null;
+    const stderrReader = process.stderr?.getReader() ?? null;
+    const stdoutDone = (async (): Promise<void> => {
+      if (stdoutReader === null) return;
+      for (;;) {
+        const { done, value } = await stdoutReader.read();
+        if (done) return;
+        if (value !== undefined) stdoutChunks.push(value);
+      }
+    })();
+    const stderrDone = (async (): Promise<void> => {
+      if (stderrReader === null) return;
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await stderrReader.read();
+        if (done) {
+          consume(decoder.decode());
+          break;
+        }
+        consume(decoder.decode(value, { stream: true }));
+      }
+      if (stderrPending !== "") {
+        const oversized = pendingOversized;
+        const line = stderrPending;
+        stderrPending = "";
+        onStderrLine(line, oversized);
+      }
+    })();
+
+    // Observe the drains BEFORE waiting on stdin: a stalled credential write
+    // must not hide a stream failure, an exit code or the deadline.
+    let stdinFailure: Error | undefined;
+    let stdinWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+    let stdinReleased = false;
+    const stdinDone = (async (): Promise<void> => {
+      if (stdinPayload === undefined) return;
+      try {
+        stdinWriter = (process.stdin?.getWriter() ?? undefined) as
+          | WritableStreamDefaultWriter<Uint8Array>
+          | undefined;
+        if (stdinWriter === undefined) throw new Error("the container exec opened no stdin stream");
+        await stdinWriter.write(stdinPayload);
+        await stdinWriter.close();
+      } catch {
+        stdinFailure = new Error("exec stdin closed before the payload was delivered");
+      }
+    })();
+    const releaseStdin = async (abort: boolean, atMs: number = Date.now()): Promise<void> => {
+      if (stdinReleased || stdinWriter === undefined) return;
+      stdinReleased = true;
+      if (abort) {
+        // Start the abort BEFORE any deadline guard: a spent cleanup budget may
+        // skip WAITING for it, never the abort that releases the pending write.
+        const aborted = stdinWriter.abort().then(
+          () => undefined,
+          () => undefined,
+        );
+        if (atMs > Date.now()) {
+          await boundedAwait(aborted, atMs);
+        }
+      }
+      try {
+        stdinWriter.releaseLock();
+      } catch {}
+    };
+    const streams = Promise.all([stdoutDone, stderrDone, process.exitCode]);
+    const operation = Promise.all([streams, stdinDone]);
+    // The bounded wait may abandon `operation`; its later rejection must not
+    // surface as an unhandled rejection after the reply is already classified.
+    void operation.catch(() => {});
+
+    const cancelReaders = async (atMs: number = Date.now()): Promise<void> => {
+      const cancelled = Promise.allSettled([stdoutReader?.cancel(), stderrReader?.cancel()]);
+      if (atMs > Date.now()) await boundedAwait(cancelled, atMs);
+    };
+    let exitCode: number;
+    try {
+      const joined =
+        deadlineMs === undefined ? await operation : await boundedAwait(operation, deadlineMs + KILL_GRACE_MS);
+      if (joined === AWAIT_EXPIRED) {
+        // ONE absolute cleanup instant for every pipe: drain, abort, cancel
+        // share it and can never add their own full bounds.
+        const cleanupDeadline = Date.now() + CANCEL_BOUND_MS;
+        await releaseStdin(true, cleanupDeadline);
+        await cancelReaders(cleanupDeadline);
+        return lost("the host timer expired while the exec output was being drained");
+      }
+      exitCode = joined[0][2];
+    } catch (err) {
+      // One absolute cleanup instant, fixed when the failure is observed: the
+      // healthy-reader drain, the stdin abort/release and the reader
+      // cancellation all draw from it, so cleanup never costs N × the bound.
+      const cleanupDeadline = Date.now() + CANCEL_BOUND_MS;
+      // An early exitCode/stdout failure must not discard stderr bytes already
+      // queued: give the healthy reader one bounded drain opportunity first.
+      await boundedAwait(stderrDone.catch(() => undefined), cleanupDeadline);
+      await releaseStdin(true, cleanupDeadline);
+      await cancelReaders(cleanupDeadline);
+      log({ event: "runner_exec_lost", cause: describeError(err), recent_stderr: recentStderr() });
+      throw err;
+    }
+    await releaseStdin(false);
+    if (stdinFailure !== undefined && exitCode === 0) {
+      log({
+        event: "runner_exec_lost",
+        cause: "exec stdin closed before the payload was delivered",
+        recent_stderr: recentStderr(),
+      });
+      throw stdinFailure;
+    }
+    if (exitCode === 125 && refused) {
+      return { kind: "deadline-spent", remainingMs: 0 };
+    }
+    const total = stdoutChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of stdoutChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const stderrText = retained
+      .slice(retainedStart)
+      .map((line) => `${line}\n`)
+      .join("");
+    const stdinNote = stdinFailure === undefined ? "" : `exec stdin: ${stdinFailure.message}`;
+    const combined =
+      stdinNote === ""
+        ? stderrText
+        : stderrText.trimEnd() === ""
+          ? stdinNote
+          : `${stderrText.trimEnd()}\n${stdinNote}`;
+    return {
+      stdout: utf8.decode(merged),
+      stderr: combined === "" ? "" : tailByBytes(combined, STDERR_RETAIN_MAX_BYTES),
+      exitCode,
     };
   }
 
