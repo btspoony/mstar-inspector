@@ -155,7 +155,7 @@ describe("GET /_internal_admin/api/runtime reviewsRunning", () => {
     });
   });
 
-  test("an unreadable platform switch answers unreadable-state, never blocked and never running", async () => {
+  test("a platform-switch fault degrades the whole snapshot — unreadable-state, never blocked and never running", async () => {
     const db = fixture();
     setRouteGate(db, "on");
     const res = await worker.fetch(
@@ -177,8 +177,11 @@ describe("GET /_internal_admin/api/runtime reviewsRunning", () => {
     const body = (await res.json()) as {
       reviewsRunning: { answer: string; platform: unknown; unreadableSource: unknown };
     };
+    // The flag rides the one snapshot batch: a fault in it leaves every
+    // reading unread, so the gate — the first fact in the precedence — is
+    // what the answer names. A readable-but-closed guess is never substituted.
     expect(body.reviewsRunning.answer).toBe("unreadable-state");
-    expect(body.reviewsRunning.unreadableSource).toBe("platform");
+    expect(body.reviewsRunning.unreadableSource).toBe("gate");
     expect(body.reviewsRunning.platform).toEqual({ enabled: false, unreadable: true });
   });
 
@@ -255,18 +258,36 @@ describe("GET /_internal_admin/api/runtime reviewsRunning", () => {
     expect(body.routeWorkflow).toMatchObject({ degraded: true, reason: "read-failed" });
   });
 
-  test("the runtime snapshot is ONE batch with ONE settings read", async () => {
+  test("the runtime snapshot is ONE batch — the flag and membership reads ride it, and auth is the only standalone read", async () => {
     const db = fixture();
-    const statements: string[] = [];
+    const sqlOf = new WeakMap<object, string>();
+    const batched: string[][] = [];
+    const standalone: string[] = [];
     let batches = 0;
+    let inBatch = false;
+    const originalPrepare = db.prepare.bind(db);
+    const originalBatch = db.batch.bind(db);
     const spy = {
+      ...db,
       prepare(sql: string) {
-        statements.push(sql);
-        return db.prepare(sql);
+        const statement = originalPrepare(sql) as unknown as Record<string, unknown> & object;
+        sqlOf.set(statement, sql);
+        for (const method of ["first", "all", "run"] as const) {
+          const original = (statement[method] as (...args: never[]) => Promise<unknown>).bind(statement);
+          statement[method] = async (...args: never[]) => {
+            if (!inBatch) standalone.push(sql);
+            return original(...args);
+          };
+        }
+        return statement;
       },
-      batch(batch: never[]) {
+      batch(statements: never[]) {
         batches += 1;
-        return db.batch(batch);
+        batched.push(statements.map((statement) => sqlOf.get(statement as object) ?? "<unknown>"));
+        inBatch = true;
+        return originalBatch(statements).finally(() => {
+          inBatch = false;
+        });
       },
     } as unknown as TestD1;
     const res = await worker.fetch(
@@ -277,7 +298,46 @@ describe("GET /_internal_admin/api/runtime reviewsRunning", () => {
     );
     expect(res.status).toBe(200);
     expect(batches).toBe(1);
-    expect(statements.filter((sql) => sql.includes("FROM review_runtime_settings"))).toHaveLength(1);
+    const group = batched[0]!;
+    expect(group.filter((sql) => sql.includes("FROM review_runtime_settings"))).toHaveLength(1);
+    // The uncached flag and the Apps-link source data are IN the batch, not
+    // extra endpoint reads after it.
+    expect(group.some((sql) => sql.includes("FROM server_flags"))).toBe(true);
+    expect(group.some((sql) => sql.includes("FROM workspace_members"))).toBe(true);
+    // The operator session's own user row is the one read outside the batch.
+    expect(standalone).toHaveLength(1);
+    expect(standalone[0]).toContain("FROM users");
+  });
+
+  test("a failed snapshot batch answers an unavailable rate-limit count, never a measured zero", async () => {
+    const db = fixture();
+    // A NON-ZERO counter exists: a failed read must not present it as zero.
+    seed(
+      db,
+      "INSERT INTO review_failures (id, installation_id, owner, repo, pr_number, head_sha, stage, error, created_at) VALUES ('f-rate', 1, 'o', 'r', 1, 'sha', 'runner', 'github-secondary-rate-limit: secondary limit', ?)",
+      new Date().toISOString(),
+    );
+    const failing = {
+      ...db,
+      prepare(sql: string) {
+        const statement = db.prepare(sql);
+        if (sql.includes("substr(error, 1, length(?1))")) {
+          statement.run = () => Promise.reject(new Error("counts unavailable"));
+        }
+        return statement;
+      },
+      batch: (statements: never[]) => db.batch(statements),
+    } as unknown as TestD1;
+    const res = await worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}` },
+      }),
+      envFor(failing),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { githubRateLimited24h: number | null; admissionDrops24h: unknown };
+    expect(body.githubRateLimited24h).toBeNull();
+    expect(body.admissionDrops24h).toBeNull();
   });
 
   test("the Apps link is workspace-scoped when the operator has a workspace", async () => {

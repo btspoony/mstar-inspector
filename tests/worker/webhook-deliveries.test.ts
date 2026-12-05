@@ -950,35 +950,85 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(fields.event).toBe("delivery_record_failed");
   });
 
-  test("bookkeeping: the delivery record and the last_webhook touch are ONE concurrent group", async () => {
+  test("bookkeeping: the four writes are ONE db.batch group", async () => {
     const db = createMigratedD1();
-    await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
     const { queue } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);
 
+    const sqlOf = new WeakMap<object, string>();
+    const batches: string[][] = [];
     const originalPrepare = db.prepare.bind(db);
-    let touchPrepared = false;
-    let overlapped = false;
+    const originalBatch = db.batch.bind(db);
     db.prepare = ((query: string) => {
       const statement = originalPrepare(query);
-      if (query.includes("INSERT INTO webhook_deliveries")) {
-        const originalRun = statement.run.bind(statement);
-        statement.run = (async () => {
-          // Yield once: a SEQUENTIAL write would not have reached the touch yet.
-          await Promise.resolve();
-          overlapped = touchPrepared;
-          return originalRun();
-        }) as typeof statement.run;
-      }
-      if (query.includes("SET last_webhook_at")) touchPrepared = true;
+      sqlOf.set(statement, query);
       return statement;
     }) as typeof db.prepare;
+    db.batch = (async (statements: never[]) => {
+      batches.push(statements.map((statement) => sqlOf.get(statement as object) ?? "<unknown>"));
+      return originalBatch(statements);
+    }) as typeof db.batch;
 
     const res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env);
 
     expect(res.status).toBe(200);
-    expect(overlapped).toBe(true);
+    expect(await res.text()).toBe("accepted");
+    const groups = batches.filter((sqls) => sqls.some((sql) => sql.includes("INSERT INTO webhook_deliveries")));
+    // The delivery record is written by exactly one grouped operation…
+    expect(groups).toHaveLength(1);
+    // …which carries all four writes, not one round trip each.
+    expect(groups[0]!.some((sql) => sql.includes("INSERT INTO pull_requests"))).toBe(true);
+    expect(groups[0]!.some((sql) => sql.includes("SET last_webhook_at"))).toBe(true);
+    expect(groups[0]!.some((sql) => sql.includes("INSERT INTO github_app_installations"))).toBe(true);
+    // The group committed: every write landed.
+    expect(deliveriesFor(db, appRow.id)).toHaveLength(1);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM pull_requests").get()).toEqual({ n: 1 });
+    expect(
+      db.raw.query("SELECT last_webhook_at FROM github_apps WHERE id = ?").get(appRow.id),
+    ).toEqual({ last_webhook_at: expect.any(String) });
+  });
+
+  test("bookkeeping: one fault inside the group reports every pending write and keeps the response", async () => {
+    const db = createMigratedD1();
+    await seedApp(db, { slug: "app-x", secret: "secret-x" });
+    const { queue, sent } = makeQueue();
+    const breaking: TestD1 = {
+      ...db,
+      prepare(query: string) {
+        if (query.includes("INSERT INTO pull_requests")) throw new Error("pull_requests locked");
+        return db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+    const env = makeEnv(breaking, { REVIEW_QUEUE: queue as never });
+    const body = JSON.stringify(PR_PAYLOAD);
+
+    const warn = mock((_msg: unknown) => {});
+    const origWarn = console.warn;
+    console.warn = warn;
+    let res: Response;
+    try {
+      res = await postWebhook("/webhook/default/app-x", body, await sigHeaders("secret-x", body), env);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    const events = warn.mock.calls
+      .map((call) => JSON.parse(String(call[0])) as { event: string })
+      .map((fields) => fields.event);
+    for (const event of [
+      "delivery_record_failed",
+      "pull_request_record_failed",
+      "last_webhook_touch_failed",
+      "installation_upsert_failed",
+    ]) {
+      expect(events).toContain(event);
+    }
   });
 
   test("best-effort: a store failure on a REJECTED record still returns the classifier's status (401), never a 500", async () => {

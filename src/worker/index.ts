@@ -29,6 +29,7 @@ import {
   createReviewBotsStore,
   type DeliveryOutcome,
   type GithubAppTenantRow,
+  type UpsertPullRequestInput,
 } from "../dashboard/apps-store";
 import {
   createTargetsStore,
@@ -266,20 +267,6 @@ async function bestEffortBookkeeping(event: string, msg: string, work: () => Pro
     const detail = err instanceof Error ? err.message : String(err);
     webhookWarn(event, detail, msg);
   }
-}
-
-function recordInstallation(
-  appsStore: ReturnType<typeof createReviewBotsStore>,
-  appId: string,
-  installationId: number,
-  accountLogin: string | null,
-  authoritative: boolean,
-): Promise<void> {
-  return bestEffortBookkeeping(
-    "installation_upsert_failed",
-    "installation upsert failed — webhook response and enqueue unaffected",
-    () => appsStore.upsertInstallation({ appId, installationId, accountLogin, authoritative }),
-  );
 }
 
 async function readBodyWithinLimit(request: Request, limit: number): Promise<string | null> {
@@ -731,35 +718,33 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       );
     }
   }
-  // The bookkeeping writes are independent and best-effort: ONE concurrent
-  // group instead of four sequential round trips. Each keeps its own warn
-  // event, so a fault is neither silent nor able to change the response.
-  const bookkeeping: Promise<void>[] = [
-    bestEffortBookkeeping(
-      "delivery_record_failed",
-      "webhook delivery record failed — webhook response unaffected",
-      () =>
-        appsStore.recordDelivery({
-          appId: row.id,
-          eventName,
-          outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
-          statusCode: settled.kind === "reject" ? settled.status : null,
-          repositoryFullName: webhookRepositoryFullName(classified),
-          reason:
-            settled.kind === "reject"
-              ? settled.reason
-              : refusal === null
-                ? null
-                : deliveryRefusalReason(refusal),
-        }),
-    ),
-  ];
+  const deliveryRecord = {
+    appId: row.id,
+    eventName,
+    outcome: deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, refusal !== null),
+    statusCode: settled.kind === "reject" ? settled.status : null,
+    repositoryFullName: webhookRepositoryFullName(classified),
+    reason:
+      settled.kind === "reject" ? settled.reason : refusal === null ? null : deliveryRefusalReason(refusal),
+  };
 
   if (settled.kind === "reject") {
-    await Promise.all(bookkeeping);
+    await bestEffortBookkeeping(
+      "delivery_record_failed",
+      "webhook delivery record failed — webhook response unaffected",
+      () => appsStore.recordDelivery(deliveryRecord),
+    );
     return c.text(settled.reason, settled.status);
   }
 
+  // The bookkeeping writes are ONE grouped database operation (QC wave: a
+  // store-owned batch). The group is a transaction, so a fault leaves every
+  // part unwritten — each pending write reports under its own warn event and
+  // none of it can change the response.
+  const bookkeepingEvents = [
+    { event: "delivery_record_failed", msg: "webhook delivery record failed — webhook response unaffected" },
+  ];
+  let pullRequest: UpsertPullRequestInput | null = null;
   if (eventName === "pull_request" && target !== null) {
     const record = pullRequestRecord(classified);
     if (record === null) {
@@ -769,49 +754,46 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
         "pull_request not recorded — payload carried no owner/repo/number/state",
       );
     } else {
-      bookkeeping.push(
-        bestEffortBookkeeping(
-          "pull_request_record_failed",
-          "pull_request record failed — webhook response unaffected",
-          () => appsStore.upsertPullRequest({ appId: row.id, targetId: target.id, ...record }),
-        ),
-      );
+      pullRequest = { appId: row.id, targetId: target.id, ...record };
+      bookkeepingEvents.push({
+        event: "pull_request_record_failed",
+        msg: "pull_request record failed — webhook response unaffected",
+      });
     }
   }
-
-  bookkeeping.push(
-    bestEffortBookkeeping(
-      "last_webhook_touch_failed",
-      "last_webhook_at touch failed — webhook response unaffected",
-      () => appsStore.touchLastWebhook(row.id),
-    ),
-  );
-
-  if (settled.kind === "job") {
-    bookkeeping.push(
-      recordInstallation(
-        appsStore,
-        row.id,
-        settled.payload.installation_id,
-        settled.installationAccount,
-        settled.accountAuthoritative,
-      ),
-    );
+  bookkeepingEvents.push({
+    event: "last_webhook_touch_failed",
+    msg: "last_webhook_at touch failed — webhook response unaffected",
+  });
+  const installation =
+    settled.kind === "job"
+      ? {
+          appId: row.id,
+          installationId: settled.payload.installation_id,
+          accountLogin: settled.installationAccount,
+          authoritative: settled.accountAuthoritative,
+        }
+      : settled.kind === "installation"
+        ? {
+            appId: row.id,
+            installationId: settled.installationId,
+            accountLogin: settled.accountLogin,
+            authoritative: settled.accountAuthoritative,
+          }
+        : null;
+  if (installation !== null) {
+    bookkeepingEvents.push({
+      event: "installation_upsert_failed",
+      msg: "installation upsert failed — webhook response and enqueue unaffected",
+    });
   }
 
-  if (settled.kind === "installation") {
-    bookkeeping.push(
-      recordInstallation(
-        appsStore,
-        row.id,
-        settled.installationId,
-        settled.accountLogin,
-        settled.accountAuthoritative,
-      ),
-    );
+  try {
+    await appsStore.recordWebhookBookkeeping({ delivery: deliveryRecord, pullRequest, installation });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    for (const entry of bookkeepingEvents) webhookWarn(entry.event, detail, entry.msg);
   }
-
-  await Promise.all(bookkeeping);
 
   if (settled.kind === "ignore") {
     return c.text("ignored", 200);

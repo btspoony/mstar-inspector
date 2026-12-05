@@ -245,7 +245,8 @@ export type RuntimeConfig = {
   maintenance: MaintenanceConfig | null;
   admissionDrops24h: AdmissionDropCounts | null;
   queue: QueueBacklog | null;
-  githubRateLimited24h: number;
+  /** `null` = the count could not be read — never a measured zero. */
+  githubRateLimited24h: number | null;
   officialWorkspaceId: string | null;
 };
 function parseReconcile(row: Json): ReconcileConfig | null {
@@ -461,9 +462,9 @@ function parseReviewsRunning(row: Json): ReviewsRunningConfig | null {
     appsHref: typeof block.appsHref === "string" ? block.appsHref : null,
   };
 }
-function parseGithubRateLimited(row: Json): number {
+function parseGithubRateLimited(row: Json): number | null {
   const value = row.githubRateLimited24h;
-  return typeof value === "number" ? value : 0;
+  return typeof value === "number" ? value : null;
 }
 export async function readRuntime(): Promise<RuntimeConfig> {
   const body = map(await fetchJson(`${BASE}/runtime`), "runtime response");

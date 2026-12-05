@@ -1840,7 +1840,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                       {t(locale, "admin.runtime.githubRateLimitedLabel")}
                     </dt>
                     <dd className="text-lg font-medium" data-queue="rate-limited">
-                      {data.githubRateLimited24h}
+                      {data.githubRateLimited24h === null
+                        ? t(locale, "admin.runtime.queueUnreadable")
+                        : data.githubRateLimited24h}
                     </dd>
                   </div>
                 </dl>

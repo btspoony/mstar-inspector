@@ -84,7 +84,39 @@ describe("pruneExpiredInflight", () => {
     expect(inflightKeys(db)).toEqual([]);
   });
 
-  test("seeks expired leases through review_inflight_expiry instead of scanning", async () => {
+  test("bounds candidate inspection and rotates past a protected prefix", async () => {
+    const db = createMigratedTestD1();
+    // Ten expired leases that must survive (unrevoked launch lock), then two
+    // deletable ones behind them.
+    for (let pr = 1; pr <= 10; pr += 1) {
+      seedInflight(db, pr, `locked-${pr}`, NOW - 10_000 + pr);
+      seedLaunch(db, `locked-${pr}`, "persisted", null);
+    }
+    seedInflight(db, 11, "gone-11", NOW - 9_000);
+    seedInflight(db, 12, "gone-12", NOW - 8_999);
+
+    expect(await pruneExpiredInflight(db, NOW, 2)).toBe(0);
+    // The rotation cursor sits on the second inspected candidate, so the next
+    // sweep starts past it instead of re-reading the same protected prefix.
+    expect(
+      db.raw.query("SELECT pr_number FROM inflight_prune_cursor").get(),
+    ).toEqual({ pr_number: 2 });
+
+    let deleted = 0;
+    let sweeps = 0;
+    while (deleted < 2 && sweeps < 10) {
+      deleted += await pruneExpiredInflight(db, NOW, 2);
+      sweeps += 1;
+    }
+    // Ten protected rows at two inspected per sweep: the deletable pair is
+    // reached five sweeps after the first pass (five protected pages, then the
+    // pair) — inspection stays bounded, the backlog still drains.
+    expect(deleted).toBe(2);
+    expect(sweeps).toBe(5);
+    expect(inflightKeys(db)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+
+  test("seeks expired leases through the prune index in its full order", async () => {
     const db = createMigratedTestD1();
     const captured: string[] = [];
     const capturing: TestD1 = {
@@ -95,15 +127,17 @@ describe("pruneExpiredInflight", () => {
       },
     };
     await pruneExpiredInflight(capturing, NOW, 10);
-    const sql = captured.find((query) => query.includes("DELETE FROM review_inflight"));
+    const sql = captured.find((query) => query.includes("WITH after AS"));
     expect(sql).toBeDefined();
-    const params = Array.from({ length: (sql!.match(/\?/g) ?? []).length }, () => 0);
+    const count = Math.max(...(sql!.match(/\?\d+/g) ?? []).map((token) => Number(token.slice(1))));
+    const params = Array.from({ length: count }, () => 0);
     const detail = (
       db.raw.query(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>
     )
       .map((row) => row.detail)
       .join("\n");
-    expect(detail).toContain("review_inflight_expiry");
+    expect(detail).toContain("idx_review_inflight_prune");
     expect(detail).not.toMatch(/^SCAN review_inflight$/m);
+    expect(detail).not.toContain("USE TEMP B-TREE FOR ORDER BY");
   });
 });

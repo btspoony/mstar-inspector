@@ -117,28 +117,84 @@ WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND attem
 `;
 
 /**
- * Expired leases that hold NOTHING: the row's lease passed, its attempt has no
- * unobserved paid launch (`PAID_STATE_UNKNOWN`), and no unrevoked launch lock
- * remains. Those two facts are the container's stop proof, so a row carrying
- * either one stays — deleting it would delete the evidence a successor's
- * stop-proof refusal is answered from.
- *
- * Ordered by the lease then the key so a backlog drains one capped slice per
- * sweep without starving older rows (`review_inflight_expiry` serves the seek).
- * Binds: `now` (ISO), `limit`.
+ * Where the previous purge stopped: the last (expires_at, key) it inspected.
+ * A passing sweep deletes nothing, so the rotation — not deletion — is what
+ * makes progress past a protected prefix.
  */
-const PRUNE_SQL = `
-DELETE FROM review_inflight
-WHERE rowid IN (
-  SELECT r.rowid FROM review_inflight r
-   WHERE r.expires_at <= ?1
-     AND NOT ${pendingUnknownPredicate("r")}
-     AND NOT EXISTS (SELECT 1 FROM review_launches l
-                      WHERE l.attempt_id = r.attempt_id AND l.revoked_ms IS NULL)
-   ORDER BY r.expires_at, r.installation_id, r.owner, r.repo, r.pr_number
-   LIMIT ?2
-)
+const PRUNE_CURSOR_SQL = `
+  SELECT expires_at, installation_id, owner, repo, pr_number
+    FROM inflight_prune_cursor
+   WHERE id = 1
 `;
+
+/**
+ * The next bounded slice of expired candidates: everything after the cursor,
+ * then the wrap-around prefix, capped at the configured limit. Both ORDER BY
+ * terms are served by `idx_review_inflight_prune`, so the seek starts where the
+ * last sweep stopped instead of rescanning the protected prefix.
+ *
+ * The slice is chosen WITHOUT the stop-proof guards: a slice bounded by the
+ * deletable set could never pass a prefix larger than the cap. The guards run
+ * in {@link PRUNE_DELETE_SQL} instead, where they still decide every deletion.
+ * Binds: `now`, cursor (5 values), limit.
+ */
+const PRUNE_CANDIDATES_SQL = `
+  WITH after AS (
+    SELECT rowid, expires_at, installation_id, owner, repo, pr_number
+      FROM review_inflight
+     WHERE expires_at <= ?1
+       AND (expires_at, installation_id, owner, repo, pr_number) > (?2, ?3, ?4, ?5, ?6)
+     ORDER BY expires_at, installation_id, owner, repo, pr_number
+     LIMIT ?7
+  ), head AS (
+    SELECT rowid, expires_at, installation_id, owner, repo, pr_number
+      FROM review_inflight
+     WHERE expires_at <= ?1
+       AND (expires_at, installation_id, owner, repo, pr_number) <= (?2, ?3, ?4, ?5, ?6)
+     ORDER BY expires_at, installation_id, owner, repo, pr_number
+     LIMIT ?7 - (SELECT COUNT(*) FROM after)
+  )
+  SELECT rowid, expires_at, installation_id, owner, repo, pr_number FROM after
+  UNION ALL
+  SELECT rowid, expires_at, installation_id, owner, repo, pr_number FROM head
+`;
+
+/**
+ * Delete the inspected candidates that hold NOTHING: the row's lease passed,
+ * its attempt has no unobserved paid launch (`PAID_STATE_UNKNOWN`), and no
+ * unrevoked launch lock remains. Those two facts are the container's stop proof,
+ * so a row carrying either one stays — deleting it would delete the evidence a
+ * successor's stop-proof refusal is answered from. The guards are re-evaluated
+ * HERE, after selection, so a row that became protected in between survives.
+ */
+const PRUNE_DELETE_SQL = `
+DELETE FROM review_inflight
+ WHERE rowid IN (SELECT value FROM json_each(?1))
+   AND NOT ${pendingUnknownPredicate("review_inflight")}
+   AND NOT EXISTS (SELECT 1 FROM review_launches l
+                    WHERE l.attempt_id = review_inflight.attempt_id AND l.revoked_ms IS NULL)
+`;
+
+const PRUNE_CURSOR_UPSERT_SQL = `
+INSERT INTO inflight_prune_cursor (id, expires_at, installation_id, owner, repo, pr_number)
+VALUES (1, ?1, ?2, ?3, ?4, ?5)
+ON CONFLICT (id) DO UPDATE SET
+  expires_at = excluded.expires_at,
+  installation_id = excluded.installation_id,
+  owner = excluded.owner,
+  repo = excluded.repo,
+  pr_number = excluded.pr_number
+`;
+
+type PruneCursor = {
+  expires_at: string;
+  installation_id: number;
+  owner: string;
+  repo: string;
+  pr_number: number;
+};
+
+type PruneCandidate = PruneCursor & { rowid: number };
 
 function isoInstant(ms: number): string {
   return new Date(ms).toISOString();
@@ -326,12 +382,38 @@ export async function releaseInflight(
 }
 
 /**
- * Delete at most `limit` expired leases nothing holds any more (see
- * `PRUNE_SQL`). The settlement path only SHORTENS `expires_at`, so this is what
- * keeps `review_inflight` from growing with rows no cap will ever release
- * again. Returns the driver's real `meta.changes`.
+ * Inspect at most `limit` expired leases and delete those nothing holds any
+ * more (see {@link PRUNE_CANDIDATES_SQL} / {@link PRUNE_DELETE_SQL}). The
+ * settlement path only SHORTENS `expires_at`, so this is what keeps
+ * `review_inflight` from growing with rows no cap will ever release again.
+ *
+ * The slice rotates on its own cursor, so a protected prefix costs one
+ * inspection pass per rotation rather than one per sweep. Returns the driver's
+ * real `meta.changes` for the delete.
  */
 export async function pruneExpiredInflight(db: D1Like, nowMs: number, limit: number): Promise<number> {
-  const deleted = await db.prepare(PRUNE_SQL).bind(isoInstant(nowMs), limit).run();
-  return deleted.meta.changes;
+  if (limit <= 0) return 0;
+  const cursor = await db.prepare(PRUNE_CURSOR_SQL).first<PruneCursor>();
+  const candidates = await db
+    .prepare(PRUNE_CANDIDATES_SQL)
+    .bind(
+      isoInstant(nowMs),
+      cursor?.expires_at ?? "",
+      cursor?.installation_id ?? -1,
+      cursor?.owner ?? "",
+      cursor?.repo ?? "",
+      cursor?.pr_number ?? -1,
+      limit,
+    )
+    .all<PruneCandidate>();
+  const rows = candidates.results;
+  if (rows.length === 0) return 0;
+  const last = rows[rows.length - 1]!;
+  const [deleted] = await db.batch([
+    db.prepare(PRUNE_DELETE_SQL).bind(JSON.stringify(rows.map((row) => row.rowid))),
+    db
+      .prepare(PRUNE_CURSOR_UPSERT_SQL)
+      .bind(last.expires_at, last.installation_id, last.owner, last.repo, last.pr_number),
+  ]);
+  return deleted!.meta.changes;
 }

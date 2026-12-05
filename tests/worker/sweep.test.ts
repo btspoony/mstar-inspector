@@ -382,7 +382,7 @@ describe("runSweep", () => {
   });
   test("retention_swept log carries the deleted count", async () => {
     const db: D1Like = {
-      prepare(): D1StatementLike {
+      prepare(query: string): D1StatementLike {
         const stmt: D1StatementLike = {
           bind(): D1StatementLike {
             return stmt;
@@ -391,7 +391,11 @@ describe("runSweep", () => {
             return null;
           },
           async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
-            return { results: [] as T[] };
+            return {
+              results: (query.includes("WITH after AS")
+                ? [{ rowid: 1, expires_at: "", installation_id: 0, owner: "", repo: "", pr_number: 0 }]
+                : []) as T[],
+            };
           },
           async run<T = Record<string, unknown>>(): Promise<{
             results: T[];
@@ -402,8 +406,8 @@ describe("runSweep", () => {
         };
         return stmt;
       },
-      async batch(): Promise<[]> {
-        return [];
+      async batch() {
+        return [{ results: [], meta: { changes: 3, last_row_id: 0 } }];
       },
     };
     const { log, calls } = captureLog();

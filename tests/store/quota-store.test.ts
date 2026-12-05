@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   quotaMonth,
+  planMonthlyRp,
   resolveWorkspaceMonthlyQuota,
   resolveWorkspaceQuotaProfile,
   quotaSpent,
@@ -404,5 +405,14 @@ describe("the price and ceiling reads answer from ONE statement", () => {
     ).toBe(20000);
     expect(log).toHaveLength(1);
     db.raw.close();
+  });
+
+  test("planMonthlyRp: an inherited property name is a missing ceiling, never unlimited", () => {
+    expect(planMonthlyRp("quota-v1", { free: 1000, pro: null }, "pro")).toBeNull();
+    for (const planId of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(() => planMonthlyRp("quota-v1", { free: 1000 }, planId)).toThrow(
+        "has no ceiling for plan",
+      );
+    }
   });
 });

@@ -1,6 +1,6 @@
 import { RECONCILE_LIMITS } from "../contracts/reconcile-settings";
 import { Hono } from "hono";
-import { invalidateInstallationReposCacheFor, isPlatformOperator, workspaceBoot } from "../dashboard/index";
+import { invalidateInstallationReposCacheFor, isPlatformOperator } from "../dashboard/index";
 import {
   listBotScopes,
   readBotOwnerWorkspace,
@@ -91,7 +91,15 @@ import {
 } from "../store/failure-store";
 import type { DashboardD1 } from "../dashboard/users";
 import type { Env } from "../worker/env";
-import { isFlagEnabled, isServerFlagKey, listFlags } from "./flags";
+import { flagEnabledStatement, isServerFlagKey, listFlags, parseFlagEnabledRow } from "./flags";
+import {
+  parseSoleWorkspaceAccessRows,
+  soleWorkspaceAccessStatement,
+  workspaceMembershipOptionsStatement,
+  type WorkspaceAccess,
+  type WorkspaceAccessRow,
+  type WorkspaceMembershipOption,
+} from "../dashboard/workspace-store";
 import {
   DURATION_REPORT_CAP_MAX_MS,
   DURATION_REPORT_CAP_MIN_MS,
@@ -222,39 +230,51 @@ const PAUSED_APPS_SQL = `
     FROM github_apps
    WHERE deleted_at IS NULL AND review_enabled = 0`;
 
-async function readAppsHref(env: Env, login: string): Promise<string | null> {
-  try {
-    const boot = await workspaceBoot(env, login);
-    const managed = boot.memberships.find((row) => row.role === "owner" || row.role === "admin");
-    const ref = managed?.id ?? boot.workspaceRef ?? boot.memberships[0]?.id;
-    return ref === undefined ? null : `/dashboard/${ref}/apps`;
-  } catch {
-    return null;
-  }
+/**
+ * The Apps link from the membership rows already read in the snapshot batch:
+ * the operator's managed workspace, else the resolved workspace, else the first
+ * membership. Empty memberships answer no link — an operator who belongs to no
+ * workspace has no Apps page to open.
+ */
+function appsHrefOf(
+  access: WorkspaceAccess | null,
+  memberships: readonly WorkspaceMembershipOption[],
+): string | null {
+  if (memberships.length === 0) return null;
+  const managed = memberships.find((row) => row.role === "owner" || row.role === "admin");
+  const ref = managed?.id ?? access?.id ?? memberships[0]!.id;
+  return `/dashboard/${ref}/apps`;
 }
 
-type RuntimeCounts = {
+type RuntimeSnapshot = {
   settings: RuntimeSettings | null;
   officialWorkspaceId: string | null;
   pausedApps: number | null;
   admissionDrops: AdmissionDropCounts | null;
-  githubRateLimited24h: number;
+  /** `null` = the count could not be read; never a measured zero. */
+  githubRateLimited24h: number | null;
+  platform: ReviewPlatformRead;
+  appsHref: string | null;
 };
 
 /**
- * The snapshot's D1 reads in ONE batch: every setting row once (with the
- * designation its own value resolves to), the paused-App count, and both
- * failure gauges. A failed batch leaves every setting unread — the derived
- * answer degrades honestly instead of throwing — so the card can still say
- * which read could not be asked.
+ * The snapshot's non-auth D1 reads in ONE batch: every setting row once (with
+ * the designation its own value resolves to), the paused-App count, both
+ * failure gauges, the uncached `review_global` flag, and the membership rows
+ * the Apps link is derived from. A failed batch leaves every reading unread —
+ * the derived answer degrades honestly instead of throwing — so the card can
+ * still say which read could not be asked.
  */
-async function readRuntimeCounts(db: DashboardD1): Promise<RuntimeCounts> {
+async function readRuntimeSnapshot(db: DashboardD1, login: string): Promise<RuntimeSnapshot> {
   try {
-    const [settings, pausedApps, drops, rateLimited] = await db.batch([
+    const [settings, pausedApps, drops, rateLimited, platformFlag, access, memberships] = await db.batch([
       runtimeSettingsStatement(db),
       db.prepare(PAUSED_APPS_SQL),
       admissionDropsStatement(db),
       githubRateLimitedStatement(db),
+      flagEnabledStatement(db, "review_global"),
+      soleWorkspaceAccessStatement(db, login),
+      workspaceMembershipOptionsStatement(db, login),
     ]);
     const snapshot = parseRuntimeSettingsRows(
       (settings?.results ?? []) as Array<{
@@ -273,6 +293,14 @@ async function readRuntimeCounts(db: DashboardD1): Promise<RuntimeCounts> {
       githubRateLimited24h: parseGithubRateLimited(
         rateLimited?.results[0] as { count: number } | undefined,
       ),
+      platform: {
+        enabled: parseFlagEnabledRow(platformFlag?.results[0] as { enabled: number } | undefined),
+        unreadable: false,
+      },
+      appsHref: appsHrefOf(
+        parseSoleWorkspaceAccessRows((access?.results ?? []) as WorkspaceAccessRow[]),
+        (memberships?.results ?? []) as WorkspaceMembershipOption[],
+      ),
     };
   } catch (error) {
     console.warn(
@@ -286,7 +314,9 @@ async function readRuntimeCounts(db: DashboardD1): Promise<RuntimeCounts> {
       officialWorkspaceId: null,
       pausedApps: null,
       admissionDrops: null,
-      githubRateLimited24h: 0,
+      githubRateLimited24h: null,
+      platform: { enabled: false, unreadable: true },
+      appsHref: null,
     };
   }
 }
@@ -296,12 +326,11 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const [counts, queue, appsHref] = await Promise.all([
-    readRuntimeCounts(db),
+  const [snapshot, queue] = await Promise.all([
+    readRuntimeSnapshot(db, login),
     readQueueBacklog(c.env.REVIEW_QUEUE),
-    readAppsHref(c.env, login),
   ]);
-  const settings = counts.settings;
+  const settings = snapshot.settings;
   const system = parseSystemConcurrency(settings);
   const proLimit = parseProAppLimit(settings);
   const budgets = parseCheckBudgets(settings);
@@ -314,15 +343,9 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const seats = parseReviewSeatSettings(settings);
   const lostReplySettle = parseLostReplySettle(settings);
   const maintenance = parseMaintenanceSettings(settings);
-  let platform: ReviewPlatformRead;
-  try {
-    platform = { enabled: await isFlagEnabled(db, "review_global"), unreadable: false };
-  } catch {
-    platform = { enabled: false, unreadable: true };
-  }
   const reviews = resolveReviewRunState(
     parseReviewRouteWorkflowGate(settings),
-    platform,
+    snapshot.platform,
     maintenance,
   );
   return c.json({
@@ -330,7 +353,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     min: CONCURRENCY_MIN,
     max: SYSTEM_CONCURRENCY_MAX,
     degraded: system.degraded,
-    officialWorkspaceId: counts.officialWorkspaceId,
+    officialWorkspaceId: snapshot.officialWorkspaceId,
     proAppLimit: {
       value: proLimit.value,
       min: PRO_APP_LIMIT_MIN,
@@ -395,15 +418,15 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       max: LOST_REPLY_SETTLE_MAX_MS,
       degraded: lostReplySettle.degraded,
     },
-    admissionDrops24h: counts.admissionDrops,
-    githubRateLimited24h: counts.githubRateLimited24h,
+    admissionDrops24h: snapshot.admissionDrops,
+    githubRateLimited24h: snapshot.githubRateLimited24h,
     queue,
     reviewsRunning: {
       answer: reviews.state,
       platform: reviews.platform,
       unreadableSource: reviews.unreadableSource ?? null,
-      pausedApps: counts.pausedApps,
-      appsHref,
+      pausedApps: snapshot.pausedApps,
+      appsHref: snapshot.appsHref,
     },
     maintenance,
   });

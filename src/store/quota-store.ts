@@ -270,9 +270,10 @@ export function planMonthlyRp(
   ceilings: Readonly<Record<string, number | null>>,
   planId: string,
 ): number | null {
-  const value = ceilings[planId];
-  if (value === undefined) throw missingCeilingError(profileId, planId);
-  return value;
+  // `Object.hasOwn`: a plan id naming an inherited property (`toString`,
+  // `constructor`) must fail closed like any other unpublished plan.
+  if (!Object.hasOwn(ceilings, planId)) throw missingCeilingError(profileId, planId);
+  return ceilings[planId] ?? null;
 }
 
 /**

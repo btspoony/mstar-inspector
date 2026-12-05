@@ -1239,10 +1239,24 @@ describe("Runtime screen", () => {
       json({
         ...RUNTIME,
         queue: { backlogCount: 12, backlogBytes: 4096, oldestMessageTimestamp: oldest },
+        githubRateLimited24h: 0,
       }),
     );
     expect(surface.text()).toContain("Queue backlog and GitHub rate limits");
     expect(queueCells(surface)).toEqual({ backlog: "12", oldest: "2 hours ago", "rate-limited": "0" });
+    await surface.close();
+  });
+
+  test("an unread rate-limit count reads as not readable, never as a measured zero", async () => {
+    const surface = await runtimeScreen(() =>
+      json({
+        ...RUNTIME,
+        queue: { backlogCount: 0, backlogBytes: 0, oldestMessageTimestamp: null },
+        githubRateLimited24h: null,
+      }),
+    );
+    expect(queueCells(surface)["rate-limited"]).toBe("Not readable");
+    expect(queueCells(surface)["rate-limited"]).not.toBe("0");
     await surface.close();
   });
 
@@ -1802,6 +1816,53 @@ describe("Workspaces screen", () => {
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Guild");
     expect(surface.text()).toContain("1 / 1");
+    await surface.close();
+  });
+
+  test("a successful slug change refetches the filtered rows, so a row that no longer matches leaves", async () => {
+    const row = {
+      ...WORKSPACES[0]!,
+      id: "ws_old",
+      name: "Northwind",
+      slug: "old-co",
+    };
+    let slug = "old-co";
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "PATCH") {
+        slug = "fresh-co";
+        return json({ workspaceId: "ws_old", slug });
+      }
+      return json({
+        workspaces: serverFiltered([{ ...row, slug }, WORKSPACES[1]!], request, (item) => [
+          item.name,
+          item.id,
+          item.slug,
+        ]),
+      });
+    });
+
+    await surface.type('input[type="search"]', "old-co");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(surface.text()).toContain("1 / 1");
+
+    const action = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Edit slug",
+    );
+    await surface.click(action ?? null);
+    await surface.type('[data-slot="dialog-content"] input', "fresh-co");
+    await act(async () => {
+      surface.win.document
+        .querySelector('[data-slot="dialog-content"] form')
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+
+    // The server-owned search result is refetched under the active query: the
+    // renamed row cannot match it, and the total no longer counts it.
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
+    expect(surface.text()).not.toContain("Northwind");
+    expect(surface.text()).toContain("0 / 0");
+    expect(surface.sent.at(-1)?.url).toContain("q=old-co");
     await surface.close();
   });
 
