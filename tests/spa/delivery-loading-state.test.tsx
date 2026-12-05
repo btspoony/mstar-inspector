@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import { AppDeliveryTab, withDeliveryFacets } from "../../src/spa/pages/AppDeliveryTab";
 import { installDom } from "./dom";
+import { press } from "./pull-request-fixtures";
 
 const EMPTY_PAGE = { deliveries: [], total: 0, repos: [], types: [] };
 
@@ -177,6 +178,7 @@ describe("delivery refresh bypasses freshness", () => {
 describe("delivery facets are read once and reused", () => {
   const FACETED = { deliveries: [], total: 40, repos: ["acme/web"], types: ["pull_request"] };
   const ROWS_ONLY = { deliveries: [], total: 40, repos: [], types: [] };
+  const EMPTY_VOCAB = { deliveries: [], total: 0, repos: [], types: [] };
   const json = (body: unknown) =>
     new Response(JSON.stringify(body), {
       status: 200,
@@ -218,9 +220,25 @@ describe("delivery facets are read once and reused", () => {
       });
       await settle();
     };
+    const repoOptions = async (): Promise<string[]> => {
+      await press(
+        win,
+        container.querySelector(
+          `[aria-label="${t("en", "appDetail.delivery.filterRepo")}"]`,
+        ) as unknown as Element,
+      );
+      return [...win.document.querySelectorAll('[role="option"]')].map(
+        (option) => option.textContent ?? "",
+      );
+    };
+    const closeRepoOptions = async () => {
+      await press(win, win.document.body as unknown as Element);
+    };
     return {
       urls,
       click,
+      repoOptions,
+      closeRepoOptions,
       unmount: async () => {
         await act(async () => root.unmount());
         globalThis.fetch = realFetch;
@@ -229,7 +247,7 @@ describe("delivery facets are read once and reused", () => {
     };
   }
 
-  test("paging and refresh ask for rows only; the first read carries the facets", async () => {
+  test("paging asks for rows only; the initial read carries the facets", async () => {
     let call = 0;
     const tab = await mountPages(() => json(call++ === 0 ? FACETED : ROWS_ONLY));
     try {
@@ -237,8 +255,46 @@ describe("delivery facets are read once and reused", () => {
       await tab.click(t("en", "appDetail.delivery.pageNext"));
       expect(tab.urls[1]).toContain("include_facets=0");
       expect(tab.urls[1]).toContain("offset=20");
+    } finally {
+      await tab.unmount();
+    }
+  });
+
+  test("an explicit refresh re-reads facets and offers a newly appeared repository", async () => {
+    let call = 0;
+    const tab = await mountPages(() =>
+      json(call++ === 0 ? FACETED : { ...FACETED, repos: ["acme/web", "new/repo"] }),
+    );
+    try {
+      expect(await tab.repoOptions()).toContain("acme/web");
+      await tab.closeRepoOptions();
+
       await tab.click(t("en", "appDetail.delivery.refreshAria"));
-      expect(tab.urls[2]).toContain("include_facets=0");
+      expect(tab.urls[1]).not.toContain("include_facets=0");
+
+      const options = await tab.repoOptions();
+      expect(options).toContain("acme/web");
+      expect(options).toContain("new/repo");
+      await tab.closeRepoOptions();
+    } finally {
+      await tab.unmount();
+    }
+  });
+
+  test("an explicit refresh with an empty vocabulary replaces the cached options", async () => {
+    let call = 0;
+    const tab = await mountPages(() => json(call++ === 0 ? FACETED : EMPTY_VOCAB));
+    try {
+      expect(await tab.repoOptions()).toContain("acme/web");
+      await tab.closeRepoOptions();
+
+      await tab.click(t("en", "appDetail.delivery.refreshAria"));
+      expect(tab.urls[1]).not.toContain("include_facets=0");
+
+      const options = await tab.repoOptions();
+      expect(options).not.toContain("acme/web");
+      expect(options).toContain(t("en", "appDetail.delivery.filterAll"));
+      await tab.closeRepoOptions();
     } finally {
       await tab.unmount();
     }

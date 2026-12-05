@@ -1037,11 +1037,19 @@ export function AddRepositoryDialog({
           ),
         );
         if (requestRef.current !== request) return;
-        setRepositories(
-          parsed === null
-            ? { state: "error" }
-            : { state: "ok", repositories: parsed.repositories, degraded: parsed.degraded },
-        );
+        if (parsed === null) {
+          setRepositories({ state: "error" });
+          return;
+        }
+        // An access refresh can revoke a granted repository without warning;
+        // the selection follows the returned list so the shown count and the
+        // submit payload can never name different repositories.
+        const available = new Set(parsed.repositories.map((repository) => repository.repo_id));
+        setSelected((current) => {
+          if ([...current].every((repoId) => available.has(repoId))) return current;
+          return new Set([...current].filter((repoId) => available.has(repoId)));
+        });
+        setRepositories({ state: "ok", repositories: parsed.repositories, degraded: parsed.degraded });
       } catch {
         if (requestRef.current === request) setRepositories({ state: "error" });
       }

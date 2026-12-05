@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type ReconcileValues } from "../../contracts/reconcile-settings";
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
@@ -1201,12 +1201,13 @@ export function useLoaded<T>(read: () => Promise<T>) {
       live = false;
     };
   }, [read, attempt]);
-  return {
-    state,
-    reload: () => setAttempt((count) => count + 1),
-    update: (change: (data: T) => T) =>
+  const reload = useCallback(() => setAttempt((count) => count + 1), []);
+  const update = useCallback(
+    (change: (data: T) => T) =>
       setState((previous) =>
         previous.status === "ready" ? { status: "ready", data: change(previous.data) } : previous,
       ),
-  };
+    [],
+  );
+  return { state, reload, update };
 }

@@ -85,10 +85,12 @@ export function AppDeliveryTab({
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const forceNextRead = useRef(false);
+  const refreshFacets = useRef(false);
   const latestPage = useRef<DeliveryStatusPage | null>(page);
   latestPage.current = page;
   // Tab-owned facet vocabulary: read once from the first payload that
-  // carried it, then reused while later pages ask for rows only.
+  // carried it, then reused while later pages ask for rows only. An explicit
+  // refresh reads it again so new repositories/types become selectable.
   const facets = useRef<DeliveryFacets | null>(
     page === null ? null : { repos: page.repos, types: page.types },
   );
@@ -97,15 +99,20 @@ export function AppDeliveryTab({
     let cancelled = false;
     const force = forceNextRead.current;
     forceNextRead.current = false;
-    const includeFacets = facets.current === null;
+    const freshFacets = refreshFacets.current;
+    refreshFacets.current = false;
+    const includeFacets = freshFacets || facets.current === null;
     const cached = cachedApiJson<unknown>(
       appDeliveriesUrl(apiBase(), appId, filters, offset, includeFacets),
       { force },
     );
     const settle = (parsed: DeliveryStatusPage): DeliveryStatusPage => {
-      const merged = withDeliveryFacets(parsed, facets.current);
-      if (includeFacets) facets.current = { repos: merged.repos, types: merged.types };
-      return merged;
+      if (includeFacets) {
+        // A facet read replaces the vocabulary verbatim, empty lists included.
+        facets.current = { repos: parsed.repos, types: parsed.types };
+        return parsed;
+      }
+      return withDeliveryFacets(parsed, facets.current);
     };
     const parsedSnapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
     const snapshot = parsedSnapshot === null ? null : settle(parsedSnapshot);
@@ -154,6 +161,7 @@ export function AppDeliveryTab({
 
   function reload(): void {
     forceNextRead.current = true;
+    refreshFacets.current = true;
     setReloadNonce((nonce) => nonce + 1);
   }
 

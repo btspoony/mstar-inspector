@@ -9,7 +9,8 @@ import { RuntimePage } from "../../src/spa/admin/RuntimePage";
 import { SupportGrantsPage } from "../../src/spa/admin/SupportGrantsPage";
 import { UsagePage } from "../../src/spa/admin/UsagePage";
 import { UsersPage } from "../../src/spa/admin/UsersPage";
-import { WorkspacesPage } from "../../src/spa/admin/WorkspacesPage";
+import { WorkspacesPage, WorkspacesTable } from "../../src/spa/admin/WorkspacesPage";
+import type { WorkspaceRow } from "../../src/spa/admin/api";
 import { installDom } from "./dom";
 
 const realFetch = globalThis.fetch;
@@ -1856,6 +1857,63 @@ describe("Workspaces screen", () => {
     expect(surface.container.querySelector('[role="alert"]')).toBeNull();
     expect(rowContaining(surface, "Acme")?.textContent).toContain("acme");
     await surface.close();
+  });
+
+  test("an urgent keystroke re-renders the page shell but not the memoized table", async () => {
+    let rowReads = 0;
+    const row = {
+      get id() {
+        rowReads += 1;
+        return "ws_1";
+      },
+      name: "Acme",
+      slug: "acme",
+      ownerLogin: "octocat",
+      memberCount: 3,
+      pendingInviteCount: 1,
+      planId: "free",
+      planName: "Free",
+      includedMembers: 5,
+      createdAt: "2026-10-02T09:00:00.000Z",
+    } as unknown as WorkspaceRow;
+    const rows = [row];
+    const noop = (): void => {};
+    const { win, cleanup } = installDom("http://localhost/_internal_admin");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const view = (tick: number, nextRows: WorkspaceRow[]) =>
+      createElement(
+        "div",
+        null,
+        createElement("span", { "data-tick": String(tick) }, String(tick)),
+        createElement(WorkspacesTable, {
+          locale: "en" as const,
+          rows: nextRows,
+          total: nextRows.length,
+          query: "",
+          busy: false,
+          onPlanChange: noop,
+          onEditSlug: noop,
+        }),
+      );
+    try {
+      await act(async () => root.render(view(0, rows)));
+      const rendered = rowReads;
+      expect(rendered).toBeGreaterThan(0);
+
+      // The search field's own keystroke updates the page (tick), while the
+      // deferred query — and therefore every table prop — is unchanged.
+      await act(async () => root.render(view(1, rows)));
+      expect(rowReads).toBe(rendered);
+
+      // The deferred value committing yields new rows, so the table renders.
+      await act(async () => root.render(view(2, [...rows])));
+      expect(rowReads).toBeGreaterThan(rendered);
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
   });
 });
 

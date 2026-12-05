@@ -201,7 +201,11 @@ function buildTargetsApiPayload(scenario: FixtureScenario) {
 async function mountScenario(
   scenario: FixtureScenario,
   locale: Locale = "en",
-  options?: { onPostTargets?: () => Promise<Response> },
+  options?: {
+    onPostTargets?: () => Promise<Response>;
+    /** Per-read override; `undefined` keeps the fixture payload. */
+    onInstallationRepositories?: (call: number) => Response | undefined;
+  },
 ) {
   const boot: SpaBoot = {
     locale,
@@ -225,6 +229,7 @@ async function mountScenario(
   scope.PopStateEvent = (win as unknown as Record<string, unknown>).PopStateEvent ?? win.Event;
   const realFetch = globalThis.fetch;
   const requests: Array<{ url: string; method: string }> = [];
+  let repositoryReads = 0;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
@@ -236,6 +241,9 @@ async function mountScenario(
     if (url.endsWith("/api/apps")) return wireJson(buildAppsApiPayload(scenario));
     const repoMatch = /\/api\/apps\/(\d+)\/installation-repositories(\?.*)?$/.exec(url);
     if (repoMatch) {
+      repositoryReads += 1;
+      const override = options?.onInstallationRepositories?.(repositoryReads);
+      if (override !== undefined) return override;
       const appRepos = scenario.repositoriesByApp[repoMatch[1] ?? ""] ?? [];
       return wireJson({
         repositories: appRepos.map((repo) => ({
@@ -1048,6 +1056,53 @@ describe("add-repository dialog prototype acceptance contract", () => {
 
       expect(repoCalls()).toHaveLength(2);
       expect(repoCalls()[1]?.url).toContain("refresh=1");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a refresh drops selections whose repository access was revoked", async () => {
+    const scenario = FIXTURE.scenarios.multi;
+    const full = scenario.repositoriesByApp[String(scenario.expectedSelectedAppId)] ?? [];
+    const granted = full.slice(1);
+    const view = await mountScenario(scenario, "en", {
+      onInstallationRepositories: (call) => {
+        const repositories = call === 1 ? full : granted;
+        return wireJson({
+          repositories: repositories.map((repo) => ({
+            repo_id: repo.repo_id,
+            owner: repo.owner,
+            name: repo.name,
+            claimed: repo.claimed,
+          })),
+          degraded: false,
+        });
+      },
+    });
+    try {
+      await view.focusSearch();
+      await view.click(optionsOf(view.win)[0]);
+      expect(view.dialog()?.textContent ?? "").toContain(
+        t("en", "targets.addDialog.selectedCount", { count: 1 }),
+      );
+
+      const refresh = [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) =>
+          button.getAttribute("aria-label") === t("en", "targets.addDialog.refreshRepos"),
+      );
+      await view.click(refresh as unknown as DomElement);
+
+      // The revoked repository is no longer offered, so it leaves the count
+      // and the confirmation gate instead of being silently dropped on submit.
+      const text = view.dialog()?.textContent ?? "";
+      expect(text).not.toContain(t("en", "targets.addDialog.selectedCount", { count: 1 }));
+      expect(view.confirmButton()?.hasAttribute("disabled")).toBe(true);
+      await view.click(view.confirmButton());
+      expect(
+        view.requests.some(
+          (request) => request.method === "POST" && request.url.endsWith("/api/targets"),
+        ),
+      ).toBe(false);
     } finally {
       await view.unmount();
     }
