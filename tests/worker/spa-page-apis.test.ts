@@ -118,12 +118,87 @@ describe("versioned provider catalog", () => {
   });
 });
 
-test("concurrent settings reads log the first section's error even when a later key read rejects first", async () => {
+test("concurrent settings reads: one binding batch reports the first section's error, never a later key failure", async () => {
   const db = await seededWorld();
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
+  let deliveryStarted!: () => void;
+  const deliveryRead = new Promise<void>((resolve) => { deliveryStarted = resolve; });
+  let keyAttempted = false;
+  /** SQL text behind each wrapped statement, so a binding batch names what it carries. */
+  const sqlOf = new WeakMap<object, string>();
+  /** The SQL of every batch the BINDING answered, in call order. */
+  const bindingBatches: string[][] = [];
+  const failDelivery = async (): Promise<never> => {
+    deliveryStarted();
+    await held;
+    throw new TypeError("earlier delivery-summary failure");
+  };
+  const failKey = async (): Promise<never> => {
+    keyAttempted = true;
+    throw new SecretboxKeyError("later key failure");
+  };
+  function wrap(statement: D1StatementLike, sql: string): D1StatementLike {
+    const wrapped: D1StatementLike = new Proxy(statement, {
+      get(target, property) {
+        if (property === "bind") return (...args: unknown[]) => wrap(target.bind(...args), sql);
+        // The batched read executes statements through `run()`; the standalone
+        // shims stay so a regression to per-statement reads keeps the original
+        // adversarial timing (the later key read rejects first).
+        if (sql.includes("FROM webhook_deliveries")) {
+          if (property === "run") return failDelivery;
+          if (property === "all") return failDelivery;
+        }
+        if (sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id")) {
+          if (property === "run") return failKey;
+          if (property === "all") return failKey;
+        }
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    sqlOf.set(wrapped, sql);
+    return wrapped;
+  }
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const pending = get("/dashboard/default/api/review-bots/app-mallory/settings", "octocat", makeEnv({
+      prepare: (sql: string) => wrap(db.prepare(sql), sql),
+      batch: (statements: D1StatementLike[]) => {
+        bindingBatches.push(statements.map((statement) => sqlOf.get(statement) ?? ""));
+        return db.batch(statements);
+      },
+    }));
+    // A settled request before the delivery read proves the read never ran;
+    // racing keeps a regression failing fast instead of hanging.
+    await Promise.race([deliveryRead, pending]);
+    release();
+    const response = await pending;
+    expect(response.status).toBe(500);
+    // ONE batch through the BINDING carries both settings sections, so the
+    // later key statement never executes and cannot mask the first error.
+    const settingsBatches = bindingBatches.filter((sqls) =>
+      sqls.some((sql) => sql.includes("FROM webhook_deliveries")),
+    );
+    expect(settingsBatches).toHaveLength(1);
+    expect(settingsBatches[0]!.some((sql) => sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id"))).toBe(true);
+    expect(keyAttempted).toBe(false);
+    expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
+      event: "dashboard_settings", stage: "api_render", error_type: "TypeError", key_error: false,
+    }));
+  } finally {
+    release();
+    warnings.mockRestore();
+  }
+});
+
+test("standalone settings reads keep the first section's error when a later key read rejects first", async () => {
+  const db = await seededWorld();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let keyAttempted = false;
   let keyStarted!: () => void;
-  const laterStarted = new Promise<void>((resolve) => { keyStarted = resolve; });
+  const laterRead = new Promise<void>((resolve) => { keyStarted = resolve; });
   function wrap(statement: D1StatementLike, sql: string): D1StatementLike {
     return new Proxy(statement, {
       get(target, property) {
@@ -132,7 +207,7 @@ test("concurrent settings reads log the first section's error even when a later 
           return async () => { await held; throw new TypeError("earlier delivery-summary failure"); };
         }
         if (property === "all" && sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id")) {
-          return async () => { keyStarted(); throw new SecretboxKeyError("later key failure"); };
+          return async () => { keyAttempted = true; keyStarted(); throw new SecretboxKeyError("later key failure"); };
         }
         const value = Reflect.get(target, property);
         return typeof value === "function" ? value.bind(target) : value;
@@ -141,15 +216,22 @@ test("concurrent settings reads log the first section's error even when a later 
   }
   const warnings = spyOn(console, "warn").mockImplementation(() => {});
   try {
+    // NO `batch` on the binding: this is the ordered per-statement fallback.
     const pending = get("/dashboard/default/api/review-bots/app-mallory/settings", "octocat", makeEnv({
-      prepare: (sql: string) => wrap(db.prepare(sql), sql), batch: db.batch.bind(db),
+      prepare: (sql: string) => wrap(db.prepare(sql), sql),
     }));
-    await laterStarted;
+    // The later provider-key read rejects FIRST, while the delivery read is held.
+    await laterRead;
+    expect(keyAttempted).toBe(true);
     release();
     const response = await pending;
     expect(response.status).toBe(500);
+    // Declared order wins: the earlier delivery error is what surfaces.
     expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
       event: "dashboard_settings", stage: "api_render", error_type: "TypeError", key_error: false,
+    }));
+    expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).not.toContainEqual(expect.objectContaining({
+      key_error: true,
     }));
   } finally {
     release();

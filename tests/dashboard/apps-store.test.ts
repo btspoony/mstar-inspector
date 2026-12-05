@@ -3808,3 +3808,94 @@ describe("repo claims (migration 0131)", () => {
     expect(await store.listRepoClaimInstallations("app-repo", OWNER)).toEqual([INSTALL, INSTALL + 3]);
   });
 });
+
+describe("the Apps list visible set (Task 4)", () => {
+  const OTHER = "ws-other";
+
+  function mapApp(db: TestD1, appId: string, workspaceId: string): void {
+    db.raw
+      .prepare("INSERT INTO app_workspaces (app_id, workspace_id) VALUES (?, ?)")
+      .run(appId, workspaceId);
+  }
+
+  function installApp(db: TestD1, appId: string, workspaceId: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO app_installations (github_app_id, workspace_id, created_at)
+         VALUES (?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(appId, workspaceId);
+  }
+
+  test("an App mapped here and installed here is listed ONCE, owned and installed", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, "app-both", { githubAppId: 7001 });
+    // The install-only arm must not re-list an App the mapping arm already
+    // answered: `app_workspaces` is one row per App, so the arms overlap here.
+    mapApp(db, "app-both", WS);
+    installApp(db, "app-both", WS);
+
+    const rows = await createReviewBotsStore(db).listWorkspaceApps(WS);
+    expect(rows.filter((row) => row.id === "app-both")).toHaveLength(1);
+    expect(rows.find((row) => row.id === "app-both")).toMatchObject({
+      id: "app-both",
+      workspace_id: WS,
+      installed: 1,
+    });
+  });
+
+  test("an install-only App owned by another workspace is consumed, never duplicated", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER);
+    seedApp(db, "app-installed", { githubAppId: 7002 });
+    mapApp(db, "app-installed", OTHER);
+    installApp(db, "app-installed", WS);
+
+    const rows = await createReviewBotsStore(db).listWorkspaceApps(WS);
+    expect(rows.filter((row) => row.id === "app-installed")).toHaveLength(1);
+    // The old visible-set query answered NULL here: this workspace neither
+    // owns nor maps the App.
+    expect(rows.find((row) => row.id === "app-installed")).toMatchObject({
+      id: "app-installed",
+      workspace_id: null,
+      installed: 1,
+    });
+  });
+
+  test("an installed App with no workspace mapping at all stays visible", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, "app-orphan", { githubAppId: 7003 });
+    installApp(db, "app-orphan", WS);
+
+    const rows = await createReviewBotsStore(db).listWorkspaceApps(WS);
+    expect(rows.map((row) => row.id)).toContain("app-orphan");
+    expect(rows.find((row) => row.id === "app-orphan")).toMatchObject({
+      workspace_id: null,
+      installed: 1,
+    });
+  });
+
+  test("a mapped App that is not installed is listed as owned and not installed", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, "app-owned-only", { githubAppId: 7004 });
+    mapApp(db, "app-owned-only", WS);
+
+    const rows = await createReviewBotsStore(db).listWorkspaceApps(WS);
+    expect(rows.filter((row) => row.id === "app-owned-only")).toHaveLength(1);
+    expect(rows.find((row) => row.id === "app-owned-only")).toMatchObject({
+      workspace_id: WS,
+      installed: 0,
+    });
+  });
+
+  test("another tenant's mapping and installation stay out of this workspace's list", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER);
+    seedApp(db, "app-other", { githubAppId: 7005 });
+    mapApp(db, "app-other", OTHER);
+    installApp(db, "app-other", OTHER);
+
+    const rows = await createReviewBotsStore(db).listWorkspaceApps(WS);
+    expect(rows.map((row) => row.id)).not.toContain("app-other");
+  });
+});

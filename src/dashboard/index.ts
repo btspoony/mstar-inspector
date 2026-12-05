@@ -70,6 +70,7 @@ import {
   type ResolvedDefaultApp,
   type SharedAppCardRow,
   type SharedBotRow,
+  type WorkspaceAppRow,
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
@@ -863,10 +864,36 @@ async function readBatchedMaintenanceAndAuth(
         detail: error instanceof Error ? error.message : String(error),
       }),
     );
-    return {
-      mode: { enabled: false, reason: null, since: null, unreadable: true },
-      preloaded: { login, user: null, ref: null },
-    };
+    // A batch that cannot run is not an unreadable window: the same two reads
+    // are one statement each. Falling back keeps the gate honest (and fail
+    // closed) for bindings without working batch reads, instead of turning a
+    // broken batch into a closed platform.
+    try {
+      const mode = await getMaintenanceMode(db);
+      if (tenantRef !== null) {
+        const access = await getWorkspaceRequestAccess(db, login, tenantRef);
+        return {
+          mode,
+          preloaded: { login, user: access?.user ?? null, ref: tenantRef, access },
+        };
+      }
+      return {
+        mode,
+        preloaded: { login, user: await getUserByLogin(db, login), ref: null },
+      };
+    } catch (fallbackError) {
+      console.warn(
+        JSON.stringify({
+          event: "maintenance_read_failed",
+          stage: "fallback",
+          detail: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+        }),
+      );
+      return {
+        mode: { enabled: false, reason: null, since: null, unreadable: true },
+        preloaded: { login, user: null, ref: null },
+      };
+    }
   }
 }
 
@@ -2422,7 +2449,9 @@ function canManageApp(scope: WorkspaceScope): boolean {
 }
 
 function canWriteBotScope(
-  app: Pick<GithubAppRow, "workspace_id" | "scope">,
+  // `workspace_id` is NULL for an install-only App: this workspace neither
+  // owns nor maps it.
+  app: Pick<GithubAppRow, "scope"> & { workspace_id?: string | null },
   scope: WorkspaceScope,
 ): boolean {
   return app.workspace_id === scope.workspaceId;
@@ -2531,7 +2560,7 @@ type AvailableAppIdentity = { id: string; github_app_id: number; name: string; s
 
 function availableAppIdentities(
   scope: WorkspaceScope,
-  rows: readonly GithubAppRow[],
+  rows: readonly (Omit<GithubAppRow, "workspace_id"> & { workspace_id?: string | null })[],
   shared: readonly SharedAppCardRow[],
   facts: ReadonlyMap<string, AppInstallationSetupFacts>,
   resolved: ResolvedDefaultApp,
@@ -2670,7 +2699,7 @@ async function appListResponse(
   const defaults = parseWorkspaceDefaults(wsDefaultsRow);
   const storedDefaultAppId = wsDefaultsRow?.default_app_id ?? null;
 
-  const workspaceApps = wave1[2]!.results as Array<GithubAppTenantRow & { installed: number }>;
+  const workspaceApps = wave1[2]!.results as WorkspaceAppRow[];
   const installedIds = new Set(
     workspaceApps.filter((app) => app.installed === 1).map((app) => app.id),
   );

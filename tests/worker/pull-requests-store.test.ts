@@ -393,16 +393,19 @@ describe("listPullRequests", () => {
     const aggregates = statements.filter(
       (stmt) => stmt.sql.includes("FROM reviews") || stmt.sql.includes("FROM review_failures"),
     );
-    expect(aggregates.length).toBeGreaterThan(0);
-    for (const stmt of aggregates) {
-      expect(stmt.values.slice(-5)).toEqual([
-        TARGET_ID,
-        WORKSPACE,
-        TARGET_ID,
-        WORKSPACE,
-        PULL_REQUEST_LIST_LIMIT,
-      ]);
-    }
+    // ONE statement carries the aggregates, and its binds are positional: the
+    // window scope + newest-N cap, then the review subquery's target/workspace
+    // pair, then the failure subquery's pair. A swap here is a leaked tenant.
+    expect(aggregates).toHaveLength(1);
+    expect(aggregates[0]!.values).toEqual([
+      TARGET_ID,
+      WORKSPACE,
+      PULL_REQUEST_LIST_LIMIT,
+      TARGET_ID,
+      WORKSPACE,
+      TARGET_ID,
+      WORKSPACE,
+    ]);
   });
 
   test("the payload lists only the window, newest first", async () => {

@@ -77,6 +77,17 @@ export type AppClientCredentialsOutcome =
 export type GithubAppTenantRow = GithubAppRow & { workspace_id: string };
 
 /**
+ * One row of a workspace's visible-App set (`WORKSPACE_APPS_SQL`): the App's
+ * columns, the workspace that OWNS it, and whether this workspace installed
+ * it. An install-only App answers `workspace_id` NULL — this workspace neither
+ * owns nor maps it — so the type keeps the nullability the SQL can produce.
+ */
+export type WorkspaceAppRow = Omit<GithubAppTenantRow, "workspace_id"> & {
+  workspace_id: string | null;
+  installed: number;
+};
+
+/**
  * A bot-scoped read (SCOPED_BOT_SQL / VISIBLE_BOT_SQL): the BOT's own columns
  * and nothing else. D5/D34 — no App owns a bot: authorization reads
  * `workspace_id` and the bot's own `scope`, never a same-id App row. App
@@ -1137,6 +1148,29 @@ const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws O
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
 
 /**
+ * The Apps list's visible set for one workspace: an App mapped to it (owned)
+ * or installed in it (consumed). One row per App — the install-only arm is
+ * excluded whenever the App is ALSO mapped here — and the set starts from the
+ * tenant's own `app_workspaces` / `app_installations` rows, never from a
+ * whole-table `github_apps` scan. An install-only App answers `workspace_id`
+ * NULL: this workspace neither owns nor maps it.
+ */
+const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
+              EXISTS (SELECT 1 FROM app_installations ai
+                       WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
+         FROM app_workspaces w
+         JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
+        WHERE w.workspace_id = ?1
+       UNION ALL
+       SELECT g.*, NULL AS workspace_id, 1 AS installed
+         FROM app_installations ai
+         JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
+        WHERE ai.workspace_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM app_workspaces m
+                           WHERE m.app_id = ai.github_app_id AND m.workspace_id = ?1)
+        ORDER BY created_at DESC, id`;
+
+/**
  * The `installation` webhook's writes. `authoritative` is a created/confirmed
  * event. It deliberately does NOT clear `removed_at`: GitHub mints a new
  * installation id on reinstall, so a created event for an id the removal webhook
@@ -1794,46 +1828,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     listWorkspaceAppsStatement(workspaceId: string): AppsStoreStatement {
-      return db
-        .prepare(
-          `SELECT g.*, w.workspace_id,
-                  EXISTS (SELECT 1 FROM app_installations ai
-                           WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
-             FROM app_workspaces w
-             JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
-            WHERE w.workspace_id = ?1
-           UNION ALL
-           SELECT g.*, w.workspace_id, 1 AS installed
-             FROM app_installations ai
-             JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
-             JOIN app_workspaces w ON w.app_id = g.id
-            WHERE ai.workspace_id = ?1 AND w.workspace_id <> ?1
-            ORDER BY created_at DESC, id`,
-        )
-        .bind(workspaceId);
+      return db.prepare(WORKSPACE_APPS_SQL).bind(workspaceId);
     },
 
-    async listWorkspaceApps(
-      workspaceId: string,
-    ): Promise<Array<GithubAppTenantRow & { installed: number }>> {
+    async listWorkspaceApps(workspaceId: string): Promise<WorkspaceAppRow[]> {
       const res = await db
-        .prepare(
-          `SELECT g.*, w.workspace_id,
-                  EXISTS (SELECT 1 FROM app_installations ai
-                           WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
-             FROM app_workspaces w
-             JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
-            WHERE w.workspace_id = ?1
-           UNION ALL
-           SELECT g.*, w.workspace_id, 1 AS installed
-             FROM app_installations ai
-             JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
-             JOIN app_workspaces w ON w.app_id = g.id
-            WHERE ai.workspace_id = ?1 AND w.workspace_id <> ?1
-            ORDER BY created_at DESC, id`,
-        )
+        .prepare(WORKSPACE_APPS_SQL)
         .bind(workspaceId)
-        .all<GithubAppTenantRow & { installed: number }>();
+        .all<WorkspaceAppRow>();
       return res.results;
     },
 
@@ -4489,7 +4491,8 @@ export type PlatformApp = { id: string; githubAppId: number; slug: string | null
  */
 export type ResolvedDefaultApp = {
   plan: PlanLimits;
-  app: GithubAppRow | null;
+  /** The visible-App row the resolution picked; an install-only App carries `workspace_id` NULL. */
+  app: (Omit<GithubAppRow, "workspace_id"> & { workspace_id?: string | null }) | null;
   platform: { app: PlatformApp; visible: boolean } | null;
 };
 

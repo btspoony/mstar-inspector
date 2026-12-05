@@ -1,0 +1,13 @@
+-- 0137_perf_usage_events_index_cleanup.sql — drop the usage_events index that
+-- 0135's covering index supersedes.
+--
+-- `usage_events_workspace_occurred (workspace_id, occurred_at)` (0031) is a
+-- strict prefix of `idx_usage_events_ws_occurred_cover (workspace_id,
+-- occurred_at, bot_id, rp, source)` (0135), so it can only be redundant. The
+-- cleanup is its own migration because 0135 shipped as a preview migration in
+-- this same release train: a database that already applied it must still
+-- receive this statement.
+--
+-- Idempotent (`IF EXISTS`): a fresh chain creates the prefix in 0031 and drops
+-- it here; a database that already applied this migration replays as a no-op.
+DROP INDEX IF EXISTS usage_events_workspace_occurred;
