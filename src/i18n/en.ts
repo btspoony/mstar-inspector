@@ -545,9 +545,7 @@ export const en = {
     createdTitle: "My created Apps",
     createdDescription: "Apps this workspace owns and can configure.",
     createdEmpty: "No App created by this workspace yet.",
-    createdUpgradeTitle: "Upgrade to Pro",
-    createdUpgradeBody:
-      "Ask the platform operator to move this workspace to Pro or Unlimited. On Free, reviews run through the platform App.",
+    createdUpgradeNotice: "Upgrade to Pro to create your own Apps — contact the platform operator.",
     createFormHint: "Opens GitHub to register a new App under this workspace.",
     bots: {
       columnOwner: "Provided by",
@@ -681,6 +679,7 @@ export const en = {
         "This App is the platform App's source but it is disabled. Enable it before choosing it as the default.",
       invalid: "Choose an App to use by default.",
       label: "Default App for new repositories.",
+      save: "Set as default",
       saved: "Saved.",
     },
     appId: "App id {id}",

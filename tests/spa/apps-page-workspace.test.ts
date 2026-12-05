@@ -244,10 +244,10 @@ describe("AppsPage create eligibility — plan arm", () => {
     expect(entry.loaded).toBe(true);
     expect(entry.form).toBe(false);
     expect(entry.upgrade).toBe(true);
-    // The plan rule, and the one real way out of it.
-    expect(entry.text).toContain(t("en", "apps.createUnavailable.plan"));
-    expect(entry.text).toContain(t("en", "apps.createdUpgradeTitle"));
+    // The single-line Pro upgrade prompt, and the one real way out of it.
+    expect(entry.text).toContain(t("en", "apps.createdUpgradeNotice"));
     expect(entry.text).toContain("platform operator");
+    expect(entry.text).not.toContain(t("en", "apps.createdEmpty"));
     expect(entry.text).not.toContain(t("en", "apps.createUnavailable.role"));
     // A Free manager still installs: the plan gates creation, not installation.
     expect(entry.installAction).toBe(true);

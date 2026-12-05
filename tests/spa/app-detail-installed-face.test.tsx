@@ -277,9 +277,9 @@ describe("face selection — the served relation is the authority", () => {
     });
     expect(html).toContain(t("en", "appDetail.credentialsTitle"));
     expect(html).toContain(t("en", "appDetail.credentialsPrivateKey"));
-    // The share block marks the creator face; its control is one stable switch
-    // name in both states — "Stop sharing" is the revoke dialog's action only.
-    expect(html).toContain(t("en", "apps.shareAppSwitch"));
+    // The share block marks the creator face; since this fixture is shared,
+    // its toggle offers the stop-sharing action.
+    expect(html).toContain(t("en", "apps.shareAppStop"));
   });
 });
 

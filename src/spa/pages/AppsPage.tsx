@@ -204,13 +204,35 @@ export function DefaultAppSelector({
   if (first === undefined) return null;
   const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
   const label = t(locale, "apps.defaultApp.label");
-  // No choice to make: a select with one option preselects it, so choosing it
-  // never fires the write. State the rule instead of offering a dead control.
+  // No dropdown choice to make for a single App. When an owned active App is
+  // not yet persisted as the platform/default App, offer a 1-click save button
+  // so an operator on an already-shared deployment can persist default_app_id.
   if (options.length === 1) {
+    const needsExplicitSave =
+      current.owned !== false &&
+      current.status === "active" &&
+      (defaultApp === null || defaultApp.platform_app === null || defaultApp.bot_id !== current.bot_id);
     return (
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app-single">
         <span className="text-sm font-medium">{label}</span>
         <span className="text-sm">{appDisplayName(current)}</span>
+        {needsExplicitSave ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            data-slot="default-app-save"
+            disabled={write.saving}
+            onClick={() => write.onChoose(current.bot_id)}
+          >
+            {t(locale, "apps.defaultApp.save")}
+          </Button>
+        ) : null}
+        {write.failure !== null ? (
+          <p className="text-sm text-(--tone-warn-fg)">{write.failure}</p>
+        ) : write.saved ? (
+          <p className="text-sm text-muted-foreground">{t(locale, "apps.defaultApp.saved")}</p>
+        ) : null}
       </div>
     );
   }
@@ -541,11 +563,9 @@ export function AppsView({
     ) : createBlock === "plan" ? (
       <div
         data-slot="upgrade-notice"
-        className="flex flex-col gap-1 rounded-md border border-border p-3"
+        className="rounded-md border border-border px-4 py-5 text-center"
       >
-        <p className="text-sm font-semibold">{t(locale, "apps.createdUpgradeTitle")}</p>
-        <p className="text-sm text-muted-foreground">{t(locale, "apps.createUnavailable.plan")}</p>
-        <p className="text-sm text-muted-foreground">{t(locale, "apps.createdUpgradeBody")}</p>
+        <p className="text-sm text-muted-foreground">{t(locale, "apps.createdUpgradeNotice")}</p>
       </div>
     ) : (
       <p data-slot="create-unavailable" className="text-sm text-muted-foreground">
@@ -575,20 +595,21 @@ export function AppsView({
                 write={defaultApp}
               />
             ) : null}
-            {platformMissing ? (
-              <p data-slot="platform-unavailable" className="text-sm text-muted-foreground">
-                {t(locale, "apps.platformUnavailable")}
-              </p>
-            ) : null}
             {pendingBind?.failed === true ? (
               <p role="status" className="text-sm text-(--tone-warn-fg)">
                 {t(locale, "settings.installBindFailed")}
               </p>
             ) : null}
             {available.length === 0 ? (
-              <p data-slot="available-empty" className="text-sm text-muted-foreground">
-                {t(locale, "apps.availableEmpty")}
-              </p>
+              platformMissing ? (
+                <p data-slot="platform-unavailable" className="text-sm text-muted-foreground">
+                  {t(locale, "apps.platformUnavailable")}
+                </p>
+              ) : (
+                <p data-slot="available-empty" className="text-sm text-muted-foreground">
+                  {t(locale, "apps.availableEmpty")}
+                </p>
+              )
             ) : (
               <ul className="flex flex-col gap-3">
                 {available.map((app) => (
@@ -610,9 +631,11 @@ export function AppsView({
           >
             {creationEntry}
             {ownedApps.length === 0 ? (
-              <p data-slot="created-empty" className="text-sm text-muted-foreground">
-                {t(locale, "apps.createdEmpty")}
-              </p>
+              createBlock === "plan" ? null : (
+                <p data-slot="created-empty" className="text-sm text-muted-foreground">
+                  {t(locale, "apps.createdEmpty")}
+                </p>
+              )
             ) : (
               <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
             )}

@@ -84,6 +84,13 @@ read-time resolution accepts the stored id only while the App is live and
   report (the add-repository blocked copy, the default-App control) rather than
   a value anything re-derives. Every other workspace treats the column as an
   ordinary default-App choice.
+- **Sharing an active App on the official workspace seeds an unset or stale default.**
+  When `setAppScope` shares an App (`scope = 'shared'`), the same batch conditionally
+  sets the official workspace's `workspaces.default_app_id` to that App when the App
+  is live, owned by the official workspace, `shared` and `active`, and the official
+  workspace does not already hold a live, `shared`, `active` `default_app_id`. An
+  existing valid platform App is never overwritten, and stored `workspaces.default_app_id`
+  remains the single read-time source (`PLATFORM_APP_SQL`).
 
 - **Deleting it is refused.** `softDeleteApp` answers `official_default_app`,
   mapped to a `409` (`settings.deleteRefusedOfficialDefault`), and the guard

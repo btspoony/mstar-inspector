@@ -405,15 +405,15 @@ describe("the honest unavailable faces", () => {
     expect(html).not.toContain("?install=");
   });
 
-  test("an unresolvable platform App is stated, not invented", () => {
+  test("when installable cards exist, a missing platform App does not render a contradictory unavailable banner", () => {
     const html = render(payload([card({ id: "app-2", github_app_id: 202, name: "Only App" })]));
-    expect(html).toContain(t("en", "apps.platformUnavailable"));
-    // The cards the server did serve still render beside the notice.
+    expect(html).not.toContain('data-slot="platform-unavailable"');
+    expect(html).not.toContain(t("en", "apps.platformUnavailable"));
     expect(html).toContain("Only App");
   });
 
-  test("a resolved platform App renders no notice", () => {
-    const html = render(
+  test("a resolved platform App renders no unavailable notice, and an empty catalog renders available-empty only", () => {
+    const withCard = render(
       payload([card()], {
         default_app: {
           bot_id: "app-1",
@@ -422,15 +422,28 @@ describe("the honest unavailable faces", () => {
         },
       }),
     );
-    expect(html).not.toContain(t("en", "apps.platformUnavailable"));
+    expect(withCard).not.toContain(t("en", "apps.platformUnavailable"));
+
+    const emptyCatalog = render(
+      payload([], {
+        default_app: {
+          bot_id: "app-1",
+          github_app_id: 101,
+          platform_app: { id: "app-1", github_app_id: 101, name: "Demo App", slug: "demo-app", installed: true },
+        },
+      }),
+    );
+    expect(emptyCatalog).not.toContain('data-slot="platform-unavailable"');
+    expect(emptyCatalog).toContain('data-slot="available-empty"');
+    expect(emptyCatalog).toContain(t("en", "apps.availableEmpty"));
   });
 
-  test("an empty catalog still states the missing platform App, and says the catalog is empty", () => {
-    // The empty catalog is exactly when the missing platform App matters: a
-    // Free workspace has no App to review through and nothing to install.
+  test("an empty catalog with no platform App renders platform-unavailable alone without a duplicate available-empty line", () => {
     const html = render(payload([]));
+    expect(html).toContain('data-slot="platform-unavailable"');
     expect(html).toContain(t("en", "apps.platformUnavailable"));
-    expect(html).toContain(t("en", "apps.availableEmpty"));
+    expect(html).not.toContain('data-slot="available-empty"');
+    expect(html).not.toContain(t("en", "apps.availableEmpty"));
   });
 
   test("a failed read is an error face with retry, never an empty catalog", () => {
@@ -463,22 +476,29 @@ describe("creation lives in the lower section only", () => {
     expect(html.slice(0, created)).not.toContain("<form");
   });
 
-  test("a Free workspace is told to ask the platform operator for Pro, with no manifest action", () => {
+  test("a Free workspace shows one centered Pro upgrade line with no redundant created-empty line or manifest action", async () => {
     const html = render(payload([card()]), { canCreate: false, createBlock: "plan" });
-    expect(html).toContain(t("en", "apps.createdUpgradeTitle"));
-    expect(html).toContain(t("en", "apps.createdUpgradeBody"));
+    expect(html).toContain(t("en", "apps.createdUpgradeNotice"));
     expect(html).toContain("platform operator");
+    expect(html).not.toContain('data-slot="created-empty"');
+    expect(html).not.toContain(t("en", "apps.createdEmpty"));
     expect(html).not.toContain("/manifest/start");
     // No invented billing destination.
     expect(html).not.toContain("billing");
     expect(html).not.toContain("checkout");
+    await withMarkup(html, (container) => {
+      const notice = container.querySelector('[data-slot="upgrade-notice"]');
+      expect(notice).not.toBeNull();
+      expect(notice?.className).toContain("text-center");
+      expect(notice?.querySelectorAll("p")).toHaveLength(1);
+    });
   });
 
   test("a member is pointed at a workspace owner/admin", () => {
     const html = render(payload([card()]), { canCreate: false, canManage: false, createBlock: "role" });
     expect(html).toContain(t("en", "apps.createUnavailable.role"));
     expect(html).not.toContain("/manifest/start");
-    expect(html).not.toContain(t("en", "apps.createdUpgradeTitle"));
+    expect(html).not.toContain(t("en", "apps.createdUpgradeNotice"));
   });
 
   test("an unresolved workspace states the missing workspace", () => {

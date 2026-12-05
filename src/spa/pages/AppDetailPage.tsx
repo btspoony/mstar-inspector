@@ -1018,7 +1018,7 @@ export function AppShareSection({
             type="button"
             role="switch"
             aria-checked={sharing}
-            variant="secondary"
+            variant={sharing ? "destructive-outline" : "secondary"}
             disabled={busy || stale !== null}
             onClick={() => {
               if (busy || stale !== null) return;
@@ -1026,7 +1026,7 @@ export function AppShareSection({
               else void submitScope("shared");
             }}
           >
-            {t(locale, "apps.shareAppSwitch")}
+            {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
           </Button>
         </div>
         <NoticeRegion notice={stale ?? notice} />

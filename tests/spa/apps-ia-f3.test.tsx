@@ -401,6 +401,45 @@ describe("default-App selector", () => {
     expect(markup).not.toContain(t("en", "common.saveFailed"));
   });
 
+  test("single-App selector offers a save button only for an owned active App not yet stored as platform default", () => {
+    const needsSave = renderApps(
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", owned: true, status: "active" })],
+        default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null },
+      }),
+    );
+    expect(needsSave).toContain('data-slot="default-app-save"');
+    expect(needsSave).toContain(t("en", "apps.defaultApp.save"));
+
+    const alreadyStored = renderApps(
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", owned: true, status: "active" })],
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 101,
+          platform_app: { id: "bot-1", github_app_id: 101, name: "Only App", slug: "only", installed: true },
+        },
+      }),
+    );
+    expect(alreadyStored).not.toContain('data-slot="default-app-save"');
+
+    const installedOnly = renderApps(
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", owned: false, status: "active" })],
+        default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null },
+      }),
+    );
+    expect(installedOnly).not.toContain('data-slot="default-app-save"');
+
+    const disabled = renderApps(
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", owned: true, status: "disabled" })],
+        default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null },
+      }),
+    );
+    expect(disabled).not.toContain('data-slot="default-app-save"');
+  });
+
   test("a member renders neither the control nor the Free statement", () => {
     for (const planFixed of [false, true]) {
       const markup = renderApps(selectorPayload({ viewer: { login: "mallory", role: "member" } }), {
@@ -659,6 +698,39 @@ describe("default-App selector (mounted)", () => {
     );
     try {
       expect(view.trigger()).toContain("First App");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("single-App save button persists default_app_id in one click and clears once platform_app resolves", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({
+        apps: [app({ github_app_id: 101, bot_id: "bot-1", github_name: "Only App", owned: true, status: "active" })],
+        default_app: { bot_id: "bot-1", github_app_id: 101, platform_app: null },
+      }),
+      {
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 101,
+          platform_app: { id: "bot-1", github_app_id: 101, name: "Only App", slug: "first", installed: true },
+        },
+      },
+    );
+    try {
+      const saveBtn = view.win.document.querySelector('[data-slot="default-app-save"]');
+      expect(saveBtn).not.toBeNull();
+      await act(async () => {
+        saveBtn?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(view.win.document.querySelector('[data-slot="default-app-save"]')).toBeNull();
+      expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
     } finally {
       await view.unmount();
     }

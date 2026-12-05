@@ -505,8 +505,7 @@ export const zhCN: Dictionary = {
     createdTitle: "我创建的应用",
     createdDescription: "本工作区拥有并可配置的应用。",
     createdEmpty: "本工作区还没有创建任何应用。",
-    createdUpgradeTitle: "升级到 Pro",
-    createdUpgradeBody: "请联系平台运营方，将本工作区切换到 Pro 或 Unlimited。Free 方案通过平台应用进行评审。",
+    createdUpgradeNotice: "升级到 Pro 即可创建自己的应用，请联系平台运维方。",
     createFormHint: "将打开 GitHub，在本工作区下注册新的 App。",
     bots: {
       columnOwner: "提供方",
@@ -633,6 +632,7 @@ export const zhCN: Dictionary = {
       officialDisabled: "此应用是平台应用的来源，但当前已停用。请先启用，再将其设为默认应用。",
       invalid: "请选择要默认使用的应用。",
       label: "新建仓库时默认使用的应用。",
+      save: "设为默认应用",
       saved: "已保存。",
     },
     appId: "App id {id}",

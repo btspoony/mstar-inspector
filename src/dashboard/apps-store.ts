@@ -3587,6 +3587,23 @@ const APP_SCOPE_SHARE_SQL = `
    WHERE id = ?1 AND deleted_at IS NULL AND scope <> 'shared'
      AND ${officialWorkspaceGuardSql("github_apps.id")}`;
 
+/**
+ * When the official workspace shares an active App and has no live, shared,
+ * active `default_app_id`, seed it atomically in the same batch so the
+ * platform App resolves immediately without overwriting an existing valid one.
+ */
+const APP_SCOPE_SHARE_SEED_DEFAULT_SQL = `
+  UPDATE workspaces SET default_app_id = ?1
+   WHERE id = (SELECT value FROM review_runtime_settings WHERE key = '${OFFICIAL_WORKSPACE_KEY}')
+     AND deleted_at IS NULL
+     AND EXISTS (SELECT 1 FROM github_apps a
+                   JOIN app_workspaces ao ON ao.app_id = a.id AND ao.workspace_id = workspaces.id
+                  WHERE a.id = ?1 AND a.deleted_at IS NULL
+                    AND a.scope = 'shared' AND a.status = 'active')
+     AND NOT EXISTS (SELECT 1 FROM github_apps cur
+                      WHERE cur.id = workspaces.default_app_id AND cur.deleted_at IS NULL
+                        AND cur.scope = 'shared' AND cur.status = 'active')`;
+
 const APP_SCOPE_UNSHARE_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
@@ -3647,6 +3664,7 @@ async function scopeTransition(
     probe: string;
     shareAudit: string;
     share: string;
+    shareSeedDefault?: string;
     unshareAudit: string;
     unshare: string;
   },
@@ -3667,6 +3685,7 @@ async function scopeTransition(
           db.prepare(sql.probe).bind(id, id),
           db.prepare(sql.shareAudit).bind(crypto.randomUUID(), actor, id, now, now),
           db.prepare(sql.share).bind(id, now),
+          ...(sql.shareSeedDefault ? [db.prepare(sql.shareSeedDefault).bind(id)] : []),
         ])
       : await db.batch([
           db.prepare(sql.probe).bind(id, id),
@@ -3713,6 +3732,7 @@ export async function setAppScope(
       probe: APP_LIVENESS_PROBE_SQL,
       shareAudit: APP_SCOPE_SHARE_AUDIT_SQL,
       share: APP_SCOPE_SHARE_SQL,
+      shareSeedDefault: APP_SCOPE_SHARE_SEED_DEFAULT_SQL,
       unshareAudit: APP_SCOPE_UNSHARE_AUDIT_SQL,
       unshare: APP_SCOPE_UNSHARE_SQL,
     },

@@ -310,12 +310,12 @@ describe("creator face — the share block is one framed section", () => {
     });
   });
 
-  test("the switch keeps one setting name while aria-checked carries the state", async () => {
-    const read = async (scope: "owned" | "shared") =>
+  test("the switch matches sharing state in label, variant and aria-checked", async () => {
+    const read = async (scope: "owned" | "shared", locale: "en" | "zh_CN" = "en") =>
       withMarkup(
         renderToStaticMarkup(
           createElement(AppShareSection, {
-            locale: "en" as const,
+            locale,
             appId: "1",
             app: { scope },
             onReload: async () => true,
@@ -327,13 +327,16 @@ describe("creator face — the share block is one framed section", () => {
           return {
             name: control?.textContent ?? null,
             checked: control?.getAttribute("aria-checked") ?? null,
-            // A destructive variant paints its own background/text; the shared
-            // Button base's `aria-invalid:*destructive*` classes carry neither.
-            destructive: all.filter(
+            // Solid destructive stays reserved for the confirmation dialog;
+            // when shared, the toggle itself uses destructive-outline.
+            solidDestructive: all.filter(
               (node) =>
                 node.className.includes("bg-destructive") &&
                 node.className.includes("text-destructive-foreground"),
             ).length,
+            destructiveOutline:
+              (control?.className.includes("border-destructive") ?? false) &&
+              (control?.className.includes("text-destructive") ?? false),
             secondary: control?.className.includes("bg-secondary") ?? false,
           };
         },
@@ -341,14 +344,21 @@ describe("creator face — the share block is one framed section", () => {
     expect(await read("owned")).toEqual({
       name: t("en", "apps.shareAppSwitch"),
       checked: "false",
-      destructive: 0,
+      solidDestructive: 0,
+      destructiveOutline: false,
       secondary: true,
     });
     expect(await read("shared")).toEqual({
-      name: t("en", "apps.shareAppSwitch"),
+      name: t("en", "apps.shareAppStop"),
       checked: "true",
-      destructive: 0,
-      secondary: true,
+      solidDestructive: 0,
+      destructiveOutline: true,
+      secondary: false,
+    });
+    expect(await read("shared", "zh_CN")).toMatchObject({
+      name: t("zh_CN", "apps.shareAppStop"),
+      checked: "true",
+      destructiveOutline: true,
     });
   });
 
