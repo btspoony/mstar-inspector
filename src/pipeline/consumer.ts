@@ -129,7 +129,7 @@ import { createFailureStore, QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { type PublicationRow } from "../store/finding-lifecycle";
 import { rerunCheckRunIdOfAttemptKey } from "../store/review-checks";
 import { appendAttemptEvents } from "../store/attempt-log-store";
-import type { AttemptEventName } from "../contracts/log-event";
+import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
 import { type Scope } from "../../packages/shared/src/recheck-wire";
 import type { D1Like } from "../store/types";
 import { getSandbox, type ReviewSandbox } from "./sandbox";
@@ -248,8 +248,24 @@ export const defaultConsumerLog: ConsumerLog = {
 };
 
 /**
+ * Diagnostic writes are submitted after the previous one, so each fact keeps
+ * the writer's timestamp/id order. Nothing awaits the chain: a slow or blocked
+ * store never spends the review's deadline or delays settlement.
+ */
+let eventWriteTail: Promise<unknown> = Promise.resolve();
+
+function queueAttemptEvents(
+  db: D1Like,
+  events: readonly AttemptEventInput[],
+  opts?: { backfillDeliveryKey?: boolean },
+): void {
+  eventWriteTail = eventWriteTail.then(() => appendAttemptEvents(db, events, opts));
+  void eventWriteTail.catch(() => undefined);
+}
+
+/**
  * One cataloged consumer event. `appendAttemptEvents` never throws, so a fault
- * can never change the delivery, and the caller decides whether to await it.
+ * can never change the delivery; the write is fire-and-forget by design.
  */
 function emitConsumerEvent(
   deps: ProcessDeps,
@@ -259,8 +275,8 @@ function emitConsumerEvent(
   attemptId: string | null = null,
   outcome: "ok" | "failed" | "unknown" | "skipped" | "refused" | null = null,
   errorCode: FailureCode | null = null,
-): Promise<number> {
-  return appendAttemptEvents(deps.env.DB, [
+): void {
+  queueAttemptEvents(deps.env.DB, [
     {
       source: "consumer",
       event,
@@ -284,7 +300,7 @@ function emitSettingsDegraded(
   setting: "check_budgets" | "concurrency" | "attempt_cap",
   fallback: unknown,
 ): void {
-  void appendAttemptEvents(deps.env.DB, [
+  queueAttemptEvents(deps.env.DB, [
     {
       source: "consumer",
       event: "consumer_settings_degraded",
@@ -319,7 +335,9 @@ async function markQueuedBehindInflightRow(
   const attachedHeadSha = payload.head_sha;
   if (attachedHeadSha === null || attachedHeadSha === undefined || attachedHeadSha === "") return;
   if (heldHeadSha === null || heldHeadSha === undefined || heldHeadSha === "") return;
+  let warned = false;
   const warn = (detail: string) => {
+    warned = true;
     deps.log.warn({ ...payloadIdentityFields(payload), event: "check_queued_relabel_failed" }, detail);
     void emitConsumerEvent(
       deps,
@@ -374,6 +392,15 @@ async function markQueuedBehindInflightRow(
       warn(
         `held check relabel skipped: the store write or the Check update exceeded ${budgets.updateMs}ms (the delayed retry is unaffected)`,
       );
+    } else if (relabeled.value === true && !warned) {
+      void emitConsumerEvent(
+        deps,
+        "check_update_finished",
+        deliveryKeyOf(payload),
+        { action: "queued_relabel", outcome: "ok" },
+        null,
+        "ok",
+      );
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -421,7 +448,7 @@ async function handleGuardHeld(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `comment claim restore failed: ${detail}`);
-      await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
         store: "comment_claim",
         op: "write",
         detail,
@@ -439,7 +466,7 @@ async function handleGuardHeld(
         fields,
         `${what} — scheduling delayed retry in ${delaySeconds}s (attempt ${message.attempts}; ${heldBecause})`,
       );
-      await appendAttemptEvents(deps.env.DB, [
+      queueAttemptEvents(deps.env.DB, [
         {
           source: "consumer",
           event: "consumer_guard_retry",
@@ -463,7 +490,7 @@ async function handleGuardHeld(
       ? `review dropped: ${restoreFailure} (attempt ${message.attempts}; ${heldBecause}) — acking, no DLQ`
       : `${what} after ${delays.length} delayed retries (attempt ${message.attempts}; ${heldBecause}) — acking, no DLQ (guard-held is not an error; the next event for the PR re-reviews)`;
   deps.log.warn(fields, dropDetail);
-  await emitConsumerEvent(deps, "consumer_drop_decided", deliveryKey, {
+  void emitConsumerEvent(deps, "consumer_drop_decided", deliveryKey, {
     delivery_attempt: message.attempts,
     cause: restoreFailure !== null ? "claim_restore_failed" : "retries_exhausted",
     detail: dropDetail,
@@ -479,7 +506,7 @@ async function handleGuardHeld(
       await clearCommentClaimPayload(deps.env.DB, message.body).catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `benign duplicate: comment claim payload clear failed: ${detail}`);
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
           store: "comment_claim",
           op: "write",
           detail,
@@ -487,7 +514,7 @@ async function handleGuardHeld(
       });
     }
     message.ack();
-    await appendAttemptEvents(deps.env.DB, [
+    queueAttemptEvents(deps.env.DB, [
       {
         source: "consumer",
         event: "consumer_delivery_dropped",
@@ -506,7 +533,7 @@ async function handleGuardHeld(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `dropped delivery could not be recorded as owed — refusing to ack: ${detail}`);
-    await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+    void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
       store: "delivery_refusal",
       op: "write",
       detail,
@@ -519,7 +546,7 @@ async function handleGuardHeld(
     );
   }
   message.ack();
-  await appendAttemptEvents(deps.env.DB, [
+  queueAttemptEvents(deps.env.DB, [
     {
       source: "consumer",
       event: "consumer_delivery_dropped",
@@ -535,7 +562,7 @@ async function handleGuardHeld(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `dropped-claim KV update failed (the skip may still treat this commit as queued): ${detail}`);
-      await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
         store: "idempotency_kv",
         op: "write",
         detail,
@@ -567,7 +594,7 @@ async function handleGuardHeld(
     .catch(async (err: unknown) => {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `review_failures insert failed (drop trace lost): ${detail}`);
-      await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
         store: "review_failures",
         op: "write",
         detail,
@@ -824,7 +851,7 @@ async function newerCommitHasJob(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `supersede KV read failed — probing D1 instead: ${detail}`);
-    await emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+    void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
       store: "idempotency_kv",
       op: "read",
       detail,
@@ -875,7 +902,7 @@ async function newerCommitHasJob(
           fields,
           `supersede rerun-claim read failed — checking remaining rows: ${detail}`,
         );
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
           store: "idempotency_kv",
           op: "read",
           detail,
@@ -886,7 +913,7 @@ async function newerCommitHasJob(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `supersede D1 probe failed — reviewing normally: ${detail}`);
-    await emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+    void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
       store: "supersede_probe",
       op: "read",
       detail,
@@ -1228,7 +1255,7 @@ async function settleHaltedDelivery(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       log.warn(fields, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
-      await emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
         store: "idempotency_kv",
         op: "write",
         detail,
@@ -1305,7 +1332,7 @@ export async function settleHaltedBatch(
     },
     halt.line,
   );
-  await emitConsumerEvent(deps, "consumer_batch_halted", deliveryKeyOf(first.body), {
+  void emitConsumerEvent(deps, "consumer_batch_halted", deliveryKeyOf(first.body), {
     halt: state,
     error_code: null,
     queue: batch.queue,
@@ -1325,7 +1352,7 @@ export async function settleHaltedBatch(
           { ...payloadIdentityFields(message.body), event: "review_halt_settle_failed" },
           `halted-batch settlement failed for this delivery (it stays unacked for redelivery): ${detail}`,
         );
-        await emitConsumerEvent(deps, "consumer_halt_settle_failed", deliveryKeyOf(message.body), {
+        void emitConsumerEvent(deps, "consumer_halt_settle_failed", deliveryKeyOf(message.body), {
           halt: state,
           error_code: null,
           detail,
@@ -1392,7 +1419,7 @@ export async function deferMaintenanceBatch(
   for (const message of batch.messages) {
     const deliveryKey = deliveryKeyOf(message.body);
     if (typeof message.retry === "function" && message.attempts < QUEUE_MAX_ATTEMPTS) {
-      await emitConsumerEvent(deps, "consumer_guard_retry", deliveryKey, {
+      void emitConsumerEvent(deps, "consumer_guard_retry", deliveryKey, {
         delay_s: 300,
         delivery_attempt: message.attempts,
         held_head_sha: null,
@@ -1430,12 +1457,12 @@ export async function deferMaintenanceBatch(
       .catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(deferral, `review_failures insert failed (leaving deferred delivery unacked): ${detail}`);
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
           store: "review_failures",
           op: "write",
           detail,
         });
-        await emitConsumerEvent(
+        void emitConsumerEvent(
           deps,
           "consumer_delivery_thrown",
           deliveryKey,
@@ -1464,7 +1491,7 @@ export async function deferMaintenanceBatch(
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             deps.log.warn(deferral, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
-            await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
               store: "idempotency_kv",
               op: "write",
               detail,
@@ -1478,7 +1505,7 @@ export async function deferMaintenanceBatch(
         await closeCommentClaim(deps.env.DB, body);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        await emitConsumerEvent(
+        void emitConsumerEvent(
           deps,
           "consumer_delivery_thrown",
           deliveryKey,
@@ -1490,7 +1517,7 @@ export async function deferMaintenanceBatch(
       }
     }
     message.ack();
-    await emitConsumerEvent(deps, "consumer_maintenance_settled", deliveryKey, {
+    void emitConsumerEvent(deps, "consumer_maintenance_settled", deliveryKey, {
       failure_id: rowId ?? null,
       attempts: message.attempts,
       detail: settled === null ? "review.delivery.deferred" : settled.cause,
@@ -1642,16 +1669,19 @@ async function processMessage(
   let checkClaimSha: string | null = null;
   let handedOff = false;
   let handoffRecorded = false;
+  // A thrown event names an attempt only once a handoff established the owner;
+  // before that the delivery key is the only correlation.
+  let attemptOwnerEstablished = false;
   let guardHeldOutcome = false;
   let checkBudgets: CheckBudgets | null = null;
   // One final-outcome fact per return site, with that site's own reason. A
   // throw leaves the delivery unsettled and writes no finished event.
-  const finish = async (
+  const finish = (
     outcome: ProcessOutcome,
     reason: string,
     eventAttemptId: string | null = null,
-  ): Promise<ProcessOutcome> => {
-    await emitConsumerEvent(
+  ): ProcessOutcome => {
+    void emitConsumerEvent(
       deps,
       "consumer_delivery_finished",
       deliveryKey,
@@ -1674,6 +1704,7 @@ async function processMessage(
     if (previousHandoff !== null) {
       attemptId = previousHandoff.attemptId;
       sandboxId = attemptSandboxId(attemptId);
+      attemptOwnerEstablished = true;
     }
     if (payload.comment_id !== undefined) {
       if (payload.successor_of !== undefined || previousHandoff !== null) {
@@ -1683,7 +1714,7 @@ async function processMessage(
           { ...payloadIdentityFields(payload), attempt_id: attemptId },
           detail,
         );
-        await emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
+        void emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
           probe: "comment_claim_replay",
           keyed_head_sha: null,
           live_head_sha: null,
@@ -1731,7 +1762,7 @@ async function processMessage(
             { ...baseFields, event: "review_paused" },
             `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`,
           );
-          await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
             store: "idempotency_kv",
             op: "write",
             detail,
@@ -1803,7 +1834,7 @@ async function processMessage(
             { ...baseFields, event: "review_superseded" },
             `superseded-claim KV write failed (a redelivery may review this obsolete commit): ${detail}`,
           );
-          await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
             store: "idempotency_kv",
             op: "write",
             detail,
@@ -1824,7 +1855,7 @@ async function processMessage(
           { ...baseFields, event: "review_level_degraded", level: fallback.value },
           "operator default review level read degraded — using the documented default",
         );
-        await appendAttemptEvents(deps.env.DB, [
+        queueAttemptEvents(deps.env.DB, [
           {
             source: "consumer",
             event: "consumer_settings_degraded",
@@ -1904,7 +1935,7 @@ async function processMessage(
         deps.env.SANDBOX,
         priorAttemptId,
       );
-      await appendAttemptEvents(deps.env.DB, [
+      queueAttemptEvents(deps.env.DB, [
         {
           source: "consumer",
           event: "consumer_succession_probed",
@@ -1928,7 +1959,7 @@ async function processMessage(
       }
     }
     const heldRefusal = !admission.ok && admission.reason === "pr-held" ? admission : null;
-    await appendAttemptEvents(deps.env.DB, [
+    queueAttemptEvents(deps.env.DB, [
       {
         source: "consumer",
         event: "consumer_admission_decided",
@@ -2008,7 +2039,7 @@ async function processMessage(
             if (!faulted && liveHeadSha === null) {
               const detail = "PR head watermark unreadable — ack the keyed head now, do not re-review";
               deps.log.warn(earlyFields, detail);
-              await emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
+              void emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
                 probe: "live_head_unreadable",
                 keyed_head_sha: earlyHeadSha,
                 live_head_sha: null,
@@ -2029,7 +2060,7 @@ async function processMessage(
               earlyFields,
               `early idempotency read failed — continuing to the checkout-keyed path: ${detail}`,
             );
-            await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
               store: "reviews",
               op: "read",
               detail,
@@ -2055,7 +2086,7 @@ async function processMessage(
             earlyFields,
             `early publication journal read failed — continuing to the checkout-keyed path: ${detail}`,
           );
-          await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
             store: "publication_journal",
             op: "read",
             detail,
@@ -2079,7 +2110,7 @@ async function processMessage(
             earlyFields,
             detail,
           );
-          await emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
+          void emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
             probe: "live_head_chosen",
             keyed_head_sha: earlyHeadSha,
             live_head_sha: movedHeadSha,
@@ -2124,7 +2155,7 @@ async function processMessage(
     // The one write that binds this delivery's pre-admission rows to the
     // attempt (spec § Correlation): without the option they never join the
     // attempt's budget or read.
-    await appendAttemptEvents(
+    queueAttemptEvents(
       deps.env.DB,
       [
         {
@@ -2148,7 +2179,7 @@ async function processMessage(
           { ...(baseFields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
           `comment claim payload clear failed — the row stays recoverable: ${detail}`,
         );
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
           store: "comment_claim",
           op: "write",
           detail,
@@ -2156,6 +2187,7 @@ async function processMessage(
       });
     }
     handoffRecorded = true;
+    attemptOwnerEstablished = true;
     if (handoff.deadlineMs !== null && handoff.deadlineMs !== deadlineMs) {
       await extendInflightTtl(
         deps.env.DB,
@@ -2183,7 +2215,7 @@ async function processMessage(
     };
     try {
       const verdict = await startAttempt(deps, attemptRef);
-      await appendAttemptEvents(deps.env.DB, [
+      queueAttemptEvents(deps.env.DB, [
         {
           source: "consumer",
           event: "consumer_workflow_create",
@@ -2212,7 +2244,7 @@ async function processMessage(
           },
           `workflow instance creation was not confirmed — acked without a retry, the handoff stays for recovery (${err.message})`,
         );
-        await appendAttemptEvents(deps.env.DB, [
+        queueAttemptEvents(deps.env.DB, [
           {
             source: "consumer",
             event: "consumer_workflow_create",
@@ -2225,7 +2257,7 @@ async function processMessage(
       }
       if (err instanceof WorkflowCreateFailedError) {
         await markAttemptHandoff(deps.env.DB, deliveryKey, "failed", Date.now());
-        await appendAttemptEvents(deps.env.DB, [
+        queueAttemptEvents(deps.env.DB, [
           {
             source: "consumer",
             event: "consumer_workflow_create",
@@ -2246,12 +2278,12 @@ async function processMessage(
       const detail = err instanceof Error ? err.message : String(err);
       const errorCode: FailureCode =
         classifyGithubRateLimit(err) === null ? "review.internal.unclassified" : "review.github.rate_limited";
-      await emitConsumerEvent(
+      void emitConsumerEvent(
         deps,
         "consumer_delivery_thrown",
         deliveryKey,
         { handler: "process_message", error_code: errorCode, detail },
-        attemptId,
+        attemptOwnerEstablished ? attemptId : null,
         "failed",
         errorCode,
       );
@@ -2298,7 +2330,7 @@ async function processMessage(
         { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
         `review_failures insert failed: ${recordDetail}`,
       );
-      await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
         store: "review_failures",
         op: "write",
         detail: recordDetail,
@@ -2318,19 +2350,19 @@ async function processMessage(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
           `failed-claim KV write failed (the skip may still treat this commit as queued): ${kvDetail}`,
         );
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
           store: "idempotency_kv",
           op: "write",
           detail: kvDetail,
         });
       }
     }
-    await emitConsumerEvent(
+    void emitConsumerEvent(
       deps,
       "consumer_delivery_thrown",
       deliveryKey,
       { handler: "process_message", error_code: code, detail },
-      attemptId,
+      attemptOwnerEstablished ? attemptId : null,
       "failed",
       code,
     );
@@ -2343,7 +2375,7 @@ async function processMessage(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
           `comment claim payload clear failed — the recovery pass may replay this delivery: ${detail}`,
         );
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
           store: "comment_claim",
           op: "write",
           detail,
@@ -2359,7 +2391,7 @@ async function processMessage(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
           `review admission release failed — the row expires by TTL (${inflight.ttlSeconds}s): ${detail}`,
         );
-        await emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
           store: "inflight",
           op: "write",
           detail,

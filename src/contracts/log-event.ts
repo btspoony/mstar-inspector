@@ -426,7 +426,18 @@ const SHA_IDENTITY_KEYS: Readonly<Record<string, true>> = {
   base_sha: true,
   merge_sha: true,
 };
-const BARE_SHA_IDENTITY = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
+/** Exact whole-value check: no regex tail match, no trailing newline/CR surfacing. */
+function isBareShaIdentity(value: string): boolean {
+  if (value.length !== 40 && value.length !== 64) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    const isDigit = code >= 48 && code <= 57;
+    const isLower = code >= 97 && code <= 102;
+    const isUpper = code >= 65 && code <= 70;
+    if (!isDigit && !isLower && !isUpper) return false;
+  }
+  return true;
+}
 
 /**
  * The key a generic data cut names its cut keys under. `sandbox_output` keeps
@@ -518,7 +529,9 @@ function sanitizeValue(
   key: string,
 ): unknown {
   if (typeof value === "string") {
-    return SHA_IDENTITY_KEYS[key] === true && BARE_SHA_IDENTITY.test(value)
+    // Only a TOP-LEVEL scalar under a SHA-identity key skips the bare-hex
+    // shape: a nested string never inherits its parent's key.
+    return depth === 1 && SHA_IDENTITY_KEYS[key] === true && isBareShaIdentity(value)
       ? redact(value, secrets, true)
       : redact(value, secrets);
   }

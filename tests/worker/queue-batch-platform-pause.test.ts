@@ -219,6 +219,7 @@ describe("the platform switch ends a queued batch visibly", () => {
     expect(pauseLines).toHaveLength(1);
     expect(pauseLines[0]!.batch_size).toBe(1);
 
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const halted = db.raw
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_batch_halted'")
       .all() as Array<{ data_json: string }>;
@@ -416,6 +417,7 @@ describe("the platform switch ends a queued batch visibly", () => {
     // The row was attempted BEFORE the Check settlement, so the Check is still open.
     expect(checkRow(db).desired).toBe("in_progress");
     expect(checkRow(db).terminal_failure_status).toBeNull();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const failed = db.raw
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_halt_settle_failed'")
       .all() as Array<{ data_json: string }>;

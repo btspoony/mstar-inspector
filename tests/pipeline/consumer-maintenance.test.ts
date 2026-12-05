@@ -12,6 +12,8 @@ import {
 } from "../helpers/consumer-harness";
 import { createSeededTestD1 } from "../helpers/consumer-fixtures";
 
+const flushLog = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
 function deferLog(lines: ConsumerLogFields[]): ConsumerLog {
   const record = (fields: ConsumerLogFields) => {
     if (fields.event === "maintenance_defer") lines.push(fields);
@@ -50,6 +52,7 @@ describe("the queue maintenance gate", () => {
     expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 300 }]);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ event: "maintenance_defer", queue: "review-queue", batch_size: 1 });
+    await flushLog();
     const retry = db.raw
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_guard_retry'")
       .all() as Array<{ data_json: string }>;
@@ -95,6 +98,7 @@ describe("the queue maintenance gate", () => {
     expect(String(rows[0]!.error)).toContain("maintenance_window");
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ event: "maintenance_defer", queue: "review-queue", batch_size: 1 });
+    await flushLog();
     const settled = db.raw
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_maintenance_settled'")
       .all() as Array<{ data_json: string }>;
@@ -150,6 +154,7 @@ describe("the queue maintenance gate", () => {
     expect(h.messageRetryCalls).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(0);
     expect(h.sandbox.calls).toHaveLength(0);
+    await flushLog();
     const faults = db.raw
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'side_store_fault'")
       .all() as Array<{ data_json: string }>;

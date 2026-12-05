@@ -65,7 +65,7 @@ describe("claim 8 — a dropped retry is owed, never ack-and-forget", () => {
     expect(h.messageAckCalls).toHaveLength(1);
     expect(failureRows(db)).toHaveLength(1);
 
-    const [decided] = attemptEventsOf(db, "consumer_drop_decided");
+    const [decided] = await attemptEventsOf(db, "consumer_drop_decided");
     expect(JSON.parse(decided!.data_json)).toMatchObject({
       delivery_attempt: 6,
       cause: "retries_exhausted",
@@ -204,7 +204,7 @@ describe("claim 8 — a dropped retry is owed, never ack-and-forget", () => {
     expect(h.messageAckCalls).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(0);
     expect(await listOwedSuccessors(db as never, 10)).toHaveLength(0);
-    const [fault] = attemptEventsOf(db, "side_store_fault");
+    const [fault] = await attemptEventsOf(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "delivery_refusal",
       op: "write",
@@ -354,10 +354,11 @@ describe("claim 8 — an unknown paid state holds the PR and its capacity", () =
   });
 });
 
-function attemptEventsOf(
+async function attemptEventsOf(
   db: TestD1,
   event: string,
-): Array<{ attempt_id: string | null; delivery_key: string | null; outcome: string | null; data_json: string }> {
+): Promise<Array<{ attempt_id: string | null; delivery_key: string | null; outcome: string | null; data_json: string }>> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   return db.raw
     .query("SELECT attempt_id, delivery_key, outcome, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
     .all(event) as Array<{ attempt_id: string | null; delivery_key: string | null; outcome: string | null; data_json: string }>;
@@ -394,7 +395,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
     await consumer(h.makeBatch(payload));
 
     expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
-    const [admission] = attemptEventsOf(db, "consumer_admission_decided");
+    const [admission] = await attemptEventsOf(db, "consumer_admission_decided");
     expect(admission!.attempt_id).toBeNull();
     expect(admission!.delivery_key).toBe(deliveryKeyOf(payload));
     expect(JSON.parse(admission!.data_json)).toMatchObject({
@@ -404,7 +405,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
       guard_ttl_s: expect.any(Number),
       deadline_ms: expect.any(Number),
     });
-    const [retry] = attemptEventsOf(db, "consumer_guard_retry");
+    const [retry] = await attemptEventsOf(db, "consumer_guard_retry");
     expect(retry!.attempt_id).toBeNull();
     expect(retry!.delivery_key).toBe(deliveryKeyOf(payload));
     expect(JSON.parse(retry!.data_json)).toEqual({
@@ -414,7 +415,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
       claim_restored: null,
       reason: "guard_held",
     });
-    const [finished] = attemptEventsOf(db, "consumer_delivery_finished");
+    const [finished] = await attemptEventsOf(db, "consumer_delivery_finished");
     expect(JSON.parse(finished!.data_json)).toEqual({ kind: "guard-held", reason: "pr-held" });
   });
 
@@ -427,7 +428,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
     await consumer(h.makeBatch(makePayload({ head_sha: "1111111111111111111111111111111111111111" })));
 
     expect(h.messageAckCalls).toHaveLength(1);
-    const [dropped] = attemptEventsOf(db, "consumer_delivery_dropped");
+    const [dropped] = await attemptEventsOf(db, "consumer_delivery_dropped");
     expect(dropped!.attempt_id).toBeNull();
     expect(JSON.parse(dropped!.data_json)).toEqual({
       delivery_attempt: 6,
@@ -445,7 +446,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
     await consumer(h.makeBatch(makePayload({ head_sha: HELD_SHA })));
 
     expect(h.messageAckCalls).toHaveLength(1);
-    const dropped = attemptEventsOf(db, "consumer_delivery_dropped");
+    const dropped = await attemptEventsOf(db, "consumer_delivery_dropped");
     expect(dropped).toHaveLength(1);
     expect(JSON.parse(dropped[0]!.data_json)).toMatchObject({ kind: "benign_duplicate" });
     expect(await listOwedSuccessors(db as never, 10)).toHaveLength(0);
@@ -466,7 +467,7 @@ describe("claim 8 — the guard decisions are durable events", () => {
     expect(h.messageAckCalls).toHaveLength(1);
     expect(failureRows(db)).toHaveLength(1);
     expect(await listOwedSuccessors(db as never, 10)).toHaveLength(1);
-    expect(attemptEventsOf(db, "consumer_delivery_dropped")).toHaveLength(0);
+    expect(await attemptEventsOf(db, "consumer_delivery_dropped")).toHaveLength(0);
   });
 });
 
@@ -500,7 +501,7 @@ describe("claim 8 — the guard's fault paths are durable events", () => {
     await consumer(h.makeBatch(makePayload({ head_sha: DROP_SHA })));
 
     expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
-    const [relabel] = attemptEventsOf(db, "check_update_finished");
+    const [relabel] = await attemptEventsOf(db, "check_update_finished");
     expect(relabel!.attempt_id).toBeNull();
     expect(relabel!.outcome).toBe("failed");
     expect(JSON.parse(relabel!.data_json)).toMatchObject({ action: "queued_relabel", outcome: "failed" });
@@ -532,7 +533,7 @@ describe("claim 8 — the guard's fault paths are durable events", () => {
 
     await expect(consumer(h.makeBatch(payload))).rejects.toThrow(/refusing to ack/);
 
-    const faults = attemptEventsOf(db, "side_store_fault").map(
+    const faults = (await attemptEventsOf(db, "side_store_fault")).map(
       (row) => JSON.parse(row.data_json) as Record<string, unknown>,
     );
     expect(faults[0]).toEqual({
@@ -556,7 +557,7 @@ describe("claim 8 — the guard's fault paths are durable events", () => {
 
     expect(h.messageAckCalls).toHaveLength(1);
     expect(failureRows(db)).toHaveLength(0);
-    const [fault] = attemptEventsOf(db, "side_store_fault");
+    const [fault] = await attemptEventsOf(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "review_failures",
       op: "write",
@@ -577,11 +578,34 @@ describe("claim 8 — the guard's fault paths are durable events", () => {
     await consumer(h.makeBatch(makePayload({ head_sha: DROP_SHA })));
 
     expect(h.messageAckCalls).toHaveLength(1);
-    const [fault] = attemptEventsOf(db, "side_store_fault");
+    const [fault] = await attemptEventsOf(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "idempotency_kv",
       op: "write",
       detail: "kv down",
     });
+  });
+});
+
+describe("claim 8 — a confirmed queued relabel is a durable success", () => {
+  test("one successful relabel stores one check_update_finished", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 1;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+      checks: {
+        markQueuedBehindInflight: async () => true,
+      } as never,
+    });
+
+    await consumer(h.makeBatch(makePayload({ head_sha: "1111111111111111111111111111111111111111" })));
+
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    const relabels = await attemptEventsOf(db, "check_update_finished");
+    expect(relabels).toHaveLength(1);
+    expect(relabels[0]!.outcome).toBe("ok");
+    expect(JSON.parse(relabels[0]!.data_json)).toEqual({ action: "queued_relabel", outcome: "ok" });
   });
 });

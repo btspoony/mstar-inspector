@@ -32,6 +32,8 @@ import { readAttemptEvents } from "../../src/store/attempt-log-store";
 import { deliveryKeyOf } from "../../src/store/review-route-store";
 import { REVIEW_LEVEL_KEY } from "../../src/dashboard/runtime-config-store";
 
+const flushLog = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
 const { createReviewConsumer, priorAttemptStopEvidence, WorkflowCreateAmbiguousError } = await import(
   "../../src/pipeline/consumer",
 );
@@ -644,6 +646,7 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
     expect(refusal?.fields.prior_attempt_id).toBe(prior.attemptId);
     expect(refusal?.fields.succession).toBe("running");
+    await flushLog();
     const probe = db.raw
       .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = 'consumer_succession_probed'")
       .get() as { attempt_id: string | null; delivery_key: string; data_json: string };
@@ -794,6 +797,7 @@ describe("attempt-correlated delivery events", () => {
       .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
       .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
     expect(handoff).toBeDefined();
+    await flushLog();
     const events = await readAttemptEvents(db, handoff!.attempt_id);
     const eventsOf = (name: string) => events.filter((event) => event.event === name);
 
@@ -826,6 +830,7 @@ describe("attempt-correlated delivery events", () => {
 
     await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
 
+    await flushLog();
     const rows = db.raw
       .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_settings_degraded'")
       .all() as Array<{ data_json: string }>;
@@ -840,14 +845,15 @@ describe("attempt-correlated delivery events", () => {
 describe("consumer delivery outcomes and probes", () => {
   type EventRow = { attempt_id: string | null; delivery_key: string | null; data_json: string };
 
-  function eventRows(db: TestD1, event: string): EventRow[] {
+  async function eventRows(db: TestD1, event: string): Promise<EventRow[]> {
+    await flushLog();
     return db.raw
       .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
       .all(event) as EventRow[];
   }
 
-  function finishedOf(db: TestD1): Array<Record<string, unknown>> {
-    return eventRows(db, "consumer_delivery_finished").map(
+  async function finishedOf(db: TestD1): Promise<Array<Record<string, unknown>>> {
+    return (await eventRows(db, "consumer_delivery_finished")).map(
       (row) => JSON.parse(row.data_json) as Record<string, unknown>,
     );
   }
@@ -883,7 +889,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, db, makePayload());
 
-    expect(finishedOf(db)).toEqual([{ kind: "ok", reason: "already_reviewed" }]);
+    expect(await finishedOf(db)).toEqual([{ kind: "ok", reason: "already_reviewed" }]);
   });
 
   test("a paused delivery ends with its own reason", async () => {
@@ -893,7 +899,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, db, makePayload());
 
-    expect(finishedOf(db)).toEqual([{ kind: "paused", reason: "paused" }]);
+    expect(await finishedOf(db)).toEqual([{ kind: "paused", reason: "paused" }]);
   });
 
   test("a second delivery of an already-created handoff ends with its own reason", async () => {
@@ -904,7 +910,7 @@ describe("consumer delivery outcomes and probes", () => {
     await run(h, db, payload);
     await run(h, db, payload);
 
-    const finished = eventRows(db, "consumer_delivery_finished");
+    const finished = await eventRows(db, "consumer_delivery_finished");
     expect(finished).toHaveLength(2);
     expect(JSON.parse(finished[0]!.data_json)).toEqual({ kind: "routed", reason: "workflow_created" });
     expect(JSON.parse(finished[1]!.data_json)).toEqual({ kind: "routed", reason: "handoff_created" });
@@ -930,7 +936,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, db, payload);
 
-    expect(finishedOf(db)).toEqual([{ kind: "ok", reason: "comment_claim_taken" }]);
+    expect(await finishedOf(db)).toEqual([{ kind: "ok", reason: "comment_claim_taken" }]);
   });
 
   test("an existing publication journal ends with its own reason", async () => {
@@ -947,7 +953,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, db, makePayload());
 
-    expect(finishedOf(db)).toEqual([{ kind: "ok", reason: "publication_exists" }]);
+    expect(await finishedOf(db)).toEqual([{ kind: "ok", reason: "publication_exists" }]);
   });
 
   test("a delivery overtaken by a reviewed head ends superseded", async () => {
@@ -970,7 +976,7 @@ describe("consumer delivery outcomes and probes", () => {
       selectPrHead: async () => ({ headSha: newer, headAt: "2027-01-01T00:00:00.000Z" }),
     });
 
-    expect(finishedOf(db)).toEqual([{ kind: "superseded", reason: "superseded" }]);
+    expect(await finishedOf(db)).toEqual([{ kind: "superseded", reason: "superseded" }]);
   });
 
   test("an unconfirmed Workflow create ends ambiguous with its own reason", async () => {
@@ -985,8 +991,8 @@ describe("consumer delivery outcomes and probes", () => {
 
     await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
 
-    expect(finishedOf(db)).toEqual([{ kind: "routed", reason: "workflow_create_ambiguous" }]);
-    const creates = eventRows(db, "consumer_workflow_create").map(
+    expect(await finishedOf(db)).toEqual([{ kind: "routed", reason: "workflow_create_ambiguous" }]);
+    const creates = (await eventRows(db, "consumer_workflow_create")).map(
       (row) => JSON.parse(row.data_json) as Record<string, unknown>,
     );
     expect(creates).toEqual([{ outcome: "ambiguous" }]);
@@ -1023,7 +1029,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, handle, payload, {});
 
-    const finished = eventRows(db, "consumer_delivery_finished");
+    const finished = await eventRows(db, "consumer_delivery_finished");
     expect(JSON.parse(finished[0]!.data_json)).toEqual({ kind: "routed", reason: "handoff_owned_elsewhere" });
     expect(finished[0]!.attempt_id).toBe("owner-attempt");
   });
@@ -1040,8 +1046,8 @@ describe("consumer delivery outcomes and probes", () => {
 
     await expect(withFrozenClock(() => consumer(h.makeBatch(makePayload())))).rejects.toThrow("workflow down");
 
-    expect(eventRows(db, "consumer_delivery_finished")).toHaveLength(0);
-    const [thrown] = eventRows(db, "consumer_delivery_thrown");
+    expect(await eventRows(db, "consumer_delivery_finished")).toHaveLength(0);
+    const [thrown] = await eventRows(db, "consumer_delivery_thrown");
     expect(JSON.parse(thrown!.data_json)).toMatchObject({
       handler: "process_message",
       error_code: "review.internal.unclassified",
@@ -1063,7 +1069,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, db, payload);
 
-    const [probe] = eventRows(db, "consumer_delivery_probe");
+    const [probe] = await eventRows(db, "consumer_delivery_probe");
     expect(JSON.parse(probe!.data_json)).toMatchObject({ probe: "comment_claim_replay" });
   });
 
@@ -1074,7 +1080,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, db, makePayload());
 
-    const probe = eventRows(db, "consumer_delivery_probe").map(
+    const probe = (await eventRows(db, "consumer_delivery_probe")).map(
       (row) => JSON.parse(row.data_json) as Record<string, unknown>,
     );
     expect(probe).toEqual([
@@ -1097,7 +1103,7 @@ describe("consumer delivery outcomes and probes", () => {
       selectPrHead: async () => ({ headSha: moved, headAt: "2027-01-01T00:00:00.000Z" }),
     });
 
-    const [probe] = eventRows(db, "consumer_delivery_probe");
+    const [probe] = await eventRows(db, "consumer_delivery_probe");
     expect(JSON.parse(probe!.data_json)).toMatchObject({
       probe: "live_head_chosen",
       keyed_head_sha: SHA,
@@ -1115,7 +1121,7 @@ describe("consumer delivery outcomes and probes", () => {
       },
     });
 
-    const [fault] = eventRows(db, "side_store_fault");
+    const [fault] = await eventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "pr_head_watermark",
       op: "read",
@@ -1135,7 +1141,7 @@ describe("consumer delivery outcomes and probes", () => {
       },
     });
 
-    const [fault] = eventRows(db, "side_store_fault");
+    const [fault] = await eventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "reviews",
       op: "read",
@@ -1149,7 +1155,7 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, rejectingHandle(db, /FROM review_publications/, "journal down"), makePayload());
 
-    const [fault] = eventRows(db, "side_store_fault");
+    const [fault] = await eventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "publication_journal",
       op: "read",
@@ -1176,12 +1182,120 @@ describe("consumer delivery outcomes and probes", () => {
 
     await run(h, rejectingHandle(db, /SET payload_json = NULL/, "claim clear down"), payload);
 
-    const [fault] = eventRows(db, "side_store_fault");
+    const [fault] = await eventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "comment_claim",
       op: "write",
       detail: "claim clear down",
     });
-    expect(finishedOf(db)).toEqual([{ kind: "routed", reason: "workflow_created" }]);
+    expect(await finishedOf(db)).toEqual([{ kind: "routed", reason: "workflow_created" }]);
+  });
+});
+
+describe("consumer delivery correlation and non-blocking logs", () => {
+  type EventRow = { attempt_id: string | null; delivery_key: string | null; data_json: string };
+
+  async function rows(db: TestD1, event: string): Promise<EventRow[]> {
+    await flushLog();
+    return db.raw
+      .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+      .all(event) as EventRow[];
+  }
+
+  test("a blocked event write never delays the succession re-acquire or the Workflow start", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    await seedPostDeadlinePrior(db, { deadlineMs: Date.now() - 60_000 });
+    const { getSandbox } = probeDouble(h, async () => ({ revoked: true, running: false }));
+    const started: string[] = [];
+    const eventStatements = new WeakSet<object>();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const handle: D1Like = {
+      prepare(query) {
+        const statement = db.prepare(query);
+        if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+        return statement;
+      },
+      async batch(statements) {
+        if (statements.some((statement) => eventStatements.has(statement as object))) await held;
+        return db.batch(statements);
+      },
+    };
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: handle as never }), h.testLog, {
+      ...h.overrides,
+      getSandbox,
+      startAttempt: async (_deps, ref) => {
+        started.push(ref.attemptId);
+        return "created";
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    // The delivery settled while its diagnostics are still blocked.
+    expect(started).toHaveLength(1);
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(db.raw.query("SELECT id FROM review_attempt_events").all()).toHaveLength(0);
+
+    release();
+    await flushLog();
+    expect(db.raw.query("SELECT id FROM review_attempt_events").all().length).toBeGreaterThan(0);
+  });
+
+  test("a pre-handoff throw is delivery-key correlated and a recovered attempt reads it", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const failingStatement = {
+      bind: () => failingStatement,
+      first: async () => {
+        throw new Error("handoff read down");
+      },
+      all: async () => {
+        throw new Error("handoff read down");
+      },
+      run: async () => {
+        throw new Error("handoff read down");
+      },
+    };
+    const broken: D1Like = {
+      prepare(query) {
+        return /SELECT delivery_key, attempt_id, payload_json/.test(query)
+          ? (failingStatement as never)
+          : db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+    const failing = createReviewConsumer(await h.makeEnv({ DB: broken as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await expect(withFrozenClock(() => failing(h.makeBatch(payload)))).rejects.toThrow("handoff read down");
+
+    const [thrown] = await rows(db, "consumer_delivery_thrown");
+    expect(thrown!.attempt_id).toBeNull();
+    expect(thrown!.delivery_key).toBe(deliveryKeyOf(payload));
+
+    // Recovery: the same delivery handoff makes the earlier failure readable.
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+    await withFrozenClock(() => consumer(h.makeBatch(payload)));
+    const handoff = db.raw
+      .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+      .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+    expect(handoff).toBeDefined();
+    await flushLog();
+    const events = await readAttemptEvents(db, handoff!.attempt_id);
+    // The handoff's backfill binds the pre-handoff row to the recovered attempt.
+    const recovered = events.find((event) => event.event === "consumer_delivery_thrown");
+    expect(recovered).toBeDefined();
+    expect(recovered!.attempt_id).toBe(handoff!.attempt_id);
+    expect(recovered!.delivery_key).toBe(deliveryKeyOf(payload));
   });
 });

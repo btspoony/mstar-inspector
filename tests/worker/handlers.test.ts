@@ -708,9 +708,7 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     expect(queue.send).not.toHaveBeenCalled();
     expect(sent).toHaveLength(0);
     expect(log.warn.mock.calls[0]?.[1]).toContain("manual GitHub redelivery");
-    const refused = base.raw
-      .query("SELECT data_json FROM review_attempt_events WHERE event = 'webhook_delivery_refused'")
-      .all() as Array<{ data_json: string }>;
+    const refused = await webhookEventRows(base as unknown as D1Database, "webhook_delivery_refused");
     expect(refused).toHaveLength(1);
     expect(JSON.parse(refused[0]!.data_json)).toEqual({
       outcome: "retry",
@@ -769,9 +767,7 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     expect(queue.send).not.toHaveBeenCalled();
     expect(sent).toHaveLength(0);
     expect(log.warn.mock.calls[0]?.[1]).toContain("manual GitHub redelivery");
-    const refused = (db as unknown as TestD1).raw
-      .query("SELECT data_json FROM review_attempt_events WHERE event = 'webhook_delivery_refused'")
-      .all() as Array<{ data_json: string }>;
+    const refused = await webhookEventRows(db, "webhook_delivery_refused");
     expect(refused).toHaveLength(1);
     expect(JSON.parse(refused[0]!.data_json)).toMatchObject({
       outcome: "retry",
@@ -934,10 +930,11 @@ function faultedDb(db: D1Database, fragment: RegExp, message = "D1 fault (test i
   return { prepare, batch: db.batch.bind(db) } as unknown as D1Database;
 }
 
-function webhookEventRows(
+async function webhookEventRows(
   db: D1Database,
   event: string,
-): Array<{ attempt_id: string | null; delivery_key: string; data_json: string }> {
+): Promise<Array<{ attempt_id: string | null; delivery_key: string; data_json: string }>> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   return (db as unknown as TestD1).raw
     .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
     .all(event) as Array<{ attempt_id: string | null; delivery_key: string; data_json: string }>;
@@ -959,7 +956,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
 
     expect(outcome.kind).toBe("enqueued");
     expect(sent).toHaveLength(1);
-    const [prepared] = webhookEventRows(db, "webhook_prepare_failed");
+    const [prepared] = await webhookEventRows(db, "webhook_prepare_failed");
     expect(prepared!.attempt_id).toBeNull();
     expect(prepared!.delivery_key).toBe(deliveryKeyOf(sent[0]!));
     expect(JSON.parse(prepared!.data_json)).toEqual({
@@ -977,7 +974,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
 
     expect(outcome.kind).toBe("skipped");
     expect(sent).toHaveLength(0);
-    const [refused] = webhookEventRows(db, "webhook_delivery_refused");
+    const [refused] = await webhookEventRows(db, "webhook_delivery_refused");
     expect(JSON.parse(refused!.data_json)).toMatchObject({ outcome: "skipped", gate_degraded: null });
   });
 
@@ -991,7 +988,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
 
     expect(outcome).toEqual({ kind: "skipped", reason: "idempotency hit" });
     expect(sent).toHaveLength(0);
-    const [refused] = webhookEventRows(db, "webhook_delivery_refused");
+    const [refused] = await webhookEventRows(db, "webhook_delivery_refused");
     expect(JSON.parse(refused!.data_json)).toEqual({
       outcome: "skipped",
       reason: "idempotency hit",
@@ -1007,7 +1004,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
     const outcome = await handleReviewJob(mentionPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
 
     expect(outcome).toEqual({ kind: "skipped", reason: "duplicate comment trigger" });
-    const refused = webhookEventRows(db, "webhook_delivery_refused");
+    const refused = await webhookEventRows(db, "webhook_delivery_refused");
     expect(refused).toHaveLength(1);
     expect(JSON.parse(refused[0]!.data_json)).toMatchObject({
       outcome: "skipped",
@@ -1024,7 +1021,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
     await expect(handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() })).rejects.toThrow(
       "queue down",
     );
-    const [refused] = webhookEventRows(db, "webhook_delivery_refused");
+    const [refused] = await webhookEventRows(db, "webhook_delivery_refused");
     expect(JSON.parse(refused!.data_json)).toEqual({
       outcome: "failed",
       reason: "queue send failed",
@@ -1041,7 +1038,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
     await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
 
     expect(sent).toHaveLength(1);
-    const [fault] = webhookEventRows(db, "side_store_fault");
+    const [fault] = await webhookEventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "idempotency_kv",
       op: "read",
@@ -1058,7 +1055,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
     await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
 
     expect(sent).toHaveLength(1);
-    const [fault] = webhookEventRows(db, "side_store_fault");
+    const [fault] = await webhookEventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toMatchObject({ store: "idempotency_kv", op: "write" });
   });
 
@@ -1072,7 +1069,7 @@ describe("handleReviewJob — the webhook face's durable events", () => {
     await expect(handleReviewJob(mentionPayload(), { env: handlerEnv(kv, queue, failing), log: makeLog() })).rejects.toThrow(
       "queue down",
     );
-    const [fault] = webhookEventRows(db, "side_store_fault");
+    const [fault] = await webhookEventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "comment_claim",
       op: "write",
@@ -1094,12 +1091,12 @@ describe("handleReviewJob — the webhook face's durable events", () => {
 
     expect(outcome.kind).toBe("skipped");
     expect(sent).toHaveLength(0);
-    const [fault] = webhookEventRows(db, "side_store_fault");
+    const [fault] = await webhookEventRows(db, "side_store_fault");
     expect(JSON.parse(fault!.data_json)).toEqual({
       store: "review_failures",
       op: "write",
       detail: "failure row down",
     });
-    expect(webhookEventRows(db, "webhook_delivery_refused")).toHaveLength(1);
+    expect(await webhookEventRows(db, "webhook_delivery_refused")).toHaveLength(1);
   });
 });

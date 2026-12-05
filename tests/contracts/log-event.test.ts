@@ -339,3 +339,51 @@ describe("SHA identity redaction", () => {
     expect(event.data.held_head_sha).toBe("sha:[REDACTED]");
   });
 });
+
+describe("SHA identity redaction — exact, top-level, scalar", () => {
+  const SHA40 = "0123456789abcdef0123456789abcdef01234567";
+  const SHA64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  test("a trailing newline or CR is not a bare SHA and keeps the hex redaction", () => {
+    const lf = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { head_sha: `${SHA40}\n` },
+    });
+    expect(lf.data.head_sha).toBe("[REDACTED]\n");
+    const crlf = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { base_sha: `${SHA64}\r\n` },
+    });
+    expect(crlf.data.base_sha).toBe("[REDACTED]\r\n");
+  });
+
+  test("a nested object never inherits the parent SHA key", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { head_sha: { detail: SHA40, head_sha: SHA40 } },
+    });
+    expect(event.data.head_sha).toEqual({ detail: "[REDACTED]", head_sha: "[REDACTED]" });
+  });
+
+  test("a nested array never inherits the parent SHA key", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { head_sha: [SHA40, SHA64] },
+    });
+    expect(event.data.head_sha).toEqual(["[REDACTED]", "[REDACTED]"]);
+  });
+
+  test("an exact secret nested under a SHA key is still redacted", () => {
+    const event = built({
+      source: "consumer",
+      event: "consumer_delivery_probe",
+      data: { head_sha: { detail: "topsecretvalue" } },
+      secrets: ["topsecretvalue"],
+    });
+    expect(event.data.head_sha).toEqual({ detail: "[REDACTED]" });
+  });
+});

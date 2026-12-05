@@ -15,7 +15,7 @@ import { CHECK_SUMMARIES } from "../pipeline/checks";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
-import type { AttemptEventName } from "../contracts/log-event";
+import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
 import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
 
@@ -69,16 +69,28 @@ export const defaultLog: HandlerLog = {
 };
 
 /**
+ * Diagnostic writes are submitted after the previous one, so each fact keeps
+ * the writer's timestamp/id order. Nothing awaits the chain: a slow or blocked
+ * store never delays the webhook answer.
+ */
+let webhookEventTail: Promise<unknown> = Promise.resolve();
+
+function queueWebhookEvents(db: D1Database, events: readonly AttemptEventInput[]): void {
+  webhookEventTail = webhookEventTail.then(() => appendAttemptEvents(db, events));
+  void webhookEventTail.catch(() => undefined);
+}
+
+/**
  * One cataloged webhook-face event. `appendAttemptEvents` never throws, so a
- * log-write fault cannot change the delivery.
+ * log-write fault cannot change the delivery; the write is fire-and-forget.
  */
 function emitWebhookEvent(
   deps: HandlerDeps,
   event: AttemptEventName,
   deliveryKey: string,
   data: Record<string, unknown>,
-): Promise<number> {
-  return appendAttemptEvents(deps.env.DB, [
+): void {
+  queueWebhookEvents(deps.env.DB, [
     { source: "webhook", event, delivery_key: deliveryKey, data },
   ]);
 }
@@ -138,7 +150,7 @@ export async function idempotencyHit(
     log.warn(fields, `idempotency KV error — reading the abandonment without a claim (D1 fallback): ${detail}`);
     value = null;
     if (abandoned !== undefined) {
-      await appendAttemptEvents(abandoned.db, [
+      queueWebhookEvents(abandoned.db, [
         {
           source: "webhook",
           event: "side_store_fault",
@@ -178,7 +190,7 @@ export async function claimIdempotency(
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
     if (identity !== undefined) {
-      await appendAttemptEvents(identity.db, [
+      queueWebhookEvents(identity.db, [
         {
           source: "webhook",
           event: "side_store_fault",
@@ -202,7 +214,7 @@ async function runBeforeEnqueue(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `${onFailure}: ${detail}`);
-    await emitWebhookEvent(deps, "webhook_prepare_failed", deliveryKeyOf(payload), {
+    void emitWebhookEvent(deps, "webhook_prepare_failed", deliveryKeyOf(payload), {
       step: onFailure,
       detail,
     });
@@ -347,7 +359,7 @@ async function refuseDelivery(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `delivery refusal not recorded — delivery still skipped: ${detail}`);
-    await emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+    void emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
       store: "review_failures",
       op: "write",
       detail,
@@ -361,7 +373,7 @@ async function refuseDelivery(
     fields,
     `delivery refused (${refusal.kind})${scopePart}${botPart} — skipping enqueue`,
   );
-  await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+  void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
     outcome: "skipped",
     reason: deliveryRefusalReason(refusal),
     gate_degraded: null,
@@ -429,7 +441,7 @@ export async function handleReviewJob(
         fields,
         `review admission: the delivery's abandonment could not be read (${detail}) — no send; redeliver this event to retry (manual GitHub redelivery)`,
       );
-      await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
         outcome: "retry",
         reason: "abandonment read fault",
         gate_degraded: null,
@@ -438,7 +450,7 @@ export async function handleReviewJob(
     }
     if (decision.hit) {
       deps.log.info(fields, "idempotency hit — skipping enqueue");
-      await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
         outcome: "skipped",
         reason: "idempotency hit",
         gate_degraded: null,
@@ -461,7 +473,7 @@ export async function handleReviewJob(
           fields,
           `review admission: the replacement claim faulted (${detail}) — no send; redeliver this event to reuse the persisted replacement (manual GitHub redelivery)`,
         );
-        await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
           outcome: "retry",
           reason: "replacement claim fault",
           gate_degraded: null,
@@ -503,7 +515,7 @@ export async function handleReviewJob(
       .run();
     if (claim.meta.changes === 0) {
       deps.log.info(fields, "duplicate comment trigger — skipping enqueue");
-      await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
         outcome: "skipped",
         reason: "duplicate comment trigger",
         gate_degraded: null,
@@ -540,7 +552,7 @@ export async function handleReviewJob(
       } catch (deleteErr) {
         const detail = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
         deps.log.warn(fields, `comment claim release failed — the sweep will re-send: ${detail}`);
-        await emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(outgoing), {
+        void emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(outgoing), {
           store: "comment_claim",
           op: "write",
           detail,
@@ -549,7 +561,7 @@ export async function handleReviewJob(
     }
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `queue send failed — 500 for GitHub retry: ${detail}`);
-    await emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(outgoing), {
+    void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(outgoing), {
       outcome: "failed",
       reason: "queue send failed",
       gate_degraded: null,
@@ -564,7 +576,7 @@ export async function handleReviewJob(
   }
   // Best-effort: the delivery is already on the queue, so a log-write fault must
   // never turn a successful enqueue into a retry.
-  await appendAttemptEvents(deps.env.DB, [
+  queueWebhookEvents(deps.env.DB, [
     {
       source: "webhook",
       event: "webhook_enqueued",
