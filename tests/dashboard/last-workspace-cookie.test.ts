@@ -42,7 +42,7 @@ describe("last-workspace preference cookie", () => {
     const now = 1_700_000_000_000;
     const token = await createLastWorkspaceValue("octocat", "ws_alpha", SECRET, now);
     const [body, sig] = token.split(".");
-    const tamperedSig = `${body}.${sig!.slice(0, -1)}${sig!.endsWith("a") ? "b" : "a"}`;
+    const tamperedSig = `${body}.${sig!.startsWith("a") ? "b" : "a"}${sig!.slice(1)}`;
     const tamperedBody = `${body!.slice(0, -1)}${body!.endsWith("a") ? "b" : "a"}.${sig}`;
 
     expect(await readLastWorkspaceValue(tamperedSig, "octocat", SECRET, now)).toBeNull();

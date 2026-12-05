@@ -439,23 +439,29 @@ describe("default-App selector", () => {
     expect(nonOfficialOrSelfHosted).toContain('data-slot="default-app-single"');
     expect(nonOfficialOrSelfHosted).not.toContain('data-slot="default-app-save"');
 
-    // Official workspace whose sole owned active App is still unshared must NOT offer a button that 409s.
-    const officialUnshared = renderApps(
-      selectorPayload({
-        apps: [
-          app({
-            github_app_id: 101,
-            bot_id: "bot-1",
-            github_name: "Only App",
-            owned: true,
-            scope: "owned",
-            status: "active",
-          }),
-        ],
-        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
-      }),
-    );
-    expect(officialUnshared).not.toContain('data-slot="default-app-save"');
+    // Official workspace whose sole owned active App is still unshared must NOT offer a button that 409s,
+    // even when default_app.bot_id differs (e.g. null).
+    for (const default_app of [
+      { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      { bot_id: null, github_app_id: null, official_workspace: true, platform_app: null },
+    ]) {
+      const officialUnshared = renderApps(
+        selectorPayload({
+          apps: [
+            app({
+              github_app_id: 101,
+              bot_id: "bot-1",
+              github_name: "Only App",
+              owned: true,
+              scope: "owned",
+              status: "active",
+            }),
+          ],
+          default_app,
+        }),
+      );
+      expect(officialUnshared).not.toContain('data-slot="default-app-save"');
+    }
 
     const alreadyStored = renderApps(
       selectorPayload({
