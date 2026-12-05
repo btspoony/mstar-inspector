@@ -1252,7 +1252,6 @@ async function settleHaltedDelivery(
   log: ConsumerLog,
 ): Promise<void> {
   const payload = message.body;
-  const deliveryDeps = withQueueFloor(deps, queueStampOf(message.timestamp));
   const fields = { ...payloadIdentityFields(payload), event: halt.event };
   if (payload.head_sha) {
     try {
@@ -1271,7 +1270,7 @@ async function settleHaltedDelivery(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       log.warn(fields, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
-      void emitConsumerEvent(deliveryDeps, "side_store_fault", deliveryKeyOf(payload), {
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
         store: "idempotency_kv",
         op: "write",
         detail,
@@ -1361,8 +1360,9 @@ export async function settleHaltedBatch(
       const message = batch.messages[next];
       next += 1;
       if (message === undefined) continue;
+      const messageDeps = withQueueFloor(deps, queueStampOf(message.timestamp));
       try {
-        await settleHaltedDelivery(deps, message, halt, log);
+        await settleHaltedDelivery(messageDeps, message, halt, log);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         log.warn(
@@ -1370,7 +1370,7 @@ export async function settleHaltedBatch(
           `halted-batch settlement failed for this delivery (it stays unacked for redelivery): ${detail}`,
         );
         void emitConsumerEvent(
-          withQueueFloor(deps, queueStampOf(message.timestamp)),
+          messageDeps,
           "consumer_halt_settle_failed",
           deliveryKeyOf(message.body),
           {
@@ -1531,7 +1531,7 @@ export async function deferMaintenanceBatch(
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         void emitConsumerEvent(
-          deps,
+          deliveryDeps,
           "consumer_delivery_thrown",
           deliveryKey,
           { handler: "maintenance", error_code: null, detail },

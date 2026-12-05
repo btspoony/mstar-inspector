@@ -21,6 +21,8 @@ import { requestMaintenanceReplay } from "../../src/admin/maintenance-replay";
 import { runSweep } from "../../src/worker/sweep";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { reviewRunState, setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
+import { handleReviewJob } from "../../src/worker/handlers";
+import { withFrozenClock } from "../helpers/clock";
 // Static import cannot work here: `src/worker/index` loads the workerd shim at
 // module scope, so the shim above must be registered first (same seam as
 // tests/worker/queue-route-gate.test.ts).
@@ -699,5 +701,142 @@ describe("every queue branch keeps its diagnostic writes alive", () => {
     await Promise.allSettled(pending);
     const events = db.raw.query("SELECT event FROM review_attempt_events").all() as Array<{ event: string }>;
     expect(events.map((event) => event.event)).toContain("consumer_batch_halted");
+  });
+});
+
+/** A DB whose attempt-event batches wait for `release`; other batches delegate. */
+function blockedEventHandle(db: TestD1) {
+  const eventStatements = new WeakSet<object>();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    release,
+    handle: {
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+        return statement;
+      },
+      async batch(statements: Parameters<typeof db.batch>[0]) {
+        if (statements.some((statement) => eventStatements.has(statement as object))) await gate;
+        return db.batch(statements);
+      },
+    },
+  };
+}
+
+function webhookEventDeps(db: TestD1, waitUntil: (promise: Promise<unknown>) => void, sent: ReviewJobPayload[]) {
+  return {
+    env: {
+      IDEMPOTENCY_KV: { get: async () => null, put: async () => {}, delete: async () => {} } as never,
+      REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
+      DB: db as never,
+    },
+    log: { info: () => {}, warn: () => {} },
+    waitUntil,
+  };
+}
+
+function eventRowsByTime(db: TestD1): Array<{ event: string; ts_ms: number }> {
+  return db.raw
+    .query("SELECT event, ts_ms FROM review_attempt_events ORDER BY ts_ms, id")
+    .all() as Array<{ event: string; ts_ms: number }>;
+}
+
+describe("fault paths keep the queue-message timestamp floor", () => {
+  test("a halted paused-claim fault is stamped strictly after the webhook enqueue", async () => {
+    const db = await createSeededTestD1();
+    openRouteGate(db);
+    storeSwitch(db, 0);
+    const payload = makePayload();
+    const { handle, release } = blockedEventHandle(db);
+    const webhookPending: Promise<unknown>[] = [];
+    const sent: ReviewJobPayload[] = [];
+    const failingKv = {
+      get: async () => null,
+      put: async () => {
+        throw new Error("kv down");
+      },
+      delete: async () => {},
+    };
+
+    await withFrozenClock(async () => {
+      await handleReviewJob(
+        payload,
+        webhookEventDeps(handle as never, (promise) => webhookPending.push(promise), sent),
+      );
+      const { batch } = batchOf(sent[0]!);
+      const haltPending: Promise<unknown>[] = [];
+      await runReviewQueueBatch(
+        batch,
+        { DB: db as never, IDEMPOTENCY_KV: failingKv as never, REVIEW_WORKFLOW: { create: async () => ({}) } } as never,
+        { waitUntil: (promise: Promise<unknown>) => haltPending.push(promise), passThroughOnException: () => {} } as never,
+      );
+      expect(haltPending.length).toBeGreaterThan(0);
+
+      release();
+      await Promise.allSettled([...webhookPending, ...haltPending]);
+      const rows = eventRowsByTime(db);
+      expect(rows[0]!.event).toBe("webhook_enqueued");
+      const fault = rows.find((row) => row.event === "side_store_fault")!;
+      expect(fault.ts_ms).toBeGreaterThan(rows[0]!.ts_ms);
+    });
+  });
+
+  test("a maintenance settlement throw is stamped strictly after the webhook enqueue", async () => {
+    const db = await createSeededTestD1();
+    openRouteGate(db);
+    storeSwitch(db, 0);
+    await setMaintenanceMode(
+      db,
+      { enabled: true, reason: "repository backfill", actor: "tester" },
+      "2026-11-17T09:00:00.000Z",
+    );
+    const payload = makePayload();
+    const { handle, release } = blockedEventHandle(db);
+    const webhookPending: Promise<unknown>[] = [];
+    const sent: ReviewJobPayload[] = [];
+    const failingDb = {
+      prepare(query: string) {
+        if (query.includes("UPDATE review_failures SET maintenance_replay_requested_at")) {
+          throw new Error("marker down");
+        }
+        return db.prepare(query);
+      },
+      batch: (statements: Parameters<typeof db.batch>[0]) => db.batch(statements),
+    };
+
+    await withFrozenClock(async () => {
+      await handleReviewJob(
+        payload,
+        webhookEventDeps(handle as never, (promise) => webhookPending.push(promise), sent),
+      );
+      const { batch } = batchOf(sent[0]!, QUEUE_MAX_ATTEMPTS);
+      const maintenancePending: Promise<unknown>[] = [];
+      await expect(
+        runReviewQueueBatch(
+          batch,
+          {
+            DB: failingDb as never,
+            IDEMPOTENCY_KV: kvDouble().kv,
+            REVIEW_WORKFLOW: { create: async () => ({}) },
+          } as never,
+          {
+            waitUntil: (promise: Promise<unknown>) => maintenancePending.push(promise),
+            passThroughOnException: () => {},
+          } as never,
+        ),
+      ).rejects.toThrow("marker down");
+      expect(maintenancePending.length).toBeGreaterThan(0);
+
+      release();
+      await Promise.allSettled([...webhookPending, ...maintenancePending]);
+      const rows = eventRowsByTime(db);
+      expect(rows[0]!.event).toBe("webhook_enqueued");
+      const thrown = rows.find((row) => row.event === "consumer_delivery_thrown")!;
+      expect(thrown.ts_ms).toBeGreaterThan(rows[0]!.ts_ms);
+    });
   });
 });
