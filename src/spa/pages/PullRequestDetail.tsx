@@ -23,6 +23,7 @@ import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
+import { PageNotice } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
   githubCommitUrl,
@@ -279,6 +280,7 @@ export function PullRequestDetail({
     return snapshot === null ? null : { pr: prKey, kind: "ok", data: snapshot };
   });
   const [nonce, setNonce] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
   const current = currentDetailRead(read, prKey);
   const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),
@@ -327,7 +329,6 @@ export function PullRequestDetail({
   };
   useEffect(() => {
     let cancelled = false;
-    setRead({ pr: prKey, kind: "loading" });
     // The reviews and failures families answer without the head read's counts,
     // so they start alongside it; only the default family waits for the counts.
     ensureSection("reviews");
@@ -336,7 +337,9 @@ export function PullRequestDetail({
       scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }),
     );
     const snapshot = cached.snapshot === null ? null : parsePullRequestDetail(cached.snapshot);
-    if (snapshot !== null) {
+    const warm = snapshot !== null || currentDetailRead(read, prKey)?.kind === "ok";
+    if (snapshot === null) setRead({ pr: prKey, kind: "loading" });
+    else {
       setRead({ pr: prKey, kind: "ok", data: snapshot });
       ensureSection(defaultFamily(snapshot.counts));
     }
@@ -345,25 +348,30 @@ export function PullRequestDetail({
         if (cancelled) return;
         const parsed = parsePullRequestDetail(raw);
         if (parsed === null) {
-          if (snapshot === null) setRead({ pr: prKey, kind: "error" });
+          if (warm) setNotice(t(locale, "common.loadFailed"));
+          else setRead({ pr: prKey, kind: "error" });
           return;
         }
         setRead({ pr: prKey, kind: "ok", data: parsed });
+        setNotice(null);
         ensureSection(defaultFamily(parsed.counts));
       })
       .catch(() => {
-        if (!cancelled && snapshot === null) setRead({ pr: prKey, kind: "error" });
+        if (cancelled) return;
+        if (warm) setNotice(t(locale, "common.loadFailed"));
+        else setRead({ pr: prKey, kind: "error" });
       });
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, prKey, owner, repo, number, nonce]);
+  }, [scopeKey, prKey, owner, repo, number, nonce, locale]);
   const retry = (): void => {
     setRead({ pr: prKey, kind: "loading" });
     setNonce((value) => value + 1);
   };
   return (
     <div className="flex flex-col gap-6">
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       <Button type="button" variant="ghost" size="sm" className="self-start" onClick={onBack}>
         <ArrowLeft aria-hidden="true" />
         {t(locale, "pullRequests.backToList")}

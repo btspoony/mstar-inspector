@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import {
@@ -15,6 +15,7 @@ import type { SpaBoot } from "../boot";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
+import { PageNotice } from "./PageNotice";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
@@ -62,44 +63,80 @@ export function AppDeliveryTab({
     page === null ? "loading" : "ok",
   );
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const forceNextRead = useRef(false);
+  const latestPage = useRef<DeliveryStatusPage | null>(page);
+  latestPage.current = page;
 
   useEffect(() => {
     let cancelled = false;
-    const cached = cachedApiJson<unknown>(appDeliveriesUrl(apiBase(), appId, filters, offset));
+    const force = forceNextRead.current;
+    forceNextRead.current = false;
+    const cached = cachedApiJson<unknown>(
+      appDeliveriesUrl(apiBase(), appId, filters, offset),
+      { force },
+    );
     const snapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
-    if (snapshot === null) setState("loading");
-    else {
-      setPage(snapshot);
-      setState("ok");
+    const warm = snapshot ?? (force ? latestPage.current : null);
+    setRefreshing(force);
+    if (!force) setNotice(null);
+    if (!force) {
+      if (snapshot === null) setState("loading");
+      else {
+        setPage(snapshot);
+        setState("ok");
+      }
     }
     cached.promise
       .then((raw) => {
         if (cancelled) return;
+        setRefreshing(false);
         const parsed = parseDeliveryPage(raw);
         if (parsed === null) {
-          if (snapshot === null) setState("error");
+          if (warm === null) setState("error");
+          else {
+            setPage(warm);
+            setState("ok");
+            setNotice(t(locale, "common.loadFailed"));
+          }
           return;
         }
         setPage(parsed);
         setState("ok");
+        setNotice(null);
       })
       .catch(() => {
-        if (!cancelled && snapshot === null) setState("error");
+        if (cancelled) return;
+        setRefreshing(false);
+        if (warm === null) setState("error");
+        else {
+          setPage(warm);
+          setState("ok");
+          setNotice(t(locale, "common.loadFailed"));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [appId, filters, offset, reloadNonce]);
+  }, [appId, filters, offset, reloadNonce, locale]);
+
+  function reload(): void {
+    forceNextRead.current = true;
+    setReloadNonce((nonce) => nonce + 1);
+  }
 
   function applyFilter(next: Partial<DeliveryFilters>): void {
     setFilters((previous) => ({ ...previous, ...next }));
     setOffset(0);
   }
 
+  const busy = state === "loading" || refreshing;
   return (
-    <div aria-busy={state === "loading"}>
+    <div aria-busy={busy}>
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {state === "error" ? (
-        <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
+        <ErrorState locale={locale} onRetry={reload} />
       ) : (
         <DeliveryStatusView
           locale={locale}
@@ -107,10 +144,10 @@ export function AppDeliveryTab({
           page={page}
           filters={filters}
           offset={offset}
-          loading={state === "loading"}
+          loading={busy}
           onFilter={applyFilter}
           onPage={setOffset}
-          onReload={() => setReloadNonce((nonce) => nonce + 1)}
+          onReload={reload}
         />
       )}
     </div>

@@ -17,6 +17,7 @@ import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { PageNotice } from "./PageNotice";
 import { PullRequestDetail } from "./PullRequestDetail";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
@@ -99,7 +100,11 @@ export function AppPullRequestsTab({
   });
   const current = currentListRead(read, scopeKey);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const forceNextRead = useRef(false);
+  const latestRead = useRef(read);
+  latestRead.current = read;
   const [repoFilter, setRepoFilter] = useState<{ scope: string; value: string }>({
     scope: scopeKey,
     value: "",
@@ -123,34 +128,54 @@ export function AppPullRequestsTab({
     const force = forceNextRead.current;
     forceNextRead.current = false;
     const cached = cachedApiJson<unknown>(url, { force });
-    const snapshot =
-      force || cached.snapshot === null ? null : parsePullRequestList(cached.snapshot);
-    if (snapshot === null) {
-      setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "loading" }));
-    } else {
-      setRead({ scope: scopeKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" });
+    const snapshot = cached.snapshot === null ? null : parsePullRequestList(cached.snapshot);
+    const prior = currentListRead(latestRead.current, scopeKey);
+    const warm =
+      snapshot ??
+      (prior?.kind === "ok" && prior.rows !== null
+        ? { rows: prior.rows, repos: prior.repos }
+        : null);
+    setRefreshing(force);
+    if (!force) {
+      // An explicit refresh keeps the mounted list; only its controls go busy.
+      setNotice(null);
+      if (snapshot !== null) {
+        setRead({ scope: scopeKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" });
+      } else {
+        setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "loading" }));
+      }
     }
     cached.promise
       .then((raw) => {
         if (cancelled) return;
+        setRefreshing(false);
         const parsed = parsePullRequestList(raw);
         if (!parsed) {
-          if (snapshot === null) {
+          if (warm !== null) {
+            setRead({ scope: scopeKey, rows: warm.rows, repos: warm.repos, kind: "ok" });
+            setNotice(t(locale, "common.loadFailed"));
+          } else {
             setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
           }
           return;
         }
         setRead({ scope: scopeKey, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
+        setNotice(null);
       })
       .catch(() => {
-        if (!cancelled && snapshot === null) {
+        if (cancelled) return;
+        setRefreshing(false);
+        if (warm !== null) {
+          setRead({ scope: scopeKey, rows: warm.rows, repos: warm.repos, kind: "ok" });
+          setNotice(t(locale, "common.loadFailed"));
+        } else {
           setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, detailOpen, reloadNonce, repoFilterValue]);
+  }, [scopeKey, detailOpen, reloadNonce, repoFilterValue, locale]);
   function openPr(row: PullRequestRow): void {
     onSearch({ ...search, pr: `${row.owner}/${row.repo}/${row.number}` });
   }
@@ -170,7 +195,8 @@ export function AppPullRequestsTab({
     );
   }
   return (
-    <div className="flex flex-col gap-6" aria-busy={current.kind === "loading"}>
+    <div className="flex flex-col gap-6" aria-busy={current.kind === "loading" || refreshing}>
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {current.kind === "loading" && current.rows === null ? (
         <p role="status" className="text-sm text-muted-foreground">
           {t(locale, "common.loading")}
@@ -204,7 +230,7 @@ export function AppPullRequestsTab({
           variant="ghost"
           size="sm"
           aria-label={t(locale, "pullRequests.refreshAria")}
-          disabled={current.kind === "loading"}
+          disabled={current.kind === "loading" || refreshing}
           onClick={() => {
             forceNextRead.current = true;
             setReloadNonce((nonce) => nonce + 1);

@@ -1239,6 +1239,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const [state, setState] = useState<"loading" | "ok" | "error">(
     targets === null ? "loading" : "ok",
   );
+  const [notice, setNotice] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const requestRef = useRef(0);
   const appsRequestRef = useRef(0);
@@ -1257,16 +1258,19 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     } catch {
       if (stamp !== requestRef.current) return;
       if (!background && snapshot === null) setState("error");
+      else setNotice(t(locale, "common.loadFailed"));
       return;
     }
     if (stamp !== requestRef.current) return;
     if (loaded === null) {
       if (!background && snapshot === null) setState("error");
+      else setNotice(t(locale, "common.loadFailed"));
       return;
     }
     setTargets(loaded);
     setState("ok");
-  }, [base]);
+    setNotice(null);
+  }, [base, locale]);
   /**
    * The App options exist for the add dialog alone, so they are read when that
    * dialog opens — never as a second mount-time waterfall behind the list.
@@ -1309,6 +1313,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const membership = effectiveMembership(boot, addressedRef);
   return (
     <>
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       <TargetsView
         locale={locale}
         state={state}
@@ -1416,6 +1421,8 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     data === null ? "loading" : "ok",
   );
   const [notice, setNotice] = useState<OpNotice | null>(null);
+  const latestData = useRef<TargetDetailData | null>(null);
+  latestData.current = data;
   const [tab, setTab] = useState<TargetDetailTab>(() =>
     parseTargetDetailTab(window.location.search),
   );
@@ -1447,8 +1454,9 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
             );
         if (stamp !== requestRef.current) return false;
         if (loaded === null) {
-          if (background || snapshot !== null) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
-          else setState("error");
+          if (background || snapshot !== null || latestData.current !== null) {
+            setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+          } else setState("error");
           return false;
         }
         setData(loaded);
@@ -1457,9 +1465,14 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
         return true;
       } catch (error) {
         if (stamp !== requestRef.current) return false;
-        if (!background && !all && error instanceof ApiError && error.status === 404) setState("missing");
-        else if (background || snapshot !== null) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
-        else setState("error");
+        const warm = snapshot !== null || latestData.current !== null;
+        if (!background && !all && error instanceof ApiError && error.status === 404 && !warm) {
+          setState("missing");
+        } else if (background || warm) {
+          setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+        } else {
+          setState("error");
+        }
         return false;
       }
     },

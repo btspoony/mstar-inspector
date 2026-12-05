@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
+import { cachedApiJson } from "../../src/spa/query-cache";
 import type { SpaBoot } from "../../src/spa/boot";
 import {
   AddRepositoryDialogBody,
@@ -2689,5 +2690,69 @@ describe("repository detail tab URL state", () => {
     }
     expect(targetDetailTabQuery("settings")).toBe("");
     expect(targetDetailTabQuery("insights")).toBe("?tab=insights");
+  });
+});
+
+describe("warm cache revalidation failures", () => {
+  test("the repository list keeps its warm rows and announces the failed revalidation", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos");
+    const realFetch = globalThis.fetch;
+    jest.useFakeTimers();
+    const startedAt = Date.now();
+    jest.setSystemTime(startedAt);
+    try {
+      globalThis.fetch = (async () => wireJson({ targets: [row()] })) as unknown as typeof fetch;
+      await cachedApiJson("/dashboard/acme/api/targets").promise;
+      jest.setSystemTime(startedAt + 20_000);
+      globalThis.fetch = (async () => wireJson({ error: "boom" }, 500)) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () => root.render(createElement(TargetsPage, { boot: BOOT })));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const text = container.textContent ?? "";
+      expect(text).toContain("api");
+      expect(text).toContain(t("en", "common.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      jest.useRealTimers();
+      cleanup();
+    }
+  });
+
+  test("a warm target detail survives a 404 revalidation and shows a notice instead of missing", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos/t-1");
+    const realFetch = globalThis.fetch;
+    jest.useFakeTimers();
+    const startedAt = Date.now();
+    jest.setSystemTime(startedAt);
+    try {
+      globalThis.fetch = (async () => wireJson(targetPayload(0))) as unknown as typeof fetch;
+      await cachedApiJson("/dashboard/acme/api/targets/t-1").promise;
+      jest.setSystemTime(startedAt + 20_000);
+      globalThis.fetch = (async () => wireJson({ error: "missing" }, 404)) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(createElement(TargetDetailPage, { boot: BOOT, targetId: "t-1" })),
+      );
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      const text = container.textContent ?? "";
+      expect(text).toContain(t("en", "settings.reviewDrafts"));
+      expect(text).toContain(t("en", "common.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      jest.useRealTimers();
+      cleanup();
+    }
   });
 });

@@ -139,6 +139,34 @@ describe("invalidation", () => {
     expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).toBeNull();
   });
 
+  test("an invalidated request's rejection never deletes its replacement", async () => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return calls === 1 ? first.promise : second.promise;
+    }) as unknown as typeof fetch;
+
+    const oldRead = cachedApiJson<{ value: string }>("/dashboard/acme/api/apps");
+    const oldPromise = oldRead.promise;
+    invalidateApiPrefix("/api/apps");
+    const replacement = cachedApiJson<{ value: string }>("/dashboard/acme/api/apps");
+    const replacementPromise = replacement.promise;
+
+    first.reject(new Error("old boom"));
+    await expect(oldPromise).rejects.toThrow("old boom");
+
+    // The replacement is still the installed pending entry.
+    expect(cachedApiJson("/dashboard/acme/api/apps").promise).toBe(replacementPromise);
+
+    second.resolve(respond({ value: "new" }));
+    await expect(replacementPromise).resolves.toEqual({ value: "new" });
+    expect(cachedApiJson<{ value: string }>("/dashboard/acme/api/apps").snapshot).toEqual({
+      value: "new",
+    });
+  });
+
   test("prefetch warms one read and a second hover is free", async () => {
     prefetchApiJson("/dashboard/acme/api/targets");
     await cachedApiJson("/dashboard/acme/api/targets").promise;

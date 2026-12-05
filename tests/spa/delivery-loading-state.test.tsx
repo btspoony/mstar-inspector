@@ -67,3 +67,108 @@ describe("I-000649: the delivery tab has a real loading face", () => {
     }
   });
 });
+
+describe("delivery refresh bypasses freshness", () => {
+  async function mountWith(
+    respond: (call: number) => Response | Promise<Response>,
+  ) {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return await respond(calls);
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () =>
+      root.render(
+        createElement(AppDeliveryTab, {
+          locale: "en",
+          appId: "1",
+          summary: { last_webhook_at: null },
+        }),
+      ),
+    );
+    const settle = async () => {
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    };
+    await settle();
+    const refresh = () =>
+      [...container.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === t("en", "appDetail.delivery.refreshAria"),
+      );
+    return {
+      win,
+      calls: () => calls,
+      text: () => container.textContent ?? "",
+      refresh: async () => {
+        await act(async () => {
+          refresh()?.dispatchEvent(
+            new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+          );
+        });
+        await settle();
+      },
+      retry: async () => {
+        const button = [...container.querySelectorAll("button")].find(
+          (candidate) => candidate.textContent === t("en", "common.retry"),
+        );
+        await act(async () => {
+          button?.dispatchEvent(
+            new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+          );
+        });
+        await settle();
+      },
+      unmount: async () => {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      },
+    };
+  }
+
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  test("a visible refresh reads the network and keeps the page on failure", async () => {
+    const tab = await mountWith((call) =>
+      call === 1 || call === 3 ? json(EMPTY_PAGE) : new Response("boom", { status: 500 }),
+    );
+    try {
+      expect(tab.calls()).toBe(1);
+      expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyTitle"));
+
+      await tab.refresh();
+      expect(tab.calls()).toBe(2);
+      expect(tab.text()).toContain(t("en", "common.loadFailed"));
+      expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyTitle"));
+
+      await tab.refresh();
+      expect(tab.calls()).toBe(3);
+      expect(tab.text()).not.toContain(t("en", "common.loadFailed"));
+    } finally {
+      await tab.unmount();
+    }
+  });
+
+  test("a cold failure's retry forces a fresh read", async () => {
+    const tab = await mountWith((call) =>
+      call === 1 ? new Response("boom", { status: 500 }) : json(EMPTY_PAGE),
+    );
+    try {
+      expect(tab.text()).toContain(t("en", "common.loadFailed"));
+      await tab.retry();
+      expect(tab.calls()).toBe(2);
+      expect(tab.text()).toContain(t("en", "appDetail.delivery.emptyTitle"));
+      expect(tab.text()).not.toContain(t("en", "common.loadFailed"));
+    } finally {
+      await tab.unmount();
+    }
+  });
+});

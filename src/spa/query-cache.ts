@@ -52,14 +52,19 @@ function requestInto(
   const target: CacheEntry = entry ?? { value: undefined, storedAt: 0, pending: null };
   const pending = fetchJson(url).then(
     (value) => {
-      target.value = value;
-      target.storedAt = Date.now();
-      target.pending = null;
+      // An invalidation may have replaced this request while it was in flight;
+      // only the entry still installed at this key may take the answer.
+      if (cache.get(key) === target) {
+        target.value = value;
+        target.storedAt = Date.now();
+        target.pending = null;
+      }
       return value;
     },
     (error: unknown) => {
       target.pending = null;
-      if (target.storedAt === 0) cache.delete(key);
+      // Never delete a newer replacement installed after an invalidation.
+      if (cache.get(key) === target && target.storedAt === 0) cache.delete(key);
       throw error;
     },
   );

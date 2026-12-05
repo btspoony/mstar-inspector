@@ -696,15 +696,12 @@ describe("pull requests tab (mounted)", () => {
       expect(listReads()).toHaveLength(2);
       await act(async () => resolve("/pull-requests", new Response("boom", { status: 500 })));
       await act(async () => {});
+      // The warm list stays mounted; the failure is announced, not swapped in.
       expect(container.querySelector('[role="alert"]')).not.toBeNull();
       expect(text()).toContain(t("en", "common.loadFailed"));
-      expect(text()).not.toContain("Add the export button");
+      expect(text()).toContain("Add the export button");
 
-      const retry = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "common.retry"),
-      );
-      expect(retry).toBeDefined();
-      await press(win, retry);
+      await press(win, refresh);
       expect(listReads()).toHaveLength(3);
       await act(async () => resolve("/pull-requests", jsonResponse({ pull_requests: [ROW_CLOSED] })));
       await act(async () => {});

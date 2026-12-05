@@ -1,9 +1,12 @@
 import { describe, expect, jest, test } from "bun:test";
 import { act, createElement, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
 import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
+import { cachedApiJson } from "../../src/spa/query-cache";
+import { installDom } from "./dom";
 import {
   DETAIL,
   FAILURES,
@@ -1370,6 +1373,49 @@ describe("the failures scope control reaches history over the wire", () => {
       expect(container.querySelectorAll('[data-slot="failure-stage"]')).toHaveLength(1);
     } finally {
       await unmount();
+    }
+  });
+});
+
+describe("pull request detail warm revalidation", () => {
+  test("a failed stale revalidation keeps the warm detail and shows a notice", async () => {
+    const url = "/dashboard/api/targets/1/pull-requests/acme/web/133";
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    jest.useFakeTimers();
+    const startedAt = Date.now();
+    jest.setSystemTime(startedAt);
+    try {
+      globalThis.fetch = (async () => jsonResponse(DETAIL)) as unknown as typeof fetch;
+      await cachedApiJson(url).promise;
+      jest.setSystemTime(startedAt + 20_000);
+      globalThis.fetch = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(
+          createElement(PullRequestDetail, {
+            locale: "en",
+            scope: { kind: "target", targetId: "1" },
+            prKey: "acme/web/133",
+            prRef: { owner: "acme", repo: "web", number: 133 },
+            onBack: () => {},
+          }),
+        ),
+      );
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      const text = container.textContent ?? "";
+      expect(text).toContain("Fix the login flow");
+      expect(text).toContain(t("en", "common.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      jest.useRealTimers();
+      cleanup();
     }
   });
 });
