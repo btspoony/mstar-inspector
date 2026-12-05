@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { fetchJson } from "../api";
 import type { SpaBoot } from "../boot";
+import { workspaceRefOf } from "../routes";
 import { apiBase } from "../workspace-base";
 import { parseSupportGrants, type SupportGrantRow } from "../pages/data";
 import { ErrorState } from "./state/ErrorState";
@@ -24,14 +25,26 @@ function readGrants(base: string): Promise<SupportGrantRow[] | null> {
 export function SupportNotice({ boot, pathname }: { boot: SpaBoot; pathname: string }) {
   const base = apiBase(pathname);
   const skip = boot.login === null || boot.supportOnly === true || boot.needsWorkspace === true;
-  const [grants, setGrants] = useState<SupportGrantRow[]>([]);
+  const addressedRef = workspaceRefOf(pathname);
+  // The bundle's grants answer for the workspace the document was served for;
+  // a switcher pushState moves the path to another one, so the snapshot only
+  // speaks while both still name the same workspace.
+  const bootGrants =
+    addressedRef !== null && addressedRef === boot.workspaceRef ? boot.supportGrants : undefined;
+  const [grants, setGrants] = useState<SupportGrantRow[]>(bootGrants ?? []);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (skip) return;
-    setGrants([]);
     setFailed(false);
+    // The shell's boot bundle already carries this route's live grants; reading
+    // them again would be a cold round trip per page load.
+    if (bootGrants !== undefined) {
+      setGrants(bootGrants);
+      return;
+    }
+    setGrants([]);
     let live = true;
     readGrants(base).then(
       (parsed) => {
@@ -44,7 +57,7 @@ export function SupportNotice({ boot, pathname }: { boot: SpaBoot; pathname: str
     return () => {
       live = false;
     };
-  }, [base, skip, attempt]);
+  }, [base, skip, attempt, bootGrants]);
 
   if (skip) return null;
   if (failed) {

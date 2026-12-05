@@ -23,9 +23,12 @@ import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
 import { MembersList, WorkspacePanel } from "../../src/spa/pages/MembersPage";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
-import { SettingsView } from "../../src/spa/pages/SettingsPage";
+import {
+  SettingsView,
+  WorkspaceConcurrencyCard,
+  WorkspaceNameCard,
+} from "../../src/spa/pages/SettingsPage";
 import { SupportPage } from "../../src/spa/pages/SupportPage";
-import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
 import { WorkspaceSetupPage } from "../../src/spa/pages/WorkspaceSetupPage";
 import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
@@ -533,15 +536,12 @@ const SURFACES: readonly Surface[] = [
     render: () =>
       withLocation("/dashboard/ws_acme/settings", () =>
         renderLight(
-          createElement(WorkspaceSettingsPage, {
-            boot: {
-              locale: "en",
-              login: "dana",
-              name: "Dana",
-              workspaceRef: "ws_acme",
-              memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
-            },
-          }),
+          createElement(
+            "div",
+            { className: "flex flex-col gap-6" },
+            createElement(WorkspaceNameCard, { locale: "en", storedName: "Acme" }),
+            createElement(WorkspaceConcurrencyCard, { locale: "en" }),
+          ),
         ),
       ),
   },

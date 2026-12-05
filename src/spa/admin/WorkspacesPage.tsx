@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from "react";
+import { memo, useCallback, useDeferredValue, useMemo, useState, type SubmitEvent } from "react";
 import {
   Button,
   CardContent,
@@ -190,68 +190,30 @@ function OfficialWorkspaceCard({
   );
 }
 
-export function WorkspacesPage({ locale }: { locale: Locale }) {
-  const { state, reload, update } = useLoaded(readWorkspaces);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [refusal, setRefusal] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
-  const [slugTarget, setSlugTarget] = useState<WorkspaceRow | null>(null);
-  const [slugDraft, setSlugDraft] = useState("");
-  const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
-
-  async function changePlan(target: WorkspaceRow, planId: string) {
-    if (planId === target.planId) return;
-    const previousId = target.planId;
-    const previousName = target.planName;
-    setBusy(target.id);
-    setRefusal(null);
-    const apply = (id: string, name: string) =>
-      update((workspaces) =>
-        workspaces.map((item) => (item.id === target.id ? { ...item, planId: id, planName: name } : item)),
-      );
-    apply(planId, planLabel(locale, planId));
-    try {
-      await setPlan(target.id, planId);
-      reload();
-    } catch (error) {
-      apply(previousId, previousName);
-      const generic = t(locale, "admin.workspaces.planChangeFailed", { name: target.name });
-      setRefusal(
-        error instanceof AdminWriteError
-          ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
-          : generic,
-      );
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const target = slugTarget;
-    if (!target) return;
-    setBusy(target.id);
-    setSlugRefusal(null);
-    try {
-      await setWorkspaceSlug(target.id, slugDraft.trim());
-      update((workspaces) =>
-        workspaces.map((item) =>
-          item.id === target.id ? { ...item, slug: slugDraft.trim() } : item,
-        ),
-      );
-      setSlugTarget(null);
-    } catch (error) {
-      const generic = t(locale, "admin.workspaces.slugChangeFailed", { name: target.name });
-      setSlugRefusal(
-        error instanceof AdminWriteError
-          ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
-          : generic,
-      );
-    } finally {
-      setBusy(null);
-    }
-  }
-
+/**
+ * The page's expensive subtree: one Radix plan selector per row. Memoized so an
+ * urgent search keystroke (whose deferred query has not committed yet) skips it
+ * entirely; the table only re-renders when the deferred rows, page state, or a
+ * stable callback actually change. Exported so the render-isolation test can
+ * mount it directly.
+ */
+export const WorkspacesTable = memo(function WorkspacesTable({
+  locale,
+  rows,
+  total,
+  query,
+  busy,
+  onPlanChange,
+  onEditSlug,
+}: {
+  locale: Locale;
+  rows: readonly WorkspaceRow[];
+  total: number;
+  query: string;
+  busy: boolean;
+  onPlanChange: (row: WorkspaceRow, planId: string) => void;
+  onEditSlug: (row: WorkspaceRow) => void;
+}) {
   const columns: DataTableColumn<WorkspaceRow>[] = [
     {
       header: t(locale, "admin.workspaces.workspaceColumn"),
@@ -265,13 +227,9 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
               type="button"
               variant="ghost"
               size="xs"
-              disabled={busy !== null}
+              disabled={busy}
               aria-label={t(locale, "admin.workspaces.slugAria", { name: row.name })}
-              onClick={() => {
-                setSlugTarget(row);
-                setSlugDraft(row.slug);
-                setSlugRefusal(null);
-              }}
+              onClick={() => onEditSlug(row)}
             >
               {t(locale, "admin.workspaces.slugAction")}
             </Button>
@@ -303,8 +261,8 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
       cell: (row) => (
         <Select
           value={row.planId}
-          disabled={busy !== null}
-          onValueChange={(planId) => void changePlan(row, planId)}
+          disabled={busy}
+          onValueChange={(planId) => onPlanChange(row, planId)}
         >
           <SelectTrigger size="sm" aria-label={t(locale, "admin.workspaces.planAria", { name: row.name })}>
             <SelectValue>{planLabel(locale, row.planId, row.planName)}</SelectValue>
@@ -323,6 +281,114 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
   ];
 
   return (
+    <DataTable
+      columns={columns}
+      rows={rows}
+      rowKey={(row) => row.id}
+      empty={
+        query !== "" && total > 0 ? (
+          <EmptyState
+            title={t(locale, "admin.search.emptyTitle")}
+            description={t(locale, "admin.search.emptyDescription")}
+          />
+        ) : (
+          <EmptyState
+            title={t(locale, "admin.workspaces.emptyTitle")}
+            description={t(locale, "admin.workspaces.emptyDescription")}
+          />
+        )
+      }
+    />
+  );
+});
+
+export function WorkspacesPage({ locale }: { locale: Locale }) {
+  const { state, reload, update } = useLoaded(readWorkspaces);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  // Radix-backed plan selectors make every row expensive; the input stays
+  // immediate while filtering follows the settled keystroke.
+  const deferredSearch = useDeferredValue(search);
+  const [slugTarget, setSlugTarget] = useState<WorkspaceRow | null>(null);
+  const [slugDraft, setSlugDraft] = useState("");
+  const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
+
+  const changePlan = useCallback(
+    async (target: WorkspaceRow, planId: string): Promise<void> => {
+      if (planId === target.planId) return;
+      const previousId = target.planId;
+      const previousName = target.planName;
+      setBusy(target.id);
+      setRefusal(null);
+      const apply = (id: string, name: string) =>
+        update((workspaces) =>
+          workspaces.map((item) => (item.id === target.id ? { ...item, planId: id, planName: name } : item)),
+        );
+      apply(planId, planLabel(locale, planId));
+      try {
+        await setPlan(target.id, planId);
+        reload();
+      } catch (error) {
+        apply(previousId, previousName);
+        const generic = t(locale, "admin.workspaces.planChangeFailed", { name: target.name });
+        setRefusal(
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        );
+      } finally {
+        setBusy(null);
+      }
+    },
+    [locale, update, reload],
+  );
+
+  const editSlug = useCallback((row: WorkspaceRow): void => {
+    setSlugTarget(row);
+    setSlugDraft(row.slug);
+    setSlugRefusal(null);
+  }, []);
+
+  const workspaces = state.status === "ready" ? state.data : null;
+  const query = deferredSearch.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (workspaces === null) return [];
+    if (query === "") return workspaces;
+    return workspaces.filter((row) =>
+      [row.name, row.id, row.slug, row.ownerLogin ?? ""].some((field) =>
+        field.toLowerCase().includes(query),
+      ),
+    );
+  }, [workspaces, query]);
+
+  async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = slugTarget;
+    if (!target) return;
+    setBusy(target.id);
+    setSlugRefusal(null);
+    try {
+      await setWorkspaceSlug(target.id, slugDraft.trim());
+      update((workspaces) =>
+        workspaces.map((item) =>
+          item.id === target.id ? { ...item, slug: slugDraft.trim() } : item,
+        ),
+      );
+      setSlugTarget(null);
+    } catch (error) {
+      const generic = t(locale, "admin.workspaces.slugChangeFailed", { name: target.name });
+      setSlugRefusal(
+        error instanceof AdminWriteError
+          ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+          : generic,
+      );
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
     <section className="flex flex-col gap-6">
       <PageHeader
         title={t(locale, "admin.nav.workspaces")}
@@ -330,48 +396,30 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
         actions={<ConsolePath page="workspaces" />}
       />
       <Screen state={state} failed={t(locale, "admin.workspaces.loadFailed")} onRetry={reload} locale={locale}>
-        {(workspaces) => {
-          const query = search.trim().toLowerCase();
-          const filtered = query
-            ? workspaces.filter((row) =>
-                [row.name, row.id, row.slug, row.ownerLogin ?? ""].some((field) =>
-                  field.toLowerCase().includes(query),
-                ),
-              )
-            : workspaces;
-          return (
-            <div className="flex flex-col gap-4">
-              <OfficialWorkspaceCard locale={locale} workspaces={workspaces} />
-              <TableSearch
-                locale={locale}
-                value={search}
-                onChange={setSearch}
-                shown={filtered.length}
-                total={workspaces.length}
-                placeholderKey="admin.search.placeholder"
-              />
-              {refusal ? <PageNotice kind="error" message={refusal} /> : null}
-              <DataTable
-                columns={columns}
-                rows={filtered}
-                rowKey={(row) => row.id}
-                empty={
-                  query && workspaces.length > 0 ? (
-                    <EmptyState
-                      title={t(locale, "admin.search.emptyTitle")}
-                      description={t(locale, "admin.search.emptyDescription")}
-                    />
-                  ) : (
-                    <EmptyState
-                      title={t(locale, "admin.workspaces.emptyTitle")}
-                      description={t(locale, "admin.workspaces.emptyDescription")}
-                    />
-                  )
-                }
-              />
-            </div>
-          );
-        }}
+        {(loaded) => (
+          <div className="flex flex-col gap-4">
+            <OfficialWorkspaceCard locale={locale} workspaces={loaded} />
+            <TableSearch
+              locale={locale}
+              value={search}
+              onChange={setSearch}
+              shown={filtered.length}
+              total={loaded.length}
+              placeholderKey="admin.search.placeholder"
+              pending={deferredSearch !== search}
+            />
+            {refusal ? <PageNotice kind="error" message={refusal} /> : null}
+            <WorkspacesTable
+              locale={locale}
+              rows={filtered}
+              total={loaded.length}
+              query={query}
+              busy={busy !== null}
+              onPlanChange={changePlan}
+              onEditSlug={editSlug}
+            />
+          </div>
+        )}
       </Screen>
       <Dialog
         open={slugTarget !== null}

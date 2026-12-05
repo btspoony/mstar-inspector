@@ -83,11 +83,30 @@ const CONSUMER = botPayload({
   },
 });
 
-async function mountBot(payload: Record<string, unknown>) {
+async function openConfigTab(win: ReturnType<typeof installDom>["win"], container: Element): Promise<void> {
+  const tab = [...container.querySelectorAll('[role="tab"]')].find(
+    (node) => node.textContent === t("en", "botDetail.tab.config"),
+  );
+  if (tab === undefined) return;
+  const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const events = [pointer("pointerdown"), mouse("mousedown"), pointer("pointerup"), mouse("mouseup"), mouse("click")] as unknown as Event[];
+  await act(async () => {
+    for (const event of events) tab.dispatchEvent(event);
+  });
+  for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+}
+
+async function mountBot(
+  payload: Record<string, unknown>,
+  { openConfig = true }: { openConfig?: boolean } = {},
+) {
   const { win, cleanup } = installDom("https://worker.local/dashboard/acme/bots/bot-1");
   const realFetch = globalThis.fetch;
+  const calls: string[] = [];
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input);
+    calls.push(url);
     if (url.includes("/api/review-bots/bot-1/bot")) return Response.json(payload);
     if (url.endsWith("/api/review-bots/bot-1/models")) return Response.json({ groups: [] });
     if (url.includes("/api/provider-catalog")) {
@@ -102,12 +121,15 @@ async function mountBot(payload: Record<string, unknown>) {
   try {
     await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
     for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    if (openConfig) await openConfigTab(win, container as unknown as Element);
   } catch (err) {
     globalThis.fetch = realFetch;
     throw err;
   }
   return {
+    win,
     container,
+    calls,
     text: () => container.textContent ?? "",
     async close() {
       await act(async () => root.unmount());
@@ -230,6 +252,52 @@ describe("the owner face", () => {
       expect(input?.disabled).toBe(false);
       expect(input?.value).toBe("2");
       expect(face.text()).not.toContain(t("en", "botDetail.share.inactiveHint"));
+    } finally {
+      await face.close();
+    }
+  });
+});
+
+describe("mounted App links", () => {
+  test("a mounted App opens in place instead of reloading the document", async () => {
+    const face = await mountBot(botPayload(), { openConfig: false });
+    try {
+      const link = [...face.container.querySelectorAll("a")].find(
+        (node) => node.textContent === "Wood's Inspector",
+      );
+      expect(link).toBeDefined();
+      const event = new face.win.MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      });
+      const scope = globalThis as unknown as Record<string, unknown>;
+      const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+      scope.PopStateEvent = (face.win as unknown as Record<string, unknown>).PopStateEvent ?? face.win.Event;
+      try {
+        await act(async () => {
+          link?.dispatchEvent(event);
+        });
+      } finally {
+        if (prevPopState === undefined) delete scope.PopStateEvent;
+        else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+      }
+      expect(event.defaultPrevented).toBe(true);
+      expect(face.win.location.pathname).toBe("/dashboard/acme/apps/4803300");
+    } finally {
+      await face.close();
+    }
+  });
+});
+
+describe("the config-only reads", () => {
+  test("opening 概览 reads neither the model options nor the provider catalog", async () => {
+    const face = await mountBot(botPayload(), { openConfig: false });
+    try {
+      expect(face.text()).toContain(t("en", "bots.fieldCapability"));
+      expect(face.text()).not.toContain(t("en", "settings.providers.title"));
+      expect(face.calls.some((url) => url.endsWith("/api/review-bots/bot-1/models"))).toBe(false);
+      expect(face.calls.some((url) => url.includes("/api/provider-catalog"))).toBe(false);
     } finally {
       await face.close();
     }
@@ -438,6 +506,7 @@ describe("a confirmed archive whose re-read fails", () => {
     try {
       await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      await openConfigTab(win, container as unknown as Element);
 
       await click(buttonWith(t("en", "botDetail.archive.open"), container as unknown as ParentNode));
 
@@ -526,6 +595,7 @@ describe("a confirmed restore whose re-read fails", () => {
     try {
       await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      await openConfigTab(win, container as unknown as Element);
 
       // The restore write succeeds but its re-read fails: the confirmed write
       // wins over the stale payload, so the config stays LOCKED even though the

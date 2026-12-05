@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import {
@@ -10,11 +10,12 @@ import {
   SelectValue,
   StatusBadge,
 } from "@design-system";
-import { fetchJson } from "../api";
+import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
+import { PageNotice } from "./PageNotice";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
@@ -42,6 +43,25 @@ export type DeliverySummaryLine = {
   last_webhook_at: string | null;
 };
 
+/** The repo/type filter vocabulary read once from the facet-bearing payload. */
+export type DeliveryFacets = { repos: string[]; types: string[] };
+
+/**
+ * A page read with `include_facets=0` carries empty repo/type lists; the
+ * facets the tab already read stay its filter vocabulary.
+ */
+export function withDeliveryFacets(
+  page: DeliveryStatusPage,
+  facets: DeliveryFacets | null,
+): DeliveryStatusPage {
+  if (facets === null) return page;
+  return {
+    ...page,
+    repos: page.repos.length > 0 ? page.repos : facets.repos,
+    types: page.types.length > 0 ? page.types : facets.types,
+  };
+}
+
 export function AppDeliveryTab({
   locale,
   appId,
@@ -53,41 +73,113 @@ export function AppDeliveryTab({
 }) {
   const [filters, setFilters] = useState<DeliveryFilters>(EMPTY_FILTERS);
   const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<DeliveryStatusPage | null>(null);
-  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [page, setPage] = useState<DeliveryStatusPage | null>(() =>
+    parseDeliveryPage(
+      cachedApiJson<unknown>(appDeliveriesUrl(apiBase(), appId, EMPTY_FILTERS, 0)).snapshot,
+    ),
+  );
+  const [state, setState] = useState<"loading" | "ok" | "error">(
+    page === null ? "loading" : "ok",
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const forceNextRead = useRef(false);
+  const refreshFacets = useRef(false);
+  const latestPage = useRef<DeliveryStatusPage | null>(page);
+  latestPage.current = page;
+  // Tab-owned facet vocabulary: read once from the first payload that
+  // carried it, then reused while later pages ask for rows only. An explicit
+  // refresh reads it again so new repositories/types become selectable.
+  const facets = useRef<DeliveryFacets | null>(
+    page === null ? null : { repos: page.repos, types: page.types },
+  );
 
   useEffect(() => {
     let cancelled = false;
-    setState("loading");
-    fetchJson(appDeliveriesUrl(apiBase(), appId, filters, offset))
+    const force = forceNextRead.current;
+    forceNextRead.current = false;
+    const freshFacets = refreshFacets.current;
+    refreshFacets.current = false;
+    // The default first page owns the facet-bearing read, so a warm remount
+    // asks the same address its initializer seeded instead of a cold twin.
+    const firstPage =
+      offset === 0 && filters.repo === "" && filters.since === "" && filters.type === "";
+    const includeFacets = freshFacets || facets.current === null || firstPage;
+    const cached = cachedApiJson<unknown>(
+      appDeliveriesUrl(apiBase(), appId, filters, offset, includeFacets),
+      { force },
+    );
+    const settle = (parsed: DeliveryStatusPage): DeliveryStatusPage => {
+      if (includeFacets) {
+        // A facet read replaces the vocabulary verbatim, empty lists included.
+        facets.current = { repos: parsed.repos, types: parsed.types };
+        return parsed;
+      }
+      return withDeliveryFacets(parsed, facets.current);
+    };
+    const parsedSnapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
+    const snapshot = parsedSnapshot === null ? null : settle(parsedSnapshot);
+    const warm = snapshot ?? (force ? latestPage.current : null);
+    setRefreshing(force);
+    if (!force) setNotice(null);
+    if (!force) {
+      if (snapshot === null) setState("loading");
+      else {
+        setPage(snapshot);
+        setState("ok");
+      }
+    }
+    cached.promise
       .then((raw) => {
         if (cancelled) return;
+        setRefreshing(false);
         const parsed = parseDeliveryPage(raw);
         if (parsed === null) {
-          setState("error");
+          if (warm === null) setState("error");
+          else {
+            setPage(warm);
+            setState("ok");
+            setNotice(t(locale, "common.loadFailed"));
+          }
           return;
         }
-        setPage(parsed);
+        setPage(settle(parsed));
         setState("ok");
+        setNotice(null);
       })
       .catch(() => {
-        if (!cancelled) setState("error");
+        if (cancelled) return;
+        setRefreshing(false);
+        if (warm === null) setState("error");
+        else {
+          setPage(warm);
+          setState("ok");
+          setNotice(t(locale, "common.loadFailed"));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [appId, filters, offset, reloadNonce]);
+  }, [appId, filters, offset, reloadNonce, locale]);
+
+  function reload(): void {
+    forceNextRead.current = true;
+    refreshFacets.current = true;
+    setReloadNonce((nonce) => nonce + 1);
+  }
 
   function applyFilter(next: Partial<DeliveryFilters>): void {
     setFilters((previous) => ({ ...previous, ...next }));
     setOffset(0);
   }
 
+  const busy = state === "loading" || refreshing;
   return (
-    <div aria-busy={state === "loading"}>
+    <div aria-busy={busy}>
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {state === "error" ? (
-        <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
+        <ErrorState locale={locale} onRetry={reload} />
       ) : (
         <DeliveryStatusView
           locale={locale}
@@ -95,10 +187,10 @@ export function AppDeliveryTab({
           page={page}
           filters={filters}
           offset={offset}
-          loading={state === "loading"}
+          loading={busy}
           onFilter={applyFilter}
           onPage={setOffset}
-          onReload={() => setReloadNonce((nonce) => nonce + 1)}
+          onReload={reload}
         />
       )}
     </div>

@@ -109,24 +109,73 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("switching faces moves the active panel and keeps the other one mounted", async () => {
+  test("the hidden face mounts only when opened and stays mounted afterwards", async () => {
     const page = await mountPage("en");
     const [quotaTab, configurationTab] = pageTabs(page.container);
     const panels = () => [...page.container.querySelectorAll('[data-slot="tabs-content"]')];
 
+    // Opening the page fills the quota face alone: the configuration cards
+    // (and their reads) wait for the tab.
     expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["active", "inactive"]);
     expect(panels()[0]!.textContent).toContain(t("en", "workspace.quotaCreditsLabel"));
-    expect(panels()[1]!.textContent).toContain(t("en", "workspace.concurrencyHeading"));
+    expect(panels()[1]!.textContent).toBe("");
+    expect(page.container.textContent ?? "").not.toContain(t("en", "workspace.concurrencyHeading"));
 
     await click(page.win, configurationTab);
     expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["inactive", "active"]);
-    expect(panels()[1]!.textContent).toContain(t("en", "workspace.concurrencyHeading"));
-    expect(panels()[1]!.textContent).toContain(t("en", "workspace.nameHeading"));
+    const configuration = panels()[1]!;
+    expect(configuration.textContent).toContain(t("en", "workspace.concurrencyHeading"));
+    expect(configuration.textContent).toContain(t("en", "workspace.nameHeading"));
     expect(panels()[0]!.textContent).toContain("37.50 / 100.00");
 
     await click(page.win, quotaTab);
     expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["active", "inactive"]);
+    // The visited face is kept alive, not remounted.
+    expect(panels()[1]).toBe(configuration);
+    expect(configuration.textContent).toContain(t("en", "workspace.concurrencyHeading"));
     await page.close();
+  });
+
+  test("the configuration reads wait for the tab; a revisit re-reads nothing", async () => {
+    const { win, cleanup } = installDom(`http://localhost${PATH}`);
+    const realFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/settings/review-usage")) {
+        return json({ month: "2026-11", sharedReviews: 12, ownReviews: 0, sharedBot: "available", quota: QUOTA });
+      }
+      if (url.endsWith("/api/settings/concurrency")) {
+        return json({ concurrency: 8, min: 1, max: 32, degraded: false });
+      }
+      if (url.endsWith("/api/settings/check-min-score")) {
+        return json({ min_score: 60, min: 3, max: 100, degraded: false });
+      }
+      return json({ grants: [] });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await act(async () => {});
+      expect(calls).toEqual(["/dashboard/ws_acme/api/settings/review-usage"]);
+
+      const tabs = () => [...container.querySelectorAll('[role="tab"]')];
+      await click(win, tabs()[1]);
+      expect(calls).toContain("/dashboard/ws_acme/api/settings/concurrency");
+      expect(calls).toContain("/dashboard/ws_acme/api/settings/check-min-score");
+      const configurationReads = calls.length;
+
+      await click(win, tabs()[0]);
+      await click(win, tabs()[1]);
+      expect(calls).toHaveLength(configurationReads);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 
   test("switching the workspace reloads the quota face with the new workspace's spend", async () => {

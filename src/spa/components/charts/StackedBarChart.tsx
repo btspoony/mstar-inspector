@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { chartClasses, type ChartSlot } from "./chartSlots";
@@ -55,7 +56,7 @@ export function stackedXAxisInterval(
   return step - 1;
 }
 
-export function StackedBarChart({
+export const StackedBarChart = memo(function StackedBarChart({
   buckets,
   series,
   ariaLabel,
@@ -141,4 +142,4 @@ export function StackedBarChart({
       </RBarChart>
     </div>
   );
-}
+});

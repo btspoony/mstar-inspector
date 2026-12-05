@@ -100,7 +100,6 @@ function renderDetail(payload: SettingsPayload) {
       locale: "en",
       appId: "1",
       payload,
-      groups: [],
       notice: null,
       search,
       onReload: noReload,
@@ -244,20 +243,36 @@ describe("pull requests data plane (pure helpers)", () => {
   test("a ledger read stamped for another scope derives to a clean loading face", () => {
     const targetOne: ListRead = {
       scope: "target:1",
+      url: "/dashboard/api/targets/1/pull-requests",
       rows: [ROW_OPEN],
       repos: ["acme/web"],
       kind: "ok",
     };
-    expect(currentListRead(targetOne, "target:2")).toEqual({
+    expect(currentListRead(targetOne, "target:2", targetOne.url)).toEqual({
       scope: "target:2",
+      url: targetOne.url,
       rows: null,
       repos: null,
       kind: "loading",
     });
-    expect(currentListRead(targetOne, "target:1")).toBe(targetOne);
-    expect(currentListRead(targetOne, "workspace").rows).toBeNull();
-    expect(currentListRead({ scope: "target:1", rows: null, repos: null, kind: "error" }, "target:2")).toEqual({
+    expect(currentListRead(targetOne, "target:1", targetOne.url)).toBe(targetOne);
+    expect(currentListRead(targetOne, "target:1", "/dashboard/api/targets/1/pull-requests?repo=acme%2Fweb")).toEqual({
+      scope: "target:1",
+      url: "/dashboard/api/targets/1/pull-requests?repo=acme%2Fweb",
+      rows: null,
+      repos: null,
+      kind: "loading",
+    });
+    expect(currentListRead(targetOne, "workspace", targetOne.url).rows).toBeNull();
+    expect(
+      currentListRead(
+        { scope: "target:1", url: targetOne.url, rows: null, repos: null, kind: "error" },
+        "target:2",
+        targetOne.url,
+      ),
+    ).toEqual({
       scope: "target:2",
+      url: targetOne.url,
       rows: null,
       repos: null,
       kind: "loading",
@@ -555,10 +570,35 @@ describe("pull requests tab (mounted)", () => {
 
       const allOptions = await openOptions();
       await press(win, allOptions[0] as unknown as Element);
-      expect(unfilteredReads()).toHaveLength(2);
-      await act(async () => resolve("/pull-requests", jsonResponse(payload)));
+      // The unfiltered list is still warm: no new read, and its row is back.
+      expect(unfilteredReads()).toHaveLength(1);
       await act(async () => {});
       expect(container.textContent ?? "").toContain("Add the export button");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a failed new repository filter never relabels the previous rows", async () => {
+    const { container, text, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    try {
+      await act(async () =>
+        resolve("/pull-requests", jsonResponse({ pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] })),
+      );
+      await act(async () => {});
+      expect(text()).toContain("Add the export button");
+
+      await press(win, container.querySelector('[role="combobox"]'));
+      const option = [...win.document.querySelectorAll('[role="option"]')].find(
+        (row) => row.textContent === "acme/api",
+      );
+      await press(win, option as unknown as Element);
+      await act(async () => resolve("repo=acme%2Fapi", new Response("boom", { status: 500 })));
+      await act(async () => {});
+
+      expect(text()).toContain(t("en", "common.loadFailed"));
+      expect(text()).not.toContain("Add the export button");
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
     } finally {
       await unmount();
     }
@@ -598,8 +638,8 @@ describe("pull requests tab (mounted)", () => {
         "acme/web",
       ]);
       await press(win, options[0] as unknown as Element);
-      expect(unfilteredReads()).toHaveLength(2);
-      await act(async () => resolve("/pull-requests", jsonResponse(payload)));
+      // The unfiltered list is still warm: no new read, and its row is back.
+      expect(unfilteredReads()).toHaveLength(1);
       await act(async () => {});
       expect(container.textContent ?? "").toContain("Add the export button");
     } finally {
@@ -685,18 +725,24 @@ describe("pull requests tab (mounted)", () => {
           (button) => button.textContent === t("en", "pullRequests.backToList"),
         ),
       );
+      // The list is warm: Back paints it without a read.
+      expect(listReads()).toHaveLength(1);
+      expect(text()).toContain("Add the export button");
+
+      // An explicit refresh forces the read, and this one fails.
+      const refresh = [...container.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === t("en", "pullRequests.refreshAria"),
+      );
+      await press(win, refresh);
       expect(listReads()).toHaveLength(2);
       await act(async () => resolve("/pull-requests", new Response("boom", { status: 500 })));
       await act(async () => {});
+      // The warm list stays mounted; the failure is announced, not swapped in.
       expect(container.querySelector('[role="alert"]')).not.toBeNull();
       expect(text()).toContain(t("en", "common.loadFailed"));
-      expect(text()).not.toContain("Add the export button");
+      expect(text()).toContain("Add the export button");
 
-      const retry = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "common.retry"),
-      );
-      expect(retry).toBeDefined();
-      await press(win, retry);
+      await press(win, refresh);
       expect(listReads()).toHaveLength(3);
       await act(async () => resolve("/pull-requests", jsonResponse({ pull_requests: [ROW_CLOSED] })));
       await act(async () => {});

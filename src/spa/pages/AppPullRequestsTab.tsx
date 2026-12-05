@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -11,12 +11,14 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   StatusBadge,
 } from "@design-system";
-import { fetchJson } from "../api";
+import { cachedApiJson, normalizeCacheKey } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { PageNotice } from "./PageNotice";
 import { PullRequestDetail } from "./PullRequestDetail";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
@@ -41,6 +43,8 @@ import {
  */
 export type ListRead = {
   scope: string;
+  /** Normalized request URL: a filter change is a different read, not a refresh. */
+  url: string;
   rows: PullRequestRow[] | null;
   repos: string[] | null;
   kind: "loading" | "ok" | "error";
@@ -51,8 +55,10 @@ export type ListRead = {
  * the stale frame: an effect runs after paint, so the previous scope's rows
  * would still be the frame the operator saw.
  */
-export function currentListRead(read: ListRead, scope: string): ListRead {
-  return read.scope === scope ? read : { scope, rows: null, repos: null, kind: "loading" };
+export function currentListRead(read: ListRead, scope: string, url: string): ListRead {
+  return read.scope === scope && read.url === url
+    ? read
+    : { scope, url, rows: null, repos: null, kind: "loading" };
 }
 /**
  * The Pull requests tab of a repository detail page — the ledger of every PR
@@ -89,42 +95,97 @@ export function AppPullRequestsTab({
   onSearch: (next: AppDetailSearch) => void;
 }) {
   const scopeKey = readScopeKey(scope);
-  const [read, setRead] = useState<ListRead>({ scope: scopeKey, rows: null, repos: null, kind: "loading" });
-  const current = currentListRead(read, scopeKey);
+  const initialUrl = scopedPullRequestsUrl(apiBase(), scope);
+  const initialKey = normalizeCacheKey(initialUrl);
+  const [read, setRead] = useState<ListRead>(() => {
+    const snapshot = parsePullRequestList(cachedApiJson<unknown>(initialUrl).snapshot);
+    return snapshot === null
+      ? { scope: scopeKey, url: initialKey, rows: null, repos: null, kind: "loading" }
+      : { scope: scopeKey, url: initialKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" };
+  });
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const forceNextRead = useRef(false);
+  const latestRead = useRef(read);
+  latestRead.current = read;
   const [repoFilter, setRepoFilter] = useState<{ scope: string; value: string }>({
     scope: scopeKey,
     value: "",
   });
   const repoFilterValue = repoFilter.scope === scopeKey ? repoFilter.value : "";
+  const requestUrl = scopedPullRequestsUrl(
+    apiBase(),
+    scope,
+    repoFilterValue === "" ? undefined : repoFilterValue,
+  );
+  const requestKey = normalizeCacheKey(requestUrl);
+  const current = currentListRead(read, scopeKey, requestKey);
   const repoOptions = insightsRepoOptions(current.repos ?? [], repoFilterValue);
   const ref = search.pr === "" ? null : pullRequestRefOf(search.pr);
   const detailOpen = ref !== null;
   useEffect(() => {
     if (detailOpen) return;
     let cancelled = false;
-    const carry = (previous: ListRead): Pick<ListRead, "rows" | "repos"> =>
-      previous.scope === scopeKey
-        ? { rows: previous.rows, repos: previous.repos }
-        : { rows: null, repos: null };
-    setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "loading" }));
-    fetchJson(scopedPullRequestsUrl(apiBase(), scope, repoFilterValue === "" ? undefined : repoFilterValue))
+    const url = requestUrl;
+    const force = forceNextRead.current;
+    forceNextRead.current = false;
+    const readUrl = normalizeCacheKey(url);
+    const carry = (previous: ListRead): Pick<ListRead, "rows" | "repos"> => ({
+      // Rows belong to the request that produced them; the repo filter list is
+      // the scope's toolbar data and may survive a failed filter read.
+      rows: previous.scope === scopeKey && previous.url === readUrl ? previous.rows : null,
+      repos: previous.scope === scopeKey ? previous.repos : null,
+    });
+    const cached = cachedApiJson<unknown>(url, { force });
+    const snapshot = cached.snapshot === null ? null : parsePullRequestList(cached.snapshot);
+    const prior = currentListRead(latestRead.current, scopeKey, readUrl);
+    const warm =
+      snapshot ??
+      (prior.kind === "ok" && prior.rows !== null
+        ? { rows: prior.rows, repos: prior.repos }
+        : null);
+    setRefreshing(force);
+    if (!force) {
+      // An explicit refresh keeps the mounted list; only its controls go busy.
+      setNotice(null);
+      if (snapshot !== null) {
+        setRead({ scope: scopeKey, url: readUrl, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" });
+      } else {
+        setRead((previous) => ({ scope: scopeKey, url: readUrl, ...carry(previous), kind: "loading" }));
+      }
+    }
+    cached.promise
       .then((raw) => {
         if (cancelled) return;
+        setRefreshing(false);
         const parsed = parsePullRequestList(raw);
         if (!parsed) {
-          setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+          if (warm !== null) {
+            setRead({ scope: scopeKey, url: readUrl, rows: warm.rows, repos: warm.repos, kind: "ok" });
+            setNotice(t(locale, "common.loadFailed"));
+          } else {
+            setRead((previous) => ({ scope: scopeKey, url: readUrl, ...carry(previous), kind: "error" }));
+          }
           return;
         }
-        setRead({ scope: scopeKey, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
+        setRead({ scope: scopeKey, url: readUrl, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
+        setNotice(null);
       })
       .catch(() => {
-        if (!cancelled) setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+        if (cancelled) return;
+        setRefreshing(false);
+        if (warm !== null) {
+          setRead({ scope: scopeKey, url: readUrl, rows: warm.rows, repos: warm.repos, kind: "ok" });
+          setNotice(t(locale, "common.loadFailed"));
+        } else {
+          setRead((previous) => ({ scope: scopeKey, url: readUrl, ...carry(previous), kind: "error" }));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, detailOpen, reloadNonce, repoFilterValue]);
+  }, [scopeKey, detailOpen, reloadNonce, repoFilterValue, locale, requestUrl]);
   function openPr(row: PullRequestRow): void {
     onSearch({ ...search, pr: `${row.owner}/${row.repo}/${row.number}` });
   }
@@ -144,11 +205,17 @@ export function AppPullRequestsTab({
     );
   }
   return (
-    <div className="flex flex-col gap-6" aria-busy={current.kind === "loading"}>
+    <div className="flex flex-col gap-6" aria-busy={current.kind === "loading" || refreshing}>
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {current.kind === "loading" && current.rows === null ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {t(locale, "common.loading")}
-        </p>
+        <div data-slot="pr-list-skeleton" role="status" className="flex flex-col gap-2">
+          <span className="sr-only">{t(locale, "common.loading")}</span>
+          <div aria-hidden="true" className="flex flex-col gap-2">
+            {Array.from({ length: 4 }, (_, row) => (
+              <Skeleton key={row} className="h-10 w-full rounded-md" />
+            ))}
+          </div>
+        </div>
       ) : null}
       <div className="flex flex-wrap items-center justify-end gap-3">
         <Select
@@ -178,14 +245,23 @@ export function AppPullRequestsTab({
           variant="ghost"
           size="sm"
           aria-label={t(locale, "pullRequests.refreshAria")}
-          disabled={current.kind === "loading"}
-          onClick={() => setReloadNonce((nonce) => nonce + 1)}
+          disabled={current.kind === "loading" || refreshing}
+          onClick={() => {
+            forceNextRead.current = true;
+            setReloadNonce((nonce) => nonce + 1);
+          }}
         >
           <RefreshCw aria-hidden="true" />
         </Button>
       </div>
       {current.kind === "error" ? (
-        <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
+        <ErrorState
+          locale={locale}
+          onRetry={() => {
+            forceNextRead.current = true;
+            setReloadNonce((nonce) => nonce + 1);
+          }}
+        />
       ) : current.rows !== null ? (
         <PullRequestsListView locale={locale} rows={current.rows} onOpen={openPr} />
       ) : null}

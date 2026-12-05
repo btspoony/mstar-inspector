@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
+import { PREFETCH_INTENT_MS, cachedApiJson } from "../../src/spa/query-cache";
 import type { SpaBoot } from "../../src/spa/boot";
 import {
   AddRepositoryDialogBody,
@@ -12,6 +13,7 @@ import {
   repositoryCountLabel,
   TargetDetailPage,
   TargetsPage,
+  loadTargetDetail,
   TargetsView,
   targetStatusPill,
 } from "../../src/spa/pages/TargetsPage";
@@ -1484,7 +1486,10 @@ describe("the list failure face", () => {
       expect(addButton).toBeDefined();
 
       await view.click(addButton as unknown as DomElement | undefined);
-      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.noApps"));
+      // The read starts with the dialog, so the App step states that it is
+      // loading instead of claiming the workspace has no App.
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "common.loading"));
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
 
       releaseApps();
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
@@ -1531,29 +1536,148 @@ describe("the list failure face", () => {
     }
   });
 
-  test("a failed Apps read degrades the add panel instead of blanking the list", async () => {
+  test("a failed Apps read shows its failure and retry inside the open dialog, not noApps", async () => {
+    let appsReads = 0;
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
-      if (wire.url.endsWith("/api/apps")) return wireJson({ error: "boom" }, 500);
+      if (wire.url.endsWith("/api/apps")) {
+        appsReads += 1;
+        return appsReads === 1 ? wireJson({ error: "boom" }, 500) : appsWirePayload();
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return wireJson({ targets: [row({ repo_id: 501, repo_name: "api" })] });
+      }
+      if (wire.url.endsWith("/installation-repositories")) {
+        return listing([{ repo_id: 501, owner: "acme", name: "api" }]);
+      }
+      return wireJson({});
+    });
+    const retryInDialog = () =>
+      [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+    try {
+      expect(view.text()).toContain("acme/api");
+      expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps"))).toBe(false);
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      expect(addButton).toBeDefined();
+      await view.click(addButton as unknown as DomElement | undefined);
+
+      // The failed read degrades the dialog itself and leaves the list mounted.
+      expect(view.text()).toContain("acme/api");
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
+      expect(retryInDialog()).toBeDefined();
+
+      await view.click(retryInDialog() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(2);
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.querySelectorAll('[data-slot="add-app-card"]').length).toBeGreaterThan(0);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a Free locked dialog keeps the App-read failure and retry inside the modal", async () => {
+    let appsReads = 0;
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        appsReads += 1;
+        if (appsReads === 2) return wireJson({ error: "boom" }, 500);
+        return appsWirePayload(
+          [availableCard({ is_platform: true })],
+          {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "bot-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: true,
+            },
+          },
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return wireJson({ targets: [row({ repo_id: 501, repo_name: "api" })] });
+      }
+      return wireJson({});
+    });
+    const addButton = () =>
+      [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+    const dialog = () => view.dialog();
+    const appFailure = () => dialog()?.querySelector('[data-slot="add-apps-read-failed"]') ?? null;
+    const retryInDialog = () =>
+      [...(dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+    const cancelInDialog = () =>
+      [...(dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.cancel"),
+      );
+    try {
+      await view.click(addButton() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(1);
+      expect(appFailure()).toBeNull();
+      await view.click(cancelInDialog() as unknown as DomElement | undefined);
+      expect(dialog()).toBeNull();
+
+      // Reopen with the App read failing: the prior default still locks the
+      // Free dialog, and the failure must still be visible inside it.
+      await view.click(addButton() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(2);
+      const failure = appFailure();
+      expect(failure).not.toBeNull();
+      // The asynchronous failure is announced through a live region.
+      expect(failure?.getAttribute("role")).toBe("alert");
+      expect(dialog()?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(retryInDialog()).toBeDefined();
+
+      await view.click(retryInDialog() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(3);
+      expect(appFailure()).toBeNull();
+      expect(dialog()?.querySelector('[data-slot="add-app-card"]')).not.toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an unresolved membership still shows the App-read failure and retry in the modal", async () => {
+    let appsReads = 0;
+    const boot = { ...BOOT, memberships: [] };
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        appsReads += 1;
+        return appsReads === 1 ? wireJson({ error: "boom" }, 500) : appsWirePayload();
+      }
       if (wire.url.endsWith("/api/targets")) {
         return wireJson({ targets: [row({ repo_id: 501, repo_name: "api" })] });
       }
       return wireJson({});
     });
     try {
-      expect(view.text()).toContain("acme/api");
-      expect(view.text()).not.toContain(t("en", "common.loadFailed"));
-      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
-      expect(
-        [...view.win.document.querySelectorAll("button")].some(
-          (button) => button.textContent === t("en", "common.retry"),
-        ),
-      ).toBe(true);
       const addButton = [...view.win.document.querySelectorAll("button")].find(
         (button) => button.textContent === t("en", "targets.add"),
       );
-      expect(addButton).toBeDefined();
       await view.click(addButton as unknown as DomElement | undefined);
-      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.noApps"));
+
+      const failure = view.dialog()?.querySelector('[data-slot="add-apps-read-failed"]') ?? null;
+      expect(failure).not.toBeNull();
+      expect(failure?.getAttribute("role")).toBe("alert");
+      expect(failure?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.workspaceUnknown"));
+      const retry = [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+      expect(retry).toBeDefined();
+      await view.click(retry as unknown as DomElement | undefined);
+      expect(appsReads).toBe(2);
+      expect(view.dialog()?.querySelector('[data-slot="add-apps-read-failed"]')).toBeNull();
     } finally {
       await view.unmount();
     }
@@ -1820,11 +1944,13 @@ describe("the Free add-repository face (mounted)", () => {
       return wireJson({});
     });
     try {
-      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
       const addButton = [...view.win.document.querySelectorAll("button")].find(
         (button) => button.textContent === t("en", "targets.add"),
       );
       await view.click(addButton as unknown as DomElement | undefined);
+      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
       expect(view.dialog()?.querySelector('[data-slot="add-app-card"]')).toBeNull();
       expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
     } finally {
@@ -2510,6 +2636,52 @@ describe("all-repositories detail (mounted)", () => {
   });
 });
 
+describe("repository detail tab activation", () => {
+  test("the hidden data tabs are not mounted, and a visited tab stays mounted", async () => {
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.url.endsWith("/api/targets/all")) return wireJson(workspaceDefaults());
+        if (wire.url.includes("/api/pull-requests")) return wireJson({ pull_requests: [], repos: [] });
+        if (wire.url.includes("/api/insights")) return wireJson({}, 500);
+        return wireJson({}, 500);
+      },
+      { path: "/dashboard/acme/repos/all", targetId: "all" },
+    );
+    const reads = (needle: string) => view.sent.filter((wire) => wire.url.includes(needle)).length;
+    const tab = (label: string) =>
+      [...view.win.document.querySelectorAll('[role="tab"]')].find(
+        (node) => node.textContent === label,
+      );
+    const open = async (label: string) => {
+      const node = tab(label);
+      await act(async () => {
+        node?.dispatchEvent(new view.win.MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+        node?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    try {
+      // Opening the settings face runs neither hidden tab's reads.
+      expect(reads("/api/insights")).toBe(0);
+      expect(reads("/api/pull-requests")).toBe(0);
+
+      await open(t("en", "targets.tabInsights"));
+      const insightsReads = reads("/api/insights");
+      expect(insightsReads).toBeGreaterThan(0);
+
+      await open(t("en", "targets.tabPullRequests"));
+      expect(reads("/api/pull-requests")).toBeGreaterThan(0);
+
+      await open(t("en", "targets.settings.heading"));
+      await open(t("en", "targets.tabInsights"));
+      // Keep-alive: returning to a visited tab reads nothing again.
+      expect(reads("/api/insights")).toBe(insightsReads);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
 describe("repository detail tab URL state", () => {
   test("parse and format round-trip, and the bare path is the settings tab", () => {
     expect(parseTargetDetailTab("")).toBe("settings");
@@ -2519,5 +2691,210 @@ describe("repository detail tab URL state", () => {
     }
     expect(targetDetailTabQuery("settings")).toBe("");
     expect(targetDetailTabQuery("insights")).toBe("?tab=insights");
+  });
+});
+
+describe("warm cache revalidation failures", () => {
+  test("the repository list keeps its warm rows and announces the failed revalidation", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos");
+    const realFetch = globalThis.fetch;
+    jest.useFakeTimers();
+    const startedAt = Date.now();
+    jest.setSystemTime(startedAt);
+    try {
+      globalThis.fetch = (async () => wireJson({ targets: [row()] })) as unknown as typeof fetch;
+      await cachedApiJson("/dashboard/acme/api/targets").promise;
+      jest.setSystemTime(startedAt + 20_000);
+      globalThis.fetch = (async () => wireJson({ error: "boom" }, 500)) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () => root.render(createElement(TargetsPage, { boot: BOOT })));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const text = container.textContent ?? "";
+      expect(text).toContain("api");
+      expect(text).toContain(t("en", "common.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      jest.useRealTimers();
+      cleanup();
+    }
+  });
+
+  test("navigating from a warm target to an uncached target 404 ends in missing, not loading", async () => {
+    const view = await mountDetail((wire) => {
+      if (wire.url.endsWith("/api/targets/t-2")) return wireJson({ error: "missing" }, 404);
+      return wireJson(targetPayload(0));
+    });
+    try {
+      expect(view.text()).toContain(t("en", "settings.reviewDrafts"));
+      await view.rerender("t-2");
+      expect(view.text()).toContain(t("en", "common.error.notFoundTitle"));
+      expect(view.text()).not.toContain(t("en", "common.loading"));
+      expect(view.text()).not.toContain(t("en", "settings.reviewDrafts"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a warm target detail survives a 404 revalidation and shows a notice instead of missing", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos/t-1");
+    const realFetch = globalThis.fetch;
+    jest.useFakeTimers();
+    const startedAt = Date.now();
+    jest.setSystemTime(startedAt);
+    try {
+      globalThis.fetch = (async () => wireJson(targetPayload(0))) as unknown as typeof fetch;
+      await cachedApiJson("/dashboard/acme/api/targets/t-1").promise;
+      jest.setSystemTime(startedAt + 20_000);
+      globalThis.fetch = (async () => wireJson({ error: "missing" }, 404)) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(createElement(TargetDetailPage, { boot: BOOT, targetId: "t-1" })),
+      );
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      const text = container.textContent ?? "";
+      expect(text).toContain(t("en", "settings.reviewDrafts"));
+      expect(text).toContain(t("en", "common.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      jest.useRealTimers();
+      cleanup();
+    }
+  });
+});
+
+/**
+ * The repository detail page IS a cache consumer, so the row prefetch is kept —
+ * and navigation must reuse it instead of issuing a second GET.
+ */
+describe("retained row prefetch feeds the destination read", () => {
+  test("hovering a repository row leaves its policy read warm", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [row()] });
+      if (wire.url.endsWith("/api/targets/t-1")) return wireJson(targetPayload(0));
+      return wireJson({});
+    });
+    try {
+      const link = [...view.win.document.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/repos/t-1",
+      );
+      expect(link).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          link?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      const policyReads = () =>
+        view.sent.filter((wire) => wire.url.endsWith("/api/targets/t-1")).length;
+      expect(policyReads()).toBe(1);
+      await loadTargetDetail("/dashboard/acme", "t-1");
+      expect(policyReads()).toBe(1);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+/**
+ * The row/link intent lifecycle: leaving or blurring before the intent delay
+ * must cancel the speculative read, while a sustained row still warms it.
+ */
+describe("abandoned row intent spends no speculative read", () => {
+  const twoRows = () => [row(), row({ target_id: "t-2", repo_id: 502, repo_name: "web" })];
+
+  async function mountTwoRows() {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: twoRows() });
+      return wireJson({});
+    });
+    const link = (targetId: string) =>
+      [...view.win.document.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === `/dashboard/acme/repos/${targetId}`,
+      );
+    return { view, link };
+  }
+
+  test("leaving a row before the intent delay cancels its prefetch", async () => {
+    const { view, link } = await mountTwoRows();
+    try {
+      const first = link("t-1");
+      const firstRow = first?.closest("tr");
+      const second = link("t-2");
+      expect(first).toBeDefined();
+      expect(firstRow).not.toBeNull();
+      expect(second).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          first?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+          firstRow?.dispatchEvent(
+            new view.win.MouseEvent("mouseout", {
+              bubbles: true,
+              relatedTarget: view.win.document.body,
+            }),
+          );
+          second?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      const policyReads = (targetId: string) =>
+        view.sent.filter((wire) => wire.url === `/dashboard/acme/api/targets/${targetId}`);
+      expect(policyReads("t-2")).toHaveLength(1);
+      expect(policyReads("t-1")).toEqual([]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("blurring a row link before the intent delay cancels its prefetch", async () => {
+    const { view, link } = await mountTwoRows();
+    try {
+      const first = link("t-1");
+      const second = link("t-2");
+      expect(first).toBeDefined();
+      expect(second).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          first?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+          first?.dispatchEvent(
+            new view.win.FocusEvent("focusout", {
+              bubbles: true,
+              relatedTarget: view.win.document.body,
+            }),
+          );
+          second?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      const policyReads = (targetId: string) =>
+        view.sent.filter((wire) => wire.url === `/dashboard/acme/api/targets/${targetId}`);
+      expect(policyReads("t-2")).toHaveLength(1);
+      expect(policyReads("t-1")).toEqual([]);
+    } finally {
+      await view.unmount();
+    }
   });
 });

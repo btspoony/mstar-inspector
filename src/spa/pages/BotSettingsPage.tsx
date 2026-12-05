@@ -31,11 +31,9 @@ import {
   RuntimeHarnessEditor,
   SeatsSection,
   pendingConfirmCopy,
-  settingsErrorMessage,
-  settingsOpOutcome,
-  verifyRefusalMessage,
   type PendingAction,
 } from "./SettingsPage";
+import { settingsErrorMessage, settingsOpOutcome, verifyRefusalMessage } from "./settings-helpers";
 import { ProvidersSection } from "./settings-providers";
 function shareRefusalMessage(locale: SpaBoot["locale"], status: number, body: string): string {
   if (status === 409) return t(locale, "botSettings.shareOutsideOfficial");

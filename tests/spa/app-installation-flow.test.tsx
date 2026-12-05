@@ -21,9 +21,8 @@ import {
   AppInstallationFlow,
   ContinueInstallationCta,
   InstallationFlowView,
-  parseInstallIntent,
-  withoutInstallIntent,
 } from "../../src/spa/pages/AppInstallationFlow";
+import { parseInstallIntent, withoutInstallIntent } from "../../src/spa/pages/app-install-intent";
 import {
   parseAppChainSave,
   parseAppInstallationSetup,
@@ -742,6 +741,67 @@ describe("confirm outcomes", () => {
       expect(listReads).toBe(2);
       expect(page.text()).toContain(t("en", "apps.installFlow.installed"));
       expect(page.nodes('[data-slot="available-app-card"]')[0]?.getAttribute("data-state")).toBe("installed");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("the confirming re-read keeps the Apps face mounted instead of flashing a skeleton", async () => {
+    let listReads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: async () => {
+        listReads += 1;
+        if (listReads === 1) return json(listPayload());
+        await held;
+        return json(listPayload(INSTALLED));
+      },
+      setup: () => json(CONNECTED_READY),
+      patch: () => json(chainAnswer(["ready-bot"])),
+    });
+    try {
+      const listFace = page.node('[data-slot="available-app-card"]');
+      expect(listFace).not.toBeNull();
+
+      await page.click(confirmButton(page));
+
+      // The re-read is still in flight: the list face is the frame, not a skeleton.
+      expect(listReads).toBe(2);
+      expect(page.node('[data-slot="page-skeleton"]')).toBeNull();
+      expect(page.node('[data-slot="available-app-card"]')).not.toBeNull();
+
+      release();
+      await page.settle();
+      expect(page.text()).toContain(t("en", "apps.installFlow.installed"));
+      expect(page.node('[data-slot="available-app-card"]')?.getAttribute("data-state")).toBe("installed");
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("an unreadable background answer keeps the Apps face mounted and says the re-read failed", async () => {
+    let listReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => {
+        listReads += 1;
+        return listReads === 1 ? json(listPayload()) : json({ viewer: { role: "admin" }, apps: "nope" });
+      },
+      setup: () => json(CONNECTED_READY),
+      patch: () => json(chainAnswer(["ready-bot"])),
+    });
+    try {
+      expect(page.node('[data-slot="available-app-card"]')).not.toBeNull();
+      await page.click(confirmButton(page));
+
+      // The parse failed, but the page it would replace stays: the list face is
+      // still the frame and the failure is stated as a notice.
+      expect(listReads).toBe(2);
+      expect(page.node('[data-slot="page-skeleton"]')).toBeNull();
+      expect(page.node('[data-slot="available-app-card"]')).not.toBeNull();
+      expect(page.text()).toContain(t("en", "common.loadFailed"));
     } finally {
       await page.cleanup();
     }
@@ -1805,6 +1865,28 @@ describe("the continuation link's own workspace", () => {
       expect(face.stub.sent[0]?.url).toBe(`/dashboard/beta/api/apps/${GITHUB_ID}/installation-setup`);
       expect(face.cta()?.getAttribute("href")).toBe(`/dashboard/beta/apps?install=${GITHUB_ID}`);
     } finally {
+      await face.cleanup();
+    }
+  });
+
+  test("the continuation link navigates in place instead of reloading the document", async () => {
+    const face = await mountCta(`/dashboard/${WORKSPACE_REF}/apps/${APP_ROW_ID}`, `/dashboard/${WORKSPACE_REF}`);
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+    scope.PopStateEvent = (face.win as unknown as Record<string, unknown>).PopStateEvent ?? face.win.Event;
+    try {
+      const cta = face.cta();
+      expect(cta?.getAttribute("href")).toBe(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+      const event = new face.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      await act(async () => {
+        cta?.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(true);
+      expect(face.win.location.pathname).toBe(`/dashboard/${WORKSPACE_REF}/apps`);
+      expect(face.win.location.search).toBe(`?install=${GITHUB_ID}`);
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else Object.defineProperty(scope, "PopStateEvent", prevPopState);
       await face.cleanup();
     }
   });
