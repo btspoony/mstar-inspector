@@ -5,7 +5,7 @@ import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installDom } from "./dom";
 import { CHART_SLOTS, chartClasses, type ChartSlot } from "../../src/spa/components/charts/chartSlots";
-import type { DistributionBucket, StackedSeries } from "../../src/spa/components/charts/StackedBarChart";
+import type { StackedBucket, StackedSeries } from "../../src/spa/components/charts/StackedBarChart";
 import type { TrendPoint } from "../../src/spa/components/charts/TrendChart";
 
 // recharts 3 reads its SSR flag when the module is imported and renders an
@@ -15,7 +15,9 @@ const { win, cleanup } = installDom("http://localhost/");
 afterAll(cleanup);
 
 const { TrendChart } = await import("../../src/spa/components/charts/TrendChart");
-const { StackedBarChart } = await import("../../src/spa/components/charts/StackedBarChart");
+const { StackedBarChart, stackedXAxisInterval } = await import(
+  "../../src/spa/components/charts/StackedBarChart"
+);
 
 const CHARTS_CSS = readFileSync(
   join(import.meta.dir, "../../src/spa/components/charts/charts.css"),
@@ -152,11 +154,11 @@ describe("TrendChart render (recharts face)", () => {
 });
 
 describe("StackedBarChart render (stacked face)", () => {
-  const severityBuckets: DistributionBucket[] = [
+  const severityBuckets: StackedBucket[] = [
     {
       bucket_start: "2026-08-17",
       granularity: "day",
-      by_severity: { "must-fix": 7, "should-fix": 5, "may-fix": 4, nit: 3 },
+      values: { "must-fix": 7, "should-fix": 5, "may-fix": 4, nit: 3 },
     },
   ];
   const severitySeries: StackedSeries[] = [
@@ -167,7 +169,7 @@ describe("StackedBarChart render (stacked face)", () => {
   ];
 
   const stackedChart = (
-    buckets: DistributionBucket[],
+    buckets: StackedBucket[],
     series: StackedSeries[],
     overrides: { ariaLabel?: string } = {},
   ) =>
@@ -235,16 +237,16 @@ describe("StackedBarChart render (stacked face)", () => {
   });
 
   test("zero-count buckets stay on the axis (time continuity) without geometry", async () => {
-    const buckets: DistributionBucket[] = [
+    const buckets: StackedBucket[] = [
       {
         bucket_start: "2026-08-17",
         granularity: "day",
-        by_severity: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
+        values: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
       },
       {
         bucket_start: "2026-08-18",
         granularity: "day",
-        by_severity: { "must-fix": 2, "should-fix": 1, "may-fix": 1, nit: 1 },
+        values: { "must-fix": 2, "should-fix": 1, "may-fix": 1, nit: 1 },
       },
     ];
     const html = await stackedChart(buckets, severitySeries);
@@ -254,11 +256,11 @@ describe("StackedBarChart render (stacked face)", () => {
   });
 
   test("day and week buckets share one axis face; the pinned M/D label holds for both", async () => {
-    const weekBuckets: DistributionBucket[] = [
+    const weekBuckets: StackedBucket[] = [
       {
         bucket_start: "2026-08-17",
         granularity: "week",
-        by_severity: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
+        values: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
       },
     ];
     expect(await stackedChart(weekBuckets, severitySeries)).toContain("8/17");
@@ -267,10 +269,10 @@ describe("StackedBarChart render (stacked face)", () => {
 
   test("more than 8 buckets thin to every-other date labels; 8 or fewer keep every label", async () => {
     const days = ["08-10", "08-11", "08-12", "08-13", "08-14", "08-15", "08-16", "08-17", "08-18", "08-19"];
-    const bucket = (bucket_start: string): DistributionBucket => ({
+    const bucket = (bucket_start: string): StackedBucket => ({
       bucket_start,
       granularity: "day",
-      by_severity: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
+      values: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
     });
     const dense = await stackedChart(days.map((day) => bucket(`2026-${day}`)), severitySeries);
     expect(dense).toContain("8/10");
@@ -284,16 +286,53 @@ describe("StackedBarChart render (stacked face)", () => {
     expect(full).toContain("8/17");
   });
 
+  test("a populated 31-point series keeps the first date and thins by measured width (QC3-02)", async () => {
+    const bucket = (day: number): StackedBucket => ({
+      bucket_start: `2026-08-${String(day).padStart(2, "0")}`,
+      granularity: "day",
+      values: { "must-fix": 1, "should-fix": 0, "may-fix": 0, nit: 0 },
+    });
+    const days = Array.from({ length: 31 }, (_, i) => bucket(i + 1));
+    const html = await stackedChart(days, severitySeries);
+    // Default measured width: the wide every-other face holds and index 0 stays.
+    expect(html).toContain(">8/1</tspan>");
+    expect(html).toContain(">8/3</tspan>");
+    expect(html).not.toContain(">8/2</tspan>");
+
+    const visible = (interval: number) => Math.ceil(31 / (interval + 1));
+    const narrow = stackedXAxisInterval(31, 320, 64, 8);
+    const wide = stackedXAxisInterval(31, 560, 28, 8);
+    // Narrow measured width: fewer visible labels, each inside its slot.
+    expect(visible(narrow)).toBeLessThan(visible(wide));
+    expect(visible(narrow) * 32).toBeLessThanOrEqual(320 - 64 - 8);
+    // The wide default face keeps the pre-fix cadence exactly.
+    expect(wide).toBe(1);
+    expect(stackedXAxisInterval(10, 560, 28, 8)).toBe(1);
+    expect(stackedXAxisInterval(8, 560, 28, 8)).toBe(0);
+  });
+
+  test("8 points thin at a 320 px width with a 64 px axis — interval 0 only when every label fits", () => {
+    // The 7-day window's 8 buckets at the token card's narrow face: 8 × 32 px
+    // does not fit the 248 px plot, so the cadence must thin (QC fix round 2).
+    const narrow = stackedXAxisInterval(8, 320, 64, 8);
+    expect(narrow).toBeGreaterThan(0);
+    expect(Math.ceil(8 / (narrow + 1)) * 32).toBeLessThanOrEqual(320 - 64 - 8);
+    // Wide default face: 8 labels still all show.
+    expect(stackedXAxisInterval(8, 560, 28, 8)).toBe(0);
+    // Narrow width with the small default axis is roomier but still honest.
+    expect(stackedXAxisInterval(8, 560, 64, 8)).toBe(0);
+  });
+
   test("a hostile series label renders as inert text on every label surface (legend + tooltip name)", async () => {
     const hostileSeries: StackedSeries[] = [
       { key: "<img src=x>", label: "<img src=x>", slot: 5 },
       { key: "<script>alert(1)</script>", label: "<script>alert(1)</script>", slot: 1 },
     ];
-    const hostileBuckets: DistributionBucket[] = [
+    const hostileBuckets: StackedBucket[] = [
       {
         bucket_start: "2026-08-17",
         granularity: "day",
-        by_severity: { "<img src=x>": 2, "<script>alert(1)</script>": 5 },
+        values: { "<img src=x>": 2, "<script>alert(1)</script>": 5 },
       },
     ];
     const { container, cleanup: unmount } = await mountDom(
@@ -320,7 +359,7 @@ describe("StackedBarChart render (stacked face)", () => {
         {
           bucket_start: "<script>alert(1)</script>",
           granularity: "day",
-          by_severity: { "must-fix": 2, "should-fix": 0, "may-fix": 0, nit: 0 },
+          values: { "must-fix": 2, "should-fix": 0, "may-fix": 0, nit: 0 },
         },
       ],
       severitySeries,
@@ -343,6 +382,88 @@ describe("StackedBarChart render (stacked face)", () => {
   test("empty buckets or empty series render null — the page owns the readable empty state", async () => {
     expect(await stackedChart([], severitySeries)).toBe("");
     expect(await stackedChart(severityBuckets, [])).toBe("");
+  });
+});
+
+describe("StackedBarChart generic values + value formatting", () => {
+  const tokenSeries: StackedSeries[] = [
+    { key: "input", label: "Input", slot: 1 },
+    { key: "cache_read", label: "Cache read", slot: 2 },
+    { key: "cache_write", label: "Cache write", slot: 5 },
+    { key: "output", label: "Output", slot: 3 },
+  ];
+  const tokenBuckets: StackedBucket[] = [
+    {
+      bucket_start: "2026-08-17",
+      granularity: "day",
+      values: { input: 150, cache_read: 10, cache_write: 5, output: 60 },
+    },
+  ];
+
+  test("arbitrary numeric series keys render in series order with their slot fill faces", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, { buckets: tokenBuckets, series: tokenSeries, ariaLabel: "Tokens" }),
+    );
+    const resolved = new Set(seriesClasses(html).map((classes) => resolveDeclared(classes, "fill")));
+    expect(resolved).toEqual(new Set(tokenSeries.map((series) => `var(--chart-${series.slot})`)));
+    let cursor = -1;
+    for (const label of ["Input", "Cache read", "Cache write", "Output"]) {
+      const at = html.indexOf(`>${label}</span>`, cursor + 1);
+      expect(at, label).toBeGreaterThan(cursor);
+      cursor = at;
+    }
+  });
+
+  test("formatValue formats the value axis with USD decimals", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, {
+        buckets: [{ bucket_start: "2026-08-17", granularity: "day", values: { cost: 0.75 } }],
+        series: [{ key: "cost", label: "Cost", slot: 4 }],
+        ariaLabel: "Estimated cost",
+        formatValue: (value: number) => `$${value.toFixed(2)}`,
+      }),
+    );
+    expect(html).toContain("$0.00");
+  });
+
+  /** The rendered YAxis line's layout width — the pin that fails if the axis returns to 28px. */
+  const yAxisWidth = (html: string): number => {
+    const match = /recharts-yAxis yAxis"><line width="(\d+)"/.exec(html);
+    if (!match) throw new Error("YAxis line not found");
+    return Number(match[1]);
+  };
+
+  test("axisWidth lays out the YAxis at the requested width; the default stays 28px", async () => {
+    const buckets: StackedBucket[] = [
+      { bucket_start: "2026-08-17", granularity: "day", values: { cost: 0.75 } },
+    ];
+    const wide = await mount(
+      createElement(StackedBarChart, {
+        buckets,
+        series: [{ key: "cost", label: "Cost", slot: 4 }],
+        ariaLabel: "Estimated cost",
+        formatValue: (value: number) => `$${value.toFixed(4)}`,
+        axisWidth: 64,
+      }),
+    );
+    expect(yAxisWidth(wide)).toBe(64);
+    // Full 4-decimal ticks fit the reserved width.
+    expect(wide).toContain("$0.0000");
+    const fallback = await mount(
+      createElement(StackedBarChart, {
+        buckets,
+        series: [{ key: "cost", label: "Cost", slot: 4 }],
+        ariaLabel: "Estimated cost",
+      }),
+    );
+    expect(yAxisWidth(fallback)).toBe(28);
+  });
+
+  test("without formatValue the axis keeps the plain integer face", async () => {
+    const html = await mount(
+      createElement(StackedBarChart, { buckets: tokenBuckets, series: tokenSeries, ariaLabel: "Tokens" }),
+    );
+    expect(html).not.toContain("$");
   });
 });
 
