@@ -1197,7 +1197,6 @@ describe("settings header typography", () => {
           locale: "en",
           appId: "1",
           payload: detailPayload(),
-          groups: [],
           notice: null,
           search: { tab: "settings", window: "30", repo: "", pr: "" },
           onReload: async () => true,

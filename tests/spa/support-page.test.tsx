@@ -80,6 +80,47 @@ describe("support page", () => {
   });
 });
 
+describe("support page retry", () => {
+  test("retry re-reads in place instead of reloading the document", async () => {
+    let reads = 0;
+    globalThis.fetch = (async () => {
+      reads += 1;
+      return reads === 1
+        ? new Response("boom", { status: 500 })
+        : new Response(JSON.stringify(VIEW), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+    }) as unknown as typeof fetch;
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    try {
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(
+          createElement(SupportPage, { boot: { locale: "en", login: "operator", name: null } }),
+        ),
+      );
+      const retry = [...container.querySelectorAll("button")].find(
+        (node) => node.textContent === "Retry",
+      );
+      expect(retry).toBeDefined();
+      await act(async () => {
+        retry?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      await act(async () => {});
+      expect(reads).toBe(2);
+      expect(container.textContent).toContain("Acme");
+      expect(container.textContent).toContain("incident 42");
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
 describe("support page composition", () => {
   test("composes the shared header, flow and table primitives", () => {
     expect(source).toContain("<PageHeader");

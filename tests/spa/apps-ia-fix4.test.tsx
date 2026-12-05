@@ -213,6 +213,26 @@ describe("reload race — a landed write survives a failed follow-up read", () =
         root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-shared" })),
       );
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      // The editable region lives on the config face, mounted on first visit.
+      const configTab = [...container.querySelectorAll('[role="tab"]')].find(
+        (node) => node.textContent === t("en", "botDetail.tab.config"),
+      );
+      const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+      const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+      await act(async () => {
+        if (configTab === undefined) return;
+        const dispatch = configTab.dispatchEvent.bind(configTab) as unknown as (event: unknown) => unknown;
+        for (const event of [
+          pointer("pointerdown"),
+          mouse("mousedown"),
+          pointer("pointerup"),
+          mouse("mouseup"),
+          mouse("click"),
+        ]) {
+          dispatch(event);
+        }
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
       // The payload names the bot on the page, and the editable region exists
       // only because `can_manage` is true.
       expect(container.textContent).toContain("Shared bot");

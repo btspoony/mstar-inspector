@@ -178,7 +178,6 @@ function renderApp(
       locale,
       appId: "app-acme",
       payload,
-      groups: [],
       notice: null,
       search: SEARCH,
       from,

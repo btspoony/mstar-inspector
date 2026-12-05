@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Button,
   Dialog,
@@ -23,6 +23,8 @@ import { MetricBand, type Metric } from "../components/MetricBand";
 import { PageHeader } from "../components/PageHeader";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
+import { useActivatedTabs } from "../components/use-activated-tabs";
+import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import {
   formatCredits,
@@ -47,9 +49,11 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   const [modelsError, setModelsError] = useState(false);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [staleArchiveState, setStaleArchiveState] = useState<boolean | null>(null);
+  const [tab, setTab] = useState("overview");
+  const isActivated = useActivatedTabs(tab);
   const sequenceRef = useRef(0);
   const base = apiBase();
-  const loadModels = async (): Promise<void> => {
+  const loadModels = useCallback(async (): Promise<void> => {
     const sequence = sequenceRef.current;
     setModelsLoading(true);
     const settle = (failed: boolean, next: ModelOptionGroup[]): void => {
@@ -70,7 +74,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     } catch {
       settle(true, []);
     }
-  };
+  }, [base, botId]);
   const load = async (): Promise<boolean> => {
     const sequence = ++sequenceRef.current;
     setModelsError(false);
@@ -91,7 +95,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     setPayload(parsed);
     setStaleArchiveState(null);
     setState("ok");
-    if (parsed.owned === true && parsed.can_manage) void loadModels();
     return true;
   };
   const retryModels = loadModels;
@@ -115,6 +118,16 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     setState("loading");
     void load();
   }, [base, botId]);
+  // The model options belong to the config tab: nothing reads them while the
+  // page opens on 概览, and the provider catalog stays behind the same gate.
+  const configActivated = isActivated("config");
+  // A section re-read keeps the same ownership facts, so it never re-issues
+  // the options read; only opening the config face does.
+  const canReadModels = payload?.owned === true && payload.can_manage === true;
+  useEffect(() => {
+    if (!configActivated || !canReadModels) return;
+    void loadModels();
+  }, [configActivated, canReadModels, loadModels]);
   if (state === "loading") {
     return <PageSkeleton locale={locale} kind="forms" />;
   }
@@ -195,7 +208,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
           stale={staleArchiveState !== null}
         />
       ) : null}
-      <Tabs defaultValue="overview">
+      <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="overview">{t(locale, "botDetail.tab.overview")}</TabsTrigger>
           <TabsTrigger value="config">{t(locale, "botDetail.tab.config")}</TabsTrigger>
@@ -211,35 +224,41 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
           </FlowSection>
         </TabsContent>
         <TabsContent value="config" forceMount className="flex flex-col gap-6 pt-4">
-          {configLocked ? <PageNotice kind="warn" message={t(locale, "botDetail.archive.lockedNotice")} /> : null}
-          <fieldset disabled={configLocked} className="m-0 flex min-w-0 flex-col gap-6 border-0 p-0">
-            <BotProfileEditor locale={locale} payload={payload} onReload={reloadSection} />
-            <BotPricingSection locale={locale} payload={payload} onReload={reloadSection} />
-            {modelsError ? (
-              <ErrorState
-                locale={locale}
-                message={t(locale, "bots.modelsFailed")}
-                onRetry={() => void retryModels()}
-              />
-            ) : null}
-            <BotSettingsView
-              locale={locale}
-              base={base}
-              payload={payload}
-              groups={groups}
-              modelsLoading={modelsLoading}
-              notice={null}
-              onReload={reloadSection}
-            />
-          </fieldset>
-          {archived ? null : (
-            <BotArchiveSection
-              locale={locale}
-              botId={app.id}
-              onSettled={archiveSettled}
-              stale={staleArchiveState !== null}
-            />
-          )}
+          {configActivated ? (
+            <>
+              {configLocked ? (
+                <PageNotice kind="warn" message={t(locale, "botDetail.archive.lockedNotice")} />
+              ) : null}
+              <fieldset disabled={configLocked} className="m-0 flex min-w-0 flex-col gap-6 border-0 p-0">
+                <BotProfileEditor locale={locale} payload={payload} onReload={reloadSection} />
+                <BotPricingSection locale={locale} payload={payload} onReload={reloadSection} />
+                {modelsError ? (
+                  <ErrorState
+                    locale={locale}
+                    message={t(locale, "bots.modelsFailed")}
+                    onRetry={() => void retryModels()}
+                  />
+                ) : null}
+                <BotSettingsView
+                  locale={locale}
+                  base={base}
+                  payload={payload}
+                  groups={groups}
+                  modelsLoading={modelsLoading}
+                  notice={null}
+                  onReload={reloadSection}
+                />
+              </fieldset>
+              {archived ? null : (
+                <BotArchiveSection
+                  locale={locale}
+                  botId={app.id}
+                  onSettled={archiveSettled}
+                  stale={staleArchiveState !== null}
+                />
+              )}
+            </>
+          ) : null}
         </TabsContent>
       </Tabs>
     </div>
@@ -325,7 +344,12 @@ function BotMountsSection({ locale, overview }: { locale: SpaBoot["locale"]; ove
         <ul className="flex flex-wrap gap-2 text-sm">
           {overview.mounted_apps.map((mounted) => (
             <li key={mounted.id}>
-              <a href={`${apiBase()}/apps/${mounted.github_app_id}`}>{mounted.name}</a>
+              <a
+                href={`${apiBase()}/apps/${mounted.github_app_id}`}
+                onClick={(event) => spaClick(`${apiBase()}/apps/${mounted.github_app_id}`, event)}
+              >
+                {mounted.name}
+              </a>
             </li>
           ))}
         </ul>

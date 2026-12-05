@@ -194,7 +194,6 @@ function renderDetail(payload: SettingsPayload, tab: AppDetailTab = "settings") 
       locale: "en",
       appId: "1",
       payload,
-      groups: [],
       notice: null,
       search: { ...search, tab },
       onReload: noReload,
@@ -411,7 +410,7 @@ describe("tab shell rendering (static SSR)", () => {
 
 describe("installed tab configuration surface (static SSR)", () => {
   test("the install block links to the App's GitHub installation page", () => {
-    const manage = renderDetail(managePayload);
+    const manage = renderDetail(managePayload, "installations");
     expect(manage).toContain('href="https://github.com/apps/demo/installations/new"');
     expect(manage).toContain('target="_blank"');
     expect(manage).toContain('rel="noopener noreferrer"');
@@ -539,6 +538,34 @@ describe("installation roster on the installed tab (static SSR)", () => {
   });
 });
 
+describe("model options", () => {
+  test("the page never reads the App's model options — no face renders them", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/1");
+    const realFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/apps/1")) return Response.json(managePayload);
+      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      return Response.json({}, { status: 200 });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "1" })));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(container.textContent).toContain("Demo");
+      expect(calls.some((url) => url.endsWith("/models"))).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
 describe("tab shell mounted behaviour (forceMount)", () => {
   const mountedPayload: SettingsPayload = managePayload;
 
@@ -548,7 +575,6 @@ describe("tab shell mounted behaviour (forceMount)", () => {
       locale: "en",
       appId: "1",
       payload: mountedPayload,
-      groups: [],
       notice: null,
       search: tabSearch,
       onReload: noReload,
@@ -739,7 +765,6 @@ describe("tab shell mounted behaviour (forceMount)", () => {
             locale: "en",
             appId: "1",
             payload,
-            groups: [],
             notice: null,
             search: { ...search, tab: "installations" },
             onReload: noReload,
@@ -945,7 +970,6 @@ describe("Blocked and pending installations (static SSR)", () => {
           blocked: true,
           blocked_reason: "bot_not_shared",
         },
-        groups: [],
         notice: null,
         search,
         onReload: noReload,
@@ -1337,6 +1361,71 @@ describe("the mount chooser never offers an archived bot (mounted behaviour)", (
       });
       expect(container.querySelector('[aria-label="Add Live Bot"]')).not.toBeNull();
       expect(container.querySelector('[aria-label="Add Archived Bot"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+});
+
+describe("the chain editor's reload", () => {
+  test("a reorder re-reads in the background, keeping the chain mounted", async () => {
+    const { win, cleanup } = installDom("https://worker.local/dashboard/default/apps/1");
+    const realFetch = globalThis.fetch;
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/chain") && init?.method === "PATCH") return Response.json({ ok: true });
+      if (url.endsWith("/api/apps/1")) {
+        reads += 1;
+        if (reads > 1) await held;
+        return Response.json({
+          ...managePayload,
+          viewer_relation: "installed",
+          can_edit_chain: true,
+          installation: { id: 88123456, account_login: "btspoony", removed: false },
+          pending_installations: [],
+          chain: [
+            chainRow({ position: 1, bot_id: "bot-a", name: "Alpha" }),
+            chainRow({ position: 2, bot_id: "bot-b", name: "Beta" }),
+          ],
+        });
+      }
+      if (url.endsWith("/api/review-bots")) return Response.json({ bots: [] });
+      return Response.json({}, { status: 200 });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppDetailPage, { boot: BOOT, appId: "1" })));
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const chain = () => container.querySelector('[data-slot="installed-chain"]');
+      expect(chain()).not.toBeNull();
+
+      const move = container.querySelector(
+        `button[aria-label="${t("en", "apps.chain.moveDown", { bot: "Alpha" })}"]`,
+      );
+      expect(move).not.toBeNull();
+      await act(async () => {
+        move?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      // The re-read is still in flight: no skeleton, the chain is the frame.
+      expect(reads).toBe(2);
+      expect(container.querySelector('[data-slot="page-skeleton"]')).toBeNull();
+      expect(chain()).not.toBeNull();
+      expect(container.textContent).toContain("Alpha");
+
+      release();
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(chain()).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;

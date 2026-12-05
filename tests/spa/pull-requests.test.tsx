@@ -100,7 +100,6 @@ function renderDetail(payload: SettingsPayload) {
       locale: "en",
       appId: "1",
       payload,
-      groups: [],
       notice: null,
       search,
       onReload: noReload,

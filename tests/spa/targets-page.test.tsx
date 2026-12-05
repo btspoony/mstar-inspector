@@ -1484,7 +1484,10 @@ describe("the list failure face", () => {
       expect(addButton).toBeDefined();
 
       await view.click(addButton as unknown as DomElement | undefined);
-      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.noApps"));
+      // The read starts with the dialog, so the App step states that it is
+      // loading instead of claiming the workspace has no App.
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "common.loading"));
+      expect(view.dialog()?.textContent ?? "").not.toContain(t("en", "targets.addDialog.noApps"));
 
       releaseApps();
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
@@ -1542,17 +1545,20 @@ describe("the list failure face", () => {
     try {
       expect(view.text()).toContain("acme/api");
       expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+      expect(view.sent.some((wire) => wire.url.endsWith("/api/apps"))).toBe(false);
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      expect(addButton).toBeDefined();
+      await view.click(addButton as unknown as DomElement | undefined);
+      // The failed read degrades the panel and leaves the list mounted.
+      expect(view.text()).toContain("acme/api");
       expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
       expect(
         [...view.win.document.querySelectorAll("button")].some(
           (button) => button.textContent === t("en", "common.retry"),
         ),
       ).toBe(true);
-      const addButton = [...view.win.document.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "targets.add"),
-      );
-      expect(addButton).toBeDefined();
-      await view.click(addButton as unknown as DomElement | undefined);
       expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.noApps"));
     } finally {
       await view.unmount();
@@ -1820,11 +1826,11 @@ describe("the Free add-repository face (mounted)", () => {
       return wireJson({});
     });
     try {
-      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
       const addButton = [...view.win.document.querySelectorAll("button")].find(
         (button) => button.textContent === t("en", "targets.add"),
       );
       await view.click(addButton as unknown as DomElement | undefined);
+      expect(view.text()).toContain(t("en", "targets.appsReadFailed"));
       expect(view.dialog()?.querySelector('[data-slot="add-app-card"]')).toBeNull();
       expect(confirmButton(view.win)?.hasAttribute("disabled")).toBe(true);
     } finally {
@@ -2504,6 +2510,52 @@ describe("all-repositories detail (mounted)", () => {
       });
       await act(async () => {});
       expect(view.win.location.search).toBe("?tab=pull-requests");
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
+describe("repository detail tab activation", () => {
+  test("the hidden data tabs are not mounted, and a visited tab stays mounted", async () => {
+    const view = await mountDetail(
+      (wire) => {
+        if (wire.url.endsWith("/api/targets/all")) return wireJson(workspaceDefaults());
+        if (wire.url.includes("/api/pull-requests")) return wireJson({ pull_requests: [], repos: [] });
+        if (wire.url.includes("/api/insights")) return wireJson({}, 500);
+        return wireJson({}, 500);
+      },
+      { path: "/dashboard/acme/repos/all", targetId: "all" },
+    );
+    const reads = (needle: string) => view.sent.filter((wire) => wire.url.includes(needle)).length;
+    const tab = (label: string) =>
+      [...view.win.document.querySelectorAll('[role="tab"]')].find(
+        (node) => node.textContent === label,
+      );
+    const open = async (label: string) => {
+      const node = tab(label);
+      await act(async () => {
+        node?.dispatchEvent(new view.win.MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+        node?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+    };
+    try {
+      // Opening the settings face runs neither hidden tab's reads.
+      expect(reads("/api/insights")).toBe(0);
+      expect(reads("/api/pull-requests")).toBe(0);
+
+      await open(t("en", "targets.tabInsights"));
+      const insightsReads = reads("/api/insights");
+      expect(insightsReads).toBeGreaterThan(0);
+
+      await open(t("en", "targets.tabPullRequests"));
+      expect(reads("/api/pull-requests")).toBeGreaterThan(0);
+
+      await open(t("en", "targets.settings.heading"));
+      await open(t("en", "targets.tabInsights"));
+      // Keep-alive: returning to a visited tab reads nothing again.
+      expect(reads("/api/insights")).toBe(insightsReads);
     } finally {
       await view.unmount();
     }

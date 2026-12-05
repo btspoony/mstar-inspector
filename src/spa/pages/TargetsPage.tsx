@@ -41,6 +41,7 @@ import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
 import { navigate } from "../router";
 import { spaClick } from "../spa-click";
+import { useActivatedTabs } from "../components/use-activated-tabs";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
@@ -458,6 +459,7 @@ function AppCardMeta({
 export function AddRepositoryDialogBody({
   locale,
   apps,
+  appsLoading = false,
   appId,
   platformApp,
   locked,
@@ -476,6 +478,7 @@ export function AddRepositoryDialogBody({
 }: {
   locale: SpaBoot["locale"];
   apps: readonly RepositoryAppOption[];
+  appsLoading?: boolean;
   appId: string;
   /** `default_app.platform_app`: null when no platform App is resolvable. */
   platformApp: {
@@ -642,7 +645,11 @@ export function AddRepositoryDialogBody({
               </div>
             ) : null}
 
-            {!locked && orderedApps.length === 0 ? (
+            {!locked && appsLoading ? (
+              <p role="status" className="p-4 text-sm text-muted-foreground">
+                {t(locale, "common.loading")}
+              </p>
+            ) : !locked && orderedApps.length === 0 ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-dashed border-(--border-default) bg-(--surface-inset) p-4">
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="text-sm font-medium text-(--text-primary)">
@@ -891,6 +898,7 @@ export function AddRepositoryDialog({
   open,
   onClose,
   apps,
+  appsLoading = false,
   defaultApp,
   locked,
   appChoiceUnavailable = false,
@@ -901,6 +909,7 @@ export function AddRepositoryDialog({
   open: boolean;
   onClose: () => void;
   apps: readonly RepositoryAppOption[];
+  appsLoading?: boolean;
   defaultApp: ResolvedDefaultAppPayload | null;
   /** Free: the platform App is the only App this dialog may add through. */
   locked: boolean;
@@ -1130,6 +1139,7 @@ export function AddRepositoryDialog({
         <AddRepositoryDialogBody
           locale={locale}
           apps={orderedApps}
+          appsLoading={appsLoading}
           appId={appId}
           platformApp={platformApp}
           locked={locked}
@@ -1177,9 +1187,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const [apps, setApps] = useState<RepositoryAppOption[]>([]);
   const [defaultApp, setDefaultApp] = useState<ResolvedDefaultAppPayload | null>(null);
   const [appsFailed, setAppsFailed] = useState(false);
+  const [appsLoading, setAppsLoading] = useState(false);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [dialogOpen, setDialogOpen] = useState(false);
   const requestRef = useRef(0);
+  const appsRequestRef = useRef(0);
   const load = useCallback(async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
     if (!background) setState("loading");
@@ -1198,21 +1210,34 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     }
     setTargets(loaded);
     setState("ok");
+  }, [base]);
+  /**
+   * The App options exist for the add dialog alone, so they are read when that
+   * dialog opens — never as a second mount-time waterfall behind the list.
+   */
+  const loadApps = useCallback(async (): Promise<void> => {
+    const stamp = ++appsRequestRef.current;
+    setAppsLoading(true);
     try {
       const loadedApps = await loadRepositoryApps(base);
-      if (stamp !== requestRef.current) return;
+      if (stamp !== appsRequestRef.current) return;
       setApps(loadedApps?.apps ?? []);
       setDefaultApp(loadedApps?.defaultApp ?? null);
       setAppsFailed(loadedApps === null);
     } catch {
-      if (stamp !== requestRef.current) return;
+      if (stamp !== appsRequestRef.current) return;
       setApps([]);
       setAppsFailed(true);
+    } finally {
+      if (stamp === appsRequestRef.current) setAppsLoading(false);
     }
   }, [base]);
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    if (dialogOpen) void loadApps();
+  }, [dialogOpen, loadApps]);
   const existingRepoIds = useMemo(
     () => new Set((targets ?? []).map((target) => target.repo_id).filter((id): id is number => id !== null)),
     [targets],
@@ -1243,7 +1268,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
               {appsFailed ? (
                 <div className="flex items-center gap-2">
                   <p className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.appsReadFailed")}</p>
-                  <Button type="button" variant="outline" onClick={() => void load({ background: true })}>
+                  <Button type="button" variant="outline" onClick={() => void loadApps()}>
                     {t(locale, "common.retry")}
                   </Button>
                 </div>
@@ -1258,6 +1283,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           open={dialogOpen}
           onClose={() => setDialogOpen(false)}
           apps={apps}
+          appsLoading={appsLoading}
           defaultApp={defaultApp}
           // An absent block means this read knows no platform fact; the POST is
           // still refused, so the dialog is left exactly as it was.
@@ -1308,6 +1334,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   const [tab, setTab] = useState<TargetDetailTab>(() =>
     parseTargetDetailTab(window.location.search),
   );
+  const isActivated = useActivatedTabs(tab);
   const [search, setSearch] = useState<AppDetailSearch>({
     tab: "settings",
     window: "30",
@@ -1430,12 +1457,16 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           )}
         </TabsContent>
         <TabsContent value="insights" forceMount>
-          <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
-            <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
-          </Suspense>
+          {isActivated("insights") ? (
+            <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+              <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+            </Suspense>
+          ) : null}
         </TabsContent>
         <TabsContent value="pull-requests" forceMount>
-          <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          {isActivated("pull-requests") ? (
+            <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          ) : null}
         </TabsContent>
       </Tabs>
     </div>

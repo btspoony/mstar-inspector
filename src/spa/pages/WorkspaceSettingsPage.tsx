@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
 import type { SpaBoot } from "../boot";
+import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
 import { workspaceRefOf } from "../routes";
 import { workspaceMembershipForRef } from "../shell";
@@ -20,6 +21,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   const isOwner = membership?.role === "owner";
   const canManage = isOwner || membership?.role === "admin";
   const [tab, setTab] = useState<WorkspaceSettingsTab>("quota");
+  const isActivated = useActivatedTabs(tab);
 
   return (
     <div className="flex flex-col gap-6">
@@ -43,28 +45,30 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
           />
         </TabsContent>
         <TabsContent value="configuration" forceMount>
-          <div key={ref ?? ""} className="flex flex-col">
-            {canManage ? (
-              <>
-                {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
-                <WorkspaceConcurrencyCard locale={boot.locale} />
-                <WorkspaceCheckMinScoreCard locale={boot.locale} />
-                {isOwner ? (
-                  <WorkspaceDeleteCard
-                    locale={boot.locale}
-                    role={membership.role}
-                    workspaceName={membership.name}
-                  />
-                ) : (
-                  <p className="text-sm text-muted-foreground">
-                    {t(boot.locale, "workspace.deleteOwnerOnly")}
-                  </p>
-                )}
-              </>
-            ) : (
-              <p className="text-sm text-muted-foreground">{t(boot.locale, "workspace.settingsOwnerOnly")}</p>
-            )}
-          </div>
+          {isActivated("configuration") ? (
+            <div key={ref ?? ""} className="flex flex-col">
+              {canManage ? (
+                <>
+                  {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
+                  <WorkspaceConcurrencyCard locale={boot.locale} />
+                  <WorkspaceCheckMinScoreCard locale={boot.locale} />
+                  {isOwner ? (
+                    <WorkspaceDeleteCard
+                      locale={boot.locale}
+                      role={membership.role}
+                      workspaceName={membership.name}
+                    />
+                  ) : (
+                    <p className="text-sm text-muted-foreground">
+                      {t(boot.locale, "workspace.deleteOwnerOnly")}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-sm text-muted-foreground">{t(boot.locale, "workspace.settingsOwnerOnly")}</p>
+              )}
+            </div>
+          ) : null}
         </TabsContent>
       </Tabs>
     </div>

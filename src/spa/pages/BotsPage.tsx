@@ -25,12 +25,12 @@ import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
+import { PageNotice } from "./PageNotice";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMultiplier, usageCeilingCell } from "./credits";
 import type { UsableBotRow, UsableBotsPayload } from "./data";
-import { PageNotice } from "./PageNotice";
 export type BotsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: UsableBotsPayload }
@@ -39,19 +39,25 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
   const { locale } = boot;
   const base = apiBase();
   const [state, setState] = useState<BotsReadState>({ kind: "loading" });
+  const [notice, setNotice] = useState<string | null>(null);
   // Bot creation is role-gated: Free managers may create one to mount.
   const canCreate = canManageWorkspaceFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
-  const load = useCallback(async (): Promise<void> => {
-    setState({ kind: "loading" });
-    try {
-      setState({ kind: "ok", payload: await loadUsableBots(base) });
-    } catch (err) {
-      setState({
-        kind: "error",
-        message: err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed"),
-      });
-    }
-  }, [base, locale]);
+  const load = useCallback(
+    async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
+      if (!background) setState({ kind: "loading" });
+      try {
+        setState({ kind: "ok", payload: await loadUsableBots(base) });
+        setNotice(null);
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
+        // A background failure keeps the loaded table and states the problem.
+        if (background) setNotice(message);
+        else setState({ kind: "error", message });
+      }
+    },
+    [base, locale],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -61,8 +67,9 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
       base={base}
       state={state}
       canCreate={canCreate}
+      notice={notice}
       onRetry={() => void load()}
-      onCreated={() => void load()}
+      onCreated={() => void load({ background: true })}
     />
   );
 }
@@ -71,6 +78,7 @@ export function BotsView({
   base,
   state,
   canCreate,
+  notice,
   onRetry,
   onCreated,
 }: {
@@ -78,6 +86,7 @@ export function BotsView({
   base: string;
   state: BotsReadState;
   canCreate: boolean;
+  notice?: string | null;
   onRetry?: () => void;
   onCreated: () => void;
 }) {
@@ -95,6 +104,7 @@ export function BotsView({
         }
         metrics={<MetricBand metrics={metrics} />}
       />
+      {notice ? <PageNotice kind="error" message={notice} /> : null}
       {state.kind === "loading" ? <PageSkeleton locale={locale} kind="table" /> : null}
       {state.kind === "error" ? (
         <ErrorState locale={locale} message={state.message} onRetry={onRetry} />

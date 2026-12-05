@@ -35,6 +35,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { effectiveMembership } from "../workspace-memberships";
 import {
   canInviteMembers,
   inviteLoginNoticeKey,
@@ -62,16 +63,29 @@ export type MembersPageData = {
 };
 
 /**
- * The one read path: the member list, then — for a manager only — the pending
- * invites. Both requests hang off `base`, so a plain member costs ONE request
- * and never asks for a list the server would 403.
+ * The one read path. Both requests hang off `base`, so a plain member costs ONE
+ * request and never asks for a list the server would 403.
+ *
+ * A role already known from the boot memberships lets the pending list be read
+ * alongside the member list instead of behind it; the server's own role stays
+ * authoritative for what is returned. With no known role the invites read waits
+ * for the member list, which is also the only safe order for a member.
  */
-export async function loadMembersPage(base: string): Promise<MembersPageData | null> {
-  const payload = parseMembers(await fetchJson(`${base}/api/members`));
-  if (!payload) return null;
-  const invites = canInviteMembers(payload.viewer.role)
-    ? (parseInvites(await fetchJson(`${base}/api/members/invites`)) ?? [])
-    : [];
+export async function loadMembersPage(
+  base: string,
+  knownRole: WorkspaceRole | null = null,
+): Promise<MembersPageData | null> {
+  const invitesUrl = `${base}/api/members/invites`;
+  const membersRead = fetchJson(`${base}/api/members`);
+  const parallelInvites = canInviteMembers(knownRole) ? fetchJson(invitesUrl) : null;
+  const payload = parseMembers(await membersRead);
+  if (!payload || !canInviteMembers(payload.viewer.role)) {
+    // A speculative read is no longer needed; keep its rejection handled.
+    if (parallelInvites !== null) void parallelInvites.catch(() => null);
+    if (!payload) return null;
+    return { members: payload.members, role: payload.viewer.role, invites: [], workspace: payload.workspace };
+  }
+  const invites = parseInvites(await (parallelInvites ?? fetchJson(invitesUrl))) ?? [];
   return {
     members: payload.members,
     role: payload.viewer.role,
@@ -303,11 +317,13 @@ export function MembersList({
 export function MembersPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const base = apiBase();
+  const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
+  const knownRole = effectiveMembership(boot, addressedRef)?.role ?? null;
   const [members, setMembers] = useState<MemberRow[] | null>(null);
   const [memberRole, setMemberRole] = useState<WorkspaceRole | null>(null);
   const [invites, setInvites] = useState<InviteRow[]>([]);
   const [workspace, setWorkspace] = useState<WorkspaceSummary | null>(null);
-  const [state, setState] = useState<"idle" | "loading" | "ok" | "error">("idle");
+  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [inviteLogin, setInviteLogin] = useState("");
   const [inviteRole, setInviteRole] = useState<"admin" | "member">("member");
@@ -320,7 +336,7 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
     async ({ background = false }: { background?: boolean } = {}): Promise<boolean> => {
       if (!background) setState("loading");
       try {
-        const payload = await loadMembersPage(base);
+        const payload = await loadMembersPage(base, knownRole);
         if (!payload) {
           if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
           else setState("error");
@@ -338,7 +354,7 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
         return false;
       }
     },
-    [base, locale],
+    [base, locale, knownRole],
   );
 
   useEffect(() => {
@@ -435,10 +451,6 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
     }
   }
 
-  if (state === "loading") {
-    return <PageSkeleton locale={locale} kind="table" />;
-  }
-
   const inviteColumns: DataTableColumn<InviteRow>[] = [
     {
       header: t(locale, "members.tableLogin"),
@@ -476,6 +488,8 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
         description={t(locale, "members.visibleToMembers")}
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
+      {/* The header is the page's first paint: loading swaps only the body. */}
+      {state === "loading" ? <PageSkeleton locale={locale} kind="table" /> : null}
       {state === "error" ? <ErrorState locale={locale} onRetry={() => void load()} /> : null}
       {state === "ok" && members && workspace ? (
         <>

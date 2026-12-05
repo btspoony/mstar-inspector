@@ -289,6 +289,10 @@ export function PullRequestDetail({
   useEffect(() => {
     let cancelled = false;
     setRead({ pr: prKey, kind: "loading" });
+    // The reviews and failures families answer without the head read's counts,
+    // so they start alongside it; only the default family waits for the counts.
+    ensureSection("reviews");
+    ensureSection("failures");
     fetchJson(scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }))
       .then((raw) => {
         if (cancelled) return;
@@ -299,8 +303,6 @@ export function PullRequestDetail({
         }
         setRead({ pr: prKey, kind: "ok", data: parsed });
         ensureSection(defaultFamily(parsed.counts));
-        ensureSection("reviews");
-        ensureSection("failures");
       })
       .catch(() => {
         if (!cancelled) setRead({ pr: prKey, kind: "error" });

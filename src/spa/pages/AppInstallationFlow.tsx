@@ -4,6 +4,7 @@ import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
 import { fetchJson, patchJson } from "../api";
 import { requestOwnership } from "../request-ownership";
+import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice, type NoticeKind } from "./PageNotice";
@@ -1128,7 +1129,7 @@ export function ContinueInstallationCta({
   const href = installationContinueHref(base, githubAppId);
   return (
     <Button asChild variant="secondary" size="sm">
-      <a data-slot="continue-installation" href={href}>
+      <a data-slot="continue-installation" href={href} onClick={(event) => spaClick(href, event)}>
         {t(locale, "apps.installFlow.continue")}
       </a>
     </Button>

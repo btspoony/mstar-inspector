@@ -32,6 +32,7 @@ import {
 import { settingsErrorMessage } from "./settings-helpers";
 import { AppDeliveryTab } from "./AppDeliveryTab";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { useActivatedTabs } from "../components/use-activated-tabs";
 import { fetchJson, patchJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
@@ -49,13 +50,11 @@ import {
   hasTargetFacts,
   parseAppDetailFrom,
   parseAppDetailSearch,
-  parseModels,
   parseSettings,
   type AppDetailFrom,
   type AppDetailSearch,
   type AppChainEntry,
   type BlockedReason,
-  type ModelOptionGroup,
   type SettingsPayload,
   type TargetSettingsPayload,
   type WorkspaceRepoClaim,
@@ -111,15 +110,6 @@ export function AppDetailShell({
 export async function loadAppDetail(base: string, appId: string): Promise<SettingsPayload | null> {
   return parseSettings(await fetchJson(`${base}/api/apps/${encodeURIComponent(appId)}`));
 }
-async function loadModelGroups(base: string, appId: string): Promise<ModelOptionGroup[]> {
-  try {
-    return (
-      parseModels(await fetchJson(`${base}/api/apps/${encodeURIComponent(appId)}/models`))?.groups ?? []
-    );
-  } catch {
-    return [];
-  }
-}
 /**
  * The App detail page: `/dashboard/apps/:appId` and its workspace twin, with
  * exactly two faces — 应用设置 (the App's own configuration, the default) and
@@ -146,8 +136,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const locale = boot.locale;
   const base = apiBase();
   const [payload, setPayload] = useState<SettingsPayload | null>(null);
-  const [groups, setGroups] = useState<ModelOptionGroup[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
   const loadSequence = useRef(0);
   const [mountable, setMountable] = useState<Array<{ id: string; name: string; description?: string | null }>>([]);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
@@ -173,20 +161,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
         }
         setPayload(loaded);
         setState("ok");
-        if (loaded.can_manage && !loaded.blocked) {
-          if (!background) {
-            setGroups([]);
-            setModelsLoading(true);
-          }
-          void loadModelGroups(base, appId).then((modelGroups) => {
-            if (cancelledRef.current || sequence !== loadSequence.current) return;
-            setGroups(modelGroups);
-            setModelsLoading(false);
-          });
-        } else {
-          setGroups([]);
-          setModelsLoading(false);
-        }
         setNotice(null);
         return true;
       } catch {
@@ -200,7 +174,15 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     [base, appId, locale],
   );
   const refreshedRef = useRef(false);
+  // The mountable Bots exist for the installed face's chain editor, so the read
+  // waits for that face instead of running on every App detail mount.
+  const installedFace =
+    payload !== null && appDetailFace(payload.viewer_relation, from) === "installed";
   useEffect(() => {
+    if (!installedFace) {
+      setMountable([]);
+      return;
+    }
     let live = true;
     void loadUsableBots(base)
       .then((payload) => {
@@ -218,7 +200,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     return () => {
       live = false;
     };
-  }, [base]);
+  }, [base, installedFace]);
   useEffect(() => {
     cancelledRef.current = false;
     void load();
@@ -267,8 +249,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
           locale={locale}
           appId={appId}
           payload={payload}
-          groups={groups}
-          modelsLoading={modelsLoading}
           notice={notice}
           search={search}
           from={from}
@@ -660,7 +640,7 @@ export function InstalledAppFace({
           canEditChain={payload.can_edit_chain}
           mountableBots={mountable.filter((bot) => !chain.some((row) => row.bot_id === bot.id))}
           rpPerCredit={payload.rp_per_credit}
-          onReordered={onReload}
+          onReordered={() => onReload({ background: true })}
         />
       )}
     </div>
@@ -800,8 +780,6 @@ export function AppDetailView({
   locale,
   appId,
   payload,
-  groups,
-  modelsLoading = false,
   notice,
   search,
   from = null,
@@ -812,8 +790,6 @@ export function AppDetailView({
   locale: SpaBoot["locale"];
   appId: string;
   payload: SettingsPayload;
-  groups: ModelOptionGroup[];
-  modelsLoading?: boolean;
   notice: { kind: NoticeKind; message: string } | null;
   search: AppDetailSearch;
   from?: AppDetailFrom | null;
@@ -821,6 +797,7 @@ export function AppDetailView({
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onSearch: (next: AppDetailSearch) => void;
 }) {
+  const isActivated = useActivatedTabs(search.tab);
   if (appDetailFace(payload.viewer_relation, from) === "installed") {
     return (
       <InstalledAppFace
@@ -893,39 +870,43 @@ export function AppDetailView({
             )}
           </div>
         </TabsContent>
-        <TabsContent value="delivery">
-          <div className="flex flex-col">
-            {bot === null ? (
-              <p className="py-3 text-sm text-muted-foreground">{t(locale, "appDetail.delivery.unavailable")}</p>
-            ) : (
-              <AppDeliveryTab
-                locale={locale}
-                appId={appId}
-                summary={{
-                  last_webhook_at: bot.app.last_webhook_at,
-                }}
-              />
-            )}
-          </div>
+        <TabsContent value="delivery" forceMount>
+          {isActivated("delivery") ? (
+            <div className="flex flex-col">
+              {bot === null ? (
+                <p className="py-3 text-sm text-muted-foreground">{t(locale, "appDetail.delivery.unavailable")}</p>
+              ) : (
+                <AppDeliveryTab
+                  locale={locale}
+                  appId={appId}
+                  summary={{
+                    last_webhook_at: bot.app.last_webhook_at,
+                  }}
+                />
+              )}
+            </div>
+          ) : null}
         </TabsContent>
         <TabsContent value="installations" forceMount>
-          <div className="flex flex-col">
-            <AppInstallSection
-              locale={locale}
-              appId={appId}
-              app={payload.app}
-              installation={payload.installation}
-              pendingInstallations={payload.blocked ? [] : payload.pending_installations}
-              claimSetupUrl={payload.claim_setup_url ?? null}
-              blocked={payload.blocked}
-              showIdentity={false}
-              onReload={onReload}
-            />
-            <WorkspaceClaimsSection locale={locale} claims={payload.workspace_claims ?? []} />
-            {bot === null ? null : (
-              <AppInstallationsSection locale={locale} installations={bot.installations} />
-            )}
-          </div>
+          {isActivated("installations") ? (
+            <div className="flex flex-col">
+              <AppInstallSection
+                locale={locale}
+                appId={appId}
+                app={payload.app}
+                installation={payload.installation}
+                pendingInstallations={payload.blocked ? [] : payload.pending_installations}
+                claimSetupUrl={payload.claim_setup_url ?? null}
+                blocked={payload.blocked}
+                showIdentity={false}
+                onReload={onReload}
+              />
+              <WorkspaceClaimsSection locale={locale} claims={payload.workspace_claims ?? []} />
+              {bot === null ? null : (
+                <AppInstallationsSection locale={locale} installations={bot.installations} />
+              )}
+            </div>
+          ) : null}
         </TabsContent>
       </Tabs>
     </div>

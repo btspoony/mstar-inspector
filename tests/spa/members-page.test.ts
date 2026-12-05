@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
 import { t } from "../../src/i18n";
 import { Layout } from "../../src/spa/Layout";
@@ -11,6 +12,7 @@ import {
   inviteFailureNotice,
   loadMembersPage,
   MembersList,
+  MembersPage,
   postMemberWrite,
   showsPendingInvites,
 } from "../../src/spa/pages/MembersPage";
@@ -124,6 +126,44 @@ describe("members page shadcn rebuild", () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+
+  test("a known manager role reads the member list and the pending invites side by side", async () => {
+    const calls: string[] = [];
+    const realFetch = globalThis.fetch;
+    let releaseMembers: () => void = () => {};
+    const membersHeld = new Promise<void>((resolve) => {
+      releaseMembers = resolve;
+    });
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/members/invites")) {
+        return new Response(JSON.stringify({ invites: [{ id: "i1", github_login: "hubot", role: "admin", created_at: "2026-01-01T00:00:00Z", expires_at: "2026-01-08T00:00:00Z" }] }));
+      }
+      await membersHeld;
+      return new Response(
+        JSON.stringify({ viewer: { role: "owner" }, workspace: WORKSPACE, members: [] }),
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const pending = loadMembersPage("/dashboard/acme", "owner");
+      // The invites read is issued while the member list is still unanswered.
+      expect(calls).toEqual(["/dashboard/acme/api/members", "/dashboard/acme/api/members/invites"]);
+      releaseMembers();
+      const loaded = await pending;
+      expect(loaded?.invites.map((row) => row.github_login)).toEqual(["hubot"]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("the first paint is the loading face, not an empty page waiting for an effect", () => {
+    const markup = withLocation("/dashboard/acme/members", () =>
+      renderToStaticMarkup(createElement(MembersPage, { boot: { locale: "en", login: "octocat", name: null } })),
+    );
+    expect(markup).toContain('data-slot="page-skeleton"');
+    expect(markup).toContain(t("en", "common.loading"));
   });
 
   test("the pending table is a manager-only, non-empty affordance", () => {

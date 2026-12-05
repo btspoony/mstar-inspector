@@ -304,27 +304,33 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const membership = effectiveMembership(boot, addressedRef);
   const defaultAppPlanFixed = membership !== undefined && isFreeTierPlan(membership.planId);
   const appsRequestRef = useRef(0);
-  const load = useCallback(async (): Promise<void> => {
-    const request = ++appsRequestRef.current;
-    const addressed = base;
-    setApps({ kind: "loading" });
-    try {
-      const parsed = await loadApps(base);
-      // A late read from a previous workspace must not replace this one's list.
-      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
-      setApps(
-        parsed === null
-          ? { kind: "error", message: t(locale, "common.loadFailed") }
-          : { kind: "ok", payload: parsed },
-      );
-    } catch (err) {
-      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
-      setApps({
-        kind: "error",
-        message: err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed"),
-      });
-    }
-  }, [base, locale]);
+  const [loadNotice, setLoadNotice] = useState<OpNotice | null>(null);
+  const load = useCallback(
+    async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
+      const request = ++appsRequestRef.current;
+      const addressed = base;
+      if (!background) setApps({ kind: "loading" });
+      try {
+        const parsed = await loadApps(base);
+        // A late read from a previous workspace must not replace this one's list.
+        if (appsRequestRef.current !== request || apiBase() !== addressed) return;
+        setApps(
+          parsed === null
+            ? { kind: "error", message: t(locale, "common.loadFailed") }
+            : { kind: "ok", payload: parsed },
+        );
+        setLoadNotice(null);
+      } catch (err) {
+        if (appsRequestRef.current !== request || apiBase() !== addressed) return;
+        const message =
+          err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
+        // A background failure rides the page notice; the loaded tree stays.
+        if (background) setLoadNotice({ kind: "error", message });
+        else setApps({ kind: "error", message });
+      }
+    },
+    [base, locale],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -342,6 +348,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   useEffect(() => {
     defaultAppRequestRef.current += 1;
     setDefaultWrite({ saving: false, saved: false, failure: null });
+    setLoadNotice(null);
   }, [base]);
   const chooseDefaultApp = useCallback(
     async (botId: string): Promise<void> => {
@@ -407,7 +414,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
           return;
         }
         // "setup" and "authorize" have already navigated the caller.
-        if (outcome === "bound") await load();
+        if (outcome === "bound") await load({ background: true });
       } finally {
         // Only the owning request may clear busy: a stale one landing after a
         // newer bind started would re-enable the row the newer one owns.
@@ -457,7 +464,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     closeInstallFlow();
     setInstallNotice({ kind: "success", message: t(locale, "apps.installFlow.installed") });
     // The list's installation facts moved; re-read rather than patch a guess.
-    void load();
+    void load({ background: true });
   }, [closeInstallFlow, load, locale]);
   // A switch re-addresses the page: the previous workspace's completion is not
   // this workspace's news.
@@ -500,7 +507,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       }}
       installationFlow={
         <>
-          <NoticeRegion notice={installNotice} />
+          <NoticeRegion notice={loadNotice ?? installNotice} />
           {installIntent === null ? null : (
             <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
               <AppInstallationFlow
