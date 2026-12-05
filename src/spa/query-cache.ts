@@ -10,6 +10,8 @@ export const CACHE_MAX_ENTRIES = 64;
 export const PREFETCH_INTENT_MS = 150;
 /** Speculative starts per window; crossing rows cannot fan out one GET per row. */
 export const PREFETCH_MAX_PER_WINDOW = 2;
+/** In-flight speculative reads; a slow one holds its slot until it settles. */
+export const PREFETCH_MAX_IN_FLIGHT = 2;
 const PREFETCH_WINDOW_MS = 1_000;
 
 export type CachedApiOptions = {
@@ -30,11 +32,13 @@ const entries = new Map<string, CacheEntry>();
 let cacheWindow: Window | null = null;
 const prefetchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let prefetchStarts: number[] = [];
+let speculativeInFlight = 0;
 
 function resetSpeculation(): void {
   for (const timer of prefetchTimers.values()) clearTimeout(timer);
   prefetchTimers.clear();
   prefetchStarts = [];
+  speculativeInFlight = 0;
 }
 
 /**
@@ -104,6 +108,9 @@ function requestInto(
         target.storedAt = storedAt;
         target.expiresAt = storedAt + retentionMs;
         target.pending = null;
+        // The ceiling is enforced when the payload lands, not only on the next
+        // read: a burst of settling reads never leaves more than the budget.
+        pruneCache(cache, storedAt);
       }
       return value;
     },
@@ -158,8 +165,10 @@ export function cachedApiJson<T>(
 
 /**
  * Warm a route's read without changing any mounted view. Speculation waits for
- * sustained pointer intent and holds a per-window budget, so a pass over a list
- * never starts one GET per row it crossed.
+ * sustained pointer intent, holds a per-window budget and a small set of
+ * in-flight slots, so a pass over a list never starts one GET per row it
+ * crossed and slow responses cannot pile up. Foreground reads never wait on
+ * this budget.
  */
 export function prefetchApiJson(url: string): void {
   cacheForCurrentWindow();
@@ -172,10 +181,34 @@ export function prefetchApiJson(url: string): void {
       const now = Date.now();
       prefetchStarts = prefetchStarts.filter((at) => now - at < PREFETCH_WINDOW_MS);
       if (prefetchStarts.length >= PREFETCH_MAX_PER_WINDOW) return;
+      if (speculativeInFlight >= PREFETCH_MAX_IN_FLIGHT) return;
       prefetchStarts.push(now);
-      void cachedApiJson(url).promise.catch(() => {});
+      speculativeInFlight += 1;
+      void cachedApiJson(url).promise
+        .catch(() => {})
+        .finally(() => {
+          // A window swap may have reset the counter while this read was live.
+          speculativeInFlight = Math.max(0, speculativeInFlight - 1);
+        });
     }, PREFETCH_INTENT_MS),
   );
+}
+
+/** Drop a speculative read whose pointer/focus intent ended before it started. */
+export function cancelPrefetchApiJson(url: string): void {
+  const key = normalizeCacheKey(url);
+  const timer = prefetchTimers.get(key);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  prefetchTimers.delete(key);
+}
+
+/**
+ * Payloads held for the current document, in-flight reads included. The
+ * settled count never exceeds `CACHE_MAX_ENTRIES`.
+ */
+export function retainedPayloadCount(): number {
+  return cacheForCurrentWindow().size;
 }
 
 function matchesPrefix(key: string, prefix: string): boolean {

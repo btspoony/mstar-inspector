@@ -3,7 +3,7 @@
  * chunk used to leave both documents blank. The failure face must exist without
  * any dictionary and offer a reload.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { bootstrapSpa } from "../../src/spa/bootstrap";
 import { installDom } from "./dom";
 
@@ -47,6 +47,31 @@ describe("SPA bootstrap failure face", () => {
       }
     },
   );
+
+  test("the reload action reloads a fragment-bearing address instead of scrolling", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps#content");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const reload = spyOn(win.location, "reload").mockImplementation(() => {});
+    try {
+      await bootstrapSpa(
+        container as unknown as HTMLElement,
+        "en",
+        "workspace",
+        () => {},
+        rejecting,
+      );
+      const action = container.querySelector("a");
+      expect(action).not.toBeNull();
+      const click = new win.MouseEvent("click", { bubbles: true, cancelable: true });
+      action?.dispatchEvent(click);
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(click.defaultPrevented).toBe(true);
+    } finally {
+      reload.mockRestore();
+      cleanup();
+    }
+  });
 
   test("a resolved locale load mounts into the existing root", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");

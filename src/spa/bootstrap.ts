@@ -27,6 +27,12 @@ export function renderBootstrapFailure(root: HTMLElement | null, locale: Locale)
   reload.textContent = zh ? "重新加载" : "Reload";
   reload.style.cssText =
     "padding:8px 16px;border-radius:6px;background:#111;color:#fff;font-size:14px;text-decoration:none";
+  // A fragment address (the app's own `#content`) would only scroll to the
+  // same document, so the action must force the reload that retries startup.
+  reload.addEventListener("click", (event) => {
+    event.preventDefault();
+    window.location.reload();
+  });
   face.append(title, detail, reload);
   mount.append(face);
 }

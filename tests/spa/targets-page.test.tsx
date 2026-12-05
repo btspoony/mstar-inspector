@@ -2810,3 +2810,91 @@ describe("retained row prefetch feeds the destination read", () => {
     }
   });
 });
+
+/**
+ * The row/link intent lifecycle: leaving or blurring before the intent delay
+ * must cancel the speculative read, while a sustained row still warms it.
+ */
+describe("abandoned row intent spends no speculative read", () => {
+  const twoRows = () => [row(), row({ target_id: "t-2", repo_id: 502, repo_name: "web" })];
+
+  async function mountTwoRows() {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: twoRows() });
+      return wireJson({});
+    });
+    const link = (targetId: string) =>
+      [...view.win.document.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === `/dashboard/acme/repos/${targetId}`,
+      );
+    return { view, link };
+  }
+
+  test("leaving a row before the intent delay cancels its prefetch", async () => {
+    const { view, link } = await mountTwoRows();
+    try {
+      const first = link("t-1");
+      const firstRow = first?.closest("tr");
+      const second = link("t-2");
+      expect(first).toBeDefined();
+      expect(firstRow).not.toBeNull();
+      expect(second).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          first?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+          firstRow?.dispatchEvent(
+            new view.win.MouseEvent("mouseout", {
+              bubbles: true,
+              relatedTarget: view.win.document.body,
+            }),
+          );
+          second?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      const policyReads = (targetId: string) =>
+        view.sent.filter((wire) => wire.url === `/dashboard/acme/api/targets/${targetId}`);
+      expect(policyReads("t-2")).toHaveLength(1);
+      expect(policyReads("t-1")).toEqual([]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("blurring a row link before the intent delay cancels its prefetch", async () => {
+    const { view, link } = await mountTwoRows();
+    try {
+      const first = link("t-1");
+      const second = link("t-2");
+      expect(first).toBeDefined();
+      expect(second).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          first?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+          first?.dispatchEvent(
+            new view.win.FocusEvent("focusout", {
+              bubbles: true,
+              relatedTarget: view.win.document.body,
+            }),
+          );
+          second?.dispatchEvent(new view.win.FocusEvent("focusin", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      const policyReads = (targetId: string) =>
+        view.sent.filter((wire) => wire.url === `/dashboard/acme/api/targets/${targetId}`);
+      expect(policyReads("t-2")).toHaveLength(1);
+      expect(policyReads("t-1")).toEqual([]);
+    } finally {
+      await view.unmount();
+    }
+  });
+});

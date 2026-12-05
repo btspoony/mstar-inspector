@@ -36,7 +36,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { RepositoryCombobox } from "../components/repository-combobox";
 import { ApiError, fetchJson, postJson } from "../api";
-import { cachedApiJson, prefetchApiJson } from "../query-cache";
+import { cachedApiJson, cancelPrefetchApiJson, prefetchApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
@@ -223,6 +223,7 @@ export function TargetsView({
               onClick={(event) => spaClick(allHref, event)}
               onMouseEnter={() => prefetchApiJson(`${base}/api/targets/all`)}
               onFocus={() => prefetchApiJson(`${base}/api/targets/all`)}
+              onBlur={() => cancelPrefetchApiJson(`${base}/api/targets/all`)}
             >
               {t(locale, "targets.allRepositories")}
             </a>
@@ -239,6 +240,9 @@ export function TargetsView({
             }
             onFocus={() =>
               prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+            }
+            onBlur={() =>
+              cancelPrefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
             }
           >
             {targetRepositoryName(row.target) || "—"}
@@ -329,6 +333,8 @@ export function TargetsView({
                 className: "cursor-pointer",
                 onClick: (event) => spaClick(href, event),
                 onMouseEnter: () => prefetchApiJson(read),
+                // Leaving before the intent delay must not spend the read.
+                onMouseLeave: () => cancelPrefetchApiJson(read),
               };
             }}
           />

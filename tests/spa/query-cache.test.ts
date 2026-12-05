@@ -4,12 +4,15 @@ import {
   DEFAULT_MAX_AGE_MS,
   DEFAULT_STALE_WHILE_REVALIDATE_MS,
   PREFETCH_INTENT_MS,
+  PREFETCH_MAX_IN_FLIGHT,
   PREFETCH_MAX_PER_WINDOW,
   cachedApiJson,
+  cancelPrefetchApiJson,
   clearQueryCache,
   invalidateApiPrefix,
   normalizeCacheKey,
   prefetchApiJson,
+  retainedPayloadCount,
 } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 
@@ -128,6 +131,31 @@ describe("cachedApiJson", () => {
     expect(
       cachedApiJson(`/dashboard/acme/api/apps/${CACHE_MAX_ENTRIES}`).snapshot,
     ).not.toBeNull();
+  });
+
+  test("sequential settlement never publishes past the ceiling", async () => {
+    for (let index = 0; index <= CACHE_MAX_ENTRIES; index += 1) {
+      await cachedApiJson(`/dashboard/acme/api/apps/${index}`).promise;
+    }
+    // Observed directly: no read may prune before this assertion.
+    expect(retainedPayloadCount()).toBe(CACHE_MAX_ENTRIES);
+  });
+
+  test("a concurrent burst settles to the ceiling without dropping pending dedupe targets", async () => {
+    const gates = Array.from(
+      { length: CACHE_MAX_ENTRIES + 6 },
+      () => Promise.withResolvers<Response>(),
+    );
+    let calls = 0;
+    globalThis.fetch = (async () => gates[calls++]!.promise) as unknown as typeof fetch;
+    const reads = gates.map((_, index) =>
+      cachedApiJson(`/dashboard/acme/api/apps/burst-${index}`).promise,
+    );
+    // In-flight entries are the dedupe targets, so they are retained.
+    expect(retainedPayloadCount()).toBe(gates.length);
+    gates.forEach((gate, index) => gate.resolve(respond({ index })));
+    await Promise.all(reads);
+    expect(retainedPayloadCount()).toBe(CACHE_MAX_ENTRIES);
   });
 
   test("an expired payload is reclaimed instead of served as an arbitrarily stale read", async () => {
@@ -266,6 +294,67 @@ describe("invalidation", () => {
       expect(cachedApiJson<{ url: string }>("/dashboard/acme/api/targets").snapshot).toEqual({
         url: "/dashboard/acme/api/targets",
       });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("cancelled intent never starts a read", async () => {
+    jest.useFakeTimers();
+    try {
+      prefetchApiJson("/dashboard/acme/api/targets/1");
+      cancelPrefetchApiJson("/dashboard/acme/api/targets/1");
+      jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      expect(requests).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("slow speculative reads hold fixed slots and never starve a foreground read", async () => {
+    jest.useFakeTimers();
+    const gates = [
+      Promise.withResolvers<Response>(),
+      Promise.withResolvers<Response>(),
+      Promise.withResolvers<Response>(),
+      Promise.withResolvers<Response>(),
+    ];
+    let calls = 0;
+    globalThis.fetch = (async () => gates[calls++]!.promise) as unknown as typeof fetch;
+    try {
+      prefetchApiJson("/dashboard/acme/api/targets/1");
+      prefetchApiJson("/dashboard/acme/api/targets/2");
+      jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      expect(calls).toBe(PREFETCH_MAX_IN_FLIGHT);
+
+      // A later rate window admits no extra speculation while the slots are held.
+      jest.setSystemTime(Date.now() + 2_000);
+      prefetchApiJson("/dashboard/acme/api/targets/3");
+      jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      expect(calls).toBe(PREFETCH_MAX_IN_FLIGHT);
+
+      // The foreground read takes its own request immediately.
+      const foreground = cachedApiJson<unknown>("/dashboard/acme/api/targets/foreground").promise;
+      expect(calls).toBe(PREFETCH_MAX_IN_FLIGHT + 1);
+      gates[2]!.resolve(respond({ value: "foreground" }));
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      await expect(foreground).resolves.toEqual({ value: "foreground" });
+
+      gates[0]!.resolve(respond({ value: "one" }));
+      gates[1]!.resolve(respond({ value: "two" }));
+      for (let flush = 0; flush < 10; flush += 1) await Promise.resolve();
+
+      // Settling the slow reads frees the slots, and the same open rate window
+      // now admits the next speculative read.
+      prefetchApiJson("/dashboard/acme/api/targets/4");
+      jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      expect(calls).toBe(PREFETCH_MAX_IN_FLIGHT + 2);
+      gates[3]!.resolve(respond({ value: "four" }));
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
     } finally {
       jest.useRealTimers();
     }
