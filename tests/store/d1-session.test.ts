@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { createInvite } from "../../src/dashboard/invite-store";
 import { createUser } from "../../src/dashboard/users";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
@@ -157,14 +158,10 @@ async function seedWorld() {
     state: "open",
     headSha: "a".repeat(40),
   });
-  return { base, targetId };
+  return { base, targetId, ownerId: alice.id };
 }
 
 describe("d1-session helper", () => {
-  test("D1_BOOKMARK_COOKIE is X-D1-Bookmark", () => {
-    expect(D1_BOOKMARK_COOKIE).toBe("X-D1-Bookmark");
-  });
-
   test("sessionForRead uses first-unconstrained when bookmark is absent or empty, and passes explicit bookmark", () => {
     const calls: string[] = [];
     const fakeSession = { prepare: () => {}, batch: async () => [], getBookmark: () => "bm-x" };
@@ -396,6 +393,44 @@ describe("route-level primary-vs-replica and bookmark propagation", () => {
     const adminCookie = adminWriteRes.headers.getSetCookie().find((c) => c.startsWith(`${D1_BOOKMARK_COOKIE}=`));
     expect(adminCookie).toBe(
       "X-D1-Bookmark=bm-admin-1; HttpOnly; SameSite=Lax; Path=/; Max-Age=60; Secure",
+    );
+  });
+
+  test("invite acceptance mutation uses first-primary and sets X-D1-Bookmark", async () => {
+    const { base, ownerId } = await seedWorld();
+    await createUser(base, { login: "bob", role: "member" });
+    const invite = await createInvite(
+      base,
+      {
+        workspaceId: "ws-acme",
+        login: "bob",
+        role: "member",
+        invitedBy: ownerId,
+        now: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      "saas",
+    );
+    const { db, sessions } = instrumentD1WithSessions(base, ["bm-invite-1"]);
+    const bobCookie = `${SESSION_COOKIE}=${await createSessionValue("bob", null, SESSION_SECRET)}`;
+
+    const res = await worker.fetch(
+      new Request(`https://worker.local/dashboard/acme/api/members/invites/${invite.id}/accept`, {
+        method: "POST",
+        headers: {
+          Cookie: bobCookie,
+          Accept: "application/json",
+        },
+      }),
+      withSpaAssets(envFor(db)),
+    );
+    expect(res.status).toBe(200);
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.arg).toBe("first-primary");
+    expect(sessions[0]!.queries.length).toBeGreaterThan(0);
+    const setCookie = res.headers.getSetCookie().find((c) => c.startsWith(`${D1_BOOKMARK_COOKIE}=`));
+    expect(setCookie).toBe(
+      "X-D1-Bookmark=bm-invite-1; HttpOnly; SameSite=Lax; Path=/; Max-Age=60; Secure",
     );
   });
 });

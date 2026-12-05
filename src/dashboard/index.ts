@@ -1497,8 +1497,10 @@ dashboardApp.get("/manifest/callback", async (c) => {
       500,
     );
   }
+  const rawDb = dashboardD1(c.env);
+  const primary = rawDb ? sessionForPrimary(rawDb) : null;
   const outcome = await commitManifestApp({
-    db: dashboardMutationDb(c),
+    db: primary,
     encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
     hold: holdPayload,
     login: session.login,
@@ -1512,6 +1514,7 @@ dashboardApp.get("/manifest/callback", async (c) => {
   switch (outcome.kind) {
     case "success": {
       c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE), { append: true });
+      appendD1BookmarkCookie(c, primary);
       const target = await manifestSuccessTarget(c.env, outcome.workspaceId, outcome.row.github_app_id);
       if (target.kind === "workspace_gone") {
         logManifestFailure("callback", "workspace_gone");
@@ -1997,7 +2000,7 @@ const inviteRevokeRoute = async (c: DashboardContext) => {
 };
 
 const inviteAcceptRoute = async (c: DashboardContext) => {
-  const db = dashboardD1(c.env);
+  const db = dashboardMutationDb(c);
   if (!db) return c.text("dashboard storage is not configured", 500);
   const tenant = c.get("tenant");
   if (!tenant || tenant.workspaceId === null) return await tenantNotFound(c);
