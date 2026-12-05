@@ -178,4 +178,38 @@ describe("upsertPullRequest head watermark (0044)", () => {
     seedApp(db);
     expect(await createReviewBotsStore(db).selectPrHead(ADDRESS)).toBeNull();
   });
+
+  test("the webhook group and upsertPullRequest prepare the SAME ledger statement", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db);
+    const prepared: string[] = [];
+    const capturing: TestD1 = {
+      ...db,
+      prepare(query: string) {
+        prepared.push(query);
+        return db.prepare(query);
+      },
+    };
+    const store = createReviewBotsStore(capturing);
+    await store.upsertPullRequest(delivery());
+    await store.recordWebhookBookkeeping({
+      delivery: {
+        appId: APP_ID,
+        eventName: "pull_request",
+        outcome: "ok",
+        statusCode: null,
+        repositoryFullName: "acme/widgets",
+        reason: null,
+      },
+      pullRequest: delivery(),
+      installation: null,
+    });
+
+    // One statement definition: the standalone method and the webhook group
+    // both prepare the builder's SQL, so the ledger ordering rules cannot drift.
+    const ledger = prepared.filter((sql) => sql.includes("INSERT INTO pull_requests"));
+    expect(ledger).toHaveLength(2);
+    expect(ledger[1]).toBe(ledger[0]);
+    expect(db.raw.query("SELECT head_sha FROM pull_requests").get()).toEqual({ head_sha: "sha-1" });
+  });
 });

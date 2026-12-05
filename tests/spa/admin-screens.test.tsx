@@ -1866,6 +1866,55 @@ describe("Workspaces screen", () => {
     await surface.close();
   });
 
+  test("a slug rename that empties the last page restarts on a valid page with q kept", async () => {
+    let slug = "co-guild";
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "PATCH") {
+        slug = "guild";
+        return json({ workspaceId: "ws_2", slug });
+      }
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      const matching = serverFiltered(
+        [{ ...WORKSPACES[0]!, slug: "co-alpha" }, { ...WORKSPACES[1]!, slug }],
+        request,
+        (row) => [row.name, row.id, row.slug],
+      );
+      return json({
+        workspaces: matching.slice(page - 1, page),
+        officialWorkspaceId: null,
+        pagination: { page, limit: 1, total: matching.length, totalPages: Math.ceil(matching.length) },
+      });
+    });
+    const button = (label: string) =>
+      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
+
+    await surface.type('input[type="search"]', "co");
+    expect(rowContaining(surface, "Acme")).not.toBeNull();
+    expect(surface.text()).toContain("Page 1 / 2");
+    await surface.click(button("Next"));
+    expect(rowContaining(surface, "Guild")).not.toBeNull();
+    expect(surface.text()).toContain("Page 2 / 2");
+
+    // The only row on page 2 stops matching the active query, so page 2 no
+    // longer exists: the screen must land on a page that still has rows.
+    await surface.click(button("Edit slug"));
+    await surface.type('[data-slot="dialog-content"] input', "guild");
+    await act(async () => {
+      surface.win.document
+        .querySelector('[data-slot="dialog-content"] form')
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+
+    expect(surface.text()).toContain("Page 1 / 1");
+    expect(rowContaining(surface, "Acme")).not.toBeNull();
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    const last = surface.sent.filter((request) => request.method === "GET").at(-1)?.url ?? "";
+    expect(last).toContain("page=1");
+    expect(last).toContain("q=co");
+    await surface.close();
+  });
+
   test("a zh_CN render shows Chinese copy for the page and the search control", async () => {
     const surface = await workspacesScreen(
       (request) =>

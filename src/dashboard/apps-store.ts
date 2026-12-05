@@ -3535,49 +3535,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async upsertPullRequest(input: UpsertPullRequestInput): Promise<void> {
-      if (typeof input.targetId !== "string" || input.targetId === "") {
-        throw new Error("upsertPullRequest: targetId is required — the ledger key is (target_id, owner, repo, pr_number)");
-      }
-      const seenAt = normalizeRfc3339(input.updatedAt) ?? null;
-      const headAt = input.headSha === undefined || input.headSha === null ? null : seenAt;
-      await db
-        .prepare(
-          `INSERT INTO pull_requests
-             (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, head_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
-           ON CONFLICT (target_id, owner, repo, pr_number) DO UPDATE SET
-             title = COALESCE(excluded.title, title),
-             state = CASE
-               WHEN pull_requests.state = 'merged' THEN 'merged'
-               WHEN excluded.last_seen_at >= pull_requests.last_seen_at THEN excluded.state
-               ELSE pull_requests.state
-             END,
-             head_sha = CASE
-               WHEN excluded.head_at IS NULL THEN COALESCE(head_sha, excluded.head_sha)
-               WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_sha
-               ELSE head_sha
-             END,
-             head_at = CASE
-               WHEN excluded.head_at IS NULL THEN head_at
-               WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_at
-               ELSE head_at
-             END,
-             last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`,
-        )
-        .bind(
-          crypto.randomUUID(),
-          input.appId,
-          input.targetId,
-          input.owner,
-          input.repo,
-          input.prNumber,
-          input.title ?? null,
-          input.state,
-          input.headSha ?? null,
-          headAt,
-          seenAt,
-        )
-        .run();
+      await pullRequestUpsertStatement(db, input).run();
     },
 
     async selectPrHead(input: {

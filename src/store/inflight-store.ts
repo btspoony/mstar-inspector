@@ -166,10 +166,14 @@ const PRUNE_CANDIDATES_SQL = `
  * so a row carrying either one stays — deleting it would delete the evidence a
  * successor's stop-proof refusal is answered from. The guards are re-evaluated
  * HERE, after selection, so a row that became protected in between survives.
+ * The lease is re-checked for the same reason: `ACQUIRE_SQL` renews a row in
+ * place, so a takeover between selection and this batch must keep it.
+ * Binds: the selected rowids, then the sweep's `now`.
  */
 const PRUNE_DELETE_SQL = `
 DELETE FROM review_inflight
  WHERE rowid IN (SELECT value FROM json_each(?1))
+   AND expires_at <= ?2
    AND NOT ${pendingUnknownPredicate("review_inflight")}
    AND NOT EXISTS (SELECT 1 FROM review_launches l
                     WHERE l.attempt_id = review_inflight.attempt_id AND l.revoked_ms IS NULL)
@@ -410,7 +414,7 @@ export async function pruneExpiredInflight(db: D1Like, nowMs: number, limit: num
   if (rows.length === 0) return 0;
   const last = rows[rows.length - 1]!;
   const [deleted] = await db.batch([
-    db.prepare(PRUNE_DELETE_SQL).bind(JSON.stringify(rows.map((row) => row.rowid))),
+    db.prepare(PRUNE_DELETE_SQL).bind(JSON.stringify(rows.map((row) => row.rowid)), isoInstant(nowMs)),
     db
       .prepare(PRUNE_CURSOR_UPSERT_SQL)
       .bind(last.expires_at, last.installation_id, last.owner, last.repo, last.pr_number),

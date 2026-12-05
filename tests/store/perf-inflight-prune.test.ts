@@ -74,6 +74,27 @@ describe("pruneExpiredInflight", () => {
     expect(inflightKeys(db)).toEqual([1, 2]);
   });
 
+  test("a lease taken over between selection and deletion survives the purge", async () => {
+    const db = createMigratedTestD1();
+    seedInflight(db, 1, "expired", NOW - 60_000);
+    // The successor acquires the same PR inside the gap: ACQUIRE_SQL renews the
+    // existing rowid in place, then the purge deletes by the selected rowid.
+    const racing: TestD1 = {
+      ...db,
+      batch(statements) {
+        db.raw
+          .prepare("UPDATE review_inflight SET attempt_id = ?, expires_at = ? WHERE pr_number = ?")
+          .run("successor", iso(NOW + 60_000), 1);
+        return db.batch(statements);
+      },
+    };
+
+    expect(await pruneExpiredInflight(racing, NOW, 10)).toBe(0);
+    expect(db.raw.query("SELECT attempt_id, expires_at FROM review_inflight").all()).toEqual([
+      { attempt_id: "successor", expires_at: iso(NOW + 60_000) },
+    ]);
+  });
+
   test("deletes at most limit rows and drains the rest on the next pass", async () => {
     const db = createMigratedTestD1();
     for (let pr = 1; pr <= 3; pr += 1) seedInflight(db, pr, `att-${pr}`, NOW - pr);

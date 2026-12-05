@@ -353,8 +353,10 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     try {
       await setWorkspaceSlug(target.id, slugDraft.trim());
       // The slug is a search predicate: refetch the server-owned rows and total
-      // so a row that no longer matches the active query leaves the page.
+      // so a row that no longer matches the active query leaves the page. A
+      // rename can also empty the current page, so restart on a valid one.
       setSlugTarget(null);
+      setPage(1);
       reload();
     } catch (error) {
       const generic = t(locale, "admin.workspaces.slugChangeFailed", { name: target.name });
