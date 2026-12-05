@@ -159,6 +159,7 @@ const DEFAULT_SWEEP = {
     inviteLapseCap: 500,
     pullRequestRetentionDays: 90,
     pullRequestRetentionCap: 500,
+    inflightPruneCap: 100,
   },
   limits: SWEEP_LIMITS,
   degraded: false,
@@ -174,6 +175,7 @@ const SWEEP_OVERRIDES = {
   inviteLapseCap: 250,
   pullRequestRetentionDays: 45,
   pullRequestRetentionCap: 150,
+  inflightPruneCap: 25,
 };
 
 function storedBudgets(db: TestD1): Record<string, string> {
@@ -1040,6 +1042,7 @@ describe("PATCH /_internal_admin/api/runtime sweep", () => {
       "platform.sweep.invite_lapse_cap": "250",
       "platform.sweep.pull_request_retention_days": "45",
       "platform.sweep.pull_request_retention_cap": "150",
+      "platform.sweep.inflight_prune_cap": "25",
     });
     const rows = db.raw.query(
       "SELECT actor_login, detail_json FROM platform_audit_events WHERE action = 'platform.sweep.set' ORDER BY rowid",
@@ -1080,6 +1083,8 @@ describe("PATCH /_internal_admin/api/runtime sweep", () => {
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionDays: 366 } },
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionCap: 0 } },
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionCap: 501 } },
+      { sweep: { ...SWEEP_OVERRIDES, inflightPruneCap: 0 } },
+      { sweep: { ...SWEEP_OVERRIDES, inflightPruneCap: 501 } },
       { sweep: { ...SWEEP_OVERRIDES, windowHours: "12" } },
       { sweep: { ...SWEEP_OVERRIDES, webhookTimeoutMs: 1_200.5 } },
       { sweep: { windowHours: 6 } },

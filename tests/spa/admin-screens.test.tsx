@@ -537,6 +537,7 @@ describe("Runtime screen", () => {
     inviteLapseCap: { min: 1, max: 500 },
     pullRequestRetentionDays: { min: 1, max: 365 },
     pullRequestRetentionCap: { min: 1, max: 500 },
+    inflightPruneCap: { min: 1, max: 500 },
   };
   const SWEEP_STORED = {
     failureThreshold: 7,
@@ -547,6 +548,7 @@ describe("Runtime screen", () => {
     inviteLapseCap: 100,
     pullRequestRetentionDays: 60,
     pullRequestRetentionCap: 250,
+    inflightPruneCap: 75,
   };
   const sweepInput = (surface: Surface, field: string) =>
     surface.container.querySelector(`#sweep-${field}`) as unknown as HTMLInputElement;
@@ -561,6 +563,7 @@ describe("Runtime screen", () => {
     expect(sweepInput(surface, "windowHours").value).toBe("48");
     expect(sweepInput(surface, "retentionCap").value).toBe("200");
     expect(sweepInput(surface, "inviteLapseCap").value).toBe("100");
+    expect(sweepInput(surface, "inflightPruneCap").value).toBe("75");
     expect(sweepInput(surface, "retentionDays").value).toBe("");
     expect(sweepInput(surface, "retentionDays").getAttribute("aria-invalid")).toBe("true");
     expect(sweepInput(surface, "windowHours").getAttribute("aria-invalid")).toBeNull();

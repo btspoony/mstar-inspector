@@ -42,10 +42,9 @@ function capturing(db: TestD1, captured: string[]): TestD1 {
   };
 }
 
-/** The planner decides with stats, so every plan test seeds a realistic table. */
-function analysed(db: TestD1): TestD1 {
+/** The planner decides with stats, so every plan test seeds its distribution first, then analyses it. */
+function analyse(db: TestD1): void {
   db.raw.run("ANALYZE");
-  return db;
 }
 
 function seedHandoffsAndLaunches(db: TestD1): void {
@@ -131,6 +130,26 @@ function seedCheckHistory(db: TestD1): void {
   for (let i = 5; i < 405; i += 1) insert(i, "done", true, "success", "success");
 }
 
+/**
+ * 400 bindings spread over 50 workspaces and eight months, with three pinned
+ * in the month the preview reads — the distribution the covering index is for.
+ */
+function seedQuotaBindings(db: TestD1): void {
+  const workspace = db.raw.prepare(
+    `INSERT INTO workspaces (id, slug, name, created_at, deleted_at) VALUES (?, ?, ?, 0, NULL)`,
+  );
+  const bind = db.raw.prepare(
+    `INSERT INTO workspace_quota_binding (workspace_id, month, profile_id) VALUES (?, ?, 'quota-v1')`,
+  );
+  for (let i = 0; i < 50; i += 1) {
+    workspace.run(`ws-perf-${i}`, `ws-perf-${i}`, `ws-perf-${i}`);
+    for (let month = 1; month <= 8; month += 1) bind.run(`ws-perf-${i}`, `2026-${String(month).padStart(2, "0")}`);
+  }
+  bind.run("ws-perf-0", "2026-12");
+  bind.run("ws-perf-1", "2026-12");
+  bind.run("ws-perf-2", "2026-12");
+}
+
 describe("migrations/0138_perf_cron_indexes.sql", () => {
   const expected: Record<string, string> = {
     idx_review_launches_lost_reply: "review_launches",
@@ -188,8 +207,9 @@ describe("migrations/0138_perf_cron_indexes.sql", () => {
   });
 
   test("unpublished handoff selection seeks the partial index in its ORDER BY", async () => {
-    const db = analysed(createMigratedTestD1());
+    const db = createMigratedTestD1();
     seedHandoffsAndLaunches(db);
+    analyse(db);
     const captured: string[] = [];
     await listUnpublishedLaunchSettlements(capturing(db, captured), { deadlineBeforeMs: 1_000, limit: 25 });
     const sql = captured.find((query) => query.includes("FROM review_attempt_handoffs"));
@@ -201,8 +221,9 @@ describe("migrations/0138_perf_cron_indexes.sql", () => {
   });
 
   test("lost-reply selection reads only the live launches through the partial index", async () => {
-    const db = analysed(createMigratedTestD1());
+    const db = createMigratedTestD1();
     seedHandoffsAndLaunches(db);
+    analyse(db);
     const captured: string[] = [];
     await listLostReplyLaunchSettlements(capturing(db, captured), { deadlineBeforeMs: 1_000, limit: 25 });
     const sql = captured.find((query) => query.includes("JOIN review_launches l"));
@@ -213,8 +234,9 @@ describe("migrations/0138_perf_cron_indexes.sql", () => {
   });
 
   test("comment recovery seeks consumed claims by consumed_ms", async () => {
-    const db = analysed(createMigratedTestD1());
+    const db = createMigratedTestD1();
     seedCommentClaims(db);
+    analyse(db);
     const captured: string[] = [];
     await listCommentClaimsForRecovery(capturing(db, captured), { consumedBeforeMs: 1_000, limit: 25 });
     const sql = captured.find((query) => query.includes("FROM comment_trigger_claims"));
@@ -226,8 +248,9 @@ describe("migrations/0138_perf_cron_indexes.sql", () => {
   });
 
   test("the Check batch seeks open due rows and late-correctable rows, never a table scan", async () => {
-    const db = analysed(createMigratedTestD1());
+    const db = createMigratedTestD1();
     seedCheckHistory(db);
+    analyse(db);
     const captured: string[] = [];
     await listCheckReconcileBatch(capturing(db, captured), 1_000, 3, 25);
     const sql = captured.find((query) => query.includes("SELECT * FROM review_checks"));
@@ -241,6 +264,8 @@ describe("migrations/0138_perf_cron_indexes.sql", () => {
 
   test("the quota-impact preview reads pinned workspaces through the covering month index", async () => {
     const db = createMigratedTestD1();
+    seedQuotaBindings(db);
+    analyse(db);
     const captured: string[] = [];
     await previewQuotaImpact(
       capturing(db, captured) as never,

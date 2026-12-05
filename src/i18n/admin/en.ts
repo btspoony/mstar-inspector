@@ -129,12 +129,13 @@ export const enAdmin = {
         inviteLapseCap: "Invite expirations per sweep",
         pullRequestRetentionDays: "Closed/merged PR retention (days)",
         pullRequestRetentionCap: "Closed/merged PR deletions per sweep",
+        inflightPruneCap: "Expired review leases purged per sweep",
       },
       sweepSave: "Save sweep settings",
       sweepSaved: "Sweep settings saved.",
       sweepFailed: "Could not save the sweep settings.",
       sweepUnreadable:
-        "Some sweep settings could not be read. Webhook and closed/merged PR retention are paused. Retry the read or enter and save all eight settings to restore them.",
+        "Some sweep settings could not be read. Webhook and closed/merged PR retention are paused. Retry the read or enter and save all nine settings to restore them.",
       sweepInvalidRows:
         "Stored value invalid for: {fields}. Webhook and closed/merged PR retention are paused until you enter a valid value in each marked field and save.",
       sweepInvalidField: "Stored value is invalid. Enter a new one.",

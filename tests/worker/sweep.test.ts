@@ -43,6 +43,7 @@ const SWEEP_OVERRIDE = {
   inviteLapseCap: 2,
   pullRequestRetentionDays: 30,
   pullRequestRetentionCap: 1,
+  inflightPruneCap: 1,
 };
 
 function failureDb(): TestD1 {
@@ -164,6 +165,7 @@ describe("runSweep", () => {
         inviteLapseCap: 500,
         pullRequestRetentionDays: 90,
         pullRequestRetentionCap: 500,
+        inflightPruneCap: 100,
       },
     });
   });
@@ -1971,5 +1973,22 @@ describe("runSweep — review_inflight purge", () => {
       event: "inflight_pruned",
       deleted: 1,
     });
+  });
+
+  test("the operator's purge cap bounds deletions per sweep", async () => {
+    const db = failureDb();
+    await setSweepSettings(db, { ...SWEEP_OVERRIDE, inflightPruneCap: 2 }, "operator");
+    for (const prNumber of [1, 2, 3]) {
+      seedInflight(db, prNumber, `att-${prNumber}`, Date.now() - 1_000);
+    }
+    const { log, calls } = captureLog();
+
+    await runSweep(db, { log });
+
+    expect(calls.find((call) => call.fields.event === "inflight_pruned")?.fields).toEqual({
+      event: "inflight_pruned",
+      deleted: 2,
+    });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_inflight").get()).toEqual({ n: 1 });
   });
 });

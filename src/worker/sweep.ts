@@ -76,9 +76,6 @@ const MAINTENANCE_REPLAY_PENDING_SQL = `SELECT 1 AS pending FROM review_failures
 /** Cap on the webhook-failure `detail` log field — a warn line stays single-line. */
 export const SWEEP_LOG_DETAIL_MAX = 500;
 
-/** Expired `review_inflight` leases one sweep may delete — bounded per pass. */
-const INFLIGHT_PRUNE_LIMIT = 100;
-
 /**
  * The structured breach event — a JSON line on the consumer-derived log
  * channel (SweepLog below), also POSTed verbatim to the webhook.
@@ -389,7 +386,7 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
     );
   }
   try {
-    const pruned = await pruneExpiredInflight(db, Date.now(), INFLIGHT_PRUNE_LIMIT);
+    const pruned = await pruneExpiredInflight(db, Date.now(), settings.inflightPruneCap);
     if (pruned > 0) {
       log.warn({ event: "inflight_pruned", deleted: pruned }, "review_inflight expired lease purge");
     }
