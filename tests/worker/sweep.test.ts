@@ -1,7 +1,7 @@
 
 import { describe, expect, jest, mock, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { getSweepSettings, setSweepSettings } from "../../src/dashboard/runtime-config-store";
+import { getSweepSettings, MAINTENANCE_MODE_SQL, setSweepSettings } from "../../src/dashboard/runtime-config-store";
 import {
   createFailureStore,
   QUEUE_MAX_ATTEMPTS,
@@ -16,6 +16,7 @@ import {
   type SweepCommentClaimFields,
   type SweepDeps,
   type SweepInviteLapseFields,
+  type SweepInflightFields,
   type SweepLog,
   type SweepMaintenanceReplayFields,
   type SweepRetentionFields,
@@ -94,6 +95,7 @@ type WarnCall = {
     | SweepInviteLapseFields
     | SweepCommentClaimFields
     | SweepMaintenanceReplayFields
+    | SweepInflightFields
     | CommentClaimSettingsLogFields;
   msg?: string;
 };
@@ -404,9 +406,10 @@ describe("runSweep", () => {
     };
     const { log, calls } = captureLog();
     const result = await runSweep(db, { log });
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     expect(calls[0]!.fields).toEqual({ event: "retention_swept", deleted: 3 });
     expect(calls[1]!.fields).toEqual({ event: "pull_request_retention_swept", deleted: 3 });
+    expect(calls[2]!.fields).toEqual({ event: "inflight_pruned", deleted: 3 });
     expect(result).toEqual({
       failures24h: 0,
       thresholdBreached: false,
@@ -1889,5 +1892,84 @@ describe("runSweep — maintenance replay outbox", () => {
     expect(replayRow(db, id).maintenance_replay_sent_at).not.toBeNull();
     await runSweep(flaky, { log, queue });
     expect(sent).toHaveLength(2);
+  });
+
+  test("the outbox is read once for the whole capped slice", async () => {
+    const db = failureDb();
+    await seedPendingReplay(db, { requestedAt: "2026-11-01T00:00:00.000Z" });
+    await seedPendingReplay(db, { requestedAt: "2026-11-02T00:00:00.000Z" });
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('review.comment_claim.outbox_cap', '2', '2026-11-05T00:00:00.000Z', 'fixture')`,
+      )
+      .run();
+    const { queue, sent } = fakeQueue();
+    const captured: string[] = [];
+    const recording: TestD1 = {
+      ...db,
+      prepare(query) {
+        captured.push(query);
+        return db.prepare(query);
+      },
+    };
+
+    await runSweep(recording, { log: captureLog().log, queue });
+
+    expect(sent).toHaveLength(2);
+    expect(captured.filter((query) => query.includes("SELECT id FROM review_failures"))).toHaveLength(1);
+  });
+
+  test("reads the maintenance window once and reuses it for the run state", async () => {
+    const db = failureDb();
+    await seedPendingReplay(db);
+    const { queue } = fakeQueue();
+    const captured: string[] = [];
+    const recording: TestD1 = {
+      ...db,
+      prepare(query) {
+        captured.push(query);
+        return db.prepare(query);
+      },
+    };
+
+    await runSweep(recording, { log: captureLog().log, queue });
+
+    expect(captured.filter((query) => query === MAINTENANCE_MODE_SQL)).toHaveLength(1);
+  });
+});
+
+describe("runSweep — review_inflight purge", () => {
+  function seedInflight(db: TestD1, prNumber: number, attemptId: string, expiresAtMs: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_inflight
+           (installation_id, owner, repo, pr_number, workspace_id, attempt_id, head_sha, acquired_at, expires_at)
+         VALUES (123, 'acme', 'widgets', ?, 'ws-1', ?, '', ?, ?)`,
+      )
+      .run(prNumber, attemptId, new Date(expiresAtMs - 60_000).toISOString(), new Date(expiresAtMs).toISOString());
+  }
+
+  test("purges expired leases and keeps the paid-state-unknown stop proof", async () => {
+    const db = failureDb();
+    seedInflight(db, 1, "att-gone", Date.now() - 1_000);
+    seedInflight(db, 2, "att-live", Date.now() - 1_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+         VALUES ('att-live', 'launched', 0, 10)`,
+      )
+      .run();
+    const { log, calls } = captureLog();
+
+    await runSweep(db, { log });
+
+    expect(
+      db.raw.query("SELECT pr_number FROM review_inflight ORDER BY pr_number").all(),
+    ).toEqual([{ pr_number: 2 }]);
+    expect(calls.find((call) => call.fields.event === "inflight_pruned")?.fields).toEqual({
+      event: "inflight_pruned",
+      deleted: 1,
+    });
   });
 });

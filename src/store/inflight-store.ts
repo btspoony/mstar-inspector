@@ -116,6 +116,30 @@ DELETE FROM review_inflight
 WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND attempt_id = ?
 `;
 
+/**
+ * Expired leases that hold NOTHING: the row's lease passed, its attempt has no
+ * unobserved paid launch (`PAID_STATE_UNKNOWN`), and no unrevoked launch lock
+ * remains. Those two facts are the container's stop proof, so a row carrying
+ * either one stays — deleting it would delete the evidence a successor's
+ * stop-proof refusal is answered from.
+ *
+ * Ordered by the lease then the key so a backlog drains one capped slice per
+ * sweep without starving older rows (`review_inflight_expiry` serves the seek).
+ * Binds: `now` (ISO), `limit`.
+ */
+const PRUNE_SQL = `
+DELETE FROM review_inflight
+WHERE rowid IN (
+  SELECT r.rowid FROM review_inflight r
+   WHERE r.expires_at <= ?1
+     AND NOT ${pendingUnknownPredicate("r")}
+     AND NOT EXISTS (SELECT 1 FROM review_launches l
+                      WHERE l.attempt_id = r.attempt_id AND l.revoked_ms IS NULL)
+   ORDER BY r.expires_at, r.installation_id, r.owner, r.repo, r.pr_number
+   LIMIT ?2
+)
+`;
+
 function isoInstant(ms: number): string {
   return new Date(ms).toISOString();
 }
@@ -299,4 +323,15 @@ export async function releaseInflight(
     .prepare(RELEASE_SQL)
     .bind(key.installation_id, key.owner, key.repo, key.pr_number, attemptId)
     .run();
+}
+
+/**
+ * Delete at most `limit` expired leases nothing holds any more (see
+ * `PRUNE_SQL`). The settlement path only SHORTENS `expires_at`, so this is what
+ * keeps `review_inflight` from growing with rows no cap will ever release
+ * again. Returns the driver's real `meta.changes`.
+ */
+export async function pruneExpiredInflight(db: D1Like, nowMs: number, limit: number): Promise<number> {
+  const deleted = await db.prepare(PRUNE_SQL).bind(isoInstant(nowMs), limit).run();
+  return deleted.meta.changes;
 }
