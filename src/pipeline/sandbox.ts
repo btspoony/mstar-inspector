@@ -434,7 +434,7 @@ export class SandboxV1 extends DurableObject {
         const current = await this.readMarker(container, deadlineEpochMs);
         if (current.kind === "unreadable") return { kind: "unavailable" };
         if (current.kind !== "bytes" || current.text !== marker) {
-          const written = await this.writeMarker(container, marker, markerOpts, deadlineEpochMs);
+          const written = await this.writeMarker(container, markerOpts, deadlineEpochMs);
           if (!written) return { kind: "unavailable" };
         }
         const confirmed = await this.readMarker(container, deadlineEpochMs);
@@ -578,7 +578,6 @@ export class SandboxV1 extends DurableObject {
 
   private async writeMarker(
     container: Container,
-    marker: string,
     opts: { env: Record<string, string> },
     deadlineEpochMs: number,
   ): Promise<boolean> {
