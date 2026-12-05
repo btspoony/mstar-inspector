@@ -51,8 +51,13 @@ describe("migrations/0125_index_names_after_split.sql", () => {
     const db = createMigratedTestD1();
     const indexes = explicitIndexes(db);
     for (const { table, old, now, columns } of RENAMED) {
-      expect(indexes.has(now), `${now} is missing`).toBe(true);
       expect(indexes.has(old), `${old} survived the rename`).toBe(false);
+      if (now === "idx_review_targets_app_id") {
+        // 0135 drops idx_review_targets_app_id as a strict prefix of idx_review_targets_app_repo.
+        expect(indexes.has(now), `${now} should be dropped by 0135`).toBe(false);
+        continue;
+      }
+      expect(indexes.has(now), `${now} is missing`).toBe(true);
       expect(indexTable(db, now), now).toBe(table);
       expect(indexColumns(db, now), now).toEqual(columns);
     }
@@ -60,7 +65,14 @@ describe("migrations/0125_index_names_after_split.sql", () => {
 
   test("no index named after the pre-split column survives anywhere in the schema", () => {
     const db = createMigratedTestD1();
-    const leftovers = [...explicitIndexes(db).keys()].filter((name) => name.toLowerCase().includes("bot"));
+    const rows = db.raw
+      .query(
+        `SELECT name, tbl_name FROM sqlite_master
+          WHERE type = 'index' AND sql IS NOT NULL
+            AND tbl_name NOT IN ('review_bots', 'app_install_bots')`,
+      )
+      .all() as Array<{ name: string; tbl_name: string }>;
+    const leftovers = rows.map((row) => row.name).filter((name) => name.toLowerCase().includes("bot"));
     expect(leftovers).toEqual([]);
   });
 

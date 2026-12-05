@@ -1,6 +1,6 @@
 import { RECONCILE_LIMITS } from "../contracts/reconcile-settings";
 import { Hono } from "hono";
-import { isPlatformOperator, workspaceBoot } from "../dashboard/index";
+import { invalidateInstallationReposCacheFor, isPlatformOperator, workspaceBoot } from "../dashboard/index";
 import {
   listBotScopes,
   readBotOwnerWorkspace,
@@ -110,6 +110,13 @@ import {
   previewQuotaImpact,
 } from "./quota-versions";
 import { quotaMonth } from "../store/quota-store";
+import {
+  appendD1BookmarkCookie,
+  readD1Bookmark,
+  sessionForPrimary,
+  sessionForRead,
+  type D1SessionResult,
+} from "../store/d1-session";
 
 type AdminRoute = {
   method: "get" | "post" | "patch" | "delete";
@@ -128,7 +135,7 @@ async function readFlags(c: AdminContext): Promise<Response> {
 async function setFlag(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let key: unknown;
   let enabled: unknown;
@@ -369,7 +376,8 @@ async function readDurationReport(c: AdminContext): Promise<Response> {
     }
     capMs = parsed;
   }
-  return c.json(await readReviewDurationReport(db, { nowMs: Date.now(), capMs }));
+  const readDb = sessionForRead(db, readD1Bookmark(c));
+  return c.json(await readReviewDurationReport(readDb, { nowMs: Date.now(), capMs }));
 }
 
 function commentClaimBody(value: unknown): CommentClaimValues | null {
@@ -408,7 +416,7 @@ function maintenanceBody(value: unknown): { enabled: boolean; reason?: string | 
 async function setRuntime(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let concurrency: unknown;
   let rawBudgets: unknown;
@@ -652,7 +660,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
 async function assignOfficialWorkspace(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let value: unknown;
   try {
@@ -689,7 +697,7 @@ function assignScopeSwitch(kind: "app" | "bot") {
   return async function assignScope(c: AdminContext): Promise<Response> {
     const login = await operatorLogin(c);
     if (!login) return c.notFound();
-    const db = c.env.DB;
+    const db = adminMutationDb(c);
     if (!db) return c.notFound();
     let scope: unknown;
     let confirm: unknown;
@@ -735,6 +743,10 @@ function assignScopeSwitch(kind: "app" | "bot") {
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "unsharing requires confirm: true" }, 400);
     }
+    // The same base-binding generation the dashboard switch advances: the
+    // operator mount opens its own primary session, and a session-keyed
+    // invalidation would miss the entry the picker serves.
+    if (kind === "app") invalidateInstallationReposCacheFor(c.env.DB ?? null, botId);
     return c.json({ botId, scope: outcome.scope, sharedAt: outcome.sharedAt });
   };
 }
@@ -798,7 +810,7 @@ async function readUsers(c: AdminContext): Promise<Response> {
 async function assignPlan(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let planId: unknown;
   try {
@@ -832,7 +844,7 @@ async function assignPlan(c: AdminContext): Promise<Response> {
 async function setSlug(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let slug: unknown;
   try {
@@ -880,7 +892,7 @@ async function readQuotaVersions(c: AdminContext): Promise<Response> {
 async function previewQuotaVersion(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let parsed: unknown = {};
   try {
@@ -899,7 +911,7 @@ async function previewQuotaVersion(c: AdminContext): Promise<Response> {
 async function publishQuotaVersion(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let parsed: unknown = {};
   try {
@@ -968,7 +980,7 @@ type GrantBody = {
 async function createGrant(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let parsed: unknown = {};
   try {
@@ -1012,7 +1024,7 @@ async function createGrant(c: AdminContext): Promise<Response> {
 async function revokeGrant(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   const id = c.req.param("id");
   if (!id) return c.notFound();
@@ -1038,7 +1050,7 @@ async function readDataUpgrades(c: AdminContext): Promise<Response> {
 async function dataUpgradeAction(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   const id = c.req.param("id");
   const action = c.req.param("action");
@@ -1074,7 +1086,7 @@ async function dataUpgradeAction(c: AdminContext): Promise<Response> {
 async function replayMaintenanceDeferred(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   const failureId = c.req.param("failureId");
   if (failureId === undefined) return c.notFound();
@@ -1142,6 +1154,23 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
 
 /** The admin sub-app. Exported as a mountable Hono instance for `src/worker/index.ts`. */
 export const adminApp = new Hono<{ Bindings: Env }>();
+
+const ADMIN_MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+type AdminPrimaryDb = NonNullable<Env["DB"]> | D1SessionResult<NonNullable<Env["DB"]>>;
+const adminPrimarySessions = new WeakMap<Request, D1SessionResult<NonNullable<Env["DB"]>>>();
+
+function adminMutationDb(c: AdminContext): AdminPrimaryDb | undefined {
+  return adminPrimarySessions.get(c.req.raw) ?? c.env.DB;
+}
+
+adminApp.use("*", async (c, next) => {
+  if (!ADMIN_MUTATION_METHODS.has(c.req.method) || !c.env.DB) return next();
+  const session = sessionForPrimary(c.env.DB);
+  adminPrimarySessions.set(c.req.raw, session);
+  await next();
+  appendD1BookmarkCookie(c, session);
+});
+
 for (const route of ADMIN_ROUTES) {
   if (route.method === "get") adminApp.get(route.path, route.handler);
   else if (route.method === "post") adminApp.post(route.path, route.handler);

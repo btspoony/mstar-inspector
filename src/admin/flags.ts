@@ -1,4 +1,4 @@
-import type { DashboardD1 } from "../dashboard/users";
+import type { DashboardD1, DashboardD1Statement } from "../dashboard/users";
 
 /** The flags the console exposes; the API refuses any other key. */
 export const SERVER_FLAG_KEYS = [
@@ -13,13 +13,23 @@ export function isServerFlagKey(value: unknown): value is ServerFlagKey {
   return typeof value === "string" && (SERVER_FLAG_KEYS as readonly string[]).includes(value);
 }
 
+export function flagEnabledStatement(
+  db: Pick<DashboardD1, "prepare">,
+  key: ServerFlagKey,
+): DashboardD1Statement {
+  return db
+    .prepare("SELECT enabled FROM server_flags WHERE key = ?")
+    .bind(key);
+}
+
+export function parseFlagEnabledRow(row: { enabled: number } | null | undefined): boolean {
+  return row == null ? true : row.enabled === 1;
+}
+
 /** The flag's effective value at this decision site. Absent row → enabled. */
 export async function isFlagEnabled(db: DashboardD1, key: ServerFlagKey): Promise<boolean> {
-  const row = await db
-    .prepare("SELECT enabled FROM server_flags WHERE key = ?")
-    .bind(key)
-    .first<{ enabled: number }>();
-  return row === null ? true : row.enabled === 1;
+  const row = await flagEnabledStatement(db, key).first<{ enabled: number }>();
+  return parseFlagEnabledRow(row);
 }
 
 /** Every known flag with its effective value — one statement, absent → enabled. */

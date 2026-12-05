@@ -58,7 +58,9 @@ import {
   AppCountExceededError,
   AppPlanRefusedError,
   createReviewBotsStore,
+  type AppInstallationRow,
   type AppInstallationSetupFacts,
+  type ClaimMode,
   type DeliveryFilters,
   type DeliverySummary,
   type GithubAppRow,
@@ -67,6 +69,7 @@ import {
   type PullRequestReviewing,
   type ResolvedDefaultApp,
   type SharedAppCardRow,
+  type SharedBotRow,
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
@@ -79,25 +82,43 @@ import {
   updateBotPricing,
   updateBotProfile,
 } from "./apps-store";
-import { readBotSetupReadiness, type BotSetupReadiness } from "./bot-setup-readiness";
+import {
+  botSetupReadinessStatements,
+  decodeBotSetupReadiness,
+  readBotSetupReadiness,
+  type BotSetupReadiness,
+} from "./bot-setup-readiness";
+import { runD1Batch } from "../store/d1-batch";
+import {
+  appendD1BookmarkCookie,
+  readD1Bookmark,
+  sessionForPrimary,
+  sessionForRead,
+  type D1SessionResult,
+} from "../store/d1-session";
 import {
   checkGateOf,
   createTargetsStore,
   effectiveTargetSettings,
   getWorkspaceReviewDefaults,
+  parseWorkspaceDefaults,
   REVIEW_TRIGGER_MODES,
   setWorkspaceReviewDefaults,
   workspaceDefaultsOfListRow,
+  workspaceReviewDefaultsAndDefaultAppStatement,
+  workspaceReviewDefaultsStatement,
   type EffectiveTargetSettings,
   type ReviewTargetRow,
   type ReviewTriggerMode,
   type TargetReviewConfig,
+  type WorkspaceDefaultsColumns,
   type WorkspaceReviewDefaults,
 } from "./targets-store";
 import {
   countFreeMembershipsForLogin,
   countLiveWorkspaces,
   countMembersAndPendingInvites,
+  countPendingInvitesStatement,
   createWorkspace,
   deleteWorkspace,
   getSoleWorkspaceAccess,
@@ -107,10 +128,15 @@ import {
   getWorkspaceMember,
   getWorkspaceRequestAccess,
   listWorkspaceMembers,
+  listWorkspaceMembersStatement,
   listWorkspaceMembershipOptions,
+  parseWorkspaceRequestAccessRows,
   setWorkspaceName,
+  workspaceRequestAccessStatement,
   type WorkspaceAccess,
+  type WorkspaceMemberRow,
   type WorkspaceMembershipOption,
+  type WorkspaceRequestAccessRow,
   type WorkspaceRole,
   type WorkspaceRow,
 } from "./workspace-store";
@@ -123,17 +149,25 @@ import {
   MemberCapError,
   WORKSPACE_CREATION_CLOSED_REFUSAL,
   checkEntitlement,
+  decodeWorkspacePlanRows,
   isFreeTierPlan,
   UNLIMITED_PLAN_ID,
   resolveWorkspacePlan,
   resolveWorkspacePlans,
   sharedBotAvailability,
+  workspacePlanStatement,
   type PlanLimits,
 } from "./entitlement";
 import { readReviewUsage, reviewUsageMonth } from "./review-usage-store";
 import { readWorkspaceQuota } from "./quota-faces";
-import { quotaMonth, resolveWorkspaceMonthlyQuota, resolveWorkspaceQuotaProfile } from "../store/quota-store";
-import { countUsageEventsSince } from "../store/usage-store";
+import {
+  decodeWorkspaceQuotaProfileWithPlans,
+  quotaMonth,
+  resolveWorkspaceMonthlyQuota,
+  resolveWorkspaceQuotaProfile,
+  workspaceQuotaProfileWithPlansStatement,
+} from "../store/quota-store";
+import { countUsageEventsSince, countUsageEventsSinceStatement } from "../store/usage-store";
 import {
   type AcceptInviteOutcome,
   InvitePendingExistsError,
@@ -188,6 +222,7 @@ import {
   findLegacyProviderCollision,
   parseModelChain,
   type AppConfigBatchFace,
+  type AppConfigBatchResult,
   type AppConfigStore,
   type BotWriteAuthority,
   type CustomProviderApi,
@@ -220,6 +255,7 @@ import {
   parseLoginList,
   signInDashboardUser,
   updateWorkspaceMemberRole,
+  userByLoginStatement,
   type DashboardD1,
   type DashboardUserRow,
 } from "./users";
@@ -250,12 +286,17 @@ import {
   RuntimeConfigError,
   UnknownWorkspaceError,
   WORKSPACE_CONCURRENCY_MAX,
+  defaultReviewLevelStatement,
   getLostReplySettleMs,
   getMaintenanceMode,
   getWorkspaceCheckMinScore,
   getWorkspaceConcurrency,
   isConcurrencyValue,
   maintenanceClosed,
+  maintenanceModeStatement,
+  officialWorkspaceIdStatement,
+  parseDefaultReviewLevelRows,
+  parseMaintenanceModeRows,
   readDefaultReviewLevel,
   readOfficialWorkspaceId,
   setWorkspaceConcurrency,
@@ -271,8 +312,10 @@ import {
 } from "../contracts/review-gate";
 import { isLocale, resolveLocale, serializeLocaleCookie, t, type DictionaryKey, type Locale } from "../i18n";
 import {
+  DASHBOARD_ROOT_PATHS,
   RESERVED_WORKSPACE_SLUGS,
   WORKSPACE_FAMILY_SEGMENTS,
+  matchSpaRoute,
   reposHomePath,
   wantsHtml,
 } from "../spa/routes";
@@ -294,6 +337,13 @@ type WorkspacePrincipal =
  * `workspaceScope` then resolves the live workspace and the caller's principal
  * after the session and user row are known.
  */
+export type PreloadedAuth = {
+  login: string;
+  user: DashboardUserRow | null;
+  ref: string | null;
+  access?: { user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null;
+};
+
 export type DashboardVariables = {
   tenant?: {
     ref: string;
@@ -305,8 +355,10 @@ export type DashboardVariables = {
   authUser?: DashboardUserRow;
   authSession?: SessionPayload;
   authWorkspace?: { workspace: WorkspaceRow; role: WorkspaceRole | null };
+  preloadedAuth?: PreloadedAuth;
   workspaceScope?: WorkspaceScope | null;
   maintenance?: MaintenanceMode;
+  primarySession?: D1SessionResult<DashboardDb>;
 };
 
 type DashboardContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
@@ -394,6 +446,27 @@ export type WorkspaceBoot = {
  * (QC F-005), and confirm keeps the hold. Reporting `canCreateApp: false` here
  * would 403 a storage outage and burn the only copy of the App credentials.
  */
+export function assembleWorkspaceBoot(
+  access: WorkspaceAccess | null,
+  memberships: WorkspaceMembershipOption[],
+  liveWorkspaceCount?: number,
+): WorkspaceBoot {
+  const boot = { access, memberships };
+  if (memberships.length === 0) return { ...boot, canCreateApp: false, needsWorkspace: true };
+  if (access !== null) {
+    return {
+      ...boot,
+      workspaceRef: access.id,
+      canCreateApp: canManageRole(access.role),
+    };
+  }
+  if (liveWorkspaceCount === undefined) return { ...boot, canCreateApp: false };
+  if (liveWorkspaceCount > 1) {
+    return { ...boot, workspaceRequired: true, canCreateApp: false };
+  }
+  return { ...boot, canCreateApp: false };
+}
+
 export async function workspaceBoot(
   env: Env,
   login: string,
@@ -407,20 +480,10 @@ export async function workspaceBoot(
       : getWorkspaceAccessByRef(db, requestedRef, login),
     listWorkspaceMembershipOptions(db, login),
   ]);
-  const boot = { access, memberships };
-  if (memberships.length === 0) return { ...boot, canCreateApp: false, needsWorkspace: true };
-  if (access !== null) {
-    return {
-      ...boot,
-      workspaceRef: access.id,
-      canCreateApp: canManageRole(access.role),
-    };
+  if (memberships.length > 0 && access === null && requestedRef === undefined) {
+    return assembleWorkspaceBoot(access, memberships, await countLiveWorkspaces(db));
   }
-  if (requestedRef !== undefined) return { ...boot, canCreateApp: false };
-  if ((await countLiveWorkspaces(db)) > 1) {
-    return { ...boot, workspaceRequired: true, canCreateApp: false };
-  }
-  return { ...boot, canCreateApp: false };
+  return assembleWorkspaceBoot(access, memberships);
 }
 
 /**
@@ -451,6 +514,7 @@ export async function workspaceMembershipsWithPlans(
     db,
     rows.map((row) => row.id),
     mode,
+    { includeAppCaps: false },
   );
   return rows.map((row) => {
     const plan = plans.get(row.id)!;
@@ -649,6 +713,10 @@ function dashboardD1(env: Env): DashboardDb | null {
   return db ?? null;
 }
 
+function dashboardMutationDb(c: DashboardContext): DashboardDb | null {
+  return c.get("primarySession") ?? dashboardD1(c.env);
+}
+
 
 function errorTypeName(err: unknown): string {
   return err instanceof Error ? err.name : String(err);
@@ -740,6 +808,68 @@ export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode):
  * window (`getMaintenanceMode`) counts as CLOSED — the fence around the
  * destructive backfill must not vanish because a settings read broke.
  */
+function isSpaShellNavigation(c: DashboardContext): boolean {
+  const method = c.req.method;
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (!c.env.ASSETS) return false;
+  const pathname = c.req.path;
+  if (DASHBOARD_ROOT_PATHS.has(pathname) || pathname === "/index.html") return true;
+  return matchSpaRoute(pathname) !== null && wantsHtml(c.req.header("Accept") ?? null);
+}
+
+async function readBatchedMaintenanceAndAuth(
+  db: DashboardDb,
+  login: string,
+  tenantRef: string | null,
+): Promise<{ mode: MaintenanceMode; preloaded: PreloadedAuth }> {
+  try {
+    const maintenanceStmt = maintenanceModeStatement(db);
+    const authStmt =
+      tenantRef !== null
+        ? workspaceRequestAccessStatement(db, login, tenantRef)
+        : userByLoginStatement(db, login);
+    const results = await db.batch([maintenanceStmt, authStmt]);
+    const mode = parseMaintenanceModeRows(
+      (results[0]?.results ?? []) as Array<{ key: string; value: string }>,
+    );
+    if (tenantRef !== null) {
+      const access = parseWorkspaceRequestAccessRows(
+        (results[1]?.results ?? []) as WorkspaceRequestAccessRow[],
+        tenantRef,
+      );
+      return {
+        mode,
+        preloaded: {
+          login,
+          user: access?.user ?? null,
+          ref: tenantRef,
+          access,
+        },
+      };
+    }
+    const user = ((results[1]?.results ?? [])[0] as DashboardUserRow | undefined) ?? null;
+    return {
+      mode,
+      preloaded: {
+        login,
+        user,
+        ref: null,
+      },
+    };
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "maintenance_read_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return {
+      mode: { enabled: false, reason: null, since: null, unreadable: true },
+      preloaded: { login, user: null, ref: null },
+    };
+  }
+}
+
 export const dashboardMaintenanceGate: Handler<{
   Bindings: Env;
   Variables: DashboardVariables;
@@ -747,10 +877,23 @@ export const dashboardMaintenanceGate: Handler<{
   if (c.get("maintenance") !== undefined) return next();
   if (WINDOW_OPEN_PATHS.has(c.req.path)) return next();
   const db = dashboardD1(c.env);
-  const mode =
-    db === null
-      ? { enabled: false, reason: null, since: null, unreadable: false }
-      : await getMaintenanceMode(db);
+  if (db === null) {
+    c.set("maintenance", { enabled: false, reason: null, since: null, unreadable: false });
+    return next();
+  }
+  const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
+  const session = sessionSecret
+    ? await readSessionValue(getCookie(c, SESSION_COOKIE), sessionSecret)
+    : null;
+  if (session !== null && typeof db.batch === "function") {
+    const tenantRef = !isSpaShellNavigation(c) ? (c.get("tenant")?.ref ?? null) : null;
+    const { mode, preloaded } = await readBatchedMaintenanceAndAuth(db, session.login, tenantRef);
+    c.set("maintenance", mode);
+    if (maintenanceClosed(mode)) return maintenanceResponse(c, mode);
+    c.set("preloadedAuth", preloaded);
+    return next();
+  }
+  const mode = await getMaintenanceMode(db);
   c.set("maintenance", mode);
   return maintenanceClosed(mode) ? maintenanceResponse(c, mode) : next();
 };
@@ -813,8 +956,34 @@ dashboardApp.use("*", async (c, next) => {
     return c.text("dashboard storage is not configured", 500);
   }
   const tenant = c.get("tenant");
-  const access = tenant ? await getWorkspaceRequestAccess(db, session.login, tenant.ref) : null;
-  const user = tenant ? access?.user : await getUserByLogin(db, session.login);
+  const preloaded = c.get("preloadedAuth");
+  let access: { user: DashboardUserRow; workspace: WorkspaceRow | null; role: WorkspaceRole | null } | null;
+  let user: DashboardUserRow | null | undefined;
+  if (
+    preloaded &&
+    preloaded.login === session.login &&
+    (!tenant || (preloaded.ref === tenant.ref && preloaded.access !== undefined))
+  ) {
+    access = tenant ? (preloaded.access ?? null) : null;
+    user = tenant ? access?.user : (preloaded.user ?? undefined);
+  } else if (
+    c.get("maintenance") === undefined &&
+    !WINDOW_OPEN_PATHS.has(c.req.path) &&
+    typeof db.batch === "function"
+  ) {
+    const { mode, preloaded: batched } = await readBatchedMaintenanceAndAuth(
+      db,
+      session.login,
+      tenant ? tenant.ref : null,
+    );
+    c.set("maintenance", mode);
+    if (maintenanceClosed(mode)) return maintenanceResponse(c, mode);
+    access = tenant ? (batched.access ?? null) : null;
+    user = tenant ? access?.user : (batched.user ?? undefined);
+  } else {
+    access = tenant ? await getWorkspaceRequestAccess(db, session.login, tenant.ref) : null;
+    user = tenant ? access?.user : await getUserByLogin(db, session.login);
+  }
   if (!user) {
     console.warn(
       JSON.stringify({
@@ -912,6 +1081,18 @@ dashboardApp.use("*", async (c, next) => {
 });
 
 dashboardApp.use("*", dashboardMaintenanceGate);
+
+const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+dashboardApp.use("*", async (c, next) => {
+  if (!MUTATING_HTTP_METHODS.has(c.req.method)) return next();
+  const db = dashboardD1(c.env);
+  if (!db) return next();
+  const session = sessionForPrimary(db);
+  c.set("primarySession", session);
+  await next();
+  appendD1BookmarkCookie(c, session);
+});
 
 /**
  * Platform-operator allowlist membership — NOCASE, same parser as every login
@@ -1085,7 +1266,7 @@ function createWorkspaceId(): string {
 }
 
 dashboardApp.post("/api/workspaces", async (c) => {
-  const db = dashboardD1(c.env);
+  const db = dashboardMutationDb(c);
   if (!db) return c.text("dashboard storage is not configured", 500);
   const user = c.get("authUser");
   if (!user) return c.redirect("/dashboard/login", 302);
@@ -1316,8 +1497,10 @@ dashboardApp.get("/manifest/callback", async (c) => {
       500,
     );
   }
+  const rawDb = dashboardD1(c.env);
+  const primary = rawDb ? sessionForPrimary(rawDb) : null;
   const outcome = await commitManifestApp({
-    db: dashboardD1(c.env),
+    db: primary,
     encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
     hold: holdPayload,
     login: session.login,
@@ -1331,6 +1514,7 @@ dashboardApp.get("/manifest/callback", async (c) => {
   switch (outcome.kind) {
     case "success": {
       c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE), { append: true });
+      appendD1BookmarkCookie(c, primary);
       const target = await manifestSuccessTarget(c.env, outcome.workspaceId, outcome.row.github_app_id);
       if (target.kind === "workspace_gone") {
         logManifestFailure("callback", "workspace_gone");
@@ -1387,7 +1571,7 @@ dashboardApp.post("/manifest/commit", async (c) => {
   }
   const locale = requestLocale(c);
   const outcome = await commitManifestApp({
-    db: dashboardD1(c.env),
+    db: dashboardMutationDb(c),
     encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
     hold,
     login: session.login,
@@ -1684,25 +1868,24 @@ const memberListRoute = async (c: DashboardContext) => {
   }
   const member = await requireMember(c);
   if (!member.ok) return member.response;
-  const members = await listWorkspaceMembers(member.db, member.scope.workspaceId);
-  const plan = await resolveWorkspacePlan(
-    member.db,
-    member.scope.workspaceId,
-    deploymentModeOf(c.env.DEPLOYMENT_MODE),
-  );
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const now = new Date();
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
-  const reviewAttemptsThisMonth = await countUsageEventsSince(
-    member.db,
-    member.scope.workspaceId,
-    monthStart,
+  const statements = [
+    listWorkspaceMembersStatement(member.db, member.scope.workspaceId),
+    countUsageEventsSinceStatement(member.db, member.scope.workspaceId, monthStart),
+    countPendingInvitesStatement(member.db, member.scope.workspaceId, now.toISOString()),
+    ...(mode === "saas" ? [workspacePlanStatement(member.db, member.scope.workspaceId)] : []),
+  ];
+  const results = await runD1Batch(member.db, statements);
+  const members = results[0]!.results as WorkspaceMemberRow[];
+  const reviewAttemptsThisMonth = Number(
+    ((results[1]!.results[0] as { n: number } | undefined)?.n) ?? 0,
   );
-  const seats = await countMembersAndPendingInvites(
-    member.db,
-    member.scope.workspaceId,
-    now.toISOString(),
+  const pendingInvites = Number(
+    ((results[2]!.results[0] as { n: number } | undefined)?.n) ?? 0,
   );
-  const pendingInvites = Math.max(seats - members.length, 0);
+  const plan = decodeWorkspacePlanRows(mode === "saas" ? results[3]!.results : [], mode);
   return c.json({
     viewer: { login: member.user.github_login, role: member.scope.role },
     workspace: {
@@ -1817,7 +2000,7 @@ const inviteRevokeRoute = async (c: DashboardContext) => {
 };
 
 const inviteAcceptRoute = async (c: DashboardContext) => {
-  const db = dashboardD1(c.env);
+  const db = dashboardMutationDb(c);
   if (!db) return c.text("dashboard storage is not configured", 500);
   const tenant = c.get("tenant");
   if (!tenant || tenant.workspaceId === null) return await tenantNotFound(c);
@@ -2035,7 +2218,8 @@ const auditListRoute = async (c: DashboardContext) => {
     if (!/^\d+$/.test(raw)) return c.json({ error: "limit must be a positive integer" }, 400);
     limit = Math.min(Number(raw), AUDIT_MAX_LIMIT);
   }
-  const events = await listAuditEvents(gate.db, gate.scope.workspaceId, limit);
+  const readDb = sessionForRead(gate.db, readD1Bookmark(c));
+  const events = await listAuditEvents(readDb, gate.scope.workspaceId, limit);
   return c.json({
     events: events.map((row) => ({
       actor_login: row.actor_login,
@@ -2171,12 +2355,16 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
   const { db, scope } = member;
+  const readDb = sessionForRead(db, readD1Bookmark(c));
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const now = new Date();
   const window = reviewUsageMonth(now);
+  // Only the usage aggregates ride the caller's replica bookmark. The plan,
+  // the shared-bot designation, and the quota profile/ceiling are LIVE
+  // configuration: a replica may still answer the previous plan.
   const [rows, plan, sharedBots] = await Promise.all([
-    readReviewUsage(db, window, scope.workspaceId),
-    resolveWorkspacePlan(db, scope.workspaceId, mode),
+    readReviewUsage(readDb, window, scope.workspaceId),
+    resolveWorkspacePlan(db, scope.workspaceId, mode, { includeAppCaps: false }),
     createReviewBotsStore(db).listSharedBots(scope.workspaceId),
   ]);
   const row = rows[0];
@@ -2213,7 +2401,7 @@ export async function requireMember(c: DashboardContext): Promise<
   const session =
     c.get("authSession") ?? (await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret));
   if (!session) return { ok: false, response: c.redirect("/dashboard/login", 302) };
-  const db = dashboardD1(c.env);
+  const db = dashboardMutationDb(c);
   if (!db) return { ok: false, response: c.text("dashboard storage is not configured", 500) };
   const user = c.get("authUser") ?? (await getUserByLogin(db, session.login));
   if (!user) return { ok: false, response: c.html(forbiddenPage(session.login, requestLocale(c)), 403) };
@@ -2287,47 +2475,6 @@ function blockedReasonFor(
     : null;
 }
 
-/**
- * The Apps list with the health column data (AL-20-2): every row
- * carries its health summary (the App's newest review-verdict
- * webhook_deliveries row — outcome tier, see the store's deliverySummaries —
- * plus the 24h rejected count). The health column reads webhook_deliveries —
- * NOT the review_bots.last_webhook_at column, which stays the L5 "last
- * verified delivery" stamp (display-only, no computed health).
- *
- * The summaries come from the store's BATCHED deliverySummaries face
- * (QC wave 1, W-1): two D1 statements per batch for any N instead
- * of the per-App 2N fan-out — this helper runs on GET /api/apps (the SPA
- * JSON face), so the statement count must not scale with the App count.
- * Owned bots form one App-wide batch; shared bots the workspace does not own
- * form a second batch scoped to its target repositories. Each batch is split
- * into chunks of up to 90 bots to stay under D1's bound-parameter cap, so the
- * cost is two statements per chunk: four for any workspace under 90 Apps of
- * each kind.
- * A request lists the Apps this workspace owns plus every App its install state
- * names (D43), so the health column's cost follows the list the caller sees.
- * shortcut: the workspace filter runs over the joined list in memory
- * (single-tenant scale today); upgrade: to a workspace-filtered store query
- * when a workspace can hold enough Apps for the scan to matter.
- */
-async function appsListWithHealth(
-  apps: ReturnType<typeof createReviewBotsStore>,
-  scope: WorkspaceScope,
-  installedIds: ReadonlySet<string>,
-): Promise<Array<GithubAppRow & { health: DeliverySummary }>> {
-  const rows = (await apps.listApps()).filter(
-    (app) => app.workspace_id === scope.workspaceId || installedIds.has(app.id),
-  );
-  const owned = rows.filter((app) => canWriteBotScope(app, scope));
-  const consumed = rows.filter((app) => !canWriteBotScope(app, scope));
-  const [ownedSummaries, consumedSummaries] = await Promise.all([
-    apps.deliverySummaries(owned.map((app) => app.id)),
-    apps.deliverySummaries(consumed.map((app) => app.id), scope.workspaceId),
-  ]);
-  const summaries = { ...ownedSummaries, ...consumedSummaries };
-  return rows.map((app) => ({ ...app, health: summaries[app.id]! }));
-}
-
 function servedChainProduct(factors: readonly number[]): number | null {
   for (const factor of factors) {
     if (!Number.isFinite(factor) || factor <= 0) return null;
@@ -2377,25 +2524,6 @@ function installationProjection(
   const installed = confirmed && ids.length > 0 && ready_bot_count === ids.length;
   return { state: installed ? "installed" : "pending", next_step: installed ? null : "bots",
     confirmed, ready_bot_count };
-}
-
-async function availableAppsRead(
-  db: DashboardDb,
-  scope: WorkspaceScope,
-  rows: readonly GithubAppRow[],
-  resolved: ResolvedDefaultApp,
-) {
-  const apps = createReviewBotsStore(db);
-  const [shared, facts] = await Promise.all([
-    apps.listSharedApps(scope.workspaceId),
-    apps.readInstallationSetupFacts(scope.workspaceId),
-  ]);
-  const botIds = [...new Set([...facts.values()].flatMap((value) => value.botIds))];
-  const readiness = await readBotSetupReadiness(db, scope.workspaceId, botIds);
-  return availableAppIdentities(scope, rows, shared, facts, resolved).map((app) =>
-    availableAppProjection(app, scope, facts.get(app.id), readiness, resolved.platform?.app.id),
-  ).sort((a, b) => Number(b.is_platform) - Number(a.is_platform) ||
-    a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
 type AvailableAppIdentity = { id: string; github_app_id: number; name: string; slug: string | null;
@@ -2502,42 +2630,156 @@ async function appListResponse(
   c: DashboardContext,
   gate: Extract<Awaited<ReturnType<typeof requireMember>>, { ok: true }>,
 ) {
+  const workspaceId = gate.scope.workspaceId;
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const now = new Date();
+  const month = quotaMonth(now);
   const apps = createReviewBotsStore(gate.db);
-  const targetByBot = new Map(
-    (await createTargetsStore(gate.db).listLive(gate.scope.workspaceId)).map((target) => [
-      target.app_id,
-      target,
-    ]),
-  );
-  const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
-  const installedIds = new Set(await apps.listInstalledBotIds(gate.scope.workspaceId));
-  const rows = await appsListWithHealth(apps, gate.scope, installedIds);
-  const month = quotaMonth(new Date());
-  const spendRows = (
-    await gate.db
+  const targetsStore = createTargetsStore(gate.db);
+
+  const wave1Statements = [
+    targetsStore.listLiveStatement(workspaceId),
+    workspaceReviewDefaultsAndDefaultAppStatement(gate.db, workspaceId),
+    apps.listWorkspaceAppsStatement(workspaceId),
+    gate.db
       .prepare(
         `SELECT bot_id, COALESCE(SUM(rp), 0) AS total FROM usage_events
           WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3 AND bot_id IS NOT NULL
           GROUP BY bot_id`,
       )
-      .bind(gate.scope.workspaceId, month.startIso, month.endIso)
-      .all<{ bot_id: string; total: number }>()
-  ).results;
-  const spend = new Map(spendRows.map((row) => [row.bot_id, Number(row.total)]));
-  const chains = await apps.listInstallChainBots(gate.scope.workspaceId);
-  const boundInstallations = await apps.listBoundInstallationsByWorkspace(gate.scope.workspaceId);
-  const [quota, rpPerCredit] = await Promise.all([
-    readPlanMonthlyRp(
-      gate.db,
-      gate.scope.workspaceId,
-      new Date(),
-      deploymentModeOf(c.env.DEPLOYMENT_MODE),
-    ),
-    rpPerCreditRead(gate.db, gate.scope.workspaceId).catch((err) => {
-      logSettingsFailure("api_quota_profile_list", gate.scope.workspaceId, err);
-      return null;
-    }),
-  ]);
+      .bind(workspaceId, month.startIso, month.endIso),
+    apps.listInstallChainBotsStatement(workspaceId),
+    apps.listBoundInstallationsByWorkspaceStatement(workspaceId),
+    apps.listSharedAppsStatement(workspaceId),
+    ...apps.installationSetupFactsStatements(workspaceId),
+    apps.listSharedBotsStatement(workspaceId),
+    apps.listWorkspacePendingInstallationsNamedStatement(workspaceId),
+    officialWorkspaceIdStatement(gate.db),
+    apps.platformAppStatement(),
+    workspaceQuotaProfileWithPlansStatement(gate.db, workspaceId, month.month, now.toISOString()),
+    ...(mode === "saas" ? [workspacePlanStatement(gate.db, workspaceId)] : []),
+  ];
+  const wave1 = await runD1Batch(gate.db, wave1Statements);
+
+  const targetByBot = new Map(
+    (wave1[0]!.results as ReviewTargetRow[]).map((target) => [target.app_id, target]),
+  );
+  const wsDefaultsRow = (wave1[1]!.results[0] as (WorkspaceDefaultsColumns & {
+    default_app_id: string | null;
+  }) | undefined) ?? null;
+  const defaults = parseWorkspaceDefaults(wsDefaultsRow);
+  const storedDefaultAppId = wsDefaultsRow?.default_app_id ?? null;
+
+  const workspaceApps = wave1[2]!.results as Array<GithubAppTenantRow & { installed: number }>;
+  const installedIds = new Set(
+    workspaceApps.filter((app) => app.installed === 1).map((app) => app.id),
+  );
+  const spend = new Map(
+    (wave1[3]!.results as Array<{ bot_id: string; total: number }>).map((row) => [
+      row.bot_id,
+      Number(row.total),
+    ]),
+  );
+  const chains = apps.decodeInstallChainBots(workspaceId, wave1[4]!.results);
+  const boundInstallations = apps.decodeBoundInstallationsByWorkspace(wave1[5]!.results);
+  const sharedApps = wave1[6]!.results as SharedAppCardRow[];
+  const setupFacts = apps.decodeInstallationSetupFacts(
+    wave1.slice(7, 10).map((r) => ({ results: r.results, meta: { changes: 0, last_row_id: 0 } })),
+  );
+  const sharedBots = wave1[10]!.results as SharedBotRow[];
+  const pendingInstallations = (
+    wave1[11]!.results as Array<
+      AppInstallationRow & {
+        app_id: string;
+        app_github_app_id: number;
+        app_name: string;
+        claim_mode: ClaimMode;
+      }
+    >
+  ).map((row) => ({ ...row, can_bind: canManageApp(gate.scope) }));
+  const officialWorkspaceId =
+    ((wave1[12]!.results[0] as { id: string } | undefined)?.id) ?? null;
+  const platformRow = (wave1[13]!.results[0] as GithubAppRow | undefined) ?? null;
+  const decodedQuota = decodeWorkspaceQuotaProfileWithPlans(
+    wave1[14]!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
+  );
+  const plan = decodeWorkspacePlanRows(mode === "saas" ? wave1[15]!.results : [], mode);
+
+  const rpPerCredit = decodedQuota?.profile.rpPerCredit ?? null;
+  if (rpPerCredit === null) {
+    logSettingsFailure(
+      "api_quota_profile_list",
+      workspaceId,
+      new Error("quota_profiles is empty; apply migration 0063_quota_profiles.sql"),
+    );
+  }
+  let quota: PlanMonthlyRpResult;
+  if (mode !== "saas" || plan.id === UNLIMITED_PLAN_ID) {
+    quota = { kind: "unlimited", rpPerCredit };
+  } else if (decodedQuota === null || !Object.hasOwn(decodedQuota.monthlyRpByPlan, plan.id)) {
+    quota = { kind: "unknown", rpPerCredit };
+  } else {
+    const monthlyRp = decodedQuota.monthlyRpByPlan[plan.id]!;
+    quota =
+      monthlyRp === null
+        ? { kind: "unlimited", rpPerCredit }
+        : { kind: "ceiling", rp: monthlyRp, rpPerCredit };
+  }
+
+  const visibleAsc = [...workspaceApps].sort((a, b) =>
+    a.created_at < b.created_at
+      ? -1
+      : a.created_at > b.created_at
+        ? 1
+        : a.id < b.id
+          ? -1
+          : a.id > b.id
+            ? 1
+            : 0,
+  );
+  const defaultApp: ResolvedDefaultApp = {
+    plan,
+    app: isFreeTierPlan(plan.id)
+      ? platformRow
+      : (visibleAsc.find((candidate) => candidate.id === storedDefaultAppId) ?? visibleAsc[0] ?? null),
+    platform:
+      platformRow === null
+        ? null
+        : {
+            app: {
+              id: platformRow.id,
+              githubAppId: platformRow.github_app_id,
+              slug: platformRow.github_slug,
+              name: platformRow.name,
+            },
+            visible: visibleAsc.some((app) => app.id === platformRow.id),
+          },
+  };
+
+  const ownedAppIds = workspaceApps
+    .filter((app) => canWriteBotScope(app, gate.scope))
+    .map((app) => app.id);
+  const consumedAppIds = workspaceApps
+    .filter((app) => !canWriteBotScope(app, gate.scope))
+    .map((app) => app.id);
+  const botIds = [...new Set([...setupFacts.values()].flatMap((value) => value.botIds))];
+
+  const summariesPlan = apps.deliverySummariesPairPlan(ownedAppIds, consumedAppIds, workspaceId);
+  const readinessStmts = botSetupReadinessStatements(gate.db, workspaceId, botIds);
+  const wave2 =
+    summariesPlan.statements.length + readinessStmts.length === 0
+      ? []
+      : await runD1Batch(gate.db, [...summariesPlan.statements, ...readinessStmts]);
+  const summaries =
+    summariesPlan.statements.length === 0
+      ? {}
+      : summariesPlan.decode(wave2.slice(0, summariesPlan.statements.length));
+  const readiness =
+    readinessStmts.length === 0
+      ? new Map<string, BotSetupReadiness>()
+      : decodeBotSetupReadiness(workspaceId, botIds, wave2.slice(summariesPlan.statements.length));
+
+  const rows = workspaceApps.map((app) => ({ ...app, health: summaries[app.id]! }));
   const chainProducts = new Map<string, number | null>();
   for (const app of rows) {
     const chain = chains.get(app.id) ?? [];
@@ -2551,19 +2793,26 @@ async function appListResponse(
       ),
     );
   }
-  // shortcut: the visible set is read twice per Apps list; upgrade: hand the resolved list in once the App count outgrows one statement.
-  const [defaultApp, officialWorkspaceId] = await Promise.all([
-    resolveDefaultApp(
-      gate.db,
-      gate.scope.workspaceId,
-      deploymentModeOf(c.env.DEPLOYMENT_MODE),
-    ),
-    readOfficialWorkspaceId(gate.db),
-  ]);
-  const officialWorkspace = officialWorkspaceId !== null && officialWorkspaceId === gate.scope.workspaceId;
+  const availableApps = availableAppIdentities(
+    gate.scope,
+    rows,
+    sharedApps,
+    setupFacts,
+    defaultApp,
+  )
+    .map((app) =>
+      availableAppProjection(app, gate.scope, setupFacts.get(app.id), readiness, defaultApp.platform?.app.id),
+    )
+    .sort(
+      (a, b) =>
+        Number(b.is_platform) - Number(a.is_platform) ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id),
+    );
+  const officialWorkspace = officialWorkspaceId !== null && officialWorkspaceId === workspaceId;
   return c.json({
     viewer: { login: gate.user.github_login, role: gate.scope.role },
-    ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
+    ...(quota.rpPerCredit === null ? {} : { rp_per_credit: quota.rpPerCredit }),
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     ...(quota.kind === "unknown" ? {} : { month_plan_rp: quota.kind === "unlimited" ? null : quota.rp }),
     apps: rows.map((app) => {
@@ -2571,7 +2820,7 @@ async function appListResponse(
       const chain = chains.get(app.id) ?? [];
       return {
         github_app_id: app.github_app_id,
-        owned: app.workspace_id === gate.scope.workspaceId,
+        owned: app.workspace_id === workspaceId,
         installed: installedIds.has(app.id),
         scope: app.scope,
         installations: boundInstallations.get(app.id) ?? [],
@@ -2621,12 +2870,9 @@ async function appListResponse(
       };
     }),
     default_app: defaultAppPayload(defaultApp, officialWorkspace),
-    available_apps: await availableAppsRead(gate.db, gate.scope, rows, defaultApp),
-    shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
-    pending_installations: await apps.listWorkspacePendingInstallationsNamed(
-      canManageApp(gate.scope),
-      gate.scope.workspaceId,
-    ),
+    available_apps: availableApps,
+    shared_bots: sharedBots,
+    pending_installations: pendingInstallations,
   });
 }
 
@@ -2729,16 +2975,17 @@ async function usableBotsRead(
       .all<{ bot_id: string; total: number }>()
   ).results;
   const spend = new Map(spendRows.map((row) => [row.bot_id, Number(row.total)]));
-  const [quota, rpPerCredit] = await Promise.all([
-    readPlanMonthlyRp(db, workspaceId, new Date(), mode),
-    rpPerCreditRead(db, workspaceId).catch((err) => {
-      logSettingsFailure("api_quota_profile_bots", workspaceId, err);
-      return null;
-    }),
-  ]);
+  const quota = await readPlanMonthlyRp(db, workspaceId, new Date(), mode);
+  if (quota.rpPerCredit === null) {
+    logSettingsFailure(
+      "api_quota_profile_bots",
+      workspaceId,
+      new Error("quota_profiles is empty; apply migration 0063_quota_profiles.sql"),
+    );
+  }
   return {
     workspace_id: workspaceId,
-    ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
+    ...(quota.rpPerCredit === null ? {} : { rp_per_credit: quota.rpPerCredit }),
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     ...(quota.kind === "unknown" ? {} : { plan_monthly_rp: quota.kind === "unlimited" ? null : quota.rp }),
     bots: rows.map((bot) => ({
@@ -2758,20 +3005,33 @@ async function usableBotsRead(
   };
 }
 
+type PlanMonthlyRpResult =
+  | { kind: "ceiling"; rp: number; rpPerCredit: number | null }
+  | { kind: "unlimited"; rpPerCredit: number | null }
+  | { kind: "unknown"; rpPerCredit: number | null };
+
 async function readPlanMonthlyRp(
   db: DashboardDb,
   workspaceId: string,
   now: Date,
   mode: DeploymentMode,
-): Promise<{ kind: "ceiling"; rp: number } | { kind: "unlimited" } | { kind: "unknown" }> {
-  if (mode !== "saas") return { kind: "unlimited" };
+): Promise<PlanMonthlyRpResult> {
+  if (mode !== "saas") {
+    const rpPerCredit = await rpPerCreditRead(db, workspaceId).catch(() => null);
+    return { kind: "unlimited", rpPerCredit };
+  }
   try {
-    const plan = await resolveWorkspacePlan(db, workspaceId, "saas");
-    if (plan.id === UNLIMITED_PLAN_ID) return { kind: "unlimited" };
-    const monthlyRp = (await resolveWorkspaceMonthlyQuota(db, workspaceId, plan.id, now)).monthlyRp;
-    return monthlyRp === null ? { kind: "unlimited" } : { kind: "ceiling", rp: monthlyRp };
+    const plan = await resolveWorkspacePlan(db, workspaceId, "saas", { includeAppCaps: false });
+    if (plan.id === UNLIMITED_PLAN_ID) {
+      const rpPerCredit = await rpPerCreditRead(db, workspaceId).catch(() => null);
+      return { kind: "unlimited", rpPerCredit };
+    }
+    const { profile, monthlyRp } = await resolveWorkspaceMonthlyQuota(db, workspaceId, plan.id, now);
+    return monthlyRp === null
+      ? { kind: "unlimited", rpPerCredit: profile.rpPerCredit }
+      : { kind: "ceiling", rp: monthlyRp, rpPerCredit: profile.rpPerCredit };
   } catch {
-    return { kind: "unknown" };
+    return { kind: "unknown", rpPerCredit: null };
   }
 }
 
@@ -2837,6 +3097,7 @@ async function appStatusAction(
     if (outcome.outcome === "not_found") {
       return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
     }
+    invalidateInstallationReposCache(c, app.id);
   } else {
     const outcome = await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
     if (outcome.outcome === "official_default_app") {
@@ -2845,6 +3106,7 @@ async function appStatusAction(
     if (outcome.outcome === "not_found") {
       return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
     }
+    invalidateInstallationReposCache(c, app.id);
   }
   return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "ok");
 }
@@ -2943,44 +3205,142 @@ async function requireAppVisible(c: DashboardContext): Promise<AppSettingsGate> 
 const appDetailSettingsRoute = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
+  const workspaceId = member.scope.workspaceId;
   const store = createReviewBotsStore(member.db);
   const githubAppId = parseGithubAppId(c.req.param("appId") ?? "");
-  const appRow = githubAppId === null ? null : await store.getScopedAppByGithubId(githubAppId, member.scope.workspaceId);
+  const appRow = githubAppId === null ? null : await store.getScopedAppByGithubId(githubAppId, workspaceId);
   if (!appRow) return c.json({ error: "unknown app" }, 404);
-  const live = await liveTargetsForBot(member.db, member.scope.workspaceId, appRow.id);
-  const target = live.length === 1 ? live[0]! : null;
-  const targetsMany = live.length > 1;
-  const blockedReason = blockedReasonFor(appRow, member.scope.workspaceId);
-  const owned = appRow.workspace_id === member.scope.workspaceId;
+  const blockedReason = blockedReasonFor(appRow, workspaceId);
+  const owned = appRow.workspace_id === workspaceId;
   const manages = canManageApp(member.scope);
+  const creator = owned;
   const clientSecretFacts = appClientSecretFacts(appRow, member.session.login, member.scope);
+  if (manages && blockedReason === null && !c.env.DASHBOARD_ENCRYPTION_KEY) {
+    return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
   try {
     c.header("Cache-Control", "private, no-store");
-    const defaults = await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId);
-    const [relation, rpPerCredit] = await Promise.all([
-      viewerRelationRead(member.db, appRow, member.scope.workspaceId, live.length > 0),
-      rpPerCreditRead(member.db, member.scope.workspaceId).catch((err) => {
-        logSettingsFailure("api_quota_profile", appRow.id, err);
-        return null;
-      }),
-    ]);
-    const viewerRelation = relation.relation;
-    const chainCapability = chainCapabilityOf(member.scope, relation.installed);
-    const creator = owned;
-    // The claim table's rows for THIS workspace: a claim leaves no binding, so
-    // this list is the only receipt the App detail can show for it. Another
-    // workspace's rows are filtered out here, at the one place they are read.
-    const workspaceClaims = (await store.listRepoClaimsByApp(appRow.id))
-      .filter((claim) => claim.workspaceId === member.scope.workspaceId)
+    const targetsStore = createTargetsStore(member.db);
+    const now = new Date();
+    const month = quotaMonth(now);
+    const batchStatements = [
+      targetsStore.listLiveForBotInWorkspaceStatement(workspaceId, appRow.id),
+      workspaceReviewDefaultsStatement(member.db, workspaceId),
+      member.db
+        .prepare(`SELECT 1 AS present FROM app_installations WHERE github_app_id = ?1 AND workspace_id = ?2`)
+        .bind(appRow.id, workspaceId),
+      workspaceQuotaProfileWithPlansStatement(member.db, workspaceId, month.month, now.toISOString()),
+      store.repoClaimsByAppStatement(appRow.id),
+      store.installationsWithClaimStatement(appRow.id, workspaceId),
+      store.listInstallChainBotsStatement(workspaceId, appRow.id),
+      member.db
+        .prepare(
+          `SELECT bot_id, COALESCE(SUM(rp), 0) AS total FROM usage_events
+            WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3 AND bot_id IS NOT NULL
+            GROUP BY bot_id`,
+        )
+        .bind(workspaceId, month.startIso, month.endIso),
+    ];
+    let idxBound = -1;
+    let idxDefaultLevel = -1;
+    let idxOfficial = -1;
+    let idxDelivery = -1;
+    let idxPending = -1;
+    if (manages) {
+      idxBound = batchStatements.length;
+      batchStatements.push(store.boundInstallationForWorkspaceStatement(appRow.id, workspaceId));
+      idxDefaultLevel = batchStatements.length;
+      batchStatements.push(defaultReviewLevelStatement(member.db));
+      if (blockedReason === null) {
+        idxOfficial = batchStatements.length;
+        batchStatements.push(officialWorkspaceIdStatement(member.db));
+        if (creator) {
+          idxDelivery = batchStatements.length;
+          batchStatements.push(...store.deliverySummaryStatements(appRow.id, workspaceId));
+        }
+        if (appRow.scope === "shared") {
+          idxPending = batchStatements.length;
+          batchStatements.push(store.pendingInstallationsStatement(appRow.id, workspaceId));
+        }
+      }
+    }
+
+    const batchResults = await runD1Batch(member.db, batchStatements);
+    const live = batchResults[0]!.results as ReviewTargetRow[];
+    const target = live.length === 1 ? live[0]! : null;
+    const targetsMany = live.length > 1;
+    const defaults = parseWorkspaceDefaults(
+      (batchResults[1]!.results[0] as WorkspaceDefaultsColumns | undefined) ?? null,
+    );
+    const installed = batchResults[2]!.results.length > 0;
+    const viewerRelation = viewerRelationOf(owned, installed || live.length > 0);
+    const chainCapability = chainCapabilityOf(member.scope, installed);
+    const decodedQuota = decodeWorkspaceQuotaProfileWithPlans(
+      batchResults[3]!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
+    );
+    const rpPerCredit = decodedQuota?.profile.rpPerCredit ?? null;
+    if (rpPerCredit === null) {
+      logSettingsFailure(
+        "api_quota_profile",
+        appRow.id,
+        new Error("quota_profiles is empty; apply migration 0063_quota_profiles.sql"),
+      );
+    }
+    const workspaceClaims = (batchResults[4]!.results as Array<{
+      installationId: number;
+      repoOwner: string;
+      repoName: string;
+      workspaceId: string;
+    }>)
+      .filter((claim) => claim.workspaceId === workspaceId)
       .map((claim) => ({
         installation_id: claim.installationId,
         repo_owner: claim.repoOwner,
         repo_name: claim.repoName,
       }));
+    const installations = (
+      batchResults[5]!.results as Array<
+        AppInstallationRow & {
+          bound_workspace_id: string | null;
+          bound_workspace_name: string | null;
+          removed_at: string | null;
+        }
+      >
+    )
+      .filter((row) => row.removed_at === null)
+      .map(({ installation_id, account_login, seen_at, bound_workspace_id, bound_workspace_name }) => ({
+        installation_id,
+        account_login,
+        seen_at,
+        bound_workspace_name: bound_workspace_id === workspaceId ? null : bound_workspace_name,
+      }));
+    const chainRows = store.decodeInstallChainBots(workspaceId, batchResults[6]!.results).get(appRow.id) ?? [];
+    const spend = new Map(
+      (batchResults[7]!.results as Array<{ bot_id: string; total: number }>).map((row) => [
+        row.bot_id,
+        Number(row.total),
+      ]),
+    );
+    const chain: AppChainEntry[] = chainRows.map((bot) => ({
+      position: bot.position,
+      bot_id: bot.botId,
+      name: bot.name,
+      description: bot.description,
+      provider_workspace: bot.providerWorkspace,
+      owned: bot.owned,
+      available: bot.available,
+      multiplier: bot.multiplier,
+      month_used_rp: spend.get(bot.botId) ?? 0,
+      effective_monthly_rp: bot.effectiveMonthlyRp,
+      archived: bot.archived,
+      default_chain: bot.defaultChain,
+      runtime: bot.runtime,
+    }));
+
     if (!manages) {
       return c.json({
         can_manage: false,
-        workspace_id: member.scope.workspaceId,
+        workspace_id: workspaceId,
         viewer_relation: viewerRelation,
         ...clientSecretFacts,
         ...chainCapability,
@@ -2988,9 +3348,9 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         ...(target === null ? {} : { target_id: target.id }),
         blocked: blockedReason !== null,
         blocked_reason: blockedReason,
-        installations: await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId),
+        installations,
         workspace_claims: workspaceClaims,
-        chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
+        chain,
         app: {
           github_app_id: appRow.github_app_id,
           status: appRow.status,
@@ -3011,25 +3371,28 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         },
       });
     }
-    const claimed = await store.getBoundInstallationForWorkspace(appRow.id, member.scope.workspaceId);
+
+    const claimed =
+      (batchResults[idxBound]!.results[0] as
+        | { installation_id: number; account_login: string | null; removed_at: string | null }
+        | undefined) ?? null;
     const binding =
       claimed === null
         ? null
         : { id: claimed.installation_id, account_login: claimed.account_login, removed: claimed.removed_at !== null };
-    // The manifest's own setup URL: an operator action, so a manager only.
-    // It names the APP and no workspace — one GitHub App has one setup URL, and
-    // every consumer installing the shared App is sent to the same one.
     const claimSetupUrl = `${new URL(c.req.url).origin}/setup/${appRow.id}`;
+    const defaultReviewLevel =
+      target === null ? null : parseDefaultReviewLevelRows(batchResults[idxDefaultLevel]!.results).value;
+    const effective = target === null ? null : effectiveTargetSettings(target, defaults);
+    const checkGate = effective === null ? null : checkGateOf(effective);
+
     if (blockedReason !== null) {
-      const effective = target === null ? null : effectiveTargetSettings(target, defaults);
-      const checkGate = effective === null ? null : checkGateOf(effective);
-      const defaultReviewLevel = target === null ? null : (await readDefaultReviewLevel(member.db)).value;
       return c.json({
         can_manage: true,
         ...chainCapability,
         blocked: true,
         blocked_reason: blockedReason,
-        workspace_id: member.scope.workspaceId,
+        workspace_id: workspaceId,
         viewer_relation: viewerRelation,
         ...clientSecretFacts,
         ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
@@ -3066,15 +3429,14 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
         },
         installation: binding,
         claim_setup_url: claimSetupUrl,
-        installations: await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId),
+        installations,
         workspace_claims: workspaceClaims,
-        chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
+        chain,
       });
     }
-    const effective = target === null ? null : effectiveTargetSettings(target, defaults);
-    const checkGate = effective === null ? null : checkGateOf(effective);
-    const defaultReviewLevel = target === null ? null : (await readDefaultReviewLevel(member.db)).value;
-    const officialWorkspaceId = await readOfficialWorkspaceId(member.db);
+
+    const officialWorkspaceId =
+      ((batchResults[idxOfficial]!.results[0] as { id: string } | undefined)?.id) ?? null;
     const targetOwned =
       !creator || target === null
         ? { app: {}, top: {} }
@@ -3093,12 +3455,22 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
                   : { min_score: checkGate.minScore, pass_verdicts: [...checkGate.passVerdicts] },
             },
           };
-    if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
-      return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
-    }
     const catalog = await providerCatalog();
-    const appInstallations = await installationsRosterVisibleTo(store, appRow, member.scope.workspaceId);
-    const appDelivery = creator ? await store.deliverySummary(appRow.id, member.scope.workspaceId) : null;
+    const hasNamedTarget = live.some((t) => t.repo_owner !== null && t.repo_name !== null);
+    const appDelivery = !creator
+      ? null
+      : hasNamedTarget
+        ? store.decodeDeliverySummary(
+            { results: batchResults[idxDelivery]!.results, meta: { changes: 0, last_row_id: 0 } },
+            { results: batchResults[idxDelivery + 1]!.results, meta: { changes: 0, last_row_id: 0 } },
+          )
+        : { latest: null, rejected24h: 0 };
+    const pendingInstallations =
+      idxPending >= 0
+        ? (batchResults[idxPending]!.results as Array<AppInstallationRow & { claim_mode: ClaimMode }>).map(
+            (row) => ({ ...row, can_bind: canManageApp(member.scope) }),
+          )
+        : [];
     const sections = {
       installations: [] as Array<unknown>,
       keys: [] as Array<unknown>,
@@ -3128,11 +3500,10 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
             },
           }),
     };
-    const installations = appInstallations;
     return c.json({
       can_manage: true,
       ...chainCapability,
-      workspace_id: member.scope.workspaceId,
+      workspace_id: workspaceId,
       viewer_relation: viewerRelation,
       ...clientSecretFacts,
       ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
@@ -3148,7 +3519,6 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
               github_metadata_synced_at: appRow.github_metadata_synced_at ?? null,
             }
           : {}),
-
         github_name: appRow.github_name ?? null,
         github_slug: appRow.github_slug ?? null,
         github_visibility: appRow.github_visibility ?? null,
@@ -3161,15 +3531,8 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       },
       installation: binding,
       claim_setup_url: claimSetupUrl,
-      pending_installations:
-        appRow.scope === "shared"
-          ? await store.listPendingInstallations(
-              appRow.id,
-              canManageApp(member.scope),
-              member.scope.workspaceId,
-            )
-          : [],
-      chain: await appChainRead(member.db, appRow.id, member.scope.workspaceId),
+      pending_installations: pendingInstallations,
+      chain,
       blocked: false,
       blocked_reason: null,
       official_workspace: officialWorkspaceId !== null && officialWorkspaceId === appRow.workspace_id,
@@ -3551,34 +3914,22 @@ async function refreshGithubMetadata(
   }
 }
 
-async function botScopedSections(
-  db: DashboardDb,
+async function formatBotScopedSections(
   app: BotRouteRow,
-  encryptionKey: string,
-  scope: WorkspaceScope,
+  deliverySummary: DeliverySummary,
+  decoded: Awaited<ReturnType<AppConfigStore["decodeBotSections"]>> | null,
 ) {
-  const apps = createReviewBotsStore(db);
-  const store = createAppConfigStore(db, encryptionKey);
-  const owner = canWriteBotScope(app, scope) && canManageApp(scope);
-  const emptyInstallations: Awaited<ReturnType<typeof apps.listInstallations>> = [];
-  const [installations, deliverySummary, maskedKeys, modelChain, modelChainSeats, modelChains, customProviders, customKeys] =
-    owner
-      ? await orderedReads([
-          Promise.resolve(emptyInstallations),
-          apps.deliverySummary(app.id),
-          store.listProviderKeys(app.id),
-          store.getModelChain(app.id),
-          store.getModelChainSeats(app.id),
-          store.getModelChains(app.id),
-          store.listCustomProviders(app.id),
-          store.listCustomProviderKeys(app.id),
-        ])
-      : [[], await apps.deliverySummary(app.id, scope.workspaceId), [], null, {}, [], [], []];
   const catalog = await providerCatalog();
+  const maskedKeys = decoded?.maskedKeys ?? [];
+  const customKeys = decoded?.customKeys ?? [];
+  const modelChain = decoded?.modelChain ?? null;
+  const modelChainSeats = decoded?.modelChainSeats ?? {};
+  const modelChains = decoded?.modelChains ?? [];
+  const customProviders = decoded?.customProviders ?? [];
   const keyRows = [...maskedKeys, ...customKeys];
   const ompRuntime = isOmpRuntimeImage(app.sandbox_image_id);
   return {
-    installations,
+    installations: [] as Array<unknown>,
     delivery_summary: {
       latest: deliverySummary.latest
         ? {
@@ -3633,44 +3984,76 @@ async function botScopedSections(
 }
 
 const appSettingsRoute = async (c: DashboardContext) => {
-  const gate = await requireAppVisible(c);
-  if (!gate.ok) return gate.response;
-  const apps = createReviewBotsStore(gate.db);
-  const app = gate.app;
-  const blockedReason = blockedReasonFor(app, gate.scope.workspaceId);
-  const target = gate.target;
-  // The bot face carries no App row: the App comes from the mount record
-  // (`app_install_bots`), never from a same-id guess. No mount, or several
-  // mounts naming different Apps, means this read cannot know whose credential
-  // it would be stating, so it states none.
-  const mountedAppId = await apps.getMountedAppIdForBot(app.id, gate.scope.workspaceId);
-  const appRow = mountedAppId === null ? null : await apps.getAppById(mountedAppId);
-  const facts =
-    appRow === null
-      ? { client_secret_configured: false, client_secret_settable: false }
-      : appClientSecretFacts(appRow, gate.session.login, gate.scope);
-  // The bot face's own `github_app_id` is null by contract, so a settable view
-  // has to name the App its write targets. It is the NUMERIC GitHub App id the
-  // credential route resolves (`POST /api/apps/:appId/client-secret`), never
-  // the local row id that route would not accept — and it is stated ONLY when
-  // settable: nobody else acts on it.
-  const clientSecretFacts = {
-    ...facts,
-    client_secret_github_app_id:
-      facts.client_secret_settable && appRow !== null ? appRow.github_app_id : null,
-  };
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const apps = createReviewBotsStore(member.db);
+  const bot = await apps.getScopedBotById(c.req.param("botId") ?? "", member.scope.workspaceId);
+  if (!bot) return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
+  const app = botRouteRow(bot);
+  const workspaceId = member.scope.workspaceId;
+  const blockedReason = blockedReasonFor(app, workspaceId);
+  const manages = canManageApp(member.scope);
+  const isConfigOwner = canWriteBotScope(app, member.scope) && manages;
+  if (manages && blockedReason === null && !c.env.DASHBOARD_ENCRYPTION_KEY) {
+    return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
   try {
     c.header("Cache-Control", "private, no-store");
-    const defaults = await getWorkspaceReviewDefaults(gate.db, gate.scope.workspaceId);
-    const viewerRelation = viewerRelationOf(
-      app.workspace_id === gate.scope.workspaceId,
-      target !== null || gate.targets_many,
+    const targetsStore = createTargetsStore(member.db);
+    const configStore =
+      manages && blockedReason === null && isConfigOwner
+        ? createAppConfigStore(member.db, c.env.DASHBOARD_ENCRYPTION_KEY!)
+        : null;
+    const statements = [
+      targetsStore.listLiveForBotInWorkspaceStatement(workspaceId, app.id),
+      apps.mountedAppForBotStatement(app.id, workspaceId),
+      workspaceReviewDefaultsStatement(member.db, workspaceId),
+    ];
+    let idxDefaultLevel = -1;
+    let idxOfficial = -1;
+    let idxDelivery = -1;
+    let idxBotSections = -1;
+    if (manages) {
+      idxDefaultLevel = statements.length;
+      statements.push(defaultReviewLevelStatement(member.db));
+      if (blockedReason === null) {
+        idxOfficial = statements.length;
+        statements.push(officialWorkspaceIdStatement(member.db));
+        idxDelivery = statements.length;
+        statements.push(...apps.deliverySummaryStatements(app.id, isConfigOwner ? null : workspaceId));
+        if (configStore !== null) {
+          idxBotSections = statements.length;
+          statements.push(...configStore.botSectionsStatements(app.id));
+        }
+      }
+    }
+    const batch = await runD1Batch(member.db, statements);
+    const live = batch[0]!.results as ReviewTargetRow[];
+    const target = live.length === 1 ? live[0]! : null;
+    const targetsMany = live.length > 1;
+    const mountedApps = batch[1]!.results as GithubAppTenantRow[];
+    const appRow = mountedApps.length === 1 ? mountedApps[0]! : null;
+    const defaults = parseWorkspaceDefaults(
+      (batch[2]!.results[0] as WorkspaceDefaultsColumns | undefined) ?? null,
     );
-    if (!canManageApp(gate.scope)) {
+    const facts =
+      appRow === null
+        ? { client_secret_configured: false, client_secret_settable: false }
+        : appClientSecretFacts(appRow, member.session.login, member.scope);
+    const clientSecretFacts = {
+      ...facts,
+      client_secret_github_app_id:
+        facts.client_secret_settable && appRow !== null ? appRow.github_app_id : null,
+    };
+    const viewerRelation = viewerRelationOf(
+      app.workspace_id === workspaceId,
+      target !== null || targetsMany,
+    );
+    if (!manages) {
       return c.json({
         can_manage: false,
         can_edit_chain: false,
-        workspace_id: gate.scope.workspaceId,
+        workspace_id: workspaceId,
         viewer_relation: viewerRelation,
         ...clientSecretFacts,
         ...(target === null ? {} : { target_id: target.id }),
@@ -3698,19 +4081,20 @@ const appSettingsRoute = async (c: DashboardContext) => {
     }
     const githubVisibility = null;
     const installationPayload = null;
+    const effective = target === null ? null : effectiveTargetSettings(target, defaults);
+    const checkGate = effective === null ? null : checkGateOf(effective);
+    const defaultReviewLevel =
+      target === null ? null : parseDefaultReviewLevelRows(batch[idxDefaultLevel]!.results).value;
     if (blockedReason !== null) {
-      const effective = target === null ? null : effectiveTargetSettings(target, defaults);
-      const checkGate = effective === null ? null : checkGateOf(effective);
-      const defaultReviewLevel = target === null ? null : (await readDefaultReviewLevel(gate.db)).value;
       return c.json({
         can_manage: true,
         can_edit_chain: false,
         blocked: true,
         blocked_reason: blockedReason,
-        workspace_id: gate.scope.workspaceId,
+        workspace_id: workspaceId,
         viewer_relation: viewerRelation,
         ...clientSecretFacts,
-        targets_many: gate.targets_many,
+        targets_many: targetsMany,
         target_id: target === null ? null : target.id,
         ...(target === null
           ? {}
@@ -3744,10 +4128,22 @@ const appSettingsRoute = async (c: DashboardContext) => {
         installation: installationPayload,
       });
     }
-    const effective = target === null ? null : effectiveTargetSettings(target, defaults);
-    const checkGate = effective === null ? null : checkGateOf(effective);
-    const defaultReviewLevel = target === null ? null : (await readDefaultReviewLevel(gate.db)).value;
-    const officialWorkspaceId = await readOfficialWorkspaceId(gate.db);
+    const officialWorkspaceId =
+      ((batch[idxOfficial]!.results[0] as { id: string } | undefined)?.id) ?? null;
+    const hasNamedTarget = isConfigOwner || live.some((t) => t.repo_owner !== null && t.repo_name !== null);
+    const deliverySummary = hasNamedTarget
+      ? apps.decodeDeliverySummary(
+          { results: batch[idxDelivery]!.results, meta: { changes: 0, last_row_id: 0 } },
+          { results: batch[idxDelivery + 1]!.results, meta: { changes: 0, last_row_id: 0 } },
+        )
+      : { latest: null, rejected24h: 0 };
+    const decodedSections =
+      configStore !== null
+        ? await configStore.decodeBotSections(
+            batch.slice(idxBotSections, idxBotSections + 5) as AppConfigBatchResult[],
+          )
+        : null;
+    const botSections = await formatBotScopedSections(app, deliverySummary, decodedSections);
     const targetOwned =
       target === null
         ? { app: {}, top: {} }
@@ -3767,11 +4163,11 @@ const appSettingsRoute = async (c: DashboardContext) => {
             },
           };
     const base = {
-      workspace_id: gate.scope.workspaceId,
+      workspace_id: workspaceId,
       viewer_relation: viewerRelation,
       ...clientSecretFacts,
       can_edit_chain: false,
-      targets_many: gate.targets_many,
+      targets_many: targetsMany,
       app: {
         github_app_id: app.github_app_id,
         status: app.status,
@@ -3793,12 +4189,8 @@ const appSettingsRoute = async (c: DashboardContext) => {
       blocked: blockedReason !== null,
       blocked_reason: blockedReason,
       official_workspace: officialWorkspaceId !== null && officialWorkspaceId === app.workspace_id,
-      can_configure_bot: canWriteBotScope(app, gate.scope),
+      can_configure_bot: canWriteBotScope(app, member.scope),
     };
-    if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
-      return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
-    }
-    const botSections = await botScopedSections(gate.db, gate.app, c.env.DASHBOARD_ENCRYPTION_KEY, gate.scope);
     return c.json({
       can_manage: true,
       ...base,
@@ -3807,7 +4199,7 @@ const appSettingsRoute = async (c: DashboardContext) => {
       ...botSections,
     });
   } catch (err) {
-    logSettingsFailure("api_render", gate.app.id, err);
+    logSettingsFailure("api_render", app.id, err);
     return c.text("the app settings could not be read from encrypted storage", 500);
   }
 };
@@ -3821,71 +4213,112 @@ function parseGithubAppId(appIdParam: string): number | null {
 const appBotRoute = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
-  const bot = await createReviewBotsStore(member.db).getVisibleBotById(
-    c.req.param("botId") ?? "",
-    member.scope.workspaceId,
-  );
+  const workspaceId = member.scope.workspaceId;
+  const apps = createReviewBotsStore(member.db);
+  const bot = await apps.getVisibleBotById(c.req.param("botId") ?? "", workspaceId);
   if (!bot) return c.json({ error: "unknown app" }, 404);
   const app = botRouteRow(bot);
   if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
     return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
   }
-  const month = quotaMonth(new Date());
-  const apps = createReviewBotsStore(member.db);
-  const [sections, provider, spendRow, mountRows, quota, defaultChain, overrides, rpPerCredit, officialWorkspaceId, overrideRow] =
-    await Promise.all([
-    botScopedSections(member.db, app, c.env.DASHBOARD_ENCRYPTION_KEY, member.scope),
+  const now = new Date();
+  const month = quotaMonth(now);
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const owned = bot.workspace_id === workspaceId;
+  const canManage = owned && canManageApp(member.scope);
+  const configStore = canManage ? createAppConfigStore(member.db, c.env.DASHBOARD_ENCRYPTION_KEY) : null;
+
+  const statements = [
+    ...apps.deliverySummaryStatements(app.id, canManage ? null : workspaceId),
     member.db
       .prepare(`SELECT name FROM workspaces WHERE id = ? AND deleted_at IS NULL`)
-      .bind(bot.workspace_id)
-      .first<{ name: string }>(),
+      .bind(bot.workspace_id),
     member.db
       .prepare(
         `SELECT COALESCE(SUM(rp), 0) AS total FROM usage_events
           WHERE workspace_id = ?1 AND bot_id = ?2 AND occurred_at >= ?3 AND occurred_at < ?4`,
       )
-      .bind(member.scope.workspaceId, bot.id, month.startIso, month.endIso)
-      .first<{ total: number }>(),
-    member.db
-      .prepare(
-        `SELECT DISTINCT m.github_app_id FROM app_install_bots m
-          WHERE m.workspace_id = ?1 AND m.bot_id = ?2
-          ORDER BY m.github_app_id`,
-      )
-      .bind(member.scope.workspaceId, bot.id)
-      .all<{ github_app_id: string }>(),
-    readPlanMonthlyRp(
-      member.db,
-      member.scope.workspaceId,
-      new Date(),
-      deploymentModeOf(c.env.DEPLOYMENT_MODE),
-    ),
-    apps.readDefaultChainSummary(bot.id),
-    member.scope.workspaceId === bot.workspace_id && canManageApp(member.scope)
-      ? apps.listBotQuotaOverrides(bot.id)
-      : Promise.resolve([]),
-    rpPerCreditRead(member.db, member.scope.workspaceId).catch((err) => {
-      logSettingsFailure("api_quota_profile_bot", bot.id, err);
-      return null;
-    }),
-    readOfficialWorkspaceId(member.db),
-    member.db
-      .prepare(`SELECT monthly_rp FROM bot_quota_overrides WHERE bot_id = ? AND workspace_id = ?`)
-      .bind(bot.id, member.scope.workspaceId)
-      .first<{ monthly_rp: number }>(),
-  ]);
-  const mountIdentities = await apps.listAppIdentities(
-    mountRows.results.map((row) => row.github_app_id),
+      .bind(workspaceId, bot.id, month.startIso, month.endIso),
+    apps.botMountedAppsStatement(workspaceId, bot.id),
+    workspaceQuotaProfileWithPlansStatement(member.db, workspaceId, month.month, now.toISOString()),
+    apps.readDefaultChainSummaryStatement(bot.id),
+    officialWorkspaceIdStatement(member.db),
+    apps.botEffectiveOverrideStatement(bot.id, workspaceId),
+  ];
+  let idxPlan = -1;
+  let idxOverrides = -1;
+  let idxBotSections = -1;
+  if (mode === "saas") {
+    idxPlan = statements.length;
+    statements.push(workspacePlanStatement(member.db, workspaceId));
+  }
+  if (canManage) {
+    idxOverrides = statements.length;
+    statements.push(apps.listBotQuotaOverridesStatement(bot.id));
+    idxBotSections = statements.length;
+    statements.push(...configStore!.botSectionsStatements(app.id));
+  }
+
+  const batch = await runD1Batch(member.db, statements);
+  const deliverySummary = apps.decodeDeliverySummary(
+    { results: batch[0]!.results, meta: { changes: 0, last_row_id: 0 } },
+    { results: batch[1]!.results, meta: { changes: 0, last_row_id: 0 } },
   );
-  const owned = bot.workspace_id === member.scope.workspaceId;
-  const canManage = owned && canManageApp(member.scope);
+  const provider = (batch[2]!.results[0] as { name: string } | undefined) ?? null;
+  const spendRow = (batch[3]!.results[0] as { total: number } | undefined) ?? null;
+  const mountRows = batch[4]!.results as Array<{ id: string; github_app_id: number | null; name: string | null }>;
+  const decodedQuota = decodeWorkspaceQuotaProfileWithPlans(
+    batch[5]!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
+  );
+  const defaultChain = ((batch[6]!.results[0] as { chain: string } | undefined)?.chain) ?? null;
+  const officialWorkspaceId =
+    ((batch[7]!.results[0] as { id: string } | undefined)?.id) ?? null;
+  const overrideRow = (batch[8]!.results[0] as { monthly_rp: number } | undefined) ?? null;
+  const plan = decodeWorkspacePlanRows(idxPlan >= 0 ? batch[idxPlan]!.results : [], mode);
+  const overrides =
+    idxOverrides >= 0
+      ? (batch[idxOverrides]!.results as Array<{ workspaceId: string; monthlyRp: number }>)
+      : [];
+
+  const rpPerCredit = decodedQuota?.profile.rpPerCredit ?? null;
+  if (rpPerCredit === null) {
+    logSettingsFailure(
+      "api_quota_profile_bot",
+      bot.id,
+      new Error("quota_profiles is empty; apply migration 0063_quota_profiles.sql"),
+    );
+  }
+  let quota: PlanMonthlyRpResult;
+  if (mode !== "saas" || plan.id === UNLIMITED_PLAN_ID) {
+    quota = { kind: "unlimited", rpPerCredit };
+  } else if (decodedQuota === null || !Object.hasOwn(decodedQuota.monthlyRpByPlan, plan.id)) {
+    quota = { kind: "unknown", rpPerCredit };
+  } else {
+    const monthlyRp = decodedQuota.monthlyRpByPlan[plan.id]!;
+    quota =
+      monthlyRp === null
+        ? { kind: "unlimited", rpPerCredit }
+        : { kind: "ceiling", rp: monthlyRp, rpPerCredit };
+  }
+
+  const decodedSections =
+    configStore !== null
+      ? await configStore.decodeBotSections(
+          batch.slice(idxBotSections, idxBotSections + 5) as AppConfigBatchResult[],
+        )
+      : null;
+  const sections = await formatBotScopedSections(app, deliverySummary, decodedSections);
+  const mountIdentities = mountRows.filter(
+    (row): row is { id: string; github_app_id: number; name: string } =>
+      row.github_app_id !== null && row.name !== null,
+  );
   return c.json({
     can_manage: canManage,
     owned,
     archived: bot.archived_at !== null,
     ...(canManage ? { quota_overrides: overrides } : {}),
     ...(canManage ? { official_workspace: officialWorkspaceId === bot.workspace_id } : {}),
-    ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
+    ...(quota.rpPerCredit === null ? {} : { rp_per_credit: quota.rpPerCredit }),
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     app: {
       github_app_id: app.github_app_id,
@@ -3918,7 +4351,7 @@ const appBotRoute = async (c: DashboardContext) => {
         github_app_id: row.github_app_id,
         name: row.name,
       })),
-      mounted_bot_ids: mountRows.results.map((row) => row.github_app_id),
+      mounted_bot_ids: mountRows.map((row) => row.id),
     },
     ...sections,
   });
@@ -4000,6 +4433,8 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "confirm required" }, 409);
     }
+    // App scope decides which installations the picker may walk.
+    if (kind === "app") invalidateInstallationReposCache(c, entity.id);
     return c.json({ scope: outcome.scope, sharedAt: outcome.sharedAt });
   };
 }
@@ -4156,6 +4591,7 @@ function parseDeliveryQuery(c: DashboardContext): DeliveryQueryResult {
   const since = c.req.query("since") ?? "";
   const type = c.req.query("type") ?? "";
   const rawOffset = c.req.query("offset") ?? "0";
+  const rawIncludeFacets = c.req.query("include_facets");
   if (repo !== "" && !/^[^/]+\/[^/]+$/.test(repo)) {
     return { ok: false, error: "invalid repo" };
   }
@@ -4173,6 +4609,9 @@ function parseDeliveryQuery(c: DashboardContext): DeliveryQueryResult {
   if (!Number.isSafeInteger(offset) || offset > DELIVERY_PAGE_OFFSET_MAX) {
     return { ok: false, error: "invalid offset" };
   }
+  if (rawIncludeFacets !== undefined && rawIncludeFacets !== "0" && rawIncludeFacets !== "1") {
+    return { ok: false, error: "invalid include_facets" };
+  }
   return {
     ok: true,
     filters: {
@@ -4181,6 +4620,7 @@ function parseDeliveryQuery(c: DashboardContext): DeliveryQueryResult {
       eventName: type === "" ? null : type,
       limit: DELIVERY_PAGE_LIMIT,
       offset,
+      includeFacets: rawIncludeFacets !== "0",
     },
   };
 }
@@ -4196,7 +4636,8 @@ const appDeliveriesRoute = async (c: DashboardContext) => {
   if (!app) return c.json({ error: "unknown app" }, 404);
   const query = parseDeliveryQuery(c);
   if (!query.ok) return c.json({ error: query.error }, 400);
-  const page = await createReviewBotsStore(member.db).listDeliveries(
+  const readDb = sessionForRead(member.db, readD1Bookmark(c));
+  const page = await createReviewBotsStore(readDb).listDeliveries(
     app.id,
     query.filters,
     canWriteBotScope(app, member.scope) ? null : member.scope.workspaceId,
@@ -4236,6 +4677,7 @@ const appRefreshMetadataRoute = async (c: DashboardContext): Promise<Response> =
   if (refresh.status !== "refreshed") {
     return settings400Response(c, landing, SETTINGS_400_KEYS.githubMetadataRefreshFailed);
   }
+  invalidateInstallationReposCache(c, app.id);
   return settingsPostResponse(c, landing, `Refreshed ${appDisplayName(refresh.row)} from GitHub.`);
 };
 
@@ -4268,14 +4710,11 @@ async function loadDeclaredVocabulary(
       }),
     };
   }
-  const keys = await store.listCustomProviderKeys(gate.app.id, providerId);
-  const first = keys[0];
-  const stored =
-    first === undefined ? null : await store.getProviderKeyPlaintext(gate.app.id, providerId, first.keyId);
+  const plainKey = await store.getFirstCustomProviderKeyPlaintext(gate.app.id, providerId);
   const fetched = await fetchDeclaredProviderModels(
     { fetch: verifyFetch },
     { baseUrl: declared.base_url, api: declared.api },
-    stored?.plainKey ?? null,
+    plainKey,
   );
   if (!fetched.ok) {
     if (fetched.keyless && (fetched.reason === "invalid_key" || fetched.reason === "quota_exhausted")) {
@@ -5337,7 +5776,7 @@ const targetInsightsRoute = async (c: DashboardContext) => {
     include: c.req.query("include"),
   });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return insightsSummaryJson(c, params, gate.scope, gate.db);
+  return insightsSummaryJson(c, params, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)));
 };
 
 const targetTokenUsageRoute = async (c: DashboardContext) => {
@@ -5345,7 +5784,11 @@ const targetTokenUsageRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const params = parseInsightsParams({ window: c.req.query("window") });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return c.json(await readTokenUsage(gate.db, gate.scope, { windowDays: params.windowDays }));
+  return c.json(
+    await readTokenUsage(sessionForRead(gate.db, readD1Bookmark(c)), gate.scope, {
+      windowDays: params.windowDays,
+    }),
+  );
 };
 
 async function requireWorkspaceManagerJson(
@@ -5374,7 +5817,7 @@ const workspaceInsightsRoute = async (c: DashboardContext) => {
     include: c.req.query("include"),
   });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return insightsSummaryJson(c, params, gate.scope, gate.db);
+  return insightsSummaryJson(c, params, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)));
 };
 
 const workspaceTokenUsageRoute = async (c: DashboardContext) => {
@@ -5383,7 +5826,7 @@ const workspaceTokenUsageRoute = async (c: DashboardContext) => {
   const params = parseInsightsParams({ window: c.req.query("window"), repo: c.req.query("repo") });
   if (!params.ok) return c.json({ error: params.reason }, 400);
   return c.json(
-    await readTokenUsage(gate.db, gate.scope, {
+    await readTokenUsage(sessionForRead(gate.db, readD1Bookmark(c)), gate.scope, {
       windowDays: params.windowDays,
       repo: params.repoFilter,
     }),
@@ -5439,19 +5882,25 @@ async function installationsVisibleTo(
   apps: ReturnType<typeof createReviewBotsStore>,
   app: Pick<GithubAppRow, "id" | "scope" | "workspace_id">,
   workspaceId: string,
-): Promise<Array<{ installation_id: number }>> {
-  const [base, repoClaimed] = await Promise.all([
-    app.scope === "shared"
-      ? apps.listInstallationsBoundTo(app.id, workspaceId)
-      : app.workspace_id === workspaceId
-        ? apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId)
-        : apps.listInstallationsBoundTo(app.id, workspaceId),
-    apps.listRepoClaimInstallations(app.id, workspaceId),
-  ]);
-  const bound = new Set(base.map((row) => row.installation_id));
+): Promise<Array<{ installation_id: number; legacy: boolean }>> {
+  const repoClaimedPromise = apps.listRepoClaimInstallations(app.id, workspaceId);
+  const baseRows: Array<{ installation_id: number; legacy: boolean }> =
+    app.scope !== "shared" && app.workspace_id === workspaceId
+      ? (await apps.listInstallationsClaimedOrUnclaimed(app.id, workspaceId)).map((row) => ({
+          installation_id: row.installation_id,
+          legacy: row.bound_workspace_id === workspaceId,
+        }))
+      : (await apps.listInstallationsBoundTo(app.id, workspaceId)).map((row) => ({
+          installation_id: row.installation_id,
+          legacy: true,
+        }));
+  const repoClaimed = await repoClaimedPromise;
+  const bound = new Set(baseRows.map((row) => row.installation_id));
   return [
-    ...base,
-    ...repoClaimed.filter((installationId) => !bound.has(installationId)).map((installationId) => ({ installation_id: installationId })),
+    ...baseRows,
+    ...repoClaimed
+      .filter((installationId) => !bound.has(installationId))
+      .map((installationId) => ({ installation_id: installationId, legacy: false })),
   ];
 }
 
@@ -7010,8 +7459,11 @@ async function completeInstallationBind(
   if (user.login.toLowerCase() !== session.login.toLowerCase()) {
     return fail("common.oauth.bindDenied", 403, "user_mismatch");
   }
-  const db = dashboardD1(c.env);
-  if (!db) return c.text("dashboard storage is not configured", 500);
+  const rawDb = dashboardD1(c.env);
+  if (!rawDb) return c.text("dashboard storage is not configured", 500);
+  // A GET that writes: no method-based middleware opens a primary session for
+  // it, so open one here. The first statement is the manager check below.
+  const db = sessionForPrimary(rawDb);
   const manager = async () => {
     const access = await getWorkspaceAccessById(db, state.workspaceId, session.login);
     return access !== null && access.user !== null && canManageRole(access.role) ? access.user.id : null;
@@ -7102,7 +7554,10 @@ async function completeInstallationBind(
       }),
     );
   }
-  const maintenance = await getMaintenanceMode(db);
+  // The window is a LIVE gate: read it on the raw primary binding. The write
+  // session above pins only its first statement, so a later read may still hit
+  // a replica that has not seen the operator's close.
+  const maintenance = await getMaintenanceMode(rawDb);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
   const actorUserId = await manager();
   if (actorUserId === null) return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
@@ -7123,6 +7578,8 @@ async function completeInstallationBind(
   if (outcome === "not_manager") return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   if (outcome === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unbindable");
   if (outcome === "unknown") return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
+  invalidateInstallationReposCache(c, app.id);
+  appendD1BookmarkCookie(c, db);
   return c.redirect(state.returnTo, 302);
 }
 
@@ -7178,8 +7635,11 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
   if (!code) return fail("common.oauth.missingCode", 400, "missing_code");
   if (!GITHUB_CODE_SHAPE.test(code)) return fail("common.oauth.codeRejected", 400, "unsafe_code_shape");
 
-  const db = dashboardD1(c.env);
-  if (!db) return c.text("dashboard storage is not configured", 500);
+  const rawDb = dashboardD1(c.env);
+  if (!rawDb) return c.text("dashboard storage is not configured", 500);
+  // A GET that writes: open the primary session the method middleware cannot,
+  // before any statement, so every read below agrees with the claim batch.
+  const db = sessionForPrimary(rawDb);
   const apps = createReviewBotsStore(db);
 
   // 4. The App is still claimable by the state's workspace.
@@ -7277,8 +7737,10 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
     );
   }
 
-  // 12. The window is checked right before the write, as the bind does.
-  const maintenance = await getMaintenanceMode(db);
+  // 12. The window is checked right before the write, as the bind does — on
+  // the raw primary binding, because the write session pins only its first
+  // statement and a later read may hit a replica that has not seen the close.
+  const maintenance = await getMaintenanceMode(rawDb);
   if (maintenanceClosed(maintenance)) return maintenanceResponse(c, maintenance);
 
   // 13. One batch: the claims, the install state and the owner's chain (each
@@ -7298,6 +7760,7 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
     return fail("common.oauth.bindConflict", 409, "legacy_bound");
   }
   if (outcome.refused !== null) return fail("common.oauth.bindDenied", 403, outcome.refused);
+  invalidateInstallationReposCache(c, app.id);
 
   // 14. The signed result page reads what the batch landed. The attempt's own
   // counts ride a short-lived signed cookie bound to this login, App,
@@ -7314,6 +7777,7 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
   c.header("Set-Cookie", serializeCookie(CLAIM_RESULT_COOKIE, resultCookie, CLAIM_RESULT_MAX_AGE_SEC), {
     append: true,
   });
+  appendD1BookmarkCookie(c, db);
   return c.redirect(state.returnTo, 302);
 }
 
@@ -7365,7 +7829,7 @@ const targetPullRequestsRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const parsed = parseRepoFilter(c);
   if (!parsed.ok) return c.json({ error: "invalid repo" }, 400);
-  return pullRequestsJson(c, gate.scope, gate.db, parsed.filter);
+  return pullRequestsJson(c, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)), parsed.filter);
 };
 
 const workspacePullRequestsRoute = async (c: DashboardContext) => {
@@ -7374,7 +7838,7 @@ const workspacePullRequestsRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const parsed = parseRepoFilter(c);
   if (!parsed.ok) return c.json({ error: "invalid repo" }, 400);
-  return pullRequestsJson(c, gate.scope, gate.db, parsed.filter);
+  return pullRequestsJson(c, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)), parsed.filter);
 };
 
 const RECORD_PAGE_LIMIT = { default: 10, min: 1, max: 50 } as const;
@@ -7420,9 +7884,10 @@ const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) =
   if (number === null) return c.json({ error: "unknown pull request" }, 404);
   const owner = c.req.param("owner") ?? "";
   const repo = c.req.param("repo") ?? "";
-  const head = await gate.store.getPullRequestHead(gate.scope, owner, repo, number);
-  if (head === null) return c.json({ error: "unknown pull request" }, 404);
-  const counts = await gate.store.countPullRequestRecords(gate.scope, owner, repo, number);
+  const readStore = createReviewBotsStore(sessionForRead(gate.db, readD1Bookmark(c)));
+  const detail = await readStore.getPullRequestDetail(gate.scope, owner, repo, number);
+  if (detail === null) return c.json({ error: "unknown pull request" }, 404);
+  const { head, counts } = detail;
   return c.json({
     pull_request: {
       number: head.pr_number,
@@ -7463,6 +7928,7 @@ const pullRequestRecordsRoute = async (
   const owner = c.req.param("owner") ?? "";
   const repo = c.req.param("repo") ?? "";
   const { offset, limit } = paging;
+  const readStore = createReviewBotsStore(sessionForRead(gate.db, readD1Bookmark(c)));
   if (section === "findings") {
     const rawSeverity = c.req.query("severity") ?? "";
     const rawUnclassified = c.req.query("unclassified") ?? "";
@@ -7472,12 +7938,12 @@ const pullRequestRecordsRoute = async (
       (unclassified && rawSeverity !== "") ||
       (rawSeverity !== "" && !isFindingSeverity(rawSeverity));
     if (malformed) {
-      const head = await gate.store.getPullRequestHead(gate.scope, owner, repo, number);
+      const head = await readStore.getPullRequestHead(gate.scope, owner, repo, number);
       if (head === null) return c.json({ error: "unknown pull request" }, 404);
       const outsideVocabulary = rawSeverity !== "" && !isFindingSeverity(rawSeverity);
       return c.json({ error: outsideVocabulary ? "invalid severity" : "invalid filter" }, 400);
     }
-    const page = await gate.store.listPullRequestFindings(gate.scope, owner, repo, number, {
+    const page = await readStore.listPullRequestFindings(gate.scope, owner, repo, number, {
       offset,
       limit,
       severity: rawSeverity === "" ? null : rawSeverity,
@@ -7499,7 +7965,7 @@ const pullRequestRecordsRoute = async (
     });
   }
   if (section === "reviews") {
-    const page = await gate.store.listPullRequestReviews(gate.scope, owner, repo, number, { offset, limit });
+    const page = await readStore.listPullRequestReviews(gate.scope, owner, repo, number, { offset, limit });
     if (page === null) return c.json({ error: "unknown pull request" }, 404);
     return c.json({
       items: page.items.map((review) => ({
@@ -7521,7 +7987,7 @@ const pullRequestRecordsRoute = async (
     return c.json({ error: "invalid scope" }, 400);
   }
   const lostReply = await getLostReplySettleMs(gate.db);
-  const page = await gate.store.listPullRequestFailures(
+  const page = await readStore.listPullRequestFailures(
     gate.scope,
     owner,
     repo,
@@ -7573,20 +8039,119 @@ const targetListRoute = async (c: DashboardContext): Promise<Response> => {
   return c.json({ targets: rows });
 };
 
-async function walkInstallationRepositories(
-  db: DashboardDb,
-  app: GithubAppRow,
-  workspaceId: string,
-  encryptionKey: string | undefined,
-): Promise<{
+const INSTALLATION_REPOS_CACHE_TTL_MS = 30_000;
+/** Per-isolate entry ceiling: the TTL bounds reuse, this bounds retained payloads. */
+const INSTALLATION_REPOS_CACHE_MAX_ENTRIES = 16;
+const INSTALLATION_REPOS_CONCURRENCY = 5;
+
+type WalkedInstallationRepos = {
   byRepoId: Map<number, InstallationRepository>;
   installations: Array<{ installationId: number; legacy: boolean }>;
   unclaimedRepoIds: Set<number>;
   /** The installation that admitted each usable repository — the write-time claim gate's legacy branch is bound to it. */
   admittedBy: Map<number, number>;
   failures: number;
-} | null> {
+};
+
+type InstallationReposCacheBucket = {
+  /** Bumped by every invalidation, so an older in-flight walk cannot reinsert. */
+  version: number;
+  /** Keys are `workspaceId\0appId\0scope`: the walk's answer depends on all three. */
+  entries: Map<string, { expiresAt: number; value: WalkedInstallationRepos }>;
+};
+
+const installationReposCache = new WeakMap<object, InstallationReposCacheBucket>();
+
+/**
+ * The cache host is the STABLE base binding, never a request's session handle:
+ * a `first-primary` session keys its own WeakMap entry, and an entry written
+ * under one is invisible to the other.
+ */
+function cacheHostOf(base: object | null): object | null {
+  if (base === null) return null;
+  if ("raw" in base) {
+    const raw = base.raw;
+    if (raw !== null && typeof raw === "object") return raw;
+  }
+  return base;
+}
+
+function installationReposCacheBucket(host: object): InstallationReposCacheBucket {
+  let bucket = installationReposCache.get(host);
+  if (!bucket) {
+    bucket = { version: 0, entries: new Map() };
+    installationReposCache.set(host, bucket);
+  }
+  return bucket;
+}
+
+/**
+ * Advance the base-binding generation and drop this App's entries. Exported
+ * for the operator console: its App scope switch writes the same column from a
+ * different mount, so it must reach this same generation.
+ */
+export function invalidateInstallationReposCacheFor(base: object | null, appId: string): void {
+  const host = cacheHostOf(base);
+  if (host === null) return;
+  const bucket = installationReposCacheBucket(host);
+  bucket.version += 1;
+  const suffix = `\u0000${appId}\u0000`;
+  for (const key of bucket.entries.keys()) {
+    if (key.includes(suffix)) bucket.entries.delete(key);
+  }
+}
+
+function invalidateInstallationReposCache(c: DashboardContext, appId: string): void {
+  invalidateInstallationReposCacheFor(dashboardD1(c.env), appId);
+}
+
+async function mapBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await fn(items[index]!, index);
+      }
+    }),
+  );
+  return results;
+}
+
+async function walkInstallationRepositories(
+  db: DashboardDb,
+  app: GithubAppRow,
+  workspaceId: string,
+  encryptionKey: string | undefined,
+  options: { refresh?: boolean; cacheHost?: object | null } = {},
+): Promise<WalkedInstallationRepos | null> {
   if (!encryptionKey) return null;
+  const cacheHost = options.cacheHost ?? null;
+  // The scope is part of the identity: sharing or unsharing an App changes the
+  // installation-visibility rule the walk applied, not only the rows behind it.
+  const cacheKey = `${workspaceId}\u0000${app.id}\u0000${app.scope}`;
+  const nowMs = Date.now();
+  let bucket: InstallationReposCacheBucket | null = null;
+  let version = 0;
+  if (cacheHost !== null) {
+    bucket = installationReposCacheBucket(cacheHost);
+    version = bucket.version;
+    if (!options.refresh) {
+      const cached = bucket.entries.get(cacheKey);
+      if (cached !== undefined) {
+        if (cached.expiresAt > nowMs) return cached.value;
+        bucket.entries.delete(cacheKey);
+      }
+    }
+  }
+
   let jwt: string;
   try {
     const pem = await createSecretbox(encryptionKey).decryptSecret(
@@ -7599,33 +8164,34 @@ async function walkInstallationRepositories(
     return null;
   }
   const apps = createReviewBotsStore(db);
-  const installations = await installationsVisibleTo(apps, app, workspaceId);
-  // The App's owner admits every repository of its own App (canUseRepo's
-  // owner branch), so its walk needs no per-repository claim read. A shared
-  // App's owner judges by ownership once an installation is REACHABLE —
-  // discovery stays scoped (bindings and own claims); ownership admits what
-  // was reached.
   const owner = app.workspace_id === workspaceId;
-  const claimIds = owner ? null : await apps.listWorkspaceRepoClaimIds(app.id, workspaceId);
+  const [installations, claimIds] = await Promise.all([
+    installationsVisibleTo(apps, app, workspaceId),
+    owner ? Promise.resolve(null) : apps.listWorkspaceRepoClaimIds(app.id, workspaceId),
+  ]);
+
+  const walkedInstallations = installations.map((installation) => ({
+    installationId: installation.installation_id,
+    legacy: installation.legacy,
+  }));
+  const perInstallation = await mapBounded(
+    installations,
+    INSTALLATION_REPOS_CONCURRENCY,
+    async (installation) => {
+      const token = await mintInstallationAccessToken(installation.installation_id, jwt);
+      if (token === null) return null;
+      return fetchInstallationRepositories(token);
+    },
+  );
+
   const byRepoId = new Map<number, InstallationRepository>();
   const walked = new Set<number>();
   const usable = new Set<number>();
   const admittedBy = new Map<number, number>();
-  const walkedInstallations: Array<{ installationId: number; legacy: boolean }> = [];
   let failures = 0;
-  for (const installation of installations) {
-    const binding = await apps.getInstallationBinding(app.id, installation.installation_id);
-    // A retired binding's workspace reads as unclaimed: getInstallationBinding
-    // LEFT JOINs the live workspace, so only a LIVE `bound_workspace_id` is
-    // this workspace's legacy full claim.
-    const legacy = binding !== null && binding.bound_workspace_id === workspaceId;
-    walkedInstallations.push({ installationId: installation.installation_id, legacy });
-    const token = await mintInstallationAccessToken(installation.installation_id, jwt);
-    if (token === null) {
-      failures += 1;
-      continue;
-    }
-    const repositories = await fetchInstallationRepositories(token);
+  for (let i = 0; i < installations.length; i += 1) {
+    const installation = installations[i]!;
+    const repositories = perInstallation[i] ?? null;
     if (repositories === null) {
       failures += 1;
       continue;
@@ -7633,21 +8199,39 @@ async function walkInstallationRepositories(
     for (const repository of repositories) {
       if (!byRepoId.has(repository.repo_id)) byRepoId.set(repository.repo_id, repository);
       walked.add(repository.repo_id);
-      if (legacy || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
+      if (installation.legacy || owner || (claimIds !== null && claimIds.has(repository.repo_id))) {
         usable.add(repository.repo_id);
-        // Whichever installation admitted the repository last names it for the
-        // write-time gate — every admitting branch holds on its own (a claim
-        // ignores the installation; owner admits the whole App), so any of
-        // them is a sound write-time answer.
         admittedBy.set(repository.repo_id, installation.installation_id);
       }
     }
   }
-  // Usability is a property of the repository (a claim admits it wherever it
-  // lives), so a repo usable through one installation stays usable when the
-  // same id is listed again by another one.
   const unclaimedRepoIds = new Set([...walked].filter((repoId) => !usable.has(repoId)));
-  return { byRepoId, installations: walkedInstallations, unclaimedRepoIds, admittedBy, failures };
+  const result: WalkedInstallationRepos = {
+    byRepoId,
+    installations: walkedInstallations,
+    unclaimedRepoIds,
+    admittedBy,
+    failures,
+  };
+  // An invalidation that landed while this walk was in flight owns the entry:
+  // its answer predates the change the invalidation was about, so it may not
+  // be reinserted. `refresh` walks still return their result to the caller.
+  if (failures === 0 && bucket !== null && bucket.version === version) {
+    const entries = bucket.entries;
+    entries.delete(cacheKey);
+    for (const [key, entry] of entries) {
+      if (entry.expiresAt <= nowMs) entries.delete(key);
+    }
+    // All entries share one TTL and are re-inserted at the tail, so insertion
+    // order is expiry order: the head is the entry closest to its deadline.
+    while (entries.size >= INSTALLATION_REPOS_CACHE_MAX_ENTRIES) {
+      const oldest = entries.keys().next();
+      if (oldest.done === true) break;
+      entries.delete(oldest.value);
+    }
+    entries.set(cacheKey, { expiresAt: Date.now() + INSTALLATION_REPOS_CACHE_TTL_MS, value: result });
+  }
+  return result;
 }
 
 const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Response> => {
@@ -7660,11 +8244,13 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
   );
   if (!app) return c.json({ error: "unknown app" }, 404);
   if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const refresh = c.req.query("refresh") === "1";
   const walked = await walkInstallationRepositories(
     member.db,
     app,
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
+    { refresh, cacheHost: cacheHostOf(dashboardD1(c.env)) },
   );
   if (walked === null || (walked.installations.length > 0 && walked.failures === walked.installations.length)) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
@@ -7746,6 +8332,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     app,
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
+    { refresh: true, cacheHost: cacheHostOf(dashboardD1(c.env)) },
   );
   if (walked === null || walked.failures > 0) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
@@ -7898,23 +8485,47 @@ const targetSettingsReadRoute = async (c: DashboardContext): Promise<Response> =
   const member = await requireMember(c);
   if (!member.ok) return member.response;
   const store = createTargetsStore(member.db);
-  const target = await store.getInWorkspace(member.scope.workspaceId, c.req.param("targetId") ?? "");
-  if (!target) return c.json({ error: "unknown target" }, 404);
-  return c.json(
-    await targetSettingsPayload(
-      member.db,
-      target,
-      await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId),
-    ),
+  const context = await store.getInWorkspaceWithContext(
+    member.scope.workspaceId,
+    c.req.param("targetId") ?? "",
   );
+  if (!context) return c.json({ error: "unknown target" }, 404);
+  const { target, app, defaults } = context;
+  const effective = effectiveTargetSettings(target, defaults);
+  return c.json({
+    target: {
+      target_id: target.id,
+      repo_id: target.repo_id,
+      repo_owner: target.repo_owner,
+      repo_name: target.repo_name,
+      bot_id: target.app_id,
+      app_name: app === null ? "" : appDisplayName(app),
+      app_id: app === null ? null : app.github_app_id,
+      app_avatar_url: app === null ? null : app.github_avatar_url,
+      review_enabled: target.review_enabled,
+      follow_workspace_defaults: target.follow_workspace_defaults,
+      review_drafts: target.review_drafts === 0 ? 0 : 1,
+    },
+    effective: reviewSettingsPayload(effective),
+    defaults: workspaceDefaultsPayload(defaults),
+  });
 };
 
 const workspaceDefaultsReadRoute = async (c: DashboardContext): Promise<Response> => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
+  const targetsStore = createTargetsStore(member.db);
+  const results = await runD1Batch(member.db, [
+    workspaceReviewDefaultsStatement(member.db, member.scope.workspaceId),
+    targetsStore.countLiveStatement(member.scope.workspaceId),
+  ]);
+  const defaults = parseWorkspaceDefaults(
+    (results[0]!.results[0] as WorkspaceDefaultsColumns | undefined) ?? null,
+  );
+  const targetCount = Number(((results[1]!.results[0] as { n: number } | undefined)?.n) ?? 0);
   return c.json({
-    defaults: workspaceDefaultsPayload(await getWorkspaceReviewDefaults(member.db, member.scope.workspaceId)),
-    target_count: await createTargetsStore(member.db).countLive(member.scope.workspaceId),
+    defaults: workspaceDefaultsPayload(defaults),
+    target_count: targetCount,
   });
 };
 

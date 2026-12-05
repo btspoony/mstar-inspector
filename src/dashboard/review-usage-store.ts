@@ -30,7 +30,7 @@ export function reviewUsageMonth(now: Date): ReviewUsageMonth {
   };
 }
 
-const REVIEW_USAGE_SQL = `
+const REVIEW_USAGE_SELECT = `
   SELECT w.id   AS workspace_id,
          w.name AS workspace_name,
          w.slug AS workspace_slug,
@@ -41,11 +41,17 @@ const REVIEW_USAGE_SQL = `
     LEFT JOIN reviews r
            ON r.target_id = t.id
           AND r.reviewed_at >= ?1 AND r.reviewed_at < ?2
-    LEFT JOIN review_bots b ON b.id = t.app_id
-   WHERE w.deleted_at IS NULL
-     AND (?3 IS NULL OR w.id = ?3)
+    LEFT JOIN review_bots b ON b.id = t.app_id`;
+
+const REVIEW_USAGE_GROUP_ORDER = `
    GROUP BY w.id, w.name, w.slug
    ORDER BY shared_reviews DESC, own_reviews DESC, w.name ASC, w.id ASC`;
+
+const REVIEW_USAGE_ALL_SQL = `${REVIEW_USAGE_SELECT}
+   WHERE w.deleted_at IS NULL${REVIEW_USAGE_GROUP_ORDER}`;
+
+const REVIEW_USAGE_ONE_SQL = `${REVIEW_USAGE_SELECT}
+   WHERE w.id = ?3 AND w.deleted_at IS NULL${REVIEW_USAGE_GROUP_ORDER}`;
 
 type ReviewUsageRow = {
   workspace_id: string;
@@ -65,10 +71,16 @@ export async function readReviewUsage(
   window: ReviewUsageMonth,
   workspaceId: string | null,
 ): Promise<WorkspaceReviewUsage[]> {
-  const res = await db
-    .prepare(REVIEW_USAGE_SQL)
-    .bind(window.start, window.end, workspaceId)
-    .all<ReviewUsageRow>();
+  const res =
+    workspaceId !== null
+      ? await db
+          .prepare(REVIEW_USAGE_ONE_SQL)
+          .bind(window.start, window.end, workspaceId)
+          .all<ReviewUsageRow>()
+      : await db
+          .prepare(REVIEW_USAGE_ALL_SQL)
+          .bind(window.start, window.end)
+          .all<ReviewUsageRow>();
   return res.results.map((row) => ({
     workspaceId: row.workspace_id,
     workspaceName: row.workspace_name,
