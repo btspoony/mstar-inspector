@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+
+import "../../tests/helpers/cloudflare-workers-mock";
+
 import {
   acquireInflight,
   expireInflightStatement,
@@ -6,8 +9,11 @@ import {
   type AcquireInflightOptions,
   type InflightKey,
 } from "./inflight-store";
+import type * as InflightStoreModule from "./inflight-store";
+import { readAttemptCheckProof } from "./review-route-store";
 import type { D1Like, D1StatementLike } from "./types";
 import { createMigratedTestD1, type TestD1 } from "../../tests/store/helpers";
+import { claim, seededDb, T0 } from "../../tests/worker/helpers/check-reconcile";
 
 const KEY: InflightKey = {
   installation_id: 42,
@@ -337,5 +343,159 @@ describe("inflight-store", () => {
     expect(rows[0]!.owner).toBe("acme");
     await releaseInflight(db, { ...KEY, owner: "ACME", repo: "WIDGETS" }, OPTS.attemptId);
     expect(db.raw.query("SELECT * FROM review_inflight").all()).toHaveLength(0);
+  });
+});
+
+const ISO_T0 = new Date(T0).toISOString();
+const ISO_LATER = new Date(T0 + 60_000).toISOString();
+
+/**
+ * Read through the Task 2 export. It is imported dynamically ON PURPOSE: the
+ * static import cannot exist while these cases are supposed to fail against
+ * current production code, and a static one would also break every
+ * pre-existing case in this file.
+ */
+async function readHardStop(db: TestD1, attemptId: string, nowMs: number): Promise<boolean> {
+  const store = (await import("./inflight-store")) as typeof InflightStoreModule & {
+    readPriorHardStop: (db: D1Like, priorAttemptId: string, nowMs: number) => Promise<boolean>;
+  };
+  return store.readPriorHardStop(db, attemptId, nowMs);
+}
+
+function inflightAttemptIds(db: TestD1): string[] {
+  return (
+    db.raw.query("SELECT attempt_id FROM review_inflight ORDER BY rowid").all() as Array<{ attempt_id: string }>
+  ).map((row) => row.attempt_id);
+}
+
+/**
+ * The post-deadline fixture: one prior attempt with a frozen deadline, a
+ * `launched` row on that attempt's Check pair, a terminal Check, and a live
+ * guard row the prior attempt holds.
+ */
+async function seedHardStopFixture(
+  db: TestD1,
+  {
+    deadlineMs = T0 - 60_000,
+    terminalMs = T0,
+    recoveryState = "done",
+    revoked = true,
+  }: {
+    deadlineMs?: number | null;
+    terminalMs?: number | null;
+    recoveryState?: string;
+    revoked?: boolean;
+  } = {},
+): Promise<{ attemptId: string }> {
+  const { attempt } = await claim(db);
+  const attemptId = attempt.identity.attemptId;
+  const identity = db.raw
+    .query("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+    .get(attemptId) as { attempt_key: string; generation: number };
+  db.raw
+    .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = ? WHERE id = ?")
+    .run(terminalMs, recoveryState, attemptId);
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms)
+       VALUES (?, ?, '{}', 'created', ?, ?, ?)`,
+    )
+    .run(`prior-${attemptId}`, attemptId, T0 - 1000, T0 - 1000, deadlineMs);
+  db.raw
+    .prepare(
+      `INSERT INTO review_launches
+         (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms, sandbox_id, activated_ms, revoked_ms)
+       VALUES (?, ?, ?, 'launched', ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      attemptId,
+      identity.attempt_key,
+      identity.generation,
+      T0 - 1000,
+      T0 - 900,
+      `review-${attemptId}`,
+      T0 - 800,
+      revoked ? T0 - 700 : null,
+    );
+  expect(await acquireInflight(db, KEY, { ...OPTS, attemptId, ttlSeconds: 600, now: ISO_T0 })).toEqual({ ok: true });
+  return { attemptId };
+}
+
+async function acquireSuccessor(db: TestD1, attemptId: string) {
+  return acquireInflight(db, KEY, {
+    ...OPTS,
+    attemptId: "attempt-successor",
+    ttlSeconds: 60,
+    now: ISO_LATER,
+    priorStopped: { attemptId },
+  });
+}
+
+describe("post-deadline succession", () => {
+  test("a revoked launch with the hard-stop proof is replaced before the guard expires", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db);
+    expect(await readAttemptCheckProof(db, attemptId)).toBe("remote-observed");
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(true);
+
+    expect(await acquireSuccessor(db, attemptId)).toEqual({ ok: true });
+    expect(inflightAttemptIds(db)).toEqual(["attempt-successor"]);
+  });
+
+  test("no handoff row leaves the unexpired row guarded", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db);
+    db.raw.prepare("DELETE FROM review_attempt_handoffs WHERE attempt_id = ?").run(attemptId);
+
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
+    expect(await acquireSuccessor(db, attemptId)).toMatchObject({
+      ok: false,
+      reason: "pr-held",
+      heldAttemptId: attemptId,
+      heldExpired: false,
+    });
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
+  });
+
+  test("an unanchored deadline leaves the row guarded", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db, { deadlineMs: null });
+
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
+    expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
+  });
+
+  test("a non-terminal Check leaves the row guarded", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db, { terminalMs: null });
+
+    expect(await readAttemptCheckProof(db, attemptId)).toBe("absent");
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
+    expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
+  });
+
+  test("a locally abandoned Check leaves the row guarded", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db, { recoveryState: "local-error" });
+
+    expect(await readAttemptCheckProof(db, attemptId)).toBe("local-abandoned");
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
+    expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
+  });
+
+  test("the proof is re-read at the write: done moving to pending refuses the takeover", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db);
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(true);
+
+    db.raw.prepare("UPDATE review_checks SET recovery_state = 'pending' WHERE id = ?").run(attemptId);
+
+    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
+    expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
   });
 });

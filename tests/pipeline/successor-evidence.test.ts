@@ -11,7 +11,7 @@ import { CHECK_NAME, attachCheckRunId, setCheckCreateState, setCheckDesired } fr
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withFrozenClock } from "../helpers/clock";
 import { VALID_OUTPUT, createSeededTestD1 } from "../helpers/consumer-fixtures";
-import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
+import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
 import {
   CLAIM_AT,
   EXPIRED_DEADLINE,
@@ -25,6 +25,7 @@ import {
   seededDb,
   type AdapterScript,
 } from "../worker/helpers/check-reconcile";
+import { readAttemptCheckProof } from "../../src/store/review-route-store";
 
 const { createReviewConsumer, priorAttemptStopEvidence } = await import("../../src/pipeline/consumer");
 const { attemptSandboxId, markAttemptRevoked, readAttemptActivation, reviewAttemptSandbox } = await import(
@@ -477,5 +478,172 @@ describe("§7.9 admission is the successor's one gate", () => {
     expect(h.messageRetryCalls).toHaveLength(0);
     expect(h.logLines.some((line) => line.fields.event === "review_succession_refused")).toBe(false);
     expect(revokedAtOf(db, "attempt-prior")).not.toBeNull();
+  });
+});
+
+type PostDeadlinePrior = { attemptId: string; sandboxId: string };
+
+/**
+ * The post-deadline fixture: a paid attempt whose frozen deadline has elapsed,
+ * a terminal Check on its frozen pair, and the live guard row that attempt
+ * still holds (so only the hard-stop proof can make the probe due).
+ */
+async function seedPostDeadlinePrior(
+  db: TestD1,
+  { deadlineMs }: { deadlineMs: number | null },
+): Promise<PostDeadlinePrior> {
+  const { attempt } = await claim(db);
+  const attemptId = attempt.identity.attemptId;
+  const identity = db.raw
+    .query("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+    .get(attemptId) as { attempt_key: string; generation: number };
+  db.raw
+    .prepare("UPDATE review_checks SET terminal_ms = ?, recovery_state = 'done' WHERE id = ?")
+    .run(T0, attemptId);
+  db.raw
+    .prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms)
+       VALUES (?, ?, '{}', 'created', ?, ?, ?)`,
+    )
+    .run(`prior-${attemptId}`, attemptId, T0 - 1000, T0 - 1000, deadlineMs);
+  const sandboxId = attemptSandboxId(attemptId);
+  db.raw
+    .prepare(
+      `INSERT INTO review_launches
+         (attempt_id, attempt_key, attempt_generation, state, claimed_at_ms, launched_at_ms, sandbox_id, activated_ms)
+       VALUES (?, ?, ?, 'launched', ?, ?, ?, ?)`,
+    )
+    .run(attemptId, identity.attempt_key, identity.generation, T0 - 1000, T0 - 900, sandboxId, T0 - 800);
+  expect(
+    await acquireInflight(db, PRIOR_KEY, {
+      systemCap: 32,
+      workspaceCap: 16,
+      attemptId,
+      ttlSeconds: 1_320,
+      headSha: SHA,
+      now: new Date().toISOString(),
+    }),
+  ).toEqual({ ok: true });
+  expect(await readAttemptCheckProof(db, attemptId)).toBe("remote-observed");
+  return { attemptId, sandboxId };
+}
+
+function probeDouble(
+  h: ConsumerHarness,
+  revoke: () => Promise<{ revoked: boolean; running: boolean }>,
+) {
+  const addressed: string[] = [];
+  const getSandbox = async (_binding: unknown, id: string) => {
+    addressed.push(id);
+    return { ...h.fakeSandbox, revoke } as never;
+  };
+  return { addressed, getSandbox };
+}
+
+describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () => {
+  test("the container proves the stop: a fresh attempt is started and the inflight row names it", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const prior = await seedPostDeadlinePrior(db, { deadlineMs: Date.now() - 60_000 });
+    const { addressed, getSandbox } = probeDouble(h, async () => ({ revoked: true, running: false }));
+    const started: string[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      getSandbox,
+      startAttempt: async (_deps, ref) => {
+        started.push(ref.attemptId);
+        return "created";
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    expect(addressed).toEqual([prior.sandboxId]);
+    expect(started).toHaveLength(1);
+    expect(rowsOf(db)).toEqual([started[0]!]);
+    expect(revokedAtOf(db, prior.attemptId)).not.toBeNull();
+    expect(h.messageRetryCalls).toHaveLength(0);
+  });
+
+  test("a running container keeps the PR, its row and one delayed retry", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const prior = await seedPostDeadlinePrior(db, { deadlineMs: Date.now() - 60_000 });
+    const { addressed, getSandbox } = probeDouble(h, async () => ({ revoked: false, running: true }));
+    const started: string[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      getSandbox,
+      startAttempt: async (_deps, ref) => {
+        started.push(ref.attemptId);
+        return "created";
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    expect(addressed).toEqual([prior.sandboxId]);
+    expect(started).toHaveLength(0);
+    expect(rowsOf(db)).toEqual([prior.attemptId]);
+    expect(revokedAtOf(db, prior.attemptId)).toBeNull();
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
+    expect(refusal?.fields.prior_attempt_id).toBe(prior.attemptId);
+    expect(refusal?.fields.succession).toBe("running");
+  });
+
+  test("a thrown revoke keeps the PR and its row", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const prior = await seedPostDeadlinePrior(db, { deadlineMs: Date.now() - 60_000 });
+    const { addressed, getSandbox } = probeDouble(h, async () => {
+      throw new Error("the revocation write failed");
+    });
+    const started: string[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      getSandbox,
+      startAttempt: async (_deps, ref) => {
+        started.push(ref.attemptId);
+        return "created";
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    expect(addressed).toEqual([prior.sandboxId]);
+    expect(started).toHaveLength(0);
+    expect(rowsOf(db)).toEqual([prior.attemptId]);
+    expect(revokedAtOf(db, prior.attemptId)).toBeNull();
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
+    expect(refusal?.fields.succession).toBe("unavailable");
+  });
+
+  test("a delivery before the frozen deadline probes nothing", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const prior = await seedPostDeadlinePrior(db, { deadlineMs: Date.now() + 3_600_000 });
+    const { addressed, getSandbox } = probeDouble(h, async () => {
+      throw new Error("a pre-deadline delivery must not address the container");
+    });
+    const started: string[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      getSandbox,
+      startAttempt: async (_deps, ref) => {
+        started.push(ref.attemptId);
+        return "created";
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    expect(addressed).toEqual([]);
+    expect(started).toHaveLength(0);
+    expect(rowsOf(db)).toEqual([prior.attemptId]);
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    expect(h.logLines.some((line) => line.fields.event === "review_succession_refused")).toBe(false);
   });
 });
