@@ -69,6 +69,21 @@ const MODELS_OK = {
 
 type FixtureWindow = ReturnType<typeof installDom>["win"];
 
+/** Activate the config face, where the model options live. */
+async function openConfig(win: FixtureWindow, scope: ParentNode): Promise<void> {
+  const tab = [...scope.querySelectorAll('[role="tab"]')].find(
+    (node) => node.textContent === t("en", "botDetail.tab.config"),
+  );
+  if (tab === undefined) return;
+  const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const events = [pointer("pointerdown"), mouse("mousedown"), pointer("pointerup"), mouse("mouseup"), mouse("click")] as unknown as Event[];
+  await act(async () => {
+    for (const event of events) tab.dispatchEvent(event);
+  });
+  for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+}
+
 /** A click against the mounted happy-dom document (the fixture's own Event). */
 async function click(win: FixtureWindow, node: DomElement | null): Promise<void> {
   await act(async () => {
@@ -105,6 +120,7 @@ describe("F14 — BotDetailPage keeps a models failure visible and retries it", 
     try {
       await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      await openConfig(win, container as unknown as ParentNode);
 
       // 1. THE PAGE RENDERED: the bot's own facts are on screen even though the
       //    models read failed — the failure is not fatal to the page.
@@ -177,6 +193,7 @@ describe("F14 — BotDetailPage keeps a models failure visible and retries it", 
     try {
       await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      await openConfig(win, container as unknown as ParentNode);
       expect(container.textContent).toContain("Team bot");
       expect(container.textContent).toContain(t("en", "bots.modelsFailed"));
     } finally {
@@ -211,6 +228,7 @@ describe("QC F3-3 — options never gate the page", () => {
     const root = createRoot(container as unknown as Element);
     await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
     for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    await openConfig(win, container as unknown as ParentNode);
     return {
       container,
       modelsCalls: () => modelsCalls,

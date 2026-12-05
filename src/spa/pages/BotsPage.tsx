@@ -25,12 +25,12 @@ import { MetricBand, type Metric } from "@/components/MetricBand";
 import { PageHeader } from "@/components/PageHeader";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
+import { PageNotice } from "./PageNotice";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
-import { canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
+import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMultiplier, usageCeilingCell } from "./credits";
 import type { UsableBotRow, UsableBotsPayload } from "./data";
-import { PageNotice } from "./PageNotice";
 export type BotsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: UsableBotsPayload }
@@ -38,20 +38,31 @@ export type BotsReadState =
 export function BotsPage({ boot }: { boot: SpaBoot }) {
   const { locale } = boot;
   const base = apiBase();
-  const [state, setState] = useState<BotsReadState>({ kind: "loading" });
+  const [state, setState] = useState<BotsReadState>(() => {
+    const snapshot = cachedUsableBots(base);
+    return snapshot === null ? { kind: "loading" } : { kind: "ok", payload: snapshot };
+  });
+  const [notice, setNotice] = useState<string | null>(null);
   // Bot creation is role-gated: Free managers may create one to mount.
   const canCreate = canManageWorkspaceFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
-  const load = useCallback(async (): Promise<void> => {
-    setState({ kind: "loading" });
-    try {
-      setState({ kind: "ok", payload: await loadUsableBots(base) });
-    } catch (err) {
-      setState({
-        kind: "error",
-        message: err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed"),
-      });
-    }
-  }, [base, locale]);
+  const load = useCallback(
+    async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
+      const snapshot = cachedUsableBots(base);
+      if (snapshot !== null) setState({ kind: "ok", payload: snapshot });
+      else if (!background) setState({ kind: "loading" });
+      try {
+        setState({ kind: "ok", payload: await loadUsableBots(base, { force }) });
+        setNotice(null);
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
+        // A warm snapshot or background read keeps the loaded table.
+        if (background || snapshot !== null) setNotice(message);
+        else setState({ kind: "error", message });
+      }
+    },
+    [base, locale],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -61,8 +72,9 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
       base={base}
       state={state}
       canCreate={canCreate}
+      notice={notice}
       onRetry={() => void load()}
-      onCreated={() => void load()}
+      onCreated={() => void load({ background: true })}
     />
   );
 }
@@ -71,6 +83,7 @@ export function BotsView({
   base,
   state,
   canCreate,
+  notice,
   onRetry,
   onCreated,
 }: {
@@ -78,6 +91,7 @@ export function BotsView({
   base: string;
   state: BotsReadState;
   canCreate: boolean;
+  notice?: string | null;
   onRetry?: () => void;
   onCreated: () => void;
 }) {
@@ -95,6 +109,7 @@ export function BotsView({
         }
         metrics={<MetricBand metrics={metrics} />}
       />
+      {notice ? <PageNotice kind="error" message={notice} /> : null}
       {state.kind === "loading" ? <PageSkeleton locale={locale} kind="table" /> : null}
       {state.kind === "error" ? (
         <ErrorState locale={locale} message={state.message} onRetry={onRetry} />

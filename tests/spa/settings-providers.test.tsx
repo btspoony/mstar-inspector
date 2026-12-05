@@ -13,6 +13,10 @@ import type {
   SettingsManagePayload, ProviderManagementPayload,
 } from "../../src/spa/pages/data";
 import { installDom } from "./dom";
+import {
+  PROVIDER_LIST_CAP,
+  ProviderComboboxPanel,
+} from "../../src/spa/components/provider-combobox";
 
 const catalogEntry = (id: string, tier: "builtin" | "template", extra: Partial<CatalogProvider> = {}): CatalogProvider => ({
   id,
@@ -691,5 +695,59 @@ describe("the section reads the catalog from the workspace it was handed", () =>
       await act(async () => root.unmount());
       cleanup();
     }
+  });
+});
+
+describe("provider combobox render bound", () => {
+  const many: CatalogProvider[] = [
+    ...Array.from({ length: 55 }, (_, index) =>
+      catalogEntry(`catalog-${index}`, "template", { eligibility: "template" }),
+    ),
+    ...Array.from({ length: 5 }, (_, index) =>
+      catalogEntry(`common-${index}`, "builtin", { display_group: "common" }),
+    ),
+  ];
+
+  test("a catalog larger than the cap mounts only the capped rows and names the total", () => {
+    const html = renderToStaticMarkup(
+      createElement(ProviderComboboxPanel, {
+        locale: "en",
+        providers: many,
+        query: "",
+        value: undefined,
+        imageId: "omp",
+        listboxId: "lb",
+        onSelect: () => {},
+      }),
+    );
+    expect((html.match(/role="option"/g) ?? []).length).toBe(PROVIDER_LIST_CAP);
+    // Common rows stay first, so every one of them survives the cap.
+    for (const index of [0, 4]) {
+      expect(html).toContain(`common-${index} label`);
+    }
+    expect(html).toContain(
+      t("en", "settings.catalogTruncated", { count: many.length, cap: PROVIDER_LIST_CAP }),
+    );
+  });
+
+  test("a query that narrows below the cap renders every match without the truncation copy", () => {
+    const html = renderToStaticMarkup(
+      createElement(ProviderComboboxPanel, {
+        locale: "en",
+        providers: many,
+        query: "catalog-1",
+        value: undefined,
+        imageId: "omp",
+        listboxId: "lb",
+        onSelect: () => {},
+      }),
+    );
+    const options = (html.match(/role="option"/g) ?? []).length;
+    expect(options).toBe(11);
+    expect(options).toBeLessThan(PROVIDER_LIST_CAP);
+    expect(html).not.toContain(t("en", "settings.catalogTruncated", {
+      count: many.length,
+      cap: PROVIDER_LIST_CAP,
+    }));
   });
 });

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDictionaryKey, t } from "../../src/i18n";
-import { settingsErrorMessage, settingsOpOutcome, verifyRefusalMessage } from "../../src/spa/pages/SettingsPage";
+import { settingsErrorMessage, settingsOpOutcome, verifyRefusalMessage } from "../../src/spa/pages/settings-helpers";
 
 const settingsPage = readFileSync(join(import.meta.dir, "../../src/spa/pages/SettingsPage.tsx"), "utf8");
 

@@ -9,6 +9,7 @@ export function TableSearch({
   shown,
   total,
   placeholderKey,
+  pending = false,
 }: {
   locale: Locale;
   value: string;
@@ -16,10 +17,12 @@ export function TableSearch({
   shown: number;
   total: number;
   placeholderKey: DictionaryKey;
+  /** The rows behind the counter still belong to the previous keystroke. */
+  pending?: boolean;
 }) {
   const placeholder = t(locale, placeholderKey);
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex items-center gap-3" aria-busy={pending}>
       <Input
         type="search"
         className="max-w-xs"

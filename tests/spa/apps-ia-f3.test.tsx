@@ -177,7 +177,6 @@ describe("item 12 — the synced identity is stated once on the creator face", (
           locale: "en",
           appId: "1",
           payload: managePayload as unknown as SettingsPayload,
-          groups: [],
           notice: null,
           search: { tab: "settings" as const, window: "30" as const, repo: "", pr: "" },
           onReload: async () => true,

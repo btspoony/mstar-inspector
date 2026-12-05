@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import type { Window } from "happy-dom";
 import { createRoot } from "react-dom/client";
 import { SupportNotice } from "../../src/spa/components/SupportNotice";
+import type { SpaBoot } from "../../src/spa/boot";
 import { installDom } from "./dom";
 
 const GRANT = {
@@ -19,12 +20,12 @@ const grantsBody = () =>
     headers: { "Content-Type": "application/json" },
   });
 
-async function mountNotice(win: Window) {
+async function mountNotice(win: Window, bootOverrides: Partial<SpaBoot> = {}) {
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const host = container as unknown as Element;
   const root = createRoot(host);
-  const boot = { locale: "en" as const, login: "member", name: null };
+  const boot: SpaBoot = { locale: "en", login: "member", name: null, ...bootOverrides };
   return {
     container,
     render: (pathname: string) =>
@@ -106,6 +107,57 @@ describe("SupportNotice", () => {
 
       await notice.render("/dashboard/gamma/members");
       expect(calls.length).toBe(1);
+      expect(notice.container.textContent).toContain("octocat");
+      await notice.unmount();
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("boot supportGrants render without a network read", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return grantsBody();
+    }) as unknown as typeof fetch;
+    const { win, cleanup } = installDom("http://localhost/dashboard");
+    try {
+      const notice = await mountNotice(win, {
+        workspaceRef: "bootgrants",
+        supportGrants: [GRANT],
+      });
+      await notice.render("/dashboard/bootgrants/apps");
+
+      expect(calls).toEqual([]);
+      expect(notice.container.textContent).toContain("Support access is active");
+      expect(notice.container.textContent).toContain("octocat");
+      expect(notice.container.textContent).toContain("incident 42");
+      await notice.unmount();
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a switcher pushState to another workspace reads that workspace's grants", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return grantsBody();
+    }) as unknown as typeof fetch;
+    const { win, cleanup } = installDom("http://localhost/dashboard");
+    try {
+      const notice = await mountNotice(win, {
+        workspaceRef: "alpha",
+        supportGrants: [
+          { operator_login: "alpha-ops", reason: "alpha window", expires_at: "2026-11-01 00:00:00" },
+        ],
+      });
+      await notice.render("/dashboard/stale-boot/apps");
+
+      expect(calls).toEqual(["/dashboard/stale-boot/api/support/grants"]);
+      expect(notice.container.textContent).not.toContain("alpha-ops");
       expect(notice.container.textContent).toContain("octocat");
       await notice.unmount();
     } finally {

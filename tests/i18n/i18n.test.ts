@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { en, type Dictionary } from "../../src/i18n/en";
+import { en, type Dictionary, type WorkspaceDictionary } from "../../src/i18n/en";
 import { zhCN } from "../../src/i18n/zh-CN";
 import { LOCALE_COOKIE, LOCALES, resolveLocale, serializeLocaleCookie, type Locale } from "../../src/i18n/resolve";
 import { dictionaries, isDictionaryKey, t, type DictionaryKey } from "../../src/i18n/t";
@@ -20,8 +20,8 @@ function requestWith(headers: Record<string, string>): Request {
 }
 
 describe("dictionary parity", () => {
-  test("zh-CN satisfies the Dictionary type at compile time (missing key = error)", () => {
-    const zh: Dictionary = zhCN;
+  test("zh-CN satisfies the WorkspaceDictionary type at compile time (missing key = error)", () => {
+    const zh: WorkspaceDictionary = zhCN;
     expect(zh).toBeDefined();
   });
 

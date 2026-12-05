@@ -11,9 +11,32 @@ import {
   SidebarMenuItem,
 } from "@design-system";
 import type { SidebarModel } from "../shell";
+import { prefetchApiJson } from "../query-cache";
 import { spaClick } from "../spa-click";
 
 const NAV_ICONS = { repos: FolderGit2, apps: LayoutGrid, bots: Bot, members: Users, settings: Settings } as const;
+
+/** The reads each nav destination opens with; hover warms only reads that resolve through the cache. */
+const NAV_DATA: Record<string, readonly string[]> = {
+  repos: ["/api/targets"],
+  apps: ["/api/apps", "/api/review-bots"],
+  bots: ["/api/review-bots"],
+};
+
+const PAGE_CHUNKS: Record<string, () => Promise<unknown>> = {
+  repos: () => import("../pages/TargetsPage"),
+  apps: () => import("../pages/AppsPage"),
+  bots: () => import("../pages/BotsPage"),
+  members: () => import("../pages/MembersPage"),
+  settings: () => import("../pages/WorkspaceSettingsPage"),
+};
+
+function prefetchDestination(href: string): void {
+  const segment = href.split("/").filter(Boolean).pop() ?? "";
+  const base = href.slice(0, href.lastIndexOf("/"));
+  for (const path of NAV_DATA[segment] ?? []) prefetchApiJson(`${base}${path}`);
+  void PAGE_CHUNKS[segment]?.().catch(() => {});
+}
 
 /**
  * Brand mark: the sidebar wordmark mark is the single source —
@@ -41,6 +64,8 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
           className="flex items-center gap-2 rounded-sm px-2 py-1 text-sidebar-foreground no-underline outline-none transition-[color,background-color] duration-(--duration-base) ease-(--ease-in-out) hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring"
           href={model.brandHref}
           onClick={(event) => spaClick(model.brandHref, event)}
+          onMouseEnter={() => prefetchDestination(model.brandHref)}
+          onFocus={() => prefetchDestination(model.brandHref)}
         >
           <Logo />
           <span className="truncate text-sm font-semibold tracking-tight">{model.brand}</span>
@@ -59,6 +84,8 @@ export function AppSidebar({ model }: { model: SidebarModel }) {
                         href={item.href}
                         aria-current={item.current ? "page" : undefined}
                         onClick={(event) => spaClick(item.href, event)}
+                        onMouseEnter={() => prefetchDestination(item.href)}
+                        onFocus={() => prefetchDestination(item.href)}
                       >
                         {Icon ? <Icon /> : null}
                         <span>{item.label}</span>

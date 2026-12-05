@@ -172,14 +172,26 @@
       "persist": true
     }
   },
-  // Vite SPA assets. run_worker_first keeps the Worker as the
-  // routing face (SPA_PAGES GET+HTML → index.html; /app-assets/ files;
-  // everything else → legacy Hono). Do NOT set not_found_handling to
-  // single-page-application — that would swallow legacy 404s.
+  // Vite SPA assets. run_worker_first is ROUTE-SCOPED: the Worker is the
+  // routing face only for the SPA and legacy entry points (SPA GET+HTML →
+  // index.html; /_internal_admin, /webhook, /healthz, /setup; the two document
+  // spellings). A hashed /app-assets/* request misses these patterns, is served
+  // straight from the edge (immutable, dist/spa/_headers) without waking the
+  // Worker, and only an asset miss falls back to the Worker for legacy Hono.
+  // Do NOT set not_found_handling to single-page-application — that would
+  // swallow legacy 404s.
   "assets": {
     "directory": "dist/spa",
     "binding": "ASSETS",
-    "run_worker_first": true
+    "run_worker_first": [
+      "/dashboard*",
+      "/_internal_admin*",
+      "/webhook/*",
+      "/healthz",
+      "/setup/*",
+      "/index.html",
+      "/admin.html"
+    ]
   },
   // The deployment-shape switch (2026-10): the value for local dev
   // (`wrangler dev`) and a manual staging deploy. Both deploy workflows
@@ -309,7 +321,17 @@
       "assets": {
         "directory": "dist/spa",
         "binding": "ASSETS",
-        "run_worker_first": true
+        // Same route-scoped face as the top level (see the rationale there);
+        // a named environment inherits no `assets` key.
+        "run_worker_first": [
+          "/dashboard*",
+          "/_internal_admin*",
+          "/webhook/*",
+          "/healthz",
+          "/setup/*",
+          "/index.html",
+          "/admin.html"
+        ]
       },
       // Workers Routes, not a Custom Domain: the marketing Worker owns
       // `inspector.mstar.page/*` (the landing page), and a Custom Domain would

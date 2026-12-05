@@ -70,7 +70,7 @@ import {
   type CommentClaimValues,
 } from "../dashboard/runtime-config-store";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
-import { resolveLocale, t } from "../i18n";
+import { resolveLocale, t } from "../i18n/server";
 import { injectSpaBoot } from "../spa/boot";
 import { localizeDocument } from "../worker/document-locale";
 import { ADMIN_PAGES } from "../spa/admin/pages";

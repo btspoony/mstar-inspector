@@ -77,6 +77,27 @@ function mount(win: Window) {
   return { container, root };
 }
 
+/** Activate the workspace settings configuration face (mounted on first visit). */
+async function openConfiguration(win: Window, scope: ParentNode): Promise<void> {
+  const tab = [...scope.querySelectorAll('[role="tab"]')].find(
+    (node) => node.textContent === t("en", "workspace.tabConfiguration"),
+  );
+  if (tab === undefined) return;
+  const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const events = [
+    pointer("pointerdown"),
+    mouse("mousedown"),
+    pointer("pointerup"),
+    mouse("mouseup"),
+    mouse("click"),
+  ] as unknown as Event[];
+  await act(async () => {
+    for (const event of events) tab.dispatchEvent(event);
+  });
+  await act(async () => {});
+}
+
 describe("useSaveSignal", () => {
   test("success reverts to idle after ~2s; error sticks until the next submit", async () => {
     jest.useFakeTimers();
@@ -341,6 +362,7 @@ describe("workspace name card end to end", () => {
     try {
       const { container, root } = mount(win);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, container as unknown as ParentNode);
 
       const { button } = await submitName(win, container as unknown as Element, "Acme Labs");
       expect(button.getAttribute("data-status")).toBe("success");
@@ -381,6 +403,7 @@ describe("workspace name card end to end", () => {
     try {
       const { container, root } = mount(win);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, container as unknown as ParentNode);
 
       const { button } = await submitName(win, container as unknown as Element, "Taken Name");
       expect(button.getAttribute("data-status")).toBe("error");
@@ -437,6 +460,7 @@ describe("stale error replacement", () => {
     try {
       const { container, root } = mount(win);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, container as unknown as ParentNode);
 
       const floor = win.document.querySelector(
         "#workspace-check-min-score",
@@ -616,6 +640,7 @@ describe("in-flight save announcement", () => {
     try {
       const { container, root } = mount(win);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, container as unknown as ParentNode);
       const savingCopy = t("en", "common.saving");
 
       await submitName(win, container as unknown as Element, "Acme Labs");
@@ -677,6 +702,7 @@ describe("in-flight save announcement", () => {
     try {
       const { container, root } = mount(win);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, container as unknown as ParentNode);
       const savingCopy = t("en", "common.saving");
       const form = (
         container.querySelector("#workspace-concurrency") as unknown as HTMLInputElement

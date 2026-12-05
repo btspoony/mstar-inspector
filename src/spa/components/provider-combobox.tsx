@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { CheckIcon } from "lucide-react";
 import { t, type Locale } from "../../i18n";
 import type { CatalogProvider } from "../pages/data";
@@ -39,9 +39,79 @@ export function groupCatalogProviders(providers: readonly CatalogProvider[]): {
   return { common, catalog: rest };
 }
 
+/**
+ * Maximum provider rows mounted inside the open listbox. The catalog can hold
+ * hundreds of entries; common rows come first, then the rest in payload order,
+ * and the tail asks the operator to keep typing instead of mounting every row.
+ */
+export const PROVIDER_LIST_CAP = 50;
+
+/** Cap the ordered groups (common first) at {@link PROVIDER_LIST_CAP}. */
+export function cappedCatalogGroups(groups: {
+  common: CatalogProvider[];
+  catalog: CatalogProvider[];
+}): { common: CatalogProvider[]; catalog: CatalogProvider[]; total: number; truncated: boolean } {
+  const all = [...groups.common, ...groups.catalog];
+  if (all.length <= PROVIDER_LIST_CAP) {
+    return { common: groups.common, catalog: groups.catalog, total: all.length, truncated: false };
+  }
+  const capped = all.slice(0, PROVIDER_LIST_CAP);
+  return {
+    common: capped.filter((provider) => provider.display_group === "common"),
+    catalog: capped.filter((provider) => provider.display_group !== "common"),
+    total: all.length,
+    truncated: true,
+  };
+}
+
 function optionId(listboxId: string, providerId: string): string {
   return `${listboxId}-option-${providerId}`;
 }
+
+const ProviderOptionRow = memo(function ProviderOptionRow({
+  locale,
+  provider,
+  selected,
+  active,
+  imageId,
+  rowId,
+  onHover,
+  onSelect,
+}: {
+  locale: Locale;
+  provider: CatalogProvider;
+  selected: boolean;
+  active: boolean;
+  imageId: string;
+  rowId: string;
+  onHover: (providerId: string) => void;
+  onSelect: (providerId: string) => void;
+}) {
+  const unavailable = provider.eligibility === "unavailable";
+  return (
+    <div
+      id={rowId}
+      role="option"
+      aria-selected={selected}
+      data-active={active ? "true" : undefined}
+      className={cn(
+        "flex w-full cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-2 pl-2 text-sm select-none hover:bg-accent",
+        active && "bg-accent",
+        unavailable && "opacity-50",
+      )}
+      onMouseEnter={() => onHover(provider.id)}
+      onClick={() => onSelect(provider.id)}
+    >
+      <span className="min-w-0 flex-1 truncate">
+        {provider.label}
+        {unavailable
+          ? ` — ${t(locale, "settings.eligibilityUnavailableShort", { image: imageId })}`
+          : ""}
+      </span>
+      {selected ? <CheckIcon className="size-4 shrink-0" aria-hidden="true" /> : null}
+    </div>
+  );
+});
 
 /**
  * The open listbox face — pure (no state, no effects), exported so the tests
@@ -59,6 +129,7 @@ export function ProviderComboboxPanel({
   onSelect,
   activeId,
   onHoverOption,
+  matches: providedMatches,
 }: {
   locale: Locale;
   providers: readonly CatalogProvider[];
@@ -69,16 +140,24 @@ export function ProviderComboboxPanel({
   onSelect: (id: string) => void;
   activeId?: string;
   onHoverOption?: (providerId: string) => void;
+  /** The shell's already-filtered rows, so one query filters once. */
+  matches?: readonly CatalogProvider[];
 }) {
-  const matches = filterCatalogProviders(providers, query);
-  const groups = groupCatalogProviders(matches);
+  const matches = useMemo(
+    () => providedMatches ?? filterCatalogProviders(providers, query),
+    [providedMatches, providers, query],
+  );
+  const groups = useMemo(() => cappedCatalogGroups(groupCatalogProviders(matches)), [matches]);
   const headed = [
     { key: "common" as const, label: t(locale, "settings.catalogBuiltin"), rows: groups.common },
     { key: "catalog" as const, label: t(locale, "settings.catalogTemplate"), rows: groups.catalog },
   ];
-  const total = groups.common.length + groups.catalog.length;
+  const hoverOption = useCallback(
+    (providerId: string) => onHoverOption?.(providerId),
+    [onHoverOption],
+  );
 
-  if (total === 0) {
+  if (groups.total === 0) {
     return (
       <p id={listboxId} className="px-2 py-1.5 text-sm text-muted-foreground">
         {t(locale, "settings.noProviderMatch", { query: query.trim() })}
@@ -86,45 +165,44 @@ export function ProviderComboboxPanel({
     );
   }
   return (
-    <div role="listbox" id={listboxId}>
-      {headed.map(({ key, label, rows }) =>
-        rows.length === 0 ? null : (
-          <div key={key} role="group" aria-label={label}>
-            <div className="px-2 py-1.5 text-xs tracking-(--typo-label-12-tracking) text-muted-foreground">{label}</div>
-            {rows.map((provider) => {
-              const unavailable = provider.eligibility === "unavailable";
-              const rowId = optionId(listboxId, provider.id);
-              return (
-                <div
-                  key={provider.id}
-                  id={rowId}
-                  role="option"
-                  aria-selected={provider.id === value}
-                  data-active={activeId === rowId ? "true" : undefined}
-                  className={cn(
-                    "flex w-full cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-2 pl-2 text-sm select-none hover:bg-accent",
-                    activeId === rowId && "bg-accent",
-                    unavailable && "opacity-50",
-                  )}
-                  onMouseMove={() => onHoverOption?.(provider.id)}
-                  onClick={() => onSelect(provider.id)}
-                >
-                  <span className="min-w-0 flex-1 truncate">
-                    {provider.label}
-                    {unavailable
-                      ? ` — ${t(locale, "settings.eligibilityUnavailableShort", { image: imageId })}`
-                      : ""}
-                  </span>
-                  {provider.id === value ? (
-                    <CheckIcon className="size-4 shrink-0" aria-hidden="true" />
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        ),
-      )}
-    </div>
+    <>
+      {groups.truncated ? (
+        <p
+          data-slot="provider-list-truncated"
+          className="px-2 py-1.5 text-xs text-muted-foreground"
+        >
+          {t(locale, "settings.catalogTruncated", {
+            count: groups.total,
+            cap: PROVIDER_LIST_CAP,
+          })}
+        </p>
+      ) : null}
+      <div role="listbox" id={listboxId}>
+        {headed.map(({ key, label, rows }) =>
+          rows.length === 0 ? null : (
+            <div key={key} role="group" aria-label={label}>
+              <div className="px-2 py-1.5 text-xs tracking-(--typo-label-12-tracking) text-muted-foreground">{label}</div>
+              {rows.map((provider) => {
+                const rowId = optionId(listboxId, provider.id);
+                return (
+                  <ProviderOptionRow
+                    key={provider.id}
+                    locale={locale}
+                    provider={provider}
+                    selected={provider.id === value}
+                    active={activeId === rowId}
+                    imageId={imageId}
+                    rowId={rowId}
+                    onHover={hoverOption}
+                    onSelect={onSelect}
+                  />
+                );
+              })}
+            </div>
+          ),
+        )}
+      </div>
+    </>
   );
 }
 
@@ -161,9 +239,27 @@ export function ProviderCombobox({
   const rootRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
 
-  const groups = groupCatalogProviders(filterCatalogProviders(providers, query));
-  const visible = [...groups.common, ...groups.catalog];
+  const matches = useMemo(() => filterCatalogProviders(providers, query), [providers, query]);
+  const groups = useMemo(() => cappedCatalogGroups(groupCatalogProviders(matches)), [matches]);
+  const visible = useMemo(() => [...groups.common, ...groups.catalog], [groups]);
   const active = visible[activeIndex];
+
+  const select = useCallback(
+    (id: string) => {
+      onValueChange(id);
+      setQuery("");
+      setActiveIndex(0);
+      setOpen(false);
+    },
+    [onValueChange],
+  );
+  const hoverOption = useCallback(
+    (id: string) => {
+      const index = visible.findIndex((provider) => provider.id === id);
+      if (index >= 0) setActiveIndex(index);
+    },
+    [visible],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -178,13 +274,6 @@ export function ProviderCombobox({
     if (!open || !active) return;
     document.getElementById(optionId(listboxId, active.id))?.scrollIntoView({ block: "nearest" });
   }, [open, active, listboxId]);
-
-  function select(id: string) {
-    onValueChange(id);
-    setQuery("");
-    setActiveIndex(0);
-    setOpen(false);
-  }
 
   return (
     <div ref={rootRef} className="flex flex-col gap-1">
@@ -234,16 +323,14 @@ export function ProviderCombobox({
             <ProviderComboboxPanel
               locale={locale}
               providers={providers}
+              matches={matches}
               query={query}
               value={value}
               imageId={imageId}
               listboxId={listboxId}
               onSelect={select}
               activeId={active ? optionId(listboxId, active.id) : undefined}
-              onHoverOption={(id) => {
-                const index = visible.findIndex((provider) => provider.id === id);
-                if (index >= 0) setActiveIndex(index);
-              }}
+              onHoverOption={hoverOption}
             />
           </div>
         </div>

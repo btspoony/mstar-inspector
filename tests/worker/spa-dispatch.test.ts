@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { Fetcher } from "@cloudflare/workers-types";
+import { stripJsonComments } from "../../scripts/check-image-inputs";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import {
@@ -220,12 +222,33 @@ describe("SPA dispatch", () => {
     expect(calls).toEqual([]);
   });
 
-  test("GET /app-assets/* is served from ASSETS", async () => {
+  test("GET /app-assets/* is served from ASSETS as immutable", async () => {
     const { env, calls } = makeEnv();
     const res = await worker.fetch(new Request("https://worker.local/app-assets/app.js"), env);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("js");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     expect(calls).toEqual([{ method: "GET", pathname: "/app-assets/app.js" }]);
+  });
+
+  test("wrangler runs the Worker first only on the SPA and legacy faces", () => {
+    const config = JSON.parse(
+      stripJsonComments(
+        readFileSync(new URL("../../wrangler.jsonc", import.meta.url), "utf8"),
+      ),
+    ) as { assets: Record<string, unknown>; env: { production: { assets: Record<string, unknown> } } };
+    for (const assets of [config.assets, config.env.production.assets]) {
+      expect(assets.run_worker_first).toEqual([
+        "/dashboard*",
+        "/_internal_admin*",
+        "/webhook/*",
+        "/healthz",
+        "/setup/*",
+        "/index.html",
+        "/admin.html",
+      ]);
+      expect(assets.not_found_handling).toBeUndefined();
+    }
   });
 
   test("GET /index.html injects window.__BOOT__", async () => {

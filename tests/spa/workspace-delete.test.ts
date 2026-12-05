@@ -315,9 +315,20 @@ describe("delete write and refusal mapping", () => {
 });
 
 describe("workspace settings configuration tab", () => {
-  const renderSettings = (role: "owner" | "admin" | "member"): string =>
-    withLocation("/dashboard/ws_acme/settings", () =>
-      renderToStaticMarkup(
+  /** Mount the settings page and activate its configuration face. */
+  async function renderSettings(role: "owner" | "admin" | "member") {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () =>
+      root.render(
         createElement(WorkspaceSettingsPage, {
           boot: {
             locale: "en",
@@ -331,20 +342,60 @@ describe("workspace settings configuration tab", () => {
         }),
       ),
     );
+    const tab = [...win.document.querySelectorAll('[role="tab"]')].find(
+      (node) => node.textContent === t("en", "workspace.tabConfiguration"),
+    );
+    const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+    const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => {
+      if (tab === undefined) return;
+      const dispatch = tab.dispatchEvent.bind(tab) as unknown as (event: unknown) => unknown;
+      for (const event of [
+        pointer("pointerdown"),
+        mouse("mousedown"),
+        pointer("pointerup"),
+        mouse("mouseup"),
+        mouse("click"),
+      ]) {
+        dispatch(event);
+      }
+    });
+    await act(async () => {});
+    return {
+      text: container.textContent ?? "",
+      async close() {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      },
+    };
+  }
 
-  test("the owner gets the delete card; an admin gets the owner-only line and no control", () => {
-    const owner = renderSettings("owner");
-    expect(owner).toContain(t("en", "workspace.deleteHeading"));
-    expect(owner).toContain(t("en", "workspace.deleteButton"));
-    expect(owner).not.toContain(t("en", "workspace.deleteOwnerOnly"));
+  test("the owner gets the delete card; an admin gets the owner-only line and no control", async () => {
+    const owner = await renderSettings("owner");
+    try {
+      expect(owner.text).toContain(t("en", "workspace.deleteHeading"));
+      expect(owner.text).toContain(t("en", "workspace.deleteButton"));
+      expect(owner.text).not.toContain(t("en", "workspace.deleteOwnerOnly"));
+    } finally {
+      await owner.close();
+    }
 
-    const admin = renderSettings("admin");
-    expect(admin).not.toContain(t("en", "workspace.deleteButton"));
-    expect(admin).toContain(t("en", "workspace.deleteOwnerOnly"));
+    const admin = await renderSettings("admin");
+    try {
+      expect(admin.text).not.toContain(t("en", "workspace.deleteButton"));
+      expect(admin.text).toContain(t("en", "workspace.deleteOwnerOnly"));
+    } finally {
+      await admin.close();
+    }
 
-    const member = renderSettings("member");
-    expect(member).not.toContain(t("en", "workspace.deleteButton"));
-    expect(member).not.toContain(t("en", "workspace.deleteOwnerOnly"));
-    expect(member).toContain(t("en", "workspace.settingsOwnerOnly"));
+    const member = await renderSettings("member");
+    try {
+      expect(member.text).not.toContain(t("en", "workspace.deleteButton"));
+      expect(member.text).not.toContain(t("en", "workspace.deleteOwnerOnly"));
+      expect(member.text).toContain(t("en", "workspace.settingsOwnerOnly"));
+    } finally {
+      await member.close();
+    }
   });
 });

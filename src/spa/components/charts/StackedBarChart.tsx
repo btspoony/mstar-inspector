@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
+import { CHART_FRAME_HEIGHT } from "./chartMetrics";
 import { chartClasses, type ChartSlot } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
 import { useContainerWidth } from "./useContainerWidth";
@@ -24,7 +26,7 @@ export interface StackedBucket {
 }
 
 const LEGEND_H = 24;
-const CHART_H = 190 - LEGEND_H;
+const CHART_H = CHART_FRAME_HEIGHT - LEGEND_H;
 const PAD_TOP = 4;
 const PAD_R = 8;
 const AXIS_H = 20;
@@ -55,7 +57,7 @@ export function stackedXAxisInterval(
   return step - 1;
 }
 
-export function StackedBarChart({
+export const StackedBarChart = memo(function StackedBarChart({
   buckets,
   series,
   ariaLabel,
@@ -141,4 +143,4 @@ export function StackedBarChart({
       </RBarChart>
     </div>
   );
-}
+});
