@@ -2684,6 +2684,57 @@ describe("Support access screen", () => {
     await surface.close();
   });
 
+  test("a failed picker page refresh reports it and Retry loads the requested page", async () => {
+    const many = Array.from({ length: 120 }, (_, index) => ({
+      ...WORKSPACES[0]!,
+      id: `ws-${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    let failing = false;
+    const surface = await supportScreen((request) => {
+      if (request.url.endsWith("/support-grants")) return json({ grants: [] });
+      if (failing) return failed();
+      const url = new URL(request.url, "http://localhost");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const limit = Number(url.searchParams.get("limit") ?? "50");
+      return json({
+        workspaces: many.slice((page - 1) * limit, page * limit),
+        pagination: { page, limit, total: many.length, totalPages: Math.ceil(many.length / limit) },
+      });
+    });
+
+    expect(surface.text()).toContain("Page 1 / 3");
+    failing = true;
+    const next = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Next",
+    );
+    await surface.click(next ?? null);
+
+    expect(surface.sent.some((request) => request.url.includes("page=2"))).toBe(true);
+    expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Could not load the workspace list.",
+    );
+    // The stale page stays labelled as page 1, not as the requested page 2.
+    expect(surface.text()).toContain("Page 1 / 3");
+    expect(next?.disabled).toBe(true);
+
+    failing = false;
+    const retry = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Retry",
+    );
+    await surface.click(retry ?? null);
+
+    expect(surface.container.querySelector('[role="alert"]')).toBeNull();
+    expect(surface.text()).toContain("Page 2 / 3");
+    const nextAfterRetry = [...surface.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Next",
+    );
+    expect(nextAfterRetry?.disabled).toBe(false);
+    await surface.close();
+  });
+
   test("a zh_CN render shows the page's dictionary copy", async () => {
     const surface = await supportScreen(respondWith(() => []), "zh_CN");
     expect(surface.text()).toContain("支持访问");

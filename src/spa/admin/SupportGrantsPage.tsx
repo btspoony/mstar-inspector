@@ -15,7 +15,6 @@ import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { PageHeader } from "../components/PageHeader";
 import { SectionCard, SectionCardTitle } from "../components/SectionCard";
 import { EmptyState } from "../components/state/EmptyState";
-import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice } from "../pages/PageNotice";
 import {
   AdminWriteError,
@@ -59,43 +58,48 @@ function WorkspacePicker({
   const query = deferredSearch.trim();
   const read = useCallback(() => readWorkspaces({ page, q: query }), [page, query]);
   const { state, reload } = useLoaded(read);
-  const loaded = state.status === "ready" ? state.data : null;
   return (
-    <div className="flex flex-col gap-2">
-      <TableSearch
-        locale={locale}
-        value={search}
-        onChange={(next) => {
-          setSearch(next);
-          setPage(1);
-        }}
-        shown={loaded?.workspaces.length ?? 0}
-        total={loaded?.pagination.total ?? 0}
-        placeholderKey="admin.search.placeholder"
-        pending={deferredSearch !== search || (loaded !== null && loaded.pagination.page !== page)}
-      />
-      <Select value={value} onValueChange={onChange} disabled={loaded === null}>
-        <SelectTrigger id="grant-workspace" aria-label={t(locale, "admin.supportGrants.workspaceLabel")}>
-          <SelectValue placeholder={t(locale, "admin.supportGrants.workspacePlaceholder")} />
-        </SelectTrigger>
-        <SelectContent>
-          {loaded?.workspaces.map((row) => (
-            <SelectItem key={row.id} value={row.id}>
-              {row.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {loaded === null ? null : (
-        <Pagination
-          locale={locale}
-          pagination={loaded.pagination}
-          pending={loaded.pagination.page !== page}
-          onPage={setPage}
-        />
+    <Screen
+      state={state}
+      failed={t(locale, "admin.workspaces.loadFailed")}
+      onRetry={reload}
+      locale={locale}
+    >
+      {(loaded) => (
+        <div className="flex flex-col gap-2">
+          <TableSearch
+            locale={locale}
+            value={search}
+            onChange={(next) => {
+              setSearch(next);
+              setPage(1);
+            }}
+            shown={loaded.workspaces.length}
+            total={loaded.pagination.total}
+            placeholderKey="admin.search.placeholder"
+            pending={deferredSearch !== search || loaded.pagination.page !== page}
+          />
+          <Select value={value} onValueChange={onChange}>
+            <SelectTrigger id="grant-workspace" aria-label={t(locale, "admin.supportGrants.workspaceLabel")}>
+              <SelectValue placeholder={t(locale, "admin.supportGrants.workspacePlaceholder")} />
+            </SelectTrigger>
+            <SelectContent>
+              {loaded.workspaces.map((row) => (
+                <SelectItem key={row.id} value={row.id}>
+                  {row.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Pagination
+            locale={locale}
+            pagination={loaded.pagination}
+            pending={loaded.pagination.page !== page}
+            onPage={setPage}
+          />
+        </div>
       )}
-      {state.status === "error" ? <ErrorState locale={locale} onRetry={reload} /> : null}
-    </div>
+    </Screen>
   );
 }
 
