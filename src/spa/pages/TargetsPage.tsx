@@ -1421,8 +1421,12 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
     data === null ? "loading" : "ok",
   );
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  const latestData = useRef<TargetDetailData | null>(null);
-  latestData.current = data;
+  const requestKey = `${base}\u0000${all ? "all" : targetId}`;
+  // Warm data belongs to the address that produced it; a target switch must not
+  // present A's payload as B's.
+  const loaded = useRef<{ key: string; data: TargetDetailData } | null>(
+    data === null ? null : { key: requestKey, data },
+  );
   const [tab, setTab] = useState<TargetDetailTab>(() =>
     parseTargetDetailTab(window.location.search),
   );
@@ -1439,13 +1443,15 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       const stamp = ++requestRef.current;
       const snapshot = cachedTargetDetail(base, targetId, all);
       if (snapshot !== null) {
+        loaded.current = { key: requestKey, data: snapshot };
         setData(snapshot);
         setState("ok");
       } else if (!background) {
+        setNotice(null);
         setState("loading");
       }
       try {
-        const loaded: TargetDetailData | null = all
+        const next: TargetDetailData | null = all
           ? await loadWorkspaceDefaults(base, { force }).then((payload) =>
               payload === null ? null : { kind: "all" as const, payload },
             )
@@ -1453,19 +1459,20 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
               payload === null ? null : { kind: "target" as const, payload },
             );
         if (stamp !== requestRef.current) return false;
-        if (loaded === null) {
-          if (background || snapshot !== null || latestData.current !== null) {
+        if (next === null) {
+          if (background || snapshot !== null || loaded.current?.key === requestKey) {
             setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
           } else setState("error");
           return false;
         }
-        setData(loaded);
+        loaded.current = { key: requestKey, data: next };
+        setData(next);
         setState("ok");
         setNotice(null);
         return true;
       } catch (error) {
         if (stamp !== requestRef.current) return false;
-        const warm = snapshot !== null || latestData.current !== null;
+        const warm = snapshot !== null || loaded.current?.key === requestKey;
         if (!background && !all && error instanceof ApiError && error.status === 404 && !warm) {
           setState("missing");
         } else if (background || warm) {
@@ -1476,7 +1483,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
         return false;
       }
     },
-    [base, targetId, all, locale],
+    [base, targetId, all, locale, requestKey],
   );
   useEffect(() => {
     void load();
@@ -1510,26 +1517,30 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       </TargetDetailShell>
     );
   }
-  if (state === "loading" || data === null) {
+  const warmData = loaded.current?.key === requestKey ? data : null;
+  if (state === "loading" || warmData === null) {
     return (
       <TargetDetailShell locale={locale}>
+        {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
         <PageSkeleton locale={locale} kind="forms" />
       </TargetDetailShell>
     );
   }
   let title: string;
   let description: string | undefined;
-  if (data.kind === "all") {
+  if (warmData.kind === "all") {
     title = t(locale, "targets.allRepositories");
-    description = repositoryCountLabel(locale, data.payload.target_count);
+    description = repositoryCountLabel(locale, warmData.payload.target_count);
   } else {
-    const { target } = data.payload;
+    const { target } = warmData.payload;
     const name = targetRepositoryName(target);
     title = name === "" ? t(locale, "targets.status.uninstalled") : name;
     description = target.app_name ?? undefined;
   }
   const scope: ReadScope =
-    data.kind === "all" ? { kind: "workspace" } : { kind: "target", targetId: data.payload.target.target_id };
+    warmData.kind === "all"
+      ? { kind: "workspace" }
+      : { kind: "target", targetId: warmData.payload.target.target_id };
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -1548,16 +1559,16 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
         </TabsList>
         <TabsContent value="settings" forceMount>
-          {data.kind === "all" ? (
+          {warmData.kind === "all" ? (
             <WorkspaceDefaultsTab
               locale={locale}
-              payload={data.payload}
+              payload={warmData.payload}
               canManage={canManageHere(boot)}
               onReload={load}
               onNotice={setNotice}
             />
           ) : (
-            <TargetSettingsTab locale={locale} payload={data.payload} onReload={load} onNotice={setNotice} />
+            <TargetSettingsTab locale={locale} payload={warmData.payload} onReload={load} onNotice={setNotice} />
           )}
         </TabsContent>
         <TabsContent value="insights" forceMount>

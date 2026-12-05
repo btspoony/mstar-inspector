@@ -13,7 +13,7 @@ import {
   SelectValue,
   StatusBadge,
 } from "@design-system";
-import { cachedApiJson } from "../query-cache";
+import { cachedApiJson, normalizeCacheKey } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
@@ -42,6 +42,8 @@ import {
  */
 export type ListRead = {
   scope: string;
+  /** Normalized request URL: a filter change is a different read, not a refresh. */
+  url: string;
   rows: PullRequestRow[] | null;
   repos: string[] | null;
   kind: "loading" | "ok" | "error";
@@ -52,8 +54,10 @@ export type ListRead = {
  * the stale frame: an effect runs after paint, so the previous scope's rows
  * would still be the frame the operator saw.
  */
-export function currentListRead(read: ListRead, scope: string): ListRead {
-  return read.scope === scope ? read : { scope, rows: null, repos: null, kind: "loading" };
+export function currentListRead(read: ListRead, scope: string, url: string): ListRead {
+  return read.scope === scope && read.url === url
+    ? read
+    : { scope, url, rows: null, repos: null, kind: "loading" };
 }
 /**
  * The Pull requests tab of a repository detail page — the ledger of every PR
@@ -90,15 +94,14 @@ export function AppPullRequestsTab({
   onSearch: (next: AppDetailSearch) => void;
 }) {
   const scopeKey = readScopeKey(scope);
+  const initialUrl = scopedPullRequestsUrl(apiBase(), scope);
+  const initialKey = normalizeCacheKey(initialUrl);
   const [read, setRead] = useState<ListRead>(() => {
-    const snapshot = parsePullRequestList(
-      cachedApiJson<unknown>(scopedPullRequestsUrl(apiBase(), scope)).snapshot,
-    );
+    const snapshot = parsePullRequestList(cachedApiJson<unknown>(initialUrl).snapshot);
     return snapshot === null
-      ? { scope: scopeKey, rows: null, repos: null, kind: "loading" }
-      : { scope: scopeKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" };
+      ? { scope: scopeKey, url: initialKey, rows: null, repos: null, kind: "loading" }
+      : { scope: scopeKey, url: initialKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" };
   });
-  const current = currentListRead(read, scopeKey);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -110,29 +113,35 @@ export function AppPullRequestsTab({
     value: "",
   });
   const repoFilterValue = repoFilter.scope === scopeKey ? repoFilter.value : "";
+  const requestUrl = scopedPullRequestsUrl(
+    apiBase(),
+    scope,
+    repoFilterValue === "" ? undefined : repoFilterValue,
+  );
+  const requestKey = normalizeCacheKey(requestUrl);
+  const current = currentListRead(read, scopeKey, requestKey);
   const repoOptions = insightsRepoOptions(current.repos ?? [], repoFilterValue);
   const ref = search.pr === "" ? null : pullRequestRefOf(search.pr);
   const detailOpen = ref !== null;
   useEffect(() => {
     if (detailOpen) return;
     let cancelled = false;
-    const carry = (previous: ListRead): Pick<ListRead, "rows" | "repos"> =>
-      previous.scope === scopeKey
-        ? { rows: previous.rows, repos: previous.repos }
-        : { rows: null, repos: null };
-    const url = scopedPullRequestsUrl(
-      apiBase(),
-      scope,
-      repoFilterValue === "" ? undefined : repoFilterValue,
-    );
+    const url = requestUrl;
     const force = forceNextRead.current;
     forceNextRead.current = false;
+    const readUrl = normalizeCacheKey(url);
+    const carry = (previous: ListRead): Pick<ListRead, "rows" | "repos"> => ({
+      // Rows belong to the request that produced them; the repo filter list is
+      // the scope's toolbar data and may survive a failed filter read.
+      rows: previous.scope === scopeKey && previous.url === readUrl ? previous.rows : null,
+      repos: previous.scope === scopeKey ? previous.repos : null,
+    });
     const cached = cachedApiJson<unknown>(url, { force });
     const snapshot = cached.snapshot === null ? null : parsePullRequestList(cached.snapshot);
-    const prior = currentListRead(latestRead.current, scopeKey);
+    const prior = currentListRead(latestRead.current, scopeKey, readUrl);
     const warm =
       snapshot ??
-      (prior?.kind === "ok" && prior.rows !== null
+      (prior.kind === "ok" && prior.rows !== null
         ? { rows: prior.rows, repos: prior.repos }
         : null);
     setRefreshing(force);
@@ -140,9 +149,9 @@ export function AppPullRequestsTab({
       // An explicit refresh keeps the mounted list; only its controls go busy.
       setNotice(null);
       if (snapshot !== null) {
-        setRead({ scope: scopeKey, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" });
+        setRead({ scope: scopeKey, url: readUrl, rows: snapshot.rows, repos: snapshot.repos, kind: "ok" });
       } else {
-        setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "loading" }));
+        setRead((previous) => ({ scope: scopeKey, url: readUrl, ...carry(previous), kind: "loading" }));
       }
     }
     cached.promise
@@ -152,30 +161,30 @@ export function AppPullRequestsTab({
         const parsed = parsePullRequestList(raw);
         if (!parsed) {
           if (warm !== null) {
-            setRead({ scope: scopeKey, rows: warm.rows, repos: warm.repos, kind: "ok" });
+            setRead({ scope: scopeKey, url: readUrl, rows: warm.rows, repos: warm.repos, kind: "ok" });
             setNotice(t(locale, "common.loadFailed"));
           } else {
-            setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+            setRead((previous) => ({ scope: scopeKey, url: readUrl, ...carry(previous), kind: "error" }));
           }
           return;
         }
-        setRead({ scope: scopeKey, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
+        setRead({ scope: scopeKey, url: readUrl, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
         setNotice(null);
       })
       .catch(() => {
         if (cancelled) return;
         setRefreshing(false);
         if (warm !== null) {
-          setRead({ scope: scopeKey, rows: warm.rows, repos: warm.repos, kind: "ok" });
+          setRead({ scope: scopeKey, url: readUrl, rows: warm.rows, repos: warm.repos, kind: "ok" });
           setNotice(t(locale, "common.loadFailed"));
         } else {
-          setRead((previous) => ({ scope: scopeKey, ...carry(previous), kind: "error" }));
+          setRead((previous) => ({ scope: scopeKey, url: readUrl, ...carry(previous), kind: "error" }));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, detailOpen, reloadNonce, repoFilterValue, locale]);
+  }, [scopeKey, detailOpen, reloadNonce, repoFilterValue, locale, requestUrl]);
   function openPr(row: PullRequestRow): void {
     onSearch({ ...search, pr: `${row.owner}/${row.repo}/${row.number}` });
   }

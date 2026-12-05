@@ -2724,6 +2724,22 @@ describe("warm cache revalidation failures", () => {
     }
   });
 
+  test("navigating from a warm target to an uncached target 404 ends in missing, not loading", async () => {
+    const view = await mountDetail((wire) => {
+      if (wire.url.endsWith("/api/targets/t-2")) return wireJson({ error: "missing" }, 404);
+      return wireJson(targetPayload(0));
+    });
+    try {
+      expect(view.text()).toContain(t("en", "settings.reviewDrafts"));
+      await view.rerender("t-2");
+      expect(view.text()).toContain(t("en", "common.error.notFoundTitle"));
+      expect(view.text()).not.toContain(t("en", "common.loading"));
+      expect(view.text()).not.toContain(t("en", "settings.reviewDrafts"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("a warm target detail survives a 404 revalidation and shows a notice instead of missing", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos/t-1");
     const realFetch = globalThis.fetch;
