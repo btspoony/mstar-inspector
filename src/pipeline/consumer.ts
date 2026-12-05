@@ -165,6 +165,7 @@ import {
   acquireInflight,
   describeInflightError,
   extendInflightTtl,
+  readPriorHardStop,
   releaseInflight,
   type AcquireInflightOptions,
   type InflightKey,
@@ -937,6 +938,21 @@ function queueStampOf(timestamp: unknown): number | null {
 }
 
 /**
+ * Whether a delivery may probe the held attempt's container: the guard row
+ * expired (unchanged) or the attempt's hard-stop proof is true. Either answer
+ * only authorizes a probe — admission still needs `no-container` or `revoked`.
+ */
+export async function priorAttemptProbeDue(
+  db: D1Like,
+  held: { heldAttemptId: string; heldExpired: boolean },
+  nowMs: number,
+): Promise<boolean> {
+  if (held.heldExpired) return true;
+  if (held.heldAttemptId === "") return false;
+  return readPriorHardStop(db, held.heldAttemptId, nowMs);
+}
+
+/**
  * The successor's evidence, in the order the state makes decidable.
  *
  * 1. CLAIM THE ACTIVATION FIRST (`claimUnactivatedAttempt`). Winning it is a
@@ -1621,7 +1637,16 @@ async function processMessage(
       now: new Date(Date.now()).toISOString(),
     };
     let admission = await acquireInflight(deps.env.DB, inflightKey, admissionOpts);
-    if (!admission.ok && admission.reason === "pr-held" && admission.heldExpired) {
+    // One clock sample decides the probe AND its re-acquire: a deadline that
+    // passes while the initial admission is in flight must not authorize the
+    // probe and then fail the same delivery's takeover against the earlier
+    // instant.
+    const probeNowMs = Date.now();
+    if (
+      !admission.ok &&
+      admission.reason === "pr-held" &&
+      (await priorAttemptProbeDue(deps.env.DB, admission, probeNowMs))
+    ) {
       const priorAttemptId = admission.heldAttemptId;
       const evidence = await priorAttemptStopEvidence(
         deps.env.DB,
@@ -1632,6 +1657,7 @@ async function processMessage(
       if (evidence === "no-container" || evidence === "revoked") {
         admission = await acquireInflight(deps.env.DB, inflightKey, {
           ...admissionOpts,
+          now: new Date(probeNowMs).toISOString(),
           priorStopped: { attemptId: priorAttemptId },
         });
       } else {
