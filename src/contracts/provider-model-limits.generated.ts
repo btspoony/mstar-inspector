@@ -9,7 +9,7 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 319 of 335 catalog providers, 8652 model entries.
+ * Coverage: 319 of 335 catalog providers, 8651 model entries.
  * A row is registered only when its vocabulary overlaps the models.dev key's
  * limits; the omitted 16 providers state no number here because either
  * their id dialect does not match the directory's model ids (an omp-owned row
@@ -30247,10 +30247,6 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
     },
     "gpt-6.2-sol": {
       "contextWindow": 1050000,
-      "maxTokens": 128000
-    },
-    "grok-4.5": {
-      "contextWindow": 500000,
       "maxTokens": 128000
     },
     "grok-4.6": {
