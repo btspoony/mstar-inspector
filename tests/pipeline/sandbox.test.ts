@@ -2232,7 +2232,139 @@ describe("SandboxV1 paid exec observer", () => {
       { deadlineEpochMs: Date.now() + 60_000 },
       { attemptId: "att-27", redact: [] },
     );
-    expect(read).toEqual({ kind: "deadline-spent", remainingMs: 0 });
+    expect(read).toMatchObject({ kind: "deadline-spent", remainingMs: 0 });
+    if (read.kind !== "deadline-spent") throw new Error(`expected deadline-spent, got ${read.kind}`);
+    // The evidence is additive: the classification is unchanged, the captured
+    // stderr tail rides beside it.
+    expect(read.evidence?.stderr_tail).toContain("mstar-deadline-refused");
+  });
+
+  test("a ran paid exec returns evidence with byte counts, a redacted stderr tail and milestones", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "unshaped-credential-9f3a2b";
+    const envelope = JSON.stringify({
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+      tally: {
+        verdict: "ship it",
+        scorePct: 91,
+        tally: { mustFix: 1, shouldFix: 0, nit: 2 },
+        chatHeader: "x",
+      },
+    });
+    const stdoutLine = `${envelope}\n`;
+    const stderrText = `token ${secret}\n{"event":"review_stage","stage":"seats"}\n{"event":"runner_heartbeat"}\n`;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [encoder.encode(stdoutLine)],
+        streamOf([encoder.encode(stderrText)]),
+        Promise.resolve(0),
+      ),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev1", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence).not.toBeNull();
+      expect(evidence.stdout_bytes).toBe(encoder.encode(stdoutLine).byteLength);
+      expect(evidence.stderr_bytes).toBe(encoder.encode(stderrText).byteLength);
+      expect(evidence.stdout_tail).toContain('"mstar.review/v1"');
+      expect(evidence.stderr_tail).toContain("[REDACTED]");
+      expect(evidence.stderr_tail).not.toContain(secret);
+      expect(evidence.milestones.map((milestone) => milestone.runner_event)).toEqual([
+        "review_stage",
+        "runner_heartbeat",
+      ]);
+      expect(evidence.notices).toEqual([]);
+      expect(evidence.facts).toEqual([]);
+      expect(evidence.result).toMatchObject({
+        result_kind: "review_envelope",
+        schema: "mstar.review/v1",
+        verdict: "ship it",
+        score_pct: 91,
+        findings: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
+        applied_model: null,
+        exit_code: 0,
+      });
+      expect(evidence.result?.omitted).toContain("applied_model");
+      // The capture is additive: one marker read and one paid exec, never a second exec.
+      expect(execCalls).toHaveLength(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a reply lost in the drain keeps the evidence it had already collected", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const never = Promise.withResolvers<number>().promise;
+    const stdoutChunk = encoder.encode('{"schema":"mstar.review/v1"}\n');
+    const stderrChunk = encoder.encode("phase one ok\n");
+    installPaidExec(container, () => streamedProcess([stdoutChunk], streamOf([stderrChunk]), never));
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        // The drain waits KILL_GRACE_MS past the deadline; the marker read and
+        // the pre-exec guard need the same margin.
+        { deadlineEpochMs: started + 7_000 },
+        { attemptId: "att-ev2", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/the host timer expired while the exec output was being drained/);
+      const evidence = read.evidence!;
+      expect(evidence).not.toBeNull();
+      expect(evidence.stdout_bytes).toBe(stdoutChunk.byteLength);
+      expect(evidence.stderr_bytes).toBe(stderrChunk.byteLength);
+      expect(evidence.stdout_tail).toBe('{"schema":"mstar.review/v1"}\n');
+      expect(evidence.stderr_tail).toBe("phase one ok\n");
+      expect(evidence.result).toBeNull();
+    } finally {
+      log.mockRestore();
+    }
+  }, 20_000);
+
+  test("a stdout line that cannot be proven clean is absent from the tail", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "unshaped-credential-9f3a2b";
+    // An unterminated structured line cannot be proven clean; the envelope is
+    // never returned for it, so the tail must not carry it.
+    const broken = `{"message":"token ${secret}"`;
+    const stdoutText = `${broken}\nclean line\n`;
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(stdoutText)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev3", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.stdout_bytes).toBe(encoder.encode(stdoutText).byteLength);
+      expect(evidence.stdout_tail).toBe("clean line\n");
+      expect(evidence.stdout_tail).not.toContain(secret);
+      expect(evidence.result).toBeNull();
+    } finally {
+      log.mockRestore();
+    }
   });
 
   test("all cleanup steps share one absolute bound on a stream failure", async () => {

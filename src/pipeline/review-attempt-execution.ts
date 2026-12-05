@@ -3860,7 +3860,7 @@ export async function reviewAttempt(
   }
   const runner = requireRunnerConfig(deps, payload);
   const progress = beginProgress();
-  const sandbox = await reviewAttemptSandbox(deps, attemptId);
+  const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
   const token =
     deps.credentials.get(attemptId) ??
     (await mintSandboxReadToken({ payload, commenter: requireCommenter(deps, payload) }));

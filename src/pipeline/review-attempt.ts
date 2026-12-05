@@ -59,6 +59,8 @@ import {
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
 import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
+import { observeSandbox, type SandboxObserve } from "./sandbox-observer";
+import { appendAttemptEvents } from "../store/attempt-log-store";
 import { execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
 
@@ -109,6 +111,7 @@ export async function reviewAttemptSandbox(
     getSandbox: (binding: unknown, id: string) => Promise<ReviewSandbox>;
   },
   attemptId: string,
+  observe?: Omit<SandboxObserve, "db">,
 ): Promise<ReviewSandbox> {
   const activation = await readAttemptActivation(deps.env.DB, attemptId);
   if (activation === null || !activation.activated) {
@@ -130,7 +133,8 @@ export async function reviewAttemptSandbox(
     );
   }
   try {
-    return await deps.getSandbox(deps.env.SANDBOX, activation.sandboxId);
+    const handle = await deps.getSandbox(deps.env.SANDBOX, activation.sandboxId);
+    return observe === undefined ? handle : observeSandbox(handle, { ...observe, db: deps.env.DB });
   } catch (err) {
     const detail = redactSecrets(err instanceof Error ? err.message : String(err));
     throw new AttemptUnknownError(
@@ -1323,13 +1327,27 @@ async function readAppliedProvider(
   return redacted;
 }
 
+type TokenUsageRead = {
+  doc: TokenUsageDoc | null;
+  status:
+    | "applied"
+    | "read_failed"
+    | "overflow"
+    | "unreadable"
+    | "invalid_json"
+    | "invalid_document"
+    | "foreign_nonce"
+    | null;
+  detail: string | null;
+};
+
 async function readTokenUsage(
   sandbox: ReviewSandbox,
   marker: string,
   expectedNonce: string,
   log: AttemptLog,
   fields: AttemptLogFields,
-): Promise<TokenUsageDoc | null> {
+): Promise<TokenUsageRead> {
   let read: ReportBoundedRead;
   try {
     read = await boundedRead(
@@ -1340,25 +1358,27 @@ async function readTokenUsage(
       true,
     );
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
     log.warn(
-      { ...fields, token_usage: "read-failed", error: err instanceof Error ? err.message : String(err) },
+      { ...fields, token_usage: "read-failed", error: detail },
       "token-usage document read faulted — left unrecorded",
     );
-    return null;
+    return { doc: null, status: "read_failed", detail };
   }
   if (read.failure !== null) {
     if (read.failure !== "absent") {
       log.warn({ ...fields, token_usage: read.failure }, `token-usage document ${read.failure}`);
+      return { doc: null, status: read.failure, detail: `token-usage document ${read.failure}` };
     }
-    return null;
+    return { doc: null, status: null, detail: null };
   }
-  if (read.text === null || read.text.trim() === "") return null;
+  if (read.text === null || read.text.trim() === "") return { doc: null, status: null, detail: null };
   let parsed: unknown;
   try {
     parsed = JSON.parse(read.text);
   } catch {
     log.warn({ ...fields, token_usage: "invalid-json" }, "token-usage document is not JSON — left unrecorded");
-    return null;
+    return { doc: null, status: "invalid_json", detail: null };
   }
   const gate = validateTokenUsageDoc(parsed);
   if (!gate.ok) {
@@ -1366,16 +1386,16 @@ async function readTokenUsage(
       { ...fields, token_usage: "invalid-document", token_usage_error: gate.error },
       `token-usage document failed its gate — left unrecorded: ${gate.error}`,
     );
-    return null;
+    return { doc: null, status: "invalid_document", detail: gate.error };
   }
   if (gate.doc.nonce !== expectedNonce) {
     log.warn(
       { ...fields, token_usage: "foreign-nonce" },
       "token-usage document carries a foreign nonce — a stale document, left unrecorded",
     );
-    return null;
+    return { doc: null, status: "foreign_nonce", detail: null };
   }
-  return gate.doc;
+  return { doc: gate.doc, status: "applied", detail: null };
 }
 
 async function readReportDoc(
@@ -2041,7 +2061,7 @@ export async function prepareReviewAttempt(input: {
   }
   if (sandbox === null) {
     progress.failureStage = "sandbox";
-    sandbox = await reviewAttemptSandbox(deps, attemptId);
+    sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
     input.onSandbox(sandbox);
   }
   const marker = attemptMarker(attemptId);
@@ -2450,7 +2470,31 @@ export async function runReviewAttempt(input: {
     readAppliedProvider(sandbox, marker, progress.secretValues, deps.log, fields),
     targetId !== undefined && usageWorkspaceId !== undefined
       ? readTokenUsage(sandbox, marker, tokenUsageNonce, deps.log, fields)
-      : Promise.resolve(null),
+      : Promise.resolve<TokenUsageRead>({ doc: null, status: null, detail: null }),
+  ]);
+  // The side document is read by a later command, after `runner_result` was
+  // already emitted: this is where the applied model and the buckets land.
+  await appendAttemptEvents(deps.env.DB, [
+    {
+      source: "runner",
+      event: "runner_token_usage",
+      attempt_id: attemptId,
+      workflow_instance: attemptId,
+      stage: progress.failureStage,
+      secrets: progress.secretValues,
+      data: {
+        applied_provider: appliedProvider,
+        buckets: (tokenUsage.doc?.buckets ?? []).map((bucket) => ({
+          provider: bucket.provider,
+          model: bucket.model,
+          total: bucket.total,
+          requests: bucket.requests,
+          cost_usd: bucket.costUsd,
+        })),
+        status: tokenUsage.status,
+        detail: tokenUsage.detail,
+      },
+    },
   ]);
 
   const secretValues = progress.secretValues;
@@ -2470,14 +2514,14 @@ export async function runReviewAttempt(input: {
     const usageWrite: ReviewTokenUsageWrite | null =
       targetId !== undefined &&
       usageWorkspaceId !== undefined &&
-      tokenUsage !== null &&
-      tokenUsage.buckets.length > 0
+      tokenUsage.doc !== null &&
+      tokenUsage.doc.buckets.length > 0
         ? {
             attemptId,
             targetId,
             workspaceId: usageWorkspaceId,
             occurredAt: new Date(completedAtMs).toISOString(),
-            buckets: tokenUsage.buckets,
+            buckets: tokenUsage.doc.buckets,
           }
         : null;
     recorded = await completeReviewLaunch(deps.env.DB, attemptId, execution, completedAtMs, gateSecretsEnc, usageWrite);
