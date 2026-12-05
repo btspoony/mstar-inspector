@@ -8,8 +8,8 @@
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.4.3,
- * extracted 2026-12-04). Runtime is fully static: zero network,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.4.4,
+ * extracted 2026-12-05). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
  * zero imports of any kind.
@@ -57,7 +57,7 @@
  *   - catalog-only omp rows (6) — the vendor's native protocols are
  *     outside the custom-declaration set, so the row is discoverable but never materializable:
  *     openrouter, google, cloudflare-ai-gateway, liquid, ollama-cloud, azure
- * omp provider union (omp 19.4.3, vendored 2026-12-04 — every omp
+ * omp provider union (omp 19.4.4, vendored 2026-12-05 — every omp
  * API-key provider id names its rule; 114 providers → 56 template rows):
  *   - (a) already in the catalog (builtin or template) (8): zai-coding-plan, perplexity, modal, siliconflow, siliconflow-cn, cloudflare-workers-ai, amazon-bedrock, google-vertex
  *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
@@ -120,7 +120,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "label": "OpenCode",
     "tier": "builtin",
     "envName": "OPENCODE_API_KEY",
-    "baseUrl": "https://opencode.ai/zen/v1",
+    "baseUrl": "https://opencode.ai/inference/v1",
     "api": null,
     "models": [
       "beam-free",
@@ -193,7 +193,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "protocols": [
       {
         "api": "openai-completions",
-        "baseUrl": "https://opencode.ai/zen/v1",
+        "baseUrl": "https://opencode.ai/inference/v1",
         "models": [
           "beam-free",
           "big-pickle",
@@ -264,7 +264,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       },
       {
         "api": "anthropic-messages",
-        "baseUrl": "https://opencode.ai/zen",
+        "baseUrl": "https://opencode.ai/inference",
         "models": [
           "claude-3-5-haiku",
           "claude-fable-5",
@@ -293,7 +293,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       },
       {
         "api": "openai-responses",
-        "baseUrl": "https://opencode.ai/zen/v1",
+        "baseUrl": "https://opencode.ai/inference/v1",
         "models": [
           "gpt-5",
           "gpt-5-codex",
@@ -335,7 +335,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       },
       {
         "api": "typesafe",
-        "baseUrl": "https://opencode.ai/zen",
+        "baseUrl": "https://opencode.ai/inference/systemone",
         "models": [
           "gemini-decision-1",
           "gpt-6-luna-decision",
@@ -11090,7 +11090,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "api": "openai-responses",
     "models": [
       "gpt-5",
-      "gpt-5-mini",
       "gpt-5.1",
       "gpt-5.1-codex",
       "gpt-5.1-codex-max",
@@ -11098,15 +11097,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "gpt-5.2",
       "gpt-5.2-codex",
       "gpt-5.3-codex",
-      "gpt-5.4",
-      "gpt-5.4-mini",
       "gpt-5.4-nano",
-      "gpt-5.5",
       "gpt-5.6-luna",
       "gpt-5.6-luna-1m",
       "gpt-5.6-sol",
       "gpt-5.6-sol-1m",
-      "gpt-5.6-terra",
       "gpt-6-astra",
       "gpt-6-astra-1m",
       "gpt-6-luna",
@@ -11121,8 +11116,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "gpt-6.2-astra-1m",
       "gpt-6.2-sol",
       "gpt-6.2-sol-1m",
-      "grok-4.5",
-      "grok-4.5-1m",
       "grok-4.6",
       "grok-4.6-1m",
       "grok-4.7",
@@ -11139,7 +11132,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
         "baseUrl": "https://api.githubcopilot.com",
         "models": [
           "gpt-5",
-          "gpt-5-mini",
           "gpt-5.1",
           "gpt-5.1-codex",
           "gpt-5.1-codex-max",
@@ -11147,15 +11139,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "gpt-5.2",
           "gpt-5.2-codex",
           "gpt-5.3-codex",
-          "gpt-5.4",
-          "gpt-5.4-mini",
           "gpt-5.4-nano",
-          "gpt-5.5",
           "gpt-5.6-luna",
           "gpt-5.6-luna-1m",
           "gpt-5.6-sol",
           "gpt-5.6-sol-1m",
-          "gpt-5.6-terra",
           "gpt-6-astra",
           "gpt-6-astra-1m",
           "gpt-6-luna",
@@ -11170,8 +11158,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "gpt-6.2-astra-1m",
           "gpt-6.2-sol",
           "gpt-6.2-sol-1m",
-          "grok-4.5",
-          "grok-4.5-1m",
           "grok-4.6",
           "grok-4.6-1m",
           "grok-4.7",
@@ -11194,9 +11180,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "claude-haiku-5.5-1m",
           "claude-opus-4.5",
           "claude-opus-4.6",
-          "claude-opus-4.7",
           "claude-opus-4.8",
-          "claude-opus-5",
           "claude-opus-5.5",
           "claude-sonnet-4",
           "claude-sonnet-4.5",
@@ -11213,9 +11197,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "gemini-3-flash-preview",
           "gemini-3-pro-preview",
           "gemini-3.1-pro-preview",
-          "gemini-3.5-flash",
-          "gemini-3.6-flash",
-          "gemini-3.7-flash",
           "gemini-3.8-flash",
           "gemini-4-argon",
           "gemini-4-carbon",
@@ -11224,7 +11205,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "gpt-4.1",
           "gpt-4o",
           "grok-code-fast-1",
-          "kimi-k2.7-code",
           "kimi-k3",
           "raptor-mini"
         ]
@@ -11440,7 +11420,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "doc": null
   },
   "umans": {
-    "label": "Umans AI Coding Plan",
+    "label": "Umans AI",
     "tier": "template",
     "envName": null,
     "baseUrl": "https://api.code.umans.ai",
@@ -11490,8 +11470,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "mimo-v2-flash",
       "mimo-v2-omni",
       "mimo-v2-pro",
-      "mimo-v2.5",
-      "mimo-v2.5-pro",
       "mimo-v2.5-pro-ultraspeed",
       "mimo-v2.6-flash",
       "mimo-v2.6-pro",
@@ -11508,8 +11486,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "models": [
       "mimo-v2-omni",
       "mimo-v2-pro",
-      "mimo-v2.5",
-      "mimo-v2.5-pro",
       "mimo-v2.6-flash",
       "mimo-v2.6-pro"
     ],
@@ -11524,8 +11500,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "models": [
       "mimo-v2-omni",
       "mimo-v2-pro",
-      "mimo-v2.5",
-      "mimo-v2.5-pro",
       "mimo-v2.6-flash",
       "mimo-v2.6-pro"
     ],
@@ -11540,8 +11514,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "models": [
       "mimo-v2-omni",
       "mimo-v2-pro",
-      "mimo-v2.5",
-      "mimo-v2.5-pro",
       "mimo-v2.6-flash",
       "mimo-v2.6-pro",
       "mimo-v2.6-pro-ultraspeed"

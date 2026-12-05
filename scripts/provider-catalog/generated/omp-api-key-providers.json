@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.4.3",
-    "extracted": "2026-12-04",
+    "version": "19.4.4",
+    "extracted": "2026-12-05",
     "upstream": [
       "src/compat/rules.json — `providers.<id>` seed rows (model ids, api, baseUrl) and `auth.providers` (login kind, display name, env keys)",
       "src/compat/rules/providers/<id>.kdl — authored provider contract (discovery label, seed api/base-url, default model)",
@@ -1191,7 +1191,6 @@
       "api": "openai-responses",
       "models": [
         "gpt-5",
-        "gpt-5-mini",
         "gpt-5.1",
         "gpt-5.1-codex",
         "gpt-5.1-codex-max",
@@ -1199,15 +1198,11 @@
         "gpt-5.2",
         "gpt-5.2-codex",
         "gpt-5.3-codex",
-        "gpt-5.4",
-        "gpt-5.4-mini",
         "gpt-5.4-nano",
-        "gpt-5.5",
         "gpt-5.6-luna",
         "gpt-5.6-luna-1m",
         "gpt-5.6-sol",
         "gpt-5.6-sol-1m",
-        "gpt-5.6-terra",
         "gpt-6-astra",
         "gpt-6-astra-1m",
         "gpt-6-luna",
@@ -1222,8 +1217,6 @@
         "gpt-6.2-astra-1m",
         "gpt-6.2-sol",
         "gpt-6.2-sol-1m",
-        "grok-4.5",
-        "grok-4.5-1m",
         "grok-4.6",
         "grok-4.6-1m",
         "grok-4.7",
@@ -1249,9 +1242,7 @@
         "claude-haiku-5.5-1m",
         "claude-opus-4.5",
         "claude-opus-4.6",
-        "claude-opus-4.7",
         "claude-opus-4.8",
-        "claude-opus-5",
         "claude-opus-5.5",
         "claude-sonnet-4",
         "claude-sonnet-4.5",
@@ -1272,9 +1263,6 @@
         "gemini-3-flash-preview",
         "gemini-3-pro-preview",
         "gemini-3.1-pro-preview",
-        "gemini-3.5-flash",
-        "gemini-3.6-flash",
-        "gemini-3.7-flash",
         "gemini-3.8-flash",
         "gemini-4-argon",
         "gemini-4-carbon",
@@ -1283,7 +1271,6 @@
         "gpt-4.1",
         "gpt-4o",
         "grok-code-fast-1",
-        "kimi-k2.7-code",
         "kimi-k3",
         "raptor-mini"
       ],
@@ -2905,9 +2892,9 @@
     },
     {
       "id": "opencode-zen",
-      "label": "OpenCode Zen",
+      "label": "OpenCode Console",
       "env": "OPENCODE_API_KEY",
-      "baseUrl": "https://opencode.ai/zen/v1",
+      "baseUrl": "https://opencode.ai/inference/v1",
       "api": "openai-completions",
       "models": [
         "beam-free",
@@ -2979,9 +2966,9 @@
     },
     {
       "id": "opencode-zen-anthropic",
-      "label": "OpenCode Zen",
+      "label": "OpenCode Console",
       "env": "OPENCODE_API_KEY",
-      "baseUrl": "https://opencode.ai/zen",
+      "baseUrl": "https://opencode.ai/inference",
       "api": "anthropic-messages",
       "models": [
         "claude-3-5-haiku",
@@ -3012,9 +2999,9 @@
     },
     {
       "id": "opencode-zen-responses",
-      "label": "OpenCode Zen",
+      "label": "OpenCode Console",
       "env": "OPENCODE_API_KEY",
-      "baseUrl": "https://opencode.ai/zen/v1",
+      "baseUrl": "https://opencode.ai/inference/v1",
       "api": "openai-responses",
       "models": [
         "gpt-5",
@@ -3058,9 +3045,9 @@
     },
     {
       "id": "opencode-zen-typesafe",
-      "label": "OpenCode Zen",
+      "label": "OpenCode Console",
       "env": "OPENCODE_API_KEY",
-      "baseUrl": "https://opencode.ai/zen",
+      "baseUrl": "https://opencode.ai/inference/systemone",
       "api": "typesafe",
       "models": [
         "gemini-decision-1",
@@ -3594,7 +3581,7 @@
     },
     {
       "id": "umans",
-      "label": "Umans AI Coding Plan",
+      "label": "Umans AI",
       "env": "UMANS_AI_CODING_PLAN_API_KEY",
       "baseUrl": "https://api.code.umans.ai",
       "api": "anthropic-messages",
@@ -3917,8 +3904,6 @@
         "mimo-v2-flash",
         "mimo-v2-omni",
         "mimo-v2-pro",
-        "mimo-v2.5",
-        "mimo-v2.5-pro",
         "mimo-v2.5-pro-ultraspeed",
         "mimo-v2.6-flash",
         "mimo-v2.6-pro",
@@ -3934,8 +3919,6 @@
       "models": [
         "mimo-v2-omni",
         "mimo-v2-pro",
-        "mimo-v2.5",
-        "mimo-v2.5-pro",
         "mimo-v2.6-flash",
         "mimo-v2.6-pro"
       ]
@@ -3949,8 +3932,6 @@
       "models": [
         "mimo-v2-omni",
         "mimo-v2-pro",
-        "mimo-v2.5",
-        "mimo-v2.5-pro",
         "mimo-v2.6-flash",
         "mimo-v2.6-pro",
         "mimo-v2.6-pro-ultraspeed"
@@ -3965,8 +3946,6 @@
       "models": [
         "mimo-v2-omni",
         "mimo-v2-pro",
-        "mimo-v2.5",
-        "mimo-v2.5-pro",
         "mimo-v2.6-flash",
         "mimo-v2.6-pro"
       ]
