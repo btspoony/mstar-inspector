@@ -14,9 +14,10 @@ import { createRoot } from "react-dom/client";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/shadcn-theme.css";
-import { initLocaleMessages, t, type Locale } from "../../i18n";
+import { t, type Locale } from "../../i18n";
 import { otherLocale } from "../shell";
 import { readBoot } from "../boot";
+import { bootstrapSpa } from "../bootstrap";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { ADMIN_PAGES, type AdminPageId } from "./pages";
 
@@ -144,14 +145,13 @@ export function App() {
   );
 }
 
-async function start(root: HTMLElement) {
-  await initLocaleMessages(readBoot().locale, "admin");
-  createRoot(root).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
-}
-
 const root = typeof document === "undefined" ? null : document.getElementById("root");
-if (root) void start(root);
+if (root) {
+  void bootstrapSpa(root, readBoot().locale, "admin", (element) => {
+    createRoot(element).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  });
+}

@@ -6,7 +6,7 @@
  * candidates ride on their card, and MY CREATED below keeps the owned-App list
  * with the ONE creation action. No tabs, no header metrics, no header create.
  */
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -15,6 +15,7 @@ import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage, AppsView } from "../../src/spa/pages/AppsPage";
 import type { AppsPayload, AvailableAppCard, PendingBindRow } from "../../src/spa/pages/data";
+import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
 
@@ -592,6 +593,53 @@ describe("a history entry carrying the legacy bots tab redirects", () => {
       expect(replace.mock.calls[0]?.[0]).toBe("/dashboard/acme/bots");
     } finally {
       replace.mockRestore();
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+});
+
+/**
+ * The App detail page reads cold, so a row hover has no cache consumer to warm;
+ * it must not spend a request the destination never reuses.
+ */
+describe("App rows issue no speculative detail read", () => {
+  test("hovering an App open action issues no detail request", async () => {
+    const installed = card({
+      installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 },
+    });
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const realFetch = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return new Response(JSON.stringify(payload([installed])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(AppsPage, { boot: BOOT })));
+      await act(async () => {});
+      const open = container.querySelector('[data-slot="app-card-open"]');
+      expect(open).not.toBeNull();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          open?.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
+          open?.dispatchEvent(new win.FocusEvent("focus", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(requested.filter((url) => url.endsWith("/api/apps/101"))).toEqual([]);
+    } finally {
       globalThis.fetch = realFetch;
       await act(async () => root.unmount());
       cleanup();

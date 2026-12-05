@@ -4,13 +4,14 @@
  * manager, a dialog that POSTs the create route, the muted archived row with
  * its pill, and Credits at the payload's own rate.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { BotsPage, BotsView, CreateBotDialog, type BotsReadState } from "../../src/spa/pages/BotsPage";
 import { formatCredits, type UsableBotsPayload } from "../../src/spa/pages/data";
+import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
 
@@ -386,6 +387,58 @@ describe("the created-bot reload", () => {
       release();
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
       expect(container.textContent).toContain("Studio Reviewer");
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+});
+
+/**
+ * The bot detail page reads cold, so a row hover has no cache consumer; it must
+ * not spend a detail request the destination never reuses.
+ */
+describe("bot rows issue no speculative detail read", () => {
+  test("hovering a bot name issues no detail request", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/bots");
+    const realFetch = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(BotsView, {
+            locale: "en",
+            base: "/dashboard/acme",
+            state: { kind: "ok", payload: payload() } as BotsReadState,
+            canCreate: true,
+            onCreated: () => {},
+          }),
+        ),
+      );
+      const link = [...win.document.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/bots/bot-owned",
+      );
+      expect(link).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          link?.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
+          link?.dispatchEvent(new win.FocusEvent("focus", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(requested.filter((url) => url.includes("/review-bots/"))).toEqual([]);
     } finally {
       globalThis.fetch = realFetch;
       await act(async () => root.unmount());

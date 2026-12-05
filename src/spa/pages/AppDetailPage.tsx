@@ -33,7 +33,7 @@ import { settingsErrorMessage } from "./settings-helpers";
 import { AppDeliveryTab } from "./AppDeliveryTab";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { useActivatedTabs } from "../components/use-activated-tabs";
-import { fetchJson, patchJson } from "../api";
+import { fetchJson, patchJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
 import { loadUsableBots } from "./AppsPage";
@@ -259,22 +259,6 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       ) : null}
     </AppDetailShell>
   );
-}
-/**
- * F10/D45: the single first-load metadata refresh. It is a POST so the GET
- * stays pure; a failure is silent here — the App metadata controls carry the
- * retry affordance.
- */
-export async function refreshAppMetadata(base: string, githubAppId: number): Promise<boolean> {
-  try {
-    const res = await fetch(`${base}/api/apps/${githubAppId}/refresh-metadata`, {
-      method: "POST",
-      headers: { Accept: "application/json" },
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
 }
 function mountedBotCount(chain: readonly AppChainEntry[]): number {
   return chain.length;

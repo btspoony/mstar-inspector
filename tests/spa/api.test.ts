@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { ApiError, fetchJson, patchJson, postForm, postJson, putJson } from "../../src/spa/api";
-import { setFlag } from "../../src/spa/admin/api";
+import {
+  ApiError,
+  fetchJson,
+  patchJson,
+  postForm,
+  postJson,
+  putJson,
+  refreshAppMetadata,
+} from "../../src/spa/api";
 import { cachedApiJson } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 
@@ -133,9 +140,25 @@ test("a refused write leaves the cache warm", async () => {
   expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).not.toBeNull();
 });
 
-test("an operator write drops the console read prefix", async () => {
+test("an App write drops the App and workspace PR reads", async () => {
   ok();
-  await warm("/_internal_admin/api/flags");
-  await setFlag("review_global", false);
-  expect(cachedApiJson("/_internal_admin/api/flags").snapshot).toBeNull();
+  await warm("/dashboard/acme/api/apps");
+  await warm("/dashboard/acme/api/pull-requests");
+  await warm("/dashboard/acme/api/review-bots");
+  await postJson("/dashboard/acme/api/apps", { name: "example" });
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/pull-requests").snapshot).toBeNull();
+  expect(cachedApiJson("/dashboard/acme/api/review-bots").snapshot).toBeNull();
+});
+
+test("a successful metadata refresh drops the App list; a refusal keeps it warm", async () => {
+  ok();
+  await warm("/dashboard/acme/api/apps");
+  expect(await refreshAppMetadata("/dashboard/acme", 7)).toEqual({ ok: true, body: "{}" });
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).toBeNull();
+
+  await warm("/dashboard/acme/api/apps");
+  globalThis.fetch = (async () => new Response('{"error":"no"}', { status: 403 })) as unknown as typeof fetch;
+  expect(await refreshAppMetadata("/dashboard/acme", 7)).toEqual({ ok: false, body: '{"error":"no"}' });
+  expect(cachedApiJson("/dashboard/acme/api/apps").snapshot).not.toBeNull();
 });

@@ -12,7 +12,7 @@ const MUTATION_INVALIDATIONS: ReadonlyArray<{ match: RegExp; prefixes: readonly 
   },
   {
     match: /\/api\/(?:apps|default-app)(?:\/|$|\?)/,
-    prefixes: ["/api/apps", "/api/review-bots", "/api/targets"],
+    prefixes: ["/api/apps", "/api/review-bots", "/api/targets", "/api/pull-requests"],
   },
   {
     match: /\/api\/review-bots(?:\/|$|\?)/,
@@ -101,6 +101,28 @@ export async function postForm(
   const text = await res.text();
   invalidateAfterMutation(url, res.status);
   return { status: res.status, body: text };
+}
+
+/**
+ * POST the App metadata refresh. A 2xx drops the App list, whose cards carry
+ * the metadata this read just replaced; the auto-refresh and the manual button
+ * share this one sender so neither keeps a pre-refresh snapshot warm.
+ */
+export async function refreshAppMetadata(
+  base: string,
+  githubAppId: number,
+): Promise<{ ok: boolean; body: string }> {
+  try {
+    const res = await fetch(`${base}/api/apps/${githubAppId}/refresh-metadata`, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    });
+    const body = await res.text();
+    if (res.ok) invalidateApiPrefix(`${base}/api/apps`);
+    return { ok: res.ok, body };
+  } catch {
+    return { ok: false, body: "" };
+  }
 }
 
 /** PUT a JSON body on a settings path; the 4xx body comes back for its keyed `code`/`key`. */

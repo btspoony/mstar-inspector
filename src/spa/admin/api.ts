@@ -3,7 +3,6 @@ import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type Reco
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
 import { ApiError, fetchJson } from "../api";
-import { invalidateApiPrefix } from "../query-cache";
 const BASE = "/_internal_admin/api";
 export type FlagRow = { key: string; enabled: boolean };
 /** One `GET /api/workspaces` row. */
@@ -949,7 +948,6 @@ async function write(method: "POST" | "PATCH" | "DELETE", path: string, body?: u
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!res.ok) throw new AdminWriteError(res.status, refusal(await res.text()));
-  invalidateApiPrefix(`${BASE}/`);
   try {
     return await res.json();
   } catch {

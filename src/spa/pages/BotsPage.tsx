@@ -26,7 +26,6 @@ import { PageHeader } from "@/components/PageHeader";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { PageNotice } from "./PageNotice";
-import { prefetchApiJson } from "../query-cache";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
@@ -257,10 +256,6 @@ function botColumns(
           }
           href={hrefOf(bot.id)}
           onClick={(event) => spaClick(hrefOf(bot.id), event)}
-          onMouseEnter={() =>
-            prefetchApiJson(`${base}/api/review-bots/${encodeURIComponent(bot.id)}/bot`)
-          }
-          onFocus={() => prefetchApiJson(`${base}/api/review-bots/${encodeURIComponent(bot.id)}/bot`)}
         >
           {bot.name}
         </a>

@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
-import { cachedApiJson } from "../../src/spa/query-cache";
+import { PREFETCH_INTENT_MS, cachedApiJson } from "../../src/spa/query-cache";
 import type { SpaBoot } from "../../src/spa/boot";
 import {
   AddRepositoryDialogBody,
@@ -13,6 +13,7 @@ import {
   repositoryCountLabel,
   TargetDetailPage,
   TargetsPage,
+  loadTargetDetail,
   TargetsView,
   targetStatusPill,
 } from "../../src/spa/pages/TargetsPage";
@@ -2769,6 +2770,43 @@ describe("warm cache revalidation failures", () => {
       globalThis.fetch = realFetch;
       jest.useRealTimers();
       cleanup();
+    }
+  });
+});
+
+/**
+ * The repository detail page IS a cache consumer, so the row prefetch is kept —
+ * and navigation must reuse it instead of issuing a second GET.
+ */
+describe("retained row prefetch feeds the destination read", () => {
+  test("hovering a repository row leaves its policy read warm", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [row()] });
+      if (wire.url.endsWith("/api/targets/t-1")) return wireJson(targetPayload(0));
+      return wireJson({});
+    });
+    try {
+      const link = [...view.win.document.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/repos/t-1",
+      );
+      expect(link).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          link?.dispatchEvent(new view.win.MouseEvent("mouseover", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      const policyReads = () =>
+        view.sent.filter((wire) => wire.url.endsWith("/api/targets/t-1")).length;
+      expect(policyReads()).toBe(1);
+      await loadTargetDetail("/dashboard/acme", "t-1");
+      expect(policyReads()).toBe(1);
+    } finally {
+      await view.unmount();
     }
   });
 });

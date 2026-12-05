@@ -22,7 +22,7 @@ import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { SectionCardTitle } from "../components/SectionCard";
-import { fetchJson, postForm, postJson, putJson } from "../api";
+import { fetchJson, postForm, postJson, putJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { workspaceRefOf } from "../routes";
 import { requestOwnership } from "../request-ownership";
@@ -239,23 +239,21 @@ export function AppInfoSection({
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
   async function refreshMetadata(): Promise<void> {
+    const githubAppId = app.github_app_id;
+    if (githubAppId === null) return;
     setRefreshing(true);
     try {
-      const res = await fetch(`${apiBase()}/api/apps/${app.github_app_id}/refresh-metadata`, {
-        method: "POST",
-        headers: { Accept: "application/json" },
-      });
-      const body = await res.text();
-      if (!res.ok) {
-        const failure: OpNotice = { kind: "error", message: settingsErrorMessage(locale, body, "common.saveFailed") };
-        setNotice(failure);
+      const answer = await refreshAppMetadata(apiBase(), githubAppId);
+      if (!answer.ok) {
+        setNotice({
+          kind: "error",
+          message: settingsErrorMessage(locale, answer.body, "common.saveFailed"),
+        });
         return;
       }
       const outcome: OpNotice = { kind: "success", message: t(locale, "settings.appInfoRefreshDone") };
       setNotice(outcome);
       await onReload?.();
-    } catch {
-      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
     } finally {
       setRefreshing(false);
     }
@@ -309,7 +307,7 @@ export function AppInfoSection({
           {credentialsSlot}
         </div>
       </div>
-      {canManage && onReload ? (
+      {canManage && onReload && app.github_app_id !== null ? (
         <div className="flex flex-col gap-2">
           <div>
             <Button type="button" variant="secondary" disabled={refreshing} onClick={() => void refreshMetadata()}>

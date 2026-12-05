@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { act, createElement, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
+import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 
 const boot: SpaBoot = {
@@ -78,11 +79,56 @@ describe("dashboard shell accessibility", () => {
         (anchor) => anchor.getAttribute("href") === "/dashboard/acme/apps",
       );
       expect(link).toBeDefined();
-      await act(async () => {
-        link?.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
-      });
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          link?.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
+        });
+        // Speculation waits for sustained intent before it reads.
+        expect(requested).not.toContain("/dashboard/acme/api/apps");
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
       expect(requested).toContain("/dashboard/acme/api/apps");
       expect(requested).toContain("/dashboard/acme/api/review-bots");
+    } finally {
+      globalThis.fetch = realFetch;
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+
+  test("hovering Members warms the route chunk, never a member read", async () => {
+    const realFetch = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requested.push(String(input));
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(shell("/dashboard/acme/apps")));
+      const link = [...container.querySelectorAll("a")].find(
+        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/members",
+      );
+      expect(link).toBeDefined();
+      jest.useFakeTimers();
+      try {
+        await act(async () => {
+          link?.dispatchEvent(new win.MouseEvent("mouseover", { bubbles: true }));
+          link?.dispatchEvent(new win.FocusEvent("focus", { bubbles: true }));
+        });
+        jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+        for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(requested.filter((url) => url.includes("/api/members"))).toEqual([]);
     } finally {
       globalThis.fetch = realFetch;
       await act(async () => root.unmount());

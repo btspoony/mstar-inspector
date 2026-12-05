@@ -1,5 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
+  CACHE_MAX_ENTRIES,
+  DEFAULT_MAX_AGE_MS,
+  DEFAULT_STALE_WHILE_REVALIDATE_MS,
+  PREFETCH_INTENT_MS,
+  PREFETCH_MAX_PER_WINDOW,
   cachedApiJson,
   clearQueryCache,
   invalidateApiPrefix,
@@ -114,6 +119,48 @@ describe("cachedApiJson", () => {
     await fresh.promise;
     expect(requests).toHaveLength(2);
   });
+
+  test("retention keeps at most CACHE_MAX_ENTRIES payloads", async () => {
+    for (let index = 0; index <= CACHE_MAX_ENTRIES; index += 1) {
+      await cachedApiJson(`/dashboard/acme/api/apps/${index}`).promise;
+    }
+    expect(cachedApiJson("/dashboard/acme/api/apps/0").snapshot).toBeNull();
+    expect(
+      cachedApiJson(`/dashboard/acme/api/apps/${CACHE_MAX_ENTRIES}`).snapshot,
+    ).not.toBeNull();
+  });
+
+  test("an expired payload is reclaimed instead of served as an arbitrarily stale read", async () => {
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await cachedApiJson("/dashboard/acme/api/apps/stale").promise;
+      clock.mockReturnValue(now + DEFAULT_MAX_AGE_MS + DEFAULT_STALE_WHILE_REVALIDATE_MS + 1);
+      const late = cachedApiJson("/dashboard/acme/api/apps/stale", {
+        staleWhileRevalidateMs: 10 * 60_000,
+      });
+      expect(late.snapshot).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("retention never drops an in-flight read another caller joins", async () => {
+    const held = Promise.withResolvers<Response>();
+    globalThis.fetch = (async () => held.promise) as unknown as typeof fetch;
+    const read = cachedApiJson<{ value: string }>("/dashboard/acme/api/apps/held");
+    const pending = read.promise;
+    globalThis.fetch = (async (input: RequestInfo | URL) => respond({ url: String(input) })) as typeof fetch;
+    for (let index = 0; index < CACHE_MAX_ENTRIES + 2; index += 1) {
+      await cachedApiJson(`/dashboard/acme/api/apps/${index}`).promise;
+    }
+    expect(cachedApiJson("/dashboard/acme/api/apps/held").promise).toBe(pending);
+    held.resolve(respond({ value: "held" }));
+    await expect(pending).resolves.toEqual({ value: "held" });
+    expect(cachedApiJson<{ value: string }>("/dashboard/acme/api/apps/held").snapshot).toEqual({
+      value: "held",
+    });
+  });
 });
 
 describe("invalidation", () => {
@@ -167,15 +214,60 @@ describe("invalidation", () => {
     });
   });
 
-  test("prefetch warms one read and a second hover is free", async () => {
-    prefetchApiJson("/dashboard/acme/api/targets");
-    await cachedApiJson("/dashboard/acme/api/targets").promise;
-    expect(requests).toHaveLength(1);
-    prefetchApiJson("/dashboard/acme/api/targets");
-    await cachedApiJson("/dashboard/acme/api/targets").promise;
-    expect(requests).toHaveLength(1);
-    expect(cachedApiJson("/dashboard/acme/api/targets").snapshot).toEqual({
-      url: "/dashboard/acme/api/targets",
+  test("an invalidated request's success never replaces the newer answer", async () => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return calls === 1 ? first.promise : second.promise;
+    }) as unknown as typeof fetch;
+
+    const stale = cachedApiJson<{ value: string }>("/dashboard/acme/api/apps");
+    const stalePromise = stale.promise;
+    invalidateApiPrefix("/api/apps");
+    const replacement = cachedApiJson<{ value: string }>("/dashboard/acme/api/apps");
+    const replacementPromise = replacement.promise;
+
+    second.resolve(respond({ value: "new" }));
+    await expect(replacementPromise).resolves.toEqual({ value: "new" });
+
+    first.resolve(respond({ value: "old" }));
+    await expect(stalePromise).resolves.toEqual({ value: "old" });
+    expect(cachedApiJson<{ value: string }>("/dashboard/acme/api/apps").snapshot).toEqual({
+      value: "new",
     });
+  });
+
+  test("prefetch waits for intent and bounds a row burst", async () => {
+    jest.useFakeTimers();
+    try {
+      for (const id of ["1", "2", "3", "4", "5"]) {
+        prefetchApiJson(`/dashboard/acme/api/targets/${id}`);
+      }
+      expect(requests).toHaveLength(0);
+      jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      expect(requests).toHaveLength(PREFETCH_MAX_PER_WINDOW);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("prefetch warms one read and a second hover is free", async () => {
+    jest.useFakeTimers();
+    try {
+      prefetchApiJson("/dashboard/acme/api/targets");
+      jest.advanceTimersByTime(PREFETCH_INTENT_MS + 1);
+      for (let flush = 0; flush < 4; flush += 1) await Promise.resolve();
+      expect(requests).toHaveLength(1);
+      await cachedApiJson("/dashboard/acme/api/targets").promise;
+      expect(requests).toHaveLength(1);
+      expect(cachedApiJson<{ url: string }>("/dashboard/acme/api/targets").snapshot).toEqual({
+        url: "/dashboard/acme/api/targets",
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

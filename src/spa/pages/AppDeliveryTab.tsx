@@ -101,7 +101,11 @@ export function AppDeliveryTab({
     forceNextRead.current = false;
     const freshFacets = refreshFacets.current;
     refreshFacets.current = false;
-    const includeFacets = freshFacets || facets.current === null;
+    // The default first page owns the facet-bearing read, so a warm remount
+    // asks the same address its initializer seeded instead of a cold twin.
+    const firstPage =
+      offset === 0 && filters.repo === "" && filters.since === "" && filters.type === "";
+    const includeFacets = freshFacets || facets.current === null || firstPage;
     const cached = cachedApiJson<unknown>(
       appDeliveriesUrl(apiBase(), appId, filters, offset, includeFacets),
       { force },

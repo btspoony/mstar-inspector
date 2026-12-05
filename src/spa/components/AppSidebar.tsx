@@ -16,12 +16,11 @@ import { spaClick } from "../spa-click";
 
 const NAV_ICONS = { repos: FolderGit2, apps: LayoutGrid, bots: Bot, members: Users, settings: Settings } as const;
 
-/** The reads each nav destination opens with; hover warms them before the click. */
+/** The reads each nav destination opens with; hover warms only reads that resolve through the cache. */
 const NAV_DATA: Record<string, readonly string[]> = {
   repos: ["/api/targets"],
   apps: ["/api/apps", "/api/review-bots"],
   bots: ["/api/review-bots"],
-  members: ["/api/members"],
 };
 
 const PAGE_CHUNKS: Record<string, () => Promise<unknown>> = {

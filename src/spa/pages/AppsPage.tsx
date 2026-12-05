@@ -14,7 +14,7 @@ import {
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
 import { saveDefaultApp } from "../api";
-import { cachedApiJson, prefetchApiJson } from "../query-cache";
+import { cachedApiJson } from "../query-cache";
 import { settingsErrorMessage } from "./settings-helpers";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
@@ -772,10 +772,6 @@ function AvailableAppCardView({
                 data-slot="app-card-open"
                 href={detailHref}
                 onClick={(event) => spaClick(detailHref, event)}
-                onMouseEnter={() =>
-                  prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)
-                }
-                onFocus={() => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)}
               >
                 {t(locale, "apps.cardOpen")}
               </a>
@@ -930,8 +926,6 @@ export function AppsList({
               href={hrefOf(app.github_app_id)}
               aria-label={t(locale, "apps.openAria", { name: appDisplayName(app) })}
               onClick={(event) => spaClick(hrefOf(app.github_app_id), event)}
-              onMouseEnter={() => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)}
-              onFocus={() => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`)}
             >
               {appDisplayName(app)}
             </a>
@@ -976,7 +970,6 @@ export function AppsList({
       rowProps={(app) => ({
         className: "cursor-pointer",
         onClick: (event) => spaClick(hrefOf(app.github_app_id), event),
-        onMouseEnter: () => prefetchApiJson(`${apiBase()}/api/apps/${app.github_app_id}`),
       })}
     />
   );

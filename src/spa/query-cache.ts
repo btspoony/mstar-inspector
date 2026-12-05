@@ -4,6 +4,13 @@ import { fetchJson } from "./api";
 export const DEFAULT_MAX_AGE_MS = 15_000;
 /** A stale snapshot stays renderable while it revalidates for this long. */
 export const DEFAULT_STALE_WHILE_REVALIDATE_MS = 300_000;
+/** Retention ceiling: a long browsing session reclaims its oldest payloads. */
+export const CACHE_MAX_ENTRIES = 64;
+/** Pointer intent must be sustained this long before a speculative read starts. */
+export const PREFETCH_INTENT_MS = 150;
+/** Speculative starts per window; crossing rows cannot fan out one GET per row. */
+export const PREFETCH_MAX_PER_WINDOW = 2;
+const PREFETCH_WINDOW_MS = 1_000;
 
 export type CachedApiOptions = {
   maxAgeMs?: number;
@@ -11,10 +18,24 @@ export type CachedApiOptions = {
   force?: boolean;
 };
 
-type CacheEntry = { value: unknown; storedAt: number; pending: Promise<unknown> | null };
+type CacheEntry = {
+  value: unknown;
+  storedAt: number;
+  /** `storedAt` plus the writing read's revalidation window; retention reaps past it. */
+  expiresAt: number;
+  pending: Promise<unknown> | null;
+};
 
 const entries = new Map<string, CacheEntry>();
 let cacheWindow: Window | null = null;
+const prefetchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let prefetchStarts: number[] = [];
+
+function resetSpeculation(): void {
+  for (const timer of prefetchTimers.values()) clearTimeout(timer);
+  prefetchTimers.clear();
+  prefetchStarts = [];
+}
 
 /**
  * The cache lives with one browsing context. A new `window` (a reload, a test's
@@ -24,9 +45,26 @@ function cacheForCurrentWindow(): Map<string, CacheEntry> {
   const current = typeof window === "undefined" ? null : window;
   if (current !== cacheWindow) {
     entries.clear();
+    resetSpeculation();
     cacheWindow = current;
   }
   return entries;
+}
+
+/**
+ * Retention: reap payloads past their revalidation window and, above the
+ * ceiling, the oldest settled payloads. An in-flight read is never reaped — it
+ * is the dedupe target another caller joins.
+ */
+function pruneCache(cache: Map<string, CacheEntry>, now: number): void {
+  for (const [key, entry] of cache) {
+    if (entry.pending === null && entry.expiresAt <= now) cache.delete(key);
+  }
+  if (cache.size <= CACHE_MAX_ENTRIES) return;
+  for (const [key, entry] of cache) {
+    if (cache.size <= CACHE_MAX_ENTRIES) return;
+    if (entry.pending === null) cache.delete(key);
+  }
 }
 
 /** Canonical address: parameter order never fractures a cache hit. */
@@ -46,17 +84,25 @@ function requestInto(
   cache: Map<string, CacheEntry>,
   key: string,
   url: string,
+  retentionMs: number,
 ): Promise<unknown> {
   const entry = cache.get(key);
   if (entry?.pending !== undefined && entry.pending !== null) return entry.pending;
-  const target: CacheEntry = entry ?? { value: undefined, storedAt: 0, pending: null };
+  const target: CacheEntry = entry ?? {
+    value: undefined,
+    storedAt: 0,
+    expiresAt: 0,
+    pending: null,
+  };
   const pending = fetchJson(url).then(
     (value) => {
       // An invalidation may have replaced this request while it was in flight;
       // only the entry still installed at this key may take the answer.
       if (cache.get(key) === target) {
+        const storedAt = Date.now();
         target.value = value;
-        target.storedAt = Date.now();
+        target.storedAt = storedAt;
+        target.expiresAt = storedAt + retentionMs;
         target.pending = null;
       }
       return value;
@@ -85,6 +131,7 @@ export function cachedApiJson<T>(
   options: CachedApiOptions = {},
 ): { snapshot: T | null; promise: Promise<T> } {
   const cache = cacheForCurrentWindow();
+  pruneCache(cache, Date.now());
   const key = normalizeCacheKey(url);
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   const staleWhileRevalidateMs =
@@ -102,16 +149,33 @@ export function cachedApiJson<T>(
       if (latest !== undefined && options.force !== true && latestAge < maxAgeMs) {
         started = Promise.resolve(latest.value as T);
       } else {
-        started = requestInto(cache, key, url) as Promise<T>;
+        started = requestInto(cache, key, url, maxAgeMs + staleWhileRevalidateMs) as Promise<T>;
       }
       return started;
     },
   };
 }
 
-/** Warm a route's read without changing any mounted view. */
+/**
+ * Warm a route's read without changing any mounted view. Speculation waits for
+ * sustained pointer intent and holds a per-window budget, so a pass over a list
+ * never starts one GET per row it crossed.
+ */
 export function prefetchApiJson(url: string): void {
-  void cachedApiJson(url).promise.catch(() => {});
+  cacheForCurrentWindow();
+  const key = normalizeCacheKey(url);
+  if (prefetchTimers.has(key)) return;
+  prefetchTimers.set(
+    key,
+    setTimeout(() => {
+      prefetchTimers.delete(key);
+      const now = Date.now();
+      prefetchStarts = prefetchStarts.filter((at) => now - at < PREFETCH_WINDOW_MS);
+      if (prefetchStarts.length >= PREFETCH_MAX_PER_WINDOW) return;
+      prefetchStarts.push(now);
+      void cachedApiJson(url).promise.catch(() => {});
+    }, PREFETCH_INTENT_MS),
+  );
 }
 
 function matchesPrefix(key: string, prefix: string): boolean {
@@ -132,4 +196,5 @@ export function invalidateApiPrefix(prefix: string): void {
 /** Drop the whole in-memory read cache (logout, workspace delete). */
 export function clearQueryCache(): void {
   cacheForCurrentWindow().clear();
+  resetSpeculation();
 }

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
@@ -311,5 +311,91 @@ describe("delivery facets are read once and reused", () => {
     const fresh = { ...page, repos: ["other/repo"], types: ["push"] };
     expect(withDeliveryFacets(fresh, facets)).toEqual(fresh);
     expect(withDeliveryFacets(page, null)).toEqual(page);
+  });
+});
+
+describe("delivery warm remount keeps one first-page identity", () => {
+  const FACETED = { deliveries: [], total: 40, repos: ["acme/web"], types: ["pull_request"] };
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  const flush = async () => {
+    for (let loop = 0; loop < 4; loop += 1) await act(async () => {});
+  };
+  const tab = () =>
+    createElement(AppDeliveryTab, {
+      locale: "en",
+      appId: "1",
+      summary: { last_webhook_at: null },
+    });
+
+  test("a fresh remount paints the seeded first page without a second read", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      urls.push(String(input));
+      return json(FACETED);
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    try {
+      const first = createRoot(container as unknown as Element);
+      await act(async () => first.render(tab()));
+      await flush();
+      expect(urls).toHaveLength(1);
+      await act(async () => first.unmount());
+
+      const second = createRoot(container as unknown as Element);
+      await act(async () => second.render(tab()));
+      await flush();
+      expect(container.textContent).not.toContain(t("en", "common.loading"));
+      expect(container.textContent).toContain(
+        t("en", "appDetail.delivery.pageRange", { from: 1, to: 20, total: 40 }),
+      );
+      expect(urls).toHaveLength(1);
+      await act(async () => second.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a stale first page that fails revalidation keeps its rows and shows a notice", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      urls.push(String(input));
+      return urls.length === 1 ? json(FACETED) : new Response("boom", { status: 500 });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    try {
+      const first = createRoot(container as unknown as Element);
+      await act(async () => first.render(tab()));
+      await flush();
+      await act(async () => first.unmount());
+
+      clock.mockReturnValue(now + 20_000);
+      const second = createRoot(container as unknown as Element);
+      await act(async () => second.render(tab()));
+      await flush();
+      expect(urls).toHaveLength(2);
+      expect(container.textContent).toContain(t("en", "common.loadFailed"));
+      expect(container.textContent).toContain(
+        t("en", "appDetail.delivery.pageRange", { from: 1, to: 20, total: 40 }),
+      );
+      expect(container.textContent).not.toContain(t("en", "common.loading"));
+      await act(async () => second.unmount());
+    } finally {
+      clock.mockRestore();
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 });

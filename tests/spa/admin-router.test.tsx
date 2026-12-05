@@ -11,6 +11,7 @@ const boot: SpaBoot = { locale: "en", login: "operator", name: null, isOperator:
 
 type Mounted = {
   win: Window;
+  sent: string[];
   text: () => string;
   click: (node: DomElement | null) => Promise<void>;
   cleanup: () => Promise<void>;
@@ -29,7 +30,9 @@ async function mountConsole(pathname: string, initialScreen: string): Promise<Mo
   const { win, cleanup } = installDom(`http://localhost${pathname}`);
   const bootHost: { __BOOT__?: SpaBoot } = win as unknown as { __BOOT__?: SpaBoot };
   bootHost.__BOOT__ = boot;
+  const sent: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
+    sent.push(String(input));
     const body = String(input).endsWith("/flags") ? { flags: [] } : { users: [] };
     return new Response(JSON.stringify(body), {
       status: 200,
@@ -53,6 +56,7 @@ async function mountConsole(pathname: string, initialScreen: string): Promise<Mo
 
   return {
     win,
+    sent,
     text,
     async click(node) {
       await act(async () => {
@@ -115,6 +119,36 @@ describe("admin client-side router", () => {
       expect(surface.text()).toContain("Server flags");
       expect(surface.win.document.getElementById("main")).not.toBeNull();
       expect(surface.win.document.activeElement?.id).toBe("main");
+    } finally {
+      await surface.cleanup();
+    }
+  });
+});
+
+describe("console screens read cold", () => {
+  test("returning to a screen starts its read again", async () => {
+    const surface = await mountConsole("/_internal_admin/flags", "Server flags");
+    try {
+      await act(async () => {
+        await import("../../src/spa/admin/UsersPage");
+      });
+      const users = surface.win.document.querySelector('a[href="/_internal_admin/users"]');
+      await surface.click(users);
+      await settle(
+        () => surface.win.document.getElementById("main")?.textContent ?? "",
+        "Users",
+      );
+      await act(async () => {
+        await import("../../src/spa/admin/FlagsPage");
+      });
+      const flags = surface.win.document.querySelector('a[href="/_internal_admin/flags"]');
+      await surface.click(flags);
+      await settle(
+        () => surface.win.document.getElementById("main")?.textContent ?? "",
+        "Server flags",
+      );
+      const flagReads = surface.sent.filter((url) => url === "/_internal_admin/api/flags");
+      expect(flagReads).toHaveLength(2);
     } finally {
       await surface.cleanup();
     }

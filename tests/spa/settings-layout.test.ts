@@ -28,6 +28,7 @@ import {
   githubAppSettingsUrl,
   reviewDepthOptions,
 } from "../../src/spa/pages/SettingsPage";
+import { refreshAppMetadata } from "../../src/spa/api";
 import { ProviderConfigForm } from "../../src/spa/pages/providers-dialogs";
 import { LoadedProvidersSection } from "../../src/spa/pages/settings-providers";
 import type { OpNotice } from "../../src/spa/pages/PageNotice";
@@ -1441,10 +1442,22 @@ describe("GitHub App identity card", () => {
       expect(t("zh_CN", "settings.appInfoDeliveryUrl")).toBe("Webhook URL：");
     });
 
-    test("refresh POSTs refresh-metadata by github_app_id; success reloads, failure resolves the keyed message and never reloads", () => {
-      const source = readSettingsSource();
-      expect(source).toContain("refresh-metadata");
-      expect(t("en", "settings.appInfoRefreshDone")).toBe("Identity refreshed from GitHub.");
+    test("refresh POSTs refresh-metadata by github_app_id; success reloads, failure resolves the keyed message and never reloads", async () => {
+      const realFetch = globalThis.fetch;
+      const calls: Array<{ url: string; method: string }> = [];
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        calls.push({ url: String(input), method: init?.method ?? "GET" });
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch;
+      try {
+        await refreshAppMetadata("/dashboard/acme", 123456);
+        expect(calls).toEqual([
+          { url: "/dashboard/acme/api/apps/123456/refresh-metadata", method: "POST" },
+        ]);
+        expect(t("en", "settings.appInfoRefreshDone")).toBe("Identity refreshed from GitHub.");
+      } finally {
+        globalThis.fetch = realFetch;
+      }
     });
 
     test("a transport failure (fetch rejects) shows the save-failure notice and never reloads", async () => {

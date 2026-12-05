@@ -3,8 +3,8 @@ import { createRoot } from "react-dom/client";
 import "./styles/fonts.css";
 import "./styles/tokens.css";
 import "./styles/shadcn-theme.css";
-import { initLocaleMessages } from "../i18n";
 import { readBoot } from "./boot";
+import { bootstrapSpa } from "./bootstrap";
 import { takeFlash } from "./flash";
 import { Layout } from "./Layout";
 import { DashboardPage } from "./pages";
@@ -32,15 +32,15 @@ function App() {
 
 // The active locale's copy must be registered before the first render: `t()`
 // stays synchronous for every component because this await runs first.
-async function start() {
-  await initLocaleMessages(readBoot().locale);
-  const root = document.getElementById("root");
-  if (!root) throw new Error("SPA root #root is missing");
-  createRoot(root).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
-}
-
-void start();
+void bootstrapSpa(
+  document.getElementById("root"),
+  readBoot().locale,
+  "workspace",
+  (root) => {
+    createRoot(root).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  },
+);
