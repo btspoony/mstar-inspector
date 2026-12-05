@@ -9,7 +9,6 @@ import {
   type AcquireInflightOptions,
   type InflightKey,
 } from "./inflight-store";
-import type * as InflightStoreModule from "./inflight-store";
 import { readAttemptCheckProof } from "./review-route-store";
 import type { D1Like, D1StatementLike } from "./types";
 import { createMigratedTestD1, type TestD1 } from "../../tests/store/helpers";
@@ -350,16 +349,51 @@ const ISO_T0 = new Date(T0).toISOString();
 const ISO_LATER = new Date(T0 + 60_000).toISOString();
 
 /**
- * Read through the Task 2 export. It is imported dynamically ON PURPOSE: the
- * static import cannot exist while these cases are supposed to fail against
- * current production code, and a static one would also break every
- * pre-existing case in this file.
+ * A test-only D1 seam: it fires the concurrent Check transition AFTER a
+ * positive proof read (or, for an implementation that does not read inside
+ * admission, immediately before the conflict update) and records that it
+ * fired. Production never sees it.
  */
-async function readHardStop(db: TestD1, attemptId: string, nowMs: number): Promise<boolean> {
-  const store = (await import("./inflight-store")) as typeof InflightStoreModule & {
-    readPriorHardStop: (db: D1Like, priorAttemptId: string, nowMs: number) => Promise<boolean>;
+function raceAdmission(db: TestD1, flip: () => void): { db: D1Like; fired: () => boolean } {
+  let fired = false;
+  const fire = () => {
+    if (fired) return;
+    fired = true;
+    flip();
   };
-  return store.readPriorHardStop(db, attemptId, nowMs);
+  const read = (stmt: D1StatementLike): D1StatementLike => ({
+    bind: (...values: unknown[]) => read(stmt.bind(...values)),
+    first: async <T = Record<string, unknown>>() => {
+      const row = await stmt.first<T>();
+      if (row !== null) fire();
+      return row;
+    },
+    all: <T = Record<string, unknown>>() => stmt.all<T>(),
+    run: <T = Record<string, unknown>>() => stmt.run<T>(),
+  });
+  const write = (stmt: D1StatementLike): D1StatementLike => ({
+    bind: (...values: unknown[]) => write(stmt.bind(...values)),
+    first: <T = Record<string, unknown>>() => stmt.first<T>(),
+    all: <T = Record<string, unknown>>() => stmt.all<T>(),
+    run: async <T = Record<string, unknown>>() => {
+      fire();
+      return stmt.run<T>();
+    },
+  });
+  return {
+    db: {
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        // The conflict update embeds the same handoff fragment, so the write
+        // must be recognised first; only a SELECT is a proof read.
+        if (sql.includes("INSERT INTO review_inflight")) return write(stmt);
+        if (sql.trimStart().startsWith("SELECT") && sql.includes("review_attempt_handoffs")) return read(stmt);
+        return stmt;
+      },
+      batch: (statements) => db.batch(statements),
+    },
+    fired: () => fired,
+  };
 }
 
 function inflightAttemptIds(db: TestD1): string[] {
@@ -422,7 +456,7 @@ async function seedHardStopFixture(
   return { attemptId };
 }
 
-async function acquireSuccessor(db: TestD1, attemptId: string) {
+async function acquireSuccessor(db: D1Like, attemptId: string) {
   return acquireInflight(db, KEY, {
     ...OPTS,
     attemptId: "attempt-successor",
@@ -437,7 +471,6 @@ describe("post-deadline succession", () => {
     const db = seededDb();
     const { attemptId } = await seedHardStopFixture(db);
     expect(await readAttemptCheckProof(db, attemptId)).toBe("remote-observed");
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(true);
 
     expect(await acquireSuccessor(db, attemptId)).toEqual({ ok: true });
     expect(inflightAttemptIds(db)).toEqual(["attempt-successor"]);
@@ -448,7 +481,6 @@ describe("post-deadline succession", () => {
     const { attemptId } = await seedHardStopFixture(db);
     db.raw.prepare("DELETE FROM review_attempt_handoffs WHERE attempt_id = ?").run(attemptId);
 
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
     expect(await acquireSuccessor(db, attemptId)).toMatchObject({
       ok: false,
       reason: "pr-held",
@@ -462,7 +494,6 @@ describe("post-deadline succession", () => {
     const db = seededDb();
     const { attemptId } = await seedHardStopFixture(db, { deadlineMs: null });
 
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
     expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
     expect(inflightAttemptIds(db)).toEqual([attemptId]);
   });
@@ -472,7 +503,6 @@ describe("post-deadline succession", () => {
     const { attemptId } = await seedHardStopFixture(db, { terminalMs: null });
 
     expect(await readAttemptCheckProof(db, attemptId)).toBe("absent");
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
     expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
     expect(inflightAttemptIds(db)).toEqual([attemptId]);
   });
@@ -482,20 +512,33 @@ describe("post-deadline succession", () => {
     const { attemptId } = await seedHardStopFixture(db, { recoveryState: "local-error" });
 
     expect(await readAttemptCheckProof(db, attemptId)).toBe("local-abandoned");
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
     expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
     expect(inflightAttemptIds(db)).toEqual([attemptId]);
   });
 
-  test("the proof is re-read at the write: done moving to pending refuses the takeover", async () => {
-    const db = seededDb();
-    const { attemptId } = await seedHardStopFixture(db);
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(true);
+  test("the proof is re-read at the write: a Check moving to pending after a positive read refuses the takeover", async () => {
+    const control = seededDb();
+    const controlPrior = await seedHardStopFixture(control);
+    expect(await readAttemptCheckProof(control, controlPrior.attemptId)).toBe("remote-observed");
+    expect(await acquireSuccessor(control, controlPrior.attemptId)).toEqual({ ok: true });
 
-    db.raw.prepare("UPDATE review_checks SET recovery_state = 'pending' WHERE id = ?").run(attemptId);
+    const raced = seededDb();
+    const { attemptId } = await seedHardStopFixture(raced);
+    expect(await readAttemptCheckProof(raced, attemptId)).toBe("remote-observed");
+    let flips = 0;
+    const seam = raceAdmission(raced, () => {
+      flips += 1;
+      raced.raw.prepare("UPDATE review_checks SET recovery_state = 'pending' WHERE id = ?").run(attemptId);
+    });
 
-    expect(await readHardStop(db, attemptId, T0 + 60_000)).toBe(false);
-    expect(await acquireSuccessor(db, attemptId)).toMatchObject({ ok: false, reason: "pr-held", heldExpired: false });
-    expect(inflightAttemptIds(db)).toEqual([attemptId]);
+    expect(await acquireSuccessor(seam.db, attemptId)).toMatchObject({
+      ok: false,
+      reason: "pr-held",
+      heldAttemptId: attemptId,
+      heldExpired: false,
+    });
+    expect(seam.fired()).toBe(true);
+    expect(flips).toBe(1);
+    expect(inflightAttemptIds(raced)).toEqual([attemptId]);
   });
 });
