@@ -245,6 +245,44 @@ function wrapDb(db: Database): TestD1 {
 export type TestD1 = D1Like & { raw: Database; readonly boundValueCounts?: readonly number[] };
 
 /**
+ * A `TestD1` that also answers `withSession`, which the production routes
+ * probe: every opened session reports ONE fixed bookmark and records its
+ * constraint, so a route's primary-vs-replica choice and its `X-D1-Bookmark`
+ * propagation are observable while statements run on the same database.
+ */
+export type SessionSpyD1 = TestD1 & {
+  withSession(constraintOrBookmark?: string): {
+    prepare(query: string): D1StatementLike;
+    batch(statements: D1StatementLike[]): Promise<D1BatchResult[]>;
+    getBookmark(): string | null;
+  };
+};
+
+/** Wrap `db` with a `withSession` that records each constraint it is opened with. */
+export function withSessionSpy(
+  db: TestD1,
+  bookmark: string | null = "bm-session-1",
+): { db: SessionSpyD1; constraints: string[] } {
+  const constraints: string[] = [];
+  const session = {
+    prepare: (query: string): D1StatementLike => db.prepare(query),
+    batch: (statements: D1StatementLike[]): Promise<D1BatchResult[]> => db.batch(statements),
+    getBookmark: (): string | null => bookmark,
+  };
+  const handle: SessionSpyD1 = {
+    raw: db.raw,
+    boundValueCounts: db.boundValueCounts,
+    prepare: (query) => db.prepare(query),
+    batch: (statements) => db.batch(statements),
+    withSession: (constraintOrBookmark = "first-unconstrained") => {
+      constraints.push(constraintOrBookmark);
+      return session;
+    },
+  };
+  return { db: handle, constraints };
+}
+
+/**
  * Create a fresh in-memory D1-like database with the earliest
  * review-store schema (0001 + 0002) applied. Each call returns an
  * independent database (tests must not share state). The underlying

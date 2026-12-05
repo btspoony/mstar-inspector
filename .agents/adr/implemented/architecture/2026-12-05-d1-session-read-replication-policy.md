@@ -20,6 +20,7 @@ Heavy analytics, history, and reporting endpoints query large multi-row aggregat
 - `sessionForRead` opens `db.withSession(bookmark || "first-unconstrained")` when `typeof db.withSession === "function"`, and returns `db` unchanged otherwise.
 - `sessionForPrimary` opens `db.withSession("first-primary")` when `typeof db.withSession === "function"`, and returns `db` unchanged otherwise.
 - `sessionBookmark` extracts `session.getBookmark?.() ?? null`.
+- `first-primary` pins only the session's FIRST statement to the primary. The statements after it are sequentially consistent with that first statement, but a replica may serve them, so a mutating handler performs its authorization and ownership reads ahead of every other statement on the primary session (or on the bare binding before it opens one).
 
 Only the following read-only analytics, history, and report handlers open `sessionForRead(db, readD1Bookmark(c))`, and only **after** primary auth, membership, target-ownership, and maintenance gates succeed:
 
@@ -31,6 +32,7 @@ All security-critical and configuration reads stay primary (`db` directly or `fi
 ### Read-your-writes bookmark propagation via short-lived cookie
 
 - Mutating HTTP requests (`POST`, `PUT`, `PATCH`, `DELETE`) in `dashboardApp` (`src/dashboard/index.ts`) and `adminApp` (`src/admin/index.ts`) run their DB work on `sessionForPrimary(db)`.
+- The two `GET` OAuth callbacks that write — the installation bind (`/dashboard/oauth/callback`) and the repository claim (`/dashboard/oauth/app-callback`) — open their own `sessionForPrimary(db)` because the method-based middleware cannot see them, and append the bookmark on their success path only.
 - `appendD1BookmarkCookie` reads `sessionBookmark(session)` and, when non-empty, appends `Set-Cookie: X-D1-Bookmark=<bookmark>; HttpOnly; SameSite=Lax; Path=/; Max-Age=60` (adding `; Secure` when the request URL scheme is `https:`) without overwriting existing `Set-Cookie` headers.
 - `readD1Bookmark` reads `D1_BOOKMARK_COOKIE` (`"X-D1-Bookmark"`) from the request cookie (falling back to the `X-D1-Bookmark` request header), so allowlisted read routes anchor their replica session at the caller's latest write bookmark.
 - Returned `D1DatabaseSession` objects implement `prepare` and `batch`, keeping compatibility with `runD1Batch` (`src/store/d1-batch.ts`) and direct `db.batch(...)` callers.
@@ -45,4 +47,5 @@ All security-critical and configuration reads stay primary (`db` directly or `fi
 
 - Heavy read-only analytics, pull-request, delivery, audit, usage, and duration-report endpoints benefit from nearby D1 read replicas with causal read-your-writes consistency for 60 seconds after any user or operator mutation.
 - Adding a new replica-eligible read route requires an explicit allowlist change after its primary auth/membership gate; non-allowlisted routes default to primary D1 execution.
+- A `GET` that writes must open its own primary session and append the bookmark on success: the method-based middleware covers only `POST`, `PUT`, `PATCH`, and `DELETE`.
 - Test doubles without `withSession` continue to run unchanged through the fallback path in `sessionForRead` and `sessionForPrimary`.

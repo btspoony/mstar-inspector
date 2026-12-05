@@ -11,7 +11,7 @@ import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
 import type { Env } from "../../src/worker/env";
 import { reviewedAt } from "../helpers/insights-dates";
 import { testAppPem } from "../helpers/rsa-key";
-import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, seedBot, seedTarget, withSessionSpy, type TestD1 } from "../store/helpers";
 
 const SESSION_SECRET = ["test", "perf", "wave", "budgets", "32-bytes!"].join("-");
 const ENCRYPTION_KEY = Buffer.alloc(32, 9).toString("base64");
@@ -557,5 +557,173 @@ describe("Task 4 D1 wave and statement budgets", () => {
     );
     expect(refreshed.status).toBe(200);
     expect(totalGitHubListingCalls).toBe(12);
+  });
+});
+
+/**
+ * The two GitHub answers the installation walk needs, counted so a cache hit
+ * and a fresh walk are distinguishable. `hold` blocks the FIRST listing.
+ */
+function stubInstallationWalk(
+  options: { hold?: Promise<void>; holdAfter?: () => void } = {},
+): { listings: () => number } {
+  let listings = 0;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (/\/app\/installations\/\d+\/access_tokens$/.test(url)) {
+      return new Response(JSON.stringify({ token: "tok-walk" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.startsWith("https://api.github.com/installation/repositories?")) {
+      listings += 1;
+      if (options.hold !== undefined && listings === 1) {
+        options.holdAfter?.();
+        await options.hold;
+      }
+      return new Response(
+        JSON.stringify({
+          total_count: 1,
+          repositories: [{ id: 5001, name: "api", owner: { login: "acme" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as typeof fetch;
+  return { listings: () => listings };
+}
+
+async function authedPost(path: string, login = OWNER): Promise<Request> {
+  const session = await createSessionValue(login, null, SESSION_SECRET);
+  return new Request(`https://worker.local${path}`, {
+    method: "POST",
+    headers: { Cookie: `${SESSION_COOKIE}=${session}` },
+  });
+}
+
+describe("installation repository cache ownership", () => {
+  const PICKER = "/dashboard/acme/api/apps/9101/installation-repositories";
+
+  async function warmWorld() {
+    const { db, appId } = await seedWorkspaceWorld();
+    // One installation nobody claimed: an OWNED App admits it, a SHARED App
+    // sees only this workspace's claims, so the scope changes the answer.
+    await createReviewBotsStore(db).upsertInstallation({
+      appId,
+      installationId: 501,
+      accountLogin: "org-501",
+      authoritative: true,
+    });
+    return { db, appId };
+  }
+
+  async function readPicker(db: TestD1, path = PICKER): Promise<{ repositories: unknown[] }> {
+    const res = await worker.fetch(await authedGet(path), envFor(db));
+    expect(res.status).toBe(200);
+    return (await res.json()) as { repositories: unknown[] };
+  }
+
+  test("the cache key carries the App scope, so a scope change re-walks", async () => {
+    const { db, appId } = await warmWorld();
+    const github = stubInstallationWalk();
+    expect((await readPicker(db)).repositories).toHaveLength(1);
+    expect(github.listings()).toBe(1);
+
+    db.raw
+      .prepare("UPDATE github_apps SET scope = 'shared', shared_at = ? WHERE id = ?")
+      .run("2026-10-02T00:00:00.000Z", appId);
+
+    // A fresh walk under the shared rule finds no bound installation; the
+    // cached owned-scope answer would have offered the unclaimed repository.
+    expect((await readPicker(db)).repositories).toEqual([]);
+    expect(github.listings()).toBe(1);
+  });
+
+  test("an invalidation from a mutation session reaches the base-binding entry", async () => {
+    const { db: baseDb } = await warmWorld();
+    // A session-capable double: the mutation routes open `first-primary`
+    // handles, and those handles must still drop the base-binding entry.
+    const { db } = withSessionSpy(baseDb);
+    const github = stubInstallationWalk();
+    await readPicker(db);
+    expect(github.listings()).toBe(1);
+
+    for (const action of ["disable", "enable"]) {
+      const res = await worker.fetch(
+        await authedPost(`/dashboard/acme/apps/9101/${action}`),
+        envFor(db),
+      );
+      expect(res.status).toBe(200);
+    }
+
+    expect((await readPicker(db)).repositories).toHaveLength(1);
+    expect(github.listings()).toBe(2);
+  });
+
+  test("an older in-flight walk cannot reinsert the entry an invalidation removed", async () => {
+    const { db: baseDb } = await warmWorld();
+    const { db } = withSessionSpy(baseDb);
+    const hold = Promise.withResolvers<void>();
+    const listingReached = Promise.withResolvers<void>();
+    const github = stubInstallationWalk({ hold: hold.promise, holdAfter: listingReached.resolve });
+
+    const pending = worker.fetch(await authedGet(PICKER), envFor(db));
+    await listingReached.promise;
+    for (const action of ["disable", "enable"]) {
+      const res = await worker.fetch(
+        await authedPost(`/dashboard/acme/apps/9101/${action}`),
+        envFor(db),
+      );
+      expect(res.status).toBe(200);
+    }
+    hold.resolve();
+    expect((await pending).status).toBe(200);
+    expect(github.listings()).toBe(1);
+
+    // The pre-invalidation walk is not a cache entry: this read must walk.
+    expect((await readPicker(db)).repositories).toHaveLength(1);
+    expect(github.listings()).toBe(2);
+  });
+
+  test("retained entries stay bounded, so the oldest pair is evicted", async () => {
+    const { db } = await seedWorkspaceWorld();
+    const github = stubInstallationWalk();
+    const box = createSecretbox(ENCRYPTION_KEY);
+    const pem = await testAppPem();
+    const store = createReviewBotsStore(db);
+    // One more than the retained-entry bound; each App gets one installation so
+    // every warm walk is exactly one GitHub listing call.
+    const appCount = 17;
+    for (let index = 0; index < appCount; index += 1) {
+      const id = `app-walk-${index}`;
+      await store.createApp({
+        id,
+        githubAppId: 9700 + index,
+        githubSlug: `walk-${index}`,
+        name: `Walk ${index}`,
+        privateKeyEnc: await box.encryptSecret(pem, `github_apps.private_key_enc:${id}`),
+        webhookSecretEnc: await box.encryptSecret(`secret-${index}`, `github_apps.webhook_secret_enc:${id}`),
+        createdBy: OWNER,
+        workspaceId: "ws-acme",
+        maxApps: null,
+      });
+      await store.upsertInstallation({
+        appId: id,
+        installationId: 800 + index,
+        accountLogin: `org-${index}`,
+        authoritative: true,
+      });
+    }
+    const pathFor = (githubAppId: number) =>
+      `/dashboard/acme/api/apps/${githubAppId}/installation-repositories`;
+
+    await readPicker(db, pathFor(9700));
+    for (let index = 1; index < appCount; index += 1) await readPicker(db, pathFor(9700 + index));
+    expect(github.listings()).toBe(appCount);
+
+    await readPicker(db, pathFor(9700));
+    expect(github.listings()).toBe(appCount + 1);
   });
 });

@@ -2359,15 +2359,18 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const now = new Date();
   const window = reviewUsageMonth(now);
+  // Only the usage aggregates ride the caller's replica bookmark. The plan,
+  // the shared-bot designation, and the quota profile/ceiling are LIVE
+  // configuration: a replica may still answer the previous plan.
   const [rows, plan, sharedBots] = await Promise.all([
     readReviewUsage(readDb, window, scope.workspaceId),
-    resolveWorkspacePlan(readDb, scope.workspaceId, mode, { includeAppCaps: false }),
-    createReviewBotsStore(readDb).listSharedBots(scope.workspaceId),
+    resolveWorkspacePlan(db, scope.workspaceId, mode, { includeAppCaps: false }),
+    createReviewBotsStore(db).listSharedBots(scope.workspaceId),
   ]);
   const row = rows[0];
   if (!row) return await tenantNotFound(c);
   const quota =
-    mode === "saas" ? await readWorkspaceQuota(readDb, scope.workspaceId, plan.id, now) : null;
+    mode === "saas" ? await readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : null;
   return c.json({
     month: window.month,
     sharedReviews: row.sharedReviews,
@@ -3094,7 +3097,7 @@ async function appStatusAction(
     if (outcome.outcome === "not_found") {
       return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
     }
-    invalidateInstallationReposCache(gate.db, app.id);
+    invalidateInstallationReposCache(c, app.id);
   } else {
     const outcome = await apps.setAppStatus(app.id, action === "disable" ? "disabled" : "active");
     if (outcome.outcome === "official_default_app") {
@@ -3103,7 +3106,7 @@ async function appStatusAction(
     if (outcome.outcome === "not_found") {
       return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "unknown app", 404);
     }
-    invalidateInstallationReposCache(gate.db, app.id);
+    invalidateInstallationReposCache(c, app.id);
   }
   return pinnedPostMutationResponse(c, DASHBOARD_SHELL_REDIRECT, "ok");
 }
@@ -4430,6 +4433,8 @@ function scopeSwitchRoute(kind: ScopeSwitchKind) {
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "confirm required" }, 409);
     }
+    // App scope decides which installations the picker may walk.
+    if (kind === "app") invalidateInstallationReposCache(c, entity.id);
     return c.json({ scope: outcome.scope, sharedAt: outcome.sharedAt });
   };
 }
@@ -4672,7 +4677,7 @@ const appRefreshMetadataRoute = async (c: DashboardContext): Promise<Response> =
   if (refresh.status !== "refreshed") {
     return settings400Response(c, landing, SETTINGS_400_KEYS.githubMetadataRefreshFailed);
   }
-  invalidateInstallationReposCache(member.db, app.id);
+  invalidateInstallationReposCache(c, app.id);
   return settingsPostResponse(c, landing, `Refreshed ${appDisplayName(refresh.row)} from GitHub.`);
 };
 
@@ -7454,8 +7459,11 @@ async function completeInstallationBind(
   if (user.login.toLowerCase() !== session.login.toLowerCase()) {
     return fail("common.oauth.bindDenied", 403, "user_mismatch");
   }
-  const db = dashboardD1(c.env);
-  if (!db) return c.text("dashboard storage is not configured", 500);
+  const rawDb = dashboardD1(c.env);
+  if (!rawDb) return c.text("dashboard storage is not configured", 500);
+  // A GET that writes: no method-based middleware opens a primary session for
+  // it, so open one here. The first statement is the manager check below.
+  const db = sessionForPrimary(rawDb);
   const manager = async () => {
     const access = await getWorkspaceAccessById(db, state.workspaceId, session.login);
     return access !== null && access.user !== null && canManageRole(access.role) ? access.user.id : null;
@@ -7567,7 +7575,8 @@ async function completeInstallationBind(
   if (outcome === "not_manager") return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   if (outcome === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unbindable");
   if (outcome === "unknown") return fail("common.oauth.bindUnavailable", 404, "unknown_installation");
-  invalidateInstallationReposCache(db, app.id);
+  invalidateInstallationReposCache(c, app.id);
+  appendD1BookmarkCookie(c, db);
   return c.redirect(state.returnTo, 302);
 }
 
@@ -7623,8 +7632,11 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
   if (!code) return fail("common.oauth.missingCode", 400, "missing_code");
   if (!GITHUB_CODE_SHAPE.test(code)) return fail("common.oauth.codeRejected", 400, "unsafe_code_shape");
 
-  const db = dashboardD1(c.env);
-  if (!db) return c.text("dashboard storage is not configured", 500);
+  const rawDb = dashboardD1(c.env);
+  if (!rawDb) return c.text("dashboard storage is not configured", 500);
+  // A GET that writes: open the primary session the method middleware cannot,
+  // before any statement, so every read below agrees with the claim batch.
+  const db = sessionForPrimary(rawDb);
   const apps = createReviewBotsStore(db);
 
   // 4. The App is still claimable by the state's workspace.
@@ -7743,7 +7755,7 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
     return fail("common.oauth.bindConflict", 409, "legacy_bound");
   }
   if (outcome.refused !== null) return fail("common.oauth.bindDenied", 403, outcome.refused);
-  invalidateInstallationReposCache(db, app.id);
+  invalidateInstallationReposCache(c, app.id);
 
   // 14. The signed result page reads what the batch landed. The attempt's own
   // counts ride a short-lived signed cookie bound to this login, App,
@@ -7760,6 +7772,7 @@ export async function appUserClaimCallback(c: DashboardContext): Promise<Respons
   c.header("Set-Cookie", serializeCookie(CLAIM_RESULT_COOKIE, resultCookie, CLAIM_RESULT_MAX_AGE_SEC), {
     append: true,
   });
+  appendD1BookmarkCookie(c, db);
   return c.redirect(state.returnTo, 302);
 }
 
@@ -8022,6 +8035,8 @@ const targetListRoute = async (c: DashboardContext): Promise<Response> => {
 };
 
 const INSTALLATION_REPOS_CACHE_TTL_MS = 30_000;
+/** Per-isolate entry ceiling: the TTL bounds reuse, this bounds retained payloads. */
+const INSTALLATION_REPOS_CACHE_MAX_ENTRIES = 16;
 const INSTALLATION_REPOS_CONCURRENCY = 5;
 
 type WalkedInstallationRepos = {
@@ -8033,22 +8048,47 @@ type WalkedInstallationRepos = {
   failures: number;
 };
 
-const installationReposCache = new WeakMap<
-  object,
-  Map<string, { expiresAt: number; value: WalkedInstallationRepos }>
->();
+type InstallationReposCacheBucket = {
+  /** Bumped by every invalidation, so an older in-flight walk cannot reinsert. */
+  version: number;
+  /** Keys are `workspaceId\0appId\0scope`: the walk's answer depends on all three. */
+  entries: Map<string, { expiresAt: number; value: WalkedInstallationRepos }>;
+};
 
-function cacheHostKey(db: object): object {
-  const raw = (db as { raw?: unknown }).raw;
-  return raw !== null && typeof raw === "object" ? raw : db;
+const installationReposCache = new WeakMap<object, InstallationReposCacheBucket>();
+
+/**
+ * The cache host is the STABLE base binding, never a request's session handle:
+ * a `first-primary` session keys its own WeakMap entry, so an invalidation
+ * through it would miss the entry the next picker read serves.
+ */
+function installationReposCacheHost(c: DashboardContext): object | null {
+  const base = dashboardD1(c.env);
+  if (base === null) return null;
+  if ("raw" in base) {
+    const raw = base.raw;
+    if (raw !== null && typeof raw === "object") return raw;
+  }
+  return base;
 }
 
-function invalidateInstallationReposCache(db: object, appId: string): void {
-  const entries = installationReposCache.get(cacheHostKey(db));
-  if (!entries) return;
-  const suffix = `\u0000${appId}`;
-  for (const key of entries.keys()) {
-    if (key.endsWith(suffix)) entries.delete(key);
+function installationReposCacheBucket(host: object): InstallationReposCacheBucket {
+  let bucket = installationReposCache.get(host);
+  if (!bucket) {
+    bucket = { version: 0, entries: new Map() };
+    installationReposCache.set(host, bucket);
+  }
+  return bucket;
+}
+
+function invalidateInstallationReposCache(c: DashboardContext, appId: string): void {
+  const host = installationReposCacheHost(c);
+  if (host === null) return;
+  const bucket = installationReposCacheBucket(host);
+  bucket.version += 1;
+  const suffix = `\u0000${appId}\u0000`;
+  for (const key of bucket.entries.keys()) {
+    if (key.includes(suffix)) bucket.entries.delete(key);
   }
 }
 
@@ -8077,16 +8117,25 @@ async function walkInstallationRepositories(
   app: GithubAppRow,
   workspaceId: string,
   encryptionKey: string | undefined,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; cacheHost?: object | null } = {},
 ): Promise<WalkedInstallationRepos | null> {
   if (!encryptionKey) return null;
-  const hostKey = cacheHostKey(db);
-  const cacheKey = `${workspaceId}\u0000${app.id}`;
+  const cacheHost = options.cacheHost ?? null;
+  // The scope is part of the identity: sharing or unsharing an App changes the
+  // installation-visibility rule the walk applied, not only the rows behind it.
+  const cacheKey = `${workspaceId}\u0000${app.id}\u0000${app.scope}`;
   const nowMs = Date.now();
-  if (!options.refresh) {
-    const cached = installationReposCache.get(hostKey)?.get(cacheKey);
-    if (cached !== undefined && cached.expiresAt > nowMs) {
-      return cached.value;
+  let bucket: InstallationReposCacheBucket | null = null;
+  let version = 0;
+  if (cacheHost !== null) {
+    bucket = installationReposCacheBucket(cacheHost);
+    version = bucket.version;
+    if (!options.refresh) {
+      const cached = bucket.entries.get(cacheKey);
+      if (cached !== undefined) {
+        if (cached.expiresAt > nowMs) return cached.value;
+        bucket.entries.delete(cacheKey);
+      }
     }
   }
 
@@ -8151,11 +8200,21 @@ async function walkInstallationRepositories(
     admittedBy,
     failures,
   };
-  if (failures === 0) {
-    let entries = installationReposCache.get(hostKey);
-    if (!entries) {
-      entries = new Map();
-      installationReposCache.set(hostKey, entries);
+  // An invalidation that landed while this walk was in flight owns the entry:
+  // its answer predates the change the invalidation was about, so it may not
+  // be reinserted. `refresh` walks still return their result to the caller.
+  if (failures === 0 && bucket !== null && bucket.version === version) {
+    const entries = bucket.entries;
+    entries.delete(cacheKey);
+    for (const [key, entry] of entries) {
+      if (entry.expiresAt <= nowMs) entries.delete(key);
+    }
+    // All entries share one TTL and are re-inserted at the tail, so insertion
+    // order is expiry order: the head is the entry closest to its deadline.
+    while (entries.size >= INSTALLATION_REPOS_CACHE_MAX_ENTRIES) {
+      const oldest = entries.keys().next();
+      if (oldest.done === true) break;
+      entries.delete(oldest.value);
     }
     entries.set(cacheKey, { expiresAt: Date.now() + INSTALLATION_REPOS_CACHE_TTL_MS, value: result });
   }
@@ -8178,7 +8237,7 @@ const appInstallationRepositoriesRoute = async (c: DashboardContext): Promise<Re
     app,
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
-    { refresh },
+    { refresh, cacheHost: installationReposCacheHost(c) },
   );
   if (walked === null || (walked.installations.length > 0 && walked.failures === walked.installations.length)) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);
@@ -8260,7 +8319,7 @@ const targetCreateRoute = async (c: DashboardContext): Promise<Response> => {
     app,
     member.scope.workspaceId,
     c.env.DASHBOARD_ENCRYPTION_KEY,
-    { refresh: true },
+    { refresh: true, cacheHost: installationReposCacheHost(c) },
   );
   if (walked === null || walked.failures > 0) {
     return c.json({ error: "installation_repositories_unavailable" }, 502);

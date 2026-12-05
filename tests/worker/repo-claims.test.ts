@@ -23,7 +23,7 @@ import worker from "../../src/worker/index";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { SESSION_COOKIE, createSessionValue, signValue, verifyValue } from "../../src/dashboard/session";
 import { mintAppUserState } from "../../src/dashboard/index";
-import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, seedWorkspaceMember, withSessionSpy, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import { t } from "../../src/i18n";
@@ -549,6 +549,29 @@ describe("AC-1: a repository admin who is no org owner claims through the setup 
     expect(resultHtml).toContain(`href="/dashboard/${WS_A}/apps?install=${GITHUB_APP_ID}"`);
     expect(resultHtml).toContain(">Continue installation</a>");
     expect(resultHtml).not.toContain(`href="/dashboard/${WS_A}/apps/${GITHUB_APP_ID}`);
+  });
+});
+
+describe("read-your-writes bookmark propagation", () => {
+  test("a successful claim opens a primary session and advances X-D1-Bookmark", async () => {
+    const base = await world();
+    stubGithub();
+    const flow = await startFlow(base, "alice", { workspaceId: WS_A });
+    // The callback is a GET that writes: the method middleware opens nothing
+    // for it, so the route's own primary session is the only one observed.
+    const { db, constraints } = withSessionSpy(base, "bm-claim-3");
+    gh.answers.set("code-bm", { login: "alice", repos: [repo(11)] });
+    const res = await request(
+      db,
+      `/dashboard/oauth/app-callback?code=code-bm&state=${encodeURIComponent(flow.state)}`,
+      { headers: { Cookie: `${await sessionCookie("alice")}; ${STATE_COOKIE}=${flow.stateCookie}` } },
+    );
+    expect(res.status).toBe(302);
+    expect(constraints).toEqual(["first-primary"]);
+    expect(res.headers.getSetCookie()).toContain(
+      "X-D1-Bookmark=bm-claim-3; HttpOnly; SameSite=Lax; Path=/; Max-Age=60; Secure",
+    );
+    expect(ownedIds(base, WS_A)).toEqual([11]);
   });
 });
 

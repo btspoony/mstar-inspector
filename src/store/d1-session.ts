@@ -44,6 +44,11 @@ export function sessionForRead<T extends object>(
 /**
  * Open a primary-anchored D1 session (`"first-primary"`) for mutations and
  * read-after-write consistency, returning `db` unchanged when `withSession` is absent.
+ *
+ * Limits: `"first-primary"` pins only the session's FIRST statement to the
+ * primary. Later statements are sequentially consistent with it but a replica
+ * may serve them, so a mutating handler runs its authorization/ownership reads
+ * ahead of every other statement on this session (or on the bare binding).
  */
 export function sessionForPrimary<T extends object>(db: T): D1SessionResult<T> {
   const candidate = db as T & { withSession?: (constraintOrBookmark?: string) => unknown };

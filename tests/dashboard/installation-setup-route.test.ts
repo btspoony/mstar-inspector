@@ -22,7 +22,7 @@ import {
 } from "../../src/dashboard/session";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { t } from "../../src/i18n";
-import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, seedWorkspaceMember, withSessionSpy, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { adminRepoProbe } from "../../src/dashboard/index";
 import { probeRepoAdmin } from "../../src/dashboard/github-app-metadata";
@@ -1030,6 +1030,47 @@ describe("the setup step-up completes the claim", () => {
     expect(
       db.raw.query("SELECT bot_id FROM app_install_bots WHERE github_app_id = ? AND workspace_id = ?").all(APP, SECOND),
     ).toEqual([{ bot_id: APP }]);
+  });
+
+  test("a successful bind opens a primary session and advances X-D1-Bookmark", async () => {
+    const base = await world({ scope: "shared", second: true });
+    const form = await formOf(base, "alice", SECOND);
+    const started = await confirm(base, "alice", { ...form, workspace: SECOND });
+    expect(started.status).toBe(302);
+    const state = new URL(started.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    stubInstallationAccount("reports");
+    // The callback is a GET that writes: no method middleware opened a session,
+    // so the only one observed is the route's own primary session.
+    const { db, constraints } = withSessionSpy(base, "bm-bind-7");
+    const callbackPath = `/dashboard/oauth/callback?code=abc123&state=${encodeURIComponent(state)}`;
+    const callback = await worker.fetch(
+      new Request(`https://worker.local${callbackPath}`, {
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+        },
+      }),
+      makeEnv(db),
+    );
+    expect(callback.status).toBe(302);
+    expect(constraints).toEqual(["first-primary"]);
+    expect(callback.headers.getSetCookie()).toContain(
+      "X-D1-Bookmark=bm-bind-7; HttpOnly; SameSite=Lax; Path=/; Max-Age=60; Secure",
+    );
+
+    // A refused callback writes nothing, so it advances no bookmark either.
+    const refused = await worker.fetch(
+      new Request(
+        `https://worker.local/dashboard/oauth/callback?state=${encodeURIComponent(state)}`,
+        {
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${await createSessionValue("alice", null, SESSION_SECRET)}; ${BIND_COOKIE}=${state}`,
+          },
+        },
+      ),
+      makeEnv(db),
+    );
+    expect(refused.status).toBe(400);
+    expect(refused.headers.getSetCookie().some((value) => value.startsWith("X-D1-Bookmark="))).toBe(false);
   });
 
   test("a repeat setup visit after the claim answers the fully-claimed notice, no new write", async () => {

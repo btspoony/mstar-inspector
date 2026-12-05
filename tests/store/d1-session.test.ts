@@ -304,6 +304,32 @@ describe("route-level primary-vs-replica and bookmark propagation", () => {
     }
   });
 
+  test("review usage keeps plan, shared-bot and quota configuration on primary and only aggregates on the replica", async () => {
+    const { base } = await seedWorld();
+    const { db, directQueries, sessions } = instrumentD1WithSessions(base);
+    const cookie = `${SESSION_COOKIE}=${await createSessionValue(OWNER, null, SESSION_SECRET)}`;
+    const res = await worker.fetch(
+      new Request("https://worker.local/dashboard/acme/api/settings/review-usage", {
+        headers: { Cookie: `${cookie}; ${D1_BOOKMARK_COOKIE}=bm-usage-1`, Accept: "application/json" },
+      }),
+      withSpaAssets(envFor(db)),
+    );
+    expect(res.status).toBe(200);
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.arg).toBe("bm-usage-1");
+    const replica = sessions[0]!.queries.join("\n");
+    // The usage aggregate is the read session's only work.
+    expect(replica).toMatch(/LEFT JOIN review_targets/i);
+    expect(replica).not.toMatch(/workspace_subscriptions/i);
+    expect(replica).not.toMatch(/quota_profiles/i);
+    expect(replica).not.toMatch(/FROM review_bots\s+r/i);
+    // Live configuration reads stayed on the primary handle.
+    const primary = directQueries.join("\n");
+    expect(primary).toMatch(/workspace_subscriptions/i);
+    expect(primary).toMatch(/quota_profiles/i);
+    expect(primary).toMatch(/FROM review_bots\s+r/i);
+  });
+
   test("allowlisted admin readDurationReport runs operatorLogin on primary and report query via sessionForRead", async () => {
     const { base } = await seedWorld();
     const { db, directQueries, sessions } = instrumentD1WithSessions(base);
