@@ -5,6 +5,7 @@ import "../../tests/helpers/cloudflare-workers-mock";
 import {
   acquireInflight,
   expireInflightStatement,
+  readPriorHardStop,
   releaseInflight,
   type AcquireInflightOptions,
   type InflightKey,
@@ -456,12 +457,12 @@ async function seedHardStopFixture(
   return { attemptId };
 }
 
-async function acquireSuccessor(db: D1Like, attemptId: string) {
+async function acquireSuccessor(db: D1Like, attemptId: string, now = ISO_LATER) {
   return acquireInflight(db, KEY, {
     ...OPTS,
     attemptId: "attempt-successor",
     ttlSeconds: 60,
-    now: ISO_LATER,
+    now,
     priorStopped: { attemptId },
   });
 }
@@ -540,5 +541,42 @@ describe("post-deadline succession", () => {
     expect(seam.fired()).toBe(true);
     expect(flips).toBe(1);
     expect(inflightAttemptIds(raced)).toEqual([attemptId]);
+  });
+
+  test("the proof is re-read at the write: a deadline moving to the future refuses the takeover", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db);
+    let flips = 0;
+    const seam = raceAdmission(db, () => {
+      flips += 1;
+      db.raw
+        .prepare("UPDATE review_attempt_handoffs SET deadline_ms = ? WHERE attempt_id = ?")
+        .run(T0 + 3_600_000, attemptId);
+    });
+
+    expect(await readPriorHardStop(seam.db, attemptId, T0 + 60_000)).toBe(true);
+    expect(seam.fired()).toBe(true);
+    expect(await acquireSuccessor(seam.db, attemptId)).toMatchObject({
+      ok: false,
+      reason: "pr-held",
+      heldAttemptId: attemptId,
+      heldExpired: false,
+    });
+    expect(flips).toBe(1);
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
+  });
+
+  test("an expired guard does not admit on a future deadline", async () => {
+    const db = seededDb();
+    const { attemptId } = await seedHardStopFixture(db, { deadlineMs: T0 + 3_600_000 });
+    expect(await readPriorHardStop(db, attemptId, T0 + 700_000)).toBe(false);
+
+    expect(await acquireSuccessor(db, attemptId, new Date(T0 + 700_000).toISOString())).toMatchObject({
+      ok: false,
+      reason: "pr-held",
+      heldAttemptId: attemptId,
+      heldExpired: true,
+    });
+    expect(inflightAttemptIds(db)).toEqual([attemptId]);
   });
 });

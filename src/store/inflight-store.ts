@@ -214,7 +214,7 @@ export async function acquireInflight(
         opts.attemptId,
         opts.priorStopped?.attemptId ?? "",
         opts.priorStopped?.attemptId ?? "",
-        now,
+        nowMs,
       );
     const written = await acquire.run();
     if (written.meta.changes === 1) return { ok: true };
