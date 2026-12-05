@@ -90,6 +90,7 @@ export type AppsPayload = {
     github_app_id: number;
     owned?: boolean;
     installed?: boolean;
+    scope?: "owned" | "shared";
     month?: { used_rp: number; owned: boolean; multiplier: number | null } | null;
     installations?: InstallationRow[];
     chain?: AppChainEntry[];
@@ -2327,6 +2328,7 @@ export function parseApps(data: unknown): AppsPayload | null {
     if (app.chain !== undefined && (!Array.isArray(app.chain) || !app.chain.every(isAppChainEntry))) {
       return null;
     }
+    if (app.scope !== undefined && app.scope !== "owned" && app.scope !== "shared") return null;
     if (app.month !== undefined && app.month !== null && !isAppsRowMonth(app.month)) return null;
     if (app.installations !== undefined && !isPendingInstallationList(app.installations)) return null;
   }
@@ -2430,6 +2432,7 @@ export function parseRepositoryApps(data: unknown): {
 export type ResolvedDefaultAppPayload = {
   bot_id: string | null;
   github_app_id: number | null;
+  official_workspace?: boolean;
   platform_app: { id: string; github_app_id: number; name: string; slug: string | null; installed: boolean } | null;
 };
 /**
@@ -2443,9 +2446,11 @@ export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | nul
   if (!isRecord(value)) return undefined;
   if (value.bot_id !== null && typeof value.bot_id !== "string") return undefined;
   if (value.github_app_id !== null && typeof value.github_app_id !== "number") return undefined;
+  if (value.official_workspace !== undefined && typeof value.official_workspace !== "boolean") return undefined;
+  const officialField = value.official_workspace === undefined ? {} : { official_workspace: value.official_workspace };
   const platform = value.platform_app;
   if (platform === null) {
-    return { bot_id: value.bot_id, github_app_id: value.github_app_id, platform_app: null };
+    return { bot_id: value.bot_id, github_app_id: value.github_app_id, ...officialField, platform_app: null };
   }
   if (!isRecord(platform)) return undefined;
   if (typeof platform.id !== "string" || platform.id.length === 0 ||
@@ -2455,6 +2460,7 @@ export function parseDefaultApp(value: unknown): ResolvedDefaultAppPayload | nul
   return {
     bot_id: value.bot_id,
     github_app_id: value.github_app_id,
+    ...officialField,
     platform_app: { id: platform.id, github_app_id: platform.github_app_id, name: platform.name,
       slug: platform.slug, installed: platform.installed },
   };

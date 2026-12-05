@@ -371,10 +371,15 @@ export function InstalledChainSection({
       data-slot="installed-chain"
       className="flex flex-col gap-3 border-b border-(--border-subtle) pt-4 pb-4 first:pt-1 last:border-b-0 last:pb-0"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1">
-        <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
-          {t(locale, "appDetail.installed.chainTitle")}
-        </h2>
+      <div className="flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2">
+        <div className="flex flex-col gap-1">
+          <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
+            {t(locale, "appDetail.installed.chainTitle")}
+          </h2>
+          <p className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+            {t(locale, "apps.chain.copy")}
+          </p>
+        </div>
         {canEditChain && mountableBots.length > 0 ? (
           <details data-slot="app-chain-add">
             <summary className="cursor-pointer text-sm text-muted-foreground">
@@ -400,7 +405,6 @@ export function InstalledChainSection({
           </details>
         ) : null}
       </div>
-      <p className="text-sm text-muted-foreground">{t(locale, "apps.chain.copy")}</p>
       <NoticeRegion notice={notice} />
       {chain.length === 0 ? (
         <p className="py-3 text-sm text-muted-foreground">{t(locale, "apps.chain.empty")}</p>
@@ -1018,7 +1022,7 @@ export function AppShareSection({
             type="button"
             role="switch"
             aria-checked={sharing}
-            variant="secondary"
+            variant={sharing ? "destructive-outline" : "secondary"}
             disabled={busy || stale !== null}
             onClick={() => {
               if (busy || stale !== null) return;
@@ -1026,7 +1030,7 @@ export function AppShareSection({
               else void submitScope("shared");
             }}
           >
-            {t(locale, "apps.shareAppSwitch")}
+            {t(locale, sharing ? "apps.shareAppStop" : "apps.shareAppSwitch")}
           </Button>
         </div>
         <NoticeRegion notice={stale ?? notice} />

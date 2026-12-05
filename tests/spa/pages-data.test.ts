@@ -1466,6 +1466,13 @@ describe("default App payload block", () => {
     expect(parseApps({ ...base, default_app: bare })?.default_app).toEqual(bare);
     expect(parseApps({ ...base, default_app: { ...block, bot_id: 7 } })).toBeNull();
     expect(parseApps({ ...base, default_app: { ...block, github_app_id: "4242" } })).toBeNull();
+    expect(parseApps({ ...base, default_app: { ...block, official_workspace: "yes" } })).toBeNull();
+    expect(parseApps({ ...base, default_app: { ...block, official_workspace: true } })?.default_app).toEqual({
+      ...block,
+      official_workspace: true,
+    });
+    expect(parseApps({ ...base, apps: [{ github_app_id: 1, scope: "shared" }] })?.apps[0]?.scope).toBe("shared");
+    expect(parseApps({ ...base, apps: [{ github_app_id: 1, scope: "public" }] })).toBeNull();
     expect(parseApps({ ...base, default_app: { ...block, platform_app: { slug: "platform-app" } } })).toBeNull();
     expect(parseApps({ ...base, default_app: { bot_id: null, github_app_id: null } })).toBeNull();
     expect(parseApps({ ...base, default_app: "platform-app" })).toBeNull();

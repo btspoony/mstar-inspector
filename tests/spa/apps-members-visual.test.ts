@@ -376,7 +376,17 @@ describe("empty-state copy (A6)", () => {
         state: "ok",
         payload: {
           viewer: { login: "mallory", role: "member" },
-          default_app: null,
+          default_app: {
+            bot_id: null,
+            github_app_id: null,
+            platform_app: {
+              id: "app-platform",
+              github_app_id: 1,
+              name: "Platform App",
+              slug: "platform",
+              installed: false,
+            },
+          },
           available_apps: [],
           apps: [],
         },

@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import type { Fetcher } from "@cloudflare/workers-types";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
-import { createSessionValue, SESSION_COOKIE } from "../../src/dashboard/session";
+import {
+  LAST_WORKSPACE_COOKIE,
+  SESSION_COOKIE,
+  createSessionValue,
+} from "../../src/dashboard/session";
 import { LOCALE_COOKIE } from "../../src/i18n";
 import { SPA_BOOT_MARKER } from "../../src/spa/boot";
 import { SPA_INDEX_HTML, htmlGetRequest } from "../helpers/spa";
@@ -344,7 +348,7 @@ describe("SPA dispatch", () => {
     expect(body).toContain('"login":null');
   });
 
-  test("removed member HTML navigation → session cookie expired + 302 login", async () => {
+  test("removed member HTML navigation → session and last-workspace cookies expired + 302 login", async () => {
     const { env, calls } = makeEnv({ DB: removedMemberDbStub() });
     const session = await createSessionValue("mallory", null, SESSION_SECRET);
     const res = await worker.fetch(
@@ -354,13 +358,16 @@ describe("SPA dispatch", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("/dashboard/login");
     const setCookie = res.headers.getSetCookie();
-    expect(setCookie).toHaveLength(1);
-    expect(setCookie[0]).toContain(`${SESSION_COOKIE}=;`);
-    expect(setCookie[0]).toContain("Max-Age=0");
+    expect(setCookie).toHaveLength(2);
+    for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+      const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
+      expect(cookie, name).toBeDefined();
+      expect(cookie).toContain("Max-Age=0");
+    }
     expect(calls).toEqual([]);
   });
 
-  test("removed member API/fetch → session cookie expired + 403 removedPage", async () => {
+  test("removed member API/fetch → session and last-workspace cookies expired + 403 removedPage", async () => {
     const { env, calls } = makeEnv({ DB: removedMemberDbStub() });
     const session = await createSessionValue("mallory", null, SESSION_SECRET);
     const res = await worker.fetch(
@@ -373,13 +380,16 @@ describe("SPA dispatch", () => {
     const body = await res.text();
     expect(body).toContain("Your dashboard access was removed");
     const setCookie = res.headers.getSetCookie();
-    expect(setCookie).toHaveLength(1);
-    expect(setCookie[0]).toContain(`${SESSION_COOKIE}=;`);
-    expect(setCookie[0]).toContain("Max-Age=0");
+    expect(setCookie).toHaveLength(2);
+    for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+      const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
+      expect(cookie, name).toBeDefined();
+      expect(cookie).toContain("Max-Age=0");
+    }
     expect(calls).toEqual([]);
   });
 
-  test("removed member on the login page → null-boot shell + expired session, no self-loop", async () => {
+  test("removed member on the login page → null-boot shell + expired session and last-workspace cookies, no self-loop", async () => {
     const { env, calls } = makeEnv({ DB: removedMemberDbStub() });
     const session = await createSessionValue("mallory", null, SESSION_SECRET);
     const res = await worker.fetch(
@@ -391,9 +401,12 @@ describe("SPA dispatch", () => {
     expect(body).toContain("window.__BOOT__=");
     expect(body).toContain('"login":null');
     const setCookie = res.headers.getSetCookie();
-    expect(setCookie).toHaveLength(1);
-    expect(setCookie[0]).toContain(`${SESSION_COOKIE}=;`);
-    expect(setCookie[0]).toContain("Max-Age=0");
+    expect(setCookie).toHaveLength(2);
+    for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+      const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
+      expect(cookie, name).toBeDefined();
+      expect(cookie).toContain("Max-Age=0");
+    }
     expect(calls).toEqual([{ method: "GET", pathname: "/index.html" }]);
   });
   test("a zh_CN shell declares its own language and title on the document", async () => {

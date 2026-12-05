@@ -836,11 +836,36 @@ describe("default App read block and PATCH write (route mapping)", () => {
 
     const res = await sessionFetch(APPS_FACE, "GET", "octocat", env);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { default_app: unknown };
+    const body = (await res.json()) as {
+      default_app: unknown;
+      apps: Array<{ bot_id: string; scope: string }>;
+    };
     expect(body.default_app).toEqual({
       bot_id: "app-second",
       github_app_id: 8102,
+      official_workspace: true,
       platform_app: { id: "app-second", github_app_id: 8102, name: "app-second", slug: "app-second", installed: true },
+    });
+    expect(body.apps.map((row) => ({ bot_id: row.bot_id, scope: row.scope }))).toEqual([
+      { bot_id: "app-first", scope: "owned" },
+      { bot_id: "app-second", scope: "shared" },
+    ]);
+  });
+
+  test("GET /api/apps reports official_workspace: false for a non-official workspace", async () => {
+    const { db, env } = await defaultAppWorld({
+      apps: [{ rowId: "app-first", githubAppId: 8101 }],
+    });
+    db.raw.prepare("DELETE FROM review_runtime_settings WHERE key = 'platform.official_workspace_id'").run();
+
+    const res = await sessionFetch(APPS_FACE, "GET", "octocat", env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { default_app: unknown };
+    expect(body.default_app).toEqual({
+      bot_id: "app-first",
+      github_app_id: 8101,
+      official_workspace: false,
+      platform_app: null,
     });
   });
 
@@ -864,6 +889,7 @@ describe("default App read block and PATCH write (route mapping)", () => {
     expect(body.default_app).toEqual({
       bot_id: "app-first",
       github_app_id: 8101,
+      official_workspace: true,
       platform_app: null,
     });
   });
@@ -902,6 +928,7 @@ describe("default App read block and PATCH write (route mapping)", () => {
     expect(((await res.json()) as { default_app: unknown }).default_app).toEqual({
       bot_id: "app-second",
       github_app_id: 8102,
+      official_workspace: true,
       platform_app: { id: "app-second", github_app_id: 8102, name: "app-second", slug: "app-second", installed: true },
     });
     expect(storedDefault(db)).toBe("app-second");

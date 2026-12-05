@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, mapAppToDefaultWorkspace } from "../store/helpers";
-import { setAppScope, setReviewBotScope } from "../../src/dashboard/apps-store";
+import { resolvePlatformApp, setAppScope, setReviewBotScope } from "../../src/dashboard/apps-store";
 import type { TestD1 } from "../store/helpers";
 
 /**
@@ -69,6 +69,14 @@ function botScope(db: TestD1, id: string) {
   };
 }
 
+function workspaceDefaultAppId(db: TestD1, workspaceId: string): string | null {
+  return (
+    db.raw.query("SELECT default_app_id FROM workspaces WHERE id = ?").get(workspaceId) as {
+      default_app_id: string | null;
+    }
+  ).default_app_id;
+}
+
 describe("the App share switch (github_apps.scope)", () => {
   test("owned → shared inside the official workspace writes the App column and its audit action", async () => {
     const db = createMigratedTestD1();
@@ -125,6 +133,69 @@ describe("the App share switch (github_apps.scope)", () => {
     expect(audits(db)[0]?.action).toBe("runtime.app_scope.set");
     expect(audits(db)[0]?.target_type).toBe("app");
   });
+
+  test("sharing an active App on the official workspace seeds default_app_id when unset without overwriting a valid default", async () => {
+    const db = createMigratedTestD1();
+    await seedPair(db, "app-first", 7111);
+    await seedPair(db, "app-second", 7112);
+    seedOfficialWorkspace(db, WS);
+    expect(workspaceDefaultAppId(db, WS)).toBeNull();
+    expect(await resolvePlatformApp(db)).toBeNull();
+
+    const first = await setAppScope(db, {
+      appId: "app-first",
+      scope: "shared",
+      actor: "operator",
+      now: NOW,
+    });
+    expect(first).toEqual({ outcome: "ok", scope: "shared", sharedAt: NOW });
+    expect(workspaceDefaultAppId(db, WS)).toBe("app-first");
+    expect((await resolvePlatformApp(db))?.id).toBe("app-first");
+
+    // Sharing a second active App keeps the existing valid platform default intact.
+    const second = await setAppScope(db, {
+      appId: "app-second",
+      scope: "shared",
+      actor: "operator",
+      now: LATER,
+    });
+    expect(second).toEqual({ outcome: "ok", scope: "shared", sharedAt: LATER });
+    expect(workspaceDefaultAppId(db, WS)).toBe("app-first");
+    expect((await resolvePlatformApp(db))?.id).toBe("app-first");
+  });
+
+  test("sharing an active App replaces a stale default_app_id, while a disabled App never seeds it", async () => {
+    const db = createMigratedTestD1();
+    await seedPair(db, "app-stale", 7113);
+    await seedPair(db, "app-disabled", 7114);
+    await seedPair(db, "app-live", 7115);
+    seedOfficialWorkspace(db, WS);
+    // Point default_app_id at an unshared (stale) App.
+    db.raw.prepare("UPDATE workspaces SET default_app_id = 'app-stale' WHERE id = ?").run(WS);
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = 'app-disabled'").run();
+
+    // Sharing a disabled App must not seed default_app_id.
+    const disabled = await setAppScope(db, {
+      appId: "app-disabled",
+      scope: "shared",
+      actor: "operator",
+      now: NOW,
+    });
+    expect(disabled).toEqual({ outcome: "ok", scope: "shared", sharedAt: NOW });
+    expect(workspaceDefaultAppId(db, WS)).toBe("app-stale");
+    expect(await resolvePlatformApp(db)).toBeNull();
+
+    // Sharing an active App replaces the stale reference atomically.
+    const live = await setAppScope(db, {
+      appId: "app-live",
+      scope: "shared",
+      actor: "operator",
+      now: LATER,
+    });
+    expect(live).toEqual({ outcome: "ok", scope: "shared", sharedAt: LATER });
+    expect(workspaceDefaultAppId(db, WS)).toBe("app-live");
+    expect((await resolvePlatformApp(db))?.id).toBe("app-live");
+  });
 });
 
 describe("the bot share switch (review_bots.scope)", () => {
@@ -143,8 +214,9 @@ describe("the bot share switch (review_bots.scope)", () => {
 
     expect(outcome).toEqual({ outcome: "ok", scope: "shared", sharedAt: NOW });
     expect(botScope(db, "bot-share")).toEqual({ scope: "shared", shared_at: NOW });
-    // The bot switch does NOT write the App column.
+    // The bot switch does NOT write the App column or the official default App.
     expect(appScope(db, "bot-share")).toEqual({ scope: "owned", shared_at: null });
+    expect(workspaceDefaultAppId(db, WS)).toBeNull();
     expect(audits(db)).toEqual([
       {
         action: "runtime.bot_scope.set",

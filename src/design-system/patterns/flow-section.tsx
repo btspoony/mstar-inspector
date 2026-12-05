@@ -23,7 +23,7 @@ export function FlowSection({
     >
       <div
         data-slot="flow-section-header"
-        className="flex flex-wrap items-baseline justify-between gap-x-3.5 gap-y-1"
+        className="flex flex-col gap-1"
       >
         <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
           {title}

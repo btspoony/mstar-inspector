@@ -18,6 +18,17 @@ export const FIRST_INSTANCE_MAX_AGE_SEC = 120;
 const FIRST_INSTANCE_KIND = "first-instance";
 
 /**
+ * Signed, login-bound preference naming the workspace this user most recently
+ * visited or selected. Landing redirects (`/dashboard`, `/dashboard/apps`,
+ * OAuth completion) honor it only when the signature verifies for the current
+ * login and the workspace is still a live membership; explicit workspace URLs
+ * are never overridden by it.
+ */
+export const LAST_WORKSPACE_COOKIE = "__Host-mstar-last-workspace";
+export const LAST_WORKSPACE_MAX_AGE_SEC = 60 * 60 * 24 * 30;
+const LAST_WORKSPACE_KIND = "last-workspace";
+
+/**
  * The session cookie's payload. `kind` is the namespace marker: the same secret
  * signs every other cookie (OAuth state, first-instance marker, the setup
  * intent), so a verifier that accepts any well-shaped payload would let one
@@ -207,6 +218,63 @@ export async function readFirstInstanceValue(
   if (payload.login !== login) return false;
   if (typeof payload.exp !== "number") return false;
   return payload.exp > Math.floor(nowMs / 1000);
+}
+
+/**
+ * Mint a signed, login-bound last-workspace preference value carrying
+ * `{ kind: "last-workspace", login, workspaceId, iat, exp }`.
+ */
+export async function createLastWorkspaceValue(
+  login: string,
+  workspaceId: string,
+  secret: string,
+  nowMs = Date.now(),
+): Promise<string> {
+  const nowSec = Math.floor(nowMs / 1000);
+  return signValue(
+    JSON.stringify({
+      kind: LAST_WORKSPACE_KIND,
+      login,
+      workspaceId,
+      iat: nowSec,
+      exp: nowSec + LAST_WORKSPACE_MAX_AGE_SEC,
+    }),
+    secret,
+  );
+}
+
+/**
+ * Verify a last-workspace cookie value for THIS login. Returns `workspaceId`
+ * only when the HMAC signature verifies, `kind === "last-workspace"`,
+ * `payload.login === login`, `workspaceId` is a non-empty string, and the
+ * token has not expired; otherwise null.
+ */
+export async function readLastWorkspaceValue(
+  value: string | undefined,
+  login: string,
+  secret: string,
+  nowMs = Date.now(),
+): Promise<string | null> {
+  if (!value) return null;
+  const raw = await verifyValue(value, secret);
+  if (!raw) return null;
+  let payload: { kind?: unknown; login?: unknown; workspaceId?: unknown; exp?: unknown };
+  try {
+    payload = JSON.parse(raw) as {
+      kind?: unknown;
+      login?: unknown;
+      workspaceId?: unknown;
+      exp?: unknown;
+    };
+  } catch {
+    return null;
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  if (payload.kind !== LAST_WORKSPACE_KIND) return null;
+  if (payload.login !== login) return null;
+  if (typeof payload.workspaceId !== "string" || payload.workspaceId.length === 0) return null;
+  if (typeof payload.exp !== "number") return null;
+  return payload.exp > Math.floor(nowMs / 1000) ? payload.workspaceId : null;
 }
 
 export function randomToken(byteLength = 16): string {

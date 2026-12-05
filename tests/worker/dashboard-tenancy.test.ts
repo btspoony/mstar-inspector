@@ -3,7 +3,13 @@ import { Hono } from "hono";
 import type { ReactElement } from "react";
 import worker from "../../src/worker/index";
 import { requireMember, type DashboardVariables } from "../../src/dashboard/index";
-import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import {
+  LAST_WORKSPACE_COOKIE,
+  SESSION_COOKIE,
+  createLastWorkspaceValue,
+  createSessionValue,
+  readLastWorkspaceValue,
+} from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
@@ -1638,4 +1644,192 @@ describe("a mid-flight demotion cannot finish the flow", () => {
     expect(await res.text()).toContain('action="/dashboard/manifest/commit"');
   });
 
+});
+
+describe("last-workspace preference & anti-cross-workspace isolation", () => {
+  function extractLastWorkspaceCookie(res: Response): string | null {
+    const header = res.headers
+      .getSetCookie()
+      .find((c) => c.startsWith(`${LAST_WORKSPACE_COOKIE}=`) && !c.includes("Max-Age=0"));
+    if (header === undefined) return null;
+    return header.split(";")[0]!.slice(LAST_WORKSPACE_COOKIE.length + 1);
+  }
+
+  test("/dashboard and /dashboard/apps honor a valid last-workspace cookie for a multi-workspace member", async () => {
+    const { db, users } = tenancyFixture();
+    seedMembership(db, "ws-other", users.wsOwner, "admin");
+    const pref = await createLastWorkspaceValue("dana", "ws-other", SESSION_SECRET);
+    const env = withSpaAssets(envFor(db));
+
+    for (const root of ["/dashboard", "/dashboard/apps"]) {
+      const res = await worker.fetch(
+        await authedRequest(root, "dana", {
+          accept: "text/html",
+          extraCookies: { [LAST_WORKSPACE_COOKIE]: pref },
+        }),
+        env,
+      );
+      expect(res.status, root).toBe(302);
+      expect(res.headers.get("Location"), root).toBe("/dashboard/ws-other/repos");
+    }
+  });
+
+  test("explicit /dashboard/:workspaceRef/... URLs are NEVER overridden by the cookie, and direct member navigation refreshes it to canonical id", async () => {
+    const { db, users } = tenancyFixture();
+    seedMembership(db, "ws-other", users.wsOwner, "admin");
+    const pref = await createLastWorkspaceValue("dana", "ws-other", SESSION_SECRET);
+    const env = withSpaAssets(envFor(db));
+
+    // Visiting ws-acme via its slug "acme" while cookie points to ws-other must render acme and refresh cookie to canonical id ws-acme
+    const res = await worker.fetch(
+      await authedRequest("/dashboard/acme/apps", "dana", {
+        accept: "text/html",
+        extraCookies: { [LAST_WORKSPACE_COOKIE]: pref },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const boot = bootOf(await res.text());
+    expect(boot.workspaceRef).toBe("acme");
+    const refreshed = extractLastWorkspaceCookie(res);
+    expect(refreshed).not.toBeNull();
+    expect(await readLastWorkspaceValue(refreshed!, "dana", SESSION_SECRET)).toBe("ws-acme");
+  });
+
+  test("revoked membership or soft-deleted workspace in cookie falls back cleanly to live first membership", async () => {
+    const { db, users } = tenancyFixture();
+    seedMembership(db, "ws-other", users.wsOwner, "admin");
+    const pref = await createLastWorkspaceValue("dana", "ws-other", SESSION_SECRET);
+    const env = withSpaAssets(envFor(db));
+
+    // Revoke dana's membership in ws-other
+    seed(db, "DELETE FROM workspace_members WHERE workspace_id = 'ws-other' AND user_id = ?", users.wsOwner);
+    const afterRevoke = await worker.fetch(
+      await authedRequest("/dashboard", "dana", {
+        accept: "text/html",
+        extraCookies: { [LAST_WORKSPACE_COOKIE]: pref },
+      }),
+      env,
+    );
+    expect(afterRevoke.status).toBe(302);
+    expect(afterRevoke.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+
+    // Re-add membership and soft-delete ws-other
+    seedMembership(db, "ws-other", users.wsOwner, "admin");
+    seed(db, "UPDATE workspaces SET deleted_at = ? WHERE id = 'ws-other'", new Date().toISOString());
+    const afterDelete = await worker.fetch(
+      await authedRequest("/dashboard", "dana", {
+        accept: "text/html",
+        extraCookies: { [LAST_WORKSPACE_COOKIE]: pref },
+      }),
+      env,
+    );
+    expect(afterDelete.status).toBe(302);
+    expect(afterDelete.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+  });
+
+  test("cross-user cookie is ignored on landing and falls back to the caller's own first membership", async () => {
+    const { db, users } = tenancyFixture();
+    seedMembership(db, "ws-other", users.wsOwner, "admin");
+    const foreignPref = await createLastWorkspaceValue("eve", "ws-other", SESSION_SECRET);
+    const env = withSpaAssets(envFor(db));
+
+    const res = await worker.fetch(
+      await authedRequest("/dashboard", "dana", {
+        accept: "text/html",
+        extraCookies: { [LAST_WORKSPACE_COOKIE]: foreignPref },
+      }),
+      env,
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+  });
+
+  test("POST /:workspaceRef/api/workspace-preference persists canonical workspaceId for members and rejects outsiders", async () => {
+    const { db, users } = tenancyFixture();
+    seedMembership(db, "ws-other", users.wsMember, "member");
+    const env = withSpaAssets(envFor(db));
+
+    // Plain member posting by slug gets 204 and canonical workspace id in signed cookie
+    const memberRes = await worker.fetch(
+      await authedRequest("/dashboard/other/api/workspace-preference", "mallory", {
+        method: "POST",
+      }),
+      env,
+    );
+    expect(memberRes.status).toBe(204);
+    const saved = extractLastWorkspaceCookie(memberRes);
+    expect(saved).not.toBeNull();
+    expect(await readLastWorkspaceValue(saved!, "mallory", SESSION_SECRET)).toBe("ws-other");
+
+    // Non-member outsider gets 404 and NO cookie
+    const outsiderRes = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/workspace-preference", "bob", {
+        method: "POST",
+      }),
+      env,
+    );
+    expect(outsiderRes.status).toBe(404);
+    expect(extractLastWorkspaceCookie(outsiderRes)).toBeNull();
+
+    // Unknown workspace gets 404 and NO cookie
+    const unknownRes = await worker.fetch(
+      await authedRequest("/dashboard/no-such-ws/api/workspace-preference", "dana", {
+        method: "POST",
+      }),
+      env,
+    );
+    expect(unknownRes.status).toBe(404);
+    expect(extractLastWorkspaceCookie(unknownRes)).toBeNull();
+  });
+
+  test("non-member shell navigation and supportOnly operator visits never set last-workspace cookie", async () => {
+    const { db } = tenancyFixture();
+    const opLogin = "ops-support";
+    seedUser(db, opLogin, "member");
+    const now = new Date().toISOString();
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    seed(
+      db,
+      `INSERT INTO support_grants (id, workspace_id, operator_login, reason, granted_by, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      "grant-1",
+      "ws-acme",
+      opLogin,
+      "investigate",
+      "dana",
+      now,
+      future,
+    );
+    const env = withSpaAssets({
+      ...envFor(db),
+      DEPLOYMENT_MODE: "saas",
+      PLATFORM_OPERATORS: opLogin,
+    });
+
+    // Non-member shell GET does not set cookie
+    const outsiderShell = await worker.fetch(
+      await authedRequest("/dashboard/acme/apps", "bob", { accept: "text/html" }),
+      env,
+    );
+    expect(outsiderShell.status).toBe(200);
+    expect(extractLastWorkspaceCookie(outsiderShell)).toBeNull();
+
+    // Operator with supportOnly grant: shell GET does NOT set cookie
+    const opShell = await worker.fetch(
+      await authedRequest("/dashboard/acme/repos", opLogin, { accept: "text/html" }),
+      env,
+    );
+    expect(opShell.status).toBe(200);
+    expect(bootOf(await opShell.text()).supportOnly).toBe(true);
+    expect(extractLastWorkspaceCookie(opShell)).toBeNull();
+
+    // Operator with supportOnly grant: POST preference is forbidden (403) and sets NO cookie
+    const opPost = await worker.fetch(
+      await authedRequest("/dashboard/acme/api/workspace-preference", opLogin, { method: "POST" }),
+      env,
+    );
+    expect(opPost.status).toBe(403);
+    expect(extractLastWorkspaceCookie(opPost)).toBeNull();
+  });
 });

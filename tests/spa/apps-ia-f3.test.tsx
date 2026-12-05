@@ -401,6 +401,125 @@ describe("default-App selector", () => {
     expect(markup).not.toContain(t("en", "common.saveFailed"));
   });
 
+  test("single-App selector offers a save button only for an official workspace's shared active owned App not yet stored as platform default", () => {
+    const officialUnstoredShared = renderApps(
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: true,
+            scope: "shared",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      }),
+    );
+    expect(officialUnstoredShared).toContain('data-slot="default-app-save"');
+    expect(officialUnstoredShared).toContain(t("en", "apps.defaultApp.save"));
+
+    // Non-official Pro / self-hosted workspace with platform_app === null must NOT show the save button.
+    const nonOfficialOrSelfHosted = renderApps(
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: true,
+            scope: "owned",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: false, platform_app: null },
+      }),
+    );
+    expect(nonOfficialOrSelfHosted).toContain('data-slot="default-app-single"');
+    expect(nonOfficialOrSelfHosted).not.toContain('data-slot="default-app-save"');
+
+    // Official workspace whose sole owned active App is still unshared must NOT offer a button that 409s,
+    // even when default_app.bot_id differs (e.g. null).
+    for (const default_app of [
+      { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      { bot_id: null, github_app_id: null, official_workspace: true, platform_app: null },
+    ]) {
+      const officialUnshared = renderApps(
+        selectorPayload({
+          apps: [
+            app({
+              github_app_id: 101,
+              bot_id: "bot-1",
+              github_name: "Only App",
+              owned: true,
+              scope: "owned",
+              status: "active",
+            }),
+          ],
+          default_app,
+        }),
+      );
+      expect(officialUnshared).not.toContain('data-slot="default-app-save"');
+    }
+
+    const alreadyStored = renderApps(
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: true,
+            scope: "shared",
+            status: "active",
+          }),
+        ],
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 101,
+          official_workspace: true,
+          platform_app: { id: "bot-1", github_app_id: 101, name: "Only App", slug: "only", installed: true },
+        },
+      }),
+    );
+    expect(alreadyStored).not.toContain('data-slot="default-app-save"');
+
+    const installedOnly = renderApps(
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: false,
+            scope: "shared",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      }),
+    );
+    expect(installedOnly).not.toContain('data-slot="default-app-save"');
+
+    const disabled = renderApps(
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: true,
+            scope: "shared",
+            status: "disabled",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      }),
+    );
+    expect(disabled).not.toContain('data-slot="default-app-save"');
+  });
+
   test("a member renders neither the control nor the Free statement", () => {
     for (const planFixed of [false, true]) {
       const markup = renderApps(selectorPayload({ viewer: { login: "mallory", role: "member" } }), {
@@ -659,6 +778,126 @@ describe("default-App selector (mounted)", () => {
     );
     try {
       expect(view.trigger()).toContain("First App");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("single-App save button persists official default_app_id in one click and clears once platform_app resolves", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: true,
+            scope: "shared",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      }),
+      {
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 101,
+          official_workspace: true,
+          platform_app: { id: "bot-1", github_app_id: 101, name: "Only App", slug: "first", installed: true },
+        },
+      },
+    );
+    try {
+      const saveBtn = view.win.document.querySelector('[data-slot="default-app-save"]');
+      expect(saveBtn).not.toBeNull();
+      await act(async () => {
+        saveBtn?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(view.win.document.querySelector('[data-slot="default-app-save"]')).toBeNull();
+      expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("multi-App official workspace with unstored platform default also offers 1-click save beside the dropdown", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "First App",
+            owned: true,
+            scope: "shared",
+            status: "active",
+          }),
+          app({
+            github_app_id: 102,
+            bot_id: "bot-2",
+            github_name: "Second App",
+            owned: true,
+            scope: "owned",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: true, platform_app: null },
+      }),
+      {
+        default_app: {
+          bot_id: "bot-1",
+          github_app_id: 101,
+          official_workspace: true,
+          platform_app: { id: "bot-1", github_app_id: 101, name: "First App", slug: "first", installed: true },
+        },
+      },
+    );
+    try {
+      expect(view.trigger()).toContain("First App");
+      const saveBtn = view.win.document.querySelector('[data-slot="default-app-save"]');
+      expect(saveBtn).not.toBeNull();
+      await act(async () => {
+        saveBtn?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const write = view.sent.find((wire) => wire.method === "PATCH");
+      expect(write?.url).toBe("/dashboard/acme/api/default-app");
+      expect(write?.body).toBe(JSON.stringify({ bot_id: "bot-1" }));
+      expect(view.win.document.querySelector('[data-slot="default-app-save"]')).toBeNull();
+      expect(view.text()).toContain(t("en", "apps.defaultApp.saved"));
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("non-official or self-hosted single-App workspace with platform_app null renders plain display with no save button", async () => {
+    const view = await mountApps(
+      PRO_BOOT,
+      selectorPayload({
+        apps: [
+          app({
+            github_app_id: 101,
+            bot_id: "bot-1",
+            github_name: "Only App",
+            owned: true,
+            scope: "owned",
+            status: "active",
+          }),
+        ],
+        default_app: { bot_id: "bot-1", github_app_id: 101, official_workspace: false, platform_app: null },
+      }),
+    );
+    try {
+      expect(view.win.document.querySelector('[data-slot="default-app-single"]')?.textContent).toContain("Only App");
+      expect(view.win.document.querySelector('[data-slot="default-app-save"]')).toBeNull();
     } finally {
       await view.unmount();
     }

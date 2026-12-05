@@ -204,13 +204,44 @@ export function DefaultAppSelector({
   if (first === undefined) return null;
   const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
   const label = t(locale, "apps.defaultApp.label");
-  // No choice to make: a select with one option preselects it, so choosing it
-  // never fires the write. State the rule instead of offering a dead control.
+  const needsOfficialDefaultSave =
+    defaultApp?.official_workspace === true &&
+    defaultApp.platform_app === null &&
+    current.owned !== false &&
+    current.scope === "shared" &&
+    current.status === "active";
+  // No dropdown choice to make for a single App. Offer a 1-click save button
+  // only when the official workspace has a shared active App not yet stored as
+  // the platform App, or when the resolved default differs from this App.
   if (options.length === 1) {
+    const needsResolvedDefaultSave =
+      defaultApp !== null &&
+      defaultApp.bot_id !== current.bot_id &&
+      current.owned !== false &&
+      current.status === "active" &&
+      (defaultApp.official_workspace !== true || current.scope === "shared");
+    const needsExplicitSave = needsOfficialDefaultSave || needsResolvedDefaultSave;
     return (
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app-single">
         <span className="text-sm font-medium">{label}</span>
         <span className="text-sm">{appDisplayName(current)}</span>
+        {needsExplicitSave ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            data-slot="default-app-save"
+            disabled={write.saving}
+            onClick={() => write.onChoose(current.bot_id)}
+          >
+            {t(locale, "apps.defaultApp.save")}
+          </Button>
+        ) : null}
+        {write.failure !== null ? (
+          <p className="text-sm text-(--tone-warn-fg)">{write.failure}</p>
+        ) : write.saved ? (
+          <p className="text-sm text-muted-foreground">{t(locale, "apps.defaultApp.saved")}</p>
+        ) : null}
       </div>
     );
   }
@@ -229,6 +260,18 @@ export function DefaultAppSelector({
           ))}
         </SelectContent>
       </Select>
+      {needsOfficialDefaultSave ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          data-slot="default-app-save"
+          disabled={write.saving}
+          onClick={() => write.onChoose(current.bot_id)}
+        >
+          {t(locale, "apps.defaultApp.save")}
+        </Button>
+      ) : null}
       {write.failure !== null ? (
         <p className="text-sm text-(--tone-warn-fg)">{write.failure}</p>
       ) : write.saved ? (
@@ -541,11 +584,9 @@ export function AppsView({
     ) : createBlock === "plan" ? (
       <div
         data-slot="upgrade-notice"
-        className="flex flex-col gap-1 rounded-md border border-border p-3"
+        className="rounded-md border border-border px-4 py-5 text-center"
       >
-        <p className="text-sm font-semibold">{t(locale, "apps.createdUpgradeTitle")}</p>
-        <p className="text-sm text-muted-foreground">{t(locale, "apps.createUnavailable.plan")}</p>
-        <p className="text-sm text-muted-foreground">{t(locale, "apps.createdUpgradeBody")}</p>
+        <p className="text-sm text-muted-foreground">{t(locale, "apps.createdUpgradeNotice")}</p>
       </div>
     ) : (
       <p data-slot="create-unavailable" className="text-sm text-muted-foreground">
@@ -575,20 +616,21 @@ export function AppsView({
                 write={defaultApp}
               />
             ) : null}
-            {platformMissing ? (
-              <p data-slot="platform-unavailable" className="text-sm text-muted-foreground">
-                {t(locale, "apps.platformUnavailable")}
-              </p>
-            ) : null}
             {pendingBind?.failed === true ? (
               <p role="status" className="text-sm text-(--tone-warn-fg)">
                 {t(locale, "settings.installBindFailed")}
               </p>
             ) : null}
             {available.length === 0 ? (
-              <p data-slot="available-empty" className="text-sm text-muted-foreground">
-                {t(locale, "apps.availableEmpty")}
-              </p>
+              platformMissing ? (
+                <p data-slot="platform-unavailable" className="text-sm text-muted-foreground">
+                  {t(locale, "apps.platformUnavailable")}
+                </p>
+              ) : (
+                <p data-slot="available-empty" className="text-sm text-muted-foreground">
+                  {t(locale, "apps.availableEmpty")}
+                </p>
+              )
             ) : (
               <ul className="flex flex-col gap-3">
                 {available.map((app) => (
@@ -610,9 +652,11 @@ export function AppsView({
           >
             {creationEntry}
             {ownedApps.length === 0 ? (
-              <p data-slot="created-empty" className="text-sm text-muted-foreground">
-                {t(locale, "apps.createdEmpty")}
-              </p>
+              createBlock === "plan" ? null : (
+                <p data-slot="created-empty" className="text-sm text-muted-foreground">
+                  {t(locale, "apps.createdEmpty")}
+                </p>
+              )
             ) : (
               <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
             )}
@@ -773,45 +817,46 @@ function PendingCandidateLine({
   return (
     <li
       data-slot="pending-candidate"
-      className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+      className="flex flex-col gap-1.5 text-xs text-muted-foreground"
     >
-      <span>
-        {row.account_login ??
-          t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
-      </span>
-      <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
-      {repoClaim ? (
-        <>
-          <span>{t(locale, "settings.claimRepoEligibility")}</span>
-          <span>{t(locale, "settings.claimRepoNote")}</span>
-        </>
-      ) : (
-        <>
-          <span>{t(locale, "settings.claimExclusive")}</span>
-          <span>{t(locale, "settings.claimConflict")}</span>
-        </>
-      )}
-      <span>{t(locale, "settings.claimIrreversible")}</span>
-      <span>{t(locale, "apps.installReturnHint")}</span>
-      {row.can_bind && canManage ? (
-        repoClaim ? (
-          <Button asChild variant="secondary" size="sm">
-            <a data-slot="claim-setup" href={setupHref} onClick={(event) => spaClick(setupHref, event)}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-foreground">
+            {row.account_login ??
+              t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
+          </span>
+          <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
+        </span>
+        {row.can_bind && canManage ? (
+          repoClaim ? (
+            <Button asChild variant="secondary" size="sm">
+              <a data-slot="claim-setup" href={setupHref} onClick={(event) => spaClick(setupHref, event)}>
+                {t(locale, "settings.claimAction")}
+              </a>
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={pendingBind?.binding === true}
+              onClick={() => pendingBind?.onBind(row)}
+            >
               {t(locale, "settings.claimAction")}
-            </a>
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={pendingBind?.binding === true}
-            onClick={() => pendingBind?.onBind(row)}
-          >
-            {t(locale, "settings.claimAction")}
-          </Button>
-        )
-      ) : null}
+            </Button>
+          )
+        ) : null}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {(repoClaim
+          ? [t(locale, "settings.claimRepoEligibility"), t(locale, "settings.claimIrreversible")]
+          : [
+              t(locale, "settings.claimExclusive"),
+              t(locale, "settings.claimConflict"),
+              t(locale, "settings.claimIrreversible"),
+            ]
+        ).join(locale === "zh_CN" ? "" : " ")}
+      </p>
     </li>
   );
 }

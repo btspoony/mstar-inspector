@@ -16,15 +16,19 @@ import {
 import {
   FIRST_INSTANCE_COOKIE,
   FIRST_INSTANCE_MAX_AGE_SEC,
+  LAST_WORKSPACE_COOKIE,
+  LAST_WORKSPACE_MAX_AGE_SEC,
   OAUTH_STATE_COOKIE,
   OAUTH_STATE_MAX_AGE_SEC,
   SESSION_COOKIE,
   SESSION_MAX_AGE_SEC,
   createFirstInstanceValue,
+  createLastWorkspaceValue,
   createSessionValue,
   createStateValue,
   expireCookie,
   randomToken,
+  readLastWorkspaceValue,
   readSessionValue,
   safeReturnPath,
   serializeCookie,
@@ -564,18 +568,25 @@ function workspaceFloorUnreadablePage(
  * A login with NO live membership never lands on a workspace page: it would
  * answer the outsider 404, so sign-in ends on `/dashboard`, whose shell offers
  * workspace creation. A multi-workspace deployment has no sole workspace, so
- * the landing names the login's OWN first membership — a real route, and the
- * order (`name`, then `id`) is stable, so the same login lands in the same
- * place. The switcher keeps offering every other membership from there.
+ * when `preferredWorkspaceId` matches one of the login's live memberships the
+ * landing honors it; otherwise it falls back to the login's OWN first
+ * membership — a real route, and the order (`name`, then `id`) is stable, so
+ * the same login lands in the same place. The switcher keeps offering every
+ * other membership from there.
  */
 export async function signedInLanding(
   env: Env,
   login: string,
   boot?: WorkspaceBoot,
+  preferredWorkspaceId?: string | null,
 ): Promise<string> {
   const extras = boot ?? (await workspaceBoot(env, login));
   if (extras.workspaceRef !== undefined) return reposHomePath(extras.workspaceRef);
   if (extras.needsWorkspace === true) return DASHBOARD_MOUNT;
+  if (preferredWorkspaceId) {
+    const preferred = extras.memberships.find((m) => m.id === preferredWorkspaceId);
+    if (preferred !== undefined) return reposHomePath(preferred.id);
+  }
   const first = extras.memberships[0];
   if (first !== undefined) return reposHomePath(first.id);
   console.warn(JSON.stringify({ event: "dashboard_landing", reason: "no_sole_workspace" }));
@@ -814,6 +825,7 @@ dashboardApp.use("*", async (c, next) => {
       }),
     );
     c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
+    c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
     if (wantsHtmlFormNavigation(c)) {
       return c.redirect("/dashboard/login", 302);
     }
@@ -944,7 +956,19 @@ async function startOAuthLogin(c: DashboardContext): Promise<Response> {
   if (!secrets) return c.text("dashboard OAuth is not configured", 500);
   const returnTo = loginReturnTo(c);
   const session = await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret);
-  if (session) return c.redirect(returnTo ?? (await signedInLanding(c.env, session.login)), 302);
+  if (session) {
+    const preferredWorkspaceId = returnTo
+      ? null
+      : await readLastWorkspaceValue(
+          getCookie(c, LAST_WORKSPACE_COOKIE),
+          session.login,
+          secrets.sessionSecret,
+        );
+    return c.redirect(
+      returnTo ?? (await signedInLanding(c.env, session.login, undefined, preferredWorkspaceId)),
+      302,
+    );
+  }
   const state = await createStateValue(secrets.sessionSecret, returnTo);
   c.header("Set-Cookie", serializeCookie(OAUTH_STATE_COOKIE, state, OAUTH_STATE_MAX_AGE_SEC));
   const callbackUri = `${new URL(c.req.url).origin}/dashboard/oauth/callback`;
@@ -1013,7 +1037,15 @@ dashboardApp.get("/oauth/callback", async (c) => {
   c.header("Set-Cookie", serializeCookie(SESSION_COOKIE, session, SESSION_MAX_AGE_SEC), {
     append: true,
   });
-  const landing = state.returnTo ?? (await signedInLanding(c.env, user.login));
+  const preferredWorkspaceId = state.returnTo
+    ? null
+    : await readLastWorkspaceValue(
+        getCookie(c, LAST_WORKSPACE_COOKIE),
+        user.login,
+        secrets.sessionSecret,
+      );
+  const landing =
+    state.returnTo ?? (await signedInLanding(c.env, user.login, undefined, preferredWorkspaceId));
   if (emptyInstance && decision.created) {
     c.header(
       "Set-Cookie",
@@ -1035,6 +1067,7 @@ dashboardApp.get("/logout", (c) => {
   c.header("Set-Cookie", expireCookie(SESSION_COOKIE));
   c.header("Set-Cookie", expireCookie(MANIFEST_HOLD_COOKIE), { append: true });
   c.header("Set-Cookie", expireCookie(MANIFEST_STATE_COOKIE), { append: true });
+  c.header("Set-Cookie", expireCookie(LAST_WORKSPACE_COOKIE), { append: true });
   return c.redirect("/dashboard/login", 302);
 });
 
@@ -1092,6 +1125,16 @@ dashboardApp.post("/api/workspaces", async (c) => {
         mode,
       );
       if (created) {
+        const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
+        if (sessionSecret) {
+          const login = c.get("authSession")?.login ?? user.github_login;
+          const cookie = await createLastWorkspaceValue(login, id, sessionSecret);
+          c.header(
+            "Set-Cookie",
+            serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC),
+            { append: true },
+          );
+        }
         return c.json(
           { id, slug: id, name, role: "owner" as const, homePath: reposHomePath(id) },
           201,
@@ -1853,6 +1896,22 @@ const memberRemoveRoute = async (c: DashboardContext) => {
   return inviteMutationResponse(c, "ok", 200);
 };
 
+const workspacePreferenceRoute = async (c: DashboardContext): Promise<Response> => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
+  if (!sessionSecret) return c.text("dashboard OAuth is not configured", 500);
+  const cookie = await createLastWorkspaceValue(
+    member.session.login,
+    member.scope.workspaceId,
+    sessionSecret,
+  );
+  c.header("Set-Cookie", serializeCookie(LAST_WORKSPACE_COOKIE, cookie, LAST_WORKSPACE_MAX_AGE_SEC), {
+    append: true,
+  });
+  return c.body(null, 204);
+};
+
 const workspaceDeleteRoute = async (c: DashboardContext) => {
   const gate = await requireAdmin(c);
   if (!gate.ok) return gate.response;
@@ -2493,11 +2552,15 @@ async function appListResponse(
     );
   }
   // shortcut: the visible set is read twice per Apps list; upgrade: hand the resolved list in once the App count outgrows one statement.
-  const defaultApp = await resolveDefaultApp(
-    gate.db,
-    gate.scope.workspaceId,
-    deploymentModeOf(c.env.DEPLOYMENT_MODE),
-  );
+  const [defaultApp, officialWorkspaceId] = await Promise.all([
+    resolveDefaultApp(
+      gate.db,
+      gate.scope.workspaceId,
+      deploymentModeOf(c.env.DEPLOYMENT_MODE),
+    ),
+    readOfficialWorkspaceId(gate.db),
+  ]);
+  const officialWorkspace = officialWorkspaceId !== null && officialWorkspaceId === gate.scope.workspaceId;
   return c.json({
     viewer: { login: gate.user.github_login, role: gate.scope.role },
     ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
@@ -2510,6 +2573,7 @@ async function appListResponse(
         github_app_id: app.github_app_id,
         owned: app.workspace_id === gate.scope.workspaceId,
         installed: installedIds.has(app.id),
+        scope: app.scope,
         installations: boundInstallations.get(app.id) ?? [],
         chain: chain.map((bot) => ({
           position: bot.position,
@@ -2556,7 +2620,7 @@ async function appListResponse(
         },
       };
     }),
-    default_app: defaultAppPayload(defaultApp),
+    default_app: defaultAppPayload(defaultApp, officialWorkspace),
     available_apps: await availableAppsRead(gate.db, gate.scope, rows, defaultApp),
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
@@ -2572,10 +2636,11 @@ async function appListResponse(
  * and `platform_app` is NULL exactly when no platform App is resolvable.
  * `installed` is the resolver's visibility fact, never re-derived here.
  */
-function defaultAppPayload(resolved: ResolvedDefaultApp) {
+function defaultAppPayload(resolved: ResolvedDefaultApp, officialWorkspace: boolean) {
   return {
     bot_id: resolved.app?.id ?? null,
     github_app_id: resolved.app?.github_app_id ?? null,
+    official_workspace: officialWorkspace,
     platform_app:
       resolved.platform === null
         ? null
@@ -2633,6 +2698,7 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
     default_app: {
       bot_id: outcome.app.id,
       github_app_id: outcome.app.github_app_id,
+      official_workspace: outcome.official,
       platform_app: outcome.platform,
     },
   });
@@ -8139,6 +8205,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "post", path: "/members/role", handler: memberRoleRoute, access: "write" },
   { method: "post", path: "/members/remove", handler: memberRemoveRoute, access: "write" },
   { method: "post", path: "/api/workspace/delete", handler: workspaceDeleteRoute, access: "write" },
+  { method: "post", path: "/api/workspace-preference", handler: workspacePreferenceRoute, access: "write" },
   { method: "get", path: "/api/support/workspace", handler: supportWorkspaceRoute, access: "read" },
   { method: "get", path: "/api/support/grants", handler: supportGrantsRoute, access: "read" },
   { method: "get", path: "/api/audit", handler: auditListRoute, access: "write" },

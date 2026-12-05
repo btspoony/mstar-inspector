@@ -190,7 +190,11 @@ describe("flow-section idiom", () => {
     expect(resolveToken(step?.[1] ?? "")).not.toBe("");
   });
 
-  test("renders the subtitle and the section body", () => {
+  test("renders the subtitle and the section body in vertical hierarchy", () => {
+    const [header = ""] = tagsOfSlot(markup, "flow-section-header");
+    const headerClasses = classesOf(header);
+    expect(headerClasses).toContain("flex-col");
+    expect(headerClasses).not.toContain("justify-between");
     expect(markup).toContain("GitHub identity cache");
     expect(markup).toContain("4482910");
   });
