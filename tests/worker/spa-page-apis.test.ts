@@ -118,21 +118,41 @@ describe("versioned provider catalog", () => {
   });
 });
 
-test("concurrent settings reads log the first section's error even when a later key read rejects first", async () => {
+test("concurrent settings reads: one batch reports the first section's error, never a later key failure", async () => {
   const db = await seededWorld();
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
-  let keyStarted!: () => void;
-  const laterStarted = new Promise<void>((resolve) => { keyStarted = resolve; });
+  let deliveryStarted!: () => void;
+  const deliveryRead = new Promise<void>((resolve) => { deliveryStarted = resolve; });
+  const observed: {
+    /** Which face of the delivery statement ran first — batch (`run`) or standalone (`all`). */
+    deliveryPath: "run" | "all" | null;
+    keyAttempted: boolean;
+  } = { deliveryPath: null, keyAttempted: false };
+  const failDelivery = async (path: "run" | "all"): Promise<never> => {
+    observed.deliveryPath ??= path;
+    deliveryStarted();
+    await held;
+    throw new TypeError("earlier delivery-summary failure");
+  };
+  const failKey = async (): Promise<never> => {
+    observed.keyAttempted = true;
+    throw new SecretboxKeyError("later key failure");
+  };
   function wrap(statement: D1StatementLike, sql: string): D1StatementLike {
     return new Proxy(statement, {
       get(target, property) {
         if (property === "bind") return (...args: unknown[]) => wrap(target.bind(...args), sql);
-        if (property === "all" && sql.includes("FROM webhook_deliveries")) {
-          return async () => { await held; throw new TypeError("earlier delivery-summary failure"); };
+        // The batched read executes statements through `run()`; the standalone
+        // shims stay so a regression to per-statement reads keeps the original
+        // adversarial timing (the later key read rejects first).
+        if (sql.includes("FROM webhook_deliveries")) {
+          if (property === "run") return () => failDelivery("run");
+          if (property === "all") return () => failDelivery("all");
         }
-        if (property === "all" && sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id")) {
-          return async () => { keyStarted(); throw new SecretboxKeyError("later key failure"); };
+        if (sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id")) {
+          if (property === "run") return failKey;
+          if (property === "all") return failKey;
         }
         const value = Reflect.get(target, property);
         return typeof value === "function" ? value.bind(target) : value;
@@ -144,10 +164,16 @@ test("concurrent settings reads log the first section's error even when a later 
     const pending = get("/dashboard/default/api/review-bots/app-mallory/settings", "octocat", makeEnv({
       prepare: (sql: string) => wrap(db.prepare(sql), sql), batch: db.batch.bind(db),
     }));
-    await laterStarted;
+    // A settled request before the delivery read proves the read never ran;
+    // racing keeps a regression failing fast instead of hanging.
+    await Promise.race([deliveryRead, pending]);
     release();
     const response = await pending;
     expect(response.status).toBe(500);
+    // ONE batch: the delivery statement fails inside it, so the later key
+    // statement never executes and cannot mask the first section's error.
+    expect(observed.deliveryPath).toBe("run");
+    expect(observed.keyAttempted).toBe(false);
     expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
       event: "dashboard_settings", stage: "api_render", error_type: "TypeError", key_error: false,
     }));
