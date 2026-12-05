@@ -3,16 +3,24 @@
  * handle `reviewAttemptSandbox` returns is wrapped once, here, as a
  * TRANSPARENT proxy: arguments and results are forwarded untouched, the same
  * error object is rethrown, and every other member passes straight through.
- * Each proxied call records one `sandbox_command_finished`; the paid exec's
- * evidence adds its output, milestones, notices, facts and result to the same
- * batch. Persistence is best-effort and never changes the command outcome.
+ *
+ * A proxied call never waits for its diagnostics. Event construction, parsing
+ * and redaction run inside a fail-soft boundary (a diagnostic must never
+ * replace a command result), and persistence goes through a per-attempt queue
+ * that drains in the background. `flushSandboxDiagnostics` is the only wait,
+ * bounded and called at a safe point after the paid result is durable.
  */
-import { COMMAND_HEAD_BYTES, COMMAND_TAIL_BYTES, type AttemptEventInput } from "../contracts/log-event";
+import {
+  COMMAND_HEAD_BYTES,
+  COMMAND_TAIL_BYTES,
+  EVENT_WRITE_WAIT_MS,
+  type AttemptEventInput,
+} from "../contracts/log-event";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import type { D1Like } from "../store/types";
-import { redactDocument, redactExactSecrets, redactSecrets } from "./redact";
+import { redactExactSecrets, redactSecrets } from "./redact";
+import { redactCompleteJsonLine, type ExecStreamEvidence, type MarkedRun, type ProvisionOutcome, type ReviewSandbox } from "./sandbox";
 import type { ReviewAttemptProgress } from "./review-attempt";
-import type { ExecStreamEvidence, MarkedRun, ProvisionOutcome, ReviewSandbox } from "./sandbox";
 import type { ShellCommand } from "./shell-command";
 
 const encoder = new TextEncoder();
@@ -29,6 +37,59 @@ export type SandboxObserve = {
   db: D1Like;
 };
 
+type Queue = { db: D1Like; tail: Promise<void>; pending: number };
+
+/** One queue per attempt; a second proxy over the same attempt appends to it. */
+const queues = new Map<string, Queue>();
+
+function queueOf(attemptId: string, db: D1Like): Queue {
+  const existing = queues.get(attemptId);
+  if (existing !== undefined) return existing;
+  const queue: Queue = { db, tail: Promise.resolve(), pending: 0 };
+  queues.set(attemptId, queue);
+  return queue;
+}
+
+/**
+ * Append one batch to the attempt's diagnostic queue and start draining it in
+ * the background. The caller never waits; ordering of batches is preserved.
+ */
+export function enqueueSandboxDiagnostics(attemptId: string, db: D1Like, events: AttemptEventInput[]): void {
+  if (events.length === 0) return;
+  const queue = queueOf(attemptId, db);
+  queue.pending += 1;
+  queue.tail = queue.tail.then(async () => {
+    try {
+      await appendAttemptEvents(queue.db, events);
+    } catch {
+      // `appendAttemptEvents` never throws; the guard keeps the chain alive.
+    } finally {
+      queue.pending -= 1;
+      if (queue.pending === 0 && queues.get(attemptId) === queue) queues.delete(attemptId);
+    }
+  });
+}
+
+/**
+ * Drain what this attempt has queued, bounded by `budgetMs`. Called only after
+ * the paid result/launch is durably recorded: the flush can delay work that no
+ * deadline can still refuse, never a paid step or its completion.
+ */
+export async function flushSandboxDiagnostics(
+  attemptId: string,
+  budgetMs: number = EVENT_WRITE_WAIT_MS,
+): Promise<boolean> {
+  const queue = queues.get(attemptId);
+  if (queue === undefined) return true;
+  const { promise: expired, resolve } = Promise.withResolvers<boolean>();
+  const timer = setTimeout(() => resolve(false), Math.max(0, budgetMs));
+  try {
+    return await Promise.race([queue.tail.then(() => true), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function tailByBytes(text: string, maxBytes: number): string {
   const bytes = encoder.encode(text);
   if (bytes.byteLength <= maxBytes) return text;
@@ -42,21 +103,15 @@ function headByBytes(text: string, maxBytes: number): string {
 }
 
 /**
- * One buffered output line redacted at the boundary it crosses: a JSON line is
- * decoded and redacted value by value, plain text takes the secret shapes and
- * the session's exact values. A line that starts as structured data but does
- * not parse cannot be proven clean, so it is dropped.
+ * One buffered output line redacted at the boundary it crosses. A JSON line is
+ * decoded and redacted key by key and value by value (so an escaped credential
+ * in an object key cannot survive decoding); plain text takes the secret shapes
+ * and the session's exact values. A line that starts as structured data but
+ * cannot be proven clean is dropped.
  */
 function redactBufferedLine(line: string, secrets: readonly string[]): string {
   const start = line.trimStart()[0];
-  if (start === "{" || start === "[") {
-    try {
-      JSON.parse(line);
-    } catch {
-      return "";
-    }
-    return redactDocument(line, secrets, "text").value;
-  }
+  if (start === "{" || start === "[") return redactCompleteJsonLine(line, secrets) ?? "";
   return redactExactSecrets(redactSecrets(line), secrets);
 }
 
@@ -95,8 +150,14 @@ function outcomeOf(result: string): "ok" | "failed" | "unknown" {
 }
 
 export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): ReviewSandbox {
-  const emit = (events: AttemptEventInput[]): Promise<number> =>
-    appendAttemptEvents(observe.db, events);
+  /** Build and queue one batch; every diagnostic failure stays here. */
+  const record = (build: () => AttemptEventInput[]): void => {
+    try {
+      enqueueSandboxDiagnostics(observe.attemptId, observe.db, build());
+    } catch {
+      // A diagnostic must never surface as a command result or error.
+    }
+  };
 
   const commandEvent = (input: {
     method: "provision" | "run_command" | "run_marked";
@@ -122,8 +183,7 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
       workflow_instance: observe.attemptId,
       stage: observe.progress.failureStage,
       outcome: outcomeOf(input.result),
-      error_code:
-        input.result === "reply_lost" && input.paid ? "review.paid.reply_lost" : null,
+      error_code: input.result === "reply_lost" && input.paid ? "review.paid.reply_lost" : null,
       duration_ms: Math.max(0, Date.now() - input.startedAt),
       secrets,
       data: {
@@ -148,11 +208,11 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
   const streamEvents = (evidence: ExecStreamEvidence): AttemptEventInput[] => {
     const secrets = observe.progress.secretValues;
     const events: AttemptEventInput[] = [];
-    for (const [stream, total, tail] of [
-      ["stdout", evidence.stdout_bytes, evidence.stdout_tail],
-      ["stderr", evidence.stderr_bytes, evidence.stderr_tail],
+    for (const [stream, total, kept, tail] of [
+      ["stdout", evidence.stdout_bytes, evidence.stdout_kept_bytes, evidence.stdout_tail],
+      ["stderr", evidence.stderr_bytes, evidence.stderr_kept_bytes, evidence.stderr_tail],
     ] as const) {
-      const content = tail ?? "";
+      const bytesKept = Math.min(kept, total);
       events.push({
         source: "sandbox",
         event: "sandbox_output",
@@ -160,12 +220,12 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
         workflow_instance: observe.attemptId,
         stage: observe.progress.failureStage,
         secrets,
-        content,
+        content: tail ?? "",
         data: {
           stream,
           bytes_total: total,
-          bytes_kept: byteLength(content),
-          truncated: byteLength(content) < total,
+          bytes_kept: bytesKept,
+          truncated: bytesKept < total,
         },
       });
     }
@@ -219,18 +279,69 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
   return {
     provision: async (marker, opts) => {
       const startedAt = Date.now();
-      let outcome: ProvisionOutcome;
+      let outcome: ProvisionOutcome | undefined;
+      let failure: unknown;
+      let threw = false;
       try {
         outcome = await handle.provision(marker, opts);
       } catch (err) {
-        await emit([
+        threw = true;
+        failure = err;
+      }
+      record(() => [
+        commandEvent({
+          method: "provision",
+          result: threw ? "threw" : outcome!.kind,
+          paid: false,
+          command: marker,
+          cwd: null,
+          envKeys: [],
+          startedAt,
+          exitCode: null,
+          stdoutBytes: null,
+          stderrBytes: null,
+          stdoutTail: null,
+          stderrTail: null,
+          cause: threw ? causeOf(failure, observe.progress.secretValues) : null,
+          evidenceStatus: "none",
+        }),
+      ]);
+      if (threw) throw failure;
+      return outcome!;
+    },
+
+    runCommand: async (command: ShellCommand, opts) => {
+      const startedAt = Date.now();
+      try {
+        const result = await handle.runCommand(command, opts);
+        record(() => [
           commandEvent({
-            method: "provision",
+            method: "run_command",
+            result: "ran",
+            paid: false,
+            command,
+            cwd: opts?.cwd ?? null,
+            envKeys: Object.keys(opts?.env ?? {}),
+            startedAt,
+            exitCode: result.exitCode,
+            stdoutBytes: byteLength(result.stdout),
+            stderrBytes: byteLength(result.stderr),
+            stdoutTail: bufferedTail(result.stdout, observe.progress.secretValues),
+            stderrTail: bufferedTail(result.stderr, observe.progress.secretValues),
+            cause: null,
+            evidenceStatus: "none",
+          }),
+        ]);
+        return result;
+      } catch (err) {
+        record(() => [
+          commandEvent({
+            method: "run_command",
             result: "threw",
             paid: false,
-            command: marker,
-            cwd: null,
-            envKeys: [],
+            command,
+            cwd: opts?.cwd ?? null,
+            envKeys: Object.keys(opts?.env ?? {}),
             startedAt,
             exitCode: null,
             stdoutBytes: null,
@@ -243,83 +354,16 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
         ]);
         throw err;
       }
-      await emit([
-        commandEvent({
-          method: "provision",
-          result: outcome.kind,
-          paid: false,
-          command: marker,
-          cwd: null,
-          envKeys: [],
-          startedAt,
-          exitCode: null,
-          stdoutBytes: null,
-          stderrBytes: null,
-          stdoutTail: null,
-          stderrTail: null,
-          cause: null,
-          evidenceStatus: "none",
-        }),
-      ]);
-      return outcome;
-    },
-
-    runCommand: async (command: ShellCommand, opts) => {
-      const startedAt = Date.now();
-      const secrets = observe.progress.secretValues;
-      try {
-        const result = await handle.runCommand(command, opts);
-        await emit([
-          commandEvent({
-            method: "run_command",
-            result: "ran",
-            paid: false,
-            command,
-            cwd: opts?.cwd ?? null,
-            envKeys: Object.keys(opts?.env ?? {}),
-            startedAt,
-            exitCode: result.exitCode,
-            stdoutBytes: byteLength(result.stdout),
-            stderrBytes: byteLength(result.stderr),
-            stdoutTail: bufferedTail(result.stdout, secrets),
-            stderrTail: bufferedTail(result.stderr, secrets),
-            cause: null,
-            evidenceStatus: "none",
-          }),
-        ]);
-        return result;
-      } catch (err) {
-        await emit([
-          commandEvent({
-            method: "run_command",
-            result: "threw",
-            paid: false,
-            command,
-            cwd: opts?.cwd ?? null,
-            envKeys: Object.keys(opts?.env ?? {}),
-            startedAt,
-            exitCode: null,
-            stdoutBytes: null,
-            stderrBytes: null,
-            stdoutTail: null,
-            stderrTail: null,
-            cause: causeOf(err, secrets),
-            evidenceStatus: "none",
-          }),
-        ]);
-        throw err;
-      }
     },
 
     runMarked: async (marker, command, opts, execObserve) => {
       const startedAt = Date.now();
       const paid = execObserve !== undefined;
-      const secrets = observe.progress.secretValues;
       let run: MarkedRun;
       try {
         run = await handle.runMarked(marker, command, opts, execObserve);
       } catch (err) {
-        await emit([
+        record(() => [
           commandEvent({
             method: "run_marked",
             result: "threw",
@@ -333,51 +377,53 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
             stderrBytes: null,
             stdoutTail: null,
             stderrTail: null,
-            cause: causeOf(err, secrets),
+            cause: causeOf(err, observe.progress.secretValues),
             evidenceStatus: paid ? "unavailable" : "none",
           }),
         ]);
         throw err;
       }
-      const result = markedResult(run);
-      const evidence = "evidence" in run ? run.evidence ?? null : null;
-      const ran = run.kind === "ran" ? run : null;
-      const events = [
-        commandEvent({
-          method: "run_marked",
-          result,
-          paid,
-          command,
-          cwd: opts?.cwd ?? null,
-          envKeys: Object.keys(opts?.env ?? {}),
-          startedAt,
-          exitCode: ran === null ? null : ran.exitCode,
-          stdoutBytes:
-            evidence !== null ? evidence.stdout_bytes : ran === null ? null : byteLength(ran.stdout),
-          stderrBytes:
-            evidence !== null ? evidence.stderr_bytes : ran === null ? null : byteLength(ran.stderr),
-          stdoutTail:
-            evidence !== null
-              ? evidence.stdout_tail === null
-                ? null
-                : tailByBytes(evidence.stdout_tail, COMMAND_TAIL_BYTES)
-              : ran === null
-                ? null
-                : bufferedTail(ran.stdout, secrets),
-          stderrTail:
-            evidence !== null
-              ? evidence.stderr_tail === null
-                ? null
-                : tailByBytes(evidence.stderr_tail, COMMAND_TAIL_BYTES)
-              : ran === null
-                ? null
-                : bufferedTail(ran.stderr, secrets),
-          cause: run.kind === "reply-lost" ? (run.cause ?? null) : null,
-          evidenceStatus: evidence !== null ? "captured" : paid ? "unavailable" : "none",
-        }),
-      ];
-      if (evidence !== null) events.push(...streamEvents(evidence));
-      await emit(events);
+      record(() => {
+        const secrets = observe.progress.secretValues;
+        const evidence = "evidence" in run ? run.evidence ?? null : null;
+        const ran = run.kind === "ran" ? run : null;
+        const events = [
+          commandEvent({
+            method: "run_marked",
+            result: markedResult(run),
+            paid,
+            command,
+            cwd: opts?.cwd ?? null,
+            envKeys: Object.keys(opts?.env ?? {}),
+            startedAt,
+            exitCode: ran === null ? null : ran.exitCode,
+            stdoutBytes:
+              evidence !== null ? evidence.stdout_bytes : ran === null ? null : byteLength(ran.stdout),
+            stderrBytes:
+              evidence !== null ? evidence.stderr_bytes : ran === null ? null : byteLength(ran.stderr),
+            stdoutTail:
+              evidence !== null
+                ? evidence.stdout_tail === null
+                  ? null
+                  : tailByBytes(evidence.stdout_tail, COMMAND_TAIL_BYTES)
+                : ran === null
+                  ? null
+                  : bufferedTail(ran.stdout, secrets),
+            stderrTail:
+              evidence !== null
+                ? evidence.stderr_tail === null
+                  ? null
+                  : tailByBytes(evidence.stderr_tail, COMMAND_TAIL_BYTES)
+                : ran === null
+                  ? null
+                  : bufferedTail(ran.stderr, secrets),
+            cause: run.kind === "reply-lost" ? (run.cause ?? null) : null,
+            evidenceStatus: evidence !== null ? "captured" : paid ? "unavailable" : "none",
+          }),
+        ];
+        if (evidence !== null) events.push(...streamEvents(evidence));
+        return events;
+      });
       return run;
     },
 

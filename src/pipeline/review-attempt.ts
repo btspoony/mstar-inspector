@@ -59,8 +59,12 @@ import {
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
 import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
-import { observeSandbox, type SandboxObserve } from "./sandbox-observer";
-import { appendAttemptEvents } from "../store/attempt-log-store";
+import {
+  enqueueSandboxDiagnostics,
+  flushSandboxDiagnostics,
+  observeSandbox,
+  type SandboxObserve,
+} from "./sandbox-observer";
 import { execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
 
@@ -2473,29 +2477,34 @@ export async function runReviewAttempt(input: {
       : Promise.resolve<TokenUsageRead>({ doc: null, status: null, detail: null }),
   ]);
   // The side document is read by a later command, after `runner_result` was
-  // already emitted: this is where the applied model and the buckets land.
-  await appendAttemptEvents(deps.env.DB, [
-    {
-      source: "runner",
-      event: "runner_token_usage",
-      attempt_id: attemptId,
-      workflow_instance: attemptId,
-      stage: progress.failureStage,
-      secrets: progress.secretValues,
-      data: {
-        applied_provider: appliedProvider,
-        buckets: (tokenUsage.doc?.buckets ?? []).map((bucket) => ({
-          provider: bucket.provider,
-          model: bucket.model,
-          total: bucket.total,
-          requests: bucket.requests,
-          cost_usd: bucket.costUsd,
-        })),
-        status: tokenUsage.status,
-        detail: tokenUsage.detail,
+  // already emitted: this is where the applied model and the buckets land. The
+  // write is queued, never awaited here — diagnostics may not spend the attempt.
+  try {
+    enqueueSandboxDiagnostics(attemptId, deps.env.DB, [
+      {
+        source: "runner",
+        event: "runner_token_usage",
+        attempt_id: attemptId,
+        workflow_instance: attemptId,
+        stage: progress.failureStage,
+        secrets: progress.secretValues,
+        data: {
+          applied_provider: appliedProvider,
+          buckets: (tokenUsage.doc?.buckets ?? []).map((bucket) => ({
+            provider: bucket.provider,
+            model: bucket.model,
+            total: bucket.total,
+            requests: bucket.requests,
+            cost_usd: bucket.costUsd,
+          })),
+          status: tokenUsage.status,
+          detail: tokenUsage.detail,
+        },
       },
-    },
-  ]);
+    ]);
+  } catch {
+    // A diagnostic must never change the paid result.
+  }
 
   const secretValues = progress.secretValues;
   const stdoutRedaction = redactDocument(run.stdout, secretValues, "run");
@@ -2541,5 +2550,8 @@ export async function runReviewAttempt(input: {
       "review.paid.reply_lost",
     );
   }
+  // The one safe point: the paid result is durable, so the bounded drain can no
+  // longer change the paid step, its classification or its completion record.
+  await flushSandboxDiagnostics(attemptId);
   return execution;
 }

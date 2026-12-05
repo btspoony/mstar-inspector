@@ -142,11 +142,16 @@ export type ResultSummary = {
   verdict: string | null;
   score_pct: number | null;
   findings: Record<string, number> | null;
+  /**
+   * Seat coverage in a SHALLOW, writer-survivable shape: `scope` is the
+   * producer's scope list JSON-encoded into one string, because the event
+   * writer drops an array at this nesting depth.
+   */
   coverage: {
     seatsTotal: number;
     seatsCompleted: number;
     stoppedReason: "cap" | "failed" | null;
-    unreviewed: Array<{ seat: string; scope: string[]; reason: string }>;
+    unreviewed: Array<{ seat: string; scope: string; reason: string }>;
   } | null;
   budget: { seatsDispatched: number; seatsStopped: number } | null;
   applied_model: null;
@@ -158,11 +163,15 @@ export type ResultSummary = {
 
 /**
  * What the paid exec saw, assembled where the uncut streams are. The Worker
- * observer never derives these from the bounded tails.
+ * observer never derives these from the bounded tails. `*_kept_bytes` is the
+ * ORIGINAL stream bytes the retained tail represents (never the redacted
+ * text's length), so redaction can neither inflate nor deflate the metadata.
  */
 export type ExecStreamEvidence = {
   stdout_bytes: number;
   stderr_bytes: number;
+  stdout_kept_bytes: number;
+  stderr_kept_bytes: number;
   stdout_tail: string | null;
   stderr_tail: string | null;
   milestones: Array<{ ts_ms: number; runner_event: string; line: string }>;
@@ -284,34 +293,51 @@ async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** At most this many dropped seats are named individually; the rest are counted. */
+const OMITTED_MAX_ENTRIES = 16;
+/** One omitted seat identifier's bound, so a long name cannot exhaust the list. */
+const OMITTED_SEAT_MAX_CHARS = 48;
+
 /**
  * Cut the summary to `RESULT_SUMMARY_MAX_BYTES`, naming every entry/key it
  * dropped: unreviewed seats first, then the whole coverage block, then the
- * finding counts. The cheap fields (`schema`, `verdict`, identity) stay.
+ * finding counts. The omission list itself is bounded (capped seat names, at
+ * most `OMITTED_MAX_ENTRIES` + one count entry), and the final serialization is
+ * guaranteed to fit — the fixed identity fields alone are far below the bound.
  */
 function boundResultSummary(summary: ResultSummary): ResultSummary {
   const fits = (): boolean =>
     utf8Encoder.encode(JSON.stringify(summary)).byteLength <= RESULT_SUMMARY_MAX_BYTES;
+  let unnamedSeats = 0;
+  const note = (label: string): void => {
+    if (summary.omitted.length < OMITTED_MAX_ENTRIES) summary.omitted.push(label.slice(0, OMITTED_SEAT_MAX_CHARS + 8));
+    else unnamedSeats += 1;
+  };
   while (!fits()) {
     const coverage = summary.coverage;
     if (coverage !== null && coverage.unreviewed.length > 0) {
       const dropped = coverage.unreviewed[coverage.unreviewed.length - 1]!;
       summary.coverage = { ...coverage, unreviewed: coverage.unreviewed.slice(0, -1) };
-      summary.omitted.push(`coverage.unreviewed.${dropped.seat}`);
+      note(`u:${dropped.seat.slice(0, OMITTED_SEAT_MAX_CHARS)}`);
       continue;
     }
     if (coverage !== null) {
       summary.coverage = null;
-      summary.omitted.push("coverage");
+      note("coverage");
       continue;
     }
     if (summary.findings !== null) {
       summary.findings = null;
-      summary.omitted.push("findings");
+      note("findings");
       continue;
     }
     break;
   }
+  if (unnamedSeats > 0) summary.omitted.push(`u:+${unnamedSeats}`);
+  // The omission list is the last thing to give way: drop its tail (keeping
+  // `applied_model` at the head) and finally fall back to that one entry.
+  while (!fits() && summary.omitted.length > 1) summary.omitted.pop();
+  if (!fits()) summary.omitted = ["applied_model"];
   return summary;
 }
 
@@ -353,7 +379,8 @@ async function summarizeResult(stdout: string, exitCode: number): Promise<Result
               stoppedReason: envelope.coverage.stoppedReason,
               unreviewed: envelope.coverage.unreviewed.map((entry) => ({
                 seat: entry.seat,
-                scope: [...entry.scope],
+                // One string keeps the list intact under the writer's depth cap.
+                scope: JSON.stringify(entry.scope),
                 reason: entry.reason,
               })),
             },
@@ -392,7 +419,7 @@ async function summarizeResult(stdout: string, exitCode: number): Promise<Result
 const JSON_MAX_DEPTH = 32;
 const JSON_MAX_NODES = 4_096;
 
-function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
+export function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -937,8 +964,10 @@ export class SandboxV1 extends DurableObject {
       console.log(JSON.stringify({ attempt: observe.attemptId, ...fields }));
     };
     const retained: string[] = [];
+    const retainedRaw: number[] = [];
     let retainedStart = 0;
     let retainedBytes = 0;
+    let retainedRawBytes = 0;
     let stderrSeen = 0;
     let capped = false;
     let oversizedReported = false;
@@ -968,8 +997,10 @@ export class SandboxV1 extends DurableObject {
     let stderrBytes = 0;
     let stdoutPending = "";
     const stdoutTailLines: string[] = [];
+    const stdoutTailRaw: number[] = [];
     let stdoutTailStart = 0;
     let stdoutTailBytes = 0;
+    let stdoutTailRawBytes = 0;
     const milestones: ExecStreamEvidence["milestones"] = [];
     const notices: ExecStreamEvidence["notices"] = [];
     let noticesDropped = 0;
@@ -986,20 +1017,29 @@ export class SandboxV1 extends DurableObject {
         notices.push({ notice, detail });
         return;
       }
-      noticesDropped += 1;
       const last = notices[NOTICE_MAX_ENTRIES - 1]!;
-      if (last.notice === "truncated") last.detail = `${noticesDropped} dropped`;
-      else notices[NOTICE_MAX_ENTRIES - 1] = { notice: "truncated", detail: `${noticesDropped} dropped` };
+      if (last.notice === "truncated") {
+        noticesDropped += 1;
+        last.detail = `${noticesDropped} dropped`;
+        return;
+      }
+      // The evicted retained entry AND the rejected one are both unrepresented.
+      noticesDropped += 2;
+      notices[NOTICE_MAX_ENTRIES - 1] = { notice: "truncated", detail: `${noticesDropped} dropped` };
     };
     const pushFact = (fact: string, line: string): void => {
       if (facts.length < FACT_MAX_ENTRIES) {
         facts.push({ fact, line });
         return;
       }
-      factsDropped += 1;
       const last = facts[FACT_MAX_ENTRIES - 1]!;
-      if (last.fact === "truncated") last.line = `${factsDropped} dropped`;
-      else facts[FACT_MAX_ENTRIES - 1] = { fact: "truncated", line: `${factsDropped} dropped` };
+      if (last.fact === "truncated") {
+        factsDropped += 1;
+        last.line = `${factsDropped} dropped`;
+        return;
+      }
+      factsDropped += 2;
+      facts[FACT_MAX_ENTRIES - 1] = { fact: "truncated", line: `${factsDropped} dropped` };
     };
 
     const tailByBytes = (text: string, maxBytes: number): string => {
@@ -1007,34 +1047,46 @@ export class SandboxV1 extends DurableObject {
       if (bytes.byteLength <= maxBytes) return text;
       return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
     };
-    const retain = (line: string): void => {
+    const retain = (line: string, rawBytes: number): void => {
       // Reserve one byte for the newline this line contributes.
       const bounded = tailByBytes(line, STDERR_RETAIN_MAX_BYTES - 2);
+      const boundedBytes = utf8Encoder.encode(bounded).byteLength;
       retained.push(bounded);
-      retainedBytes += utf8Encoder.encode(bounded).byteLength + 1;
+      // Redaction may grow or shrink the text; the bytes the tail represents
+      // are the ORIGINAL line's, unless the line itself had to be cut.
+      retainedRaw.push(bounded === line ? rawBytes : Math.min(rawBytes, boundedBytes + 1));
+      retainedBytes += boundedBytes + 1;
+      retainedRawBytes += retainedRaw[retainedRaw.length - 1]!;
       while (retainedBytes > STDERR_RETAIN_MAX_BYTES && retainedStart < retained.length) {
         const evicted = retained[retainedStart]!;
         retainedBytes -= utf8Encoder.encode(evicted).byteLength + 1;
-        // Release the reference immediately; compaction can wait.
+        retainedRawBytes -= retainedRaw[retainedStart] ?? 0;
+        // Release the references immediately; compaction can wait.
         retained[retainedStart] = "";
         retainedStart += 1;
       }
       if (retainedStart > 512) {
         retained.splice(0, retainedStart);
+        retainedRaw.splice(0, retainedStart);
         retainedStart = 0;
       }
     };
-    const retainStdout = (line: string): void => {
+    const retainStdout = (line: string, rawBytes: number): void => {
       const bounded = tailByBytes(line, STDOUT_TAIL_BYTES - 2);
+      const boundedBytes = utf8Encoder.encode(bounded).byteLength;
       stdoutTailLines.push(bounded);
-      stdoutTailBytes += utf8Encoder.encode(bounded).byteLength + 1;
+      stdoutTailRaw.push(bounded === line ? rawBytes : Math.min(rawBytes, boundedBytes + 1));
+      stdoutTailBytes += boundedBytes + 1;
+      stdoutTailRawBytes += stdoutTailRaw[stdoutTailRaw.length - 1]!;
       while (stdoutTailBytes > STDOUT_TAIL_BYTES && stdoutTailStart < stdoutTailLines.length) {
         stdoutTailBytes -= utf8Encoder.encode(stdoutTailLines[stdoutTailStart]!).byteLength + 1;
+        stdoutTailRawBytes -= stdoutTailRaw[stdoutTailStart] ?? 0;
         stdoutTailLines[stdoutTailStart] = "";
         stdoutTailStart += 1;
       }
       if (stdoutTailStart > 512) {
         stdoutTailLines.splice(0, stdoutTailStart);
+        stdoutTailRaw.splice(0, stdoutTailStart);
         stdoutTailStart = 0;
       }
     };
@@ -1045,21 +1097,24 @@ export class SandboxV1 extends DurableObject {
         const line = stdoutPending.slice(0, index);
         stdoutPending = stdoutPending.slice(index + 1);
         const safe = redactLine(line);
-        if (safe !== null) retainStdout(safe);
+        if (safe !== null) retainStdout(safe, utf8Encoder.encode(line).byteLength + 1);
         index = stdoutPending.indexOf("\n");
       }
     };
-    const stdoutTail = (): string | null => {
-      const lines = stdoutTailLines.slice(stdoutTailStart);
+    const stdoutTail = (): { text: string | null; rawBytes: number } => {
+      let text = "";
+      let rawBytes = stdoutTailRawBytes;
+      for (const line of stdoutTailLines.slice(stdoutTailStart)) text += `${line}\n`;
       if (stdoutPending !== "") {
         const safe = redactLine(stdoutPending);
-        if (safe !== null) lines.push(safe);
+        // An unterminated fragment keeps its exact bytes: no newline is invented.
+        if (safe !== null) {
+          text += safe;
+          rawBytes += utf8Encoder.encode(stdoutPending).byteLength;
+        }
       }
-      if (lines.length === 0) return null;
-      return tailByBytes(
-        lines.map((line) => `${line}\n`).join(""),
-        STDOUT_TAIL_BYTES,
-      );
+      if (text === "") return { text: null, rawBytes: 0 };
+      return { text: tailByBytes(text, STDOUT_TAIL_BYTES), rawBytes: Math.min(rawBytes, stdoutBytes) };
     };
     const pendingEvidence = (): string => {
       if (stderrPending === "") return "";
@@ -1068,6 +1123,7 @@ export class SandboxV1 extends DurableObject {
         if (!oversizedReported) {
           oversizedReported = true;
           log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+          pushNotice("stderr_oversized", `max_bytes=${STDERR_PENDING_MAX_BYTES}`);
         }
         return PENDING_TRUNCATED_MARKER;
       }
@@ -1078,11 +1134,37 @@ export class SandboxV1 extends DurableObject {
         if (safe !== null) return safe;
         if (!incompletePendingReported) {
           incompletePendingReported = true;
-          log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(stderrPending).byteLength });
+          const bytes = utf8Encoder.encode(stderrPending).byteLength;
+          log({ event: "runner_stderr_incomplete", bytes });
+          pushNotice("stderr_incomplete", `bytes=${bytes}`);
         }
         return "";
       }
       return redactSecrets(redactExactSecrets(stderrPending, exactValues));
+    };
+    /** Original bytes the pending fragment contributes to the persisted tail. */
+    const pendingRawBytes = (): number => {
+      if (stderrPending === "") return 0;
+      if (pendingOversized) return 0;
+      if (looksStructured(stderrPending)) {
+        return redactCompleteJsonLine(stderrPending, exactValues) === null
+          ? 0
+          : utf8Encoder.encode(stderrPending).byteLength;
+      }
+      if (hasJsonEscapes(stderrPending)) return 0;
+      return utf8Encoder.encode(stderrPending).byteLength;
+    };
+    const stderrTail = (): { text: string | null; rawBytes: number } => {
+      const collected =
+        retained
+          .slice(retainedStart)
+          .map((line) => `${line}\n`)
+          .join("") + (stderrPending === "" ? "" : pendingEvidence());
+      if (collected === "") return { text: null, rawBytes: 0 };
+      return {
+        text: tailByBytes(collected, STDERR_RETAIN_MAX_BYTES),
+        rawBytes: Math.min(retainedRawBytes + pendingRawBytes(), stderrBytes),
+      };
     };
     const recentStderr = (): string =>
       (
@@ -1096,16 +1178,15 @@ export class SandboxV1 extends DurableObject {
       rawStdout?: string,
     ): Promise<ExecStreamEvidence | null> => {
       try {
-        const collectedStderr =
-          retained
-            .slice(retainedStart)
-            .map((line) => `${line}\n`)
-            .join("") + (stderrPending === "" ? "" : pendingEvidence());
+        const stdout = stdoutTail();
+        const stderr = stderrTail();
         return {
           stdout_bytes: stdoutBytes,
           stderr_bytes: stderrBytes,
-          stdout_tail: stdoutTail(),
-          stderr_tail: collectedStderr === "" ? null : tailByBytes(collectedStderr, STDERR_RETAIN_MAX_BYTES),
+          stdout_kept_bytes: stdout.rawBytes,
+          stderr_kept_bytes: stderr.rawBytes,
+          stdout_tail: stdout.text,
+          stderr_tail: stderr.text,
           milestones,
           notices,
           facts,
@@ -1187,7 +1268,7 @@ export class SandboxV1 extends DurableObject {
           pushNotice("stderr_incomplete", `bytes=${utf8Encoder.encode(raw).byteLength}`);
           return;
         }
-        retain(safe);
+        retain(safe, utf8Encoder.encode(raw).byteLength + 1);
         recordStructuredFact(raw, safe);
         const progressEvent = runnerLineEvent(raw);
         if (progressEvent !== null) {
@@ -1209,7 +1290,7 @@ export class SandboxV1 extends DurableObject {
         return;
       }
       const safe = redactSecrets(redactExactSecrets(raw, exactValues));
-      retain(safe);
+      retain(safe, utf8Encoder.encode(raw).byteLength + 1);
       const plainFact = plainRunnerFact(safe);
       if (plainFact !== null) pushFact(plainFact.fact, plainFact.line);
       forwardStderr(safe);
