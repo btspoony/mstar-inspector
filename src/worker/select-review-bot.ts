@@ -88,7 +88,6 @@ export async function readChain(
 
 /** Everything a shared-bot candidate is judged against, read once per delivery. */
 type SharedBotReads = {
-  plan: PlanLimits;
   profile: QuotaProfile;
   monthlyRp: number | null;
   /** Present (possibly with a NULL ceiling) only for bots that carry an override. */
@@ -98,12 +97,23 @@ type SharedBotReads = {
 };
 
 /**
- * The workspace-level facts every shared-bot candidate is judged against: its
- * plan, its pinned profile and that plan's ceiling, each chain bot's override
- * and month usage, and the month's shared RP. ONE batch plus one statement,
- * read lazily on the first shared candidate — the Own-bot (D15) and
- * `self-hosted` paths return before this is ever called, so their chains stay
- * zero-quota-read.
+ * The workspace's plan, read once when the walk first meets a shared candidate
+ * and BEFORE any quota read. A plan that lacks the shared-bot capability is
+ * refused without consulting quota at all, even when those tables are
+ * unreadable, and an own bot further down the chain stays reachable.
+ */
+async function readSharedBotPlan(db: DashboardD1, workspaceId: string): Promise<PlanLimits> {
+  const rows = await workspacePlanStatement(db, workspaceId).all();
+  return decodeWorkspacePlanRows(rows.results, "saas");
+}
+
+/**
+ * The workspace-level quota facts every shared-bot candidate is judged against:
+ * its pinned profile and that plan's ceiling, each chain bot's override and
+ * month usage, and the month's shared RP. ONE batch plus one statement, read
+ * lazily on the first ELIGIBLE shared candidate — the Own-bot (D15) and
+ * `self-hosted` paths return before this is ever called, and a plan without the
+ * shared-bot capability never reaches it.
  */
 async function readSharedBotReads(
   db: DashboardD1,
@@ -111,32 +121,29 @@ async function readSharedBotReads(
   month: { month: string; startIso: string; endIso: string },
   botIds: readonly string[],
   at: string,
+  plan: PlanLimits,
 ): Promise<SharedBotReads> {
-  // shortcut: D1 caps a statement at 100 bound parameters; a chain is operator
-  // configuration and stays far below it. upgrade: chunk by 100 if a chain can
-  // ever be machine-generated.
-  const overridePlaceholders = botIds.map((_, index) => `?${index + 2}`).join(", ");
-  const usagePlaceholders = botIds.map((_, index) => `?${index + 4}`).join(", ");
-  const [planRows, profileRows, overrideRows, usageRows] = await db.batch([
-    workspacePlanStatement(db, workspaceId),
+  // One JSON parameter carries the chain, so these statements bind at most four
+  // parameters regardless of chain length (D1 caps a statement at 100).
+  const botIdsJson = JSON.stringify(botIds);
+  const [profileRows, overrideRows, usageRows] = await db.batch([
     workspaceQuotaProfileWithPlansStatement(db, workspaceId, month.month, at),
     db
       .prepare(
         `SELECT bot_id AS bot_id, monthly_rp AS monthly_rp FROM bot_quota_overrides
-          WHERE workspace_id = ?1 AND bot_id IN (${overridePlaceholders})`,
+          WHERE workspace_id = ?1 AND bot_id IN (SELECT value FROM json_each(?2))`,
       )
-      .bind(workspaceId, ...botIds),
+      .bind(workspaceId, botIdsJson),
     db
       .prepare(
         `SELECT bot_id AS bot_id, COALESCE(SUM(rp), 0) AS total FROM usage_events
           WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3
-            AND bot_id IN (${usagePlaceholders})
+            AND bot_id IN (SELECT value FROM json_each(?4))
           GROUP BY bot_id`,
       )
-      .bind(workspaceId, month.startIso, month.endIso, ...botIds),
+      .bind(workspaceId, month.startIso, month.endIso, botIdsJson),
   ]);
 
-  const plan = decodeWorkspacePlanRows(planRows!.results, "saas");
   const decoded = decodeWorkspaceQuotaProfileWithPlans(
     profileRows!.results as Parameters<typeof decodeWorkspaceQuotaProfileWithPlans>[0],
   );
@@ -152,7 +159,6 @@ async function readSharedBotReads(
   }
 
   return {
-    plan,
     profile: decoded.profile,
     monthlyRp: planMonthlyRp(decoded.profile.id, decoded.monthlyRpByPlan, plan.id),
     overrides,
@@ -178,8 +184,10 @@ async function readSharedBotReads(
  * an own bot further down reachable.
  *
  * A chain's shared candidates are judged against ONE snapshot
- * ({@link readSharedBotReads}): the plan, profile, ceilings and month sums do
- * not vary by candidate, so re-reading them per bot was pure round-trip cost.
+ * ({@link readSharedBotReads}): the profile, ceilings and month sums do not
+ * vary by candidate, so re-reading them per bot was pure round-trip cost. The
+ * plan capability is checked first, once, so a plan without it refuses (or
+ * falls through to an own bot) without issuing any quota read.
  */
 export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
   const { db, mode, target, now, level } = input;
@@ -193,6 +201,7 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
     .map((bot) => bot.botId);
 
   let reads: SharedBotReads | null = null;
+  let plan: PlanLimits | null = null;
   let planBlocked = false;
   let capabilityBlocked = false;
   let botBlocked: string | null = null;
@@ -208,18 +217,20 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
       return { kind: "selected", botId: bot.botId };
     }
 
+    plan ??= await readSharedBotPlan(db, target.workspace_id);
+    if (!plan.sharedBotAllowed) {
+      capabilityBlocked = true;
+      continue;
+    }
+
     reads ??= await readSharedBotReads(
       db,
       target.workspace_id,
       month,
       sharedBotIds,
       now.toISOString(),
+      plan,
     );
-
-    if (!reads.plan.sharedBotAllowed) {
-      capabilityBlocked = true;
-      continue;
-    }
 
     const cost = rpFor(level, bot.multiplier, reads.profile);
     if (cost === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };

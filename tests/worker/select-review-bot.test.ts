@@ -397,3 +397,110 @@ describe("selectReviewBot — a shared-bot saas chain reads the workspace snapsh
     db.raw.close();
   });
 });
+
+/**
+ * The plan capability is decided before any quota table is touched: a plan
+ * without shared bots must not make selection depend on readable quota rows.
+ */
+describe("selectReviewBot — the capability gate precedes the quota reads", () => {
+  const QUOTA_DATA = /quota_profile|usage_events|bot_quota_overrides/i;
+
+  test("a disallowed shared bot falls through to the own bot with no quota read", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
+    seedBot(db, { id: "bot-own", workspaceId: "default", scope: "owned" });
+    mountChain(db, "app-1", "default", ["bot-shared", "bot-own"]);
+    // The default (free) plan has no shared-bot capability, and the quota data
+    // is unavailable: the own bot must still be selected.
+    db.raw.prepare("DELETE FROM quota_profile_plans").run();
+    db.raw.prepare("DELETE FROM quota_profiles").run();
+
+    const { d1, statements } = countingDb(db);
+    expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
+      kind: "selected",
+      botId: "bot-own",
+    });
+    expect(statements().filter((sql) => QUOTA_DATA.test(sql))).toEqual([]);
+    db.raw.close();
+  });
+
+  test("a shared-only disallowed chain refuses shared-bot-not-included with no quota read", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
+    mountChain(db, "app-1", "default", ["bot-shared"]);
+    db.raw.prepare("DELETE FROM quota_profile_plans").run();
+    db.raw.prepare("DELETE FROM quota_profiles").run();
+
+    const { d1, statements } = countingDb(db);
+    expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
+      kind: "refused",
+      refusal: { kind: "shared-bot-not-included" },
+    });
+    expect(statements().filter((sql) => QUOTA_DATA.test(sql))).toEqual([]);
+    db.raw.close();
+  });
+});
+
+describe("selectReviewBot — chain size does not bind one parameter per bot", () => {
+  test("a 98-shared-bot chain stays within D1's 100-parameter limit", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    const botIds = Array.from({ length: 98 }, (_, index) => `bot-${index.toString().padStart(2, "0")}`);
+    for (const id of botIds) seedBot(db, { id, workspaceId: "provider", scope: "shared" });
+    mountChain(db, "app-1", "default", botIds);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', ?, ?)`,
+      )
+      .run(TS, TS);
+
+    const { d1, maxBinds } = bindCountingDb(db);
+    expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
+      kind: "selected",
+      botId: "bot-00",
+    });
+    // D1 caps a statement at 100 bound parameters; 98 chain bots once needed 101.
+    expect(maxBinds()).toBeLessThanOrEqual(100);
+    db.raw.close();
+  });
+});
+
+/** A D1 face recording the largest bound-parameter count any statement received. */
+function bindCountingDb(db: TestD1): { d1: DashboardD1; maxBinds: () => number } {
+  let max = 0;
+  const innerOf = new WeakMap<object, D1StatementLike>();
+  const wrap = (statement: D1StatementLike): D1StatementLike => {
+    const wrapped = {
+      bind: (...values: unknown[]) => {
+        max = Math.max(max, values.length);
+        return wrap(statement.bind(...values));
+      },
+      async first<T = Record<string, unknown>>(): Promise<T | null> {
+        return statement.first<T>();
+      },
+      async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+        return statement.all<T>();
+      },
+      async run<T = Record<string, unknown>>() {
+        return statement.run<T>();
+      },
+    } as D1StatementLike;
+    innerOf.set(wrapped, statement);
+    return wrapped;
+  };
+  const d1 = {
+    prepare(query: string): DashboardD1Statement {
+      return wrap(db.prepare(query) as unknown as D1StatementLike) as unknown as DashboardD1Statement;
+    },
+    async batch(statements: DashboardD1Statement[]) {
+      return db.batch(statements.map((statement) => innerOf.get(statement) ?? (statement as unknown as D1StatementLike)));
+    },
+  } as unknown as DashboardD1;
+  return { d1, maxBinds: () => max };
+}
