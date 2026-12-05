@@ -103,48 +103,6 @@ export type ReviewFindingRow = {
   updated_ms: number;
 };
 
-/** A row of the `review_finding_rounds` per-round assessment history. */
-export type ReviewFindingRoundRow = {
-  id: string;
-  finding_row_id: string;
-  publication_id: string;
-  head_sha: string;
-  round: number;
-  assessment_json: string;
-  created_ms: number;
-};
-
-/** A row of the `review_threads` association/resolution-queue table. */
-export type ReviewThreadRow = {
-  id: string;
-  finding_row_id: string;
-  publication_id: string;
-  app_id: string;
-  installation_id: number;
-  owner: string;
-  repo: string;
-  pr_number: number;
-  original_sha: string;
-  round: number;
-  intent_json: string;
-  review_id: number | null;
-  comment_id: number | null;
-  thread_id: string | null;
-  resolution_state: string;
-  verified_json: string | null;
-  holder: string | null;
-  lease_epoch: number;
-  lease_until_ms: number | null;
-  attempts: number;
-  next_attempt_ms: number | null;
-  superseded_by_publication_id: string | null;
-  resolved_ms: number | null;
-  late_change: number;
-  last_error: string | null;
-  created_ms: number;
-  updated_ms: number;
-};
-
 /**
  * A row of the `review_checks` attempt registry (migration
  * `0021_review_checks.sql` — spec review-lifecycle §7.1 second block). One row

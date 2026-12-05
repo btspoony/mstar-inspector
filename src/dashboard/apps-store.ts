@@ -1167,29 +1167,6 @@ const UPSERT_INSTALLATION_SQL = {
       seen_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
 } as const;
 
-/**
- * A row of `review_bots` (D1 column names, snake_case; the entity split,
- * migration 0115): the review configuration entity — model chains keyed beside
- * it, its sandbox image, its price multiplier and monthly quota. Bot
- * soft-delete is a product need (`deleted_at`), backfilled from the pre-split
- * row so the pair dies together.
- */
-export type ReviewBotRow = {
-  id: string;
-  workspace_id: string;
-  name: string;
-  description: string | null;
-  scope: BotScope;
-  shared_at: string | null;
-  sandbox_image_id: string;
-  multiplier: number;
-  monthly_rp: number | null;
-  archived_at: string | null;
-  deleted_at: string | null;
-  created_at: string;
-  updated_at: string;
-};
-
 /** F9: one shared App as the marketplace chooser renders it. */
 export type SharedAppCardRow = {
   id: string;
