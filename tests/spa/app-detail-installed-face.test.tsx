@@ -340,26 +340,22 @@ describe("installed face — manager", () => {
     const unbound = renderFace({ ...managerPayload(), installation: null });
     expect(unbound).toContain("Installation 99231774 (account not reported yet)");
     expect(unbound).toContain(t("en", "settings.claimAction"));
-    // AC-6: the pending row states the claim's terms, not an unexplained bind.
+    // AC-6: the pending row states the claim's terms concisely, not an unexplained bind.
     expect(unbound).toContain(t("en", "settings.claimPendingHeading"));
     expect(unbound).toContain(t("en", "settings.claimRepoEligibility"));
-    expect(unbound).toContain(t("en", "settings.claimRepoNote"));
     expect(unbound).toContain(t("en", "settings.claimIrreversible"));
     // Repo-level claims never take the installation, so the legacy
     // whole-installation copy must not reach this face.
     expect(unbound).not.toContain(t("en", "settings.claimExclusive"));
-    expect(unbound).not.toContain(t("en", "settings.claimConflict"));
     expect(t("en", "settings.claimIrreversible").toLowerCase()).toContain("cannot be undone");
-    // The install hint turns on whether GitHub returned the reader, not on the
-    // App's age: a configured setup URL returns an old App as well.
+    // The install hint names returning here to claim if GitHub did not redirect automatically.
     expect(unbound).toContain(t("en", "apps.installReturnHint"));
-    expect(unbound).toContain("When a setup URL is configured, GitHub returns you automatically");
-    expect(unbound).toContain("if you land anywhere else, come back to this page and claim it");
+    expect(unbound).toContain("return here to claim if not redirected automatically");
   });
 
-  test("a legacy App's pending installation states whole-installation terms, not the repo pair", () => {
+  test("a legacy App's pending installation states whole-installation terms, not the repo copy", () => {
     // No stored client secret: the bind takes the whole installation, so the
-    // block states exclusivity and the conflict rule instead of repo claims.
+    // block states exclusivity/conflict and irreversibility instead of repo claims.
     const unbound = renderFace({
       ...managerPayload(),
       installation: null,
@@ -374,10 +370,8 @@ describe("installed face — manager", () => {
       ],
     });
     expect(unbound).toContain(t("en", "settings.claimExclusive"));
-    expect(unbound).toContain(t("en", "settings.claimConflict"));
     expect(unbound).toContain(t("en", "settings.claimIrreversible"));
     expect(unbound).not.toContain(t("en", "settings.claimRepoEligibility"));
-    expect(unbound).not.toContain(t("en", "settings.claimRepoNote"));
   });
 
   test("the claim state is the served one: a bound row names its account, and a removed one says so", () => {
@@ -428,11 +422,11 @@ describe("installed face — manager", () => {
     expect(withUrl).toContain(t("en", "settings.setupUrlLabel"));
     expect(withUrl).toContain(url);
     // The hint states the three operator facts: the Setup URL turns on the
-    // automatic claim for either kind of App, an existing shared App keeps the
-    // manual pending-list path, and an existing owned App needs no claim at all.
-    expect(withUrl).toContain("returns every fresh install here");
-    expect(withUrl).toContain("an existing shared App is still claimed by hand from the pending list");
-    expect(withUrl).toContain("an existing owned App has no claim action and needs none to review");
+    // automatic claim for fresh installs, an existing shared App keeps the
+    // manual pending-list path, and owned Apps need no claim at all.
+    expect(withUrl).toContain("every fresh install returns here automatically");
+    expect(withUrl).toContain("Existing shared Apps can still be claimed from the pending list");
+    expect(withUrl).toContain("owned Apps need no claim");
     // The creator face reuses the same install block and gets it too; a member
     // payload carries no field at all, and the block is absent for members.
     expect(renderFace({ ...managerPayload(), claim_setup_url: null }, "installed")).not.toContain(

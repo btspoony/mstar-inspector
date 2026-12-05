@@ -399,35 +399,24 @@ describe("the App install block settles its own bind", () => {
  * reader knows the click finishes an install they just started.
  */
 describe("claim copy on the candidate", () => {
-  test("a repo-claim candidate reads as claimable, and the install hint names the return", () => {
+  test("a repo-claim candidate reads as claimable with concise repo-level claim terms", () => {
     const html = render(payload([card({ pending_installations: [pendingRow({ claim_mode: "repo" })] })]));
     expect(html).toContain(t("en", "settings.installPending"));
-    expect(html).toContain(t("en", "apps.installReturnHint"));
-    // The hint turns on the one fact that decides the path — whether GitHub
-    // brought the reader back — never on the App's age: a configured setup URL
-    // returns a new and an old App alike.
-    expect(html).toContain("When a setup URL is configured, GitHub returns you automatically");
-    expect(html).toContain("if you land anywhere else, come back to this page and claim it");
-    // The card states the repo-level claim's terms next to the action itself —
-    // never the legacy whole-installation exclusivity copy, which a repo claim
-    // does not honour (a claim takes repositories, not the installation).
+    // The card states the repo-level claim's terms concisely — never the legacy
+    // whole-installation exclusivity copy, which a repo claim does not honour.
     expect(html).toContain(t("en", "settings.claimRepoEligibility"));
-    expect(html).toContain(t("en", "settings.claimRepoNote"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
     expect(html).not.toContain(t("en", "settings.claimExclusive"));
-    expect(html).not.toContain(t("en", "settings.claimConflict"));
     expect(bindActions(html)).toBe(1);
   });
 
-  test("a legacy candidate speaks in whole-installation terms, never the repo pair", () => {
+  test("a legacy candidate speaks in whole-installation terms, never the repo copy", () => {
     // An App without a stored client secret still takes the installation-wide
-    // bind, so its card must state exclusivity and the conflict rule instead.
+    // bind, so its card states exclusivity/conflict and irreversibility concisely.
     const html = render(payload([card({ pending_installations: [pendingRow()] })]));
     expect(html).toContain(t("en", "settings.claimExclusive"));
-    expect(html).toContain(t("en", "settings.claimConflict"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
     expect(html).not.toContain(t("en", "settings.claimRepoEligibility"));
-    expect(html).not.toContain(t("en", "settings.claimRepoNote"));
     expect(bindActions(html)).toBe(1);
   });
 

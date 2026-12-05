@@ -167,10 +167,12 @@ function BotsSections({
                   colSpan={columns.length}
                   className="border-b border-(--border-subtle) bg-(--surface-shell) whitespace-normal"
                 >
-                  <div className="flex flex-wrap items-baseline gap-x-(--spacing-2) gap-y-0.5">
-                    <span className="text-xs font-semibold text-(--text-secondary)">{group.title}</span>
-                    <span className="text-xs text-(--text-muted)">{group.hint}</span>
-                    <span className="ml-auto text-xs tabular-nums text-(--text-muted)">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs font-semibold text-(--text-secondary)">{group.title}</span>
+                      <span className="text-xs text-(--text-muted)">{group.hint}</span>
+                    </div>
+                    <span className="text-xs tabular-nums text-(--text-muted)">
                       {group.rows.length}
                     </span>
                   </div>

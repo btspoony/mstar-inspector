@@ -805,45 +805,40 @@ function PendingCandidateLine({
   return (
     <li
       data-slot="pending-candidate"
-      className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+      className="flex flex-col gap-1.5 text-xs text-muted-foreground"
     >
-      <span>
-        {row.account_login ??
-          t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
-      </span>
-      <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
-      {repoClaim ? (
-        <>
-          <span>{t(locale, "settings.claimRepoEligibility")}</span>
-          <span>{t(locale, "settings.claimRepoNote")}</span>
-        </>
-      ) : (
-        <>
-          <span>{t(locale, "settings.claimExclusive")}</span>
-          <span>{t(locale, "settings.claimConflict")}</span>
-        </>
-      )}
-      <span>{t(locale, "settings.claimIrreversible")}</span>
-      <span>{t(locale, "apps.installReturnHint")}</span>
-      {row.can_bind && canManage ? (
-        repoClaim ? (
-          <Button asChild variant="secondary" size="sm">
-            <a data-slot="claim-setup" href={setupHref} onClick={(event) => spaClick(setupHref, event)}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-foreground">
+            {row.account_login ??
+              t(locale, "settings.installPendingUnknownAccount", { id: row.installation_id })}
+          </span>
+          <StatusBadge tone="warn">{t(locale, "settings.installPending")}</StatusBadge>
+        </span>
+        {row.can_bind && canManage ? (
+          repoClaim ? (
+            <Button asChild variant="secondary" size="sm">
+              <a data-slot="claim-setup" href={setupHref} onClick={(event) => spaClick(setupHref, event)}>
+                {t(locale, "settings.claimAction")}
+              </a>
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={pendingBind?.binding === true}
+              onClick={() => pendingBind?.onBind(row)}
+            >
               {t(locale, "settings.claimAction")}
-            </a>
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={pendingBind?.binding === true}
-            onClick={() => pendingBind?.onBind(row)}
-          >
-            {t(locale, "settings.claimAction")}
-          </Button>
-        )
-      ) : null}
+            </Button>
+          )
+        ) : null}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {t(locale, repoClaim ? "settings.claimRepoEligibility" : "settings.claimExclusive")}{" "}
+        {t(locale, "settings.claimIrreversible")}
+      </p>
     </li>
   );
 }

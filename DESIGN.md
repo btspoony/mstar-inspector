@@ -578,7 +578,7 @@ Apps install-state IA on 2026-12-03.
   state, and the header carries no action slot at all, so the page never
   renders two submits. The action stays where the guidance is, and when
   creation is not available the same slot says why instead of disappearing:
-  the plan gate renders an upgrade notice, the role and workspace gates render
+  the plan gate renders a single-line centred upgrade notice, the role and workspace gates render
   a sentence. The creation entry never hides the section that will hold the
   workspace's first App, and the Available Apps section keeps its own empty
   sentence, so an empty console still states both what is installable and what
@@ -1068,10 +1068,11 @@ a status means; `brand` is an accent surface, never an alert.
 
 **Documented gaps.** Two remain, and this iteration closed neither: the
 outside-card section heading was closed before it, by the r3 shell pass.
-`FlowSection` owns that heading — it renders the `heading-16` chain — and
-`WorkspaceSetupPage` composes it, spelling no heading typography of its own
-(`tests/spa/workspace-setup-page.test.ts` pins it), so the entry claiming the
-page spells the chain by hand is gone. `MembersPage` still spells its own two
+`FlowSection` owns that heading — it stacks the `heading-16` title and its
+optional `label-12` subtitle vertically (`flex-col gap-1`) above the section
+body — and `WorkspaceSetupPage` composes it, spelling no heading typography of
+its own (`tests/spa/workspace-setup-page.test.ts` pins it), so the entry
+claiming the page spells the chain by hand is gone. `MembersPage` still spells its own two
 section headings by hand, but not on the `heading-16` chain: `font-medium
 text-base` is the same 16px size at weight 500 and Tailwind's 1.5 line
 height, where the chain is 600 at 1.4. `LoginPage` keeps its centred

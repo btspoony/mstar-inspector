@@ -327,7 +327,6 @@ describe("pending account candidates ride on their card", () => {
     expect(html).toContain("acme-org");
     expect(html).toContain(t("en", "settings.installPending"));
     expect(html).toContain(t("en", "settings.claimExclusive"));
-    expect(html).toContain(t("en", "settings.claimConflict"));
     expect(html).toContain(t("en", "settings.claimIrreversible"));
     expect(html).not.toContain(t("en", "settings.claimRepoEligibility"));
     expect(html.split(t("en", "settings.claimAction")).length - 1).toBe(1);
@@ -363,7 +362,7 @@ describe("pending account candidates ride on their card", () => {
       expect(link?.getAttribute("href")).toBe("/setup/app-repo?installation_id=88123&workspace=ws_a");
       expect(link?.textContent).toBe(t("en", "settings.claimAction"));
       expect(page.text()).toContain(t("en", "settings.claimRepoEligibility"));
-      expect(page.text()).toContain(t("en", "settings.claimRepoNote"));
+      expect(page.text()).toContain(t("en", "settings.claimIrreversible"));
       await page.click(link);
       expect(page.sent.filter((request) => request.method === "POST")).toHaveLength(0);
     } finally {
