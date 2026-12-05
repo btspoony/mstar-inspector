@@ -801,20 +801,29 @@ export async function setMaintenance(
   }
   return { ...stored, enabled: value.enabled };
 }
-export async function readWorkspaces(): Promise<WorkspaceRow[]> {
+/** The workspaces list plus the platform's designation, so the card needs no second read. */
+export type WorkspacesPayload = {
+  workspaces: WorkspaceRow[];
+  officialWorkspaceId: string | null;
+};
+export async function readWorkspaces(): Promise<WorkspacesPayload> {
   const body = map(await fetchJson(`${BASE}/workspaces`), "workspaces response");
-  return list(body.workspaces, "workspaces").map((row) => ({
-    id: text(row, "id"),
-    name: text(row, "name"),
-    slug: text(row, "slug"),
-    ownerLogin: maybeText(row, "ownerLogin"),
-    memberCount: num(row, "memberCount"),
-    pendingInviteCount: num(row, "pendingInviteCount"),
-    planId: text(row, "planId"),
-    planName: text(row, "planName"),
-    includedMembers: maybeNum(row, "includedMembers"),
-    createdAt: text(row, "createdAt"),
-  }));
+  return {
+    workspaces: list(body.workspaces, "workspaces").map((row) => ({
+      id: text(row, "id"),
+      name: text(row, "name"),
+      slug: text(row, "slug"),
+      ownerLogin: maybeText(row, "ownerLogin"),
+      memberCount: num(row, "memberCount"),
+      pendingInviteCount: num(row, "pendingInviteCount"),
+      planId: text(row, "planId"),
+      planName: text(row, "planName"),
+      includedMembers: maybeNum(row, "includedMembers"),
+      createdAt: text(row, "createdAt"),
+    })),
+    officialWorkspaceId:
+      body.officialWorkspaceId === undefined ? null : maybeText(body, "officialWorkspaceId"),
+  };
 }
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
 export type BotScope = "owned" | "shared";

@@ -225,7 +225,7 @@ describe("GET /_internal_admin/api/runtime reviewsRunning", () => {
     expect(body.routeWorkflow).toMatchObject({ mode: "off", degraded: true, reason: "untrusted" });
   });
 
-  test("a gate READ FAULT answers unreadable-state — the row could not be asked", async () => {
+  test("a settings READ FAULT answers unreadable-state — the rows could not be asked", async () => {
     const db = fixture();
     const res = await worker.fetch(
       new Request("https://worker.local/_internal_admin/api/runtime", {
@@ -233,33 +233,51 @@ describe("GET /_internal_admin/api/runtime reviewsRunning", () => {
       }),
       {
         ...envFor(db),
-        // Only the GATE's own point read fails; every other settings reader keeps
-        // working, so the fault is the gate's and nothing else's.
+        // The snapshot's ONE settings statement cannot be asked. The whole
+        // batch is unreadable, so the gate — the first fact in the precedence —
+        // is what the answer names; a readable-but-closed guess would promise
+        // a settlement the fault path never performs.
         DB: {
           prepare: (sql: string) => {
-            const statement = db.prepare(sql) as unknown as Record<string, unknown> & {
-              bind: (...args: unknown[]) => unknown;
-            };
-            return new Proxy(statement, {
-              get(target, property, receiver) {
-                if (property !== "bind") return Reflect.get(target, property, receiver);
-                return (...args: unknown[]) => {
-                  if (args[0] === "review.route.workflow") throw new Error("settings unavailable");
-                  return target.bind(...args);
-                };
-              },
-            });
+            if (sql.includes("review_runtime_settings")) throw new Error("settings unavailable");
+            return db.prepare(sql);
           },
           batch: (statements: never[]) => db.batch(statements),
         },
       } as unknown as Env,
     );
     const body = (await res.json()) as {
-      reviewsRunning: { answer: string };
+      reviewsRunning: { answer: string; unreadableSource: string | null };
       routeWorkflow: { degraded: boolean; reason: string };
     };
     expect(body.reviewsRunning.answer).toBe("unreadable-state");
+    expect(body.reviewsRunning.unreadableSource).toBe("gate");
     expect(body.routeWorkflow).toMatchObject({ degraded: true, reason: "read-failed" });
+  });
+
+  test("the runtime snapshot is ONE batch with ONE settings read", async () => {
+    const db = fixture();
+    const statements: string[] = [];
+    let batches = 0;
+    const spy = {
+      prepare(sql: string) {
+        statements.push(sql);
+        return db.prepare(sql);
+      },
+      batch(batch: never[]) {
+        batches += 1;
+        return db.batch(batch);
+      },
+    } as unknown as TestD1;
+    const res = await worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}` },
+      }),
+      envFor(spy),
+    );
+    expect(res.status).toBe(200);
+    expect(batches).toBe(1);
+    expect(statements.filter((sql) => sql.includes("FROM review_runtime_settings"))).toHaveLength(1);
   });
 
   test("the Apps link is workspace-scoped when the operator has a workspace", async () => {

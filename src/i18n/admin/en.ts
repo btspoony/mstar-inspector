@@ -495,6 +495,7 @@ export const enAdmin = {
       lastRunLabel: "Last run",
       preflightLabel: "Preflight counts",
       preflightAction: "Preflight",
+      recheckAction: "Re-check",
       startAction: "Start upgrade",
       continueAction: "Continue",
       verifyAction: "Verify",

@@ -477,6 +477,7 @@ export const zhCNAdmin: AdminDictionary = {
       lastRunLabel: "最近运行",
       preflightLabel: "预检计数",
       preflightAction: "预检",
+      recheckAction: "重新检查",
       startAction: "开始升级",
       continueAction: "继续",
       verifyAction: "校验",

@@ -115,7 +115,7 @@ type DurationRow = {
   created_ms: number;
   settling_ms: number | null;
   settled_ms: number | null;
-  settled_effects: string | null;
+  has_settlement_record: number;
   persisted_at_ms: number | null;
   launch_state: string | null;
   check_key: string | null;
@@ -127,15 +127,6 @@ function executionEndOf(row: DurationRow): number | null {
   if (row.persisted_at_ms === null) return null;
   if (row.settling_ms === null) return row.persisted_at_ms;
   return Math.min(row.persisted_at_ms, row.settling_ms);
-}
-
-function hasSettlementRecord(raw: string | null): boolean {
-  if (raw === null) return false;
-  try {
-    return Array.isArray(JSON.parse(raw));
-  } catch {
-    return false;
-  }
 }
 
 function checkClosedAt(row: DurationRow, settledMs: number): boolean {
@@ -165,7 +156,8 @@ export async function readReviewDurationReport(
   const rows = await db
     .prepare(
       `SELECT h.state AS handoff_state, h.enqueued_ms, h.created_ms, h.settling_ms, h.settled_ms,
-              h.settled_effects,
+              CASE WHEN json_valid(h.settled_effects) THEN json_type(h.settled_effects) = 'array' ELSE 0 END
+                AS has_settlement_record,
               l.state AS launch_state, l.persisted_at_ms, l.attempt_key AS check_key,
               c.terminal_ms AS check_terminal_ms, c.recovery_state AS check_recovery_state
          FROM review_attempt_handoffs h
@@ -219,7 +211,7 @@ export async function readReviewDurationReport(
       excluded["no-boundary"] += 1;
       continue;
     }
-    if (!hasSettlementRecord(row.settled_effects)) {
+    if (row.has_settlement_record !== 1) {
       excluded["no-settlement-record"] += 1;
       continue;
     }

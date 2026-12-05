@@ -168,7 +168,7 @@ export async function requestMaintenanceReplay(
   const maintenance = await getMaintenanceMode(db);
   if (maintenance.unreadable) return { kind: "refused", error: "maintenance_unreadable", status: 503 };
   if (maintenance.enabled) return { kind: "refused", error: "maintenance_active", status: 409 };
-  const run = await reviewRunState(db);
+  const run = await reviewRunState(db, maintenance);
   if (run.state !== "running") {
     return { kind: "refused", error: "reviews_not_running", status: 409 };
   }

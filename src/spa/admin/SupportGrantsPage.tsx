@@ -29,8 +29,8 @@ import {
 import { ConsolePath, Screen } from "./screen";
 
 async function readSupportPage(): Promise<{ grants: GrantRow[]; workspaces: WorkspaceRow[] }> {
-  const [grants, workspaces] = await Promise.all([readGrants(), readWorkspaces()]);
-  return { grants, workspaces };
+  const [grants, page] = await Promise.all([readGrants(), readWorkspaces()]);
+  return { grants, workspaces: page.workspaces };
 }
 
 function windowStamp(iso: string): string {

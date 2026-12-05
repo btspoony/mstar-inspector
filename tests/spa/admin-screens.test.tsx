@@ -125,18 +125,8 @@ async function runtimeScreen(
   );
 }
 
-const RUNTIME = {
-  concurrency: 2,
-  min: 1,
-  max: 250,
-  degraded: false,
-  officialWorkspaceId: null as string | null,
-};
-
 async function workspacesScreen(respond: Respond, locale: "en" | "zh_CN" = "en"): Promise<Surface> {
-  return mount(createElement(WorkspacesPage, { locale }), (request) =>
-    request.url.endsWith("/api/runtime") ? json(RUNTIME) : respond(request),
-  );
+  return mount(createElement(WorkspacesPage, { locale }), respond);
 }
 
 async function botsScreen(respond: Respond, locale: "en" | "zh_CN" = "en"): Promise<Surface> {
@@ -1918,19 +1908,14 @@ describe("Workspaces screen", () => {
 });
 
 describe("Workspaces screen — official workspace card", () => {
-  const runtimeWith = (officialWorkspaceId: string | null) => ({ ...RUNTIME, officialWorkspaceId });
-
   async function page(
-    runtime: "ok" | "failed",
     officialWorkspaceId: string | null,
     respond: Respond = () => json({ workspaces: WORKSPACES }),
     locale: "en" | "zh_CN" = "en",
   ): Promise<Surface> {
     return mount(createElement(WorkspacesPage, { locale }), (request) =>
-      request.url.endsWith("/api/runtime") && request.method === "GET"
-        ? runtime === "ok"
-          ? json(runtimeWith(officialWorkspaceId))
-          : failed()
+      request.method === "GET" && request.url.endsWith("/api/workspaces")
+        ? json({ workspaces: WORKSPACES, officialWorkspaceId })
         : respond(request),
     );
   }
@@ -1942,7 +1927,7 @@ describe("Workspaces screen — official workspace card", () => {
     [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
 
   test("the card names the designated workspace and its id", async () => {
-    const surface = await page("ok", "ws_1");
+    const surface = await page("ws_1");
     expect(surface.text()).toContain("Official workspace");
     expect(designation(surface)).toBe("Acme");
     expect(
@@ -1952,7 +1937,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("no designation paints no selection and withholds Save until the selector changes", async () => {
-    const surface = await page("ok", null);
+    const surface = await page(null);
     const trigger = surface.container.querySelector("#official-workspace");
     expect(trigger?.hasAttribute("data-placeholder")).toBe(true);
     expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
@@ -1972,7 +1957,7 @@ describe("Workspaces screen — official workspace card", () => {
       await act(async () => {});
     };
 
-    const designated = await page("ok", "ws_1");
+    const designated = await page("ws_1");
     await submit(designated);
     expect(designated.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
     expect(designation(designated)).toBe("Acme");
@@ -1984,7 +1969,7 @@ describe("Workspaces screen — official workspace card", () => {
     expect(designated.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
     await designated.close();
 
-    const empty = await page("ok", null);
+    const empty = await page(null);
     await submit(empty);
     expect(empty.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
     expect(designation(empty)).toBe("Not specified");
@@ -1992,7 +1977,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("no designation reads as the empty state and withholds Clear", async () => {
-    const surface = await page("ok", null);
+    const surface = await page(null);
     expect(
       surface.container.querySelector('[data-official-workspace="none"]')?.textContent,
     ).toBe("Not specified");
@@ -2001,7 +1986,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("Save writes the selected workspace with one PATCH and updates the card", async () => {
-    const surface = await page("ok", "ws_1");
+    const surface = await page("ws_1");
     expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
 
     await surface.openSelect(surface.container.querySelector("#official-workspace"));
@@ -2020,7 +2005,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("Clear writes null — an explicit action, never an empty save", async () => {
-    const surface = await page("ok", "ws_1");
+    const surface = await page("ws_1");
     await surface.click(button(surface, "Clear"));
 
     const patches = surface.sent.filter((request) => request.method === "PATCH");
@@ -2037,7 +2022,7 @@ describe("Workspaces screen — official workspace card", () => {
   });
 
   test("a refused write keeps the localised primary message with the server detail secondary", async () => {
-    const surface = await page("ok", "ws_1", (request) =>
+    const surface = await page("ws_1", (request) =>
       request.method === "PATCH"
         ? json({ error: "workspace not found" }, 400)
         : json({ workspaces: WORKSPACES }),
@@ -2051,12 +2036,10 @@ describe("Workspaces screen — official workspace card", () => {
     await surface.close();
   });
 
-  test("a failed runtime read states it inside the card and keeps the table", async () => {
-    const surface = await page("failed", null);
-    expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
-      "Could not load the official workspace.",
-    );
-    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
+  test("the card is fed by the list read, never a second runtime request", async () => {
+    const surface = await page("ws_1");
+    expect(designation(surface)).toBe("Acme");
+    expect(surface.sent.filter((request) => request.url.endsWith("/api/runtime"))).toHaveLength(0);
     await surface.close();
   });
 });

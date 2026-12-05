@@ -38,21 +38,25 @@ import {
   SWEEP_LIMITS,
   SYSTEM_CONCURRENCY_MAX,
   UnknownWorkspaceError,
-  getCheckBudgets,
-  getCommentClaimSettings,
-  getLostReplySettleMs,
   getMaintenanceMode,
-  getProAppLimit,
-  getRecheckAssignmentMaxBytes,
-  getReviewAttemptCapSetting,
-  getSweepSettings,
-  getReviewSeatSettings,
-  getReconcileSettings,
-  setReconcileSettings,
-  getSystemConcurrency,
   isConcurrencyValue,
-  readDefaultReviewLevel,
+  parseCheckBudgets,
+  parseCommentClaimSettings,
+  parseDefaultReviewLevel,
+  parseLostReplySettle,
+  parseMaintenanceSettings,
+  parseProAppLimit,
+  parseRecheckAssignmentMaxBytes,
+  parseReconcileSettings,
+  parseReviewAttemptCapSetting,
+  parseReviewRouteWorkflowGate,
+  parseReviewSeatSettings,
+  parseRuntimeSettingsRows,
+  parseSweepSettings,
+  parseSystemConcurrency,
   readOfficialWorkspaceId,
+  resolveReviewRunState,
+  runtimeSettingsStatement,
   setCheckBudgets,
   setCommentClaimSettings,
   setDefaultReviewLevel,
@@ -61,13 +65,15 @@ import {
   setOfficialWorkspace,
   setProAppLimit,
   setRecheckAssignmentMaxBytes,
+  setReconcileSettings,
   setReviewAttemptCap,
   setReviewSeatSettings,
   setSweepSettings,
   setSystemConcurrency,
-  reviewRunState,
   type CheckBudgetValues,
   type CommentClaimValues,
+  type ReviewPlatformRead,
+  type RuntimeSettings,
 } from "../dashboard/runtime-config-store";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
 import { resolveLocale, t } from "../i18n/server";
@@ -75,10 +81,17 @@ import { injectSpaBoot } from "../spa/boot";
 import { localizeDocument } from "../worker/document-locale";
 import { ADMIN_PAGES } from "../spa/admin/pages";
 import { RESERVED_WORKSPACE_SLUGS } from "../spa/routes";
-import { createFailureStore } from "../store/failure-store";
+import {
+  admissionDropsStatement,
+  githubRateLimitedStatement,
+  parseAdmissionDrops,
+  parseGithubRateLimited,
+  type AdmissionDropCounts,
+  type AdmissionDropReason,
+} from "../store/failure-store";
 import type { DashboardD1 } from "../dashboard/users";
 import type { Env } from "../worker/env";
-import { isServerFlagKey, listFlags } from "./flags";
+import { isFlagEnabled, isServerFlagKey, listFlags } from "./flags";
 import {
   DURATION_REPORT_CAP_MAX_MS,
   DURATION_REPORT_CAP_MIN_MS,
@@ -91,6 +104,7 @@ import {
   resetDataUpgrade,
   stepDataUpgrade,
   verifyDataUpgrade,
+  type PreflightRecheck,
 } from "./data-upgrades";
 import { operatorLogin, type AdminContext } from "./gate";
 import { createRepoLookup } from "./installation-repositories";
@@ -207,15 +221,6 @@ const PAUSED_APPS_SQL = `
     FROM github_apps
    WHERE deleted_at IS NULL AND review_enabled = 0`;
 
-async function readPausedApps(db: DashboardD1): Promise<number | null> {
-  try {
-    const row = await db.prepare(PAUSED_APPS_SQL).first<{ n: number }>();
-    return row?.n ?? 0;
-  } catch {
-    return null;
-  }
-}
-
 async function readAppsHref(env: Env, login: string): Promise<string | null> {
   try {
     const boot = await workspaceBoot(env, login);
@@ -227,58 +232,104 @@ async function readAppsHref(env: Env, login: string): Promise<string | null> {
   }
 }
 
+type RuntimeCounts = {
+  settings: RuntimeSettings | null;
+  officialWorkspaceId: string | null;
+  pausedApps: number | null;
+  admissionDrops: AdmissionDropCounts | null;
+  githubRateLimited24h: number;
+};
+
+/**
+ * The snapshot's D1 reads in ONE batch: every setting row once (with the
+ * designation its own value resolves to), the paused-App count, and both
+ * failure gauges. A failed batch leaves every setting unread — the derived
+ * answer degrades honestly instead of throwing — so the card can still say
+ * which read could not be asked.
+ */
+async function readRuntimeCounts(db: DashboardD1): Promise<RuntimeCounts> {
+  try {
+    const [settings, pausedApps, drops, rateLimited] = await db.batch([
+      runtimeSettingsStatement(db),
+      db.prepare(PAUSED_APPS_SQL),
+      admissionDropsStatement(db),
+      githubRateLimitedStatement(db),
+    ]);
+    const snapshot = parseRuntimeSettingsRows(
+      (settings?.results ?? []) as Array<{
+        key: string;
+        value: unknown;
+        official_workspace_id?: string | null;
+      }>,
+    );
+    return {
+      settings: snapshot.settings,
+      officialWorkspaceId: snapshot.officialWorkspaceId,
+      pausedApps: (pausedApps?.results[0] as { n: number } | undefined)?.n ?? 0,
+      admissionDrops: parseAdmissionDrops(
+        (drops?.results ?? []) as Array<{ reason: AdmissionDropReason; drops: number }>,
+      ),
+      githubRateLimited24h: parseGithubRateLimited(
+        rateLimited?.results[0] as { count: number } | undefined,
+      ),
+    };
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "runtime_read_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return {
+      settings: null,
+      officialWorkspaceId: null,
+      pausedApps: null,
+      admissionDrops: null,
+      githubRateLimited24h: 0,
+    };
+  }
+}
+
 async function readRuntime(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const failures = createFailureStore(db);
-  const maintenance = await getMaintenanceMode(db);
-  const [
-    system,
-    budgets,
-    claim,
-    sweep,
-    reconcile,
-    level,
-    recheck,
-    attemptCap,
-    seats,
-    reviews,
-    lostReplySettle,
-    officialWorkspaceId,
-    admissionDrops24h,
-    githubRateLimited24h,
-    queue,
-    pausedApps,
-    appsHref,
-    proLimit,
-  ] = await Promise.all([
-    getSystemConcurrency(db),
-    getCheckBudgets(db),
-    getCommentClaimSettings(db),
-    getSweepSettings(db),
-    getReconcileSettings(db),
-    readDefaultReviewLevel(db),
-    getRecheckAssignmentMaxBytes(db),
-    getReviewAttemptCapSetting(db),
-    getReviewSeatSettings(db),
-    reviewRunState(db, maintenance),
-    getLostReplySettleMs(db),
-    readOfficialWorkspaceId(db),
-    failures.countAdmissionDrops24h(),
-    failures.countGithubRateLimited24h(),
+  const [counts, queue, appsHref] = await Promise.all([
+    readRuntimeCounts(db),
     readQueueBacklog(c.env.REVIEW_QUEUE),
-    readPausedApps(db),
     readAppsHref(c.env, login),
-    getProAppLimit(db),
   ]);
+  const settings = counts.settings;
+  const system = parseSystemConcurrency(settings);
+  const proLimit = parseProAppLimit(settings);
+  const budgets = parseCheckBudgets(settings);
+  const claim = parseCommentClaimSettings(settings);
+  const sweep = parseSweepSettings(settings);
+  const reconcile = parseReconcileSettings(settings);
+  const level = parseDefaultReviewLevel(settings);
+  const recheck = parseRecheckAssignmentMaxBytes(settings);
+  const attemptCap = parseReviewAttemptCapSetting(settings);
+  const seats = parseReviewSeatSettings(settings);
+  const lostReplySettle = parseLostReplySettle(settings);
+  const maintenance = parseMaintenanceSettings(settings);
+  let platform: ReviewPlatformRead;
+  try {
+    platform = { enabled: await isFlagEnabled(db, "review_global"), unreadable: false };
+  } catch {
+    platform = { enabled: false, unreadable: true };
+  }
+  const reviews = resolveReviewRunState(
+    parseReviewRouteWorkflowGate(settings),
+    platform,
+    maintenance,
+  );
   return c.json({
     concurrency: system.concurrency,
     min: CONCURRENCY_MIN,
     max: SYSTEM_CONCURRENCY_MAX,
     degraded: system.degraded,
-    officialWorkspaceId,
+    officialWorkspaceId: counts.officialWorkspaceId,
     proAppLimit: {
       value: proLimit.value,
       min: PRO_APP_LIMIT_MIN,
@@ -343,14 +394,14 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       max: LOST_REPLY_SETTLE_MAX_MS,
       degraded: lostReplySettle.degraded,
     },
-    admissionDrops24h,
-    githubRateLimited24h,
+    admissionDrops24h: counts.admissionDrops,
+    githubRateLimited24h: counts.githubRateLimited24h,
     queue,
     reviewsRunning: {
       answer: reviews.state,
       platform: reviews.platform,
       unreadableSource: reviews.unreadableSource ?? null,
-      pausedApps,
+      pausedApps: counts.pausedApps,
       appsHref,
     },
     maintenance,
@@ -784,7 +835,11 @@ async function readWorkspaces(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  return c.json({ workspaces: await listWorkspaces(db, new Date().toISOString()) });
+  const [workspaces, officialWorkspaceId] = await Promise.all([
+    listWorkspaces(db, new Date().toISOString()),
+    readOfficialWorkspaceId(db),
+  ]);
+  return c.json({ workspaces, officialWorkspaceId });
 }
 
 async function readUsage(c: AdminContext): Promise<Response> {
@@ -1044,7 +1099,14 @@ async function readDataUpgrades(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  return c.json({ upgrades: await listDataUpgrades(db) });
+  const rawRecheck = c.req.query("recheck");
+  const recheck: PreflightRecheck | undefined =
+    rawRecheck === undefined
+      ? undefined
+      : rawRecheck === "all"
+        ? "all"
+        : new Set(rawRecheck.split(",").map((id) => id.trim()).filter((id) => id.length > 0));
+  return c.json({ upgrades: await listDataUpgrades(db, recheck) });
 }
 
 async function dataUpgradeAction(c: AdminContext): Promise<Response> {
