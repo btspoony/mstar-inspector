@@ -413,10 +413,8 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       let resendFailed = 0;
       for (const claim of stale.results) {
         outboxRemaining -= 1;
-        let delivered = false;
         try {
           await queue.send(JSON.parse(claim.payload_json) as ReviewJobPayload);
-          delivered = true;
           resent += 1;
         } catch {
           resendFailed += 1;

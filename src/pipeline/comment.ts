@@ -1785,8 +1785,6 @@ async function publishLineComments(
       returned = null;
     }
   }
-  const posted: PostedLineComments["posted"] = [];
-  const ambiguous: string[] = [];
   if (returned === null) {
     return { posted: [], ambiguous: [], captured: false, reviewId };
   }

@@ -164,9 +164,8 @@ function reasonOf(error: unknown): string {
 function walkAdrs(root: string, failures: Failure[]): string[] {
   const found: string[] = [];
   const dir = join(root, ADR_ROOT);
-  let entries;
   try {
-    entries = readdirSync(dir, { withFileTypes: true });
+    readdirSync(dir, { withFileTypes: true });
   } catch (error) {
     failures.push({ adr: ADR_ROOT.split(sep).join("/"), anchor: `unreadable ADR directory (${reasonOf(error)})` });
     return found;

@@ -53,7 +53,6 @@ export async function listPlans(db: DashboardD1): Promise<QuotaPlan[]> {
  * concurrent publish could make the page report a gap that no longer exists.
  */
 export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<QuotaVersionsPayload> {
-  const month = quotaMonth(now);
   const [profileResult, planResult] = await db.batch([
     db.prepare(QUOTA_PROFILES_SQL),
     db.prepare(PLAN_LIST_SQL),
