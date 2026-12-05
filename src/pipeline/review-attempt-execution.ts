@@ -5155,7 +5155,6 @@ export async function settleAttemptFailure(
     "sendAttemptPublicationId" in failure && failure.sendAttemptPublicationId !== null
       ? { publicationId: failure.sendAttemptPublicationId }
       : null;
-  const observedChangedLines = prepared?.observedChangedLines ?? null;
   const check = maybeSettlement(deps, attemptId);
   const launch = await readReviewLaunch(deps.env.DB, attemptId);
   const sandboxMayExist = launch !== null;
