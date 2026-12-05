@@ -118,37 +118,36 @@ describe("versioned provider catalog", () => {
   });
 });
 
-test("concurrent settings reads: one batch reports the first section's error, never a later key failure", async () => {
+test("concurrent settings reads: one binding batch reports the first section's error, never a later key failure", async () => {
   const db = await seededWorld();
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   let deliveryStarted!: () => void;
   const deliveryRead = new Promise<void>((resolve) => { deliveryStarted = resolve; });
-  const observed: {
-    /** Which face of the delivery statement ran first — batch (`run`) or standalone (`all`). */
-    deliveryPath: "run" | "all" | null;
-    keyAttempted: boolean;
-  } = { deliveryPath: null, keyAttempted: false };
-  const failDelivery = async (path: "run" | "all"): Promise<never> => {
-    observed.deliveryPath ??= path;
+  let keyAttempted = false;
+  /** SQL text behind each wrapped statement, so a binding batch names what it carries. */
+  const sqlOf = new WeakMap<object, string>();
+  /** The SQL of every batch the BINDING answered, in call order. */
+  const bindingBatches: string[][] = [];
+  const failDelivery = async (): Promise<never> => {
     deliveryStarted();
     await held;
     throw new TypeError("earlier delivery-summary failure");
   };
   const failKey = async (): Promise<never> => {
-    observed.keyAttempted = true;
+    keyAttempted = true;
     throw new SecretboxKeyError("later key failure");
   };
   function wrap(statement: D1StatementLike, sql: string): D1StatementLike {
-    return new Proxy(statement, {
+    const wrapped: D1StatementLike = new Proxy(statement, {
       get(target, property) {
         if (property === "bind") return (...args: unknown[]) => wrap(target.bind(...args), sql);
         // The batched read executes statements through `run()`; the standalone
         // shims stay so a regression to per-statement reads keeps the original
         // adversarial timing (the later key read rejects first).
         if (sql.includes("FROM webhook_deliveries")) {
-          if (property === "run") return () => failDelivery("run");
-          if (property === "all") return () => failDelivery("all");
+          if (property === "run") return failDelivery;
+          if (property === "all") return failDelivery;
         }
         if (sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id")) {
           if (property === "run") return failKey;
@@ -158,11 +157,17 @@ test("concurrent settings reads: one batch reports the first section's error, ne
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    sqlOf.set(wrapped, sql);
+    return wrapped;
   }
   const warnings = spyOn(console, "warn").mockImplementation(() => {});
   try {
     const pending = get("/dashboard/default/api/review-bots/app-mallory/settings", "octocat", makeEnv({
-      prepare: (sql: string) => wrap(db.prepare(sql), sql), batch: db.batch.bind(db),
+      prepare: (sql: string) => wrap(db.prepare(sql), sql),
+      batch: (statements: D1StatementLike[]) => {
+        bindingBatches.push(statements.map((statement) => sqlOf.get(statement) ?? ""));
+        return db.batch(statements);
+      },
     }));
     // A settled request before the delivery read proves the read never ran;
     // racing keeps a regression failing fast instead of hanging.
@@ -170,10 +175,14 @@ test("concurrent settings reads: one batch reports the first section's error, ne
     release();
     const response = await pending;
     expect(response.status).toBe(500);
-    // ONE batch: the delivery statement fails inside it, so the later key
-    // statement never executes and cannot mask the first section's error.
-    expect(observed.deliveryPath).toBe("run");
-    expect(observed.keyAttempted).toBe(false);
+    // ONE batch through the BINDING carries both settings sections, so the
+    // later key statement never executes and cannot mask the first error.
+    const settingsBatches = bindingBatches.filter((sqls) =>
+      sqls.some((sql) => sql.includes("FROM webhook_deliveries")),
+    );
+    expect(settingsBatches).toHaveLength(1);
+    expect(settingsBatches[0]!.some((sql) => sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id"))).toBe(true);
+    expect(keyAttempted).toBe(false);
     expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
       event: "dashboard_settings", stage: "api_render", error_type: "TypeError", key_error: false,
     }));

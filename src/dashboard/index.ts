@@ -70,6 +70,7 @@ import {
   type ResolvedDefaultApp,
   type SharedAppCardRow,
   type SharedBotRow,
+  type WorkspaceAppRow,
   type BotScope,
   type BotScopedRow,
   type BotWriteOutcome,
@@ -2448,7 +2449,9 @@ function canManageApp(scope: WorkspaceScope): boolean {
 }
 
 function canWriteBotScope(
-  app: Pick<GithubAppRow, "workspace_id" | "scope">,
+  // `workspace_id` is NULL for an install-only App: this workspace neither
+  // owns nor maps it.
+  app: Pick<GithubAppRow, "scope"> & { workspace_id?: string | null },
   scope: WorkspaceScope,
 ): boolean {
   return app.workspace_id === scope.workspaceId;
@@ -2557,7 +2560,7 @@ type AvailableAppIdentity = { id: string; github_app_id: number; name: string; s
 
 function availableAppIdentities(
   scope: WorkspaceScope,
-  rows: readonly GithubAppRow[],
+  rows: readonly (Omit<GithubAppRow, "workspace_id"> & { workspace_id?: string | null })[],
   shared: readonly SharedAppCardRow[],
   facts: ReadonlyMap<string, AppInstallationSetupFacts>,
   resolved: ResolvedDefaultApp,
@@ -2696,7 +2699,7 @@ async function appListResponse(
   const defaults = parseWorkspaceDefaults(wsDefaultsRow);
   const storedDefaultAppId = wsDefaultsRow?.default_app_id ?? null;
 
-  const workspaceApps = wave1[2]!.results as Array<GithubAppTenantRow & { installed: number }>;
+  const workspaceApps = wave1[2]!.results as WorkspaceAppRow[];
   const installedIds = new Set(
     workspaceApps.filter((app) => app.installed === 1).map((app) => app.id),
   );

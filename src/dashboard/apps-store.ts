@@ -77,6 +77,17 @@ export type AppClientCredentialsOutcome =
 export type GithubAppTenantRow = GithubAppRow & { workspace_id: string };
 
 /**
+ * One row of a workspace's visible-App set (`WORKSPACE_APPS_SQL`): the App's
+ * columns, the workspace that OWNS it, and whether this workspace installed
+ * it. An install-only App answers `workspace_id` NULL — this workspace neither
+ * owns nor maps it — so the type keeps the nullability the SQL can produce.
+ */
+export type WorkspaceAppRow = Omit<GithubAppTenantRow, "workspace_id"> & {
+  workspace_id: string | null;
+  installed: number;
+};
+
+/**
  * A bot-scoped read (SCOPED_BOT_SQL / VISIBLE_BOT_SQL): the BOT's own columns
  * and nothing else. D5/D34 — no App owns a bot: authorization reads
  * `workspace_id` and the bot's own `scope`, never a same-id App row. App
@@ -1141,8 +1152,8 @@ const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws 
  * or installed in it (consumed). One row per App — the install-only arm is
  * excluded whenever the App is ALSO mapped here — and the set starts from the
  * tenant's own `app_workspaces` / `app_installations` rows, never from a
- * whole-table `github_apps` scan. An install-only App keeps `workspace_id`
- * NULL, exactly as the previous visible-set query answered.
+ * whole-table `github_apps` scan. An install-only App answers `workspace_id`
+ * NULL: this workspace neither owns nor maps it.
  */
 const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
               EXISTS (SELECT 1 FROM app_installations ai
@@ -1820,13 +1831,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return db.prepare(WORKSPACE_APPS_SQL).bind(workspaceId);
     },
 
-    async listWorkspaceApps(
-      workspaceId: string,
-    ): Promise<Array<GithubAppTenantRow & { installed: number }>> {
+    async listWorkspaceApps(workspaceId: string): Promise<WorkspaceAppRow[]> {
       const res = await db
         .prepare(WORKSPACE_APPS_SQL)
         .bind(workspaceId)
-        .all<GithubAppTenantRow & { installed: number }>();
+        .all<WorkspaceAppRow>();
       return res.results;
     },
 
@@ -4482,7 +4491,8 @@ export type PlatformApp = { id: string; githubAppId: number; slug: string | null
  */
 export type ResolvedDefaultApp = {
   plan: PlanLimits;
-  app: GithubAppRow | null;
+  /** The visible-App row the resolution picked; an install-only App carries `workspace_id` NULL. */
+  app: (Omit<GithubAppRow, "workspace_id"> & { workspace_id?: string | null }) | null;
   platform: { app: PlatformApp; visible: boolean } | null;
 };
 
