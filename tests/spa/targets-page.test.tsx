@@ -1578,6 +1578,109 @@ describe("the list failure face", () => {
     }
   });
 
+  test("a Free locked dialog keeps the App-read failure and retry inside the modal", async () => {
+    let appsReads = 0;
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        appsReads += 1;
+        if (appsReads === 2) return wireJson({ error: "boom" }, 500);
+        return appsWirePayload(
+          [availableCard({ is_platform: true })],
+          {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "bot-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: true,
+            },
+          },
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return wireJson({ targets: [row({ repo_id: 501, repo_name: "api" })] });
+      }
+      return wireJson({});
+    });
+    const addButton = () =>
+      [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+    const dialog = () => view.dialog();
+    const appFailure = () => dialog()?.querySelector('[data-slot="add-apps-read-failed"]') ?? null;
+    const retryInDialog = () =>
+      [...(dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+    const cancelInDialog = () =>
+      [...(dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.cancel"),
+      );
+    try {
+      await view.click(addButton() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(1);
+      expect(appFailure()).toBeNull();
+      await view.click(cancelInDialog() as unknown as DomElement | undefined);
+      expect(dialog()).toBeNull();
+
+      // Reopen with the App read failing: the prior default still locks the
+      // Free dialog, and the failure must still be visible inside it.
+      await view.click(addButton() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(2);
+      const failure = appFailure();
+      expect(failure).not.toBeNull();
+      // The asynchronous failure is announced through a live region.
+      expect(failure?.getAttribute("role")).toBe("alert");
+      expect(dialog()?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(retryInDialog()).toBeDefined();
+
+      await view.click(retryInDialog() as unknown as DomElement | undefined);
+      expect(appsReads).toBe(3);
+      expect(appFailure()).toBeNull();
+      expect(dialog()?.querySelector('[data-slot="add-app-card"]')).not.toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("an unresolved membership still shows the App-read failure and retry in the modal", async () => {
+    let appsReads = 0;
+    const boot = { ...BOOT, memberships: [] };
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        appsReads += 1;
+        return appsReads === 1 ? wireJson({ error: "boom" }, 500) : appsWirePayload();
+      }
+      if (wire.url.endsWith("/api/targets")) {
+        return wireJson({ targets: [row({ repo_id: 501, repo_name: "api" })] });
+      }
+      return wireJson({});
+    });
+    try {
+      const addButton = [...view.win.document.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      await view.click(addButton as unknown as DomElement | undefined);
+
+      const failure = view.dialog()?.querySelector('[data-slot="add-apps-read-failed"]') ?? null;
+      expect(failure).not.toBeNull();
+      expect(failure?.getAttribute("role")).toBe("alert");
+      expect(failure?.textContent ?? "").toContain(t("en", "targets.appsReadFailed"));
+      expect(view.dialog()?.textContent ?? "").toContain(t("en", "targets.addDialog.workspaceUnknown"));
+      const retry = [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "common.retry"),
+      );
+      expect(retry).toBeDefined();
+      await view.click(retry as unknown as DomElement | undefined);
+      expect(appsReads).toBe(2);
+      expect(view.dialog()?.querySelector('[data-slot="add-apps-read-failed"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("a failed list read offers no add dialog (an empty App list is not 'no apps')", async () => {
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), () =>
       wireJson({ error: "boom" }, 500),

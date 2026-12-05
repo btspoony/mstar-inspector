@@ -622,6 +622,25 @@ export function AddRepositoryDialogBody({
 
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
+      {/*
+        The read failure and its retry answer to the App step, so they render
+        above the plan/membership branches: a locked Free dialog or an
+        unresolved membership must never hide the only actionable recovery.
+      */}
+      {appsFailed ? (
+        <div
+          role="alert"
+          data-slot="add-apps-read-failed"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--tone-warn-border) bg-(--tone-warn-bg) p-4"
+        >
+          <span className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.appsReadFailed")}</span>
+          {onRetryApps === undefined ? null : (
+            <Button type="button" variant="secondary" size="sm" onClick={onRetryApps}>
+              {t(locale, "common.retry")}
+            </Button>
+          )}
+        </div>
+      ) : null}
       {appChoiceUnavailable ? (
         <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.workspaceUnknown")}</p>
       ) : (
@@ -649,20 +668,11 @@ export function AddRepositoryDialogBody({
               </div>
             ) : null}
 
-            {!locked && appsFailed ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--tone-warn-border) bg-(--tone-warn-bg) p-4">
-                <span className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.appsReadFailed")}</span>
-                {onRetryApps === undefined ? null : (
-                  <Button type="button" variant="secondary" size="sm" onClick={onRetryApps}>
-                    {t(locale, "common.retry")}
-                  </Button>
-                )}
-              </div>
-            ) : !locked && appsLoading ? (
+            {!locked && appsLoading ? (
               <p role="status" className="p-4 text-sm text-muted-foreground">
                 {t(locale, "common.loading")}
               </p>
-            ) : !locked && orderedApps.length === 0 ? (
+            ) : !locked && !appsFailed && orderedApps.length === 0 ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-dashed border-(--border-default) bg-(--surface-inset) p-4">
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="text-sm font-medium text-(--text-primary)">

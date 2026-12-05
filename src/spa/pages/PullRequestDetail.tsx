@@ -100,10 +100,13 @@ export type SectionState<K extends RecordSection> = {
 /** Every section's state, keyed by family. */
 export type RecordSections = { [K in RecordSection]: SectionState<K> };
 type PageRequest = { offset: number; severity: string; history?: boolean };
+function requestKey(request: PageRequest): string {
+  return `${request.offset}\u0000${request.severity}\u0000${request.history === true ? 1 : 0}`;
+}
 function useRecordSection<K extends RecordSection>(
   section: K,
   endpoint: (page: { offset: number; limit: number; severity?: string; history?: boolean }) => string,
-): [SectionState<K>, (request: PageRequest) => void] {
+): [SectionState<K>, (request: PageRequest) => void, (request: PageRequest) => void] {
   const [state, setState] = useState<SectionState<K>>({
     offset: 0,
     severity: "",
@@ -113,8 +116,12 @@ function useRecordSection<K extends RecordSection>(
   });
   const ticket = useRef(0);
   const inFlight = useRef<string | null>(null);
+  // The last request that answered SUCCESSFULLY. It is set by the request's own
+  // completion (before any render), so a caller that runs between completion and
+  // the section state's commit still sees the answer and does not re-request it.
+  const settled = useRef<string | null>(null);
   const load = (request: PageRequest): void => {
-    const key = `${request.offset}\u0000${request.severity}\u0000${request.history === true ? 1 : 0}`;
+    const key = requestKey(request);
     if (inFlight.current === key) return;
     inFlight.current = key;
     const mine = (ticket.current += 1);
@@ -130,6 +137,7 @@ function useRecordSection<K extends RecordSection>(
       .then((raw) => {
         if (mine !== ticket.current) return;
         const page = parseRecordPage(section, raw);
+        settled.current = page === null ? null : key;
         setState((previous) => ({
           ...previous,
           offset: request.offset,
@@ -150,6 +158,7 @@ function useRecordSection<K extends RecordSection>(
       })
       .catch(() => {
         if (mine !== ticket.current) return;
+        settled.current = null;
         setState((previous) => ({
           ...previous,
           offset: request.offset,
@@ -162,7 +171,13 @@ function useRecordSection<K extends RecordSection>(
         if (mine === ticket.current) inFlight.current = null;
       });
   };
-  return [state, load];
+  /** Start the request unless it is in flight or its answer already landed. */
+  const ensure = (request: PageRequest): void => {
+    const key = requestKey(request);
+    if (inFlight.current === key || settled.current === key) return;
+    load(request);
+  };
+  return [state, load, ensure];
 }
 function SectionPager<K extends RecordSection>({
   locale,
@@ -257,13 +272,13 @@ export function PullRequestDetail({
   const [read, setRead] = useState<DetailRead | null>(null);
   const [nonce, setNonce] = useState(0);
   const current = currentDetailRead(read, prKey);
-  const [findings, loadFindings] = useRecordSection("findings", (page) =>
+  const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),
   );
-  const [reviews, loadReviews] = useRecordSection("reviews", (page) =>
+  const [reviews, loadReviews, ensureReviews] = useRecordSection("reviews", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "reviews", page),
   );
-  const [failures, loadFailures] = useRecordSection("failures", (page) => {
+  const [failures, loadFailures, ensureFailures] = useRecordSection("failures", (page) => {
     const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "failures", page);
     return page.history === true ? `${url}&scope=all` : url;
   });
@@ -290,7 +305,17 @@ export function PullRequestDetail({
   const ensureSection = (section: RecordSection): void => {
     const state = latestRecords.current[section];
     if (state.page !== null || state.status === "loading") return;
-    loadPage(section, { offset: state.offset, severity: state.severity });
+    if (section === "findings") {
+      ensureFindings({ offset: state.offset, severity: state.severity });
+    } else if (section === "reviews") {
+      ensureReviews({ offset: state.offset, severity: state.severity });
+    } else {
+      ensureFailures({
+        offset: state.offset,
+        severity: state.severity,
+        history: state.history === true,
+      });
+    }
   };
   useEffect(() => {
     let cancelled = false;

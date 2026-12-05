@@ -86,6 +86,75 @@ describe("detail fetch stub (pure)", () => {
 });
 
 describe("pull request detail (mounted)", () => {
+  /**
+   * The head answers one microtask turn AFTER a section's completion chain has
+   * run (settled marker set, in-flight key cleared) but BEFORE React commits
+   * the queued section state. The family dedupe must read the completion
+   * itself, not the committed render.
+   */
+  async function mountPreCommitOrdering(strict: boolean) {
+    const sceneValue = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
+    const base = detailFetch(() => sceneValue);
+    // Each head call needs its own body (StrictMode mounts the effect twice),
+    // so the gate hands every waiter a fresh response once released.
+    let headInput: RequestInfo | URL | null = null;
+    let headSettled = false;
+    const headWaiters: Array<(response: Response) => void> = [];
+    const headResponse = async (): Promise<Response> =>
+      await base.fetch(headInput as RequestInfo | URL);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (/\/pull-requests\/[^/]+\/[^/]+\/\d+$/.test(url.pathname)) {
+        headInput ??= input;
+        if (headSettled) return await headResponse();
+        return new Promise<Response>((resolve) => headWaiters.push(resolve));
+      }
+      const response = await base.fetch(input, init);
+      if (!/\/(findings|reviews|failures)\?/.test(String(input))) return response;
+      return {
+        ok: response.ok,
+        status: response.status,
+        type: response.type,
+        headers: response.headers,
+        json: async () => {
+          const data = await response.json();
+          // Two microtask hops land the head callback after the section's
+          // `.then`/`.finally` bookkeeping and before any render commit.
+          queueMicrotask(() =>
+            queueMicrotask(() => {
+              if (headWaiters.length === 0) return;
+              headSettled = true;
+              void headResponse().then((fresh) => {
+                for (const resolve of headWaiters.splice(0)) resolve(fresh.clone());
+              });
+            }),
+          );
+          return data;
+        },
+      } as unknown as Response;
+    }) as typeof globalThis.fetch;
+    return mountDetailView(
+      sceneValue,
+      strict ? (view) => createElement(StrictMode, null, view) : undefined,
+      { fetch: fetchImpl },
+    );
+  }
+
+  for (const strict of [false, true]) {
+    test(`a family completed before the head callback is fetched once (${strict ? "StrictMode" : "non-StrictMode"})`, async () => {
+      const { container, fetches, unmount } = await mountPreCommitOrdering(strict);
+      try {
+        expect(fetches.filter((url) => url.includes("/reviews?")).length).toBe(1);
+        expect(fetches.filter((url) => url.includes("/failures?")).length).toBe(1);
+        expect(container.textContent ?? "").toContain(
+          t("en", "pullRequests.reviewRound", { round: 2 }),
+        );
+      } finally {
+        await unmount();
+      }
+    });
+  }
+
   test("a default family that already landed is not requested again when the head arrives", async () => {
     const sceneValue = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
     const base = detailFetch(() => sceneValue);
