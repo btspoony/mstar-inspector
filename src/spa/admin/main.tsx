@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/shadcn-theme.css";
-import { t, type Locale } from "../../i18n";
+import { initLocaleMessages, t, type Locale } from "../../i18n";
 import { otherLocale } from "../shell";
 import { readBoot } from "../boot";
 import { BotsPage } from "./BotsPage";
@@ -70,11 +70,14 @@ export function App() {
   );
 }
 
-const root = typeof document === "undefined" ? null : document.getElementById("root");
-if (root) {
+async function start(root: HTMLElement) {
+  await initLocaleMessages(readBoot().locale, "admin");
   createRoot(root).render(
     <StrictMode>
       <App />
     </StrictMode>,
   );
 }
+
+const root = typeof document === "undefined" ? null : document.getElementById("root");
+if (root) void start(root);

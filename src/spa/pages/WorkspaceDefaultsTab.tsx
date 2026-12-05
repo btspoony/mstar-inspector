@@ -3,7 +3,7 @@ import { t, type Locale } from "../../i18n";
 import { postJson } from "../api";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
-import { settingsOpOutcome } from "./SettingsPage";
+import { settingsOpOutcome } from "./settings-helpers";
 import type { OpNotice } from "./PageNotice";
 import {
   ReviewAdmissionFields,

@@ -21,9 +21,8 @@ import {
   AppInstallationFlow,
   ContinueInstallationCta,
   InstallationFlowView,
-  parseInstallIntent,
-  withoutInstallIntent,
 } from "../../src/spa/pages/AppInstallationFlow";
+import { parseInstallIntent, withoutInstallIntent } from "../../src/spa/pages/app-install-intent";
 import {
   parseAppChainSave,
   parseAppInstallationSetup,

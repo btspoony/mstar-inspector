@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight } from "lucide-react";
 import { t } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
@@ -28,15 +28,14 @@ import {
   SettingsView,
   pendingConfirmCopy,
   postPinnedOutcome,
-  settingsErrorMessage,
 } from "./SettingsPage";
+import { settingsErrorMessage } from "./settings-helpers";
 import { AppDeliveryTab } from "./AppDeliveryTab";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { fetchJson, patchJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
 import { loadUsableBots } from "./AppsPage";
-import { ContinueInstallationCta } from "./AppInstallationFlow";
 import { apiBase } from "../workspace-base";
 import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
@@ -62,6 +61,10 @@ import {
   type WorkspaceRepoClaim,
 } from "./data";
 import type { PendingAction } from "./SettingsPage";
+
+const ContinueInstallationCta = lazy(() =>
+  import("./AppInstallationFlow").then((module) => ({ default: module.ContinueInstallationCta })),
+);
 /**
  * Page wayfinding link back to the Apps list. The href is the page's own API
  * base, derived here so the rendered link is the real target on both the
@@ -625,11 +628,13 @@ export function InstalledAppFace({
       payload.app.github_app_id !== null ? (
         // A bound installation is not a confirmed one: the setup read decides
         // whether this CTA appears, and a failed read offers only a retry.
-        <ContinueInstallationCta
-          locale={locale}
-          base={apiBase()}
-          githubAppId={payload.app.github_app_id}
-        />
+        <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+          <ContinueInstallationCta
+            locale={locale}
+            base={apiBase()}
+            githubAppId={payload.app.github_app_id}
+          />
+        </Suspense>
       ) : null}
       {payload.can_manage && !payload.blocked ? (
         <AppInstallSection

@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -41,10 +43,9 @@ import { navigate } from "../router";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
-import { AppInsightsTab } from "./AppInsightsTab";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
-import { settingsErrorMessage } from "./SettingsPage";
+import { settingsErrorMessage } from "./settings-helpers";
 import {
   TargetSettingsTab,
   parseTargetPolicyPayload,
@@ -71,6 +72,10 @@ import {
   WorkspaceDefaultsTab,
   type WorkspaceDefaultsPayload,
 } from "./WorkspaceDefaultsTab";
+
+const AppInsightsTab = lazy(() =>
+  import("./AppInsightsTab").then((module) => ({ default: module.AppInsightsTab })),
+);
 /**
  * The page wayfinding link back to the list, derived from the page's own API
  * base so the rendered href is the real target under any workspace ref. ONE
@@ -1425,7 +1430,9 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           )}
         </TabsContent>
         <TabsContent value="insights" forceMount>
-          <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+            <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          </Suspense>
         </TabsContent>
         <TabsContent value="pull-requests" forceMount>
           <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />

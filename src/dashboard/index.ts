@@ -310,7 +310,7 @@ import {
   CHECK_MIN_SCORE_MIN,
   isCheckMinScoreValue,
 } from "../contracts/review-gate";
-import { isLocale, resolveLocale, serializeLocaleCookie, t, type DictionaryKey, type Locale } from "../i18n";
+import { isLocale, resolveLocale, serializeLocaleCookie, t, type DictionaryKey, type Locale } from "../i18n/server";
 import {
   DASHBOARD_ROOT_PATHS,
   RESERVED_WORKSPACE_SLUGS,

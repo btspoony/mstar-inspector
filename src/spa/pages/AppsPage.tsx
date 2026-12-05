@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -14,7 +14,7 @@ import {
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
 import { fetchJson, saveDefaultApp } from "../api";
-import { settingsErrorMessage } from "./SettingsPage";
+import { settingsErrorMessage } from "./settings-helpers";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
@@ -36,17 +36,17 @@ import {
   type ResolvedDefaultAppPayload,
   type UsableBotsPayload,
 } from "./data";
-import { postInstallationBind } from "./SettingsPage";
+import { postInstallationBind } from "./settings-helpers";
 import { NoticeRegion, type OpNotice } from "./PageNotice";
-import {
-  AppInstallationFlow,
-  parseInstallIntent,
-  withoutInstallIntent,
-} from "./AppInstallationFlow";
+import { parseInstallIntent, withoutInstallIntent } from "./app-install-intent";
 import { legacyBotsTabRedirect } from "../routes";
 import { requestOwnership } from "../request-ownership";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
+
+const AppInstallationFlow = lazy(() =>
+  import("./AppInstallationFlow").then((module) => ({ default: module.AppInstallationFlow })),
+);
 /**
  * Why the create entry is unavailable for the workspace the PATH addresses,
  * recomputed per render — the once-injected `boot.canCreateApp` snapshot goes
@@ -502,14 +502,16 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         <>
           <NoticeRegion notice={installNotice} />
           {installIntent === null ? null : (
-            <AppInstallationFlow
-              locale={locale}
-              base={base}
-              githubAppId={installIntent}
-              claimWorkspaceId={membership?.id ?? null}
-              onClose={closeInstallFlow}
-              onInstalled={installedInstallFlow}
-            />
+            <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+              <AppInstallationFlow
+                locale={locale}
+                base={base}
+                githubAppId={installIntent}
+                claimWorkspaceId={membership?.id ?? null}
+                onClose={closeInstallFlow}
+                onInstalled={installedInstallFlow}
+              />
+            </Suspense>
           )}
         </>
       }
