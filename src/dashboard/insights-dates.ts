@@ -4,7 +4,7 @@
  * string — a JS mirror of the store's bucketing expression, so weekGrid
  * anchors on the SAME week definition as the weekly_trend SQL.
  */
-function mondayOf(dt: string): string {
+export function mondayOf(dt: string): string {
   const [y, m, d] = dt.split(" ")[0]!.split("-").map(Number);
   const dow = new Date(Date.UTC(y!, m! - 1, d!)).getUTCDay();
   const daysToMonday = (dow + 6) % 7;

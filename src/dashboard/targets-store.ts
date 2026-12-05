@@ -352,18 +352,38 @@ const CREATE_TARGET_CLASSIFY_SQL = `
  * workspace reads the column defaults, and an untrusted stored value degrades
  * to the conservative answer instead of throwing on a webhook path.
  */
-export async function getWorkspaceReviewDefaults(
+export function workspaceReviewDefaultsStatement(
   db: TargetsStoreD1,
   workspaceId: string,
-): Promise<WorkspaceReviewDefaults> {
-  const row = await db
+): TargetsStoreStatement {
+  return db
     .prepare(
       `SELECT check_min_score, default_review_trigger_mode, default_review_level,
               default_check_pass_verdicts, default_review_drafts, default_review_enabled
          FROM workspaces WHERE id = ? AND deleted_at IS NULL`,
     )
-    .bind(workspaceId)
-    .first<WorkspaceDefaultsColumns>();
+    .bind(workspaceId);
+}
+
+export function workspaceReviewDefaultsAndDefaultAppStatement(
+  db: TargetsStoreD1,
+  workspaceId: string,
+): TargetsStoreStatement {
+  return db
+    .prepare(
+      `SELECT check_min_score, default_review_trigger_mode, default_review_level,
+              default_check_pass_verdicts, default_review_drafts, default_review_enabled,
+              default_app_id
+         FROM workspaces WHERE id = ? AND deleted_at IS NULL`,
+    )
+    .bind(workspaceId);
+}
+
+export async function getWorkspaceReviewDefaults(
+  db: TargetsStoreD1,
+  workspaceId: string,
+): Promise<WorkspaceReviewDefaults> {
+  const row = await workspaceReviewDefaultsStatement(db, workspaceId).first<WorkspaceDefaultsColumns>();
   return parseWorkspaceDefaults(row);
 }
 
@@ -695,6 +715,115 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         .first<ReviewTargetRow>();
     },
 
+    async getInWorkspaceWithContext(
+      workspaceId: string,
+      targetId: string,
+    ): Promise<{
+      target: ReviewTargetRow;
+      app: {
+        id: string;
+        name: string;
+        github_name: string | null;
+        github_slug: string | null;
+        github_app_id: number;
+        github_avatar_url: string | null;
+      } | null;
+      defaults: WorkspaceReviewDefaults;
+    } | null> {
+      type ContextRow = ReviewTargetRow & {
+        app_row_id: string | null;
+        app_raw_name: string | null;
+        app_github_name: string | null;
+        app_github_slug: string | null;
+        app_github_app_id: number | null;
+        app_github_avatar_url: string | null;
+        workspace_default_check_min_score: number | null;
+        workspace_default_review_trigger_mode: string | null;
+        workspace_default_review_level: string | null;
+        workspace_default_check_pass_verdicts: string | null;
+        workspace_default_review_drafts: number | null;
+        workspace_default_review_enabled: number | null;
+      };
+      const row = await db
+        .prepare(
+          `SELECT t.*,
+                  b.id AS app_row_id,
+                  b.name AS app_raw_name,
+                  b.github_name AS app_github_name,
+                  b.github_slug AS app_github_slug,
+                  b.github_app_id AS app_github_app_id,
+                  b.github_avatar_url AS app_github_avatar_url,
+                  w.check_min_score AS workspace_default_check_min_score,
+                  w.default_review_trigger_mode AS workspace_default_review_trigger_mode,
+                  w.default_review_level AS workspace_default_review_level,
+                  w.default_check_pass_verdicts AS workspace_default_check_pass_verdicts,
+                  w.default_review_drafts AS workspace_default_review_drafts,
+                  w.default_review_enabled AS workspace_default_review_enabled
+             FROM review_targets t
+             LEFT JOIN github_apps b ON b.id = t.app_id AND b.deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM app_workspaces aw
+                                JOIN workspaces aws ON aws.id = aw.workspace_id AND aws.deleted_at IS NULL
+                               WHERE aw.app_id = b.id)
+             LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL
+            WHERE t.id = ? AND t.workspace_id = ? AND t.deleted_at IS NULL`,
+        )
+        .bind(targetId, workspaceId)
+        .first<ContextRow>();
+      if (row === null) return null;
+      const defaults =
+        row.workspace_default_review_trigger_mode === null
+          ? parseWorkspaceDefaults(null)
+          : parseWorkspaceDefaults({
+              check_min_score: row.workspace_default_check_min_score,
+              default_review_trigger_mode: row.workspace_default_review_trigger_mode,
+              default_review_level: row.workspace_default_review_level,
+              default_check_pass_verdicts: row.workspace_default_check_pass_verdicts,
+              default_review_drafts: row.workspace_default_review_drafts,
+              default_review_enabled: row.workspace_default_review_enabled,
+            });
+      const app =
+        row.app_row_id !== null && row.app_github_app_id !== null
+          ? {
+              id: row.app_row_id,
+              name: row.app_raw_name ?? "",
+              github_name: row.app_github_name,
+              github_slug: row.app_github_slug,
+              github_app_id: row.app_github_app_id,
+              github_avatar_url: row.app_github_avatar_url,
+            }
+          : null;
+      const target: ReviewTargetRow = {
+        id: row.id,
+        workspace_id: row.workspace_id,
+        app_id: row.app_id,
+        name: row.name,
+        repo_id: row.repo_id,
+        repo_owner: row.repo_owner,
+        repo_name: row.repo_name,
+        follow_workspace_defaults: row.follow_workspace_defaults,
+        review_enabled: row.review_enabled,
+        review_drafts: row.review_drafts,
+        review_trigger_mode: row.review_trigger_mode,
+        review_level: row.review_level,
+        check_min_score: row.check_min_score,
+        check_pass_verdicts: row.check_pass_verdicts,
+        created_by: row.created_by,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        deleted_at: row.deleted_at,
+      };
+      return { target, app, defaults };
+    },
+
+    countLiveStatement(workspaceId: string): TargetsStoreStatement {
+      return db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM review_targets
+            WHERE workspace_id = ? AND deleted_at IS NULL`,
+        )
+        .bind(workspaceId);
+    },
+
     async countLive(workspaceId: string): Promise<number> {
       const row = await db
         .prepare(
@@ -704,6 +833,16 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         .bind(workspaceId)
         .first<{ n: number }>();
       return row?.n ?? 0;
+    },
+
+    listLiveStatement(workspaceId: string): TargetsStoreStatement {
+      return db
+        .prepare(
+          `SELECT * FROM review_targets
+           WHERE workspace_id = ? AND deleted_at IS NULL
+           ORDER BY created_at DESC, id`,
+        )
+        .bind(workspaceId);
     },
 
     async listLive(workspaceId: string): Promise<ReviewTargetRow[]> {
@@ -718,16 +857,24 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
       return res.results;
     },
 
+    listLiveForBotInWorkspaceStatement(workspaceId: string, botId: string): TargetsStoreStatement {
+      return db
+        .prepare(
+          `SELECT * FROM review_targets
+           WHERE app_id = ? AND workspace_id = ? AND deleted_at IS NULL
+           ORDER BY created_at, id`,
+        )
+        .bind(botId, workspaceId);
+    },
+
     async listLiveWithApp(workspaceId: string): Promise<LiveTargetListRow[]> {
       const res = await db
         .prepare(
           `SELECT t.*,
                   COALESCE(b.github_name, b.github_slug, CAST(b.github_app_id AS TEXT)) AS app_name,
-                  (SELECT MAX(r.reviewed_at) FROM reviews r WHERE r.target_id = t.id) AS last_reviewed_at,
-                  (SELECT COUNT(*) FROM reviews r WHERE r.target_id = t.id) AS reviews_total,
-                  (SELECT COUNT(*) FROM reviews r
-                    WHERE r.target_id = t.id
-                      AND r.reviewed_at >= datetime('now', '-7 days')) AS reviews_7d,
+                  rs.last_reviewed_at AS last_reviewed_at,
+                  COALESCE(rs.reviews_total, 0) AS reviews_total,
+                  COALESCE(rs.reviews_7d, 0) AS reviews_7d,
                   w.check_min_score AS workspace_default_check_min_score,
                   w.default_review_trigger_mode AS workspace_default_review_trigger_mode,
                   w.default_review_level AS workspace_default_review_level,
@@ -737,7 +884,18 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
              FROM review_targets t
              LEFT JOIN github_apps b ON b.id = t.app_id AND b.deleted_at IS NULL
              LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL
-            WHERE t.workspace_id = ? AND t.deleted_at IS NULL
+             LEFT JOIN (
+               SELECT r.target_id,
+                      MAX(r.reviewed_at) AS last_reviewed_at,
+                      COUNT(*) AS reviews_total,
+                      SUM(CASE WHEN r.reviewed_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS reviews_7d
+                 FROM reviews r
+                WHERE r.target_id IN (
+                  SELECT rt.id FROM review_targets rt WHERE rt.workspace_id = ?1 AND rt.deleted_at IS NULL
+                )
+                GROUP BY r.target_id
+             ) rs ON rs.target_id = t.id
+            WHERE t.workspace_id = ?1 AND t.deleted_at IS NULL
             ORDER BY (last_reviewed_at IS NULL), last_reviewed_at DESC, t.id`,
         )
         .bind(workspaceId)

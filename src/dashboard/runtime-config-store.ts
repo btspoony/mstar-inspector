@@ -1243,16 +1243,22 @@ export type DefaultReviewLevelRead = { value: ReviewLevel; degraded: boolean };
  * a review must run, so there is no stricter fallback worth inventing. This is
  * the ONE read an App with no depth of its own costs.
  */
+export function defaultReviewLevelStatement(db: Pick<DashboardD1, "prepare">) {
+  return db.prepare("SELECT value FROM review_runtime_settings WHERE key = ?").bind(REVIEW_LEVEL_KEY);
+}
+
+export function parseDefaultReviewLevelRows(rows: readonly unknown[]): DefaultReviewLevelRead {
+  const row = rows[0] as RuntimeSettingRow | undefined;
+  if (row === undefined) return { value: REVIEW_LEVEL_DEFAULT, degraded: false };
+  return isReviewLevel(row.value)
+    ? { value: row.value, degraded: false }
+    : { value: REVIEW_LEVEL_DEFAULT, degraded: true };
+}
+
 export async function readDefaultReviewLevel(db: DashboardD1): Promise<DefaultReviewLevelRead> {
   try {
-    const row = await db
-      .prepare("SELECT value FROM review_runtime_settings WHERE key = ?")
-      .bind(REVIEW_LEVEL_KEY)
-      .first<RuntimeSettingRow>();
-    if (row === null) return { value: REVIEW_LEVEL_DEFAULT, degraded: false };
-    return isReviewLevel(row.value)
-      ? { value: row.value, degraded: false }
-      : { value: REVIEW_LEVEL_DEFAULT, degraded: true };
+    const row = await defaultReviewLevelStatement(db).first<RuntimeSettingRow>();
+    return parseDefaultReviewLevelRows(row === null ? [] : [row]);
   } catch {
     return { value: REVIEW_LEVEL_DEFAULT, degraded: true };
   }
@@ -1569,11 +1575,12 @@ const OFFICIAL_WORKSPACE_READ_SQL = `
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
    WHERE s.key = ?`;
 
+export function officialWorkspaceIdStatement(db: Pick<DashboardD1, "prepare">) {
+  return db.prepare(OFFICIAL_WORKSPACE_READ_SQL).bind(OFFICIAL_WORKSPACE_KEY);
+}
+
 export async function readOfficialWorkspaceId(db: DashboardD1): Promise<string | null> {
-  const row = await db
-    .prepare(OFFICIAL_WORKSPACE_READ_SQL)
-    .bind(OFFICIAL_WORKSPACE_KEY)
-    .first<{ id: string }>();
+  const row = await officialWorkspaceIdStatement(db).first<{ id: string }>();
   return row?.id ?? null;
 }
 

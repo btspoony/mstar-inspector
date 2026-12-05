@@ -14,6 +14,9 @@ import {
   WEBHOOK_DELIVERIES_TAIL,
   applyMigrations,
 } from "../helpers/migration-shapes";
+import { createUser } from "../../src/dashboard/users";
+import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -1140,4 +1143,169 @@ describe("deliveryOutcomeFromWebhook (classifier outcome → delivery outcome, Q
       expect(deliveryOutcomeFromWebhook({ kind: "installation" }, reviewEnabled, reviewGlobal)).toBe("ignored");
     },
   );
+});
+
+describe("GET /dashboard/:workspaceRef/api/apps/:appId/deliveries ?include_facets", () => {
+  const SESSION_SECRET = ["test", "deliveries", "facets", "secret", "32!"].join("-");
+
+  function observeD1(db: TestD1): {
+    observed: TestD1;
+    events: Array<{ kind: "batch" | "standalone"; sqls: string[] }>;
+  } {
+    const events: Array<{ kind: "batch" | "standalone"; sqls: string[] }> = [];
+    const preparedSql = new WeakMap<object, string>();
+    const innerOf = new WeakMap<object, D1StatementLike>();
+    const wrap = (inner: D1StatementLike, sql: string): D1StatementLike => {
+      const wrapped: D1StatementLike = {
+        bind: (...values: unknown[]) => wrap(inner.bind(...values), sql),
+        first: async <T = Record<string, unknown>>() => {
+          events.push({ kind: "standalone", sqls: [sql] });
+          return inner.first<T>();
+        },
+        all: async <T = Record<string, unknown>>() => {
+          events.push({ kind: "standalone", sqls: [sql] });
+          return inner.all<T>();
+        },
+        run: async <T = Record<string, unknown>>() => {
+          events.push({ kind: "standalone", sqls: [sql] });
+          return inner.run<T>();
+        },
+      };
+      preparedSql.set(wrapped, sql);
+      innerOf.set(wrapped, inner);
+      return wrapped;
+    };
+    return {
+      observed: {
+        raw: db.raw,
+        boundValueCounts: db.boundValueCounts,
+        prepare: (q: string) => wrap(db.prepare(q), q),
+        batch: async (stmts: D1StatementLike[]): Promise<D1BatchResult[]> => {
+          events.push({ kind: "batch", sqls: stmts.map((s) => preparedSql.get(s) ?? "<unknown>") });
+          return db.batch(stmts.map((s) => innerOf.get(s) ?? s));
+        },
+      },
+      events,
+    };
+  }
+
+  async function seedDeliveriesRouteDb(): Promise<TestD1> {
+    const db = createMigratedTestD1();
+    const user = await createUser(db, { login: "dana", role: "member" });
+    db.raw
+      .prepare("INSERT OR IGNORE INTO workspaces (id, slug, name, created_at) VALUES ('default', 'default', 'Default', datetime('now'))")
+      .run();
+    db.raw
+      .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ('default', ?, 'owner', datetime('now'))")
+      .run(user.id);
+    const store = createReviewBotsStore(db);
+    await store.createApp({
+      id: "app-facets",
+      githubAppId: 9400,
+      githubSlug: "facets-app",
+      name: "Facets App",
+      privateKeyEnc: "v1.primary.aXZpdi.Y3QmIHRhZw==",
+      webhookSecretEnc: "v1.primary.aXZpdi.d2ViaG9vaw==",
+      createdBy: "dana",
+      workspaceId: "default",
+      maxApps: null,
+    });
+    await store.recordDelivery({
+      appId: "app-facets",
+      eventName: "pull_request",
+      outcome: "ok",
+      statusCode: 200,
+      repositoryFullName: "acme/api",
+      reason: null,
+    });
+    await store.recordDelivery({
+      appId: "app-facets",
+      eventName: "check_run",
+      outcome: "ignored",
+      statusCode: 200,
+      repositoryFullName: "acme/web",
+      reason: null,
+    });
+    return db;
+  }
+
+  async function callDeliveries(db: TestD1, query = ""): Promise<Response> {
+    const session = await createSessionValue("dana", null, SESSION_SECRET);
+    const env = {
+      REVIEW_QUEUE: { send: async () => {} },
+      IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
+      GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+      GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
+      DEPLOYMENT_MODE: "self-hosted",
+      DASHBOARD_SESSION_SECRET: SESSION_SECRET,
+      DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
+      DB: db,
+    } as unknown as Env;
+    return worker.fetch(
+      new Request(`https://worker.local/dashboard/default/api/apps/9400/deliveries${query}`, {
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${session}`,
+          Accept: "application/json",
+        },
+      }),
+      env,
+    );
+  }
+
+  test("omitting ?include_facets defaults to true and batches listDeliveries into 1 db.batch()", async () => {
+    const db = await seedDeliveriesRouteDb();
+    const { observed, events } = observeD1(db);
+    const res = await callDeliveries(observed);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      deliveries: unknown[];
+      total: number;
+      repos: string[];
+      types: string[];
+    };
+    expect(body.total).toBe(2);
+    expect(body.deliveries).toHaveLength(2);
+    expect(body.repos).toEqual(["acme/api", "acme/web"]);
+    expect(body.types).toEqual(["check_run", "pull_request"]);
+
+    const routeEvents = events.slice(1);
+    expect(routeEvents.some((e) => e.kind === "batch" && e.sqls.length === 4)).toBe(true);
+  });
+
+  test("?include_facets=0 skips the 2 DISTINCT facet scans and returns empty repos/types", async () => {
+    const db = await seedDeliveriesRouteDb();
+    const { observed, events } = observeD1(db);
+    const res = await callDeliveries(observed, "?include_facets=0");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      deliveries: unknown[];
+      total: number;
+      repos: string[];
+      types: string[];
+    };
+    expect(body.total).toBe(2);
+    expect(body.deliveries).toHaveLength(2);
+    expect(body.repos).toEqual([]);
+    expect(body.types).toEqual([]);
+
+    const routeEvents = events.slice(1);
+    const batchEvent = routeEvents.find((e) => e.kind === "batch");
+    expect(batchEvent).toBeDefined();
+    expect(batchEvent!.sqls).toHaveLength(2);
+    expect(routeEvents.flatMap((e) => e.sqls).some((sql) => /SELECT\s+DISTINCT/i.test(sql))).toBe(false);
+  });
+
+  test("?include_facets=1 returns populated facets and invalid values return 400", async () => {
+    const db = await seedDeliveriesRouteDb();
+    const ok = await callDeliveries(db, "?include_facets=1");
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as { repos: string[]; types: string[] };
+    expect(okBody.repos).toEqual(["acme/api", "acme/web"]);
+    expect(okBody.types).toEqual(["check_run", "pull_request"]);
+
+    for (const bad of ["?include_facets=2", "?include_facets=true", "?include_facets="]) {
+      const res = await callDeliveries(db, bad);
+      expect(res.status).toBe(400);
+    }
+  });
 });

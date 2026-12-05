@@ -1,0 +1,561 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import worker from "../../src/worker/index";
+import { createReviewBotsStore } from "../../src/dashboard/apps-store";
+import { createInsightsStore } from "../../src/dashboard/insights-store";
+import { readReviewUsage, reviewUsageMonth } from "../../src/dashboard/review-usage-store";
+import { createSecretbox } from "../../src/dashboard/secretbox";
+import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { createTargetsStore } from "../../src/dashboard/targets-store";
+import { createUser } from "../../src/dashboard/users";
+import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
+import type { Env } from "../../src/worker/env";
+import { reviewedAt } from "../helpers/insights-dates";
+import { testAppPem } from "../helpers/rsa-key";
+import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
+
+const SESSION_SECRET = ["test", "perf", "wave", "budgets", "32-bytes!"].join("-");
+const ENCRYPTION_KEY = Buffer.alloc(32, 9).toString("base64");
+const OWNER = "dana";
+const MEMBER = "erin";
+const origFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = origFetch;
+});
+
+type RoundtripEvent = {
+  kind: "batch" | "standalone";
+  sqls: string[];
+};
+
+function observeD1(db: TestD1): { observed: TestD1; events: RoundtripEvent[] } {
+  const events: RoundtripEvent[] = [];
+  const preparedSql = new WeakMap<object, string>();
+  const innerOf = new WeakMap<object, D1StatementLike>();
+
+  const wrapStatement = (inner: D1StatementLike, sql: string): D1StatementLike => {
+    const wrapped: D1StatementLike = {
+      bind(...values: unknown[]) {
+        return wrapStatement(inner.bind(...values), sql);
+      },
+      async first<T = Record<string, unknown>>() {
+        events.push({ kind: "standalone", sqls: [sql] });
+        return inner.first<T>();
+      },
+      async all<T = Record<string, unknown>>() {
+        events.push({ kind: "standalone", sqls: [sql] });
+        return inner.all<T>();
+      },
+      async run<T = Record<string, unknown>>() {
+        events.push({ kind: "standalone", sqls: [sql] });
+        return inner.run<T>();
+      },
+    };
+    preparedSql.set(wrapped, sql);
+    innerOf.set(wrapped, inner);
+    return wrapped;
+  };
+
+  const observed: TestD1 = {
+    raw: db.raw,
+    boundValueCounts: db.boundValueCounts,
+    prepare(query: string) {
+      return wrapStatement(db.prepare(query), query);
+    },
+    async batch(statements: D1StatementLike[]): Promise<D1BatchResult[]> {
+      events.push({
+        kind: "batch",
+        sqls: statements.map((stmt) => preparedSql.get(stmt) ?? "<unknown>"),
+      });
+      return db.batch(statements.map((stmt) => innerOf.get(stmt) ?? stmt));
+    },
+  };
+  return { observed, events };
+}
+
+function envFor(db: TestD1, mode: "saas" | "self-hosted" = "saas"): Env {
+  return {
+    REVIEW_QUEUE: { send: async () => {} } as unknown as Env["REVIEW_QUEUE"],
+    IDEMPOTENCY_KV: { get: async () => null, put: async () => {} } as unknown as Env["IDEMPOTENCY_KV"],
+    GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+    GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
+    DEPLOYMENT_MODE: mode,
+    DASHBOARD_SESSION_SECRET: SESSION_SECRET,
+    DASHBOARD_ENCRYPTION_KEY: ENCRYPTION_KEY,
+    DB: db,
+  } as unknown as Env;
+}
+
+async function authedGet(path: string, login = OWNER): Promise<Request> {
+  const session = await createSessionValue(login, null, SESSION_SECRET);
+  return new Request(`https://worker.local${path}`, {
+    headers: {
+      Cookie: `${SESSION_COOKIE}=${session}`,
+      Accept: "application/json",
+    },
+  });
+}
+
+async function seedWorkspaceWorld() {
+  const db = createMigratedTestD1();
+  const dana = await createUser(db, { login: OWNER, role: "member" });
+  const erin = await createUser(db, { login: MEMBER, role: "member" });
+  db.raw
+    .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, ?, NULL)")
+    .run("ws-acme", "acme", "Acme", "2026-10-01T00:00:00.000Z");
+  db.raw
+    .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)")
+    .run("ws-acme", dana.id, "2026-10-01T00:00:00.000Z");
+  db.raw
+    .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, 'member', ?)")
+    .run("ws-acme", erin.id, "2026-10-01T00:00:00.000Z");
+
+  db.raw
+    .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, ?, NULL)")
+    .run("ws-other", "other", "Other", "2026-10-01T00:00:00.000Z");
+
+  const box = createSecretbox(ENCRYPTION_KEY);
+  const store = createReviewBotsStore(db);
+  const appId = "app-acme-1";
+  const pem = await testAppPem();
+  await store.createApp({
+    id: appId,
+    githubAppId: 9101,
+    githubSlug: "acme-reviewer",
+    name: "Acme Reviewer",
+    privateKeyEnc: await box.encryptSecret(pem, `github_apps.private_key_enc:${appId}`),
+    webhookSecretEnc: await box.encryptSecret("sec-1", `github_apps.webhook_secret_enc:${appId}`),
+    createdBy: OWNER,
+    workspaceId: "ws-acme",
+    maxApps: null,
+  });
+  await store.createApp({
+    id: "app-other-1",
+    githubAppId: 9202,
+    githubSlug: "other-reviewer",
+    name: "Other Reviewer",
+    privateKeyEnc: await box.encryptSecret(pem, "github_apps.private_key_enc:app-other-1"),
+    webhookSecretEnc: await box.encryptSecret("sec-2", "github_apps.webhook_secret_enc:app-other-1"),
+    createdBy: "bob",
+    workspaceId: "ws-other",
+    maxApps: null,
+  });
+
+  const targetId = seedTarget(db, appId, {
+    id: "target-acme-1",
+    workspaceId: "ws-acme",
+    repoId: 1001,
+    repoOwner: "acme",
+    repoName: "api",
+  });
+  return { db, appId, targetId };
+}
+
+describe("Task 4 D1 wave and statement budgets", () => {
+  test("appListResponse fits in <=3 route waves, emits no cross-tenant SELECT g.*, and deduplicates quota profile reads", async () => {
+    const { db } = await seedWorkspaceWorld();
+    const { observed, events } = observeD1(db);
+
+    const res = await worker.fetch(await authedGet("/dashboard/acme/api/apps"), envFor(observed));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      apps: Array<{ github_app_id: number }>;
+      rp_per_credit?: number;
+    };
+    expect(body.apps.map((a) => a.github_app_id)).toEqual([9101]);
+    expect(body.rp_per_credit).toBeGreaterThan(0);
+
+    // Middleware takes 1 batch event; route handler takes <= 3 roundtrips.
+    const routeEvents = events.slice(1);
+    expect(routeEvents.length).toBeLessThanOrEqual(3);
+
+    const allSqls = routeEvents.flatMap((e) => e.sqls);
+    // Must not run unscoped cross-tenant `SELECT g.*, w.workspace_id FROM github_apps g ... ORDER BY g.created_at DESC`
+    const unscopedAppsScan = allSqls.some(
+      (sql) =>
+        /SELECT\s+g\.\*/i.test(sql) &&
+        /FROM\s+github_apps\s+g/i.test(sql) &&
+        !/WHERE/i.test(sql.slice(sql.search(/FROM\s+github_apps/i))),
+    );
+    expect(unscopedAppsScan).toBe(false);
+
+    // Must not execute duplicate quota_profiles lookups in the same request.
+    const quotaProfileLookups = allSqls.filter((sql) => /FROM\s+quota_profiles/i.test(sql));
+    expect(quotaProfileLookups.length).toBeLessThanOrEqual(1);
+  });
+
+  test("appDetailSettingsRoute fits in <=2 route waves for both manager and member without leaking D4 fields", async () => {
+    const { db } = await seedWorkspaceWorld();
+    for (const login of [OWNER, MEMBER]) {
+      const { observed, events } = observeD1(db);
+      const res = await worker.fetch(await authedGet("/dashboard/acme/api/apps/9101", login), envFor(observed));
+      expect(res.status).toBe(200);
+      const payload = (await res.json()) as Record<string, unknown>;
+      if (login === MEMBER) {
+        expect(payload.can_manage).toBe(false);
+        expect("delivery_summary" in payload).toBe(false);
+        expect("pending_installations" in payload).toBe(false);
+        expect("installation" in payload).toBe(false);
+        expect("claim_setup_url" in payload).toBe(false);
+      } else {
+        expect(payload.can_manage).toBe(true);
+        expect("delivery_summary" in payload).toBe(true);
+      }
+      const routeEvents = events.slice(1);
+      expect(routeEvents.length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("appSettingsRoute and appBotRoute fit in <=2 route waves", async () => {
+    const { db, appId } = await seedWorkspaceWorld();
+    {
+      const { observed, events } = observeD1(db);
+      const res = await worker.fetch(
+        await authedGet(`/dashboard/acme/api/review-bots/${appId}/settings`),
+        envFor(observed),
+      );
+      expect(res.status).toBe(200);
+      expect(events.slice(1).length).toBeLessThanOrEqual(2);
+    }
+    {
+      const { observed, events } = observeD1(db);
+      const res = await worker.fetch(
+        await authedGet(`/dashboard/acme/api/review-bots/${appId}/bot`),
+        envFor(observed),
+      );
+      expect(res.status).toBe(200);
+      const routeEvents = events.slice(1);
+      expect(routeEvents.length).toBeLessThanOrEqual(2);
+      const quotaReads = routeEvents.flatMap((e) => e.sqls).filter((sql) => /FROM\s+quota_profiles/i.test(sql));
+      expect(quotaReads.length).toBeLessThanOrEqual(1);
+    }
+  });
+
+  test("memberListRoute, targetSettingsReadRoute, and workspaceDefaultsReadRoute each fit in 1 route wave", async () => {
+    const { db, targetId } = await seedWorkspaceWorld();
+    for (const path of [
+      "/dashboard/acme/api/members",
+      `/dashboard/acme/api/targets/${targetId}`,
+      "/dashboard/acme/api/targets/all",
+    ]) {
+      const { observed, events } = observeD1(db);
+      const res = await worker.fetch(await authedGet(path), envFor(observed));
+      expect(res.status).toBe(200);
+      expect(events.slice(1)).toHaveLength(1);
+    }
+  });
+
+  test("listLiveWithApp uses aggregated LEFT JOIN instead of correlated review scalar subqueries and preserves order/counts", async () => {
+    const { db, appId, targetId } = await seedWorkspaceWorld();
+    const t2 = seedTarget(db, appId, {
+      id: "target-acme-2",
+      workspaceId: "ws-acme",
+      repoId: 1002,
+      repoOwner: "acme",
+      repoName: "web",
+    });
+    const t3 = seedTarget(db, appId, {
+      id: "target-acme-3",
+      workspaceId: "ws-acme",
+      repoId: 1003,
+      repoOwner: "acme",
+      repoName: "docs",
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, target_id)
+         VALUES (?, 1, 'acme', 'api', 1, 'sha1', ?, 'ship it', 'ok', ?)`,
+      )
+      .run("rev-1", reviewedAt(2), targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, target_id)
+         VALUES (?, 1, 'acme', 'api', 2, 'sha2', ?, 'comment', 'ok', ?)`,
+      )
+      .run("rev-2", reviewedAt(20), targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, target_id)
+         VALUES (?, 1, 'acme', 'web', 1, 'sha3', ?, 'ship it', 'ok', ?)`,
+      )
+      .run("rev-3", reviewedAt(15), t2);
+
+    const { observed, events } = observeD1(db);
+    const rows = await createTargetsStore(observed).listLiveWithApp("ws-acme");
+    expect(events).toHaveLength(1);
+    const sql = events[0]!.sqls[0]!;
+    expect(sql).toMatch(/LEFT\s+JOIN\s*\(/i);
+    expect(sql).not.toMatch(/\(\s*SELECT\s+MAX\(/i);
+
+    expect(rows.map((r) => ({ id: r.id, total: r.reviews_total, d7: r.reviews_7d }))).toEqual([
+      { id: targetId, total: 2, d7: 1 },
+      { id: t2, total: 1, d7: 0 },
+      { id: t3, total: 0, d7: 0 },
+    ]);
+  });
+
+  test("createInsightsStore runs 1 db.batch() of <=4 statements and matches reference 7-query SQL output across day/week windows", async () => {
+    const db = createMigratedTestD1();
+    seedBot(db, "bot-ins", 9301);
+    const targetA = seedTarget(db, "bot-ins", {
+      id: "t-ins-a",
+      workspaceId: "default",
+      repoId: 2001,
+      repoOwner: "acme",
+      repoName: "alpha",
+    });
+    const targetB = seedTarget(db, "bot-ins", {
+      id: "t-ins-b",
+      workspaceId: "default",
+      repoId: 2002,
+      repoOwner: "acme",
+      repoName: "beta",
+    });
+
+    const insertRev = (
+      id: string,
+      targetId: string,
+      repo: string,
+      pr: number,
+      daysAgo: number,
+      verdict: string,
+      findings: Array<{ id: string; severity: string }>,
+    ) => {
+      db.raw
+        .prepare(
+          `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, envelope, target_id)
+           VALUES (?, 1, 'acme', ?, ?, 'sha', ?, ?, 's', '{}', ?)`,
+        )
+        .run(id, repo, pr, reviewedAt(daysAgo), verdict, targetId);
+      for (const f of findings) {
+        db.raw
+          .prepare("INSERT INTO findings (id, review_id, severity, category, title, body) VALUES (?, ?, ?, 'logic', 't', 'b')")
+          .run(f.id, id, f.severity);
+      }
+    };
+
+    insertRev("r1", targetA, "alpha", 1, 1, "ship it", [
+      { id: "f1", severity: "must-fix" },
+      { id: "f2", severity: "nit" },
+    ]);
+    // Zero-finding review must count as 1 in reviewsTotal, weeklyTrend, and dailyTrend
+    insertRev("r2", targetA, "alpha", 2, 1, "ship it", []);
+    insertRev("r3", targetB, "beta", 1, 12, "needs fixes", [{ id: "f3", severity: "should-fix" }]);
+    insertRev("r4", targetB, "beta", 2, 45, "comment", [{ id: "f4", severity: "must-fix" }]);
+
+    for (const opts of [
+      { kind: "workspace" as const, workspaceId: "default", windowDays: 30, includeRepos: true },
+      { kind: "workspace" as const, workspaceId: "default", windowDays: 30, includeRepos: false },
+      { kind: "workspace" as const, workspaceId: "default", windowDays: 90, includeRepos: true },
+      { kind: "target" as const, targetId: targetA, workspaceId: "default", windowDays: 7, includeRepos: false },
+    ]) {
+      const { observed, events } = observeD1(db);
+      const actual = await createInsightsStore(observed, opts);
+      expect(events).toHaveLength(1);
+      expect(events[0]!.kind).toBe("batch");
+      expect(events[0]!.sqls.length).toBeLessThanOrEqual(opts.includeRepos ? 4 : 3);
+
+      // Independent reference SQL comparison on db.raw
+      const scopeWhere =
+        opts.kind === "workspace"
+          ? "r.target_id IN (SELECT id FROM review_targets WHERE workspace_id = ? AND deleted_at IS NULL)"
+          : "r.target_id = ? AND EXISTS (SELECT 1 FROM review_targets t WHERE t.id = r.target_id AND t.workspace_id = ? AND t.deleted_at IS NULL)";
+      const binds =
+        opts.kind === "workspace"
+          ? [opts.workspaceId, opts.windowDays]
+          : [opts.targetId, opts.workspaceId, opts.windowDays];
+      const whereSql = `${scopeWhere} AND r.reviewed_at >= datetime('now', '-' || ? || ' days') AND r.envelope IS NOT NULL`;
+
+      const refTotal = (
+        db.raw.query(`SELECT COUNT(*) AS total FROM reviews r WHERE ${whereSql}`).get(...binds) as { total: number }
+      ).total;
+      const refSeverities = db.raw
+        .query(
+          `SELECT f.severity AS severity, COUNT(*) AS count
+             FROM findings f JOIN reviews r ON r.id = f.review_id
+            WHERE ${whereSql}
+            GROUP BY f.severity
+            ORDER BY count DESC, f.severity ASC`,
+        )
+        .all(...binds);
+      const refWeekly = db.raw
+        .query(
+          `SELECT date(r.reviewed_at, '-' || ((strftime('%w', r.reviewed_at)+6)%7) || ' days') AS week_start,
+                  COUNT(DISTINCT r.id) AS reviews,
+                  COUNT(f.id) AS findings
+             FROM reviews r LEFT JOIN findings f ON f.review_id = r.id
+            WHERE ${whereSql}
+            GROUP BY week_start
+            ORDER BY week_start ASC`,
+        )
+        .all(...binds);
+
+      expect(actual.reviewsTotal).toBe(refTotal);
+      expect(actual.findingsBySeverity).toEqual(refSeverities as typeof actual.findingsBySeverity);
+      expect(actual.weeklyTrend).toEqual(refWeekly as typeof actual.weeklyTrend);
+      if (opts.windowDays > 30) {
+        expect(actual.dailyTrend).toEqual([]);
+        expect(events[0]!.sqls.some((s) => /AS day_start/i.test(s))).toBe(false);
+      }
+    }
+  });
+
+  test("readReviewUsage avoids (? IS NULL OR w.id = ?) on single-workspace reads and uses PRIMARY KEY", async () => {
+    const { db } = await seedWorkspaceWorld();
+    const { observed, events } = observeD1(db);
+    const window = reviewUsageMonth(new Date("2026-10-15T00:00:00.000Z"));
+    const rows = await readReviewUsage(observed, window, "ws-acme");
+    expect(rows.map((r) => r.workspaceId)).toEqual(["ws-acme"]);
+    expect(events).toHaveLength(1);
+    const sql = events[0]!.sqls[0]!;
+    expect(sql).not.toMatch(/IS\s+NULL\s+OR\s+w\.id/i);
+    const plan = (
+      db.raw
+        .query(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(window.start, window.end, "ws-acme") as Array<{ detail: string }>
+    )
+      .map((r) => r.detail)
+      .join("\n");
+    expect(plan).not.toMatch(/\bSCAN w\b/);
+    expect(plan).toMatch(/SEARCH w USING (?:INDEX|PRIMARY KEY)/i);
+  });
+
+  test("listPullRequests, countPullRequestRecords, and pullRequestDetailRoute meet statement & wave budgets", async () => {
+    const { db, appId, targetId } = await seedWorkspaceWorld();
+    const store = createReviewBotsStore(db);
+    await store.upsertPullRequest({
+      appId,
+      targetId,
+      owner: "acme",
+      repo: "api",
+      prNumber: 42,
+      title: "Fast path",
+      state: "open",
+      headSha: "abc123",
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, target_id)
+         VALUES ('rev-pr-42', 1, 'acme', 'api', 42, 'abc123', datetime('now'), 'ship it', 'ok', ?)`,
+      )
+      .run(targetId);
+
+    {
+      const { observed, events } = observeD1(db);
+      const list = await createReviewBotsStore(observed).listPullRequests({
+        kind: "workspace",
+        workspaceId: "ws-acme",
+      });
+      expect(list.rows).toHaveLength(1);
+      expect(list.rows[0]!.latest_review?.verdict).toBe("ship it");
+      const batchEvent = events.find((e) => e.kind === "batch");
+      expect(batchEvent).toBeDefined();
+      expect(batchEvent!.sqls.length).toBeLessThanOrEqual(2);
+    }
+
+    {
+      const { observed, events } = observeD1(db);
+      const counts = await createReviewBotsStore(observed).countPullRequestRecords(
+        { kind: "workspace", workspaceId: "ws-acme" },
+        "acme",
+        "api",
+        42,
+      );
+      expect(counts).toEqual({ findings: 0, reviews: 1, failures: 0, must_fix: 0 });
+      expect(events).toHaveLength(1);
+      expect(events[0]!.kind).toBe("batch");
+      expect(events[0]!.sqls.length).toBeLessThanOrEqual(3);
+    }
+
+    {
+      const { observed, events } = observeD1(db);
+      const res = await worker.fetch(
+        await authedGet("/dashboard/acme/api/pull-requests/acme/api/42"),
+        envFor(observed),
+      );
+      expect(res.status).toBe(200);
+      const routeEvents = events.slice(1);
+      // 1 wave for head+counts batch (+ liveReviewLocks in parallel)
+      expect(routeEvents.filter((e) => e.kind === "batch")).toHaveLength(1);
+      expect(routeEvents.length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("walkInstallationRepositories runs bounded concurrency, skips getInstallationBinding, caches 30s, and honors ?refresh=1", async () => {
+    const { db, appId } = await seedWorkspaceWorld();
+    const store = createReviewBotsStore(db);
+    const installationIds = [101, 102, 103, 104, 105, 106];
+    for (const id of installationIds) {
+      await store.upsertInstallation({
+        appId,
+        installationId: id,
+        accountLogin: `org-${id}`,
+        authoritative: true,
+      });
+    }
+
+    let activeFetches = 0;
+    let maxConcurrent = 0;
+    let totalGitHubListingCalls = 0;
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const mint = /\/app\/installations\/(\d+)\/access_tokens$/.exec(url);
+      if (mint) {
+        return new Response(JSON.stringify({ token: `tok-${mint[1]}` }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://api.github.com/installation/repositories?")) {
+        totalGitHubListingCalls += 1;
+        activeFetches += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeFetches);
+        await new Promise((r) => setTimeout(r, 15));
+        activeFetches -= 1;
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const id = Number(auth.replace("Bearer tok-", ""));
+        return new Response(
+          JSON.stringify({
+            total_count: 1,
+            repositories: [{ id: 5000 + id, name: `repo-${id}`, owner: { login: `org-${id}` } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const { observed, events } = observeD1(db);
+    const first = await worker.fetch(
+      await authedGet("/dashboard/acme/api/apps/9101/installation-repositories"),
+      envFor(observed),
+    );
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as { repositories: Array<{ repo_id: number }> };
+    expect(firstBody.repositories).toHaveLength(6);
+    expect(maxConcurrent).toBeGreaterThan(1);
+    expect(maxConcurrent).toBeLessThanOrEqual(6);
+    expect(totalGitHubListingCalls).toBe(6);
+
+    // Zero getInstallationBinding D1 queries during the walk
+    const allSqls = events.flatMap((e) => e.sqls);
+    expect(allSqls.some((sql) => /FROM\s+github_app_installations\s+i.*WHERE\s+i\.app_id\s*=\s*\?\s*AND\s+i\.installation_id\s*=\s*\?/i.test(sql))).toBe(false);
+
+    // Second call within 30s hits cache: 0 GitHub listing calls
+    const second = await worker.fetch(
+      await authedGet("/dashboard/acme/api/apps/9101/installation-repositories"),
+      envFor(observed),
+    );
+    expect(second.status).toBe(200);
+    expect(totalGitHubListingCalls).toBe(6);
+
+    // ?refresh=1 bypasses the 30s cache
+    const refreshed = await worker.fetch(
+      await authedGet("/dashboard/acme/api/apps/9101/installation-repositories?refresh=1"),
+      envFor(observed),
+    );
+    expect(refreshed.status).toBe(200);
+    expect(totalGitHubListingCalls).toBe(12);
+  });
+});

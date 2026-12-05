@@ -97,8 +97,44 @@ export async function resolveWorkspacePlan(
   db: WorkspaceStoreD1,
   workspaceId: string,
   mode: DeploymentMode,
+  options?: { includeAppCaps?: boolean },
 ): Promise<PlanLimits> {
-  return (await resolveWorkspacePlans(db, [workspaceId], mode)).get(workspaceId)!;
+  return (await resolveWorkspacePlans(db, [workspaceId], mode, options)).get(workspaceId)!;
+}
+
+/**
+ * Statement resolving a single workspace's plan (active subscription else
+ * seeded `free` row) in one query for inclusion inside a route `db.batch()`.
+ */
+export function workspacePlanStatement(
+  db: Pick<WorkspaceStoreD1, "prepare">,
+  workspaceId: string,
+) {
+  return db
+    .prepare(
+      `SELECT p.id AS id, p.name AS name, p.included_members AS includedMembers,
+              p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace
+         FROM plans p
+         LEFT JOIN workspace_subscriptions s
+           ON s.plan_id = p.id AND s.workspace_id = ?1 AND s.status = 'active'
+        WHERE s.workspace_id = ?1 OR p.id = ?2
+        ORDER BY (s.workspace_id IS NOT NULL) DESC
+        LIMIT 1`,
+    )
+    .bind(workspaceId, FREE_PLAN_ID);
+}
+
+/** Decode the row returned by {@link workspacePlanStatement} (with `includeAppCaps: false` semantics). */
+export function decodeWorkspacePlanRows(
+  rows: readonly unknown[],
+  mode: DeploymentMode,
+): PlanLimits {
+  if (mode === "self-hosted") return UNLIMITED_LIMITS;
+  const row = rows[0] as PlanLimitsRow | undefined;
+  if (row === undefined) {
+    throw new Error("plans is missing the seeded 'free' row; apply migration 0031_plans_usage.sql");
+  }
+  return withAppCap(planLimits(row), null);
 }
 
 /**

@@ -147,11 +147,11 @@ export async function getWorkspaceRequestAccess(
  * member, so this read carries no role filter; the caller's own role decides
  * what the page offers.
  */
-export async function listWorkspaceMembers(
+export function listWorkspaceMembersStatement(
   db: WorkspaceStoreD1,
   workspaceId: string,
-): Promise<WorkspaceMemberRow[]> {
-  const rows = await db
+): WorkspaceStoreStatement {
+  return db
     .prepare(
       `SELECT u.id AS id, u.github_login AS github_login, wm.role AS role,
               wm.created_at AS created_at
@@ -159,8 +159,27 @@ export async function listWorkspaceMembers(
         WHERE wm.workspace_id = ?
         ORDER BY wm.created_at ASC, u.github_login ASC`,
     )
-    .bind(workspaceId)
-    .all<WorkspaceMemberRow>();
+    .bind(workspaceId);
+}
+
+export function countPendingInvitesStatement(
+  db: WorkspaceStoreD1,
+  workspaceId: string,
+  nowIso: string,
+): WorkspaceStoreStatement {
+  return db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM workspace_invites
+        WHERE workspace_id = ? AND status = 'pending' AND expires_at > ?`,
+    )
+    .bind(workspaceId, nowIso);
+}
+
+export async function listWorkspaceMembers(
+  db: WorkspaceStoreD1,
+  workspaceId: string,
+): Promise<WorkspaceMemberRow[]> {
+  const rows = await listWorkspaceMembersStatement(db, workspaceId).all<WorkspaceMemberRow>();
   return rows.results;
 }
 

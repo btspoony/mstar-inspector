@@ -436,8 +436,10 @@ describe("createInsightsStore", () => {
       { week_start: mondayOf(reviewedAt(1)), reviews: 1, findings: 2 },
     ]);
     expect(dayQueries.some((query) => query.includes("AS day_start"))).toBe(true);
+    expect(dayQueries.every((query) => !query.includes("AS week_start"))).toBe(true);
     expect(weekQueries.every((query) => !query.includes("AS day_start"))).toBe(true);
-    expect(weekQueries.length).toBe(dayQueries.length - 1);
+    expect(weekQueries.some((query) => query.includes("AS week_start"))).toBe(true);
+    expect(weekQueries.length).toBeLessThanOrEqual(dayQueries.length);
   });
 
   test("repos aggregation is opt-in: skipped ([]) without includeRepos, populated with it (QC F-001)", async () => {

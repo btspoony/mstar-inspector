@@ -1032,26 +1032,40 @@ function groupByBot<T extends { bot_id: string }>(rows: readonly T[]): Map<strin
   return groups;
 }
 
-export async function readBotSetupConfigs(
+export function botSetupConfigsStatements(
   db: AppConfigD1,
   botIds: readonly string[],
-): Promise<Map<string, BotSetupConfig | null>> {
+): AppConfigStatement[] {
   const ids = [...new Set(botIds)];
-  if (ids.length === 0) return new Map();
   // D1's bind ceiling applies to parameters, not entries in a JSON array.
   const selected = "IN (SELECT value FROM json_each(?))";
   const bind = JSON.stringify(ids);
-  const results = await db.batch([
+  return [
     db.prepare(`SELECT bot_id, name, chain, is_default FROM bot_model_chains WHERE bot_id ${selected}`).bind(bind),
     db.prepare(`SELECT bot_id, role, chain_name FROM bot_model_chain_seats WHERE bot_id ${selected}`).bind(bind),
     db.prepare(`SELECT bot_id, provider, key_id FROM bot_provider_keys WHERE bot_id ${selected}`).bind(bind),
-    db.prepare(`SELECT bot_id, provider, key_id, models_json, fetched_at FROM bot_provider_models
-                WHERE bot_id ${selected} ORDER BY provider ASC, key_id ASC`).bind(bind),
-    db.prepare(`SELECT d.bot_id, d.provider_id, d.base_url, d.api, d.model_ids, d.models_meta,
+    db
+      .prepare(
+        `SELECT bot_id, provider, key_id, models_json, fetched_at FROM bot_provider_models
+                WHERE bot_id ${selected} ORDER BY provider ASC, key_id ASC`,
+      )
+      .bind(bind),
+    db
+      .prepare(
+        `SELECT d.bot_id, d.provider_id, d.base_url, d.api, d.model_ids, d.models_meta,
                        EXISTS (SELECT 1 FROM bot_custom_provider_keys k
                                 WHERE k.bot_id = d.bot_id AND k.provider = d.provider_id) AS has_keys
-                  FROM bot_custom_providers d WHERE d.bot_id ${selected}`).bind(bind),
-  ]);
+                  FROM bot_custom_providers d WHERE d.bot_id ${selected}`,
+      )
+      .bind(bind),
+  ];
+}
+
+export function decodeBotSetupConfigs(
+  botIds: readonly string[],
+  results: readonly Pick<AppConfigBatchResult, "results">[],
+): Map<string, BotSetupConfig | null> {
+  const ids = [...new Set(botIds)];
   if (results.length !== 5 || results.some((result) => !Array.isArray(result.results))) {
     throw new Error("Bot setup metadata read was incomplete");
   }
@@ -1075,6 +1089,16 @@ export async function readBotSetupConfigs(
     }
   }
   return configs;
+}
+
+export async function readBotSetupConfigs(
+  db: AppConfigD1,
+  botIds: readonly string[],
+): Promise<Map<string, BotSetupConfig | null>> {
+  const ids = [...new Set(botIds)];
+  if (ids.length === 0) return new Map();
+  const results = await db.batch(botSetupConfigsStatements(db, ids));
+  return decodeBotSetupConfigs(ids, results);
 }
 
 /** A retired/builtin provider id that still backs stored data in this App. */
@@ -2107,6 +2131,79 @@ export function createAppConfigStore(db: AppConfigD1, encryptionKey: string | un
       ]);
       if (results[0]!.meta.changes === 0 && state !== "live") refuseTarget(appId, state);
       return results[0]!.meta.changes > 0;
+    },
+
+    botSectionsStatements(appId: string): AppConfigStatement[] {
+      return [
+        db.prepare(`SELECT * FROM ${PROVIDER_KEY_TABLE.table} WHERE bot_id = ?`).bind(appId),
+        db.prepare(`SELECT * FROM ${CUSTOM_KEY_TABLE.table} WHERE bot_id = ?`).bind(appId),
+        db
+          .prepare(`SELECT role, chain_name FROM bot_model_chain_seats WHERE bot_id = ? ORDER BY role ASC`)
+          .bind(appId),
+        db.prepare(`SELECT * FROM bot_model_chains WHERE bot_id = ? ORDER BY name ASC`).bind(appId),
+        db
+          .prepare(
+            `SELECT d.*,
+                    EXISTS (SELECT 1 FROM bot_custom_provider_keys k
+                             WHERE k.bot_id = d.bot_id AND k.provider = d.provider_id) AS has_keys
+               FROM bot_custom_providers d WHERE d.bot_id = ? ORDER BY d.provider_id ASC`,
+          )
+          .bind(appId),
+      ];
+    },
+
+    async decodeBotSections(results: readonly AppConfigBatchResult[]): Promise<{
+      maskedKeys: ProviderKeySummary[];
+      customKeys: ProviderKeySummary[];
+      modelChain: string | null;
+      modelChainSeats: Record<string, string>;
+      modelChains: AppModelChain[];
+      customProviders: AppCustomProviderRead[];
+    }> {
+      const decodeKeys = async (spec: KeyTable, raw: readonly AppProviderKeyRow[]): Promise<ProviderKeySummary[]> => {
+        const rows: AppProviderKeyRow[] = [];
+        for (const row of raw) {
+          rows.push(row.key_id === LEGACY_KEY_ID ? await promoteLegacyKeyRow(spec, row) : row);
+        }
+        rows.sort(
+          (left, right) =>
+            byAscii(left.provider, right.provider) ||
+            byAscii(left.created_at, right.created_at) ||
+            byAscii(left.key_id, right.key_id),
+        );
+        const summary: ProviderKeySummary[] = [];
+        for (const row of rows) {
+          summary.push(await summarizeKeyRow(spec, row));
+        }
+        return summary;
+      };
+      const [maskedKeys, customKeys] = await Promise.all([
+        decodeKeys(PROVIDER_KEY_TABLE, results[0]!.results as AppProviderKeyRow[]),
+        decodeKeys(CUSTOM_KEY_TABLE, results[1]!.results as AppProviderKeyRow[]),
+      ]);
+      const modelChainSeats: Record<string, string> = {};
+      for (const row of results[2]!.results as Pick<AppModelChainSeatRow, "role" | "chain_name">[]) {
+        modelChainSeats[row.role] = row.chain_name;
+      }
+      const modelChains = (results[3]!.results as AppModelChainRow[]).map((row) => ({
+        name: row.name,
+        chain: row.chain,
+        is_default: row.is_default !== 0,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      }));
+      const modelChain = modelChains.find((row) => row.name === DEFAULT_CHAIN_NAME)?.chain ?? null;
+      const customProviders = (results[4]!.results as (AppCustomProviderRow & { has_keys: number })[]).map(
+        customProviderView,
+      );
+      return {
+        maskedKeys,
+        customKeys,
+        modelChain,
+        modelChainSeats,
+        modelChains,
+        customProviders,
+      };
     },
 
     async getCustomProvidersForConsumer(appId: string): Promise<CustomProviderConsumerConfig[]> {
