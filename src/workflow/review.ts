@@ -25,7 +25,9 @@ import {
   type AttemptPhase,
   type PhaseFailure,
   type PreparedAttempt,
+  type PrepareStep,
   type ProcessDeps,
+  type ReviewOutcome,
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
@@ -67,6 +69,8 @@ const STEP_RESULT_MAX_BYTES = 1_048_576;
 const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
 /** Aggregate diagnostic bytes one step result may carry. */
 const DIAGNOSTIC_TOTAL_MAX_BYTES = 256 * 1024;
+/** Best-effort prepare-path write budget when the handoff leaves the step result. */
+const PREPARE_DIAGNOSTIC_BUDGET_MS = 2_000;
 
 /** Recorded diagnostics + an explicit statement of what was dropped to fit. */
 type DiagnosticHandoff = {
@@ -101,11 +105,22 @@ function serializedBytes(value: unknown): number {
   return handoffEncoder.encode(JSON.stringify(value) ?? "").byteLength;
 }
 
+function emptyHandoff(): DiagnosticHandoff {
+  return { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 };
+}
+
+function isPhaseStepResult<Outcome>(value: unknown): value is PhaseStepResult<Outcome> {
+  return typeof value === "object" && value !== null && "status" in value;
+}
+
 /**
  * Bound the COMPLETE serialized step result: the existing phase result plus
  * its diagnostic batches, against the platform's 1 MiB non-stream limit with a
  * safety margin. Batches are dropped whole from the END; every dropped batch,
  * event and byte is reported so the truncation is never silent.
+ *
+ * Used for the (small) thrown-failure wrapper and the outer-catch fallback; the
+ * normal outcome wrapper is measured exactly by `boundPhaseStepResult`.
  */
 function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): DiagnosticHandoff {
   const sizes = batches.map(serializedBytes);
@@ -133,6 +148,79 @@ function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): Diagno
     dropped_events: droppedEvents,
     dropped_bytes: droppedBytes,
   };
+}
+
+/**
+ * Bound a normal phase result by its ACTUAL serialized shape: wrapper fields,
+ * diagnostics array, separators and drop metadata included. If no wrapper fits
+ * (the outcome alone is near the platform limit), the original outcome is
+ * returned unchanged and the batches are handed back for out-of-band
+ * best-effort persistence — logging metadata never rejects a valid outcome.
+ *
+ * Exported for the boundary regression.
+ */
+export function boundPhaseStepResult<Outcome>(
+  batches: AttemptEventInput[][],
+  wrapper: (handoff: DiagnosticHandoff) => PhaseStepResult<Outcome>,
+  plain: Outcome,
+): {
+  result: PhaseStepResult<Outcome> | Outcome;
+  handoff: DiagnosticHandoff;
+  fallback: boolean;
+  outOfBand: AttemptEventInput[][];
+} {
+  const sizes = batches.map(serializedBytes);
+  const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
+  const handoffFor = (count: number): DiagnosticHandoff => ({
+    diagnostics: batches.slice(0, count),
+    dropped_batches: batches.length - count,
+    dropped_events: batches.slice(count).reduce((sum, batch) => sum + batch.length, 0),
+    dropped_bytes: sizes.slice(count).reduce((sum, size) => sum + size, 0),
+  });
+  // Aggregate diagnostic cap first (drop from the end), then fit the wrapper.
+  let kept = batches.length;
+  let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
+  while (kept > 0 && diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES) {
+    kept -= 1;
+    diagnosticBytes -= sizes[kept]!;
+  }
+  for (let count = kept; count >= 0; count -= 1) {
+    const handoff = handoffFor(count);
+    const result = wrapper(handoff);
+    if (serializedBytes(result) <= limit) return { result, handoff, fallback: false, outOfBand: [] };
+  }
+  return { result: plain, handoff: emptyHandoff(), fallback: true, outOfBand: batches };
+}
+
+/** Best-effort, bounded sequential persistence of batches outside a step result. */
+async function persistBatchesBounded(
+  deps: ProcessDeps,
+  batches: ReadonlyArray<ReadonlyArray<AttemptEventInput>>,
+  budgetMs: number,
+): Promise<number> {
+  const deadline = Date.now() + budgetMs;
+  let persisted = 0;
+  for (const batch of batches) {
+    if (Date.now() >= deadline) break;
+    try {
+      persisted += await appendAttemptEvents(deps.env.DB, batch);
+    } catch {
+      // Best-effort.
+    }
+  }
+  return persisted;
+}
+
+function warnFallbackDiagnostics(deps: ProcessDeps, ref: AttemptRef, handoff: DiagnosticHandoff): void {
+  if (handoff.dropped_batches === 0) return;
+  deps.log.warn(
+    {
+      ...payloadIdentityFields(ref.payload),
+      attempt_id: ref.attemptId,
+      error_cause: `attempt_log_fallback batches=${handoff.dropped_batches} events=${handoff.dropped_events} bytes=${handoff.dropped_bytes}`,
+    },
+    "diagnostics persisted out of band: the phase outcome plus its wrapper would approach the Workflow step result bound",
+  );
 }
 
 function mergeHandoffs(a: DiagnosticHandoff, b: DiagnosticHandoff): DiagnosticHandoff {
@@ -164,6 +252,7 @@ function recordThrownFailure(
   err: unknown,
   prepared: PreparedAttempt | null,
 ): RecordedThrown {
+  const effective = err instanceof PhaseTransientError ? err.cause : err;
   const failure = phaseFailureRecord(
     {
       phase,
@@ -177,14 +266,14 @@ function recordThrownFailure(
       sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
       ...(transient?.rateLimited === undefined ? {} : { rateLimited: transient.rateLimited }),
     },
-    err instanceof PhaseTransientError ? err.cause : err,
+    effective,
   );
   return {
     failure,
     transient,
     error: {
-      name: err instanceof Error ? err.name : "Error",
-      message: err instanceof Error ? err.message : String(err),
+      name: effective instanceof Error ? effective.name : "Error",
+      message: effective instanceof Error ? effective.message : String(effective),
     },
   };
 }
@@ -193,6 +282,28 @@ function rebuiltError(record: RecordedThrown["error"]): Error {
   const rebuilt = new Error(record.message);
   rebuilt.name = record.name;
   return rebuilt;
+}
+
+/**
+ * Prepare may await its bounded out-of-band write; a near-limit outcome is
+ * returned UNCHANGED and its diagnostics are persisted here, best-effort.
+ */
+async function boundPrepareResult(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  outcome: PrepareStep,
+  batches: AttemptEventInput[][],
+): Promise<PhaseStepResult<PrepareStep> | PrepareStep> {
+  const bounded = boundPhaseStepResult(
+    batches,
+    (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
+    outcome,
+  );
+  if (bounded.fallback) {
+    warnFallbackDiagnostics(deps, ref, bounded.handoff);
+    await persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+  }
+  return bounded.result;
 }
 
 /**
@@ -213,12 +324,37 @@ function rebuiltError(record: RecordedThrown["error"]): Error {
 async function persistAttemptDiagnostics(
   deps: ProcessDeps,
   step: WorkflowStep,
+  attemptId: string,
   handoff: DiagnosticHandoff,
 ): Promise<void> {
   if (handoff.diagnostics.length === 0 && handoff.dropped_batches === 0) return;
   try {
     await step.do("attempt-log", { retries: { limit: 0, delay: 0 }, timeout: "1 minute" }, async () => {
       let persisted = 0;
+      if (handoff.dropped_batches > 0) {
+        // R14: state the handoff cut durably BEFORE the retained batches. The
+        // marker is best-effort; a spent attempt budget leaves the checkpoint
+        // and the live-tail warning as the record.
+        try {
+          persisted += await appendAttemptEvents(deps.env.DB, [
+            {
+              source: "log",
+              event: "log_budget_exhausted",
+              attempt_id: attemptId,
+              workflow_instance: attemptId,
+              data: {
+                cut: "handoff",
+                limit: DIAGNOSTIC_TOTAL_MAX_BYTES,
+                events: handoff.dropped_events,
+                dropped_batches: handoff.dropped_batches,
+                dropped_bytes: handoff.dropped_bytes,
+              },
+            },
+          ]);
+        } catch {
+          // Best-effort.
+        }
+      }
       for (const batch of handoff.diagnostics) {
         try {
           persisted += await appendAttemptEvents(deps.env.DB, batch);
@@ -271,7 +407,7 @@ export async function runReviewAttemptWorkflow(
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
       return;
     }
-    const step1 = await step.do("prepare", async () => {
+    const step1 = await step.do("prepare", async (): Promise<PhaseStepResult<PrepareStep> | PrepareStep> => {
       try {
         try {
           await ensureRunnerConfig(ref.payload, deps);
@@ -290,54 +426,58 @@ export async function runReviewAttemptWorkflow(
             new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
           );
           if (failure !== null) {
-            return {
-              status: "ok" as const,
-              outcome: { kind: "failed" as const, failure },
-              diagnostics: boundDiagnostics({ kind: "failed" }, drainSandboxDiagnostics(ref.attemptId)),
-              recorded: null,
-            };
+            const outcome: PrepareStep = { kind: "failed", failure };
+            return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
           }
           throw err;
         }
         const outcome = await prepareAttempt(deps, ref);
         // The recorded step result is the durable handoff: a replay reuses it.
-        return {
-          status: "ok" as const,
-          outcome,
-          diagnostics: boundDiagnostics(outcome, drainSandboxDiagnostics(ref.attemptId)),
-          recorded: null,
-        };
+        return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
       } catch (err) {
-        // A thrown prepare fault becomes a serializable failure record.
-        const transient = transientFactsOf(err);
-        const recorded = recordThrownFailure(ref, "prepare", transient, err, null);
+        const batches = drainSandboxDiagnostics(ref.attemptId);
+        const recorded = recordThrownFailure(ref, "prepare", transientFactsOf(err), err, null);
+        if (recorded.failure === null) {
+          // Transient/unclassified: the step MUST fail so the platform retries
+          // it, and the ORIGINAL error (cause included) is what the retry sees.
+          // The drained diagnostics are persisted best-effort first.
+          await persistBatchesBounded(deps, batches, PREPARE_DIAGNOSTIC_BUDGET_MS);
+          throw err;
+        }
+        // A classified terminal prepare failure may hand off a replayable record.
         return {
           status: "thrown" as const,
           outcome: null,
-          diagnostics: boundDiagnostics(recorded, drainSandboxDiagnostics(ref.attemptId)),
+          diagnostics: boundDiagnostics(recorded, batches),
           recorded,
         };
       }
     });
-    prepareHandoff = step1.diagnostics;
-    warnDroppedDiagnostics(deps, ref, prepareHandoff);
-    if (step1.status === "thrown") {
-      await persistAttemptDiagnostics(deps, step, prepareHandoff);
+    const step1IsResult = isPhaseStepResult<PrepareStep>(step1);
+    prepareHandoff = step1IsResult ? step1.diagnostics : null;
+    if (prepareHandoff !== null) warnDroppedDiagnostics(deps, ref, prepareHandoff);
+    if (step1IsResult && step1.status === "thrown") {
+      await persistAttemptDiagnostics(deps, step, ref.attemptId, prepareHandoff ?? emptyHandoff());
       diagnosticsPersisted = true;
       throw new RecordedFailureError(step1.recorded);
     }
-    if (step1.outcome.kind === "settled") {
+    const prepareOutcome: PrepareStep = step1IsResult ? step1.outcome : step1;
+    if (prepareOutcome.kind === "settled") {
       // Every command batch the prepare phase issued is still persisted.
-      await persistAttemptDiagnostics(deps, step, prepareHandoff);
-      diagnosticsPersisted = true;
+      if (prepareHandoff !== null) {
+        await persistAttemptDiagnostics(deps, step, ref.attemptId, prepareHandoff);
+        diagnosticsPersisted = true;
+      }
       return;
     }
-    if (step1.outcome.kind === "failed") {
-      await persistAttemptDiagnostics(deps, step, prepareHandoff);
-      diagnosticsPersisted = true;
-      throw new PhaseFailed(step1.outcome.failure);
+    if (prepareOutcome.kind === "failed") {
+      if (prepareHandoff !== null) {
+        await persistAttemptDiagnostics(deps, step, ref.attemptId, prepareHandoff);
+        diagnosticsPersisted = true;
+      }
+      throw new PhaseFailed(prepareOutcome.failure);
     }
-    prepared = step1.outcome.prepared;
+    prepared = prepareOutcome.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
     const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
@@ -348,21 +488,25 @@ export async function runReviewAttemptWorkflow(
         retries: { limit: 0, delay: 0 },
         timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
       },
-      async () => {
+      async (): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
         try {
           if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
             await ensureRunnerConfig(ref.payload, deps);
           }
           const outcome = await reviewAttempt(deps, ref, handoff);
-          // Handoff with the outcome: a returned failure result still records it.
-          return {
-            status: "ok" as const,
+          const bounded = boundPhaseStepResult(
+            drainSandboxDiagnostics(ref.attemptId),
+            (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
             outcome,
-            diagnostics: boundDiagnostics(outcome, drainSandboxDiagnostics(ref.attemptId)),
-            recorded: null,
-          };
+          );
+          if (bounded.fallback) {
+            // The paid return path never waits: fire-and-forget, live-tail warned.
+            warnFallbackDiagnostics(deps, ref, bounded.handoff);
+            void persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+          }
+          return bounded.result;
         } catch (err) {
-          // A thrown review fault becomes a serializable failure record.
+          // Review failures are not retried by policy: record them with the handoff.
           const transient = transientFactsOf(err);
           const recorded = recordThrownFailure(ref, "review", transient, err, handoff);
           return {
@@ -374,12 +518,22 @@ export async function runReviewAttemptWorkflow(
         }
       },
     );
-    const reviewedHandoff = mergeHandoffs(prepareHandoff, reviewed.diagnostics);
-    warnDroppedDiagnostics(deps, ref, reviewedHandoff);
-    await persistAttemptDiagnostics(deps, step, reviewedHandoff);
-    diagnosticsPersisted = true;
-    if (reviewed.status === "thrown") throw new RecordedFailureError(reviewed.recorded);
-    if ("failure" in reviewed.outcome) throw new PhaseFailed(reviewed.outcome.failure);
+    const reviewedIsResult = isPhaseStepResult<ReviewOutcome>(reviewed);
+    const reviewedHandoff = reviewedIsResult
+      ? mergeHandoffs(prepareHandoff ?? emptyHandoff(), reviewed.diagnostics)
+      : prepareHandoff;
+    if (reviewedHandoff !== null) {
+      warnDroppedDiagnostics(deps, ref, reviewedHandoff);
+      if (reviewedHandoff.diagnostics.length > 0 || reviewedHandoff.dropped_batches > 0) {
+        await persistAttemptDiagnostics(deps, step, ref.attemptId, reviewedHandoff);
+        diagnosticsPersisted = true;
+      }
+    }
+    if (reviewedIsResult && reviewed.status === "thrown") {
+      throw new RecordedFailureError(reviewed.recorded);
+    }
+    const reviewOutcome: ReviewOutcome = reviewedIsResult ? reviewed.outcome : reviewed;
+    if ("failure" in reviewOutcome) throw new PhaseFailed(reviewOutcome.failure);
     inPhase = "collect";
     const collected = await step.do("collect", () => collectAttempt(deps, ref, handoff));
     if (collected.kind === "settled") return;
@@ -427,7 +581,7 @@ export async function runReviewAttemptWorkflow(
         [...(prepareHandoff?.diagnostics ?? []), ...fallback],
       );
       warnDroppedDiagnostics(deps, ref, handoff);
-      await persistAttemptDiagnostics(deps, step, handoff);
+      await persistAttemptDiagnostics(deps, step, ref.attemptId, handoff);
       diagnosticsPersisted = true;
     } else {
       drainSandboxDiagnostics(ref.attemptId);

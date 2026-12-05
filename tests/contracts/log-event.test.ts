@@ -222,6 +222,28 @@ describe("attempt event envelope", () => {
         NOW,
       ),
     ).not.toBeNull();
+    // R14: the handoff cut carries the dropped diagnostic counts.
+    const handoff = buildAttemptEvent(
+      {
+        source: "log",
+        event: "log_budget_exhausted",
+        data: {
+          cut: "handoff",
+          limit: 262_144,
+          events: 12,
+          dropped_batches: 2,
+          dropped_bytes: 3_000,
+        },
+      },
+      NOW,
+    );
+    expect(handoff?.data).toMatchObject({
+      cut: "handoff",
+      limit: 262_144,
+      events: 12,
+      dropped_batches: 2,
+      dropped_bytes: 3_000,
+    });
     expect(
       buildAttemptEvent(
         { source: "log", event: "log_budget_exhausted", data: { cut: "invented", limit: 512, events: 1 } },

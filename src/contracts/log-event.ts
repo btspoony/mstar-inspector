@@ -352,7 +352,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     ],
   },
   reconcile_settlement_replayed: { lane: ["incomplete", "unpublished"] },
-  log_budget_exhausted: { cut: ["events", "chunks", "backfill"] },
+  log_budget_exhausted: { cut: ["events", "chunks", "backfill", "handoff"] },
   reconcile_publication_finished: {
     lane: ["publication", "line"],
     outcome: [

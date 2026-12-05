@@ -460,7 +460,7 @@ describe("review route — workflow step results stay bound and survive throws",
 
   test("a large prepare result drops diagnostic batches explicitly and warns", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
-    const hunk = `+${"z".repeat(100)}\n`.repeat(9_000);
+    const hunk = `+${"z".repeat(100)}\n`.repeat(8840);
     h.sandbox.diffStdout = `diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,9000 @@\n${hunk}`;
     const db = await createSeededTestD1();
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
@@ -499,14 +499,78 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(log!.dropped_events).toBe(prepare.diagnostics.dropped_events);
     expect(log!.dropped_bytes).toBe(prepare.diagnostics.dropped_bytes);
     expect(h.logLines.some((line) => line.msg.includes("diagnostic batches dropped"))).toBe(true);
-    expect(started).toHaveLength(1);
+    const attemptId = started[0]!.attemptId;
+    const marker = db.raw
+      .prepare(
+        `SELECT data_json FROM review_attempt_events
+          WHERE attempt_id = ? AND event = 'log_budget_exhausted'
+            AND json_extract(data_json, '$.cut') = 'handoff'`,
+      )
+      .get(attemptId) as { data_json: string } | null;
+    expect(marker).not.toBeNull();
+    expect(JSON.parse(marker!.data_json)).toMatchObject({
+      cut: "handoff",
+      limit: 262_144,
+      events: prepare.diagnostics.dropped_events,
+      dropped_batches: prepare.diagnostics.dropped_batches,
+      dropped_bytes: prepare.diagnostics.dropped_bytes,
+    });
   });
 
-  test("a thrown prepare failure hands its diagnostics over with the failure record", async () => {
+  test("the actual serialized step result is bounded and a near-limit outcome is unchanged", async () => {
+    const { boundPhaseStepResult } = await import("../../src/workflow/review");
+    const event = {
+      source: "sandbox" as const,
+      event: "sandbox_command_finished" as const,
+      attempt_id: "attempt-bound",
+      data: { method: "provision", paid: false, result: "provisioned", evidence_status: "none" },
+    };
+    // The outcome alone is valid and under 1 MiB; the wrapper would push it over.
+    const nearLimit = { kind: "settled", outcome: { kind: "ok" }, filler: "z".repeat(1_046_000) };
+    const wrapped = boundPhaseStepResult<typeof nearLimit>(
+      [[event]],
+      (diagnostics) => ({ status: "ok", outcome: nearLimit, diagnostics, recorded: null }),
+      nearLimit,
+    );
+    expect(wrapped.fallback).toBe(true);
+    expect(wrapped.result).toBe(nearLimit);
+    expect(new TextEncoder().encode(JSON.stringify(wrapped.result)).byteLength).toBeLessThanOrEqual(1_048_576);
+    expect(wrapped.outOfBand).toHaveLength(1);
+
+    // An ordinary outcome keeps the recorded wrapper, measured exactly.
+    const small = { kind: "settled", outcome: { kind: "ok" } };
+    const fitted = boundPhaseStepResult<typeof small>(
+      [[event], [event]],
+      (diagnostics) => ({ status: "ok", outcome: small, diagnostics, recorded: null }),
+      small,
+    );
+    expect(fitted.fallback).toBe(false);
+    expect(new TextEncoder().encode(JSON.stringify(fitted.result)).byteLength).toBeLessThanOrEqual(1_048_576);
+    expect((fitted.result as { diagnostics: { diagnostics: unknown[] } }).diagnostics.diagnostics).toHaveLength(2);
+  });
+
+  test("a transient prepare failure rethrows the original error and persists diagnostics out of band", async () => {
     h.sandbox.cloneExitCode = 1;
     const db = await createSeededTestD1();
-    const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
+    const thrown: unknown[] = [];
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const noRetryStep = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        try {
+          return await doStep(name, configOrCallback, maybeCallback);
+        } catch (err) {
+          if (name === "prepare") thrown.push(err);
+          throw err;
+        }
+      },
+    } as WorkflowStep;
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
       h.testLog,
@@ -514,31 +578,69 @@ describe("review route — workflow step results stay bound and survive throws",
         ...h.overrides,
         startAttempt: async (deps, ref) => {
           started.push(ref);
-          await runReviewAttemptWorkflow(deps, ref, recordingStep(steps), async () => {});
+          await runReviewAttemptWorkflow(deps, ref, noRetryStep, async () => {});
         },
       },
     );
 
-    // The thrown prepare failure keeps its existing classification: the same
-    // transient rethrow reaches the queue after settlement.
+    // The step FAILS, so the platform retry policy still applies to this error.
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/clone failed/);
 
-    const prepare = steps.find((step) => step.name === "prepare")!.result as {
-      status: string;
-      recorded: { failure: { message: string } | null; error: { message: string } } | null;
-      diagnostics: { diagnostics: unknown[][] };
-    };
-    expect(prepare.status).toBe("thrown");
-    // A plain thrown error keeps the null-failure classification path: the
-    // message survives in the record and the queue sees the same rethrow.
-    expect(prepare.recorded?.error.message).toContain("clone failed");
-    expect(prepare.diagnostics.diagnostics.length).toBeGreaterThan(0);
-    const names = steps.map((step) => step.name);
-    expect(names).not.toContain("review");
-    expect(names.indexOf("attempt-log")).toBeGreaterThan(-1);
-    const [log] = stepResults(steps) as Array<{ persisted: number }>;
-    expect(log!.persisted).toBeGreaterThan(0);
+    expect(thrown).toHaveLength(1);
+    expect(String(thrown[0])).toContain("clone failed");
+    // The drained diagnostics were persisted best-effort before the rethrow.
     const attemptId = started[0]!.attemptId;
+    const rows = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
+      .get(attemptId) as { n: number };
+    expect(rows.n).toBeGreaterThan(0);
+  });
+
+  test("a transient prepare failure is retried and the next attempt succeeds", async () => {
+    h.sandbox.cloneExitCode = 1;
+    const db = await createSeededTestD1();
+    const started: AttemptRef[] = [];
+    const thrown: unknown[] = [];
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const retryingStep = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        try {
+          return await doStep(name, configOrCallback, maybeCallback);
+        } catch (err) {
+          if (name !== "prepare") throw err;
+          thrown.push(err);
+          h.sandbox.cloneExitCode = 0;
+          return doStep(name, configOrCallback, maybeCallback);
+        }
+      },
+    } as WorkflowStep;
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        startAttempt: async (deps, ref) => {
+          started.push(ref);
+          await runReviewAttemptWorkflow(deps, ref, retryingStep, async () => {});
+        },
+      },
+    );
+
+    await consumer(h.makeBatch(makePayload()));
+
+    expect(thrown).toHaveLength(1);
+    expect(String(thrown[0])).toContain("clone failed");
+    const attemptId = started[0]!.attemptId;
+    const launch = db.raw
+      .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
+      .get(attemptId) as { state: string };
+    expect(launch.state).toBe("persisted");
     const rows = db.raw
       .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
       .get(attemptId) as { n: number };

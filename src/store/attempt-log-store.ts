@@ -42,8 +42,8 @@ const FAULT_STORE = "attempt_log";
 const CUT_EVENTS = "events";
 const CUT_CHUNKS = "chunks";
 const CUT_BACKFILL = "backfill";
-/** One slot per cut kind (events, chunks, backfill); ordinary rows get the rest. */
-const ORDINARY_EVENT_CAP = ATTEMPT_MAX_EVENTS - 3;
+/** One slot per cut kind (events, chunks, backfill, handoff); ordinary rows get the rest. */
+const ORDINARY_EVENT_CAP = ATTEMPT_MAX_EVENTS - 4;
 
 type EventRow = {
   id: number;

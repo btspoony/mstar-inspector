@@ -17,8 +17,8 @@ import type { D1Like } from "../../src/store/types";
 
 const NOW = Date.UTC(2026, 11, 5, 12, 0, 0);
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** Three marker slots (events, chunks, backfill) are reserved inside the 512-row cap. */
-const ORDINARY_CAP = ATTEMPT_MAX_EVENTS - 3;
+/** Four marker slots (events, chunks, backfill, handoff) are reserved inside the 512-row cap. */
+const ORDINARY_CAP = ATTEMPT_MAX_EVENTS - 4;
 const ATTEMPT = "attempt-a";
 const OTHER = "attempt-b";
 const DELIVERY = "delivery-a";
@@ -241,7 +241,7 @@ describe("appendAttemptEvents budgets", () => {
     expect(chunkMarker[0]?.ts_ms).toBe(NOW + 1_000);
     expect(eventMarker[0]?.ts_ms).toBe(NOW + 1_002);
     expect(rowsOf(db, "SELECT id FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT)).toHaveLength(
-      ATTEMPT_MAX_EVENTS - 1,
+      ATTEMPT_MAX_EVENTS - 2,
     );
   });
 
