@@ -29,7 +29,10 @@ import {
 import { ConsolePath, Screen } from "./screen";
 
 async function readSupportPage(): Promise<{ grants: GrantRow[]; workspaces: WorkspaceRow[] }> {
-  const [grants, page] = await Promise.all([readGrants(), readWorkspaces()]);
+  const [grants, page] = await Promise.all([
+    readGrants(),
+    readWorkspaces({ page: 1, q: "", limit: 200 }),
+  ]);
   return { grants, workspaces: page.workspaces };
 }
 

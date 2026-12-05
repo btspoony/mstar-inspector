@@ -112,7 +112,8 @@ import { redactSecrets } from "../pipeline/redact";
 import { requestMaintenanceReplay, type MaintenanceReplayOutcome } from "./maintenance-replay";
 import { createSupportGrant, revokeSupportGrant } from "./support-grants";
 import { listUsers } from "./users";
-import { readReviewUsage, reviewUsageMonth } from "../dashboard/review-usage-store";
+import { adminPaginationOf, parseAdminListQuery } from "./list-page";
+import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
 import { WORKSPACE_SLUG_PATTERN, listWorkspaces, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
 import {
   createQuotaVersion,
@@ -810,9 +811,11 @@ async function readBots(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const rows = await listBotScopes(db);
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const page = await listBotScopes(db, parsed.query);
   return c.json({
-    bots: rows.map((row) => ({
+    bots: page.rows.map((row) => ({
       botId: row.id,
       name: row.name,
       githubAppId: row.github_app_id,
@@ -827,6 +830,7 @@ async function readBots(c: AdminContext): Promise<Response> {
       liveTargetCount: row.live_target_count,
       deletedAt: row.deleted_at,
     })),
+    pagination: adminPaginationOf(parsed.query, page.total),
   });
 }
 
@@ -835,11 +839,17 @@ async function readWorkspaces(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const [workspaces, officialWorkspaceId] = await Promise.all([
-    listWorkspaces(db, new Date().toISOString()),
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const [page, officialWorkspaceId] = await Promise.all([
+    listWorkspaces(db, new Date().toISOString(), parsed.query),
     readOfficialWorkspaceId(db),
   ]);
-  return c.json({ workspaces, officialWorkspaceId });
+  return c.json({
+    workspaces: page.rows,
+    officialWorkspaceId,
+    pagination: adminPaginationOf(parsed.query, page.total),
+  });
 }
 
 async function readUsage(c: AdminContext): Promise<Response> {
@@ -847,8 +857,15 @@ async function readUsage(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
   const window = reviewUsageMonth(new Date());
-  return c.json({ month: window.month, workspaces: await readReviewUsage(db, window, null) });
+  const page = await readReviewUsagePage(db, window, parsed.query);
+  return c.json({
+    month: window.month,
+    workspaces: page.rows,
+    pagination: adminPaginationOf(parsed.query, page.total),
+  });
 }
 
 async function readUsers(c: AdminContext): Promise<Response> {
@@ -856,9 +873,12 @@ async function readUsers(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const users = await listUsers(db, new Date().toISOString());
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const page = await listUsers(db, new Date().toISOString(), parsed.query);
   return c.json({
-    users: users.map((user) => ({ ...user, isOperator: isPlatformOperator(c.env, user.login) })),
+    users: page.rows.map((user) => ({ ...user, isOperator: isPlatformOperator(c.env, user.login) })),
+    pagination: adminPaginationOf(parsed.query, page.total),
   });
 }
 

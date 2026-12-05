@@ -805,9 +805,38 @@ export async function setMaintenance(
 export type WorkspacesPayload = {
   workspaces: WorkspaceRow[];
   officialWorkspaceId: string | null;
+  pagination: AdminPagination;
 };
-export async function readWorkspaces(): Promise<WorkspacesPayload> {
-  const body = map(await fetchJson(`${BASE}/workspaces`), "workspaces response");
+
+/** One Admin large table's query, matching the server's D16 paging contract. */
+export type AdminListRequest = { page: number; q: string; limit?: number };
+
+/** The server's `pagination` envelope. */
+export type AdminPagination = {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+};
+
+function listQuery({ page, q, limit }: AdminListRequest): string {
+  let query = `page=${page}`;
+  if (limit !== undefined) query += `&limit=${limit}`;
+  return q === "" ? query : `${query}&q=${encodeURIComponent(q)}`;
+}
+
+function paginationOf(body: Json): AdminPagination {
+  const paging = map(body.pagination, "pagination");
+  return {
+    page: num(paging, "page"),
+    limit: num(paging, "limit"),
+    total: num(paging, "total"),
+    totalPages: num(paging, "totalPages"),
+  };
+}
+
+export async function readWorkspaces(request: AdminListRequest): Promise<WorkspacesPayload> {
+  const body = map(await fetchJson(`${BASE}/workspaces?${listQuery(request)}`), "workspaces response");
   return {
     workspaces: list(body.workspaces, "workspaces").map((row) => ({
       id: text(row, "id"),
@@ -823,6 +852,7 @@ export async function readWorkspaces(): Promise<WorkspacesPayload> {
     })),
     officialWorkspaceId:
       body.officialWorkspaceId === undefined ? null : maybeText(body, "officialWorkspaceId"),
+    pagination: paginationOf(body),
   };
 }
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
@@ -840,9 +870,11 @@ export type BotRow = {
   installationCount: number;
   liveTargetCount: number;
 };
-export async function readBots(): Promise<BotRow[]> {
-  const body = map(await fetchJson(`${BASE}/bots`), "bots response");
-  return list(body.bots, "bots").map((row) => {
+export async function readBots(
+  request: AdminListRequest,
+): Promise<{ bots: BotRow[]; pagination: AdminPagination }> {
+  const body = map(await fetchJson(`${BASE}/bots?${listQuery(request)}`), "bots response");
+  const bots = list(body.bots, "bots").map((row): BotRow => {
     const scope = text(row, "scope");
     if (scope !== "owned" && scope !== "shared") {
       throw new Error("admin API: bot scope is not owned|shared");
@@ -860,6 +892,7 @@ export async function readBots(): Promise<BotRow[]> {
       liveTargetCount: num(row, "liveTargetCount"),
     };
   });
+  return { bots, pagination: paginationOf(body) };
 }
 /**
  * Move one bot between `owned` and `shared`. Only an unshare carries the
@@ -883,32 +916,40 @@ export type UsageRow = {
   ownReviews: number;
 };
 /**
- * The month the route answered for plus every live workspace's two counts, in
- * the server's decided order. One request, no paging: the screen filters what
- * it was given.
+ * The month the route answered for plus one page of live workspaces' two
+ * counts, in the server's decided order.
  */
-export async function readUsage(): Promise<{ month: string; rows: UsageRow[] }> {
-  const body = map(await fetchJson(`${BASE}/usage`), "usage response");
+export async function readUsage(
+  request: AdminListRequest,
+): Promise<{ month: string; workspaces: UsageRow[]; pagination: AdminPagination }> {
+  const body = map(await fetchJson(`${BASE}/usage?${listQuery(request)}`), "usage response");
   return {
     month: text(body, "month"),
-    rows: list(body.workspaces, "usage").map((row) => ({
+    workspaces: list(body.workspaces, "usage").map((row) => ({
       workspaceId: text(row, "workspaceId"),
       workspaceName: text(row, "workspaceName"),
       workspaceSlug: text(row, "workspaceSlug"),
       sharedReviews: num(row, "sharedReviews"),
       ownReviews: num(row, "ownReviews"),
     })),
+    pagination: paginationOf(body),
   };
 }
-export async function readUsers(): Promise<UserRow[]> {
-  const body = map(await fetchJson(`${BASE}/users`), "users response");
-  return list(body.users, "users").map((row) => ({
-    login: text(row, "login"),
-    createdAt: text(row, "createdAt"),
-    workspaceCount: num(row, "workspaceCount"),
-    activeGrantCount: num(row, "activeGrantCount"),
-    isOperator: bool(row, "isOperator"),
-  }));
+
+export async function readUsers(
+  request: AdminListRequest,
+): Promise<{ users: UserRow[]; pagination: AdminPagination }> {
+  const body = map(await fetchJson(`${BASE}/users?${listQuery(request)}`), "users response");
+  return {
+    users: list(body.users, "users").map((row) => ({
+      login: text(row, "login"),
+      createdAt: text(row, "createdAt"),
+      workspaceCount: num(row, "workspaceCount"),
+      activeGrantCount: num(row, "activeGrantCount"),
+      isOperator: bool(row, "isOperator"),
+    })),
+    pagination: paginationOf(body),
+  };
 }
 export async function readGrants(): Promise<GrantRow[]> {
   const body = map(await fetchJson(`${BASE}/support-grants`), "support grants response");

@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useMemo, useState, type SubmitEvent } from "react";
+import { memo, useCallback, useDeferredValue, useState, type SubmitEvent } from "react";
 import {
   Button,
   CardContent,
@@ -33,6 +33,7 @@ import {
   type WorkspaceRow,
 } from "./api";
 import { ConsolePath, Screen } from "./screen";
+import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
@@ -187,7 +188,6 @@ function OfficialWorkspaceCard({
 export const WorkspacesTable = memo(function WorkspacesTable({
   locale,
   rows,
-  total,
   query,
   busy,
   onPlanChange,
@@ -195,7 +195,6 @@ export const WorkspacesTable = memo(function WorkspacesTable({
 }: {
   locale: Locale;
   rows: readonly WorkspaceRow[];
-  total: number;
   query: string;
   busy: boolean;
   onPlanChange: (row: WorkspaceRow, planId: string) => void;
@@ -273,7 +272,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
       rows={rows}
       rowKey={(row) => row.id}
       empty={
-        query !== "" && total > 0 ? (
+        query !== "" ? (
           <EmptyState
             title={t(locale, "admin.search.emptyTitle")}
             description={t(locale, "admin.search.emptyDescription")}
@@ -290,13 +289,16 @@ export const WorkspacesTable = memo(function WorkspacesTable({
 });
 
 export function WorkspacesPage({ locale }: { locale: Locale }) {
-  const { state, reload, update } = useLoaded(readWorkspaces);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
   // Radix-backed plan selectors make every row expensive; the input stays
-  // immediate while filtering follows the settled keystroke.
+  // immediate while the server query follows the settled keystroke.
   const deferredSearch = useDeferredValue(search);
+  const query = deferredSearch.trim();
+  const read = useCallback(() => readWorkspaces({ page, q: query }), [page, query]);
+  const { state, reload, update } = useLoaded(read);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [slugTarget, setSlugTarget] = useState<WorkspaceRow | null>(null);
   const [slugDraft, setSlugDraft] = useState("");
   const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
@@ -339,18 +341,6 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setSlugDraft(row.slug);
     setSlugRefusal(null);
   }, []);
-
-  const workspaces = state.status === "ready" ? state.data.workspaces : null;
-  const query = deferredSearch.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (workspaces === null) return [];
-    if (query === "") return workspaces;
-    return workspaces.filter((row) =>
-      [row.name, row.id, row.slug, row.ownerLogin ?? ""].some((field) =>
-        field.toLowerCase().includes(query),
-      ),
-    );
-  }, [workspaces, query]);
 
   async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -400,21 +390,29 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
             <TableSearch
               locale={locale}
               value={search}
-              onChange={setSearch}
-              shown={filtered.length}
-              total={loaded.workspaces.length}
+              onChange={(value) => {
+                setSearch(value);
+                setPage(1);
+              }}
+              shown={loaded.workspaces.length}
+              total={loaded.pagination.total}
               placeholderKey="admin.search.placeholder"
-              pending={deferredSearch !== search}
+              pending={deferredSearch !== search || loaded.pagination.page !== page}
             />
             {refusal ? <PageNotice kind="error" message={refusal} /> : null}
             <WorkspacesTable
               locale={locale}
-              rows={filtered}
-              total={loaded.workspaces.length}
+              rows={loaded.workspaces}
               query={query}
               busy={busy !== null}
               onPlanChange={changePlan}
               onEditSlug={editSlug}
+            />
+            <Pagination
+              locale={locale}
+              pagination={loaded.pagination}
+              pending={loaded.pagination.page !== page}
+              onPage={setPage}
             />
           </div>
         )}

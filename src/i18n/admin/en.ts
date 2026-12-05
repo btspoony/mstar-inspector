@@ -446,6 +446,12 @@ export const enAdmin = {
       emptyTitle: "No matches",
       emptyDescription: "No row matches the current search.",
     },
+    pagination: {
+      label: "Pagination",
+      previous: "Previous",
+      next: "Next",
+      page: "Page {page} / {totalPages}",
+    },
     supportGrants: {
       description:
         "Time-boxed cross-workspace access. Creating and revoking a grant each append one audit row.",

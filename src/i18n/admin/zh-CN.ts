@@ -429,6 +429,12 @@ export const zhCNAdmin: AdminDictionary = {
       emptyTitle: "无匹配结果",
       emptyDescription: "没有符合当前搜索的行。",
     },
+    pagination: {
+      label: "分页",
+      previous: "上一页",
+      next: "下一页",
+      page: "第 {page} / {totalPages} 页",
+    },
     supportGrants: {
       description: "限时的跨工作区访问。创建和撤销授权各追加一条审计记录。",
       loadFailed: "无法加载支持授权。",

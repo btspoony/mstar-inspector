@@ -4075,7 +4075,7 @@ export function targetStateOf(result: { results: unknown[] } | undefined): Targe
   return row.live === 1 ? "live" : "archived";
 }
 
-const BOT_SCOPE_LIST_SQL = `
+const BOT_SCOPE_LIST_SELECT = `
   SELECT b.id, b.name, b.github_app_id, w.workspace_id, b.scope, b.shared_at, b.deleted_at,
          rb.scope AS bot_scope, rb.shared_at AS bot_shared_at,
          ws.name AS workspace_name,
@@ -4090,9 +4090,23 @@ const BOT_SCOPE_LIST_SQL = `
     FROM github_apps b
     LEFT JOIN review_bots rb ON rb.id = b.id
     LEFT JOIN app_workspaces w ON w.app_id = b.id
+    LEFT JOIN workspaces ws ON ws.id = w.workspace_id`;
+
+/** `instr` on the lowercased bot name, never `LIKE` (D1 pattern-complexity 500). */
+const botSearchSql = (ref: string) => `(${ref} = '' OR instr(lower(b.name), lower(${ref})) > 0)`;
+
+const BOT_SCOPE_LIST_SQL = `${BOT_SCOPE_LIST_SELECT}
+   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}
+   ORDER BY b.name, b.id
+   LIMIT ?2 OFFSET ?3`;
+
+const BOT_SCOPE_COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM github_apps b
+    LEFT JOIN review_bots rb ON rb.id = b.id
+    LEFT JOIN app_workspaces w ON w.app_id = b.id
     LEFT JOIN workspaces ws ON ws.id = w.workspace_id
-   WHERE b.deleted_at IS NULL
-   ORDER BY b.name, b.id`;
+   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}`;
 
 const officialWorkspaceGuardSql = (botIdRef: string) => `EXISTS (
            SELECT 1 FROM app_workspaces w
@@ -4472,9 +4486,21 @@ export async function readBotOwnerWorkspace(
   return (await readBotWriteTarget(db, botId))?.workspaceId ?? null;
 }
 
-export async function listBotScopes(db: AppsStoreD1): Promise<BotScopeRow[]> {
-  const res = await db.prepare(BOT_SCOPE_LIST_SQL).all<BotScopeRow>();
-  return res.results;
+/** One Admin page of live bots, plus the matching total the pager counts against. */
+export async function listBotScopes(
+  db: AppsStoreD1,
+  query: { page: number; limit: number; q: string },
+): Promise<{ rows: BotScopeRow[]; total: number }> {
+  const [countResult, pageResult] = await db.batch([
+    db.prepare(BOT_SCOPE_COUNT_SQL).bind(query.q),
+    db
+      .prepare(BOT_SCOPE_LIST_SQL)
+      .bind(query.q, query.limit, (query.page - 1) * query.limit),
+  ]);
+  return {
+    rows: (pageResult?.results ?? []) as BotScopeRow[],
+    total: Number((countResult?.results[0] as { n?: number } | undefined)?.n ?? 0),
+  };
 }
 
 /**

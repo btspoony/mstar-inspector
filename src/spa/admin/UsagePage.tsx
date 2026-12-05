@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useDeferredValue, useState } from "react";
 import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -6,11 +6,16 @@ import { PageHeader } from "../components/PageHeader";
 import { EmptyState } from "../components/state/EmptyState";
 import { readUsage, useLoaded, type UsageRow } from "./api";
 import { ConsolePath, Screen } from "./screen";
+import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 export function UsagePage({ locale }: { locale: Locale }) {
-  const { state, reload } = useLoaded(readUsage);
+  const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
+  const query = deferredSearch.trim();
+  const read = useCallback(() => readUsage({ page, q: query }), [page, query]);
+  const { state, reload } = useLoaded(read);
 
   const columns: DataTableColumn<UsageRow>[] = [
     {
@@ -42,44 +47,46 @@ export function UsagePage({ locale }: { locale: Locale }) {
         actions={<ConsolePath page="usage" />}
       />
       <Screen state={state} failed={t(locale, "admin.usage.loadFailed")} onRetry={reload} locale={locale}>
-        {(data) => {
-          const query = search.trim().toLowerCase();
-          const filtered = query
-            ? data.rows.filter((row) =>
-                [row.workspaceName, row.workspaceSlug].some((field) => field.toLowerCase().includes(query)),
-              )
-            : data.rows;
-          return (
-            <div className="flex flex-col gap-4">
-              <TableSearch
-                locale={locale}
-                value={search}
-                onChange={setSearch}
-                shown={filtered.length}
-                total={data.rows.length}
-                placeholderKey="admin.search.placeholder"
-              />
-              <DataTable
-                columns={columns}
-                rows={filtered}
-                rowKey={(row) => row.workspaceId}
-                empty={
-                  query && data.rows.length > 0 ? (
-                    <EmptyState
-                      title={t(locale, "admin.search.emptyTitle")}
-                      description={t(locale, "admin.search.emptyDescription")}
-                    />
-                  ) : (
-                    <EmptyState
-                      title={t(locale, "admin.workspaces.emptyTitle")}
-                      description={t(locale, "admin.workspaces.emptyDescription")}
-                    />
-                  )
-                }
-              />
-            </div>
-          );
-        }}
+        {(data) => (
+          <div className="flex flex-col gap-4">
+            <TableSearch
+              locale={locale}
+              value={search}
+              onChange={(value) => {
+                setSearch(value);
+                setPage(1);
+              }}
+              shown={data.workspaces.length}
+              total={data.pagination.total}
+              placeholderKey="admin.search.placeholder"
+              pending={deferredSearch !== search || data.pagination.page !== page}
+            />
+            <DataTable
+              columns={columns}
+              rows={data.workspaces}
+              rowKey={(row) => row.workspaceId}
+              empty={
+                query !== "" ? (
+                  <EmptyState
+                    title={t(locale, "admin.search.emptyTitle")}
+                    description={t(locale, "admin.search.emptyDescription")}
+                  />
+                ) : (
+                  <EmptyState
+                    title={t(locale, "admin.workspaces.emptyTitle")}
+                    description={t(locale, "admin.workspaces.emptyDescription")}
+                  />
+                )
+              }
+            />
+            <Pagination
+              locale={locale}
+              pagination={data.pagination}
+              pending={data.pagination.page !== page}
+              onPage={setPage}
+            />
+          </div>
+        )}
       </Screen>
     </section>
   );

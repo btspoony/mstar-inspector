@@ -112,6 +112,7 @@ describe("GET /_internal_admin/api/usage", () => {
         { workspaceId: "ws-beta", workspaceName: "Beta", workspaceSlug: "ws-beta", sharedReviews: 0, ownReviews: 0 },
         { workspaceId: "default", workspaceName: "Default", workspaceSlug: "default", sharedReviews: 0, ownReviews: 0 },
       ],
+      pagination: { page: 1, limit: 50, total: 4, totalPages: 1 },
     });
   });
 
@@ -119,5 +120,80 @@ describe("GET /_internal_admin/api/usage", () => {
     const db = fixture();
     expect((await usageApi(db, "regular-member")).status).toBe(404);
     expect((await usageApi(db, null)).status).toBe(404);
+  });
+});
+
+
+type UsageBody = {
+  month: string;
+  workspaces: Array<{ workspaceId: string; sharedReviews: number; ownReviews: number }>;
+  pagination: { page: number; limit: number; total: number; totalPages: number };
+};
+
+async function usagePage(db: TestD1, query = ""): Promise<Response> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}`,
+  };
+  return worker.fetch(
+    new Request(`https://worker.local/_internal_admin/api/usage${query}`, { headers }),
+    envFor(db),
+  );
+}
+
+async function usageBody(db: TestD1, query = ""): Promise<UsageBody> {
+  const res = await usagePage(db, query);
+  expect(res.status).toBe(200);
+  return (await res.json()) as UsageBody;
+}
+
+function capturingDb(db: TestD1): { db: TestD1; sqls: string[] } {
+  const sqls: string[] = [];
+  return {
+    db: {
+      ...db,
+      prepare(query: string) {
+        sqls.push(query);
+        return db.prepare(query);
+      },
+    },
+    sqls,
+  };
+}
+
+describe("GET /_internal_admin/api/usage paging", () => {
+  test("a page slices the ordered rows and keeps the matching total", async () => {
+    const db = fixture();
+    const body = await usageBody(db, "?page=2&limit=2");
+    expect(body.month).toBe(reviewUsageMonth(new Date()).month);
+    expect(body.workspaces.map((row) => row.workspaceId)).toEqual(["ws-beta", "default"]);
+    expect(body.pagination).toEqual({ page: 2, limit: 2, total: 4, totalPages: 2 });
+  });
+
+  test("q filters on the workspace name or slug with instr, never LIKE", async () => {
+    const db = fixture();
+    const captured = capturingDb(db);
+    const body = await usageBody(captured.db, "?q=GAM");
+    expect(body.workspaces.map((row) => row.workspaceId)).toEqual(["ws-gamma"]);
+    expect(body.pagination.total).toBe(1);
+    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
+    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+
+    const bySlug = await usageBody(db, "?q=ws-beta");
+    expect(bySlug.workspaces.map((row) => row.workspaceId)).toEqual(["ws-beta"]);
+  });
+
+  test("q never matches a retired workspace", async () => {
+    const db = fixture();
+    const body = await usageBody(db, "?q=retired");
+    expect(body.workspaces).toEqual([]);
+    expect(body.pagination.total).toBe(0);
+  });
+
+  test("invalid page, limit and an oversized q are 400", async () => {
+    const db = fixture();
+    expect((await usagePage(db, "?page=0")).status).toBe(400);
+    expect((await usagePage(db, "?limit=x")).status).toBe(400);
+    expect((await usagePage(db, `?q=${"x".repeat(201)}`)).status).toBe(400);
   });
 });

@@ -21,6 +21,25 @@ type Respond = (request: Sent) => Response | Promise<Response>;
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+const LIST_KEYS = ["workspaces", "users", "bots"] as const;
+
+/**
+ * Fill in the paging envelope a list fixture did not spell out, so tests that
+ * care only about rows stay focused; a fixture that sets `pagination` keeps it.
+ */
+async function withListPagination(response: Response): Promise<Response> {
+  if (response.status !== 200) return response;
+  const body = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as Record<string, unknown> | null;
+  if (body === null || "pagination" in body) return response;
+  const key = LIST_KEYS.find((name) => Array.isArray(body[name]));
+  if (key === undefined) return response;
+  const total = (body[key] as unknown[]).length;
+  return json({ ...body, pagination: { page: 1, limit: 50, total, totalPages: 1 } });
+}
+
 type Surface = {
   win: Window;
   container: DomElement;
@@ -43,7 +62,7 @@ async function mount(element: ReactElement, respond: Respond): Promise<Surface> 
       body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
     };
     sent.push(request);
-    return respond(request);
+    return withListPagination(await respond(request));
   }) as typeof fetch;
 
   const container = win.document.createElement("div");
@@ -91,6 +110,7 @@ async function mount(element: ReactElement, respond: Respond): Promise<Surface> 
         setValue?.call(input, value);
         input?.dispatchEvent(new win.Event("input", { bubbles: true }));
       });
+      await act(async () => {});
     },
     async close() {
       await act(async () => root.unmount());
@@ -152,6 +172,19 @@ type Gate = { promise: Promise<Response>; resolve: (value: Response) => void };
 
 function rowContaining(surface: Surface, needle: string): DomElement | null {
   return [...surface.container.querySelectorAll("tr")].find((row) => row.textContent?.includes(needle)) ?? null;
+}
+
+/** The rows a server-side `q` would answer with, so fixtures mirror the API. */
+function serverFiltered<T>(
+  rows: readonly T[],
+  request: Sent,
+  fields: (row: T) => Array<string | null>,
+): T[] {
+  const q = (new URL(request.url, "http://localhost").searchParams.get("q") ?? "").trim().toLowerCase();
+  if (q === "") return [...rows];
+  return rows.filter((row) =>
+    fields(row).some((field) => (field ?? "").toLowerCase().includes(q)),
+  );
 }
 
 const FLAGS = [
@@ -1669,23 +1702,37 @@ describe("Workspaces screen", () => {
     await surface.close();
   });
 
-  test("search filters the loaded rows and shows the N / M counter", async () => {
-    const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const respond = (request: Sent) =>
+      json({
+        workspaces: serverFiltered(WORKSPACES, request, (row) => [
+          row.name,
+          row.id,
+          row.slug,
+          row.ownerLogin,
+        ]),
+      });
+    const surface = await workspacesScreen(respond);
     expect(surface.text()).toContain("2 / 2");
     await surface.type('input[type="search"]', "guild");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Guild");
     expect(surface.container.querySelector("tbody")?.textContent).not.toContain("Acme");
-    expect(surface.text()).toContain("1 / 2");
+    expect(surface.text()).toContain("1 / 1");
+    expect(surface.sent.at(-1)?.url).toContain("q=guild");
     await surface.type('input[type="search"]', "octocat");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Acme");
-    expect(surface.text()).toContain("1 / 2");
+    expect(surface.text()).toContain("1 / 1");
     await surface.close();
   });
 
   test("a non-matching search shows the shared empty state, not the page one", async () => {
-    const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
+    const surface = await workspacesScreen((request) =>
+      json({
+        workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+      }),
+    );
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).not.toContain("No workspaces");
@@ -1698,23 +1745,61 @@ describe("Workspaces screen", () => {
     await surface.close();
   });
 
-  test("an empty list plus a typed query keeps the page empty state", async () => {
+  test("a typed query over an empty table reads as no matches", async () => {
     const surface = await workspacesScreen(() => json({ workspaces: [] }));
     await surface.type('input[type="search"]', "zzz");
     const empty = surface.container.querySelector('[data-slot="empty-state"]');
-    expect(empty?.textContent).toContain("No workspaces");
-    expect(empty?.textContent).not.toContain("No matches");
+    expect(empty?.textContent).toContain("No matches");
+    expect(empty?.textContent).not.toContain("No workspaces");
     await surface.close();
   });
 
   test("a zh_CN render shows Chinese copy for the page and the search control", async () => {
-    const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }), "zh_CN");
+    const surface = await workspacesScreen(
+      (request) =>
+        json({
+          workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
+        }),
+      "zh_CN",
+    );
     expect(surface.text()).toContain("所有在线工作区。");
     const input = surface.container.querySelector('input[type="search"]');
     expect(input?.getAttribute("placeholder")).toBe("搜索");
     expect(surface.text()).toContain("2 / 2");
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("无匹配结果");
+    await surface.close();
+  });
+
+  test("the pager asks the server for the next page and keeps the document", async () => {
+    const surface = await workspacesScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      return json({
+        workspaces: page === 2 ? [WORKSPACES[1]!] : [WORKSPACES[0]!],
+        officialWorkspaceId: null,
+        pagination: { page, limit: 1, total: 2, totalPages: 2 },
+      });
+    });
+    const navButton = (label: string) =>
+      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ??
+      null;
+    const disabled = (label: string): boolean | undefined =>
+      (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
+
+    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.text()).toContain("1 / 2");
+    expect(rowContaining(surface, "Acme")).not.toBeNull();
+    expect(disabled("Previous")).toBe(true);
+
+    await surface.click(navButton("Next"));
+    expect(surface.sent.filter((request) => request.method === "GET").at(-1)?.url).toContain(
+      "page=2",
+    );
+    expect(rowContaining(surface, "Guild")).not.toBeNull();
+    expect(rowContaining(surface, "Acme")).toBeNull();
+    expect(surface.text()).toContain("Page 2 / 2");
+    expect(disabled("Previous")).toBe(false);
+    expect(disabled("Next")).toBe(true);
     await surface.close();
   });
 
@@ -1880,7 +1965,6 @@ describe("Workspaces screen", () => {
         createElement(WorkspacesTable, {
           locale: "en" as const,
           rows: nextRows,
-          total: nextRows.length,
           query: "",
           busy: false,
           onPlanChange: noop,
@@ -1914,7 +1998,7 @@ describe("Workspaces screen — official workspace card", () => {
     locale: "en" | "zh_CN" = "en",
   ): Promise<Surface> {
     return mount(createElement(WorkspacesPage, { locale }), (request) =>
-      request.method === "GET" && request.url.endsWith("/api/workspaces")
+      request.method === "GET" && new URL(request.url, "http://localhost").pathname.endsWith("/api/workspaces")
         ? json({ workspaces: WORKSPACES, officialWorkspaceId })
         : respond(request),
     );
@@ -2156,18 +2240,46 @@ describe("Bots screen", () => {
     await surface.close();
   });
 
-  test("search filters on the bot name with the N / M counter", async () => {
-    const surface = await botsScreen(() => json({ bots: BOTS }));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const surface = await botsScreen((request) =>
+      json({ bots: serverFiltered(BOTS, request, (row) => [row.name]) }),
+    );
     expect(surface.text()).toContain("3 / 3");
     await surface.type('input[type="search"]', "team");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(rowContaining(surface, "team-a-reviewer")).not.toBeNull();
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
+    expect(surface.sent.at(-1)?.url).toContain("q=team");
 
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain(
       "No matches",
     );
+    await surface.close();
+  });
+
+  test("the pager moves a bot table between server pages", async () => {
+    const surface = await botsScreen((request) => {
+      const page = Number(new URL(request.url, "http://localhost").searchParams.get("page") ?? "1");
+      return json({
+        bots: page === 2 ? [BOTS[2]!] : [BOTS[0]!, BOTS[1]!],
+        pagination: { page, limit: 2, total: 3, totalPages: 2 },
+      });
+    });
+    const navButton = (label: string) =>
+      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ??
+      null;
+    const disabled = (label: string): boolean | undefined =>
+      (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
+
+    expect(surface.text()).toContain("Page 1 / 2");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(2);
+    expect(disabled("Next")).toBe(false);
+    await surface.click(navButton("Next"));
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(rowContaining(surface, "acme-bot")).not.toBeNull();
+    expect(surface.text()).toContain("Page 2 / 2");
+    expect(disabled("Next")).toBe(true);
     await surface.close();
   });
 
@@ -2222,12 +2334,15 @@ describe("Users screen", () => {
     await surface.close();
   });
 
-  test("search filters on the GitHub login with the N / M counter", async () => {
-    const surface = await usersScreen(() => json({ users: USERS }));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const surface = await usersScreen((request) =>
+      json({ users: serverFiltered(USERS, request, (row) => [row.login]) }),
+    );
     expect(surface.text()).toContain("3 / 3");
     await surface.type('input[type="search"]', "yuki");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
+    expect(surface.sent.at(-1)?.url).toContain("q=yuki");
     await surface.type('input[type="search"]', "OCTO");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(rowContaining(surface, "octocat")).not.toBeNull();
@@ -2235,29 +2350,34 @@ describe("Users screen", () => {
   });
 
   test("a non-matching search shows the shared empty state", async () => {
-    const surface = await usersScreen(() => json({ users: USERS }));
+    const surface = await usersScreen((request) =>
+      json({ users: serverFiltered(USERS, request, (row) => [row.login]) }),
+    );
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).not.toContain("No users");
     await surface.close();
   });
 
-  test("an empty list plus a typed query keeps the page empty state", async () => {
+  test("a typed query over an empty table reads as no matches", async () => {
     const surface = await usersScreen(() => json({ users: [] }));
     await surface.type('input[type="search"]', "zzz");
     const empty = surface.container.querySelector('[data-slot="empty-state"]');
-    expect(empty?.textContent).toContain("No users");
-    expect(empty?.textContent).not.toContain("No matches");
+    expect(empty?.textContent).toContain("No matches");
+    expect(empty?.textContent).not.toContain("No users");
     await surface.close();
   });
 
   test("a zh_CN render shows Chinese copy for the page and the search control", async () => {
-    const surface = await usersScreen(() => json({ users: USERS }), "zh_CN");
+    const surface = await usersScreen(
+      (request) => json({ users: serverFiltered(USERS, request, (row) => [row.login]) }),
+      "zh_CN",
+    );
     expect(surface.text()).toContain("此平台上的所有账号。");
     const input = surface.container.querySelector('input[type="search"]');
     expect(input?.getAttribute("placeholder")).toBe("搜索");
     await surface.type('input[type="search"]', "yuki");
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
     await surface.close();
   });
 });
@@ -2494,18 +2614,34 @@ describe("Usage screen", () => {
     await surface.close();
   });
 
-  test("search filters the loaded rows with the N / M counter", async () => {
-    const surface = await usageScreen(() => json(USAGE));
+  test("a search asks the server for q and shows the matching counter", async () => {
+    const surface = await usageScreen((request) =>
+      json({
+        month: USAGE.month,
+        workspaces: serverFiltered(USAGE.workspaces, request, (row) => [
+          row.workspaceName,
+          row.workspaceSlug,
+        ]),
+      }),
+    );
     expect(surface.text()).toContain("3 / 3");
     await surface.type('input[type="search"]', "guild");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
-    expect(surface.text()).toContain("1 / 3");
+    expect(surface.text()).toContain("1 / 1");
     expect(rowContaining(surface, "Gamma")).not.toBeNull();
     await surface.close();
   });
 
   test("a non-matching search and an empty deployment borrow the existing empty states", async () => {
-    const surface = await usageScreen(() => json(USAGE));
+    const surface = await usageScreen((request) =>
+      json({
+        month: USAGE.month,
+        workspaces: serverFiltered(USAGE.workspaces, request, (row) => [
+          row.workspaceName,
+          row.workspaceSlug,
+        ]),
+      }),
+    );
     await surface.type('input[type="search"]', "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     await surface.close();
