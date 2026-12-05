@@ -465,6 +465,11 @@ function redact(text: string, secrets: readonly string[]): string {
   return out;
 }
 
+/** Redact a free-text detail exactly as a `data` string is redacted (shapes, then exact secrets). */
+export function redactLogText(text: string, secrets: readonly string[] = []): string {
+  return redact(text, secrets);
+}
+
 function jsonBytes(value: unknown): number {
   return encoder.encode(JSON.stringify(value) ?? "").length;
 }

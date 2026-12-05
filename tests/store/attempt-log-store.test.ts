@@ -47,11 +47,17 @@ function stepEvent(
   };
 }
 
-function chunkEvent(attemptId: string | null, tsMs: number, content = "chunk"): AttemptEventInput {
+function chunkEvent(
+  attemptId: string | null,
+  tsMs: number,
+  content = "chunk",
+  deliveryKey: string | null = null,
+): AttemptEventInput {
   return {
     source: "sandbox",
     event: "sandbox_output",
     attempt_id: attemptId,
+    delivery_key: deliveryKey,
     content,
     ts_ms: tsMs,
   };
@@ -265,6 +271,77 @@ describe("appendAttemptEvents budgets", () => {
     );
   });
 
+  test("counts the key-only backlog for a bound chunk that carries no delivery key", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const keyOnly = Array.from({ length: ATTEMPT_MAX_CHUNKS }, (_, index) =>
+      chunkEvent(null, NOW + index, `chunk-${index}`, DELIVERY),
+    );
+    expect(await appendAttemptEvents(db, keyOnly)).toBe(ATTEMPT_MAX_CHUNKS);
+
+    expect(await appendAttemptEvents(db, [chunkEvent(ATTEMPT, NOW + 100, "bound-chunk")])).toBe(1);
+    const chunks = rowsOf(
+      db,
+      `SELECT event FROM review_attempt_events
+        WHERE (attempt_id = ? OR (attempt_id IS NULL AND delivery_key = ?))
+          AND event = 'sandbox_output'`,
+      ATTEMPT,
+      DELIVERY,
+    );
+    expect(chunks).toHaveLength(ATTEMPT_MAX_CHUNKS);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "chunks", limit: ATTEMPT_MAX_CHUNKS, events: ATTEMPT_MAX_CHUNKS },
+    ]);
+  });
+
+  test("counts the visible key-only set for a bound event without its own delivery key", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const keyOnly = Array.from({ length: ORDINARY_CAP }, (_, index) =>
+      stepEvent(null, NOW + index, { delivery_key: DELIVERY }),
+    );
+    expect(await appendAttemptEvents(db, keyOnly)).toBe(ORDINARY_CAP);
+
+    expect(await appendAttemptEvents(db, [stepEvent(ATTEMPT, NOW + 5_000)])).toBe(1);
+    const read = await readAttemptEvents(db, ATTEMPT);
+    expect(read).toHaveLength(ORDINARY_CAP + 1);
+    expect(read.length).toBeLessThanOrEqual(ATTEMPT_MAX_EVENTS);
+    expect(read.some((event) => event.event === "log_budget_exhausted")).toBe(true);
+  });
+
+  test("an ordinary refusal at the event limit does not claim a chunk cut", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const chunks = Array.from({ length: ATTEMPT_MAX_CHUNKS }, (_, index) =>
+      chunkEvent(ATTEMPT, NOW + index, `chunk-${index}`),
+    );
+    expect(await appendAttemptEvents(db, chunks)).toBe(ATTEMPT_MAX_CHUNKS);
+    const ordinary = Array.from({ length: ORDINARY_CAP - ATTEMPT_MAX_CHUNKS }, (_, index) =>
+      stepEvent(ATTEMPT, NOW + 100 + index),
+    );
+    expect(await appendAttemptEvents(db, ordinary)).toBe(ORDINARY_CAP - ATTEMPT_MAX_CHUNKS);
+
+    // Event-limit refusal first: only the events cut is real.
+    expect(await appendAttemptEvents(db, [stepEvent(ATTEMPT, NOW + 900)])).toBe(1);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
+
+    // The real chunk refusal later records the chunks cut at its own timestamp.
+    expect(await appendAttemptEvents(db, [chunkEvent(ATTEMPT, NOW + 901)])).toBe(1);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "chunks", limit: ATTEMPT_MAX_CHUNKS, events: ATTEMPT_MAX_CHUNKS },
+      { cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP },
+    ]);
+    const chunkMarker = rowsOf(
+      db,
+      `SELECT ts_ms FROM review_attempt_events
+        WHERE attempt_id = ? AND json_extract(data_json, '$.cut') = 'chunks'`,
+      ATTEMPT,
+    );
+    expect(chunkMarker[0]?.ts_ms).toBe(NOW + 901);
+  });
+
   test("attributes markers to their own attempt in a mixed batch", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);
@@ -371,7 +448,7 @@ describe("backfill", () => {
         ],
         { backfillDeliveryKey: true },
       );
-      expect(written).toBe(2);
+      expect(written).toBe(1);
       const bound = rowsOf(db, "SELECT event FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT);
       expect(bound.filter((row) => row.event !== "log_budget_exhausted")).toHaveLength(ORDINARY_CAP);
       expect(bound.filter((row) => row.event === "sandbox_output")).toHaveLength(ATTEMPT_MAX_CHUNKS);
@@ -440,6 +517,62 @@ describe("backfill", () => {
       limit: ATTEMPT_MAX_EVENTS,
       events: 1,
     });
+  });
+
+  test("the backfill marker keeps the dropped row's position among equal-timestamp rows", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    await appendAttemptEvents(
+      db,
+      Array.from({ length: ATTEMPT_MAX_CHUNKS }, (_, index) =>
+        chunkEvent(ATTEMPT, NOW + index, `chunk-${index}`),
+      ),
+    );
+    const shared = NOW + 500;
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events (attempt_id, ts_ms, source, event, delivery_key, data_json, content)
+       VALUES (NULL, ?, 'sandbox', ?, ?, '{}', NULL)`,
+    );
+    db.raw.run("BEGIN");
+    // The ninth chunk is the oldest excess row; the retained ordinary row shares its timestamp.
+    insert.run(shared, "sandbox_output", DELIVERY);
+    insert.run(shared, "workflow_step_started", DELIVERY);
+    db.raw.run("COMMIT");
+
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    let dropped: number | undefined;
+    try {
+      await appendAttemptEvents(
+        db,
+        [
+          {
+            source: "consumer",
+            event: "consumer_handoff_created",
+            attempt_id: ATTEMPT,
+            delivery_key: DELIVERY,
+            data: { deadline_ms: null, created_ms: NOW, enqueued_ms: null },
+            ts_ms: NOW + 1_000,
+          },
+        ],
+        { backfillDeliveryKey: true },
+      );
+      dropped = warn.mock.calls
+        .map((call) => call[0] as { event?: string; dropped?: number })
+        .find((payload) => payload?.event === "attempt_log_backfill_dropped")?.dropped;
+    } finally {
+      warn.mockRestore();
+    }
+
+    const atCut = rowsOf(
+      db,
+      "SELECT event FROM review_attempt_events WHERE ts_ms = ? ORDER BY id",
+      shared,
+    );
+    expect(atCut.map((row) => row.event)).toEqual(["log_budget_exhausted", "workflow_step_started"]);
+    expect(markersOf(db, ATTEMPT)).toEqual([
+      { cut: "backfill", limit: ATTEMPT_MAX_EVENTS, events: 1 },
+    ]);
+    expect(dropped).toBe(1);
   });
 
   test("a backfill cut stays durable beside an existing event cut", async () => {
@@ -582,6 +715,93 @@ describe("appendAttemptEvents failure and latency", () => {
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0]?.[0]).toMatchObject({ event: "attempt_log_persist_failed" });
       expect(rowsOf(db, "SELECT id FROM review_attempt_events")).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("a spent budget never suppresses the fallback for an unpersisted fault", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    await appendAttemptEvents(
+      db,
+      Array.from({ length: ATTEMPT_MAX_EVENTS + 1 }, (_, index) => stepEvent(ATTEMPT, NOW + index)),
+    );
+    let calls = 0;
+    const failingOnce: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: (statements) => {
+        calls += 1;
+        if (calls === 1) throw new Error("D1 is down");
+        return db.batch(statements);
+      },
+    };
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await appendAttemptEvents(failingOnce, [stepEvent(ATTEMPT, NOW + 5_000)])).toBe(0);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toMatchObject({ event: "attempt_log_persist_failed" });
+    } finally {
+      warn.mockRestore();
+    }
+    expect(rowsOf(db, "SELECT id FROM review_attempt_events WHERE event = 'side_store_fault'")).toHaveLength(
+      0,
+    );
+  });
+
+  test("redacts an exact secret from the durable fault detail", async () => {
+    const secret = "s3cr3tSessionValue";
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    let calls = 0;
+    const failingOnce: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: (statements) => {
+        calls += 1;
+        if (calls === 1) throw new Error(`D1 failed for ${secret}`);
+        return db.batch(statements);
+      },
+    };
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        await appendAttemptEvents(failingOnce, [
+          { ...stepEvent(ATTEMPT, NOW), secrets: [secret] },
+        ]),
+      ).toBe(0);
+      expect(warn).toHaveBeenCalledTimes(0);
+    } finally {
+      warn.mockRestore();
+    }
+    const faults = rowsOf(
+      db,
+      "SELECT data_json FROM review_attempt_events WHERE event = 'side_store_fault'",
+    );
+    expect(faults).toHaveLength(1);
+    expect(faults[0]?.data_json as string).not.toContain(secret);
+    expect(faults[0]?.data_json as string).toContain("[REDACTED]");
+  });
+
+  test("redacts an exact secret from the fallback warning", async () => {
+    const secret = "s3cr3tSessionValue";
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const alwaysFails: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: async () => {
+        throw new Error(`D1 failed for ${secret}`);
+      },
+    };
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        await appendAttemptEvents(alwaysFails, [{ ...stepEvent(ATTEMPT, NOW), secrets: [secret] }]),
+      ).toBe(0);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const payload = warn.mock.calls[0]?.[0] as { event?: string; detail?: string };
+      expect(payload.event).toBe("attempt_log_persist_failed");
+      expect(payload.detail).not.toContain(secret);
+      expect(payload.detail).toContain("[REDACTED]");
     } finally {
       warn.mockRestore();
     }

@@ -19,6 +19,7 @@ import {
   LOG_EVENT_VERSION,
   PRUNE_BATCH_ROWS,
   buildAttemptEvent,
+  redactLogText,
   type AttemptEventEnvelope,
   type AttemptEventInput,
   type AttemptEventName,
@@ -72,10 +73,11 @@ const COLUMNS = `(attempt_id, ts_ms, source, event, delivery_key, workflow_insta
  */
 function visibleCount(set: "ordinary" | "chunks", scope: "bound" | "delivery"): string {
   const predicate = set === "chunks" ? "e.event = 'sandbox_output'" : `e.event <> '${MARKER_EVENT}'`;
+  const ownerKey = `(SELECT h.delivery_key FROM review_attempt_handoffs h WHERE h.attempt_id = src.owner)`;
   const owner =
     scope === "bound"
       ? "e.attempt_id = src.owner"
-      : "(e.attempt_id = src.owner OR (e.attempt_id IS NULL AND e.delivery_key = src.delivery_key))";
+      : `(e.attempt_id = src.owner OR (e.attempt_id IS NULL AND e.delivery_key = ${ownerKey}))`;
   return `(SELECT COUNT(*) FROM review_attempt_events e WHERE ${owner} AND ${predicate})`;
 }
 
@@ -115,11 +117,26 @@ SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
        json_object('cut', '${CUT_CHUNKS}', 'limit', ${ATTEMPT_MAX_CHUNKS}, 'events', ${chunks}), NULL
   FROM src
  WHERE src.owner IS NOT NULL AND NOT ${guard}
-   AND ${chunks} >= ? AND ${markerAbsent(CUT_CHUNKS)}`;
+   AND ? = 'sandbox_output' AND ${chunks} >= ? AND ${markerAbsent(CUT_CHUNKS)}`;
 }
 
 const INSERT_BOUND_SQL = buildInsertSql("bound");
 const INSERT_DELIVERY_SQL = buildInsertSql("delivery");
+
+/**
+ * The failure path's own guarded insert: one precise `side_store_fault` row, or
+ * nothing. It never writes a cut marker, and `RETURNING event` proves which row
+ * landed, so a spent budget cannot be mistaken for a persisted fault.
+ */
+const FAULT_INSERT_SQL = `WITH src AS (
+  SELECT ? AS attempt_id, ? AS delivery_key,
+         COALESCE(?, (SELECT h.attempt_id FROM review_attempt_handoffs h WHERE h.delivery_key = ?)) AS owner
+)
+INSERT INTO review_attempt_events ${COLUMNS}
+SELECT src.attempt_id, ?, ?, ?, src.delivery_key, ?, ?, ?, NULL, NULL, NULL, ?, NULL
+  FROM src
+ WHERE src.owner IS NULL OR ${visibleCount("ordinary", "delivery")} < ?
+RETURNING event`;
 
 /**
  * Bind at most the remaining capacity of the delivery key's pre-admission rows
@@ -146,21 +163,22 @@ const BACKFILL_BIND_SQL = `UPDATE review_attempt_events SET attempt_id = ?
  )`;
 
 /**
- * A backfill that leaves pre-admission rows unbound drops them; state that cut
- * durably, at the oldest dropped row's position and before the delete removes
- * it. `events` is the dropped count, and its own `cut` keeps it durable even
- * when the attempt already carries an event cut.
+ * A backfill that leaves pre-admission rows unbound drops them, and the oldest
+ * dropped row is converted IN PLACE into the `cut=backfill` marker: it keeps
+ * that row's `(ts_ms, id)`, so an equal-timestamp retained row stays after the
+ * cut. The delete then removes only the remaining excess. `events` counts every
+ * pre-admission row the cut discarded, the converted one included.
  */
-const BACKFILL_MARKER_SQL = `INSERT INTO review_attempt_events
-  (attempt_id, ts_ms, source, event, delivery_key, workflow_instance, data_json)
-SELECT ?, (SELECT ts_ms FROM review_attempt_events
-             WHERE delivery_key = ? AND attempt_id IS NULL ORDER BY ts_ms, id LIMIT 1),
-       '${MARKER_SOURCE}', '${MARKER_EVENT}', ?, ?,
-       json_object('cut', '${CUT_BACKFILL}', 'limit', ${ATTEMPT_MAX_EVENTS}, 'events',
+const BACKFILL_MARKER_SQL = `UPDATE review_attempt_events
+   SET attempt_id = ?, source = '${MARKER_SOURCE}', event = '${MARKER_EVENT}',
+       workflow_instance = ?, content = NULL, phase = NULL, stage = NULL,
+       outcome = NULL, error_code = NULL, duration_ms = NULL,
+       data_json = json_object('cut', '${CUT_BACKFILL}', 'limit', ${ATTEMPT_MAX_EVENTS}, 'events',
          (SELECT COUNT(*) FROM review_attempt_events
            WHERE delivery_key = ? AND attempt_id IS NULL))
- WHERE EXISTS (SELECT 1 FROM review_attempt_events
-                WHERE delivery_key = ? AND attempt_id IS NULL)
+ WHERE id = (SELECT id FROM review_attempt_events
+              WHERE delivery_key = ? AND attempt_id IS NULL
+              ORDER BY ts_ms, id LIMIT 1)
    AND NOT EXISTS (SELECT 1 FROM review_attempt_events m
                     WHERE m.attempt_id = ? AND m.event = '${MARKER_EVENT}'
                       AND json_extract(m.data_json, '$.cut') = '${CUT_BACKFILL}')`;
@@ -205,6 +223,7 @@ function insertStatement(
       ORDINARY_EVENT_CAP,
       envelope.event,
       ATTEMPT_MAX_CHUNKS,
+      envelope.event,
       ATTEMPT_MAX_CHUNKS,
     );
 }
@@ -228,18 +247,21 @@ function withinDeadline<T>(work: Promise<T>, budgetMs: number): Promise<T | null
 /**
  * A write that could not land is a `side_store_fault` on the log store; the
  * live tail is the fallback when even that cannot be persisted in the budget
- * left (or when the fault row itself is refused by a spent budget).
+ * left, when the fault row is refused by a spent budget, or when the database
+ * detail and the caller's exact secrets cannot be redacted first.
  */
 async function persistFault(
   db: D1Like,
   source: AttemptEventEnvelope | undefined,
   detail: string,
+  secrets: readonly string[],
   startedAt: number,
   report: (detail: string) => void,
 ): Promise<void> {
+  const safeDetail = redactLogText(detail, secrets);
   const remaining = EVENT_WRITE_WAIT_MS - (Date.now() - startedAt);
   if (source === undefined || remaining <= 0) {
-    report(detail);
+    report(safeDetail);
     return;
   }
   const nowMs = Date.now();
@@ -252,22 +274,45 @@ async function persistFault(
       workflow_instance: source.workflow_instance,
       phase: source.phase,
       stage: source.stage,
-      data: { store: FAULT_STORE, op: "write", detail },
+      data: { store: FAULT_STORE, op: "write", detail: safeDetail },
+      secrets,
       ts_ms: nowMs,
     },
     nowMs,
   );
   if (fault === null) {
-    report(detail);
+    report(safeDetail);
     return;
   }
   try {
-    const result = await withinDeadline(db.batch([insertStatement(db, fault)]), remaining);
-    if (result !== null && (result[0]?.meta.changes ?? 0) > 0) return;
+    const result = await withinDeadline(
+      db.batch([
+        db
+          .prepare(FAULT_INSERT_SQL)
+          .bind(
+            fault.attempt_id,
+            fault.delivery_key,
+            fault.attempt_id,
+            fault.delivery_key,
+            Date.parse(fault.ts),
+            fault.source,
+            fault.event,
+            fault.workflow_instance,
+            fault.phase,
+            fault.stage,
+            JSON.stringify(fault.data),
+            ORDINARY_EVENT_CAP,
+          ),
+      ]),
+      remaining,
+    );
+    // Only the fault row itself proves the fault landed; a refused insert is no row at all.
+    const inserted = result?.[0]?.results?.[0] as { event?: string } | undefined;
+    if (inserted?.event === FAULT_EVENT) return;
   } catch {
     // fall through to the live tail
   }
-  report(detail);
+  report(safeDetail);
 }
 
 /**
@@ -284,6 +329,7 @@ export async function appendAttemptEvents(
 ): Promise<number> {
   const startedAt = Date.now();
   const report = reportOnce();
+  const exactSecrets = [...new Set(events.flatMap((event) => event.secrets ?? []))];
   let faultSource: AttemptEventEnvelope | undefined;
   try {
     const nowMs = Date.now();
@@ -318,8 +364,6 @@ export async function appendAttemptEvents(
           .prepare(BACKFILL_MARKER_SQL)
           .bind(
             attemptId,
-            deliveryKey,
-            deliveryKey,
             backfillSource.workflow_instance,
             deliveryKey,
             deliveryKey,
@@ -331,12 +375,26 @@ export async function appendAttemptEvents(
 
     const remaining = EVENT_WRITE_WAIT_MS - (Date.now() - startedAt);
     if (remaining <= 0) {
-      await persistFault(db, faultSource, "preparation exceeded EVENT_WRITE_WAIT_MS", startedAt, report);
+      await persistFault(
+        db,
+        faultSource,
+        "preparation exceeded EVENT_WRITE_WAIT_MS",
+        exactSecrets,
+        startedAt,
+        report,
+      );
       return 0;
     }
     const results = await withinDeadline(db.batch(statements), remaining);
     if (results === null) {
-      await persistFault(db, faultSource, "write exceeded EVENT_WRITE_WAIT_MS", startedAt, report);
+      await persistFault(
+        db,
+        faultSource,
+        "write exceeded EVENT_WRITE_WAIT_MS",
+        exactSecrets,
+        startedAt,
+        report,
+      );
       return 0;
     }
     let written = 0;
@@ -345,13 +403,15 @@ export async function appendAttemptEvents(
       written += result.meta.changes;
     }
     if (backfillSource !== undefined) {
-      written += results[backfillIndex + 1]?.meta.changes ?? 0;
-      const dropped = results[backfillIndex + 2]?.meta.changes ?? 0;
-      if (dropped > 0) {
+      // The oldest excess row became the marker; the delete removed the rest.
+      const converted = results[backfillIndex + 1]?.meta.changes ?? 0;
+      const deleted = results[backfillIndex + 2]?.meta.changes ?? 0;
+      const lost = converted + deleted;
+      if (lost > 0) {
         console.warn({
           event: BACKFILL_DROPPED_EVENT,
           attempt_id: backfillSource.attempt_id,
-          dropped,
+          dropped: lost,
         });
       }
     }
@@ -361,6 +421,7 @@ export async function appendAttemptEvents(
       db,
       faultSource,
       error instanceof Error ? error.message : String(error),
+      exactSecrets,
       startedAt,
       report,
     );
