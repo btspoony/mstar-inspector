@@ -153,11 +153,18 @@ export async function readReviewDurationReport(
   input: { nowMs: number; capMs: number | null },
 ): Promise<DurationReport> {
   const startMs = input.nowMs - DURATION_REPORT_WINDOW_DAYS * DAY_MS;
+  // The settlement record is judged by a subquery over its own JSON tree: only a
+  // TOP-LEVEL array is that record, so an empty `[]` still counts while an
+  // object, a scalar or malformed text answers 0 instead of failing the read.
   const rows = await db
     .prepare(
       `SELECT h.state AS handoff_state, h.enqueued_ms, h.created_ms, h.settling_ms, h.settled_ms,
-              CASE WHEN json_valid(h.settled_effects) THEN json_type(h.settled_effects) = 'array' ELSE 0 END
-                AS has_settlement_record,
+              CASE WHEN json_valid(h.settled_effects)
+                   THEN EXISTS (
+                     SELECT 1 FROM json_tree(h.settled_effects) AS settlement
+                      WHERE settlement.parent IS NULL AND settlement.type = 'array'
+                   )
+                   ELSE 0 END AS has_settlement_record,
               l.state AS launch_state, l.persisted_at_ms, l.attempt_key AS check_key,
               c.terminal_ms AS check_terminal_ms, c.recovery_state AS check_recovery_state
          FROM review_attempt_handoffs h

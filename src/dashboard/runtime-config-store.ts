@@ -1020,7 +1020,9 @@ export async function reviewRunState(db: DashboardD1, knownMaintenance?: Mainten
   } catch {
     platform = { enabled: false, unreadable: true };
   }
-  if (gate.reason === "read-failed" || platform.unreadable || gate.mode !== "on") {
+  // These answers precede the maintenance overlay, so a paused platform must not
+  // pay for the window read either — the paused branch resolves before it looks.
+  if (gate.reason === "read-failed" || platform.unreadable || gate.mode !== "on" || !platform.enabled) {
     return resolveReviewRunState(gate, platform, OPEN_MAINTENANCE);
   }
   const maintenance = knownMaintenance ?? (await getMaintenanceMode(db));
