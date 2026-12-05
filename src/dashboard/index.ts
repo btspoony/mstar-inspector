@@ -90,6 +90,13 @@ import {
 } from "./bot-setup-readiness";
 import { runD1Batch } from "../store/d1-batch";
 import {
+  appendD1BookmarkCookie,
+  readD1Bookmark,
+  sessionForPrimary,
+  sessionForRead,
+  type D1SessionResult,
+} from "../store/d1-session";
+import {
   checkGateOf,
   createTargetsStore,
   effectiveTargetSettings,
@@ -351,6 +358,7 @@ export type DashboardVariables = {
   preloadedAuth?: PreloadedAuth;
   workspaceScope?: WorkspaceScope | null;
   maintenance?: MaintenanceMode;
+  primarySession?: D1SessionResult<DashboardDb>;
 };
 
 type DashboardContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
@@ -703,6 +711,10 @@ type DashboardDb = DashboardD1 & AppConfigBatchFace;
 function dashboardD1(env: Env): DashboardDb | null {
   const db = (env as Env & { DB?: DashboardDb }).DB;
   return db ?? null;
+}
+
+function dashboardMutationDb(c: DashboardContext): DashboardDb | null {
+  return c.get("primarySession") ?? dashboardD1(c.env);
 }
 
 
@@ -1070,6 +1082,18 @@ dashboardApp.use("*", async (c, next) => {
 
 dashboardApp.use("*", dashboardMaintenanceGate);
 
+const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+dashboardApp.use("*", async (c, next) => {
+  if (!MUTATING_HTTP_METHODS.has(c.req.method)) return next();
+  const db = dashboardD1(c.env);
+  if (!db) return next();
+  const session = sessionForPrimary(db);
+  c.set("primarySession", session);
+  await next();
+  appendD1BookmarkCookie(c, session);
+});
+
 /**
  * Platform-operator allowlist membership — NOCASE, same parser as every login
  * list. The ONE allowlist predicate: the admin gate (`src/admin/gate.ts`)
@@ -1242,7 +1266,7 @@ function createWorkspaceId(): string {
 }
 
 dashboardApp.post("/api/workspaces", async (c) => {
-  const db = dashboardD1(c.env);
+  const db = dashboardMutationDb(c);
   if (!db) return c.text("dashboard storage is not configured", 500);
   const user = c.get("authUser");
   if (!user) return c.redirect("/dashboard/login", 302);
@@ -1474,7 +1498,7 @@ dashboardApp.get("/manifest/callback", async (c) => {
     );
   }
   const outcome = await commitManifestApp({
-    db: dashboardD1(c.env),
+    db: dashboardMutationDb(c),
     encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
     hold: holdPayload,
     login: session.login,
@@ -1544,7 +1568,7 @@ dashboardApp.post("/manifest/commit", async (c) => {
   }
   const locale = requestLocale(c);
   const outcome = await commitManifestApp({
-    db: dashboardD1(c.env),
+    db: dashboardMutationDb(c),
     encryptionKey: c.env.DASHBOARD_ENCRYPTION_KEY,
     hold,
     login: session.login,
@@ -2191,7 +2215,8 @@ const auditListRoute = async (c: DashboardContext) => {
     if (!/^\d+$/.test(raw)) return c.json({ error: "limit must be a positive integer" }, 400);
     limit = Math.min(Number(raw), AUDIT_MAX_LIMIT);
   }
-  const events = await listAuditEvents(gate.db, gate.scope.workspaceId, limit);
+  const readDb = sessionForRead(gate.db, readD1Bookmark(c));
+  const events = await listAuditEvents(readDb, gate.scope.workspaceId, limit);
   return c.json({
     events: events.map((row) => ({
       actor_login: row.actor_login,
@@ -2327,18 +2352,19 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   const member = await requireMember(c);
   if (!member.ok) return member.response;
   const { db, scope } = member;
+  const readDb = sessionForRead(db, readD1Bookmark(c));
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const now = new Date();
   const window = reviewUsageMonth(now);
   const [rows, plan, sharedBots] = await Promise.all([
-    readReviewUsage(db, window, scope.workspaceId),
-    resolveWorkspacePlan(db, scope.workspaceId, mode, { includeAppCaps: false }),
-    createReviewBotsStore(db).listSharedBots(scope.workspaceId),
+    readReviewUsage(readDb, window, scope.workspaceId),
+    resolveWorkspacePlan(readDb, scope.workspaceId, mode, { includeAppCaps: false }),
+    createReviewBotsStore(readDb).listSharedBots(scope.workspaceId),
   ]);
   const row = rows[0];
   if (!row) return await tenantNotFound(c);
   const quota =
-    mode === "saas" ? await readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : null;
+    mode === "saas" ? await readWorkspaceQuota(readDb, scope.workspaceId, plan.id, now) : null;
   return c.json({
     month: window.month,
     sharedReviews: row.sharedReviews,
@@ -2369,7 +2395,7 @@ export async function requireMember(c: DashboardContext): Promise<
   const session =
     c.get("authSession") ?? (await readSessionValue(getCookie(c, SESSION_COOKIE), secrets.sessionSecret));
   if (!session) return { ok: false, response: c.redirect("/dashboard/login", 302) };
-  const db = dashboardD1(c.env);
+  const db = dashboardMutationDb(c);
   if (!db) return { ok: false, response: c.text("dashboard storage is not configured", 500) };
   const user = c.get("authUser") ?? (await getUserByLogin(db, session.login));
   if (!user) return { ok: false, response: c.html(forbiddenPage(session.login, requestLocale(c)), 403) };
@@ -4602,7 +4628,8 @@ const appDeliveriesRoute = async (c: DashboardContext) => {
   if (!app) return c.json({ error: "unknown app" }, 404);
   const query = parseDeliveryQuery(c);
   if (!query.ok) return c.json({ error: query.error }, 400);
-  const page = await createReviewBotsStore(member.db).listDeliveries(
+  const readDb = sessionForRead(member.db, readD1Bookmark(c));
+  const page = await createReviewBotsStore(readDb).listDeliveries(
     app.id,
     query.filters,
     canWriteBotScope(app, member.scope) ? null : member.scope.workspaceId,
@@ -5741,7 +5768,7 @@ const targetInsightsRoute = async (c: DashboardContext) => {
     include: c.req.query("include"),
   });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return insightsSummaryJson(c, params, gate.scope, gate.db);
+  return insightsSummaryJson(c, params, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)));
 };
 
 const targetTokenUsageRoute = async (c: DashboardContext) => {
@@ -5749,7 +5776,11 @@ const targetTokenUsageRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const params = parseInsightsParams({ window: c.req.query("window") });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return c.json(await readTokenUsage(gate.db, gate.scope, { windowDays: params.windowDays }));
+  return c.json(
+    await readTokenUsage(sessionForRead(gate.db, readD1Bookmark(c)), gate.scope, {
+      windowDays: params.windowDays,
+    }),
+  );
 };
 
 async function requireWorkspaceManagerJson(
@@ -5778,7 +5809,7 @@ const workspaceInsightsRoute = async (c: DashboardContext) => {
     include: c.req.query("include"),
   });
   if (!params.ok) return c.json({ error: params.reason }, 400);
-  return insightsSummaryJson(c, params, gate.scope, gate.db);
+  return insightsSummaryJson(c, params, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)));
 };
 
 const workspaceTokenUsageRoute = async (c: DashboardContext) => {
@@ -5787,7 +5818,7 @@ const workspaceTokenUsageRoute = async (c: DashboardContext) => {
   const params = parseInsightsParams({ window: c.req.query("window"), repo: c.req.query("repo") });
   if (!params.ok) return c.json({ error: params.reason }, 400);
   return c.json(
-    await readTokenUsage(gate.db, gate.scope, {
+    await readTokenUsage(sessionForRead(gate.db, readD1Bookmark(c)), gate.scope, {
       windowDays: params.windowDays,
       repo: params.repoFilter,
     }),
@@ -7777,7 +7808,7 @@ const targetPullRequestsRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const parsed = parseRepoFilter(c);
   if (!parsed.ok) return c.json({ error: "invalid repo" }, 400);
-  return pullRequestsJson(c, gate.scope, gate.db, parsed.filter);
+  return pullRequestsJson(c, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)), parsed.filter);
 };
 
 const workspacePullRequestsRoute = async (c: DashboardContext) => {
@@ -7786,7 +7817,7 @@ const workspacePullRequestsRoute = async (c: DashboardContext) => {
   if (!gate.ok) return gate.response;
   const parsed = parseRepoFilter(c);
   if (!parsed.ok) return c.json({ error: "invalid repo" }, 400);
-  return pullRequestsJson(c, gate.scope, gate.db, parsed.filter);
+  return pullRequestsJson(c, gate.scope, sessionForRead(gate.db, readD1Bookmark(c)), parsed.filter);
 };
 
 const RECORD_PAGE_LIMIT = { default: 10, min: 1, max: 50 } as const;
@@ -7832,7 +7863,8 @@ const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) =
   if (number === null) return c.json({ error: "unknown pull request" }, 404);
   const owner = c.req.param("owner") ?? "";
   const repo = c.req.param("repo") ?? "";
-  const detail = await gate.store.getPullRequestDetail(gate.scope, owner, repo, number);
+  const readStore = createReviewBotsStore(sessionForRead(gate.db, readD1Bookmark(c)));
+  const detail = await readStore.getPullRequestDetail(gate.scope, owner, repo, number);
   if (detail === null) return c.json({ error: "unknown pull request" }, 404);
   const { head, counts } = detail;
   return c.json({
@@ -7875,6 +7907,7 @@ const pullRequestRecordsRoute = async (
   const owner = c.req.param("owner") ?? "";
   const repo = c.req.param("repo") ?? "";
   const { offset, limit } = paging;
+  const readStore = createReviewBotsStore(sessionForRead(gate.db, readD1Bookmark(c)));
   if (section === "findings") {
     const rawSeverity = c.req.query("severity") ?? "";
     const rawUnclassified = c.req.query("unclassified") ?? "";
@@ -7884,12 +7917,12 @@ const pullRequestRecordsRoute = async (
       (unclassified && rawSeverity !== "") ||
       (rawSeverity !== "" && !isFindingSeverity(rawSeverity));
     if (malformed) {
-      const head = await gate.store.getPullRequestHead(gate.scope, owner, repo, number);
+      const head = await readStore.getPullRequestHead(gate.scope, owner, repo, number);
       if (head === null) return c.json({ error: "unknown pull request" }, 404);
       const outsideVocabulary = rawSeverity !== "" && !isFindingSeverity(rawSeverity);
       return c.json({ error: outsideVocabulary ? "invalid severity" : "invalid filter" }, 400);
     }
-    const page = await gate.store.listPullRequestFindings(gate.scope, owner, repo, number, {
+    const page = await readStore.listPullRequestFindings(gate.scope, owner, repo, number, {
       offset,
       limit,
       severity: rawSeverity === "" ? null : rawSeverity,
@@ -7911,7 +7944,7 @@ const pullRequestRecordsRoute = async (
     });
   }
   if (section === "reviews") {
-    const page = await gate.store.listPullRequestReviews(gate.scope, owner, repo, number, { offset, limit });
+    const page = await readStore.listPullRequestReviews(gate.scope, owner, repo, number, { offset, limit });
     if (page === null) return c.json({ error: "unknown pull request" }, 404);
     return c.json({
       items: page.items.map((review) => ({
@@ -7933,7 +7966,7 @@ const pullRequestRecordsRoute = async (
     return c.json({ error: "invalid scope" }, 400);
   }
   const lostReply = await getLostReplySettleMs(gate.db);
-  const page = await gate.store.listPullRequestFailures(
+  const page = await readStore.listPullRequestFailures(
     gate.scope,
     owner,
     repo,
