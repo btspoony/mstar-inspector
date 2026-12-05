@@ -6,8 +6,11 @@ import styles from "./pages.module.css";
 import { PageSkeleton } from "./components/state/PageSkeleton";
 import { WorkspaceSetupPage } from "./pages/WorkspaceSetupPage";
 
-// Every page is its own chunk: the shell paints first, then the addressed
-// route's code arrives. The dynamic imports are literal so Vite can see them.
+// Every other page is its own chunk: the shell paints first, then the
+// addressed route's code arrives. The dynamic imports are literal so Vite can
+// see them. The setup route is the one static import: a newcomer's
+// `/dashboard` is the root onboarding address, so its creation surface must be
+// in the first paint instead of a skeleton.
 const AppDetailPage = lazy(() =>
   import("./pages/AppDetailPage").then((module) => ({ default: module.AppDetailPage })),
 );

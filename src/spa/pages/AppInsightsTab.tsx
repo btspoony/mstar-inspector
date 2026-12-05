@@ -39,6 +39,7 @@ import {
 } from "./data";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
+import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import type { ChartSlot } from "@/components/charts/chartSlots";
 import type { FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
@@ -190,9 +191,6 @@ export function AppInsightsTab({
  * The tab's cold face: bars at the summary's two lines and the two chart
  * heights, so the first frame already owns the space the content will fill.
  */
-/** The frame both charts paint into: their own 190px total height. */
-export const CHART_FRAME_HEIGHT = 190;
-
 function InsightsSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
   return (
     <div data-slot="insights-skeleton" role="status" className="flex flex-col gap-4">
