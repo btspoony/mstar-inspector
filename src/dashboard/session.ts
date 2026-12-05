@@ -75,14 +75,29 @@ export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function importHmacKey(secret: string): Promise<CryptoKey> {
+  let pending = hmacKeyCache.get(secret);
+  if (pending !== undefined) return pending;
+  pending = crypto.subtle
+    .importKey(
+      "raw",
+      enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    )
+    .catch((err) => {
+      hmacKeyCache.delete(secret);
+      throw err;
+    });
+  hmacKeyCache.set(secret, pending);
+  return pending;
+}
+
 async function hmacSign(secret: string, data: string): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const key = await importHmacKey(secret);
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(data)));
 }
 
