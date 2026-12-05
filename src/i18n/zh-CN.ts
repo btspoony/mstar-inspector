@@ -569,7 +569,6 @@ export const zhCN: Dictionary = {
     headingDescription: "安装本工作区可用的应用，并管理已创建的应用。",
     create: "创建 GitHub App",
     createUnavailable: {
-      plan: "创建自己的应用需要 Pro 或 Unlimited 方案；Free 方案通过平台应用进行评审。",
       role: "只有工作区所有者或管理员可以在此创建 App。",
       workspace: "请先进入某个工作区 — 此部署有多个工作区，App 需要归属其中一个。",
     },

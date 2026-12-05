@@ -91,7 +91,6 @@ read-time resolution accepts the stored id only while the App is live and
   workspace does not already hold a live, `shared`, `active` `default_app_id`. An
   existing valid platform App is never overwritten, and stored `workspaces.default_app_id`
   remains the single read-time source (`PLATFORM_APP_SQL`).
-
 - **Deleting it is refused.** `softDeleteApp` answers `official_default_app`,
   mapped to a `409` (`settings.deleteRefusedOfficialDefault`), and the guard
   rides inside the delete's own batch. Deleting a different App clears

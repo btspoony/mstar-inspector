@@ -2552,11 +2552,15 @@ async function appListResponse(
     );
   }
   // shortcut: the visible set is read twice per Apps list; upgrade: hand the resolved list in once the App count outgrows one statement.
-  const defaultApp = await resolveDefaultApp(
-    gate.db,
-    gate.scope.workspaceId,
-    deploymentModeOf(c.env.DEPLOYMENT_MODE),
-  );
+  const [defaultApp, officialWorkspaceId] = await Promise.all([
+    resolveDefaultApp(
+      gate.db,
+      gate.scope.workspaceId,
+      deploymentModeOf(c.env.DEPLOYMENT_MODE),
+    ),
+    readOfficialWorkspaceId(gate.db),
+  ]);
+  const officialWorkspace = officialWorkspaceId !== null && officialWorkspaceId === gate.scope.workspaceId;
   return c.json({
     viewer: { login: gate.user.github_login, role: gate.scope.role },
     ...(rpPerCredit === null ? {} : { rp_per_credit: rpPerCredit }),
@@ -2569,6 +2573,7 @@ async function appListResponse(
         github_app_id: app.github_app_id,
         owned: app.workspace_id === gate.scope.workspaceId,
         installed: installedIds.has(app.id),
+        scope: app.scope,
         installations: boundInstallations.get(app.id) ?? [],
         chain: chain.map((bot) => ({
           position: bot.position,
@@ -2615,7 +2620,7 @@ async function appListResponse(
         },
       };
     }),
-    default_app: defaultAppPayload(defaultApp),
+    default_app: defaultAppPayload(defaultApp, officialWorkspace),
     available_apps: await availableAppsRead(gate.db, gate.scope, rows, defaultApp),
     shared_bots: await apps.listSharedBots(gate.scope.workspaceId),
     pending_installations: await apps.listWorkspacePendingInstallationsNamed(
@@ -2631,10 +2636,11 @@ async function appListResponse(
  * and `platform_app` is NULL exactly when no platform App is resolvable.
  * `installed` is the resolver's visibility fact, never re-derived here.
  */
-function defaultAppPayload(resolved: ResolvedDefaultApp) {
+function defaultAppPayload(resolved: ResolvedDefaultApp, officialWorkspace: boolean) {
   return {
     bot_id: resolved.app?.id ?? null,
     github_app_id: resolved.app?.github_app_id ?? null,
+    official_workspace: officialWorkspace,
     platform_app:
       resolved.platform === null
         ? null
@@ -2688,10 +2694,12 @@ const defaultAppWriteRoute = async (c: DashboardContext): Promise<Response> => {
   if (outcome.outcome === "app_row_missing_after_write") {
     return c.json({ error: "default App write landed without its row" }, 500);
   }
+  const officialWorkspaceId = await readOfficialWorkspaceId(gate.db);
   return c.json({
     default_app: {
       bot_id: outcome.app.id,
       github_app_id: outcome.app.github_app_id,
+      official_workspace: officialWorkspaceId !== null && officialWorkspaceId === gate.scope.workspaceId,
       platform_app: outcome.platform,
     },
   });

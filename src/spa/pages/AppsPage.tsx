@@ -204,14 +204,23 @@ export function DefaultAppSelector({
   if (first === undefined) return null;
   const current = options.find((app) => app.bot_id === defaultApp?.bot_id) ?? first;
   const label = t(locale, "apps.defaultApp.label");
-  // No dropdown choice to make for a single App. When an owned active App is
-  // not yet persisted as the platform/default App, offer a 1-click save button
-  // so an operator on an already-shared deployment can persist default_app_id.
+  // No dropdown choice to make for a single App. Offer a 1-click save button
+  // only when the official workspace has a shared active App not yet stored as
+  // the platform App, or when the resolved default differs from this App.
   if (options.length === 1) {
-    const needsExplicitSave =
+    const needsOfficialDefaultSave =
+      defaultApp?.official_workspace === true &&
+      defaultApp.platform_app === null &&
+      current.owned !== false &&
+      current.scope === "shared" &&
+      current.status === "active";
+    const needsResolvedDefaultSave =
+      defaultApp !== null &&
+      defaultApp.bot_id !== current.bot_id &&
       current.owned !== false &&
       current.status === "active" &&
-      (defaultApp === null || defaultApp.platform_app === null || defaultApp.bot_id !== current.bot_id);
+      (defaultApp.official_workspace !== true || current.scope === "shared");
+    const needsExplicitSave = needsOfficialDefaultSave || needsResolvedDefaultSave;
     return (
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app-single">
         <span className="text-sm font-medium">{label}</span>

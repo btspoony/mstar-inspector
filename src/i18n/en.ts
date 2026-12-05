@@ -610,7 +610,6 @@ export const en = {
     headingDescription: "Install the Apps this workspace can use, and manage the ones it created.",
     create: "Create GitHub App",
     createUnavailable: {
-      plan: "Creating your own App requires a Pro or Unlimited plan; on the Free plan you review through the platform App.",
       role: "Only a workspace owner or admin can create an App here.",
       workspace: "Open a workspace first — this deployment has more than one, so an App needs to know which it belongs to.",
     },
