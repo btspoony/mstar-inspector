@@ -28,6 +28,9 @@ import {
   type ProcessDeps,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import { drainSandboxDiagnostics } from "../pipeline/sandbox-observer";
+import { appendAttemptEvents } from "../store/attempt-log-store";
+import type { AttemptEventInput } from "../contracts/log-event";
 import { POST_RUNNER_READ_BUDGET_MS } from "../review-budget";
 import {
   beginAttemptSettlement,
@@ -59,6 +62,36 @@ export class PhaseFailed extends Error {
 }
 
 /**
+ * Persist the attempt's buffered command events in their own best-effort step.
+ *
+ * They were drained from the observer INSIDE the paid step (see the `review`
+ * callback) and handed over as plain data. This step is outside that step's
+ * timeout, so a slow or stalled write can never change the paid result or fail
+ * the review step; a failed step is swallowed and only the live-tail fallback
+ * applies. It runs after a successful review and, on the failure path, before
+ * settlement.
+ */
+async function persistAttemptDiagnostics(
+  deps: ProcessDeps,
+  step: WorkflowStep,
+  events: AttemptEventInput[],
+): Promise<void> {
+  if (events.length === 0) return;
+  try {
+    await step.do("attempt-log", { retries: { limit: 0, delay: 0 }, timeout: "1 minute" }, async () => {
+      try {
+        await appendAttemptEvents(deps.env.DB, events);
+      } catch {
+        // Best-effort: `appendAttemptEvents` never throws; this is belt and braces.
+      }
+      return { persisted: events.length };
+    });
+  } catch {
+    // A diagnostic step failure must not change the attempt's outcome.
+  }
+}
+
+/**
  * Compose the attempt's five phases as durable steps. Exported (not only a
  * method) so the whole route can be driven with a step double: the phases are
  * the same calls either way.
@@ -83,6 +116,8 @@ export async function runReviewAttemptWorkflow(
   const cleanup: CleanupInput = {};
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
+  /** Events buffered by the observer; drained at the end of the paid step. */
+  let drained: AttemptEventInput[] = [];
   try {
     if ((await ensureHostChannel(deps, ref)) === "paused") {
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
@@ -124,12 +159,19 @@ export async function runReviewAttemptWorkflow(
         timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
       },
       async () => {
-        if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
-          await ensureRunnerConfig(ref.payload, deps);
+        try {
+          if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
+            await ensureRunnerConfig(ref.payload, deps);
+          }
+          return await reviewAttempt(deps, ref, handoff);
+        } finally {
+          // Synchronous handoff: the paid step never waits for a log write.
+          drained = drainSandboxDiagnostics(ref.attemptId);
         }
-        return reviewAttempt(deps, ref, handoff);
       },
     );
+    await persistAttemptDiagnostics(deps, step, drained);
+    drained = [];
     if ("failure" in reviewed) throw new PhaseFailed(reviewed.failure);
     inPhase = "collect";
     const collected = await step.do("collect", () => collectAttempt(deps, ref, handoff));
@@ -162,6 +204,11 @@ export async function runReviewAttemptWorkflow(
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
+    // A prepare-phase failure never entered the review callback: drain here so
+    // the diagnostics are still persisted before settlement.
+    if (drained.length === 0) drained = drainSandboxDiagnostics(ref.attemptId);
+    await persistAttemptDiagnostics(deps, step, drained);
+    drained = [];
     await step.do(
       "settle-failure",
       { retries: { limit: 1, delay: 1 }, timeout: "5 minutes" },

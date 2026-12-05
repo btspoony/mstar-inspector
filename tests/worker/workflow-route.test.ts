@@ -166,13 +166,26 @@ describe("review route — the workflow is the only paid route", () => {
     await consumer(h.makeBatch(makePayload() as ReviewJobPayload));
 
     expect(started).toHaveLength(1);
-    expect(steps.map((step) => step.name)).toEqual(["prepare", "review", "collect", "publish", "cleanup"]);
+    expect(steps.map((step) => step.name)).toEqual([
+      "prepare",
+      "review",
+      "attempt-log",
+      "collect",
+      "publish",
+      "cleanup",
+    ]);
     expect(steps.find((step) => step.name === "review")!.config?.retries?.limit).toBe(0);
+    expect(steps.find((step) => step.name === "attempt-log")!.config?.retries?.limit).toBe(0);
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
     const launch = db.raw
       .prepare("SELECT state FROM review_launches WHERE attempt_id = ?")
       .get(started[0]!.attemptId) as { state: string };
     expect(launch.state).toBe("persisted");
+    // The separate diagnostic step persisted the events the paid step handed over.
+    const logged = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?")
+      .get(started[0]!.attemptId) as { n: number };
+    expect(logged.n).toBeGreaterThan(0);
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 });

@@ -61,7 +61,6 @@ import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token
 import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
 import {
   enqueueSandboxDiagnostics,
-  flushSandboxDiagnostics,
   observeSandbox,
   type SandboxObserve,
 } from "./sandbox-observer";
@@ -115,7 +114,7 @@ export async function reviewAttemptSandbox(
     getSandbox: (binding: unknown, id: string) => Promise<ReviewSandbox>;
   },
   attemptId: string,
-  observe?: Omit<SandboxObserve, "db">,
+  observe?: SandboxObserve,
 ): Promise<ReviewSandbox> {
   const activation = await readAttemptActivation(deps.env.DB, attemptId);
   if (activation === null || !activation.activated) {
@@ -138,7 +137,7 @@ export async function reviewAttemptSandbox(
   }
   try {
     const handle = await deps.getSandbox(deps.env.SANDBOX, activation.sandboxId);
-    return observe === undefined ? handle : observeSandbox(handle, { ...observe, db: deps.env.DB });
+    return observe === undefined ? handle : observeSandbox(handle, observe);
   } catch (err) {
     const detail = redactSecrets(err instanceof Error ? err.message : String(err));
     throw new AttemptUnknownError(
@@ -2478,27 +2477,30 @@ export async function runReviewAttempt(input: {
   ]);
   // The side document is read by a later command, after `runner_result` was
   // already emitted: this is where the applied model and the buckets land. The
-  // write is queued, never awaited here — diagnostics may not spend the attempt.
+  // event is buffered, never awaited here — diagnostics may not spend the
+  // attempt — and every string is redacted now because the drained batch
+  // crosses the Workflow step boundary without the exact secret values.
   try {
-    enqueueSandboxDiagnostics(attemptId, deps.env.DB, [
+    const redact = (text: string | null): string | null =>
+      text === null ? null : redactExactSecrets(redactSecrets(text), progress.secretValues);
+    enqueueSandboxDiagnostics(attemptId, [
       {
         source: "runner",
         event: "runner_token_usage",
         attempt_id: attemptId,
         workflow_instance: attemptId,
         stage: progress.failureStage,
-        secrets: progress.secretValues,
         data: {
-          applied_provider: appliedProvider,
+          applied_provider: redact(appliedProvider),
           buckets: (tokenUsage.doc?.buckets ?? []).map((bucket) => ({
-            provider: bucket.provider,
-            model: bucket.model,
+            provider: redact(bucket.provider),
+            model: redact(bucket.model),
             total: bucket.total,
             requests: bucket.requests,
             cost_usd: bucket.costUsd,
           })),
           status: tokenUsage.status,
-          detail: tokenUsage.detail,
+          detail: redact(tokenUsage.detail),
         },
       },
     ]);
@@ -2550,8 +2552,7 @@ export async function runReviewAttempt(input: {
       "review.paid.reply_lost",
     );
   }
-  // The one safe point: the paid result is durable, so the bounded drain can no
-  // longer change the paid step, its classification or its completion record.
-  await flushSandboxDiagnostics(attemptId);
+  // No diagnostic wait here: the buffered events are drained by the Workflow's
+  // own post-review step, outside this step's timeout.
   return execution;
 }

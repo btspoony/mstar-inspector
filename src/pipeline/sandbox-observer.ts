@@ -13,13 +13,10 @@
 import {
   COMMAND_HEAD_BYTES,
   COMMAND_TAIL_BYTES,
-  EVENT_WRITE_WAIT_MS,
   type AttemptEventInput,
 } from "../contracts/log-event";
-import { appendAttemptEvents } from "../store/attempt-log-store";
-import type { D1Like } from "../store/types";
-import { redactExactSecrets, redactSecrets } from "./redact";
-import { redactCompleteJsonLine, type ExecStreamEvidence, type MarkedRun, type ProvisionOutcome, type ReviewSandbox } from "./sandbox";
+import { redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
+import type { ExecStreamEvidence, MarkedRun, ProvisionOutcome, ReviewSandbox } from "./sandbox";
 import type { ReviewAttemptProgress } from "./review-attempt";
 import type { ShellCommand } from "./shell-command";
 
@@ -33,61 +30,40 @@ export type SandboxObserve = {
    * become known, so the observer must read it at each call, never capture it.
    */
   progress: ReviewAttemptProgress;
-  /** The attempt log's binding — the observer is its only command writer. */
-  db: D1Like;
 };
 
-type Queue = { db: D1Like; tail: Promise<void>; pending: number };
-
-/** One queue per attempt; a second proxy over the same attempt appends to it. */
-const queues = new Map<string, Queue>();
-
-function queueOf(attemptId: string, db: D1Like): Queue {
-  const existing = queues.get(attemptId);
-  if (existing !== undefined) return existing;
-  const queue: Queue = { db, tail: Promise.resolve(), pending: 0 };
-  queues.set(attemptId, queue);
-  return queue;
-}
+/**
+ * The attempt's drained-but-unpersisted diagnostic events. Keyed by attempt so
+ * every proxy over one attempt — prepare and review — appends to the same list.
+ */
+const pending = new Map<string, AttemptEventInput[]>();
 
 /**
- * Append one batch to the attempt's diagnostic queue and start draining it in
- * the background. The caller never waits; ordering of batches is preserved.
+ * Append one batch to the attempt's diagnostic buffer. Purely synchronous: the
+ * command path never waits for (or touches) persistence.
  */
-export function enqueueSandboxDiagnostics(attemptId: string, db: D1Like, events: AttemptEventInput[]): void {
+export function enqueueSandboxDiagnostics(attemptId: string, events: AttemptEventInput[]): void {
   if (events.length === 0) return;
-  const queue = queueOf(attemptId, db);
-  queue.pending += 1;
-  queue.tail = queue.tail.then(async () => {
-    try {
-      await appendAttemptEvents(queue.db, events);
-    } catch {
-      // `appendAttemptEvents` never throws; the guard keeps the chain alive.
-    } finally {
-      queue.pending -= 1;
-      if (queue.pending === 0 && queues.get(attemptId) === queue) queues.delete(attemptId);
-    }
-  });
+  const list = pending.get(attemptId);
+  if (list === undefined) pending.set(attemptId, events);
+  else list.push(...events);
 }
 
 /**
- * Drain what this attempt has queued, bounded by `budgetMs`. Called only after
- * the paid result/launch is durably recorded: the flush can delay work that no
- * deadline can still refuse, never a paid step or its completion.
+ * Take everything buffered for the attempt and clear it. The caller (the
+ * Workflow's diagnostic step) persists it outside the paid step. Exact secret
+ * values never leave this isolate: every stored string was redacted at
+ * construction, so the handed-off events carry no `secrets`.
  */
-export async function flushSandboxDiagnostics(
-  attemptId: string,
-  budgetMs: number = EVENT_WRITE_WAIT_MS,
-): Promise<boolean> {
-  const queue = queues.get(attemptId);
-  if (queue === undefined) return true;
-  const { promise: expired, resolve } = Promise.withResolvers<boolean>();
-  const timer = setTimeout(() => resolve(false), Math.max(0, budgetMs));
-  try {
-    return await Promise.race([queue.tail.then(() => true), expired]);
-  } finally {
-    clearTimeout(timer);
-  }
+export function drainSandboxDiagnostics(attemptId: string): AttemptEventInput[] {
+  const events = pending.get(attemptId);
+  if (events === undefined) return [];
+  pending.delete(attemptId);
+  return events.map((event) => {
+    const copy = { ...event };
+    delete copy.secrets;
+    return copy;
+  });
 }
 
 function tailByBytes(text: string, maxBytes: number): string {
@@ -150,10 +126,10 @@ function outcomeOf(result: string): "ok" | "failed" | "unknown" {
 }
 
 export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): ReviewSandbox {
-  /** Build and queue one batch; every diagnostic failure stays here. */
+  /** Build and buffer one batch; every diagnostic failure stays here. */
   const record = (build: () => AttemptEventInput[]): void => {
     try {
-      enqueueSandboxDiagnostics(observe.attemptId, observe.db, build());
+      enqueueSandboxDiagnostics(observe.attemptId, build());
     } catch {
       // A diagnostic must never surface as a command result or error.
     }

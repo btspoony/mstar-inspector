@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createMigratedTestD1 } from "../store/helpers";
-import { readAttemptEvents } from "../../src/store/attempt-log-store";
+import { appendAttemptEvents, readAttemptEvents } from "../../src/store/attempt-log-store";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { AttemptEventEnvelope } from "../../src/contracts/log-event";
 import type { ExecStreamEvidence, MarkedRun, ReviewSandbox } from "../../src/pipeline/sandbox";
@@ -9,10 +9,9 @@ import "../helpers/cloudflare-workers-mock";
 
 // The module mock must be registered before `cloudflare:workers` resolves, so
 // these load dynamically exactly as `sandbox.test.ts` does (test-only seam).
-const { observeSandbox, flushSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
 const { shellCommand } = await import("../../src/pipeline/sandbox");
 
-const ATTEMPT = "attempt-observer";
 const MARKER = "mstar.review-attempt/v1:attempt-observer\n";
 
 function progressOf(secretValues: string[] = []): ReviewAttemptProgress {
@@ -32,22 +31,6 @@ function handleOf(overrides: Partial<ReviewSandbox> = {}): ReviewSandbox {
     destroyMarked: async () => "destroyed",
     destroy: async () => {},
     ...overrides,
-  };
-}
-
-type Counted = { db: D1Like; batches: () => number };
-
-function countingDb(db: D1Like): Counted {
-  let batches = 0;
-  return {
-    db: {
-      prepare: (query) => db.prepare(query),
-      batch: (statements) => {
-        batches += 1;
-        return db.batch(statements);
-      },
-    },
-    batches: () => batches,
   };
 }
 
@@ -78,14 +61,17 @@ function evidenceOf(overrides: Partial<ExecStreamEvidence> = {}): ExecStreamEvid
       sha256: "a".repeat(64),
       exit_code: 0,
       omitted: ["applied_model"],
+      omission_complete: true,
     },
     ...overrides,
   };
 }
 
-async function settled(db: D1Like): Promise<AttemptEventEnvelope[]> {
-  await flushSandboxDiagnostics(ATTEMPT);
-  return readAttemptEvents(db, ATTEMPT);
+/** The Workflow's diagnostic step: drain the buffer, then persist it later. */
+async function persisted(db: D1Like, attemptId: string): Promise<AttemptEventEnvelope[]> {
+  const events = drainSandboxDiagnostics(attemptId);
+  await appendAttemptEvents(db, events);
+  return readAttemptEvents(db, attemptId);
 }
 
 function only(events: AttemptEventEnvelope[], name: string): AttemptEventEnvelope[] {
@@ -94,21 +80,18 @@ function only(events: AttemptEventEnvelope[], name: string): AttemptEventEnvelop
 
 describe("observeSandbox transparency", () => {
   test("a proxied runCommand returns the same result and stores one command event with byte counts and tails", async () => {
+    const attemptId = "att-command";
     const raw = createMigratedTestD1();
-    const counted = countingDb(raw);
     const returned = { stdout: "diff --git a\n+b\n", stderr: "warning\n", exitCode: 0 };
-    const handle = handleOf({ runCommand: async () => returned });
-    const observed = observeSandbox(handle, {
-      attemptId: ATTEMPT,
+    const observed = observeSandbox(handleOf({ runCommand: async () => returned }), {
+      attemptId,
       progress: progressOf(),
-      db: counted.db,
     });
 
     const result = await observed.runCommand(shellCommand("git diff"), { cwd: "/workspace" });
 
     expect(result).toBe(returned);
-    const events = await settled(counted.db);
-    expect(counted.batches()).toBe(1);
+    const events = await persisted(raw, attemptId);
     const [command] = only(events, "sandbox_command_finished");
     expect(command!.data).toMatchObject({
       method: "run_command",
@@ -126,12 +109,12 @@ describe("observeSandbox transparency", () => {
   });
 
   test("a thrown runCommand rethrows the same error object and stores result threw", async () => {
+    const attemptId = "att-thrown";
     const raw = createMigratedTestD1();
     const failure = new Error("container not running");
     const observed = observeSandbox(handleOf({ runCommand: async () => Promise.reject(failure) }), {
-      attemptId: ATTEMPT,
+      attemptId,
       progress: progressOf(),
-      db: raw,
     });
 
     let caught: unknown;
@@ -142,12 +125,12 @@ describe("observeSandbox transparency", () => {
     }
 
     expect(caught).toBe(failure);
-    const [command] = only(await settled(raw), "sandbox_command_finished");
+    const [command] = only(await persisted(raw, attemptId), "sandbox_command_finished");
     expect(command!.data).toMatchObject({ method: "run_command", result: "threw", cause: "container not running" });
   });
 
   test("destroyMarked and destroy are forwarded and record nothing", async () => {
-    const raw = createMigratedTestD1();
+    const attemptId = "att-destroy";
     const calls: string[] = [];
     const observed = observeSandbox(
       handleOf({
@@ -159,30 +142,54 @@ describe("observeSandbox transparency", () => {
           calls.push("destroy");
         },
       }),
-      { attemptId: ATTEMPT, progress: progressOf(), db: raw },
+      { attemptId, progress: progressOf() },
     );
 
     expect(await observed.destroyMarked(MARKER, { kind: "retained" })).toBe("stopped");
     await observed.destroy();
 
     expect(calls).toEqual(["destroyMarked", "destroy"]);
-    expect(await settled(raw)).toEqual([]);
+    expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
   });
 
   test("revoke stays absent when the handle has none and is forwarded when it has one", async () => {
-    const raw = createMigratedTestD1();
-    const observed = observeSandbox(handleOf(), { attemptId: ATTEMPT, progress: progressOf(), db: raw });
+    const attemptId = "att-revoke";
+    const observed = observeSandbox(handleOf(), { attemptId, progress: progressOf() });
     expect(observed.revoke).toBeUndefined();
 
     const revoked = observeSandbox(
       handleOf({ revoke: async () => ({ revoked: true, running: false }) }),
-      { attemptId: ATTEMPT, progress: progressOf(), db: raw },
+      { attemptId, progress: progressOf() },
     );
     expect(await revoked.revoke?.()).toEqual({ revoked: true, running: false });
+    expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
   });
 
-  test("a stalled event write cannot delay or change a command", async () => {
-    const stalledAttempt = "attempt-observer-stalled";
+  test("a command returns immediately and the drained batch is persisted later", async () => {
+    const attemptId = "att-handoff";
+    const raw = createMigratedTestD1();
+    const returned = { stdout: "ok", stderr: "", exitCode: 0 };
+    const observed = observeSandbox(handleOf({ runCommand: async () => returned }), {
+      attemptId,
+      progress: progressOf(),
+    });
+
+    const started = Date.now();
+    const result = await observed.runCommand(shellCommand("git status"));
+    const elapsed = Date.now() - started;
+
+    expect(result).toBe(returned);
+    expect(elapsed).toBeLessThan(250);
+    // The paid step only hands the batch over; the diagnostic step persists it.
+    const events = drainSandboxDiagnostics(attemptId);
+    expect(events).toHaveLength(1);
+    await appendAttemptEvents(raw, events);
+    const [command] = only(await readAttemptEvents(raw, attemptId), "sandbox_command_finished");
+    expect(command!.data).toMatchObject({ method: "run_command", result: "ran" });
+  });
+
+  test("a stalled persistence target never reaches the command path", async () => {
+    const attemptId = "att-stalled";
     const statement = {
       bind: () => statement,
       run: async () => ({ meta: { changes: 0 } }),
@@ -194,21 +201,59 @@ describe("observeSandbox transparency", () => {
     } as unknown as D1Like;
     const returned = { stdout: "ok", stderr: "", exitCode: 0 };
     const observed = observeSandbox(handleOf({ runCommand: async () => returned }), {
-      attemptId: stalledAttempt,
+      attemptId,
       progress: progressOf(),
-      db: stalled,
     });
 
-    const started = Date.now();
-    const result = await observed.runCommand(shellCommand("git status"));
+    expect(await observed.runCommand(shellCommand("git status"))).toBe(returned);
+    const events = drainSandboxDiagnostics(attemptId);
+    expect(events).toHaveLength(1);
+    // The later diagnostic step is where the stalled write lives; it is bounded
+    // by the store and never throws.
+    await appendAttemptEvents(stalled, events);
+  });
 
-    expect(result).toBe(returned);
-    expect(Date.now() - started).toBeLessThan(250);
-    await flushSandboxDiagnostics(stalledAttempt, 20);
+  test("a failing persistence target leaves the command result and error identity intact", async () => {
+    const attemptId = "att-broken-db";
+    const broken = {
+      prepare: () => {
+        throw new Error("db down");
+      },
+      batch: async () => {
+        throw new Error("db down");
+      },
+    } as unknown as D1Like;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const returned = { stdout: "ok", stderr: "", exitCode: 0 };
+      const failure = new Error("still broken");
+      const observed = observeSandbox(
+        handleOf({
+          runCommand: async (command) =>
+            String(command).includes("fail") ? Promise.reject(failure) : returned,
+        }),
+        { attemptId, progress: progressOf() },
+      );
+
+      expect(await observed.runCommand(shellCommand("git status"))).toBe(returned);
+      let caught: unknown;
+      try {
+        await observed.runCommand(shellCommand("fail"));
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBe(failure);
+
+      const events = drainSandboxDiagnostics(attemptId);
+      expect(events).toHaveLength(2);
+      expect(await appendAttemptEvents(broken, events)).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("a diagnostic construction failure leaves the command result and error identity intact", async () => {
-    const raw = createMigratedTestD1();
+    const attemptId = "att-diag-throw";
     const failure = new Error("command still broken");
     const progress = progressOf();
     Object.defineProperty(progress, "failureStage", {
@@ -222,7 +267,7 @@ describe("observeSandbox transparency", () => {
         runCommand: async (command) =>
           String(command).includes("fail") ? Promise.reject(failure) : returned,
       }),
-      { attemptId: ATTEMPT, progress, db: raw },
+      { attemptId, progress },
     );
 
     expect(await observed.runCommand(shellCommand("git status"))).toBe(returned);
@@ -235,56 +280,49 @@ describe("observeSandbox transparency", () => {
     expect(caught).toBe(failure);
 
     const run: MarkedRun = { kind: "ran", stdout: "{}", stderr: "", exitCode: 0, evidence: evidenceOf() };
-    const paid = observeSandbox(handleOf({ runMarked: async () => run }), {
-      attemptId: ATTEMPT,
-      progress,
-      db: raw,
-    });
+    const paid = observeSandbox(handleOf({ runMarked: async () => run }), { attemptId, progress });
     expect(
-      await paid.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId: ATTEMPT, redact: [] }),
+      await paid.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] }),
     ).toBe(run);
-    expect(await settled(raw)).toEqual([]);
+    expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
   });
 
-  test("a stalled diagnostic never replaces a successful buffered JSON result", async () => {
-    const raw = createMigratedTestD1();
+  test("a deep buffered JSON document never replaces a successful result", async () => {
+    const attemptId = "att-deep";
     // A deeply nested one-line document makes the recursive sanitizer throw;
     // with secrets present it must still not escape as a command failure.
     const deep = `${"[".repeat(20_000)}${"]".repeat(20_000)}`;
     const returned = { stdout: "", stderr: `${deep}\n`, exitCode: 0 };
     const observed = observeSandbox(handleOf({ runCommand: async () => returned }), {
-      attemptId: ATTEMPT,
+      attemptId,
       progress: progressOf(["deep-secret-9f3a2b"]),
-      db: raw,
     });
 
     expect(await observed.runCommand(shellCommand("cat deep.json"))).toBe(returned);
-    await settled(raw);
+    drainSandboxDiagnostics(attemptId);
   });
 });
 
 describe("observeSandbox paid exec evidence", () => {
   test("a runMarked with evidence stores one command event, one output per stream, milestones, notices, facts and the result", async () => {
+    const attemptId = "att-paid";
     const raw = createMigratedTestD1();
-    const counted = countingDb(raw);
     const evidence = evidenceOf();
     const run: MarkedRun = { kind: "ran", stdout: "{}", stderr: "tail\n", exitCode: 0, evidence };
     const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
-      attemptId: ATTEMPT,
+      attemptId,
       progress: progressOf(),
-      db: counted.db,
     });
 
     const result = await observed.runMarked(
       MARKER,
       shellCommand("bun runner.ts"),
       { cwd: "/workspace", env: { PROVIDER_KEY: "unshaped-secret-9f3a2b" } },
-      { attemptId: ATTEMPT, redact: [] },
+      { attemptId, redact: [] },
     );
 
     expect(result).toBe(run);
-    const events = await settled(counted.db);
-    expect(counted.batches()).toBe(1);
+    const events = await persisted(raw, attemptId);
     const commands = only(events, "sandbox_command_finished");
     expect(commands).toHaveLength(1);
     expect(commands[0]!.data).toMatchObject({
@@ -320,21 +358,22 @@ describe("observeSandbox paid exec evidence", () => {
   });
 
   test("a runMarked without evidence stores the command event only", async () => {
+    const attemptId = "att-paid-lost";
     const raw = createMigratedTestD1();
     const observed = observeSandbox(
       handleOf({ runMarked: async () => ({ kind: "reply-lost", cause: "socket closed" }) }),
-      { attemptId: ATTEMPT, progress: progressOf(), db: raw },
+      { attemptId, progress: progressOf() },
     );
 
     const result = await observed.runMarked(
       MARKER,
       shellCommand("bun runner.ts"),
       { deadlineEpochMs: Date.now() + 60_000 },
-      { attemptId: ATTEMPT, redact: [] },
+      { attemptId, redact: [] },
     );
 
     expect(result).toEqual({ kind: "reply-lost", cause: "socket closed" });
-    const events = await settled(raw);
+    const events = await persisted(raw, attemptId);
     expect(only(events, "sandbox_command_finished")).toHaveLength(1);
     expect(events).toHaveLength(1);
     expect(events[0]!.data).toMatchObject({
@@ -348,10 +387,11 @@ describe("observeSandbox paid exec evidence", () => {
   });
 
   test("env values never reach a stored field while their names do", async () => {
+    const attemptId = "att-env";
     const raw = createMigratedTestD1();
     const observed = observeSandbox(
       handleOf({ runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }) }),
-      { attemptId: ATTEMPT, progress: progressOf(["ghs_exact_secret_1234"]), db: raw },
+      { attemptId, progress: progressOf(["ghs_exact_secret_1234"]) },
     );
 
     await observed.runCommand(shellCommand("git fetch"), {
@@ -362,13 +402,14 @@ describe("observeSandbox paid exec evidence", () => {
       },
     });
 
-    const [command] = only(await settled(raw), "sandbox_command_finished");
+    const [command] = only(await persisted(raw, attemptId), "sandbox_command_finished");
     expect(command!.data.env_keys).toEqual(["GITHUB_TOKEN", "REVIEW_PROVIDER_KEY"]);
     expect(JSON.stringify(command)).not.toContain("ghs_exact_secret_1234");
     expect(JSON.stringify(command)).not.toContain("provider-secret-abcd");
   });
 
   test("a secret in a JSON stderr line and a raw secret in stdout do not survive in the tails", async () => {
+    const attemptId = "att-secret-tails";
     const raw = createMigratedTestD1();
     const secret = "unshaped-credential-9f3a2b";
     const observed = observeSandbox(
@@ -379,18 +420,19 @@ describe("observeSandbox paid exec evidence", () => {
           exitCode: 0,
         }),
       }),
-      { attemptId: ATTEMPT, progress: progressOf([secret]), db: raw },
+      { attemptId, progress: progressOf([secret]) },
     );
 
     await observed.runCommand(shellCommand("git fetch"));
 
-    const [command] = only(await settled(raw), "sandbox_command_finished");
+    const [command] = only(await persisted(raw, attemptId), "sandbox_command_finished");
     expect(command!.data.stdout_tail).toBe("plain output token [REDACTED]\n");
     expect(command!.data.stderr_tail).not.toContain(secret);
     expect(JSON.stringify(command)).not.toContain(secret);
   });
 
   test("an escaped credential used as a JSON object key is redacted before it is stored", async () => {
+    const attemptId = "att-json-key";
     const raw = createMigratedTestD1();
     const secret = 'quote"back\\slash-9f3a2b';
     const observed = observeSandbox(
@@ -401,12 +443,12 @@ describe("observeSandbox paid exec evidence", () => {
           exitCode: 0,
         }),
       }),
-      { attemptId: ATTEMPT, progress: progressOf([secret]), db: raw },
+      { attemptId, progress: progressOf([secret]) },
     );
 
     await observed.runCommand(shellCommand("git fetch"));
 
-    const [command] = only(await settled(raw), "sandbox_command_finished");
+    const [command] = only(await persisted(raw, attemptId), "sandbox_command_finished");
     const stored = String(command!.data.stderr_tail);
     expect(stored).not.toContain(secret);
     expect(stored).not.toContain(JSON.stringify(secret).slice(1, -1));
@@ -414,6 +456,7 @@ describe("observeSandbox paid exec evidence", () => {
   });
 
   test("stream metadata comes from kept original bytes, clamped to the total", async () => {
+    const attemptId = "att-kept";
     const raw = createMigratedTestD1();
     const evidence = evidenceOf({
       stdout_bytes: 100,
@@ -425,14 +468,13 @@ describe("observeSandbox paid exec evidence", () => {
     });
     const run: MarkedRun = { kind: "ran", stdout: "partial", stderr: "tail", exitCode: 0, evidence };
     const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
-      attemptId: ATTEMPT,
+      attemptId,
       progress: progressOf(),
-      db: raw,
     });
 
-    await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId: ATTEMPT, redact: [] });
+    await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] });
 
-    const outputs = only(await settled(raw), "sandbox_output");
+    const outputs = only(await persisted(raw, attemptId), "sandbox_output");
     const stdout = outputs.find((event) => event.data.stream === "stdout")!;
     const stderr = outputs.find((event) => event.data.stream === "stderr")!;
     expect(stdout.data).toMatchObject({ bytes_total: 100, bytes_kept: 40, truncated: true });
@@ -440,6 +482,7 @@ describe("observeSandbox paid exec evidence", () => {
   });
 
   test("ordinary seat coverage survives persistence with its scope", async () => {
+    const attemptId = "att-coverage";
     const raw = createMigratedTestD1();
     const evidence = evidenceOf({
       result: {
@@ -457,14 +500,13 @@ describe("observeSandbox paid exec evidence", () => {
     });
     const run: MarkedRun = { kind: "ran", stdout: "{}", stderr: "", exitCode: 0, evidence };
     const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
-      attemptId: ATTEMPT,
+      attemptId,
       progress: progressOf(),
-      db: raw,
     });
 
-    await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId: ATTEMPT, redact: [] });
+    await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] });
 
-    const [summary] = only(await settled(raw), "runner_result");
+    const [summary] = only(await persisted(raw, attemptId), "runner_result");
     expect(summary!.data).toMatchObject({
       coverage: {
         seatsTotal: 3,
@@ -475,52 +517,8 @@ describe("observeSandbox paid exec evidence", () => {
           { seat: "seat-beta", scope: '["src/c.ts"]', reason: "cap" },
         ],
       },
+      omission_complete: true,
     });
     expect(summary!.data.truncated).toBeUndefined();
-  });
-
-  test("a failing appendAttemptEvents leaves the returned result and the thrown error unchanged", async () => {
-    const broken = {
-      prepare: () => {
-        throw new Error("db down");
-      },
-      batch: async () => {
-        throw new Error("db down");
-      },
-    } as unknown as D1Like;
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const returned = { stdout: "ok", stderr: "", exitCode: 0 };
-      const failure = new Error("still broken");
-      const observed = observeSandbox(
-        handleOf({
-          runCommand: async (command) =>
-            String(command).includes("fail") ? Promise.reject(failure) : returned,
-        }),
-        { attemptId: ATTEMPT, progress: progressOf(), db: broken },
-      );
-
-      expect(await observed.runCommand(shellCommand("git status"))).toBe(returned);
-      let caught: unknown;
-      try {
-        await observed.runCommand(shellCommand("fail"));
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBe(failure);
-
-      const run: MarkedRun = { kind: "ran", stdout: "{}", stderr: "", exitCode: 0, evidence: evidenceOf() };
-      const paid = observeSandbox(handleOf({ runMarked: async () => run }), {
-        attemptId: ATTEMPT,
-        progress: progressOf(),
-        db: broken,
-      });
-      expect(
-        await paid.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId: ATTEMPT, redact: [] }),
-      ).toBe(run);
-      await flushSandboxDiagnostics(ATTEMPT);
-    } finally {
-      warn.mockRestore();
-    }
   });
 });
