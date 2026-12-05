@@ -2,7 +2,8 @@
  * why: the split only pays off if the first paint stops shipping route pages,
  * Recharts, the admin console copy and the inactive locale. Source-shape
  * assertions cannot prove a chunk boundary, so this builds the real Vite
- * output and measures what `index.html` makes the browser fetch.
+ * output, follows the entry's TRANSITIVE STATIC import graph, and measures what
+ * the browser loads before any dynamic import resolves.
  */
 import { beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
@@ -20,14 +21,41 @@ const ASSETS = join(DIST, "app-assets");
  */
 const PRE_SPLIT_ENTRY_GZIP = 381_888;
 
-/** A workspace-only Chinese string, absent from the English entry. */
-const INACTIVE_LOCALE_MARKER = "运行时 harness";
-/** Admin-only English copy (never rendered by the workspace shell). */
-const ADMIN_MARKER = "Queued work is not cancelled.";
+/**
+ * Code that must live outside the static entry graph. The string markers are
+ * literals unique to the owning chunk: i18n keys for pages (the page modules
+ * carry their own keys) and library/console copy for the rest. A marker found
+ * in the graph means that code was folded into the entry.
+ */
+const NON_ENTRY_CODE: ReadonlyArray<{ name: string; marker: string }> = [
+  { name: "Recharts", marker: "recharts" },
+  { name: "the inactive (zh_CN) locale", marker: "运行时 harness" },
+  { name: "admin console copy", marker: "Queued work is not cancelled." },
+  { name: "TargetsPage", marker: "targets.tabInsights" },
+  { name: "AppsPage", marker: "apps.availableTitle" },
+  { name: "SettingsPage", marker: "settings.confirmRemoveCustomTitle" },
+  { name: "AppInstallationFlow", marker: "apps.installFlow.addTitle" },
+];
 
 let entryFiles: string[] = [];
-let entryText = "";
+let graph: Set<string>;
 let assetText = new Map<string, string>();
+
+/** JS files the document itself asks for: module scripts + modulepreloads. */
+function htmlEntryFiles(html: string): string[] {
+  return [...new Set([...html.matchAll(/\/app-assets\/([^"]+\.js)/g)].map((match) => match[1]!))];
+}
+
+/**
+ * The chunk's static imports/re-exports. Dynamic imports use backticks and
+ * `import(...)`, so they are never collected here.
+ */
+function staticImportTargets(code: string): string[] {
+  const specifiers: string[] = [];
+  for (const match of code.matchAll(/\bfrom\s*["']([^"']+)["']/g)) specifiers.push(match[1]!);
+  for (const match of code.matchAll(/\bimport\s*["']([^"']+)["']/g)) specifiers.push(match[1]!);
+  return specifiers.filter((specifier) => specifier.startsWith("./") && specifier.endsWith(".js"));
+}
 
 beforeAll(() => {
   const build = Bun.spawnSync(["bun", "run", "build:spa"], {
@@ -40,57 +68,47 @@ beforeAll(() => {
   });
   expect(build.exitCode, build.stderr.toString()).toBe(0);
 
-  const html = readFileSync(join(DIST, "index.html"), "utf8");
-  entryFiles = [
-    ...new Set([...html.matchAll(/\/app-assets\/([^"]+\.js)/g)].map((match) => match[1]!)),
-  ];
-  entryText = entryFiles.map((file) => readFileSync(join(ASSETS, file), "utf8")).join("\n");
-
+  entryFiles = htmlEntryFiles(readFileSync(join(DIST, "index.html"), "utf8"));
   for (const file of readdirSync(ASSETS).filter((name) => name.endsWith(".js"))) {
     assetText.set(file, readFileSync(join(ASSETS, file), "utf8"));
   }
-});
 
-function chunksContaining(marker: string): string[] {
-  return [...assetText]
-    .filter(([, code]) => code.includes(marker))
-    .map(([file]) => file);
-}
+  graph = new Set(entryFiles);
+  const queue = [...entryFiles];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    const code = assetText.get(file);
+    if (code === undefined) throw new Error(`entry graph names a missing asset: ${file}`);
+    for (const specifier of staticImportTargets(code)) {
+      const target = specifier.slice(2);
+      if (graph.has(target)) continue;
+      graph.add(target);
+      queue.push(target);
+    }
+  }
+});
 
 function gzipOf(file: string): number {
   return gzipSync(readFileSync(join(ASSETS, file))).length;
 }
 
 describe("workspace entry bundle budget", () => {
+  test("index.html has a nonempty static entry graph", () => {
+    expect(entryFiles.length).toBeGreaterThan(0);
+    expect(graph.size).toBeGreaterThanOrEqual(entryFiles.length);
+  });
+
   test("entry gzip drops at least 50% versus the pre-split baseline", () => {
-    const entryGzip = entryFiles.reduce((total, file) => total + gzipOf(file), 0);
+    const entryGzip = [...graph].reduce((total, file) => total + gzipOf(file), 0);
     expect(entryGzip).toBeLessThanOrEqual(PRE_SPLIT_ENTRY_GZIP / 2);
   });
 
-  test("Recharts arrives only with the lazily loaded insights tab", () => {
-    expect(entryText).not.toContain("recharts");
-    const rechartsChunks = chunksContaining("recharts");
-    expect(rechartsChunks.length).toBeGreaterThan(0);
-    expect(rechartsChunks.some((file) => entryFiles.includes(file))).toBe(false);
-  });
-
-  test("the inactive locale is its own chunk, never part of the entry", () => {
-    expect(entryText).not.toContain(INACTIVE_LOCALE_MARKER);
-    const localeChunks = chunksContaining(INACTIVE_LOCALE_MARKER);
-    expect(localeChunks.length).toBeGreaterThan(0);
-    expect(localeChunks.some((file) => entryFiles.includes(file))).toBe(false);
-  });
-
-  test("admin console copy stays out of the workspace entry", () => {
-    expect(entryText).not.toContain(ADMIN_MARKER);
-    const adminChunks = chunksContaining(ADMIN_MARKER);
-    expect(adminChunks.length).toBeGreaterThan(0);
-    expect(adminChunks.some((file) => entryFiles.includes(file))).toBe(false);
-  });
-
-  test("route pages and the installation flow are not part of the entry", () => {
-    for (const chunk of ["TargetsPage", "AppsPage", "SettingsPage", "AppInstallationFlow"]) {
-      expect(entryFiles.some((file) => file.startsWith(`${chunk}-`))).toBe(false);
-    }
+  test.each(NON_ENTRY_CODE)("$name stays outside the static entry graph", ({ marker }: { marker: string }) => {
+    const inGraph = [...graph].filter((file) => assetText.get(file)?.includes(marker));
+    expect(inGraph).toEqual([]);
+    const outsideGraph = [...assetText].filter(
+      ([file, code]) => !graph.has(file) && code.includes(marker),
+    );
+    expect(outsideGraph.length).toBeGreaterThan(0);
   });
 });

@@ -9,6 +9,13 @@ import { APP_ASSET_CACHE_CONTROL } from "./src/spa/routes.ts";
 const spaRoot = fileURLToPath(new URL("./src/spa", import.meta.url));
 /** The module's single public entry; the alias resolves to this file, not the directory. */
 const designSystemPath = fileURLToPath(new URL("./src/design-system/index.ts", import.meta.url));
+/**
+ * `src/i18n/t.ts` seeds its synchronous fallback (unit tests, scripts) from
+ * `./fallback`. The browser entry awaits its active-locale chunk before the
+ * first render, so the client build swaps in an empty module: the fallback's
+ * dictionaries never enter the initial JS graph.
+ */
+const i18nFallbackStubPath = fileURLToPath(new URL("./src/i18n/fallback.stub.ts", import.meta.url));
 
 /**
  * The hashed bundle is served straight from the Workers assets edge
@@ -41,6 +48,7 @@ export default defineConfig({
       // fails, which is what the boundary test asserts statically.
       { find: /^@design-system$/, replacement: designSystemPath },
       { find: /^@\//, replacement: `${spaRoot}/` },
+      { find: /^\.\/fallback$/, replacement: i18nFallbackStubPath },
     ],
   },
   root: "src/spa",

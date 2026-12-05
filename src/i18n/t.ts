@@ -1,4 +1,5 @@
 import type { Dictionary, WorkspaceDictionary } from "./en";
+import { fallbackDictionaries } from "./fallback";
 import type { Locale } from "./resolve";
 
 /**
@@ -6,10 +7,15 @@ import type { Locale } from "./resolve";
  * only its active locale (no admin keys); the admin entry registers the active
  * locale plus the admin surface. `initLocaleMessages` fills this before the
  * first render, so every component keeps calling the synchronous `t()`.
+ *
+ * The registry starts from the synchronous fallback so a caller that runs
+ * before initialization (unit tests, scripts) still gets real copy. The
+ * browser build stubs the fallback to nothing — its entry always awaits the
+ * active-locale chunk first.
  */
 export type LocaleMessages = WorkspaceDictionary | Dictionary;
 
-export const dictionaries: Partial<Record<Locale, LocaleMessages>> = {};
+export const dictionaries: Partial<Record<Locale, LocaleMessages>> = { ...fallbackDictionaries };
 
 /** Register one locale's copy. Only the pre-render bootstrap calls this. */
 export function registerLocaleMessages(locale: Locale, messages: LocaleMessages): void {
@@ -36,8 +42,8 @@ export function t(
   key: DictionaryKey,
   params?: Record<string, string | number>,
 ): string {
-  // No registered copy yet (a test boot, or the pre-render fallback) renders
-  // the key instead of crashing; the entry registers before its first render.
+  // A caller before initialization still resolves through the synchronous
+  // fallback seeded into the registry; the key is the last resort.
   const messages = dictionaries[locale];
   const template = messages === undefined ? key : lookup(messages, key);
   if (!params) return template;
