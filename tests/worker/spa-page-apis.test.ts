@@ -183,6 +183,53 @@ test("concurrent settings reads: one batch reports the first section's error, ne
   }
 });
 
+test("standalone settings reads keep the first section's error when a later key read rejects first", async () => {
+  const db = await seededWorld();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let keyAttempted = false;
+  let keyStarted!: () => void;
+  const laterRead = new Promise<void>((resolve) => { keyStarted = resolve; });
+  function wrap(statement: D1StatementLike, sql: string): D1StatementLike {
+    return new Proxy(statement, {
+      get(target, property) {
+        if (property === "bind") return (...args: unknown[]) => wrap(target.bind(...args), sql);
+        if (property === "all" && sql.includes("FROM webhook_deliveries")) {
+          return async () => { await held; throw new TypeError("earlier delivery-summary failure"); };
+        }
+        if (property === "all" && sql.includes("SELECT * FROM bot_provider_keys WHERE bot_id")) {
+          return async () => { keyAttempted = true; keyStarted(); throw new SecretboxKeyError("later key failure"); };
+        }
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // NO `batch` on the binding: this is the ordered per-statement fallback.
+    const pending = get("/dashboard/default/api/review-bots/app-mallory/settings", "octocat", makeEnv({
+      prepare: (sql: string) => wrap(db.prepare(sql), sql),
+    }));
+    // The later provider-key read rejects FIRST, while the delivery read is held.
+    await laterRead;
+    expect(keyAttempted).toBe(true);
+    release();
+    const response = await pending;
+    expect(response.status).toBe(500);
+    // Declared order wins: the earlier delivery error is what surfaces.
+    expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).toContainEqual(expect.objectContaining({
+      event: "dashboard_settings", stage: "api_render", error_type: "TypeError", key_error: false,
+    }));
+    expect(warnings.mock.calls.map(([line]) => JSON.parse(String(line)))).not.toContainEqual(expect.objectContaining({
+      key_error: true,
+    }));
+  } finally {
+    release();
+    warnings.mockRestore();
+  }
+});
+
 describe("the retired deployment-level members face", () => {
   test("GET /dashboard/api/members is gone; the workspace face serves", async () => {
     const env = makeEnv(await seededWorld());

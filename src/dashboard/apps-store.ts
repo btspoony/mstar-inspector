@@ -1157,7 +1157,7 @@ const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
         WHERE ai.workspace_id = ?1
           AND NOT EXISTS (SELECT 1 FROM app_workspaces m
                            WHERE m.app_id = ai.github_app_id AND m.workspace_id = ?1)
-        ORDER BY created_at, id`;
+        ORDER BY created_at DESC, id`;
 
 /**
  * The `installation` webhook's writes. `authoritative` is a created/confirmed

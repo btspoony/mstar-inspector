@@ -192,6 +192,32 @@ describe("Task 4 D1 wave and statement budgets", () => {
     expect(quotaProfileLookups.length).toBeLessThanOrEqual(1);
   });
 
+  test("the Apps list answers newest-first (created_at DESC, id)", async () => {
+    const { db, appId } = await seedWorkspaceWorld();
+    const box = createSecretbox(ENCRYPTION_KEY);
+    const pem = await testAppPem();
+    await createReviewBotsStore(db).createApp({
+      id: "app-acme-newer",
+      githubAppId: 9102,
+      githubSlug: "acme-newer",
+      name: "Acme Newer",
+      privateKeyEnc: await box.encryptSecret(pem, "github_apps.private_key_enc:app-acme-newer"),
+      webhookSecretEnc: await box.encryptSecret("newer-secret", "github_apps.webhook_secret_enc:app-acme-newer"),
+      createdBy: OWNER,
+      workspaceId: "ws-acme",
+      maxApps: null,
+    });
+    // Deterministic stamps: the answer orders by them, not by insert timing.
+    const stamp = db.raw.prepare("UPDATE github_apps SET created_at = ? WHERE id = ?");
+    stamp.run("2026-10-01T00:00:00.000Z", appId);
+    stamp.run("2026-10-02T00:00:00.000Z", "app-acme-newer");
+
+    const res = await worker.fetch(await authedGet("/dashboard/acme/api/apps"), envFor(db));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { apps: Array<{ github_app_id: number }> };
+    expect(body.apps.map((app) => app.github_app_id)).toEqual([9102, 9101]);
+  });
+
   test("appDetailSettingsRoute fits in <=2 route waves for both manager and member without leaking D4 fields", async () => {
     const { db } = await seedWorkspaceWorld();
     for (const login of [OWNER, MEMBER]) {
