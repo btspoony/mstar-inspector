@@ -234,7 +234,7 @@ async function mountScenario(
       return wireJson(buildTargetsApiPayload(scenario));
     }
     if (url.endsWith("/api/apps")) return wireJson(buildAppsApiPayload(scenario));
-    const repoMatch = /\/api\/apps\/(\d+)\/installation-repositories$/.exec(url);
+    const repoMatch = /\/api\/apps\/(\d+)\/installation-repositories(\?.*)?$/.exec(url);
     if (repoMatch) {
       const appRepos = scenario.repositoriesByApp[repoMatch[1] ?? ""] ?? [];
       return wireJson({
@@ -1028,6 +1028,27 @@ describe("add-repository dialog prototype acceptance contract", () => {
       expect(view.dialog() === null).toBe(true);
     } finally {
       deferred.resolve?.(wireJson({ created: [], duplicates: [] }, 201));
+      await view.unmount();
+    }
+  });
+
+  test("the repositories step re-reads through ?refresh=1 on demand", async () => {
+    const view = await mountScenario(FIXTURE.scenarios.multi, "en");
+    try {
+      const repoCalls = () =>
+        view.requests.filter((req) => req.url.includes("/installation-repositories"));
+      expect(repoCalls()).toHaveLength(1);
+      expect(repoCalls()[0]?.url).not.toContain("refresh=1");
+
+      const refresh = [...(view.dialog()?.querySelectorAll("button") ?? [])].find(
+        (button) =>
+          button.getAttribute("aria-label") === t("en", "targets.addDialog.refreshRepos"),
+      );
+      await view.click(refresh as unknown as DomElement);
+
+      expect(repoCalls()).toHaveLength(2);
+      expect(repoCalls()[1]?.url).toContain("refresh=1");
+    } finally {
       await view.unmount();
     }
   });

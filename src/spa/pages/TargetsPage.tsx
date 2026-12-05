@@ -9,7 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeft, ArrowUpRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Check, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -491,6 +491,7 @@ export function AddRepositoryDialogBody({
   onSelectApp,
   onToggleRepo,
   onRetryRepositories,
+  onRefreshRepositories,
   onRetryApps,
   onSubmit,
   onCancel,
@@ -523,6 +524,8 @@ export function AddRepositoryDialogBody({
   onSelectApp?: (next: string) => void;
   onToggleRepo?: (repoId: number) => void;
   onRetryRepositories?: () => void;
+  /** Forces the server to walk GitHub again instead of its 30s cache. */
+  onRefreshRepositories?: () => void;
   onSubmit?: () => void;
   onCancel?: () => void;
 }) {
@@ -845,15 +848,29 @@ export function AddRepositoryDialogBody({
           >
             <div className="flex items-center justify-between gap-2">
               <StepTitle label={t(locale, "targets.addDialog.stepRepos")} disabled={!step2Enabled} />
-              {!step2Enabled ? (
-                <span className="text-xs text-(--text-muted)">
-                  {t(locale, "targets.addDialog.waitingForApp")}
-                </span>
-              ) : selectedRepoIds.size > 0 ? (
-                <span className="text-xs text-(--text-muted) tabular-nums">
-                  {t(locale, "targets.addDialog.selectedCount", { count: selectedRepoIds.size })}
-                </span>
-              ) : null}
+              <div className="flex items-center gap-2">
+                {!step2Enabled ? (
+                  <span className="text-xs text-(--text-muted)">
+                    {t(locale, "targets.addDialog.waitingForApp")}
+                  </span>
+                ) : selectedRepoIds.size > 0 ? (
+                  <span className="text-xs text-(--text-muted) tabular-nums">
+                    {t(locale, "targets.addDialog.selectedCount", { count: selectedRepoIds.size })}
+                  </span>
+                ) : null}
+                {step2Enabled ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={t(locale, "targets.addDialog.refreshRepos")}
+                    disabled={repositories.state === "loading"}
+                    onClick={onRefreshRepositories}
+                  >
+                    <RefreshCw aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </div>
             </div>
 
             {!step2Enabled ? (
@@ -1006,7 +1023,7 @@ export function AddRepositoryDialog({
   }, []);
   const requestRef = useRef(0);
   const loadRepositories = useCallback(
-    async (targetAppId: string): Promise<void> => {
+    async (targetAppId: string, refresh = false): Promise<void> => {
       const request = ++requestRef.current;
       if (targetAppId === "") {
         setRepositories({ state: "loading" });
@@ -1015,7 +1032,9 @@ export function AddRepositoryDialog({
       setRepositories({ state: "loading" });
       try {
         const parsed = parseInstallationRepositories(
-          await fetchJson(`${base}/api/apps/${targetAppId}/installation-repositories`),
+          await fetchJson(
+            `${base}/api/apps/${targetAppId}/installation-repositories${refresh ? "?refresh=1" : ""}`,
+          ),
         );
         if (requestRef.current !== request) return;
         setRepositories(
@@ -1211,6 +1230,7 @@ export function AddRepositoryDialog({
             });
           }}
           onRetryRepositories={() => void loadRepositories(appId)}
+          onRefreshRepositories={() => void loadRepositories(appId, true)}
           onSubmit={() => void submit()}
           onCancel={() => {
             resetDialog();

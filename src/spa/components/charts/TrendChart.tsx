@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { chartClasses } from "./chartSlots";
@@ -21,7 +22,7 @@ const X_LABEL_MAX_VISIBLE = 8;
 const REVIEWS = chartClasses(5);
 const FINDINGS = chartClasses(3);
 
-export function TrendChart({
+export const TrendChart = memo(function TrendChart({
   points,
   seriesLabels,
   ariaLabel,
@@ -86,4 +87,4 @@ export function TrendChart({
       </RBarChart>
     </div>
   );
-}
+});

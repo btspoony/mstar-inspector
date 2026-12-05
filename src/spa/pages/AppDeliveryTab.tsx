@@ -43,6 +43,25 @@ export type DeliverySummaryLine = {
   last_webhook_at: string | null;
 };
 
+/** The repo/type filter vocabulary read once from the facet-bearing payload. */
+export type DeliveryFacets = { repos: string[]; types: string[] };
+
+/**
+ * A page read with `include_facets=0` carries empty repo/type lists; the
+ * facets the tab already read stay its filter vocabulary.
+ */
+export function withDeliveryFacets(
+  page: DeliveryStatusPage,
+  facets: DeliveryFacets | null,
+): DeliveryStatusPage {
+  if (facets === null) return page;
+  return {
+    ...page,
+    repos: page.repos.length > 0 ? page.repos : facets.repos,
+    types: page.types.length > 0 ? page.types : facets.types,
+  };
+}
+
 export function AppDeliveryTab({
   locale,
   appId,
@@ -68,16 +87,28 @@ export function AppDeliveryTab({
   const forceNextRead = useRef(false);
   const latestPage = useRef<DeliveryStatusPage | null>(page);
   latestPage.current = page;
+  // Tab-owned facet vocabulary: read once from the first payload that
+  // carried it, then reused while later pages ask for rows only.
+  const facets = useRef<DeliveryFacets | null>(
+    page === null ? null : { repos: page.repos, types: page.types },
+  );
 
   useEffect(() => {
     let cancelled = false;
     const force = forceNextRead.current;
     forceNextRead.current = false;
+    const includeFacets = facets.current === null;
     const cached = cachedApiJson<unknown>(
-      appDeliveriesUrl(apiBase(), appId, filters, offset),
+      appDeliveriesUrl(apiBase(), appId, filters, offset, includeFacets),
       { force },
     );
-    const snapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
+    const settle = (parsed: DeliveryStatusPage): DeliveryStatusPage => {
+      const merged = withDeliveryFacets(parsed, facets.current);
+      if (includeFacets) facets.current = { repos: merged.repos, types: merged.types };
+      return merged;
+    };
+    const parsedSnapshot = cached.snapshot === null ? null : parseDeliveryPage(cached.snapshot);
+    const snapshot = parsedSnapshot === null ? null : settle(parsedSnapshot);
     const warm = snapshot ?? (force ? latestPage.current : null);
     setRefreshing(force);
     if (!force) setNotice(null);
@@ -102,7 +133,7 @@ export function AppDeliveryTab({
           }
           return;
         }
-        setPage(parsed);
+        setPage(settle(parsed));
         setState("ok");
         setNotice(null);
       })

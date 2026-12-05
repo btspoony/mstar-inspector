@@ -11,6 +11,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   StatusBadge,
 } from "@design-system";
 import { cachedApiJson, normalizeCacheKey } from "../query-cache";
@@ -207,9 +208,14 @@ export function AppPullRequestsTab({
     <div className="flex flex-col gap-6" aria-busy={current.kind === "loading" || refreshing}>
       {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {current.kind === "loading" && current.rows === null ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {t(locale, "common.loading")}
-        </p>
+        <div data-slot="pr-list-skeleton" role="status" className="flex flex-col gap-2">
+          <span className="sr-only">{t(locale, "common.loading")}</span>
+          <div aria-hidden="true" className="flex flex-col gap-2">
+            {Array.from({ length: 4 }, (_, row) => (
+              <Skeleton key={row} className="h-10 w-full rounded-md" />
+            ))}
+          </div>
+        </div>
       ) : null}
       <div className="flex flex-wrap items-center justify-end gap-3">
         <Select

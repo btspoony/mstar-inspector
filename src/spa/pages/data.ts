@@ -1923,18 +1923,24 @@ export function scopedPullRequestsUrl(base: string, scope: ReadScope, repo?: str
  * The delivery-status read URL. Filters and paging are REQUEST parameters, so
  * the server narrows and pages BEFORE the response exists — the tab never
  * hides rows it already holds. An unset filter is simply absent from the query.
+ * `includeFacets: false` adds `include_facets=0`, which skips the two facet
+ * scans for a page whose repos/types the tab already cached.
  */
 export function appDeliveriesUrl(
   base: string,
   appId: string,
   filters: DeliveryFilters,
   offset: number,
+  includeFacets = true,
 ): string {
   const params = new URLSearchParams();
   if (filters.repo !== "") params.set("repo", filters.repo);
   if (filters.since !== "") params.set("since", filters.since);
   if (filters.type !== "") params.set("type", filters.type);
   if (offset > 0) params.set("offset", String(offset));
+  // The first read carries the repo/type facets; later pages reuse them
+  // instead of paying the server's two DISTINCT scans again.
+  if (!includeFacets) params.set("include_facets", "0");
   const query = params.toString();
   const path = `${base}/api/apps/${encodeURIComponent(appId)}/deliveries`;
   return query === "" ? path : `${path}?${query}`;

@@ -10,6 +10,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -388,10 +389,33 @@ export function PullRequestDetail({
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
         ) : (
-          <p role="status" className="text-sm text-muted-foreground">
-            {t(locale, "common.loading")}
-          </p>
+          <div data-slot="pr-detail-skeleton" role="status" className="flex flex-col gap-3">
+            <span className="sr-only">{t(locale, "common.loading")}</span>
+            <div aria-hidden="true" className="flex flex-col gap-3">
+              <Skeleton className="h-7 w-2/3" />
+              <Skeleton className="h-4 w-1/3" />
+              <Skeleton className="h-24 w-full rounded-md" />
+              <Skeleton className="h-40 w-full rounded-md" />
+            </div>
+          </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The record families' loading face — a few row shapes at the list's own
+ * height, so switching families never collapses the panel to a text line.
+ */
+function RecordSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
+  return (
+    <div data-slot="record-list-skeleton" role="status" className="flex flex-col gap-2">
+      <span className="sr-only">{t(locale, "common.loading")}</span>
+      <div aria-hidden="true" className="flex flex-col gap-2">
+        {Array.from({ length: 3 }, (_, row) => (
+          <Skeleton key={row} className="h-16 w-full rounded-md" />
+        ))}
       </div>
     </div>
   );
@@ -719,9 +743,7 @@ export function PullRequestDetailView({
                 />
               ) : findingsPage === null ? (
                 records.findings.status === "loading" ? (
-                  <p role="status" className="text-sm text-(--text-muted)">
-                    {t(locale, "common.loading")}
-                  </p>
+                  <RecordSkeleton locale={locale} />
                 ) : (
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFindings")}</p>
                 )
@@ -829,9 +851,7 @@ export function PullRequestDetailView({
                 />
               ) : reviewsPage === null ? (
                 records.reviews.status === "loading" ? (
-                  <p role="status" className="text-sm text-(--text-muted)">
-                    {t(locale, "common.loading")}
-                  </p>
+                  <RecordSkeleton locale={locale} />
                 ) : (
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
                 )
@@ -1132,9 +1152,7 @@ export function PullRequestDetailView({
                 />
               ) : failuresPage === null ? (
                 records.failures.status === "loading" ? (
-                  <p role="status" className="text-sm text-(--text-muted)">
-                    {t(locale, "common.loading")}
-                  </p>
+                  <RecordSkeleton locale={locale} />
                 ) : (
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
                 )

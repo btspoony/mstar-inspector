@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
-import { AppDeliveryTab } from "../../src/spa/pages/AppDeliveryTab";
+import { AppDeliveryTab, withDeliveryFacets } from "../../src/spa/pages/AppDeliveryTab";
 import { installDom } from "./dom";
 
 const EMPTY_PAGE = { deliveries: [], total: 0, repos: [], types: [] };
@@ -170,5 +170,90 @@ describe("delivery refresh bypasses freshness", () => {
     } finally {
       await tab.unmount();
     }
+  });
+});
+
+
+describe("delivery facets are read once and reused", () => {
+  const FACETED = { deliveries: [], total: 40, repos: ["acme/web"], types: ["pull_request"] };
+  const ROWS_ONLY = { deliveries: [], total: 40, repos: [], types: [] };
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  async function mountPages(respond: (call: number) => Response) {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      urls.push(String(input));
+      return respond(urls.length);
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () =>
+      root.render(
+        createElement(AppDeliveryTab, {
+          locale: "en",
+          appId: "1",
+          summary: { last_webhook_at: null },
+        }),
+      ),
+    );
+    const settle = async () => {
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+    };
+    await settle();
+    const click = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(
+        (candidate) => candidate.textContent === label || candidate.getAttribute("aria-label") === label,
+      );
+      await act(async () => {
+        button?.dispatchEvent(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    return {
+      urls,
+      click,
+      unmount: async () => {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      },
+    };
+  }
+
+  test("paging and refresh ask for rows only; the first read carries the facets", async () => {
+    let call = 0;
+    const tab = await mountPages(() => json(call++ === 0 ? FACETED : ROWS_ONLY));
+    try {
+      expect(tab.urls[0]).not.toContain("include_facets");
+      await tab.click(t("en", "appDetail.delivery.pageNext"));
+      expect(tab.urls[1]).toContain("include_facets=0");
+      expect(tab.urls[1]).toContain("offset=20");
+      await tab.click(t("en", "appDetail.delivery.refreshAria"));
+      expect(tab.urls[2]).toContain("include_facets=0");
+    } finally {
+      await tab.unmount();
+    }
+  });
+
+  test("a page read without facets keeps the tab's cached repo/type vocabulary", () => {
+    const facets = { repos: ["acme/web"], types: ["pull_request"] };
+    const page = { rows: [], total: 40, repos: [], types: [] };
+    expect(withDeliveryFacets(page, facets)).toEqual({
+      ...page,
+      repos: facets.repos,
+      types: facets.types,
+    });
+    const fresh = { ...page, repos: ["other/repo"], types: ["push"] };
+    expect(withDeliveryFacets(fresh, facets)).toEqual(fresh);
+    expect(withDeliveryFacets(page, null)).toEqual(page);
   });
 });

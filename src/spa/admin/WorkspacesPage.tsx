@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from "react";
+import { useDeferredValue, useState, type SubmitEvent } from "react";
 import {
   Button,
   CardContent,
@@ -195,6 +195,9 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  // Radix-backed plan selectors make every row expensive; the input stays
+  // immediate while filtering follows the settled keystroke.
+  const deferredSearch = useDeferredValue(search);
   const [slugTarget, setSlugTarget] = useState<WorkspaceRow | null>(null);
   const [slugDraft, setSlugDraft] = useState("");
   const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
@@ -331,7 +334,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
       />
       <Screen state={state} failed={t(locale, "admin.workspaces.loadFailed")} onRetry={reload} locale={locale}>
         {(workspaces) => {
-          const query = search.trim().toLowerCase();
+          const query = deferredSearch.trim().toLowerCase();
           const filtered = query
             ? workspaces.filter((row) =>
                 [row.name, row.id, row.slug, row.ownerLogin ?? ""].some((field) =>
@@ -349,6 +352,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
                 shown={filtered.length}
                 total={workspaces.length}
                 placeholderKey="admin.search.placeholder"
+                pending={deferredSearch !== search}
               />
               {refusal ? <PageNotice kind="error" message={refusal} /> : null}
               <DataTable
