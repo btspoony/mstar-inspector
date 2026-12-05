@@ -960,11 +960,20 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       }
     }
   }
+  // A test request's Hono context carries no ExecutionContext; the queued
+  // diagnostic writes still run, they just have no invocation to outlive.
+  let executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined;
+  try {
+    executionCtx = c.executionCtx;
+  } catch {
+    executionCtx = undefined;
+  }
   const handleOutcome = await handleReviewJob(
     admittedPayload,
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
+    waitUntil: executionCtx === undefined ? undefined : (promise) => executionCtx!.waitUntil(promise),
     beforeEnqueue: async (payload) => {
       const attachDeliveryId = payload.attachDeliveryId ?? crypto.randomUUID();
       const attach = attachCheckOnAcceptance({ db, env: c.env, row, payload, deliveryId: attachDeliveryId });

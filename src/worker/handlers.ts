@@ -53,6 +53,8 @@ export type HandlerDeps = {
   env: Pick<Env, "IDEMPOTENCY_KV" | "REVIEW_QUEUE"> & { DB: D1Database };
   log: HandlerLog;
   beforeEnqueue?: (payload: ReviewJobPayload) => Promise<ReviewJobPayload | void>;
+  /** The invocation's lifetime: queued diagnostic writes must outlive the answer. */
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
 
 export type HandleOutcome =
@@ -75,8 +77,18 @@ export const defaultLog: HandlerLog = {
  */
 let webhookEventTail: Promise<unknown> = Promise.resolve();
 
-function queueWebhookEvents(db: D1Database, events: readonly AttemptEventInput[]): void {
-  webhookEventTail = webhookEventTail.then(() => appendAttemptEvents(db, events));
+function queueWebhookEvents(
+  db: D1Database,
+  events: readonly AttemptEventInput[],
+  waitUntil?: (promise: Promise<unknown>) => void,
+): void {
+  // The fact's time is fixed here, at submission, not when the queue reaches it.
+  const submittedAt = Date.now();
+  const stamped = events.map((event) =>
+    event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
+  );
+  webhookEventTail = webhookEventTail.then(() => appendAttemptEvents(db, stamped));
+  waitUntil?.(webhookEventTail);
   void webhookEventTail.catch(() => undefined);
 }
 
@@ -89,10 +101,13 @@ function emitWebhookEvent(
   event: AttemptEventName,
   deliveryKey: string,
   data: Record<string, unknown>,
+  tsMs?: number,
 ): void {
-  queueWebhookEvents(deps.env.DB, [
-    { source: "webhook", event, delivery_key: deliveryKey, data },
-  ]);
+  queueWebhookEvents(
+    deps.env.DB,
+    [{ source: "webhook", event, delivery_key: deliveryKey, data, ...(tsMs === undefined ? {} : { ts_ms: tsMs }) }],
+    deps.waitUntil,
+  );
 }
 
 function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
@@ -140,7 +155,7 @@ export async function idempotencyHit(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
-  abandoned?: { db: D1Database; deliveryKey: string },
+  abandoned?: { db: D1Database; deliveryKey: string; waitUntil?: (promise: Promise<unknown>) => void },
 ): Promise<IdempotencyDecision> {
   let value: string | null;
   try {
@@ -150,14 +165,18 @@ export async function idempotencyHit(
     log.warn(fields, `idempotency KV error — reading the abandonment without a claim (D1 fallback): ${detail}`);
     value = null;
     if (abandoned !== undefined) {
-      queueWebhookEvents(abandoned.db, [
-        {
-          source: "webhook",
-          event: "side_store_fault",
-          delivery_key: abandoned.deliveryKey,
-          data: { store: "idempotency_kv", op: "read", detail },
-        },
-      ]);
+      queueWebhookEvents(
+        abandoned.db,
+        [
+          {
+            source: "webhook",
+            event: "side_store_fault",
+            delivery_key: abandoned.deliveryKey,
+            data: { store: "idempotency_kv", op: "read", detail },
+          },
+        ],
+        abandoned.waitUntil,
+      );
     }
   }
   // `done` outranks any abandonment: the review completed.
@@ -182,7 +201,7 @@ export async function claimIdempotency(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
-  identity?: { db: D1Database; deliveryKey: string },
+  identity?: { db: D1Database; deliveryKey: string; waitUntil?: (promise: Promise<unknown>) => void },
 ): Promise<void> {
   try {
     await kv.put(key, IDEM_ENQUEUED, { expirationTtl: IDEMPOTENCY_SECONDS });
@@ -190,14 +209,18 @@ export async function claimIdempotency(
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
     if (identity !== undefined) {
-      queueWebhookEvents(identity.db, [
-        {
-          source: "webhook",
-          event: "side_store_fault",
-          delivery_key: identity.deliveryKey,
-          data: { store: "idempotency_kv", op: "write", detail },
-        },
-      ]);
+      queueWebhookEvents(
+        identity.db,
+        [
+          {
+            source: "webhook",
+            event: "side_store_fault",
+            delivery_key: identity.deliveryKey,
+            data: { store: "idempotency_kv", op: "write", detail },
+          },
+        ],
+        identity.waitUntil,
+      );
     }
   }
 }
@@ -430,6 +453,7 @@ export async function handleReviewJob(
       decision = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
         db: deps.env.DB,
         deliveryKey: deliveryKeyOf(payload),
+        waitUntil: deps.waitUntil,
       });
     } catch (err) {
       // A D1 fault cannot prove the delivery is healthy: send NOTHING (the
@@ -531,6 +555,9 @@ export async function handleReviewJob(
     "pre-enqueue hook failed — enqueueing anyway",
   );
 
+  // The enqueue fact is timestamped when the send is submitted, so a consumer
+  // fact produced by this message can never sort before it.
+  const sentAtMs = Date.now();
   try {
     await deps.env.REVIEW_QUEUE.send(outgoing);
   } catch (err) {
@@ -568,29 +595,35 @@ export async function handleReviewJob(
     });
     throw err;
   }
+  // Submitted before the idempotency claim: the send already happened, so the
+  // enqueue fact must exist (and be timestamped) ahead of any consumer fact.
+  queueWebhookEvents(
+    deps.env.DB,
+    [
+      {
+        source: "webhook",
+        event: "webhook_enqueued",
+        delivery_key: deliveryKeyOf(outgoing),
+        outcome: "ok",
+        data: {
+          // The webhook face holds GitHub's delivery id, not this handler.
+          github_delivery_id: null,
+          event: outgoing.triggered_by,
+          action: outgoing.action,
+          attach_delivery_id: outgoing.attachDeliveryId ?? null,
+        },
+        ts_ms: sentAtMs,
+      },
+    ],
+    deps.waitUntil,
+  );
   if (key !== null) {
     await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
       db: deps.env.DB,
       deliveryKey: deliveryKeyOf(outgoing),
+      waitUntil: deps.waitUntil,
     });
   }
-  // Best-effort: the delivery is already on the queue, so a log-write fault must
-  // never turn a successful enqueue into a retry.
-  queueWebhookEvents(deps.env.DB, [
-    {
-      source: "webhook",
-      event: "webhook_enqueued",
-      delivery_key: deliveryKeyOf(outgoing),
-      outcome: "ok",
-      data: {
-        // The webhook face holds GitHub's delivery id, not this handler.
-        github_delivery_id: null,
-        event: outgoing.triggered_by,
-        action: outgoing.action,
-        attach_delivery_id: outgoing.attachDeliveryId ?? null,
-      },
-    },
-  ]);
   deps.log.info(fields, "review job enqueued");
   return { kind: "enqueued", payload: outgoing };
 }

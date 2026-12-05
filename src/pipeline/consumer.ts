@@ -255,11 +255,17 @@ export const defaultConsumerLog: ConsumerLog = {
 let eventWriteTail: Promise<unknown> = Promise.resolve();
 
 function queueAttemptEvents(
-  db: D1Like,
+  deps: ProcessDeps,
   events: readonly AttemptEventInput[],
   opts?: { backfillDeliveryKey?: boolean },
 ): void {
-  eventWriteTail = eventWriteTail.then(() => appendAttemptEvents(db, events, opts));
+  // The fact's time is fixed here, at submission, not when the queue reaches it.
+  const submittedAt = Date.now();
+  const stamped = events.map((event) =>
+    event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
+  );
+  eventWriteTail = eventWriteTail.then(() => appendAttemptEvents(deps.env.DB, stamped, opts));
+  deps.background?.waitUntil(eventWriteTail);
   void eventWriteTail.catch(() => undefined);
 }
 
@@ -276,7 +282,7 @@ function emitConsumerEvent(
   outcome: "ok" | "failed" | "unknown" | "skipped" | "refused" | null = null,
   errorCode: FailureCode | null = null,
 ): void {
-  queueAttemptEvents(deps.env.DB, [
+  queueAttemptEvents(deps, [
     {
       source: "consumer",
       event,
@@ -300,7 +306,7 @@ function emitSettingsDegraded(
   setting: "check_budgets" | "concurrency" | "attempt_cap",
   fallback: unknown,
 ): void {
-  queueAttemptEvents(deps.env.DB, [
+  queueAttemptEvents(deps, [
     {
       source: "consumer",
       event: "consumer_settings_degraded",
@@ -466,7 +472,7 @@ async function handleGuardHeld(
         fields,
         `${what} — scheduling delayed retry in ${delaySeconds}s (attempt ${message.attempts}; ${heldBecause})`,
       );
-      queueAttemptEvents(deps.env.DB, [
+      queueAttemptEvents(deps, [
         {
           source: "consumer",
           event: "consumer_guard_retry",
@@ -514,7 +520,7 @@ async function handleGuardHeld(
       });
     }
     message.ack();
-    queueAttemptEvents(deps.env.DB, [
+    queueAttemptEvents(deps, [
       {
         source: "consumer",
         event: "consumer_delivery_dropped",
@@ -546,7 +552,7 @@ async function handleGuardHeld(
     );
   }
   message.ack();
-  queueAttemptEvents(deps.env.DB, [
+  queueAttemptEvents(deps, [
     {
       source: "consumer",
       event: "consumer_delivery_dropped",
@@ -1855,7 +1861,7 @@ async function processMessage(
           { ...baseFields, event: "review_level_degraded", level: fallback.value },
           "operator default review level read degraded — using the documented default",
         );
-        queueAttemptEvents(deps.env.DB, [
+        queueAttemptEvents(deps, [
           {
             source: "consumer",
             event: "consumer_settings_degraded",
@@ -1935,7 +1941,7 @@ async function processMessage(
         deps.env.SANDBOX,
         priorAttemptId,
       );
-      queueAttemptEvents(deps.env.DB, [
+      queueAttemptEvents(deps, [
         {
           source: "consumer",
           event: "consumer_succession_probed",
@@ -1959,7 +1965,7 @@ async function processMessage(
       }
     }
     const heldRefusal = !admission.ok && admission.reason === "pr-held" ? admission : null;
-    queueAttemptEvents(deps.env.DB, [
+    queueAttemptEvents(deps, [
       {
         source: "consumer",
         event: "consumer_admission_decided",
@@ -2156,7 +2162,7 @@ async function processMessage(
     // attempt (spec § Correlation): without the option they never join the
     // attempt's budget or read.
     queueAttemptEvents(
-      deps.env.DB,
+      deps,
       [
         {
           source: "consumer",
@@ -2215,7 +2221,7 @@ async function processMessage(
     };
     try {
       const verdict = await startAttempt(deps, attemptRef);
-      queueAttemptEvents(deps.env.DB, [
+      queueAttemptEvents(deps, [
         {
           source: "consumer",
           event: "consumer_workflow_create",
@@ -2244,7 +2250,7 @@ async function processMessage(
           },
           `workflow instance creation was not confirmed — acked without a retry, the handoff stays for recovery (${err.message})`,
         );
-        queueAttemptEvents(deps.env.DB, [
+        queueAttemptEvents(deps, [
           {
             source: "consumer",
             event: "consumer_workflow_create",
@@ -2257,7 +2263,7 @@ async function processMessage(
       }
       if (err instanceof WorkflowCreateFailedError) {
         await markAttemptHandoff(deps.env.DB, deliveryKey, "failed", Date.now());
-        queueAttemptEvents(deps.env.DB, [
+        queueAttemptEvents(deps, [
           {
             source: "consumer",
             event: "consumer_workflow_create",

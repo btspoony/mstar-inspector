@@ -13,6 +13,8 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withFrozenClock } from "../helpers/clock";
 import { VALID_OUTPUT, createSeededTestD1, TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_REPO, TEST_PR_NUMBER } from "../helpers/consumer-fixtures";
 import { idemKey } from "../../src/contracts/idem";
+import { handleReviewJob } from "../../src/worker/handlers";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
 import {
   CLAIM_AT,
@@ -1224,25 +1226,88 @@ describe("consumer delivery correlation and non-blocking logs", () => {
         return db.batch(statements);
       },
     };
-    const consumer = createReviewConsumer(await h.makeEnv({ DB: handle as never }), h.testLog, {
-      ...h.overrides,
-      getSandbox,
-      startAttempt: async (_deps, ref) => {
-        started.push(ref.attemptId);
-        return "created";
+    const pending: Promise<unknown>[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: handle as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        getSandbox,
+        startAttempt: async (_deps, ref) => {
+          started.push(ref.attemptId);
+          return "created";
+        },
       },
-    });
+      { waitUntil: (promise) => pending.push(promise) },
+    );
 
     await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
 
     // The delivery settled while its diagnostics are still blocked.
     expect(started).toHaveLength(1);
     expect(h.messageAckCalls).toHaveLength(1);
+    expect(pending.length).toBeGreaterThan(0);
     expect(db.raw.query("SELECT id FROM review_attempt_events").all()).toHaveLength(0);
 
+    // The invocation's registered lifetime is what completes the writes.
     release();
-    await flushLog();
+    await Promise.allSettled(pending);
     expect(db.raw.query("SELECT id FROM review_attempt_events").all().length).toBeGreaterThan(0);
+  });
+
+  test("a blocked webhook write keeps the enqueue fact ahead of consumer facts", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const eventStatements = new WeakSet<object>();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const handle = {
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+        return statement;
+      },
+      async batch(statements: Parameters<typeof db.batch>[0]) {
+        if (statements.some((statement) => eventStatements.has(statement as object))) await held;
+        return db.batch(statements);
+      },
+    };
+    const pending: Promise<unknown>[] = [];
+    const sent: ReviewJobPayload[] = [];
+    const outcome = await handleReviewJob(payload, {
+      env: {
+        IDEMPOTENCY_KV: { get: async () => null, put: async () => {}, delete: async () => {} } as never,
+        REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
+        DB: handle as never,
+      },
+      log: { info: () => {}, warn: () => {} },
+      waitUntil: (promise) => pending.push(promise),
+    });
+    expect(outcome.kind).toBe("enqueued");
+    expect(pending).toHaveLength(1);
+
+    // A few milliseconds later the consumer processes the sent message while the
+    // webhook write is still blocked.
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+    await withFrozenClock(() => consumer(h.makeBatch(sent[0]!)));
+    const handoff = db.raw
+      .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+      .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+    expect(handoff).toBeDefined();
+
+    release();
+    await Promise.allSettled(pending);
+    const events = await readAttemptEvents(db, handoff!.attempt_id);
+    expect(events.filter((event) => event.event === "webhook_enqueued")).toHaveLength(1);
+    expect(events[0]!.event).toBe("webhook_enqueued");
+    expect(Date.parse(events[0]!.ts)).toBeLessThan(Date.parse(events[1]!.ts));
   });
 
   test("a pre-handoff throw is delivery-key correlated and a recovered attempt reads it", async () => {
