@@ -367,7 +367,6 @@ async function reviewerForPair(
   env: ScheduledEnv,
   scope: Scope,
   now: () => number,
-  budget: RunBudget,
   reviewerFactory: ReviewerFactory,
   transport: ReconcileTransport,
   reviewerCache: Map<string, Promise<ReviewerResolution>>,
@@ -441,7 +440,7 @@ async function reconcilePublications(
     }
     const scope = row.payload.scope;
     if (!canSpend(budget, now(), 1, true)) continue;
-    const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+    const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     if (row.phase === "prepared") {
       await sendPreparedPublication(db, now, budget, resolved, row, log, summary);
@@ -517,7 +516,7 @@ async function reconcileLineBatches(
       if (lease === null) {
         const state = await readLineBatchState(db, row.id);
         if (!state.pending) continue;
-        const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+        const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
         if (resolved.kind === "unavailable") continue;
         let recovered: PostedLineComments;
         try {
@@ -559,7 +558,7 @@ async function reconcileLineBatches(
         );
         continue;
       }
-      const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+      const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
       if (resolved.kind === "unavailable") {
         await releaseLineDispatch(db, row.id, lease, now(), false);
         continue;
@@ -931,7 +930,7 @@ async function reconcileResolutions(
   for (const { associationId, scope } of rows) {
     if (!canSpend(budget, now(), budget.settings.lifecycleThreadOperationRequests, false)) return;
     summary.examined += 1;
-    const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+    const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     const work = await getResolutionRecoveryRow(db, associationId);
     if (work === null) continue;
