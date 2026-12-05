@@ -58,9 +58,9 @@ import {
   writeJsonCommand,
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
-import type { DestroyOutcome, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
-import { ContainerNotRunningError, execCause, execSensitiveValues } from "./sandbox-errors";
-import { shellCommand, type ShellCommand } from "./shell-command";
+import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
+import { execCause, execSensitiveValues } from "./sandbox-errors";
+import type { ShellCommand } from "./shell-command";
 
 /**
  * The attempt token's exact bytes: literal prefix, lowercase attempt id, one
@@ -1763,10 +1763,11 @@ async function markedCommand(
   marker: string,
   command: ShellCommand,
   opts?: { env?: Record<string, string>; cwd?: string; timeout?: number; deadlineEpochMs?: number; stdin?: string },
+  observe?: ExecObserve,
 ): Promise<MarkedRun> {
   const openedAtMs = Date.now();
   try {
-    return await sandbox.runMarked(marker, command, opts);
+    return await sandbox.runMarked(marker, command, opts, observe);
   } catch (err) {
     return { kind: "reply-lost", cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)) };
   }
@@ -1844,8 +1845,9 @@ async function runPaidCommand(
     | undefined,
   log: AttemptLog,
   fields: AttemptLogFields,
+  observe: ExecObserve,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const read = await markedCommand(sandbox, marker, command, opts);
+  const read = await markedCommand(sandbox, marker, command, opts, observe);
   switch (read.kind) {
     case "ran":
       return { stdout: read.stdout, stderr: read.stderr, exitCode: read.exitCode };
@@ -2356,6 +2358,7 @@ export async function runReviewAttempt(input: {
       },
       deps.log,
       fields,
+      { attemptId, redact: progress.secretValues },
     );
   } catch (err) {
     if (err instanceof ContainerLostAfterClaimError) {

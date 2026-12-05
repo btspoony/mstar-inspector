@@ -1472,13 +1472,22 @@ export type TokenUsageTotals = {
   total: number;
   cost_usd: number;
 };
-/** One (provider, model) bucket of `GET /api/targets/:targetId/token-usage`. */
+/** One (provider, model) bucket of the scoped token-usage read. */
 export type TokenUsageBucket = TokenUsageTotals & { provider: string; model: string };
-/** The token-usage payload — mirrors the dashboard store's wire shape. */
-export type TargetTokenUsage = {
+/** One zero-filled time bucket of the trend, carrying its own attempt count. */
+export type TokenUsageTrendPoint = TokenUsageTotals & { bucket_start: string; attempts: number };
+/** The window's time buckets, on the shared Insights day/week grid. */
+export type TokenUsageTrend = {
+  granularity: "day" | "week";
+  buckets: TokenUsageTrendPoint[];
+};
+/** The token-usage payload (target and workspace scopes) — mirrors the dashboard store's wire shape. */
+export type TokenUsagePayload = {
   window_days: number;
   buckets: TokenUsageBucket[];
   total: TokenUsageTotals;
+  attempts: number;
+  trend: TokenUsageTrend;
 };
 function isTokenUsageTotals(value: unknown): value is TokenUsageTotals {
   return (
@@ -1500,20 +1509,37 @@ function isTokenUsageBucket(value: unknown): value is TokenUsageBucket {
     isTokenUsageTotals(value)
   );
 }
-/** `GET /api/targets/:targetId/token-usage`'s 200 body, validated field by field — unknown shapes → null. */
-export function parseTargetTokenUsage(data: unknown): TargetTokenUsage | null {
+function isTokenUsageTrendPoint(value: unknown): value is TokenUsageTrendPoint {
+  return (
+    isRecord(value) &&
+    typeof value.bucket_start === "string" &&
+    typeof value.attempts === "number" &&
+    isTokenUsageTotals(value)
+  );
+}
+/** The token-usage routes' 200 body, validated field by field — unknown shapes → null. */
+export function parseTokenUsage(data: unknown): TokenUsagePayload | null {
   if (!isRecord(data) || typeof data.window_days !== "number") return null;
-  if (!Array.isArray(data.buckets) || !isTokenUsageTotals(data.total)) return null;
-  if (!data.buckets.every(isTokenUsageBucket)) return null;
-  return data as TargetTokenUsage;
+  if (!Array.isArray(data.buckets) || !data.buckets.every(isTokenUsageBucket)) return null;
+  if (!isTokenUsageTotals(data.total) || typeof data.attempts !== "number") return null;
+  const trend = data.trend;
+  if (!isRecord(trend) || (trend.granularity !== "day" && trend.granularity !== "week")) return null;
+  if (!Array.isArray(trend.buckets) || !trend.buckets.every(isTokenUsageTrendPoint)) return null;
+  return data as TokenUsagePayload;
 }
 /**
- * Token-usage URL — the target face only (`GET /api/targets/:targetId/
- * token-usage`); the workspace has no token-usage read (the plan defers a
- * workspace aggregate). `window` rides the page's insights window verbatim.
+ * Token-usage URL — `GET /api/targets/:targetId/token-usage` for one target,
+ * `GET /api/insights/token-usage` for the whole workspace. `window` rides the
+ * page's insights window verbatim. The `repo` filter is workspace-only (the
+ * target face is window-only by contract) and omitted when empty.
  */
-export function targetTokenUsageUrl(base: string, targetId: string, window: string): string {
-  return `${base}/api/targets/${encodeURIComponent(targetId)}/token-usage?${new URLSearchParams({ window }).toString()}`;
+export function scopedTokenUsageUrl(base: string, scope: ReadScope, window: string, repo: string): string {
+  const params = new URLSearchParams({ window });
+  if (scope.kind === "workspace") {
+    if (repo !== "") params.set("repo", repo);
+    return `${base}/api/insights/token-usage?${params.toString()}`;
+  }
+  return `${base}/api/targets/${encodeURIComponent(scope.targetId)}/token-usage?${params.toString()}`;
 }
 export type PullRequestState = "open" | "closed" | "merged";
 /**
@@ -2331,13 +2357,72 @@ export type TargetListRow = {
   reviews_total: number;
   reviews_7d: number;
 };
-/** The add-repository dialog's application option (one row of `GET /api/apps`). */
+/** The add-repository dialog's application option (derived from `GET /api/apps`). */
 export type RepositoryAppOption = {
   app_id: number;
   bot_id: string;
   name: string;
   slug: string | null;
+  avatar_url: string | null;
+  description: string | null;
+  owner_workspace_name: string | null;
+  owned: boolean;
+  is_platform: boolean;
+  installation: AppInstallation;
+  account_logins: string[];
 };
+/**
+ * Parses `GET /api/apps` for the add-repository dialog: validates
+ * `available_apps` with the same strict `AvailableAppCard` guard the Apps page
+ * uses, parses `default_app` (failing closed on a present-but-unreadable
+ * block), and merges installation `account_login` context from `apps[]` by
+ * `bot_id` / `github_app_id`.
+ */
+export function parseRepositoryApps(data: unknown): {
+  apps: RepositoryAppOption[];
+  defaultApp: ResolvedDefaultAppPayload | null;
+} | null {
+  if (!isRecord(data)) return null;
+  const parsedDefault = "default_app" in data ? parseDefaultApp(data.default_app) : null;
+  if (parsedDefault === undefined) return null;
+  if (!Array.isArray(data.available_apps) || !data.available_apps.every(isAvailableAppCard)) {
+    return null;
+  }
+  const loginsByBotId = new Map<string, string[]>();
+  const loginsByAppId = new Map<number, string[]>();
+  if (Array.isArray(data.apps)) {
+    for (const raw of data.apps) {
+      if (!isRecord(raw) || !Array.isArray(raw.installations)) continue;
+      const seen = new Set<string>();
+      for (const inst of raw.installations) {
+        if (isRecord(inst) && typeof inst.account_login === "string" && inst.account_login.length > 0) {
+          seen.add(inst.account_login);
+        }
+      }
+      if (seen.size === 0) continue;
+      const logins = [...seen];
+      if (typeof raw.bot_id === "string" && raw.bot_id.length > 0) loginsByBotId.set(raw.bot_id, logins);
+      if (typeof raw.github_app_id === "number") loginsByAppId.set(raw.github_app_id, logins);
+    }
+  }
+  const apps: RepositoryAppOption[] = data.available_apps.map((card) => {
+    const slug = card.slug !== null && card.slug !== "" ? card.slug : null;
+    return {
+      app_id: card.github_app_id,
+      bot_id: card.id,
+      name: card.name !== "" ? card.name : (slug ?? String(card.github_app_id)),
+      slug,
+      avatar_url: card.avatar_url,
+      description: card.description,
+      owner_workspace_name: card.owner_workspace_name,
+      owned: card.owned,
+      is_platform: card.is_platform,
+      installation: card.installation,
+      account_logins: loginsByBotId.get(card.id) ?? loginsByAppId.get(card.github_app_id) ?? [],
+    };
+  });
+  return { apps, defaultApp: parsedDefault };
+}
 /**
  * The resolved default App and the platform App beside it — the one
  * `default_app` block both Apps routes answer. `platform_app` is NULL exactly
@@ -2432,17 +2517,6 @@ export function parseTargets(data: unknown): TargetListRow[] | null {
     rows.push(row);
   }
   return rows;
-}
-/**
- * The chosen App's live installations, read off the settings payload the add
- * dialog already asks for (`installations[]` — the `bot_installations` rows).
- * Its own lean parser, because the dialog needs this ONE section: the full
- * settings parse is the settings page's contract and needs a manager face.
- */
-export function parseAppInstallations(data: unknown): PendingInstallation[] | null {
-  if (!isRecord(data)) return null;
-  if (!isPendingInstallationList(data.installations)) return null;
-  return data.installations;
 }
 /**
  * The installation-repositories face. `degraded` says some installation failed

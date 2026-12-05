@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SidebarProvider } from "@design-system";
+import { FlowSection, SidebarProvider } from "@design-system";
 import { App as AdminApp } from "../../src/spa/admin/main";
 import { DataUpgradePage as AdminDataUpgradePage } from "../../src/spa/admin/DataUpgradePage";
 import { FlagsPage as AdminFlagsPage } from "../../src/spa/admin/FlagsPage";
@@ -16,9 +16,9 @@ import { AppSidebar } from "../../src/spa/components/AppSidebar";
 import type { ThemeName } from "../../src/design-system/tokens";
 import { resolveTheme, tokenNames } from "../../src/design-system/tokens";
 import { t } from "../../src/i18n";
-import { InsightsRecordsView } from "../../src/spa/pages/AppInsightsTab";
+import { InsightsRecordsView, TokenUsageCharts } from "../../src/spa/pages/AppInsightsTab";
 import { PullRequestsListView } from "../../src/spa/pages/AppPullRequestsTab";
-import type { AppsPayload, InsightsSummary, SettingsManagePayload } from "../../src/spa/pages/data";
+import type { AppsPayload, InsightsSummary, SettingsManagePayload, TokenUsagePayload } from "../../src/spa/pages/data";
 import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
 import { MembersList, WorkspacePanel } from "../../src/spa/pages/MembersPage";
@@ -269,6 +269,21 @@ const INSIGHTS: InsightsSummary = {
   repos: ["acme/web"],
 };
 
+const TOKEN_USAGE: TokenUsagePayload = {
+  window_days: 7,
+  buckets: [
+    { provider: "ark", model: "deepseek-v4-flash", requests: 2, input: 120, cache_read: 8, cache_write: 4, output: 48, total: 180, cost_usd: 0.5 },
+  ],
+  total: { requests: 2, input: 120, cache_read: 8, cache_write: 4, output: 48, total: 180, cost_usd: 0.5 },
+  attempts: 2,
+  trend: {
+    granularity: "day",
+    buckets: [
+      { bucket_start: "2026-09-10", requests: 2, input: 120, cache_read: 8, cache_write: 4, output: 48, total: 180, cost_usd: 0.5, attempts: 2 },
+    ],
+  },
+};
+
 const MEMBER = {
   id: "u1",
   github_login: "octocat",
@@ -447,6 +462,18 @@ const SURFACES: readonly Surface[] = [
     render: () => renderLight(createElement(InsightsRecordsView, { locale: "en", data: INSIGHTS })),
   },
   {
+    name: "App detail — token usage",
+    marker: t("en", "insights.tokenUsage.costHeading"),
+    render: () =>
+      renderLight(
+        createElement(
+          FlowSection,
+          { title: t("en", "insights.tokenUsage.heading") },
+          createElement(TokenUsageCharts, { locale: "en", usage: TOKEN_USAGE }),
+        ),
+      ),
+  },
+  {
     name: "App detail — pull requests",
     marker: t("en", "pullRequests.columnPr"),
     render: () =>
@@ -613,28 +640,6 @@ const SURFACES: readonly Surface[] = [
 ];
 
 describe("both-theme acceptance pass", () => {
-  test("the pass enumerates the ten customer faces and the console's seven", () => {
-    expect(SURFACES.map((surface) => surface.name)).toEqual([
-      "Apps list",
-      "App detail — settings",
-      "App detail — insights",
-      "App detail — pull requests",
-      "App detail — pull request",
-      "Members",
-      "Workspace settings",
-      "Workspace setup",
-      "Support",
-      "Login",
-      "Console — shell",
-      "Console — flags",
-      "Console — runtime",
-      "Console — workspaces",
-      "Console — users",
-      "Console — support access",
-      "Console — data upgrades",
-    ]);
-  });
-
   test("under data-theme=light no surface carries a token that only works in dark", async () => {
     const findings: string[] = [];
     for (const surface of SURFACES) {

@@ -4,11 +4,11 @@
  * an explicit, reviewable regeneration commit.
  *
  * Source: pinned models.dev snapshot
- * `scripts/provider-catalog/inputs/models.dev-2026-12-03.json` (fetched 2026-12-03
+ * `scripts/provider-catalog/inputs/models.dev-2026-12-04.json` (fetched 2026-12-04
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.4.2,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.4.3,
  * extracted 2026-12-04). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
@@ -44,21 +44,21 @@
  * `PROVIDER_ENV_NAMES`, and no catalog entry or runner surface reads it.
  *
  * Breadth enumeration (deterministic, auditable — every excluded snapshot
- * key names its rule; 326 snapshot keys → 277 breadth template entries):
+ * key names its rule; 327 snapshot keys → 277 breadth template entries):
  *   - rule (a) excluded as a builtin sourceKey or runtime id (1 —
  *     no duplicate vendor rows beside the builtin tier): opencode
  *   - rule (b) deduped into a hand-curated template (1):
  *     cloudflare-workers-ai → workers-ai (the curated entry is preserved verbatim)
  *   - rule (c) skipped, failing CUSTOM_PROVIDER_ID_PATTERN (1 additional
  *     after rules a/b): wafer.ai
- *   - rule (d) omp-owned mixed-protocol keys (46): the union's single
+ *   - rule (d) omp-owned mixed-protocol keys (47): the union's single
  *     row for that provider owns the key (its protocols carry the union vocabulary), so the
- *     single models.dev row is not emitted: aiand, aimlapi, alibaba-coding-plan, alibaba-token-plan, anthropic, azure, baseten, cerebras, chutes, cline-pass, cloudflare-ai-gateway, commandcode, coralbricks, deepinfra, deepseek, github-copilot, google, groq, huggingface, inception, kilo, liquid, meta, minimax, mistral, modular, nvidia, ollama-cloud, openai, opencode-go, openrouter, refuseless, sakana, sambanova, scaleway, stepfun, synthetic, venice, verda, xai, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zenmux
+ *     single models.dev row is not emitted: aiand, aimlapi, alibaba-coding-plan, alibaba-token-plan, anthropic, azure, baseten, cerebras, chutes, cline-pass, cloudflare-ai-gateway, commandcode, coralbricks, deepinfra, deepseek, github-copilot, google, groq, huggingface, inception, kilo, liquid, meta, minimax, minimax-cn, mistral, modular, nvidia, ollama-cloud, openai, opencode-go, openrouter, refuseless, sakana, sambanova, scaleway, stepfun, synthetic, venice, verda, xai, xiaomi, xiaomi-token-plan-ams, xiaomi-token-plan-cn, xiaomi-token-plan-sgp, zai, zenmux
  *   - catalog-only omp rows (6) — the vendor's native protocols are
  *     outside the custom-declaration set, so the row is discoverable but never materializable:
  *     openrouter, google, cloudflare-ai-gateway, liquid, ollama-cloud, azure
- * omp provider union (omp 19.4.2, vendored 2026-12-04 — every omp
- * API-key provider id names its rule; 113 providers → 55 template rows):
+ * omp provider union (omp 19.4.3, vendored 2026-12-04 — every omp
+ * API-key provider id names its rule; 114 providers → 56 template rows):
  *   - (a) already in the catalog (builtin or template) (8): zai-coding-plan, perplexity, modal, siliconflow, siliconflow-cn, cloudflare-workers-ai, amazon-bedrock, google-vertex
  *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
  *     (14): zhipu-coding-plan → zhipuai-coding-plan, moonshot → moonshotai, abliteration → abliteration-ai, minimax-code → minimax-coding-plan, minimax-code-cn → minimax-cn-coding-plan, fireworks → fireworks-ai, charm-hyper → hyper, together → togetherai, novita → novita-ai, nanogpt → nano-gpt, vercel-ai-gateway → vercel, opencode-zen → opencode, lm-studio → lmstudio, gmi-cloud → gmicloud
@@ -2091,6 +2091,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax-m2-7-highspeed",
       "minimax-m3",
       "minimax-m3-1-flash",
+      "minimax-m4",
       "ministral-3-3b",
       "ministral-3-8b",
       "mistral-large-4",
@@ -2208,6 +2209,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.2",
       "glm-5.3",
       "glm-5.3-flash",
+      "glm-5.4",
       "gpt-4.1",
       "gpt-4.1-mini",
       "gpt-4.1-nano",
@@ -2863,6 +2865,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax-m2.7",
       "minimax-m3",
       "minimax-m3.1-flash",
+      "minimax-m4",
       "ministral-14b",
       "ministral-14b-2512",
       "ministral-3-14b-instruct-2512",
@@ -2980,6 +2983,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5-2",
       "glm-5-3",
       "glm-5-3-flash",
+      "glm-5-4",
       "kimi-k2-6",
       "kimi-k2-7-code",
       "kimi-k2-7-code-highspeed",
@@ -2990,6 +2994,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "mimo-v2-6-pro-ultraspeed",
       "minimax-m3",
       "minimax-m3-1-flash",
+      "minimax-m4",
       "mistral-small-4",
       "muse-glimmer-30b",
       "muse-spark-1-1",
@@ -3458,6 +3463,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "claude-sonnet-5@default",
       "codestral-2",
       "deepseek-ai/deepseek-v4.1-flash-1017-maas",
+      "deepseek-ai/deepseek-v4.1-flash-maas",
       "gemini-2.5-flash-image",
       "gemini-2.5-flash-tts",
       "gemini-2.5-pro-tts",
@@ -4300,7 +4306,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "qwen/qwen3.8-27b",
       "zai-org/glm-5.2",
       "zai-org/glm-5.3",
-      "zai-org/glm-5.3-flash"
+      "zai-org/glm-5.3-flash",
+      "zai-org/glm-5.4"
     ],
     "doc": "https://docs.keln.ai/models-pricing/"
   },
@@ -4375,6 +4382,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax-m2-7-highspeed",
       "minimax-m3",
       "minimax-m3-1-flash",
+      "minimax-m4",
       "muse-ember-1-0",
       "muse-spark-1-2",
       "muse-spark-1-2-contributor",
@@ -4389,7 +4397,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "nemotron-3-ultra-550b-a55b:free",
       "qwen3-7-plus",
       "qwen3-8-max",
-      "solar-mini4:free",
       "step-3-7-flash",
       "step-5-preview",
       "whisper-1",
@@ -4407,6 +4414,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek-v4-flash-0731",
       "deepseek-v4.1-flash",
       "deepseek-v4.1-flash-1017",
+      "ergo-1.0",
       "gemma-4-31b",
       "glm-5.3",
       "glm-5.3-flash",
@@ -4631,6 +4639,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek-v4-pro-0813",
       "deepseek-v4.1-flash",
       "deepseek-v4.1-flash-1017",
+      "deepseek-v4.1-flash-1017-ultrafast",
       "deepseek-v4.1-flash-cyber",
       "deepseek-v4.1-flash-latest",
       "deepseek-v4.1-flash-uncensored",
@@ -4725,7 +4734,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "grok-4-5",
       "grok-4-6",
       "grok-4-7",
-      "grok-build-0-1",
       "hy-mt2-plus",
       "hy3",
       "hy4",
@@ -4746,10 +4754,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "ling-3.0-flash",
       "ling-3.0-flash-vl",
       "ling-3.1-flash",
-      "llama-3.1-70b-instruct",
-      "llama-3.2-11b-instruct",
-      "llama-4-maverick-17b-instruct",
-      "llama-4-scout-17b-instruct",
       "mimo-v2.6-flash",
       "mimo-v2.6-pro",
       "mimo-v2.6-pro-ultraspeed",
@@ -4762,7 +4766,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax-m2.7-highspeed",
       "minimax-m3",
       "minimax-m3.1-flash",
-      "minimax-text-01",
       "ministral-14b-2512",
       "ministral-3b-2512",
       "ministral-8b-2512",
@@ -4906,9 +4909,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "aws-bedrock/grok-4-6",
       "aws-bedrock/grok-4-7",
       "aws-bedrock/kimi-k3",
-      "aws-bedrock/llama-3.1-70b-instruct",
-      "aws-bedrock/llama-4-maverick-17b-instruct",
-      "aws-bedrock/llama-4-scout-17b-instruct",
       "aws-bedrock/pixtral-large-2502",
       "aws-mantle/gpt-5.4",
       "aws-mantle/gpt-5.5",
@@ -5044,6 +5044,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "entrim/glm-5.3-flash",
       "fireworks/deepseek-v4.1-flash",
       "fireworks/deepseek-v4.1-flash-1017",
+      "fireworks/deepseek-v4.1-flash-1017-ultrafast",
       "fireworks/deepseek-v4.1-flash-latest",
       "fireworks/glm-5.3",
       "fireworks/glm-5.3-flash",
@@ -5098,10 +5099,10 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "inference.net/deepseek-v4.1-flash-1017",
       "inference.net/deepseek-v4.1-flash-cyber",
       "inference.net/deepseek-v4.1-flash-latest",
+      "inference.net/ergo-1.0",
       "inference.net/glm-5.3",
       "inference.net/glm-5.3-flash",
       "inference.net/kimi-k3.1-pro",
-      "inference.net/llama-3.2-11b-instruct",
       "inference.net/minimax-m3.1-flash",
       "luminal/deepseek-v4.1-flash",
       "meta-contributor/muse-spark-1.2-contributor",
@@ -5120,7 +5121,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax/minimax-m2.7-highspeed",
       "minimax/minimax-m3",
       "minimax/minimax-m3.1-flash",
-      "minimax/minimax-text-01",
       "mistral/codestral-2508",
       "mistral/deepseek-v4.1-flash-1017",
       "mistral/deepseek-v4.1-flash-latest",
@@ -5143,13 +5143,22 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "moonshot/kimi-k3",
       "moonshot/kimi-k3.1-pro",
       "moonshot/kimi-k3.1-pro-highspeed",
+      "morph/deepseek-v4-flash-0731",
+      "morph/deepseek-v4.1-flash",
+      "morph/deepseek-v4.1-flash-1017",
+      "morph/deepseek-v4.1-flash-latest",
+      "morph/ergo-1.0",
+      "morph/glm-5.2",
+      "morph/glm-5.3",
+      "morph/glm-5.3-flash",
+      "morph/kimi-k3",
+      "morph/kimi-k3-fast",
+      "morph/kimi-k3.1-pro",
       "novita/deepseek-v4-flash-0731",
       "novita/deepseek-v4.1-flash",
       "novita/deepseek-v4.1-flash-1017",
       "novita/deepseek-v4.1-flash-latest",
-      "novita/glm-4.5v",
       "novita/glm-4.6",
-      "novita/glm-4.6v",
       "novita/glm-4.7",
       "novita/glm-5",
       "novita/glm-5.1",
@@ -5157,28 +5166,16 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "novita/glm-5.3",
       "novita/glm-5.3-flash",
       "novita/hy3",
-      "novita/hy4-preview",
       "novita/kimi-k2",
       "novita/kimi-k2.6",
-      "novita/kimi-k2.7-code",
       "novita/kimi-k3",
       "novita/ling-3.0-flash",
       "novita/ling-3.1-flash",
-      "novita/llama-4-maverick-17b-instruct",
-      "novita/llama-4-scout-17b-instruct",
-      "novita/minimax-m2.5",
-      "novita/minimax-m2.7",
-      "novita/minimax-m3",
-      "novita/minimax-m3.1-flash",
       "novita/qwen3-vl-30b-a3b-instruct",
-      "novita/qwen3.5-122b-a10b",
-      "novita/qwen3.6-35b-a3b",
-      "novita/qwen3.7-max",
       "novita/qwen3.8-2.4t-a95b",
       "novita/qwen3.8-27b",
       "novita/qwen3.8-flash",
       "novita/qwen3.8-max",
-      "novita/qwen35-397b-a17b",
       "novita/step-3.7-flash",
       "openai/gpt-4.1",
       "openai/gpt-4.1-mini",
@@ -5218,6 +5215,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "reka-ai/deepseek-v4.1-flash",
       "reka-ai/deepseek-v4.1-flash-1017",
       "reka-ai/deepseek-v4.1-flash-latest",
+      "reka-ai/ergo-1.0",
       "reka-ai/glm-5.3",
       "reka-ai/glm-5.3-flash",
       "reka-ai/kimi-k3.1-pro",
@@ -5328,7 +5326,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "xai/grok-4-5",
       "xai/grok-4-6",
       "xai/grok-4-7",
-      "xai/grok-build-0-1",
       "xiaomi/mimo-v2.6-flash",
       "xiaomi/mimo-v2.6-pro",
       "xiaomi/mimo-v2.6-pro-ultraspeed",
@@ -5677,6 +5674,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax/minimax-m2.7-highspeed",
       "minimax/minimax-m3",
       "minimax/minimax-m3.1-flash",
+      "minimax/minimax-m4",
       "mistral/codestral-latest",
       "mistral/devstral-2512",
       "mistral/devstral-medium-latest",
@@ -5815,24 +5813,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     ],
     "doc": "https://docs.merge.dev/merge-gateway"
   },
-  "minimax-cn": {
-    "label": "MiniMax (minimax.cn)",
-    "tier": "template",
-    "envName": null,
-    "baseUrl": "https://api.minimax.cn/anthropic/v1",
-    "api": "openai-completions",
-    "models": [
-      "MiniMax-M2",
-      "MiniMax-M2.1",
-      "MiniMax-M2.5",
-      "MiniMax-M2.5-highspeed",
-      "MiniMax-M2.7",
-      "MiniMax-M2.7-highspeed",
-      "MiniMax-M3",
-      "MiniMax-M3.1-Flash"
-    ],
-    "doc": "https://platform.minimax.cn/docs/guides/quickstart-preparation"
-  },
   "minimax-cn-coding-plan": {
     "label": "MiniMax Token Plan (minimax.cn)",
     "tier": "template",
@@ -5848,7 +5828,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "MiniMax-M2.7-highspeed",
       "MiniMax-M3",
       "MiniMax-M3.1-Flash",
-      "MiniMax-M3.1-Flash-Preview"
+      "MiniMax-M3.1-Flash-Preview",
+      "MiniMax-M4"
     ],
     "doc": "https://platform.minimaxi.com/docs/token-plan/intro"
   },
@@ -5867,7 +5848,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "MiniMax-M2.7-highspeed",
       "MiniMax-M3",
       "MiniMax-M3.1-Flash",
-      "MiniMax-M3.1-Flash-Preview"
+      "MiniMax-M3.1-Flash-Preview",
+      "MiniMax-M4"
     ],
     "doc": "https://platform.minimax.io/docs/token-plan/intro"
   },
@@ -6146,7 +6128,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "Gryphe/MythoMax-L2-13b",
       "LatitudeGames/Wayfarer-Large-70B-Llama-3.3",
       "Meta-Llama-3-1-8B-Instruct-FP8",
-      "Qwen3.5-27B-BlueStar-v3-Derestricted",
       "Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-Derestricted",
       "Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-Derestricted-Lite",
       "ReadyArt/MS3.2-The-Omega-Directive-24B-Unslop-v2.0",
@@ -6180,7 +6161,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "TEE/qwen3.6-35b-a3b",
       "TEE/qwen3.8-27b",
       "TEE/qwen3.8-27b-uncensored-fp8",
-      "TheDrummer/Artemis-v1.1",
       "TheDrummer/artemis-31b-v1.2",
       "abacusai/Dracarys-72B-Instruct",
       "abliteration-ai/abliterated-model",
@@ -6196,6 +6176,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "aisingapore/gemma-sea-lion-v4-27b-it",
       "aisingapore/qwen-sea-lion-v4-32b-it",
       "aleph-alpha/kolibri-1",
+      "amazon/ergo-1.0",
       "amazon/nova-2-lite-v1",
       "amazon/nova-lite-v1",
       "amazon/nova-pro-v1",
@@ -6407,7 +6388,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax/minimax-m2.1",
       "minimax/minimax-m2.5",
       "minimax/minimax-m2.7",
-      "minimax/minimax-m2.7-turbo",
       "minimax/minimax-m3",
       "minimax/minimax-m3.1-flash",
       "minimax/minimax-m3:thinking",
@@ -6654,8 +6634,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "unsloth/gemma-3-4b-it",
       "upstage/solar-mini-4-5",
       "upstage/solar-mini-4-5:thinking",
-      "upstage/solar-mini4",
-      "upstage/solar-mini4:thinking",
       "upstage/solar-pro-4-contributor",
       "upstage/solar-pro-4-contributor:thinking",
       "upstage/solar-pro4",
@@ -6718,6 +6696,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "z-ai/glm-5.3-flashx-legal",
       "z-ai/glm-5.3-uncensored",
       "z-ai/glm-5.3:thinking",
+      "z-ai/glm-5.4",
+      "z-ai/glm-5.4:thinking",
       "z-ai/glm-5:thinking",
       "z-ai/glm-5v-turbo",
       "z-ai/glm-5v-turbo:thinking",
@@ -7601,6 +7581,10 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "google/gemini-4-carbon",
       "google/gemini-4-hydrogen",
       "google/gemini-4-neon",
+      "openai/gpt-5-mini",
+      "openai/gpt-5.1",
+      "openai/gpt-5.2",
+      "openai/gpt-5.4",
       "openai/gpt-5.5",
       "openai/gpt-5.6-luna",
       "openai/gpt-5.6-sol",
@@ -9006,6 +8990,17 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     ],
     "doc": "https://submodel.gitbook.io"
   },
+  "subq": {
+    "label": "SubQ",
+    "tier": "template",
+    "envName": null,
+    "baseUrl": "https://api.subq.ai/v1",
+    "api": "openai-completions",
+    "models": [
+      "subq-savant-1.4"
+    ],
+    "doc": "https://docs.subq.ai/"
+  },
   "superbot-gg": {
     "label": "superbot",
     "tier": "template",
@@ -9159,6 +9154,11 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "glm-5.2",
       "glm-5.3",
       "glm-5.3-flash",
+      "glm-5.3-flashx",
+      "glm-5.4",
+      "hy-mt3-lite",
+      "hy-mt3-plus",
+      "hy-mt3-pro",
       "hy3",
       "hy4",
       "hy4-flash",
@@ -9175,6 +9175,8 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "mimo-v2.6-pro",
       "minimax-m3",
       "minimax-m3.1-flash",
+      "minimax-m4",
+      "step-5",
       "step-5-preview"
     ],
     "doc": "https://cloud.tencent.com/document/product/1823/130050"
@@ -9958,6 +9960,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax/minimax-m2.7",
       "minimax/minimax-m3",
       "minimax/minimax-m3.1-flash",
+      "minimax/minimax-m4",
       "mistral/codestral",
       "mistral/codestral-embed",
       "mistral/ministral-14b",
@@ -10090,7 +10093,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "recraft/recraft-v4.1-pro",
       "recraft/recraft-v4.1-utility",
       "recraft/recraft-v4.1-utility-pro",
-      "recursive/flint-v1.0",
       "recursive/flint-v1.1",
       "reflection/beam",
       "reflection/beam-contributor",
@@ -10257,6 +10259,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "doubao-seed-translation-250915",
       "glm-5-2-260617",
       "glm-5-3-flash-260828",
+      "glm-5-4-261123",
       "kimi-k3-1-pro-261024"
     ],
     "doc": "https://www.volcengine.com/docs/82379/1330310"
@@ -10820,6 +10823,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax/minimax-m3",
       "minimax/minimax-m3.1-flash",
       "minimax/minimax-m3:batch",
+      "minimax/minimax-m4",
       "mistralai/codestral-2508",
       "mistralai/codestral-2508:batch",
       "mistralai/devstral-2512",
@@ -12201,6 +12205,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "stepfun-ai/step-5-preview",
       "stockmark/stockmark-2-100b-instruct",
       "thinkingmachines/inkling",
+      "thinkingmachines/inkling-2-small",
       "upstage/solar-10.7b-instruct",
       "upstage/solar-10_7b-instruct",
       "writer/palmyra-creative-122b",
@@ -12595,6 +12600,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax-m3",
       "minimax-m3-1-flash",
       "minimax-m3-preview",
+      "minimax-m4",
       "mistral-31-24b",
       "mistral-small-2603",
       "mistral-small-3-2-24b-instruct",
@@ -13216,6 +13222,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax/minimax-m3.1-flash:free",
       "minimax/minimax-m3:discounted",
       "minimax/minimax-m3:free",
+      "minimax/minimax-m4",
       "mistralai/codestral",
       "mistralai/codestral-2508",
       "mistralai/devstral-2512",
@@ -14400,6 +14407,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "minimax-m3",
       "minimax-m3.1-flash",
       "minimax-m3.1-flash-free",
+      "minimax-m4",
       "ox-alpha-free",
       "qwen3.5-plus",
       "qwen3.6-plus",
@@ -14454,6 +14462,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
           "minimax-m3",
           "minimax-m3.1-flash",
           "minimax-m3.1-flash-free",
+          "minimax-m4",
           "ox-alpha-free",
           "qwen3.5-plus",
           "qwen3.6-plus",
@@ -14563,6 +14572,7 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "deepseek-v4.1-flash:1017",
       "devstral-2:123b",
       "devstral-small-2:24b",
+      "ergo",
       "gemini-3-flash-preview",
       "gemma3:12b",
       "gemma3:27b",
@@ -15196,7 +15206,28 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
       "MiniMax-M2.7",
       "MiniMax-M2.7-highspeed",
       "MiniMax-M3",
-      "MiniMax-M3.1-Flash"
+      "MiniMax-M3.1-Flash",
+      "MiniMax-M4"
+    ],
+    "doc": null
+  },
+  "minimax-cn": {
+    "label": "MiniMax (China)",
+    "tier": "template",
+    "envName": null,
+    "baseUrl": "https://api.minimaxi.com/anthropic",
+    "api": "anthropic-messages",
+    "models": [
+      "MiniMax-M2",
+      "MiniMax-M2.1",
+      "MiniMax-M2.5",
+      "MiniMax-M2.5-highspeed",
+      "MiniMax-M2.5-lightning",
+      "MiniMax-M2.7",
+      "MiniMax-M2.7-highspeed",
+      "MiniMax-M3",
+      "MiniMax-M3.1-Flash",
+      "MiniMax-M4"
     ],
     "doc": null
   },

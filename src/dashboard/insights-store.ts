@@ -16,6 +16,7 @@ export type InsightsScope =
 /** Optional filters for the insights aggregation (AL-22-1). */
 export type InsightsWindow = InsightsScope & {
   windowDays?: number;
+  /** Workspace-scope live-target owner/name; a target-scope read ignores it — the id already names one repo. */
   repo?: { owner: string; repo: string };
   includeRepos?: boolean;
 };
@@ -70,18 +71,43 @@ export function clampWindow(windowDays: number | undefined): number {
   return windowDays === undefined ? 30 : Math.min(windowDays, 90);
 }
 
-const WEEK_BUCKET_SQL = "date(r.reviewed_at, '-' || ((strftime('%w', r.reviewed_at)+6)%7) || ' days')";
+/**
+ * The one Monday-anchored UTC week expression, for any ISO-8601 text column
+ * (`reviewed_at`, `occurred_at`). Every week-bucketed face builds its SQL
+ * through here, so the repository never grows a second week definition.
+ */
+export function weekBucketSql(column: string): string {
+  return `date(${column}, '-' || ((strftime('%w', ${column})+6)%7) || ' days')`;
+}
+
+const WEEK_BUCKET_SQL = weekBucketSql("r.reviewed_at");
+
+/**
+ * The workspace-scope repo filter matches the LIVE target identity, never the
+ * historical owner/repo strings on review rows: a rename updates
+ * `repo_owner/repo_name` in place on the same target, so one selection keeps
+ * the review and token cards on the same repository. A target-scope read never
+ * applies it: the target id already names one repository and survives a
+ * rename, so a stale saved name must not zero the target's history.
+ * Constant shape — one subquery, one workspace
+ * bind — and the same NOCASE collation as the target store's identity rules.
+ */
+const REPO_WHERE_SQL = `r.target_id IN (
+      SELECT t.id FROM review_targets t
+      WHERE t.workspace_id = ? AND t.deleted_at IS NULL
+        AND t.repo_owner = ? COLLATE NOCASE AND t.repo_name = ? COLLATE NOCASE)`;
 
 /**
  * Resolve the insights aggregation for the review store behind `db`.
  *
  * @param db   a D1 handle (real D1Database or the bun:sqlite test double)
- * @param opts windowDays (default 30, >90 clamped to 90) + optional
- *             owner/repo filter + the REQUIRED tenant `scope` (one target, or
- *             the workspace's live targets), each applied to EVERY
- *             aggregation; the scope also narrows the opt-in `repos` list and
- *             excludes legacy `target_id` NULL rows. A workspace with no live
- *             target resolves to the zero-filled shape.
+ * @param opts windowDays (default 30, >90 clamped to 90) + an optional
+ *             workspace-scope live-target owner/name filter (ignored for a
+ *             target-scope read) + the REQUIRED tenant `scope` (one
+ *             target, or the workspace's live targets), each applied to EVERY
+ *             aggregation; the opt-in `repos` list offers the CURRENT target
+ *             names and excludes legacy `target_id` NULL rows. A workspace
+ *             with no live target resolves to the zero-filled shape.
  */
 export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow): Promise<Insights> {
   const windowDays = clampWindow(opts.windowDays);
@@ -102,22 +128,23 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       ? [opts.workspaceId]
       : [opts.targetId, opts.workspaceId];
 
-  const where: string[] = [];
-  const binds: unknown[] = [];
-  if (repo !== undefined) {
-    where.push("r.owner = ?", "r.repo = ?");
-    binds.push(repo.owner, repo.repo);
+  const where: string[] = [tenantWhere];
+  const binds: unknown[] = [...tenantBinds];
+  if (repo !== undefined && opts.kind === "workspace") {
+    where.push(REPO_WHERE_SQL);
+    binds.push(opts.workspaceId, repo.owner, repo.repo);
   }
-  where.push(tenantWhere, windowEraWhere);
-  binds.push(...tenantBinds, windowDays);
+  where.push(windowEraWhere);
+  binds.push(windowDays);
   const whereSql = where.join(" AND ");
 
   const repoQuery = includeRepos
     ? db
         .prepare(
-          `SELECT DISTINCT r.owner || '/' || r.repo AS repo
-           FROM reviews r
+          `SELECT DISTINCT rt.repo_owner || '/' || rt.repo_name AS repo
+           FROM reviews r JOIN review_targets rt ON rt.id = r.target_id
            WHERE ${tenantWhere} AND ${windowEraWhere}
+             AND rt.repo_owner IS NOT NULL AND rt.repo_name IS NOT NULL
            ORDER BY repo ASC`,
         )
         .bind(...tenantBinds, windowDays)

@@ -25,10 +25,11 @@ import {
   parseInsights,
   readScopeKey,
   scopedInsightsSummaryUrl,
-  parseTargetTokenUsage,
-  targetTokenUsageUrl,
-  type TargetTokenUsage,
+  parseTokenUsage,
+  scopedTokenUsageUrl,
+  type TokenUsagePayload,
   type TokenUsageBucket,
+  type TokenUsageTrendPoint,
   verdictLine,
   type AppDetailSearch,
   type FindingsDistributionBucket,
@@ -57,8 +58,9 @@ import { TrendChart } from "@/components/charts/TrendChart";
  * edit flows back through `onSearch` → the shell's `replaceState` commit —
  * loop-free by contract (knowledge spa-url-state-resync-popstate). This
  * component therefore owns only the fetch + presentation; the window/repo
- * segments reuse the 7/30/90 semantics and the repo filter is scoped to the
- * scope's own repos.
+ * segments reuse the 7/30/90 semantics and the repo filter is workspace-only
+ * (QC1-001: the target id is authoritative, so the target face renders no
+ * repo Select and sends no repo query).
  * Toolbar first, then the summary, the severity stacked bar time series
  * from `findings_distribution` (AD-652 face carried over verbatim) and the
  * trend card as the grouped bucket chart at the window's granularity
@@ -84,11 +86,14 @@ export function AppInsightsTab({
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [reloadNonce, setReloadNonce] = useState(0);
   const scopeKey = readScopeKey(scope);
+  // Target id is authoritative: the target face has no repo filter, so stale
+  // search state never reaches the wire or the selector (QC1-001).
+  const repo = scope.kind === "workspace" ? search.repo : "";
 
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(scopedInsightsSummaryUrl(apiBase(), scope, search.window, search.repo))
+    fetchJson(scopedInsightsSummaryUrl(apiBase(), scope, search.window, repo))
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseInsights(raw);
@@ -105,7 +110,7 @@ export function AppInsightsTab({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, search.window, search.repo, reloadNonce]);
+  }, [scopeKey, search.window, repo, reloadNonce]);
 
   function onWindowChange(next: string): void {
     if (!(INSIGHTS_WINDOWS as readonly string[]).includes(next)) return;
@@ -117,7 +122,7 @@ export function AppInsightsTab({
     onSearch({ ...search, repo: insightsRepoFromSelect(next) });
   }
 
-  const repoChoices = insightsRepoOptions(data?.repos ?? [], search.repo);
+  const repoChoices = insightsRepoOptions(data?.repos ?? [], repo);
   const repoSelectDisabled = state === "ok" && repoChoices.length === 0;
 
   return (
@@ -137,23 +142,25 @@ export function AppInsightsTab({
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
-        <Select
-          value={insightsRepoSelectValue(search.repo)}
-          onValueChange={onRepoChange}
-          disabled={repoSelectDisabled}
-        >
-          <SelectTrigger className="min-w-48" size="sm" aria-label={t(locale, "insights.filterRepo")}>
-            <SelectValue placeholder={t(locale, "insights.filterRepoAll")} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={INSIGHTS_REPO_ALL}>{t(locale, "insights.filterRepoAll")}</SelectItem>
-            {repoChoices.map((repo) => (
-              <SelectItem key={repo} value={repo}>
-                {repo}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {scope.kind === "workspace" ? (
+          <Select
+            value={insightsRepoSelectValue(repo)}
+            onValueChange={onRepoChange}
+            disabled={repoSelectDisabled}
+          >
+            <SelectTrigger className="min-w-48" size="sm" aria-label={t(locale, "insights.filterRepo")}>
+              <SelectValue placeholder={t(locale, "insights.filterRepoAll")} />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={INSIGHTS_REPO_ALL}>{t(locale, "insights.filterRepoAll")}</SelectItem>
+              {repoChoices.map((repo) => (
+                <SelectItem key={repo} value={repo}>
+                  {repo}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : null}
       </div>
       {state === "loading" && data === null ? (
         <p role="status" className="text-sm text-muted-foreground">
@@ -174,40 +181,44 @@ export function AppInsightsTab({
         </p>
       ) : null}
       {data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
-      {scope.kind === "target" ? (
-        <TokenUsageSection locale={locale} targetId={scope.targetId} windowDays={search.window} />
-      ) : null}
+      <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
     </div>
   );
 }
 
 /**
- * The token-usage card's fetch owner — the target-scoped read rides the
- * page's insights window (`windowDays` is the shell-derived search value,
- * never a second selector), refetches when it changes, and keeps its own
- * load/error state so a failed usage read never disturbs the summary.
- * Mounted for target scopes only: the workspace scope has no token-usage
- * face (a workspace-wide aggregate is deferred in the plan).
+ * The token-usage card's fetch owner — the scoped read rides the page's
+ * insights window and repo filter (`windowDays`/`repo` are the shell-derived
+ * search values, never a second selector), refetches when the scope, window,
+ * or repo changes, and keeps its own load/error state so a failed usage read
+ * never disturbs the summary. Mounted for both scopes: the target face is
+ * window-only; the workspace face also carries the repo filter.
  */
 export function TokenUsageSection({
   locale,
-  targetId,
+  scope,
   windowDays,
+  repo,
 }: {
   locale: SpaBoot["locale"];
-  targetId: string;
+  scope: ReadScope;
   windowDays: string;
+  repo: string;
 }) {
-  const [data, setData] = useState<TargetTokenUsage | null>(null);
+  const [data, setData] = useState<TokenUsagePayload | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const scopeKey = readScopeKey(scope);
+  // The wire only carries `repo` on the workspace face; on the target face a
+  // repo-select change must not refetch or flash the settled card (QC2 F-001).
+  const wireRepo = scope.kind === "workspace" ? repo : "";
 
   useEffect(() => {
     let cancelled = false;
     setState("loading");
-    fetchJson(targetTokenUsageUrl(apiBase(), targetId, windowDays))
+    fetchJson(scopedTokenUsageUrl(apiBase(), scope, windowDays, wireRepo))
       .then((raw) => {
         if (cancelled) return;
-        const parsed = parseTargetTokenUsage(raw);
+        const parsed = parseTokenUsage(raw);
         if (!parsed) {
           setState("error");
           return;
@@ -221,7 +232,7 @@ export function TokenUsageSection({
     return () => {
       cancelled = true;
     };
-  }, [targetId, windowDays]);
+  }, [scopeKey, windowDays, wireRepo]);
 
   const windowLabel =
     data === null
@@ -244,10 +255,126 @@ export function TokenUsageSection({
           {t(locale, "common.loadFailed")}
         </p>
       ) : (
-        <TokenUsageTable locale={locale} usage={data} />
+        <div className="flex flex-col gap-4">
+          <TokenUsageCharts locale={locale} usage={data} />
+          <TokenUsageTable locale={locale} usage={data} />
+        </div>
       )}
     </FlowSection>
   );
+}
+
+/**
+ * The token and estimated-cost time series over the trend's zero-filled
+ * buckets, plus the window/attempt summary and the estimate disclaimer —
+ * pure `t()` + data rendering (the InsightsRecordsView idiom), so tests can
+ * static-render it from a fixture. Renders nothing when the window recorded
+ * no usage; the table below owns the readable empty copy.
+ */
+export function TokenUsageCharts({
+  locale,
+  usage,
+}: {
+  locale: SpaBoot["locale"];
+  usage: TokenUsagePayload;
+}) {
+  if (usage.buckets.length === 0) return null;
+
+  const tokenSeries: StackedSeries[] = [
+    { key: "input", label: t(locale, "insights.tokenUsage.input"), slot: 1 },
+    { key: "cache_read", label: t(locale, "insights.tokenUsage.cacheRead"), slot: 2 },
+    { key: "cache_write", label: t(locale, "insights.tokenUsage.cacheWrite"), slot: 5 },
+    { key: "output", label: t(locale, "insights.tokenUsage.output"), slot: 3 },
+  ];
+  const costSeries: StackedSeries[] = [
+    { key: "cost", label: t(locale, "insights.tokenUsage.cost"), slot: 4 },
+  ];
+  const usd = (value: number): string => `$${value.toFixed(4)}`;
+  const tokenBuckets = usage.trend.buckets.map((point) => ({
+    bucket_start: point.bucket_start,
+    granularity: usage.trend.granularity,
+    values: {
+      input: point.input,
+      cache_read: point.cache_read,
+      cache_write: point.cache_write,
+      output: point.output,
+    },
+  }));
+  const costBuckets = usage.trend.buckets.map((point) => ({
+    bucket_start: point.bucket_start,
+    granularity: usage.trend.granularity,
+    values: { cost: point.cost_usd },
+  }));
+  const attempts = usage.attempts;
+  const avgTokens = attempts === 0 ? 0 : Math.round(usage.total.total / attempts);
+  const avgCost = attempts === 0 ? 0 : usage.total.cost_usd / attempts;
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-2">
+        <p className="text-sm font-medium">{t(locale, "insights.tokenUsage.tokensHeading")}</p>
+        <StackedBarChart
+          ariaLabel={t(locale, "insights.tokenUsage.tokensHeading")}
+          buckets={tokenBuckets}
+          series={tokenSeries}
+          axisWidth={64}
+        />
+      </div>
+      <div className="flex flex-col gap-2">
+        <p className="text-sm font-medium">{t(locale, "insights.tokenUsage.costHeading")}</p>
+        <StackedBarChart
+          ariaLabel={t(locale, "insights.tokenUsage.costHeading")}
+          buckets={costBuckets}
+          series={costSeries}
+          formatValue={usd}
+          axisWidth={64}
+        />
+      </div>
+      <div className="flex flex-col gap-1 text-sm text-muted-foreground tabular-nums">
+        <p>
+          {t(locale, "insights.tokenUsage.chartSummary", {
+            tokens: usage.total.total,
+            cost: usage.total.cost_usd.toFixed(4),
+            attempts,
+          })}
+        </p>
+        <p>{t(locale, "insights.tokenUsage.perAttempt", { tokens: avgTokens, cost: avgCost.toFixed(4) })}</p>
+        <p className="text-xs">{t(locale, "insights.tokenUsage.estimateNote")}</p>
+      </div>
+      <details className="text-sm">
+        <summary className="cursor-pointer text-muted-foreground">
+          {t(locale, "insights.tokenUsage.viewData")}
+        </summary>
+        <div className="pt-2">
+          <DataTable
+            columns={chartDataColumns(locale)}
+            rows={usage.trend.buckets}
+            rowKey={(row) => row.bucket_start}
+          />
+        </div>
+      </details>
+    </div>
+  );
+}
+
+/**
+ * The charts' accessible textual equivalent — one row per trend bucket with
+ * the same values the bars encode, so the series is readable without the
+ * svg. Attempts are labelled as attempts WITH recorded usage (F1): a failed
+ * or interrupted attempt may leave no usage row, so the count never claims
+ * to cover every attempt.
+ */
+function chartDataColumns(locale: SpaBoot["locale"]): DataTableColumn<TokenUsageTrendPoint>[] {
+  return [
+    { header: t(locale, "insights.tokenUsage.date"), cell: (row) => row.bucket_start },
+    { header: t(locale, "insights.tokenUsage.input"), cell: (row) => row.input, align: "right" },
+    { header: t(locale, "insights.tokenUsage.cacheRead"), cell: (row) => row.cache_read, align: "right" },
+    { header: t(locale, "insights.tokenUsage.cacheWrite"), cell: (row) => row.cache_write, align: "right" },
+    { header: t(locale, "insights.tokenUsage.output"), cell: (row) => row.output, align: "right" },
+    { header: t(locale, "insights.tokenUsage.total"), cell: (row) => row.total, align: "right" },
+    { header: t(locale, "insights.tokenUsage.attemptsRecorded"), cell: (row) => row.attempts, align: "right" },
+    { header: t(locale, "insights.tokenUsage.cost"), cell: (row) => `$${row.cost_usd.toFixed(4)}`, align: "right" },
+  ];
 }
 
 /**
@@ -260,7 +387,7 @@ export function TokenUsageTable({
   usage,
 }: {
   locale: SpaBoot["locale"];
-  usage: TargetTokenUsage;
+  usage: TokenUsagePayload;
 }) {
   if (usage.buckets.length === 0) {
     return <p className="text-sm text-muted-foreground">{t(locale, "insights.tokenUsage.empty")}</p>;
@@ -373,7 +500,11 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         ) : (
           <StackedBarChart
             ariaLabel={t(locale, "insights.findingsBySeverity")}
-            buckets={distribution}
+            buckets={distribution.map((bucket) => ({
+              bucket_start: bucket.bucket_start,
+              granularity: bucket.granularity,
+              values: bucket.by_severity,
+            }))}
             series={seriesWithFindings(SEVERITY_SERIES, distribution)}
           />
         )}

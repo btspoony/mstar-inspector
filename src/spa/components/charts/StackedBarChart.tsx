@@ -12,15 +12,15 @@ export interface StackedSeries {
 }
 
 /**
- * One findings_distribution row (AD-652 wire shape — mirrors the
- * store type and the data.ts wire guard; the dashboard leaf exports no
- * types). `granularity` is wire-required (the B3 row guard rejects a
- * drifted row) but the chart face is identical for day and week buckets.
+ * One stacked time bucket: the page maps its own wire rows (findings
+ * distribution, token-usage trend) onto this generic face — `values` holds
+ * one number per series key. `granularity` is wire-required but the chart
+ * face is identical for day and week buckets.
  */
-export interface DistributionBucket {
+export interface StackedBucket {
   bucket_start: string;
   granularity: "day" | "week";
-  by_severity: Record<string, number>;
+  values: Record<string, number>;
 }
 
 const LEGEND_H = 24;
@@ -30,16 +30,45 @@ const PAD_R = 8;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
 const X_LABEL_MAX_VISIBLE = 8;
-const STACK_ID = "findings";
+/** Rendered width one `M/D` tick label needs at the 10 px tick font, plus breathing room. */
+const X_TICK_LABEL_W = 32;
+const STACK_ID = "stack";
+
+/**
+ * X-axis tick interval (recharts `interval` = skipped ticks between visible
+ * labels). Wide-chart face is unchanged: 8 or fewer points show every label,
+ * denser series start from every-other. From that base the step widens until
+ * the visible labels fit the measured plot width (`width - axisWidth -
+ * padRight`) at one `X_TICK_LABEL_W` slot each — so even 8 points thin at a
+ * narrow measured width. recharts always keeps tick index 0, so the first
+ * date stays visible at any cadence.
+ */
+export function stackedXAxisInterval(
+  pointCount: number,
+  width: number,
+  axisWidth: number,
+  padRight: number,
+): number {
+  const plotWidth = width - axisWidth - padRight;
+  let step = pointCount > X_LABEL_MAX_VISIBLE ? 2 : 1;
+  while (step < pointCount && Math.ceil(pointCount / step) * X_TICK_LABEL_W > plotWidth) step += 1;
+  return step - 1;
+}
 
 export function StackedBarChart({
   buckets,
   series,
   ariaLabel,
+  formatValue,
+  axisWidth = Y_AXIS_W,
 }: {
-  buckets: readonly DistributionBucket[];
+  buckets: readonly StackedBucket[];
   series: readonly StackedSeries[];
   ariaLabel: string;
+  /** Optional value formatting (e.g. USD decimals) for the axis ticks and tooltip. */
+  formatValue?: (value: number) => string;
+  /** Y-axis width in px — widen when formatted ticks ("$0.0000", 7-digit token counts) need the room. */
+  axisWidth?: number;
 }) {
   const [containerRef, width] = useContainerWidth();
 
@@ -47,7 +76,7 @@ export function StackedBarChart({
 
   const data = buckets.map((bucket) => ({
     bucket_start: bucket.bucket_start,
-    ...Object.fromEntries(series.map((s): [string, number] => [s.key, bucket.by_severity[s.key] ?? 0])),
+    ...Object.fromEntries(series.map((s): [string, number] => [s.key, bucket.values[s.key] ?? 0])),
   }));
 
   return (
@@ -76,15 +105,21 @@ export function StackedBarChart({
       >
         <XAxis
           dataKey="bucket_start"
-          interval={data.length > X_LABEL_MAX_VISIBLE ? 1 : 0}
+          interval={stackedXAxisInterval(data.length, width, axisWidth, PAD_R)}
           tickFormatter={(bucket: string) => formatDateLabel(bucket)}
           tickLine={false}
           height={AXIS_H}
         />
-        <YAxis width={Y_AXIS_W} allowDecimals={false} tickLine={false} />
+        <YAxis
+          width={axisWidth}
+          allowDecimals={formatValue !== undefined}
+          tickFormatter={formatValue}
+          tickLine={false}
+        />
         <Tooltip
           cursor={false}
           labelFormatter={(bucket) => formatDateLabel(String(bucket))}
+          formatter={formatValue === undefined ? undefined : (value) => formatValue(Number(value))}
           contentStyle={{
             backgroundColor: "var(--surface-card)",
             border: "1px solid var(--border-default)",

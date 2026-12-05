@@ -215,11 +215,30 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "targets.addDialog.duplicates").length).toBeGreaterThan(0);
     const steppedFlowKeys = [
       "targets.addDialog.stepApp",
-      "targets.addDialog.stepInstall",
       "targets.addDialog.stepRepos",
-      "targets.addDialog.recheck",
+      "targets.addDialog.manageApps",
+      "targets.addDialog.cardInstall",
+      "targets.addDialog.cardContinue",
+      "targets.addDialog.cardMetaAccountRepos",
+      "targets.addDialog.cardMetaPending",
+      "targets.addDialog.cardMetaNotInstalled",
+      "targets.addDialog.noneInstalledHint",
+      "targets.addDialog.waitingForApp",
+      "targets.addDialog.waitingForAppHint",
+      "targets.addDialog.noAppsDescription",
+      "targets.addDialog.clearSearch",
+      "targets.addDialog.toggleList",
+      "targets.addDialog.selectedCount",
+      "targets.addDialog.availableCount",
+      "targets.addDialog.availableCountTruncated",
       "targets.addDialog.resultsCount",
       "targets.addDialog.resultsTruncated",
+      "targets.addDialog.dropdownNarrowHint",
+      "targets.addDialog.dropdownHint",
+      "targets.addDialog.emptyTrayHint",
+      "targets.addDialog.removeSelected",
+      "targets.addDialog.footerHint",
+      "targets.addDialog.confirmCount",
       "targets.metricReviews",
       "targets.metricReviews7d",
       "targets.filterAvailable",
@@ -238,8 +257,18 @@ describe("App detail IA copy", () => {
         expect(value.length, `${locale} ${key}`).toBeGreaterThan(0);
       }
     }
-    expect(t("en", "targets.addDialog.stepApp")).toBe("1 · App (bot)");
-    expect(t("zh_CN", "targets.addDialog.stepRepos")).toBe("3 · 仓库");
+    expect(t("en", "targets.addDialog.stepApp")).toBe("1 · App");
+    expect(t("zh_CN", "targets.addDialog.stepApp")).toBe("1 · 选择应用");
+    expect(t("en", "targets.addDialog.stepRepos")).toBe("2 · Repositories");
+    expect(t("zh_CN", "targets.addDialog.stepRepos")).toBe("2 · 选择仓库");
+    expect(t("en", "targets.addDialog.confirmCount", { count: 2 })).toBe("Add (2)");
+    expect(t("zh_CN", "targets.addDialog.confirmCount", { count: 2 })).toBe("添加 (2)");
+    expect(t("en", "targets.addDialog.resultsTruncated", { count: 30, cap: 10 })).toBe(
+      "30 matching, showing first 10",
+    );
+    expect(t("zh_CN", "targets.addDialog.resultsTruncated", { count: 30, cap: 10 })).toBe(
+      "匹配 30 个，显示前 10 个",
+    );
     expect(t("en", "targets.filterUninstalled", { count: 3 })).toBe("Awaiting install (3)");
     expect(t("zh_CN", "targets.filterUninstalled", { count: 3 })).toBe("待安装（3）");
     expect(t("en", "targets.filterAvailable")).toBe("Available");
@@ -259,6 +288,17 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "targets.settings.following").length).toBeGreaterThan(0);
     expect(isDictionaryKey("appDetail.tabInsights")).toBe(false);
     expect(isDictionaryKey("appDetail.tabPullRequests")).toBe(false);
+    for (const retired of [
+      "targets.addDialog.stepInstall",
+      "targets.addDialog.loadingInstallations",
+      "targets.addDialog.loadInstallationsFailed",
+      "targets.addDialog.noInstallations",
+      "targets.addDialog.recheck",
+      "targets.addDialog.installationRow",
+      "targets.addDialog.sharedScopeComing",
+    ] as const) {
+      expect(isDictionaryKey(retired), retired).toBe(false);
+    }
   });
 
   test("the back-to-apps wayfinding key lives under appDetail atomically; the old settings key is removed, not aliased", () => {
@@ -334,6 +374,25 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "insights.daysShort", { count: 7 })).toBe("7 天");
     expect(t("en", "insights.filterRepoAll")).toBe("All");
     expect(t("zh_CN", "insights.filterRepoAll")).toBe("全部");
+  });
+
+  test("the token-usage chart copy ships in both locales", () => {
+    expect(t("en", "insights.tokenUsage.tokensHeading")).toBe("Tokens");
+    expect(t("zh_CN", "insights.tokenUsage.tokensHeading")).toBe("Token 数");
+    expect(t("en", "insights.tokenUsage.costHeading")).toBe("Estimated cost (USD)");
+    expect(t("zh_CN", "insights.tokenUsage.costHeading")).toBe("预估费用（USD）");
+    expect(
+      t("en", "insights.tokenUsage.chartSummary", { tokens: 10, cost: "0.5000", attempts: 2 }),
+    ).toBe("Window total: 10 tokens · $0.5000 estimated · 2 attempts with recorded usage");
+    expect(t("zh_CN", "insights.tokenUsage.perAttempt", { tokens: 5, cost: "0.2500" })).toBe(
+      "平均每次有用量记录的尝试：5 个 Token · $0.2500",
+    );
+    expect(t("en", "insights.tokenUsage.estimateNote")).toContain("estimate");
+    expect(t("zh_CN", "insights.tokenUsage.estimateNote")).toContain("估算");
+    expect(t("en", "insights.tokenUsage.viewData")).toBe("View chart data");
+    expect(t("zh_CN", "insights.tokenUsage.viewData")).toBe("查看图表数据");
+    expect(t("en", "insights.tokenUsage.attemptsRecorded")).toBe("Attempts (recorded usage)");
+    expect(t("zh_CN", "insights.tokenUsage.attemptsRecorded")).toBe("尝试次数（有用量记录）");
   });
 });
 

@@ -7,7 +7,6 @@ import {
   VERSION_SURFACES,
   bumpVersion,
   compareSemver,
-  readSurfaceVersion,
   writeSurfaceVersion,
 } from "./release-surfaces";
 

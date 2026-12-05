@@ -1,5 +1,5 @@
 
-import { describe, expect, mock, test, type Mock } from "bun:test";
+import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
 import { withFrozenClock } from "../helpers/clock";
 import type { ExecOutput } from "@cloudflare/workers-types";
 
@@ -1185,5 +1185,1379 @@ describe("SandboxV1 absolute exec deadline", () => {
     const result = Bun.spawnSync(["/bin/sh", "-c", EXEC_DEADLINE_WRAPPER, "mstar-deadline", String(past), "5000", "echo ran"]);
     expect(result.exitCode).toBe(125);
     expect(result.stdout.toString()).toBe("");
+  });
+});
+
+describe("SandboxV1 paid exec observer", () => {
+  const STREAM_STDOUT = '{"schema":"mstar.review/v1","summary":"审查通过"}';
+
+  type StreamedProcess = {
+    stdin: null;
+    stdout: ReadableStream<Uint8Array>;
+    stderr: ReadableStream<Uint8Array>;
+    exitCode: Promise<number>;
+    output: () => Promise<never>;
+  };
+
+  function streamOf(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+  }
+
+  function streamedProcess(stdout: Uint8Array[], stderr: ReadableStream<Uint8Array>, exitCode: Promise<number>): StreamedProcess {
+    return {
+      stdin: null,
+      stdout: streamOf(stdout),
+      stderr,
+      exitCode,
+      output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+    };
+  }
+
+  function installPaidExec(container: FakeContainer, paid: () => StreamedProcess): void {
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return paid();
+    });
+  }
+
+  function parseForwarded(lines: string[]): Record<string, unknown>[] {
+    return lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  test("the paid exec forwards redacted stderr before the reply settles", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "unshaped-credential-9f3a2b";
+    const { promise: exitCode, resolve: settle } = Promise.withResolvers<number>();
+    const { promise: forwardedProgress, resolve: markForwarded } = Promise.withResolvers<void>();
+    installPaidExec(container, () =>
+      streamedProcess(
+        [encoder.encode('{"schema":"mstar.review/v1"}')],
+        streamOf([
+          encoder.encode(
+            `token ${secret}\n{"event":"review_stage","stage":"seats"}\npartial setup line\n`,
+          ),
+        ]),
+        exitCode,
+      ),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+      if (String(line).includes("review_stage")) markForwarded();
+    });
+    try {
+      const pending = sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-1", redact: [secret] },
+      );
+      await forwardedProgress;
+      // The evidence arrived WHILE the child was still running: `exitCode` has
+      // not settled, so nothing here can have come from the reply.
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.some((event) => event.event === "runner_progress" && event.attempt === "att-1")).toBe(true);
+      expect(forwarded.some((event) => event.event === "runner_stderr" && event.line === "token [REDACTED]")).toBe(true);
+      expect(lines.join("\n")).not.toContain(secret);
+      settle(0);
+      const read = await pending;
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      expect(read.stdout).toBe('{"schema":"mstar.review/v1"}');
+      expect(read.stderr).toContain("[REDACTED]");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("streamed stdout stays byte-correct while stderr forwarding is bounded", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const envelopeBytes = encoder.encode(STREAM_STDOUT);
+    const cut = Math.floor(envelopeBytes.length / 2);
+    const stderrLines = Array.from({ length: 250 }, (_, index) => `line-${index}-${"x".repeat(600)}`);
+    installPaidExec(container, () =>
+      streamedProcess(
+        [envelopeBytes.slice(0, cut), envelopeBytes.slice(cut)],
+        streamOf([encoder.encode(`${stderrLines.join("\n")}\ntail-line\n`)]),
+        Promise.resolve(0),
+      ),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-2", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      expect(read.stdout).toBe(STREAM_STDOUT);
+      const forwarded = parseForwarded(lines);
+      const stderrEvents = forwarded.filter((event) => event.event === "runner_stderr");
+      expect(stderrEvents).toHaveLength(200);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_capped")).toHaveLength(1);
+      for (const event of stderrEvents) {
+        expect(typeof event.line).toBe("string");
+        expect((event.line as string).length).toBeLessThanOrEqual(512);
+      }
+      expect(read.stderr.length).toBeLessThanOrEqual(64 * 1024);
+      expect(read.stderr.endsWith("tail-line\n")).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a failed reply stream keeps prior forwarded lines and stays reply-lost", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(encoder.encode("phase one ok\n"));
+      },
+    });
+    let pulled = false;
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-3", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/^Error: reply socket closed \(after \d+ms\)$/);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.some((event) => event.event === "runner_stderr" && event.line === "phase one ok")).toBe(true);
+      expect(forwarded.filter((event) => event.event === "runner_exec_lost")).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a paid exec whose stream misses the host timer keeps prior lines and reports the drain timeout", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const never = Promise.withResolvers<number>().promise;
+    installPaidExec(container, () => streamedProcess([], streamOf([encoder.encode("phase one ok\n")]), never));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        // The pre-exec guard needs KILL_GRACE_MS left at entry and after the
+        // marker read; the drain then waits the same grace past the deadline.
+        { deadlineEpochMs: started + 7_000 },
+        { attemptId: "att-4", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(
+        /^Error: the host timer expired while the exec output was being drained \(after \d+ms\)$/,
+      );
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.some((event) => event.event === "runner_stderr" && event.line === "phase one ok")).toBe(true);
+      expect(forwarded.filter((event) => event.event === "runner_exec_lost")).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+    }
+  }, 20_000);
+
+  test("a structured stderr line is exact-redacted after JSON decoding", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const structured = JSON.stringify({ event: "review_seat_note", message: `token ${secret}`, path: "a\\b" });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${structured}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-5", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_stderr");
+      expect(forwarded).toHaveLength(1);
+      const inner = JSON.parse(String(forwarded[0]!.line)) as { message?: string; path?: string };
+      expect(inner.message).toBe("token [REDACTED]");
+      expect(inner.path).toBe("a\\b");
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain(secret);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a lost reply keeps recent stderr past the forward cap and the unterminated fragment", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stderrLines = Array.from({ length: 250 }, (_, index) => `line-${index}-${"x".repeat(80)}`);
+    const chunk = encoder.encode(`${stderrLines.join("\n")}\npending-fragment`);
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(chunk);
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-6", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(200);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(lost).toBeDefined();
+      const recent = String(lost!.recent_stderr);
+      expect(recent).toContain("pending-fragment");
+      expect(recent).toContain("line-249-");
+      expect(recent.length).toBeLessThanOrEqual(4 * 1024);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized unterminated line is bounded and replaced by a marker", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const huge = "z".repeat(200_000);
+    let step = 0;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        step += 1;
+        if (step === 1) controller.enqueue(encoder.encode(huge));
+        else if (step === 2) controller.enqueue(encoder.encode("\n"));
+        else controller.close();
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-7", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      expect(encoder.encode(read.stderr).byteLength).toBeLessThanOrEqual(64 * 1024);
+      expect(read.stderr.length).toBeLessThan(huge.length);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+      expect(Math.max(...lines.map((line) => line.length))).toBeLessThan(10_000);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an unterminated stderr tail is kept as the final line", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode("partial-tail")]), Promise.resolve(0)),
+    );
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "att-8", redact: [] },
+    );
+    if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+    expect(read.stderr).toBe("partial-tail\n");
+  });
+
+  test("a stalled credential write cannot hold the paid exec past its deadline", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let writeAttempted = false;
+    const stdin = new WritableStream<Uint8Array>({
+      write() {
+        writeAttempted = true;
+        return new Promise<void>(() => {});
+      },
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: streamOf([]),
+        stderr: streamOf([]),
+        exitCode: Promise.withResolvers<number>().promise,
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { stdin: "credential-payload", deadlineEpochMs: started + 6_000 },
+        { attemptId: "att-9", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/drained/);
+      expect(writeAttempted).toBe(true);
+      // The abandoned credential writer is released with the rest of the pipes.
+      expect(stdin.locked).toBe(false);
+      expect(parseForwarded(lines).filter((event) => event.event === "runner_exec_lost")).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+    }
+  }, 25_000);
+
+  test("a stalled reader cancellation is bounded and still returns reply-lost", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stalled = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>(() => {});
+        },
+      });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin: null,
+        stdout: stalled(),
+        stderr: stalled(),
+        exitCode: Promise.withResolvers<number>().promise,
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const started = Date.now();
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { deadlineEpochMs: started + 6_000 },
+      { attemptId: "att-10", redact: [] },
+    );
+    if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+    // Deadline grace (11s) plus the bounded cancellation (1s), never the gate.
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 25_000);
+
+  test("an incomplete structured line is replaced by a marker and never leaks", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const full = JSON.stringify({ event: "review_seat_note", message: `token ${secret}` });
+    const partial = full.slice(0, full.length - 8);
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${partial}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-11", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      const incomplete = forwarded.find((event) => event.event === "runner_stderr_incomplete");
+      expect(incomplete?.bytes).toBe(encoder.encode(partial).byteLength);
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(lines.join("\n")).not.toContain("pa\\\"ss\\\\word");
+      expect(read.stderr).not.toContain("credential-9f3a2b");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an interrupted structured pending fragment never reaches lost-reply evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const full = JSON.stringify({ event: "review_seat_note", message: `token ${secret}` });
+    const chunk = encoder.encode(`phase one ok\n${full.slice(0, full.length - 8)}`);
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(chunk);
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-12", redact: [secret] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(1);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      const recent = String(lost!.recent_stderr);
+      expect(recent).toBe("phase one ok\n");
+      expect(recent).not.toContain("credential-9f3a2b");
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized line with a credential across the trimmed head leaks nothing", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const credential = `uniq-${"C".repeat(80_000)}-credential-end`;
+    const huge = `${"A".repeat(10_000)}${credential}`;
+    let step = 0;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        step += 1;
+        if (step === 1) controller.enqueue(encoder.encode(huge));
+        else if (step === 2) controller.enqueue(encoder.encode("\n"));
+        else controller.close();
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-13", redact: [credential] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      // The trimmed head crossed the credential, so nothing from the line may
+      // survive in the reply or the log.
+      expect(read.stderr).not.toContain("credential-end");
+      expect(read.stderr).not.toContain("uniq-");
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(lines.join("\n")).not.toContain("credential-end");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized pending line that errors keeps no suffix in lost-reply evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const credential = `uniq-${"D".repeat(80_000)}-oversized-pending-end`;
+    const chunk = encoder.encode(`${"A".repeat(5_000)}${credential}`);
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(chunk);
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-14", redact: [credential] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toBe("[runner_stderr_oversized]");
+      expect(lines.join("\n")).not.toContain("oversized-pending-end");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("prefixed and incomplete JSON diagnostics never expose raw or escaped credentials", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    const complete = JSON.stringify({ event: "review_seat_note", message: `token ${secret}` });
+    const prefixed = `console.log: ${escaped} done`;
+    // The document is incomplete (its closing brace is gone) but the credential
+    // itself is whole: both the prefixed and the bare forms carry the escaped
+    // value in full.
+    const truncatedDocument = complete.slice(0, complete.length - 1);
+    const prefixedIncomplete = `note ${truncatedDocument}`;
+    const incomplete = truncatedDocument;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [],
+        streamOf([encoder.encode(`${prefixed}\n${prefixedIncomplete}\n${incomplete}\n`)]),
+        Promise.resolve(0),
+      ),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-15", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      // Every line carries JSON escapes but is not complete JSON, so all of it
+      // is dropped wholesale; only the safe markers remain.
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(3);
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain('pa\\"ss');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a writer-truncated prefixed escaped credential is discarded before logs and evidence", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    const truncated = escaped.slice(0, escaped.length - 6);
+    const prefixed = `console.log: ${truncated}`;
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled) {
+          controller.error(new Error("reply socket closed"));
+          return;
+        }
+        pulled = true;
+        controller.enqueue(encoder.encode(`${prefixed}\n${prefixed}`));
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-16", redact: [secret] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete").length).toBeGreaterThanOrEqual(1);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toBe("");
+      expect(lines.join("\n")).not.toContain("credential-");
+      expect(lines.join("\n")).not.toContain('pa\\"ss');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an escaped credential used as a JSON object key is redacted", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = 'pa"ss\\word-credential-9f3a2b';
+    const structured = JSON.stringify({
+      event: "review_seat_note",
+      [secret]: "key-holder",
+      [`${secret}-tail`]: 1,
+      "[REDACTED]-tail": 2,
+    });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${structured}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-17", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_stderr");
+      expect(forwarded).toHaveLength(1);
+      const inner = JSON.parse(String(forwarded[0]!.line)) as Record<string, unknown>;
+      const keys = Object.keys(inner);
+      expect(keys).toContain("[REDACTED]");
+      expect(keys.some((key) => key.includes("credential-9f3a2b"))).toBe(false);
+      expect(keys.filter((key) => key.startsWith("[REDACTED]-tail"))).toHaveLength(2);
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(lines.join("\n")).not.toContain("credential-9f3a2b");
+      expect(read.stderr).not.toContain("credential-9f3a2b");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a digit-only credential serialized as a JSON number is redacted", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "1234567890123456";
+    const structured = JSON.stringify({ event: "review_seat_note", code: 1234567890123456 });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${structured}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-18", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines).filter((event) => event.event === "runner_stderr");
+      expect(forwarded).toHaveLength(1);
+      const inner = JSON.parse(String(forwarded[0]!.line)) as { code: unknown };
+      expect(inner.code).toBe("[REDACTED]");
+      expect(lines.join("\n")).not.toContain(secret);
+      expect(read.stderr).not.toContain(secret);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an over-deep diagnostic cannot turn a successful paid exec into reply-lost", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const nested = `${"[".repeat(100)}${"]".repeat(100)}`;
+    const protoLine = '{"event":"review_seat_note","__proto__":{"polluted":true}}';
+    installPaidExec(container, () =>
+      streamedProcess(
+        [encoder.encode('{"schema":"mstar.review/v1"}')],
+        streamOf([encoder.encode(`${protoLine}\n${nested}\n`)]),
+        Promise.resolve(0),
+      ),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-19", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      expect(read.stdout).toBe('{"schema":"mstar.review/v1"}');
+      expect(read.exitCode).toBe(0);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(1);
+      const stderrEvents = forwarded.filter((event) => event.event === "runner_stderr");
+      expect(stderrEvents).toHaveLength(1);
+      const inner = JSON.parse(String(stderrEvents[0]!.line)) as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(inner, "__proto__")).toBe(true);
+      expect((inner as { polluted?: unknown }).polluted).toBeUndefined();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized line is dropped even when its newline shares the chunk", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const huge = `${"z".repeat(200_000)}\n`;
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(huge)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-20", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      expect(read.stderr).toBe("");
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_oversized")).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a stdin-failure note stays inside the 64 KiB tail with a multibyte line", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stdin = new WritableStream<Uint8Array>({
+      write() {
+        throw new Error("EPIPE");
+      },
+    });
+    const stderr = streamOf([
+      encoder.encode(`${"é".repeat(30_000)}\n`),
+      encoder.encode(`${"é".repeat(10_000)}\n`),
+    ]);
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: streamOf([]),
+        stderr,
+        exitCode: Promise.resolve(1),
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { stdin: "credential-payload", deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "att-21", redact: [] },
+    );
+    if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+    expect(read.exitCode).toBe(1);
+    expect(encoder.encode(read.stderr).byteLength).toBeLessThanOrEqual(64 * 1024);
+    expect(read.stderr.endsWith("exec stdin: exec stdin closed before the payload was delivered")).toBe(true);
+  });
+
+  test("incomplete notices and progress lines have bounded budgets", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const incompleteLines = Array.from({ length: 300 }, (_, index) => `prefix \\" ${index}`);
+    const progressLines = Array.from({ length: 300 }, (_, index) =>
+      JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: index, tool_count: 0 }),
+    );
+    installPaidExec(container, () =>
+      streamedProcess(
+        [],
+        streamOf([encoder.encode(`${[...incompleteLines, ...progressLines].join("\n")}\n`)]),
+        Promise.resolve(0),
+      ),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-22", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_incomplete")).toHaveLength(200);
+      expect(forwarded.filter((event) => event.event === "runner_stderr_capped")).toHaveLength(1);
+      expect(forwarded.filter((event) => event.event === "runner_progress")).toHaveLength(100);
+      expect(forwarded.filter((event) => event.event === "runner_progress_capped")).toHaveLength(1);
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a stalled paid dispatch emits a terminal event before any process exists", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return new Promise<never>(() => {});
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: started + 5_800 },
+        { attemptId: "att-23", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/dispatch answered/);
+      const lost = parseForwarded(lines).find((event) => event.event === "runner_exec_lost");
+      expect(lost).toBeDefined();
+      expect(String(lost!.cause)).toMatch(/dispatch answered/);
+      expect(String(lost!.recent_stderr)).toBe("");
+    } finally {
+      log.mockRestore();
+    }
+  }, 15_000);
+
+  test("a rejected paid dispatch emits a terminal event and keeps reply-lost", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      throw new Error("dispatch socket closed");
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-24", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/dispatch socket closed/);
+      const lost = parseForwarded(lines).find((event) => event.event === "runner_exec_lost");
+      expect(lost).toBeDefined();
+      expect(String(lost!.cause)).toMatch(/dispatch socket closed/);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an early exitCode rejection still drains queued stderr", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin: null,
+        stdout: streamOf([]),
+        stderr: streamOf([encoder.encode("phase one\n"), encoder.encode("fatal-line\n")]),
+        exitCode: Promise.reject(new Error("exit socket closed")),
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-25", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      expect(forwarded.some((event) => event.event === "runner_stderr" && event.line === "fatal-line")).toBe(true);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toContain("fatal-line");
+      expect(String(lost!.cause)).toMatch(/exit socket closed/);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("the observe path keeps exit 124 as a normal result", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode("warn\n")]), Promise.resolve(124)),
+    );
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "att-26", redact: [] },
+    );
+    if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+    expect(read.exitCode).toBe(124);
+    expect(read.stderr).toBe("warn\n");
+  });
+
+  test("the observe path still recognizes the 125 deadline sentinel", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [],
+        streamOf([encoder.encode("mstar-deadline-refused\n")]),
+        Promise.resolve(125),
+      ),
+    );
+    const read = await sandbox.runMarked(
+      MARKER,
+      shellCommand("bun runner.ts"),
+      { deadlineEpochMs: Date.now() + 60_000 },
+      { attemptId: "att-27", redact: [] },
+    );
+    expect(read).toEqual({ kind: "deadline-spent", remainingMs: 0 });
+  });
+
+  test("all cleanup steps share one absolute bound on a stream failure", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let stderrPulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (stderrPulled) return new Promise<void>(() => {});
+        stderrPulled = true;
+        controller.enqueue(encoder.encode("phase one\n"));
+      },
+      cancel() {
+        return new Promise<void>(() => {});
+      },
+    });
+    const stalled = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>(() => {});
+        },
+      });
+    const stdin = new WritableStream<Uint8Array>({
+      write() {
+        return new Promise<void>(() => {});
+      },
+    });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: stalled(),
+        stderr,
+        exitCode: Promise.reject(new Error("exit socket closed")),
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    jest.useFakeTimers();
+    try {
+      // Mirrors sandbox.ts CANCEL_BOUND_MS: the ONE cleanup budget.
+      const cleanupBoundMs = 1_000;
+      let settled = false;
+      const pendingRead = sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { stdin: "{}", deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-28", redact: [] },
+      );
+      void pendingRead.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      const flush = async (): Promise<void> => {
+        for (let tick = 0; tick < 200; tick += 1) await Promise.resolve();
+      };
+      await flush();
+      expect(settled).toBe(false);
+      jest.advanceTimersByTime(cleanupBoundMs - 1);
+      await flush();
+      expect(settled).toBe(false);
+      // Exactly ONE bound after the failure: the stderr drain, stdin release
+      // and reader cancellation all share it, so the run settles here.
+      jest.advanceTimersByTime(1);
+      await flush();
+      expect(settled).toBe(true);
+      const read = await pendingRead;
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/exit socket closed/);
+      const forwarded = parseForwarded(lines);
+      const lost = forwarded.find((event) => event.event === "runner_exec_lost");
+      expect(String(lost!.recent_stderr)).toContain("phase one");
+    } finally {
+      jest.useRealTimers();
+      log.mockRestore();
+    }
+  }, 10_000);
+
+  test("a runner heartbeat is forwarded as its own event", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const heartbeat = JSON.stringify({ event: "runner_heartbeat", elapsed_ms: 30_000, level: "quick" });
+    const seat = JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: 1, tool_count: 0 });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${heartbeat}\n${seat}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-29", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const forwarded = parseForwarded(lines);
+      const heartbeats = forwarded.filter((event) => event.event === "runner_heartbeat");
+      expect(heartbeats).toHaveLength(1);
+      expect(String(heartbeats[0]!.line)).toContain("runner_heartbeat");
+      const seatProgress = forwarded.filter((event) => event.event === "runner_progress");
+      expect(seatProgress).toHaveLength(1);
+      expect(String(seatProgress[0]!.line)).toContain('"review_progress"');
+      expect(forwarded.filter((event) => event.event === "runner_stderr")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("seat progress exhaustion does not starve runner heartbeats", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const seatLines = Array.from({ length: 150 }, (_, index) =>
+      JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: index, tool_count: 0 }),
+    );
+    const heartbeat = JSON.stringify({ event: "runner_heartbeat", elapsed_ms: 30_000, level: "quick" });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${[...seatLines, heartbeat].join("\n")}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-30", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const all = parseForwarded(lines);
+      const forwarded = all.filter((event) => event.event === "runner_progress");
+      expect(forwarded.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(100);
+      expect(all.filter((event) => event.event === "runner_heartbeat")).toHaveLength(1);
+      expect(all.filter((event) => event.event === "runner_progress_capped")).toHaveLength(1);
+      expect(all.filter((event) => event.event === "runner_heartbeat_capped")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("runner heartbeats have their own 60-line budget", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const heartbeats = Array.from({ length: 100 }, (_, index) =>
+      JSON.stringify({ event: "runner_heartbeat", elapsed_ms: index * 30_000, level: "quick" }),
+    );
+    const seat = JSON.stringify({ event: "review_progress", seat: "s", status: "running", requests: 1, tool_count: 0 });
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${[...heartbeats, seat].join("\n")}\n`)]), Promise.resolve(0)),
+    );
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-31", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const all = parseForwarded(lines);
+      expect(all.filter((event) => event.event === "runner_heartbeat")).toHaveLength(60);
+      expect(all.filter((event) => event.event === "runner_heartbeat_capped")).toHaveLength(1);
+      // The seat budget is independent, so a seat line after the heartbeat cap
+      // still forwards as runner_progress.
+      const seatProgress = all.filter((event) => event.event === "runner_progress");
+      expect(seatProgress.filter((event) => String(event.line).includes('"review_progress"'))).toHaveLength(1);
+      expect(all.filter((event) => event.event === "runner_progress_capped")).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("the stdin abort starts even when the cleanup deadline is already spent", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let abortRequested = false;
+    let writeSettled = false;
+    let settleWrite: () => void = () => {};
+    const stdin = {
+      getWriter() {
+        return {
+          write() {
+            const pending = new Promise<void>((resolve) => {
+              settleWrite = resolve;
+            });
+            void pending.then(() => {
+              writeSettled = true;
+            });
+            return pending;
+          },
+          close: async () => {},
+          abort: async () => {
+            abortRequested = true;
+            settleWrite();
+          },
+          releaseLock: () => {},
+        };
+      },
+    } as unknown as WritableStream<Uint8Array>;
+    const stalled = (): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>(() => {});
+        },
+      });
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin,
+        stdout: stalled(),
+        stderr: stalled(),
+        exitCode: Promise.reject(new Error("exit socket closed")),
+        output: () => Promise.reject(new Error("the paid exec must stream, not buffer")),
+      };
+    });
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    jest.useFakeTimers();
+    try {
+      const cleanupBoundMs = 1_000;
+      let settled = false;
+      const pendingRead = sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { stdin: "{}", deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-32", redact: [] },
+      );
+      void pendingRead.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      const flush = async (): Promise<void> => {
+        for (let tick = 0; tick < 200; tick += 1) await Promise.resolve();
+      };
+      await flush();
+      jest.advanceTimersByTime(cleanupBoundMs);
+      await flush();
+      expect(settled).toBe(true);
+      // The deadline is spent when releaseStdin runs, but the abort must still
+      // be REQUESTED and the pending credential write must settle.
+      expect(abortRequested).toBe(true);
+      expect(writeSettled).toBe(true);
+      const read = await pendingRead;
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(parseForwarded(lines).filter((event) => event.event === "runner_exec_lost")).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+      log.mockRestore();
+    }
+  }, 10_000);
+
+  test("a non-paid exec keeps the buffered path and forwards nothing", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    let outputCalls = 0;
+    container.exec = mock(async (cmd: string[]) => {
+      execCalls.push({ cmd });
+      if ((cmd[cmd.length - 1] ?? "").includes("/tmp/mstar-review-attempt")) {
+        return {
+          stdin: null,
+          output: async () => ({ stdout: bytes(MARKER), stderr: new ArrayBuffer(0), exitCode: 0 }),
+        };
+      }
+      return {
+        stdin: null,
+        output: async () => {
+          outputCalls += 1;
+          return { stdout: bytes("ok"), stderr: bytes("warn"), exitCode: 0 };
+        },
+      };
+    });
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(MARKER, shellCommand("cat result"), {
+        deadlineEpochMs: Date.now() + 60_000,
+      });
+      expect(read).toEqual({ kind: "ran", stdout: "ok", stderr: "warn", exitCode: 0 });
+      expect(outputCalls).toBe(1);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
   });
 });

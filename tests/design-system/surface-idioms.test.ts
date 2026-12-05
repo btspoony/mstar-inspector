@@ -13,6 +13,7 @@ import { SectionCard } from "../../src/spa/components/SectionCard";
 import { EmptyState } from "../../src/spa/components/state/EmptyState";
 import { PageSkeleton } from "../../src/spa/components/state/PageSkeleton";
 import { ProviderCombobox } from "../../src/spa/components/provider-combobox";
+import { RepositoryCombobox } from "../../src/spa/components/repository-combobox";
 import { AppsList } from "../../src/spa/pages/AppsPage";
 import { AppInfoSection } from "../../src/spa/pages/SettingsPage";
 import { withLocation } from "../spa/browser-stub";
@@ -243,6 +244,36 @@ async function openPickerPopover(): Promise<string> {
   }
 }
 
+async function openRepositoryComboboxPopover(): Promise<string> {
+  const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos");
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(RepositoryCombobox, {
+          locale: "en",
+          repositories: [{ repo_id: 1, owner: "acme", name: "api", claimed: false }],
+          existingRepoIds: new Set<number>(),
+          selectedRepoIds: new Set<number>(),
+          onToggleRepo: () => {},
+        }),
+      );
+    });
+    const input = container.querySelector('input[role="combobox"]');
+    await act(async () => {
+      input?.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }));
+    });
+    const popover = container.querySelector('[data-slot="repo-combobox-popover"]');
+    expect(popover, "the repository combobox popover did not open").not.toBeNull();
+    return popover?.outerHTML ?? "";
+  } finally {
+    await act(async () => root.unmount());
+    cleanup();
+  }
+}
+
 const APPS_LIST = withLocation("/dashboard/acme/apps", () =>
   renderToStaticMarkup(
     createElement(AppsList, {
@@ -314,6 +345,15 @@ describe("hairline sites outside the card layer (I-000235)", () => {
 
   test("the provider picker's open list edge names its colour", async () => {
     expectTokenHairline(await openPickerPopover());
+  });
+
+  test("the repository combobox's floating popover carries a token hairline and overlay elevation", async () => {
+    const popover = await openRepositoryComboboxPopover();
+    expectTokenHairline(popover);
+    const classes = classesOf(popover);
+    expect(classes).toContain("shadow-(--shadow-pop)");
+    expect(classes).toContain("bg-(--surface-raised)");
+    expect(classes).toContain("absolute");
   });
 
   test("both App avatars name their ring colour", () => {
