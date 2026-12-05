@@ -68,9 +68,9 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_ws_created_id
   ON audit_events(workspace_id, created_at DESC, id DESC);
 
 -- Drop strict-prefix indexes superseded by composite leading-column indexes
--- (`idx_reviews_target_reviewed_at` / `idx_reviews_target_pr_reviewed`,
--- `idx_review_targets_app_repo` / `idx_review_targets_app_workspace`, and
--- `idx_usage_events_ws_occurred_cover` / `usage_events_workspace_occurred`).
+-- (`idx_reviews_target_reviewed_at` / `idx_reviews_target_pr_reviewed` and
+-- `idx_review_targets_app_repo` / `idx_review_targets_app_workspace`).
+-- The `usage_events` prefix cleanup lives in 0137, so a database that already
+-- applied this migration still receives it.
 DROP INDEX IF EXISTS idx_reviews_target_id;
 DROP INDEX IF EXISTS idx_review_targets_app_id;
-DROP INDEX IF EXISTS usage_events_workspace_occurred;
