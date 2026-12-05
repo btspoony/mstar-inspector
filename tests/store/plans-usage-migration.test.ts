@@ -81,8 +81,12 @@ describe("migration 0031 (plans + workspace_subscriptions + usage_events)", () =
   test("the month-window count has its own index", () => {
     const db = createMigratedTestD1();
     const indexes = db.raw.query("PRAGMA index_list('usage_events')").all() as Array<{ name: string }>;
-    expect(indexes.map((index) => index.name)).toContain("usage_events_workspace_occurred");
-    expect(indexes.map((index) => index.name)).toContain("usage_events_execution_token");
+    const names = indexes.map((index) => index.name);
+    expect(names).toContain("usage_events_execution_token");
+    // 0135 supersedes the (workspace_id, occurred_at) prefix with the covering
+    // (workspace_id, occurred_at, bot_id, rp, source) index and drops it.
+    expect(names).toContain("idx_usage_events_ws_occurred_cover");
+    expect(names).not.toContain("usage_events_workspace_occurred");
     db.raw.close();
   });
 

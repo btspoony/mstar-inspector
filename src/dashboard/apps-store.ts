@@ -1137,6 +1137,29 @@ const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws O
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
 
 /**
+ * The Apps list's visible set for one workspace: an App mapped to it (owned)
+ * or installed in it (consumed). One row per App — the install-only arm is
+ * excluded whenever the App is ALSO mapped here — and the set starts from the
+ * tenant's own `app_workspaces` / `app_installations` rows, never from a
+ * whole-table `github_apps` scan. An install-only App keeps `workspace_id`
+ * NULL, exactly as the previous visible-set query answered.
+ */
+const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
+              EXISTS (SELECT 1 FROM app_installations ai
+                       WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
+         FROM app_workspaces w
+         JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
+        WHERE w.workspace_id = ?1
+       UNION ALL
+       SELECT g.*, NULL AS workspace_id, 1 AS installed
+         FROM app_installations ai
+         JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
+        WHERE ai.workspace_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM app_workspaces m
+                           WHERE m.app_id = ai.github_app_id AND m.workspace_id = ?1)
+        ORDER BY created_at, id`;
+
+/**
  * The `installation` webhook's writes. `authoritative` is a created/confirmed
  * event. It deliberately does NOT clear `removed_at`: GitHub mints a new
  * installation id on reinstall, so a created event for an id the removal webhook
@@ -1794,44 +1817,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     listWorkspaceAppsStatement(workspaceId: string): AppsStoreStatement {
-      return db
-        .prepare(
-          `SELECT g.*, w.workspace_id,
-                  EXISTS (SELECT 1 FROM app_installations ai
-                           WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
-             FROM app_workspaces w
-             JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
-            WHERE w.workspace_id = ?1
-           UNION ALL
-           SELECT g.*, w.workspace_id, 1 AS installed
-             FROM app_installations ai
-             JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
-             JOIN app_workspaces w ON w.app_id = g.id
-            WHERE ai.workspace_id = ?1 AND w.workspace_id <> ?1
-            ORDER BY created_at DESC, id`,
-        )
-        .bind(workspaceId);
+      return db.prepare(WORKSPACE_APPS_SQL).bind(workspaceId);
     },
 
     async listWorkspaceApps(
       workspaceId: string,
     ): Promise<Array<GithubAppTenantRow & { installed: number }>> {
       const res = await db
-        .prepare(
-          `SELECT g.*, w.workspace_id,
-                  EXISTS (SELECT 1 FROM app_installations ai
-                           WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
-             FROM app_workspaces w
-             JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
-            WHERE w.workspace_id = ?1
-           UNION ALL
-           SELECT g.*, w.workspace_id, 1 AS installed
-             FROM app_installations ai
-             JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
-             JOIN app_workspaces w ON w.app_id = g.id
-            WHERE ai.workspace_id = ?1 AND w.workspace_id <> ?1
-            ORDER BY created_at DESC, id`,
-        )
+        .prepare(WORKSPACE_APPS_SQL)
         .bind(workspaceId)
         .all<GithubAppTenantRow & { installed: number }>();
       return res.results;

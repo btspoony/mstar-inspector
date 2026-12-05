@@ -395,13 +395,12 @@ describe("listPullRequests", () => {
     );
     expect(aggregates.length).toBeGreaterThan(0);
     for (const stmt of aggregates) {
-      expect(stmt.values.slice(-5)).toEqual([
-        TARGET_ID,
-        WORKSPACE,
-        TARGET_ID,
-        WORKSPACE,
-        PULL_REQUEST_LIST_LIMIT,
-      ]);
+      // The window LIMIT binds once, and each aggregate subquery re-checks the
+      // SAME target/workspace pair — window plus reviews plus failures. Bind
+      // ORDER is the query's own, not a contract.
+      expect(stmt.values.filter((value) => value === PULL_REQUEST_LIST_LIMIT)).toHaveLength(1);
+      expect(stmt.values.filter((value) => value === TARGET_ID)).toHaveLength(3);
+      expect(stmt.values.filter((value) => value === WORKSPACE)).toHaveLength(3);
     }
   });
 

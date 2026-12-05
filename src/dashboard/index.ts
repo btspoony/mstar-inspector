@@ -863,10 +863,36 @@ async function readBatchedMaintenanceAndAuth(
         detail: error instanceof Error ? error.message : String(error),
       }),
     );
-    return {
-      mode: { enabled: false, reason: null, since: null, unreadable: true },
-      preloaded: { login, user: null, ref: null },
-    };
+    // A batch that cannot run is not an unreadable window: the same two reads
+    // are one statement each. Falling back keeps the gate honest (and fail
+    // closed) for bindings without working batch reads, instead of turning a
+    // broken batch into a closed platform.
+    try {
+      const mode = await getMaintenanceMode(db);
+      if (tenantRef !== null) {
+        const access = await getWorkspaceRequestAccess(db, login, tenantRef);
+        return {
+          mode,
+          preloaded: { login, user: access?.user ?? null, ref: tenantRef, access },
+        };
+      }
+      return {
+        mode,
+        preloaded: { login, user: await getUserByLogin(db, login), ref: null },
+      };
+    } catch (fallbackError) {
+      console.warn(
+        JSON.stringify({
+          event: "maintenance_read_failed",
+          stage: "fallback",
+          detail: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+        }),
+      );
+      return {
+        mode: { enabled: false, reason: null, since: null, unreadable: true },
+        preloaded: { login, user: null, ref: null },
+      };
+    }
   }
 }
 

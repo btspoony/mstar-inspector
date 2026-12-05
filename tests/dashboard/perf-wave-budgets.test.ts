@@ -170,14 +170,22 @@ describe("Task 4 D1 wave and statement budgets", () => {
     expect(routeEvents.length).toBeLessThanOrEqual(3);
 
     const allSqls = routeEvents.flatMap((e) => e.sqls);
-    // Must not run unscoped cross-tenant `SELECT g.*, w.workspace_id FROM github_apps g ... ORDER BY g.created_at DESC`
-    const unscopedAppsScan = allSqls.some(
-      (sql) =>
-        /SELECT\s+g\.\*/i.test(sql) &&
-        /FROM\s+github_apps\s+g/i.test(sql) &&
-        !/WHERE/i.test(sql.slice(sql.search(/FROM\s+github_apps/i))),
-    );
-    expect(unscopedAppsScan).toBe(false);
+    // The Apps list must be TENANT-FIRST: the visible set starts from this
+    // workspace's own mapping/installation rows, and `github_apps` is only a
+    // join target. The guard reads the statement's SHAPE, so it cannot pass by
+    // returning no rows or by renaming a table alias.
+    const appsListSqls = allSqls.filter((sql) => /AS installed/i.test(sql));
+    expect(appsListSqls).toHaveLength(1);
+    expect(appsListSqls[0]).toMatch(/\bFROM\s+app_workspaces\b/i);
+    expect(appsListSqls[0]).toMatch(/\bJOIN\s+github_apps\b/i);
+    expect(appsListSqls[0]).not.toMatch(/\bFROM\s+github_apps\b/i);
+    // Any statement that still ROOTS on the App table must carry its own
+    // predicate (a scope, or a workspace EXISTS) — never a bare scan.
+    for (const sql of allSqls.filter((query) => /\bFROM\s+github_apps\b/i.test(query))) {
+      const predicate = sql.slice(sql.search(/\bFROM\s+github_apps\b/i));
+      expect(predicate).toMatch(/\bWHERE\b/i);
+      expect(predicate).toMatch(/\b(workspace_id|app_id|scope)\b/i);
+    }
 
     // Must not execute duplicate quota_profiles lookups in the same request.
     const quotaProfileLookups = allSqls.filter((sql) => /FROM\s+quota_profiles/i.test(sql));
