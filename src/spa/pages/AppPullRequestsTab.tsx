@@ -56,9 +56,12 @@ export type ListRead = {
  * would still be the frame the operator saw.
  */
 export function currentListRead(read: ListRead, scope: string, url: string): ListRead {
-  return read.scope === scope && read.url === url
-    ? read
-    : { scope, url, rows: null, repos: null, kind: "loading" };
+  if (read.scope !== scope) return { scope, url, rows: null, repos: null, kind: "loading" };
+  if (read.url === url) return read;
+  // Same scope: the rows belong to the request that produced them, but the
+  // repository list is the scope's toolbar data and survives a URL change (the
+  // effect's `carry` states the same rule for the stored read).
+  return { scope, url, rows: null, repos: read.repos, kind: "loading" };
 }
 /**
  * The Pull requests tab of a repository detail page — the ledger of every PR

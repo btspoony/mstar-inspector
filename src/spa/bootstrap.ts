@@ -13,12 +13,12 @@ export function renderBootstrapFailure(root: HTMLElement | null, locale: Locale)
   const face = document.createElement("main");
   face.setAttribute("role", "alert");
   face.style.cssText =
-    "display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;min-height:100vh;padding:24px;font-family:system-ui,sans-serif;text-align:center";
+    "display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;min-height:100vh;padding:24px;font-family:var(--font-sans,system-ui,sans-serif);text-align:center;background:var(--surface-page);color:var(--text-primary)";
   const title = document.createElement("h1");
   title.style.cssText = "margin:0;font-size:18px;font-weight:600";
   title.textContent = zh ? "页面加载失败" : "Page failed to load";
   const detail = document.createElement("p");
-  detail.style.cssText = "margin:0;color:#555;font-size:14px";
+  detail.style.cssText = "margin:0;color:var(--text-muted);font-size:14px";
   detail.textContent = zh
     ? "界面语言资源未能加载。请检查网络连接后重新加载。"
     : "The interface language files could not be loaded. Check your connection and reload.";
@@ -26,7 +26,7 @@ export function renderBootstrapFailure(root: HTMLElement | null, locale: Locale)
   reload.href = window.location.href;
   reload.textContent = zh ? "重新加载" : "Reload";
   reload.style.cssText =
-    "padding:8px 16px;border-radius:6px;background:#111;color:#fff;font-size:14px;text-decoration:none";
+    "padding:8px 16px;border-radius:var(--radius-control);background:var(--button-primary-bg);color:var(--button-primary-fg);font-size:14px;text-decoration:none";
   // A fragment address (the app's own `#content`) would only scroll to the
   // same document, so the action must force the reload that retries startup.
   reload.addEventListener("click", (event) => {

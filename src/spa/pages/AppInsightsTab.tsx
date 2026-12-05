@@ -190,6 +190,9 @@ export function AppInsightsTab({
  * The tab's cold face: bars at the summary's two lines and the two chart
  * heights, so the first frame already owns the space the content will fill.
  */
+/** The frame both charts paint into: their own 190px total height. */
+export const CHART_FRAME_HEIGHT = 190;
+
 function InsightsSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
   return (
     <div data-slot="insights-skeleton" role="status" className="flex flex-col gap-4">
@@ -197,8 +200,8 @@ function InsightsSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
       <div aria-hidden="true" className="flex flex-col gap-4">
         <Skeleton className="h-4 w-40" />
         <Skeleton className="h-4 w-64" />
-        <Skeleton className="h-[190px] w-full rounded-md" />
-        <Skeleton className="h-[190px] w-full rounded-md" />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
       </div>
     </div>
   );
@@ -304,8 +307,8 @@ function TokenUsageSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
     <div data-slot="token-usage-skeleton" role="status" className="flex flex-col gap-4">
       <span className="sr-only">{t(locale, "common.loading")}</span>
       <div aria-hidden="true" className="flex flex-col gap-4">
-        <Skeleton className="h-[190px] w-full rounded-md" />
-        <Skeleton className="h-[190px] w-full rounded-md" />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
         <Skeleton className="h-4 w-64" />
         <Skeleton className="h-24 w-full rounded-md" />
       </div>

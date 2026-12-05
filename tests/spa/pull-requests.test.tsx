@@ -260,7 +260,7 @@ describe("pull requests data plane (pure helpers)", () => {
       scope: "target:1",
       url: "/dashboard/api/targets/1/pull-requests?repo=acme%2Fweb",
       rows: null,
-      repos: null,
+      repos: ["acme/web"],
       kind: "loading",
     });
     expect(currentListRead(targetOne, "workspace", targetOne.url).rows).toBeNull();
@@ -273,6 +273,35 @@ describe("pull requests data plane (pure helpers)", () => {
     ).toEqual({
       scope: "target:2",
       url: targetOne.url,
+      rows: null,
+      repos: null,
+      kind: "loading",
+    });
+  });
+
+  test("a same-scope URL change resets rows but keeps the repository vocabulary", () => {
+    const ok: ListRead = {
+      scope: "target:1",
+      url: "/dashboard/api/targets/1/pull-requests",
+      rows: [ROW_OPEN],
+      repos: ["acme/api", "acme/web"],
+      kind: "ok",
+    };
+    expect(
+      currentListRead(ok, "target:1", "/dashboard/api/targets/1/pull-requests?repo=acme%2Fapi"),
+    ).toEqual({
+      scope: "target:1",
+      url: "/dashboard/api/targets/1/pull-requests?repo=acme%2Fapi",
+      rows: null,
+      repos: ["acme/api", "acme/web"],
+      kind: "loading",
+    });
+    // Another scope owns another toolbar: nothing carries across.
+    expect(
+      currentListRead(ok, "target:2", "/dashboard/api/targets/1/pull-requests?repo=acme%2Fapi"),
+    ).toEqual({
+      scope: "target:2",
+      url: "/dashboard/api/targets/1/pull-requests?repo=acme%2Fapi",
       rows: null,
       repos: null,
       kind: "loading",
@@ -642,6 +671,95 @@ describe("pull requests tab (mounted)", () => {
       expect(unfilteredReads()).toHaveLength(1);
       await act(async () => {});
       expect(container.textContent ?? "").toContain("Add the export button");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a filter change keeps every repository option while its read is in flight", async () => {
+    const { container, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
+    const openOptions = async (): Promise<Array<string | null>> => {
+      await press(win, container.querySelector('[role="combobox"]'));
+      return [...win.document.querySelectorAll('[role="option"]')].map((option) => option.textContent);
+    };
+    try {
+      await act(async () => resolve("/pull-requests", jsonResponse(payload)));
+      await act(async () => {});
+      const options = await openOptions();
+      expect(options).toEqual([
+        t("en", "pullRequests.filterRepoAll"),
+        "acme/api",
+        "acme/web",
+      ]);
+      await press(
+        win,
+        [...win.document.querySelectorAll('[role="option"]')].find(
+          (option) => option.textContent === "acme/api",
+        ) as unknown as Element,
+      );
+
+      // The filtered read is still gated: the toolbar keeps the scope's set
+      // while the rows have already been reset for the new request.
+      const inFlight = await openOptions();
+      expect(inFlight).toEqual([
+        t("en", "pullRequests.filterRepoAll"),
+        "acme/api",
+        "acme/web",
+      ]);
+      expect(container.textContent ?? "").toContain(t("en", "common.loading"));
+      expect(container.textContent ?? "").not.toContain("Add the export button");
+
+      await act(async () =>
+        resolve("repo=acme%2Fapi", jsonResponse({ pull_requests: [ROW_CLOSED], repos: ["acme/api", "acme/web"] })),
+      );
+      await act(async () => {});
+      expect(container.textContent ?? "").toContain("Revert the cache change");
+      expect(container.textContent ?? "").not.toContain("Add the export button");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a failed filtered read keeps every option and can switch to another repository", async () => {
+    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
+    const repoReads = (encoded: string) => fetches.filter((url) => url.includes(`repo=${encoded}`));
+    const openOptions = async (): Promise<Element[]> => {
+      await press(win, container.querySelector('[role="combobox"]'));
+      return [...win.document.querySelectorAll('[role="option"]')] as unknown as Element[];
+    };
+    try {
+      await act(async () => resolve("/pull-requests", jsonResponse(payload)));
+      await act(async () => {});
+      const options = await openOptions();
+      await press(
+        win,
+        options.find((option) => option.textContent === "acme/api") as unknown as Element,
+      );
+      expect(repoReads("acme%2Fapi")).toHaveLength(1);
+      await act(async () => resolve("repo=acme%2Fapi", new Response("boom", { status: 500 })));
+      await act(async () => {});
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+
+      // The failed read must not take the scope's vocabulary with it.
+      const afterFailure = await openOptions();
+      expect(afterFailure.map((option) => option.textContent)).toEqual([
+        t("en", "pullRequests.filterRepoAll"),
+        "acme/api",
+        "acme/web",
+      ]);
+      await press(
+        win,
+        afterFailure.find((option) => option.textContent === "acme/web") as unknown as Element,
+      );
+      expect(repoReads("acme%2Fweb")).toHaveLength(1);
+      await act(async () =>
+        resolve("repo=acme%2Fweb", jsonResponse({ pull_requests: [ROW_CLOSED], repos: ["acme/api", "acme/web"] })),
+      );
+      await act(async () => {});
+      expect(container.textContent ?? "").toContain("Revert the cache change");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
     } finally {
       await unmount();
     }
