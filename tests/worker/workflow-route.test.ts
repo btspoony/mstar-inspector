@@ -25,7 +25,9 @@ const routeKv = { get: async () => null, put: async () => {}, delete: async () =
 const { WorkflowCreateAmbiguousError, createReviewConsumer, createWorkflowInstance } = await import(
   "../../src/pipeline/consumer"
 );
-const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
+const { boundPhaseStepResult, runReviewAttemptWorkflow, warnFallbackDiagnostics } = await import(
+  "../../src/workflow/review"
+);
 
 let h = createConsumerHarness();
 beforeEach(() => {
@@ -518,7 +520,6 @@ describe("review route — workflow step results stay bound and survive throws",
   });
 
   test("the actual serialized step result is bounded and a near-limit outcome is unchanged", async () => {
-    const { boundPhaseStepResult } = await import("../../src/workflow/review");
     const event = {
       source: "sandbox" as const,
       event: "sandbox_command_finished" as const,
@@ -536,6 +537,11 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(wrapped.result).toBe(nearLimit);
     expect(new TextEncoder().encode(JSON.stringify(wrapped.result)).byteLength).toBeLessThanOrEqual(1_048_576);
     expect(wrapped.outOfBand).toHaveLength(1);
+    // The fallback states the ACTUAL out-of-band volume, not zero.
+    expect(wrapped.handoff.diagnostics).toHaveLength(0);
+    expect(wrapped.handoff.dropped_batches).toBe(1);
+    expect(wrapped.handoff.dropped_events).toBeGreaterThan(0);
+    expect(wrapped.handoff.dropped_bytes).toBeGreaterThan(0);
 
     // An ordinary outcome keeps the recorded wrapper, measured exactly.
     const small = { kind: "settled", outcome: { kind: "ok" } };
@@ -547,6 +553,92 @@ describe("review route — workflow step results stay bound and survive throws",
     expect(fitted.fallback).toBe(false);
     expect(new TextEncoder().encode(JSON.stringify(fitted.result)).byteLength).toBeLessThanOrEqual(1_048_576);
     expect((fitted.result as { diagnostics: { diagnostics: unknown[] } }).diagnostics.diagnostics).toHaveLength(2);
+  });
+
+  test("a near-limit fallback warns with its actual counts before the out-of-band write", async () => {
+    const warnings: Array<{ fields: Record<string, unknown>; message: string }> = [];
+    const deps = {
+      log: {
+        warn: (fields: Record<string, unknown>, message: string) => {
+          warnings.push({ fields, message });
+        },
+      },
+    } as unknown as Parameters<typeof warnFallbackDiagnostics>[0];
+    const ref = {
+      attemptId: "attempt-fallback",
+      payload: makePayload(),
+    } as unknown as Parameters<typeof warnFallbackDiagnostics>[1];
+
+    const reviewOutcome = { kind: "conclusive", filler: "z".repeat(1_046_000) };
+    const bounded = boundPhaseStepResult<typeof reviewOutcome>(
+      [
+        [
+          {
+            source: "sandbox",
+            event: "sandbox_command_finished",
+            attempt_id: "attempt-fallback",
+            data: { method: "provision", paid: false, result: "provisioned", evidence_status: "none" },
+          },
+        ],
+      ],
+      (diagnostics) => ({ status: "ok", outcome: reviewOutcome, diagnostics, recorded: null }),
+      reviewOutcome,
+    );
+    expect(bounded.fallback).toBe(true);
+    expect(bounded.result).toBe(reviewOutcome);
+
+    warnFallbackDiagnostics(deps, ref, bounded.handoff);
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.fields.error_cause).toBe(
+      `attempt_log_fallback batches=1 events=1 bytes=${bounded.handoff.dropped_bytes}`,
+    );
+    expect(warnings[0]!.message).toContain("best-effort");
+  });
+
+  test("a near-limit thrown record uses the same exact bound and falls back unchanged", async () => {
+    const batches = [
+      [
+        {
+          source: "sandbox" as const,
+          event: "sandbox_command_finished" as const,
+          attempt_id: "attempt-thrown",
+          data: { method: "provision", paid: false, result: "provisioned", evidence_status: "none" },
+        },
+      ],
+    ];
+    const hugeRecord = {
+      failure: null,
+      transient: undefined,
+      error: { name: "Error", message: "z".repeat(1_046_000) },
+    };
+    const plainThrown = {
+      status: "thrown" as const,
+      outcome: null,
+      diagnostics: { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 },
+      recorded: hugeRecord,
+    };
+    const bounded = boundPhaseStepResult<unknown, typeof plainThrown>(
+      batches,
+      (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded: hugeRecord }),
+      plainThrown,
+    );
+
+    expect(bounded.fallback).toBe(true);
+    expect(bounded.result).toBe(plainThrown);
+    expect(new TextEncoder().encode(JSON.stringify(bounded.result)).byteLength).toBeLessThanOrEqual(1_048_576);
+    expect(bounded.handoff.dropped_batches).toBe(1);
+    expect(bounded.outOfBand).toHaveLength(1);
+
+    // A small thrown record keeps its wrapper and diagnostics.
+    const smallRecord = { failure: null, transient: undefined, error: { name: "Error", message: "boom" } };
+    const fitted = boundPhaseStepResult<unknown>(
+      batches,
+      (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded: smallRecord }),
+      { status: "thrown" as const, outcome: null, diagnostics: { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 }, recorded: smallRecord },
+    );
+    expect(fitted.fallback).toBe(false);
+    expect((fitted.result as { diagnostics: { diagnostics: unknown[] } }).diagnostics.diagnostics).toHaveLength(1);
   });
 
   test("a transient prepare failure rethrows the original error and persists diagnostics out of band", async () => {

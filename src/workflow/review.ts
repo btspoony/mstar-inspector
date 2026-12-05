@@ -159,12 +159,12 @@ function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): Diagno
  *
  * Exported for the boundary regression.
  */
-export function boundPhaseStepResult<Outcome>(
+export function boundPhaseStepResult<Outcome, Plain = Outcome>(
   batches: AttemptEventInput[][],
   wrapper: (handoff: DiagnosticHandoff) => PhaseStepResult<Outcome>,
-  plain: Outcome,
+  plain: Plain,
 ): {
-  result: PhaseStepResult<Outcome> | Outcome;
+  result: PhaseStepResult<Outcome> | Plain;
   handoff: DiagnosticHandoff;
   fallback: boolean;
   outOfBand: AttemptEventInput[][];
@@ -189,7 +189,19 @@ export function boundPhaseStepResult<Outcome>(
     const result = wrapper(handoff);
     if (serializedBytes(result) <= limit) return { result, handoff, fallback: false, outOfBand: [] };
   }
-  return { result: plain, handoff: emptyHandoff(), fallback: true, outOfBand: batches };
+  // The outcome alone is near the limit: state the ACTUAL out-of-band volume so
+  // the warning carries real counts before any best-effort write starts.
+  return {
+    result: plain,
+    handoff: {
+      diagnostics: [],
+      dropped_batches: batches.length,
+      dropped_events: batches.reduce((sum, batch) => sum + batch.length, 0),
+      dropped_bytes: sizes.reduce((sum, size) => sum + size, 0),
+    },
+    fallback: true,
+    outOfBand: batches,
+  };
 }
 
 /** Best-effort, bounded sequential persistence of batches outside a step result. */
@@ -211,7 +223,12 @@ async function persistBatchesBounded(
   return persisted;
 }
 
-function warnFallbackDiagnostics(deps: ProcessDeps, ref: AttemptRef, handoff: DiagnosticHandoff): void {
+/**
+ * The fallback warning is count-only and MUST fire before the best-effort write:
+ * if that write is lost (review is fire-and-forget), this live-tail line is the
+ * only record that diagnostics existed. Exported for the fallback regression.
+ */
+export function warnFallbackDiagnostics(deps: ProcessDeps, ref: AttemptRef, handoff: DiagnosticHandoff): void {
   if (handoff.dropped_batches === 0) return;
   deps.log.warn(
     {
@@ -219,7 +236,7 @@ function warnFallbackDiagnostics(deps: ProcessDeps, ref: AttemptRef, handoff: Di
       attempt_id: ref.attemptId,
       error_cause: `attempt_log_fallback batches=${handoff.dropped_batches} events=${handoff.dropped_events} bytes=${handoff.dropped_bytes}`,
     },
-    "diagnostics persisted out of band: the phase outcome plus its wrapper would approach the Workflow step result bound",
+    "diagnostics persisted out of band, best-effort: the phase outcome plus its wrapper would approach the Workflow step result bound, and a lost write leaves only this warning",
   );
 }
 
@@ -445,12 +462,16 @@ export async function runReviewAttemptWorkflow(
           throw err;
         }
         // A classified terminal prepare failure may hand off a replayable record.
-        return {
-          status: "thrown" as const,
-          outcome: null,
-          diagnostics: boundDiagnostics(recorded, batches),
-          recorded,
-        };
+        const bounded = boundPhaseStepResult<PrepareStep, PhaseStepResult<PrepareStep>>(
+          batches,
+          (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
+          { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
+        );
+        if (bounded.fallback) {
+          warnFallbackDiagnostics(deps, ref, bounded.handoff);
+          await persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+        }
+        return bounded.result;
       }
     });
     const step1IsResult = isPhaseStepResult<PrepareStep>(step1);
@@ -509,12 +530,16 @@ export async function runReviewAttemptWorkflow(
           // Review failures are not retried by policy: record them with the handoff.
           const transient = transientFactsOf(err);
           const recorded = recordThrownFailure(ref, "review", transient, err, handoff);
-          return {
-            status: "thrown" as const,
-            outcome: null,
-            diagnostics: boundDiagnostics(recorded, drainSandboxDiagnostics(ref.attemptId)),
-            recorded,
-          };
+          const bounded = boundPhaseStepResult<ReviewOutcome, PhaseStepResult<ReviewOutcome>>(
+            drainSandboxDiagnostics(ref.attemptId),
+            (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
+            { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
+          );
+          if (bounded.fallback) {
+            warnFallbackDiagnostics(deps, ref, bounded.handoff);
+            void persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+          }
+          return bounded.result;
         }
       },
     );

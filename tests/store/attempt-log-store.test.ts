@@ -204,6 +204,78 @@ describe("appendAttemptEvents budgets", () => {
     ]);
   });
 
+  test("an explicit handoff marker is unique per attempt and cut", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const handoff = (tsMs: number): AttemptEventInput => ({
+      source: "log",
+      event: "log_budget_exhausted",
+      attempt_id: ATTEMPT,
+      ts_ms: tsMs,
+      data: { cut: "handoff", limit: 262_144, events: 3, dropped_batches: 2, dropped_bytes: 900 },
+    });
+
+    expect(await appendAttemptEvents(db, [handoff(NOW)])).toBe(1);
+    expect(await appendAttemptEvents(db, [handoff(NOW + 1)])).toBe(0);
+    expect(await appendAttemptEvents(db, [handoff(NOW + 2)])).toBe(0);
+
+    const markers = markersOf(db, ATTEMPT);
+    expect(markers).toHaveLength(1);
+    expect(markers[0]).toMatchObject({
+      cut: "handoff",
+      limit: 262_144,
+      events: 3,
+      dropped_batches: 2,
+      dropped_bytes: 900,
+    });
+  });
+
+  test("four marker kinds plus the ordinary cap fill exactly 512 rows", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const ordinary = Array.from({ length: ORDINARY_CAP }, (_, index) =>
+      stepEvent(ATTEMPT, NOW + index),
+    );
+    expect(await appendAttemptEvents(db, ordinary)).toBe(ORDINARY_CAP);
+    const marker = (cut: string, tsMs: number): AttemptEventInput => ({
+      source: "log",
+      event: "log_budget_exhausted",
+      attempt_id: ATTEMPT,
+      ts_ms: tsMs,
+      data: { cut, limit: 262_144, events: 1 },
+    });
+    expect(
+      await appendAttemptEvents(db, [
+        marker("events", NOW + 600),
+        marker("chunks", NOW + 601),
+        marker("backfill", NOW + 602),
+        marker("handoff", NOW + 603),
+      ]),
+    ).toBe(4);
+
+    const total = rowsOf(
+      db,
+      "SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?",
+      ATTEMPT,
+    );
+    expect(total[0]!.n).toBe(ATTEMPT_MAX_EVENTS);
+    expect(markersOf(db, ATTEMPT).map((row) => row.cut)).toEqual([
+      "backfill",
+      "chunks",
+      "events",
+      "handoff",
+    ]);
+
+    // Neither the 509th ordinary row nor a repeated marker may exceed the cap,
+    // and neither may hide the four existing markers.
+    expect(await appendAttemptEvents(db, [stepEvent(ATTEMPT, NOW + 900)])).toBe(0);
+    expect(await appendAttemptEvents(db, [marker("handoff", NOW + 901)])).toBe(0);
+    expect(
+      rowsOf(db, "SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ?", ATTEMPT)[0]!.n,
+    ).toBe(ATTEMPT_MAX_EVENTS);
+    expect(markersOf(db, ATTEMPT)).toHaveLength(4);
+  });
+
   test("tracks the event cut and the chunk cut independently, each at its own timestamp", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);

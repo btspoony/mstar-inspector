@@ -111,17 +111,39 @@ SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
   FROM src
  WHERE src.owner IS NOT NULL AND NOT ${guard}
    AND ${ordinary} >= ? AND ${markerAbsent(CUT_EVENTS)}
+   AND (SELECT COUNT(*) FROM review_attempt_events e WHERE e.attempt_id = src.owner) < ${ATTEMPT_MAX_EVENTS}
 UNION ALL
 SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
        NULL, NULL, NULL, NULL, NULL,
        json_object('cut', '${CUT_CHUNKS}', 'limit', ${ATTEMPT_MAX_CHUNKS}, 'events', ${chunks}), NULL
   FROM src
  WHERE src.owner IS NOT NULL AND NOT ${guard}
-   AND ? = 'sandbox_output' AND ${chunks} >= ? AND ${markerAbsent(CUT_CHUNKS)}`;
+   AND ? = 'sandbox_output' AND ${chunks} >= ? AND ${markerAbsent(CUT_CHUNKS)}
+   AND (SELECT COUNT(*) FROM review_attempt_events e WHERE e.attempt_id = src.owner) < ${ATTEMPT_MAX_EVENTS}`;
 }
 
 const INSERT_BOUND_SQL = buildInsertSql("bound");
 const INSERT_DELIVERY_SQL = buildInsertSql("delivery");
+
+/**
+ * An explicit marker input goes through this atomic reserved-slot guard, never
+ * the ordinary insert: one row per `(attempt, cut)`, and only while the
+ * attempt's TOTAL rows are below the 512 cap. Reserved slots are not a licence
+ * to exceed the cap, and a refused insert never removes an existing marker.
+ */
+const MARKER_INPUT_INSERT_SQL = `WITH src AS (
+  SELECT ? AS attempt_id, ? AS delivery_key,
+         COALESCE(?, (SELECT h.attempt_id FROM review_attempt_handoffs h WHERE h.delivery_key = ?)) AS owner
+)
+INSERT INTO review_attempt_events ${COLUMNS}
+SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
+       NULL, NULL, NULL, NULL, NULL, ?, NULL
+  FROM src
+ WHERE src.owner IS NOT NULL
+   AND (SELECT COUNT(*) FROM review_attempt_events e WHERE e.attempt_id = src.owner) < ?
+   AND NOT EXISTS (SELECT 1 FROM review_attempt_events m
+         WHERE m.attempt_id = src.owner AND m.event = '${MARKER_EVENT}'
+           AND json_extract(m.data_json, '$.cut') = ?)`;
 
 /**
  * The failure path's own guarded insert: one precise `side_store_fault` row, or
@@ -181,7 +203,8 @@ const BACKFILL_MARKER_SQL = `UPDATE review_attempt_events
               ORDER BY ts_ms, id LIMIT 1)
    AND NOT EXISTS (SELECT 1 FROM review_attempt_events m
                     WHERE m.attempt_id = ? AND m.event = '${MARKER_EVENT}'
-                      AND json_extract(m.data_json, '$.cut') = '${CUT_BACKFILL}')`;
+                      AND json_extract(m.data_json, '$.cut') = '${CUT_BACKFILL}')
+   AND (SELECT COUNT(*) FROM review_attempt_events e WHERE e.attempt_id = ?) < ${ATTEMPT_MAX_EVENTS}`;
 
 /** Whatever the bind could not take is excess for this delivery: it never bonds to an attempt. */
 const BACKFILL_DROP_SQL = `DELETE FROM review_attempt_events WHERE delivery_key = ? AND attempt_id IS NULL`;
@@ -225,6 +248,24 @@ function insertStatement(
       ATTEMPT_MAX_CHUNKS,
       envelope.event,
       ATTEMPT_MAX_CHUNKS,
+    );
+}
+
+/** One explicit marker input, guarded atomically by uniqueness and the total cap. */
+function markerInputStatement(db: D1Like, envelope: AttemptEventEnvelope): D1StatementLike {
+  const cut = typeof envelope.data.cut === "string" ? envelope.data.cut : CUT_EVENTS;
+  return db
+    .prepare(MARKER_INPUT_INSERT_SQL)
+    .bind(
+      envelope.attempt_id,
+      envelope.delivery_key,
+      envelope.attempt_id,
+      envelope.delivery_key,
+      Date.parse(envelope.ts),
+      envelope.workflow_instance,
+      JSON.stringify(envelope.data),
+      ATTEMPT_MAX_EVENTS,
+      cut,
     );
 }
 
@@ -350,7 +391,9 @@ export async function appendAttemptEvents(
       ? envelopes.find((row) => row.attempt_id !== null && row.delivery_key !== null)
       : undefined;
     const statements = envelopes.map((envelope) =>
-      insertStatement(db, envelope, envelope === backfillSource ? "bound" : "delivery"),
+      envelope.event === MARKER_EVENT
+        ? markerInputStatement(db, envelope)
+        : insertStatement(db, envelope, envelope === backfillSource ? "bound" : "delivery"),
     );
     const backfillIndex = statements.length;
     if (backfillSource !== undefined) {
@@ -367,6 +410,7 @@ export async function appendAttemptEvents(
             backfillSource.workflow_instance,
             deliveryKey,
             deliveryKey,
+            attemptId,
             attemptId,
           ),
         db.prepare(BACKFILL_DROP_SQL).bind(deliveryKey),
