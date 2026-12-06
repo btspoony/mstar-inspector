@@ -4908,6 +4908,111 @@ describe("a launched attempt whose paid reply was lost", () => {
     expect(replayed[0]!.data).toMatchObject({ lane: "incomplete" });
   });
 
+  test("a lost reply whose record cannot be composed is one deferred fact, never a settled one", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-deferred";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const unreadable = handoffReadControl(db, attemptId, async (read) => {
+      if (read === 1) throw new Error("handoff read down");
+    });
+    const env = await h.makeEnv({ DB: unreadable as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    await Promise.all(pending);
+
+    const deferred = routeFactsOf(db, "reconcile_lost_reply_deferred");
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]!.attempt_id).toBe(attemptId);
+    expect(deferred[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(deferred[0]!.data).toEqual({ code: "review.paid.reply_lost" });
+    expect(routeFactsOf(db, "reconcile_lost_reply_failed")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+  test("a settlement that faults after terminal is one failed fact, never a settled one", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-failed";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const unreadable = handoffReadControl(db, attemptId, async (read) => {
+      if (read === 2) throw new Error("settlement read down");
+    });
+    const env = await h.makeEnv({ DB: unreadable as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    await Promise.all(pending);
+
+    const failed = routeFactsOf(db, "reconcile_lost_reply_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.attempt_id).toBe(attemptId);
+    expect(failed[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(failed[0]!.data).toEqual({ code: "review.paid.reply_lost", detail: "settlement read down" });
+    expect(routeFactsOf(db, "reconcile_lost_reply_deferred")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+  test("a faulted late-observation sync is one side_store_fault for that attempt", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-late-observation-fault";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT);
+    expect(failureRows(db)).toHaveLength(1);
+    await recordAttemptObservation(db as never, {
+      attemptId,
+      observation: {
+        code: "review.paid.reply_lost",
+        message: "the attempt container could not be read (reply-lost) — Error: never synced (after 10ms)",
+        cause: "Error: never synced (after 10ms)",
+      },
+      nowMs: SETTLES_AT,
+    });
+
+    const failing: D1Like = {
+      prepare: (sql: string) => {
+        if (sql.startsWith("UPDATE review_failures SET error_code")) {
+          throw new Error("late-observation sync unavailable");
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+    } as unknown as D1Like;
+    const faultyEnv = await h.makeEnv({ DB: failing as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...faultyEnv, REVIEW_QUEUE: queue as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT + 60_000,
+    );
+    await Promise.all(pending);
+
+    const faults = routeFactsOf(db, "side_store_fault");
+    expect(faults).toHaveLength(1);
+    expect(faults[0]!.attempt_id).toBe(attemptId);
+    expect(faults[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(faults[0]!.data).toEqual({
+      store: "attempt_observation",
+      op: "write",
+      detail: "late-observation sync unavailable",
+    });
+    // The row stays selected for the next pass.
+    expect(String(failureRows(db)[0]!.error)).not.toContain("never synced");
+  });
+
 });
 
 // note: ---------------------------------------------------------------------------

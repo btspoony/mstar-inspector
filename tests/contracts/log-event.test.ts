@@ -86,6 +86,34 @@ describe("attempt event envelope", () => {
     ).toBeNull();
   });
 
+  test("accepts the lost-reply deferral and fault facts and the late-observation store fault", () => {
+    for (const event of ["reconcile_lost_reply_deferred", "reconcile_lost_reply_failed"] as const) {
+      const fact = built({
+        source: "reconcile",
+        event,
+        attempt_id: "attempt-1",
+        delivery_key: "delivery-1",
+        error_code: "review.paid.reply_lost",
+        data: { code: "review.paid.reply_lost" },
+      });
+      expect(fact.event).toBe(event);
+      expect(fact.error_code).toBe("review.paid.reply_lost");
+    }
+    const failed = built({
+      source: "reconcile",
+      event: "reconcile_lost_reply_failed",
+      data: { code: "review.paid.reply_lost", detail: "settlement read down" },
+    });
+    expect(failed.data.detail).toBe("settlement read down");
+    const fault = built({
+      source: "reconcile",
+      event: "side_store_fault",
+      attempt_id: "attempt-1",
+      data: { store: "attempt_observation", op: "write", detail: "sync down" },
+    });
+    expect(fault.data).toEqual({ store: "attempt_observation", op: "write", detail: "sync down" });
+  });
+
   test("rejects a negative or fractional duration_ms", () => {
     expect(buildAttemptEvent({ ...BASE, duration_ms: -1 }, NOW)).toBeNull();
     expect(buildAttemptEvent({ ...BASE, duration_ms: 1.5 }, NOW)).toBeNull();

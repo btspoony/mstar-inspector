@@ -199,7 +199,13 @@ let routeEventTail: Promise<unknown> = Promise.resolve();
  */
 function emitRouteEvent(
   env: ReviewRouteEnv,
-  event: "reconcile_settlement_replayed" | "reconcile_lost_reply_settled" | "reconcile_claim_restored",
+  event:
+    | "reconcile_settlement_replayed"
+    | "reconcile_lost_reply_settled"
+    | "reconcile_lost_reply_deferred"
+    | "reconcile_lost_reply_failed"
+    | "reconcile_claim_restored"
+    | "side_store_fault",
   attemptId: string | null,
   deliveryKey: string | null,
   data: Record<string, unknown>,
@@ -594,6 +600,14 @@ async function settleLostReplies(
     // waits for the next pass (the settlement start gave the incomplete lane
     // ownership of it), and nothing is settled from the selector's older snapshot.
     if (failure === null) {
+      emitRouteEvent(
+        env,
+        "reconcile_lost_reply_deferred",
+        handoff.attemptId,
+        handoff.deliveryKey,
+        { code: "review.paid.reply_lost" },
+        "review.paid.reply_lost",
+      );
       log?.info?.(
         { ...payloadIdentityFields(handoff.payload), attempt_id: handoff.attemptId, error_code: "review.paid.reply_lost" },
         `lost reply released past its attempt's hard-stop bound — its record could not be composed, so the settlement lane owes it`,
@@ -615,11 +629,20 @@ async function settleLostReplies(
           : `lost reply released past its attempt's hard-stop bound — its durable record already existed, so this pass wrote no second one, claimed nothing, and left the row to the stop proof`,
       );
     } catch (err) {
+      const errorCause = err instanceof Error ? err.message : String(err);
+      emitRouteEvent(
+        env,
+        "reconcile_lost_reply_failed",
+        handoff.attemptId,
+        handoff.deliveryKey,
+        { code: "review.paid.reply_lost", detail: errorCause },
+        "review.paid.reply_lost",
+      );
       log?.info?.(
         {
           ...payloadIdentityFields(handoff.payload),
           attempt_id: handoff.attemptId,
-          error_cause: err instanceof Error ? err.message : String(err),
+          error_cause: errorCause,
         },
         "lost-reply settlement faulted after the attempt became terminal — the incomplete-settlement lane owes the rest",
       );
@@ -806,11 +829,17 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         message: authorFacingMessage(observed.code, observed),
       });
     } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      emitRouteEvent(env, "side_store_fault", handoff.attemptId, handoff.deliveryKey, {
+        store: "attempt_observation",
+        op: "write",
+        detail,
+      });
       env.log?.info?.(
         {
           event: "review_late_observation_sync_failed",
           attempt_id: handoff.attemptId,
-          error_cause: err instanceof Error ? err.message : String(err),
+          error_cause: detail,
         },
         "the late-observation sync faulted — the row stays selected for the next pass",
       );

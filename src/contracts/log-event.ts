@@ -29,7 +29,7 @@ export const ATTEMPT_EVENT_SOURCES = Object.freeze([
 export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
 
 /**
- * The catalog's 47 unique names. `side_store_fault`, `consumer_settings_degraded`
+ * The catalog's 49 unique names. `side_store_fault`, `consumer_settings_degraded`
  * and `check_update_finished` have more than one `source`; the emit point picks
  * it, the name is stored once.
  */
@@ -77,6 +77,8 @@ export const ATTEMPT_EVENT_NAMES = Object.freeze([
   "check_recovery_finished",
   "reconcile_settlement_replayed",
   "reconcile_lost_reply_settled",
+  "reconcile_lost_reply_deferred",
+  "reconcile_lost_reply_failed",
   "reconcile_claim_restored",
   "reconcile_publication_finished",
   "side_store_fault",
