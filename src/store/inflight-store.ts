@@ -63,6 +63,46 @@ export function pendingUnknownPredicate(alias: string): string {
 /** Whether the attempt behind `r` holds capacity with nothing observed. */
 export const PAID_STATE_UNKNOWN = pendingUnknownPredicate("r");
 
+/**
+ * The hard stop a frozen deadline can prove: the deadline elapsed AND the
+ * attempt's Check concluded under remote observation. Shared by
+ * `readPriorHardStop` and the takeover guard so the two cannot drift. A
+ * deadline alone is never a stop — only when a probe is due.
+ */
+export function priorHardStopSql(alias: string, nowBind: string): string {
+  return `EXISTS (SELECT 1 FROM review_attempt_handoffs h
+           WHERE h.attempt_id = ${alias}.attempt_id
+             AND h.deadline_ms IS NOT NULL AND h.deadline_ms <= ${nowBind})
+  AND EXISTS (SELECT 1 FROM review_launches l
+                JOIN review_checks c
+                  ON c.attempt_key = l.attempt_key AND c.generation = l.attempt_generation
+               WHERE l.attempt_id = ${alias}.attempt_id
+                 AND c.terminal_ms IS NOT NULL
+                 AND c.recovery_state IN ('done', 'remote-unconfirmed'))`;
+}
+
+/**
+ * Whether the prior attempt's hard stop is proven at `nowMs`. A failed read is
+ * not a state: it answers `false`, so the probe stays not due and the guard
+ * stays.
+ */
+export async function readPriorHardStop(db: D1Like, priorAttemptId: string, nowMs: number): Promise<boolean> {
+  try {
+    // Outer alias differs from the fragment's inner `h`, which would otherwise
+    // shadow it and make the deadline conjunct match ANY attempt's handoff.
+    const row = await db
+      .prepare(
+        `SELECT 1 FROM review_attempt_handoffs p
+          WHERE p.attempt_id = ?1 AND ${priorHardStopSql("p", "?2")}`,
+      )
+      .bind(priorAttemptId, nowMs)
+      .first<Record<string, unknown>>();
+    return row !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** Whether this row still counts against the caps — see `docs/specs/architecture/review-budget.md` § Where it lives. */
 const HOLDS_CAP_SQL = `(r.expires_at > ? OR ${PAID_STATE_UNKNOWN}
           OR (r.expires_at <= ? AND EXISTS (
@@ -86,13 +126,22 @@ ON CONFLICT (installation_id, owner, repo, pr_number) DO UPDATE SET
   head_sha     = excluded.head_sha,
   acquired_at  = excluded.acquired_at,
   expires_at   = excluded.expires_at
-WHERE review_inflight.expires_at <= ?
-  AND NOT ${pendingUnknownPredicate("review_inflight")}
-  AND (review_inflight.attempt_id = ?
-       OR (review_inflight.attempt_id = ?
-           AND NOT EXISTS (SELECT 1 FROM review_launches l
-                            WHERE l.attempt_id = review_inflight.attempt_id
-                              AND l.revoked_ms IS NULL)))
+WHERE (
+       review_inflight.expires_at <= ?
+       AND NOT ${pendingUnknownPredicate("review_inflight")}
+       AND (review_inflight.attempt_id = ?
+            OR (review_inflight.attempt_id = ?
+                AND NOT EXISTS (SELECT 1 FROM review_launches l
+                                 WHERE l.attempt_id = review_inflight.attempt_id
+                                   AND l.revoked_ms IS NULL)))
+      )
+   OR (
+       review_inflight.attempt_id = ?
+       AND NOT EXISTS (SELECT 1 FROM review_launches l
+                        WHERE l.attempt_id = review_inflight.attempt_id
+                          AND l.revoked_ms IS NULL)
+       AND ${priorHardStopSql("review_inflight", "?")}
+      )
 `;
 
 const REFUSAL_SQL = `
@@ -248,6 +297,8 @@ export async function acquireInflight(
         now,
         opts.attemptId,
         opts.priorStopped?.attemptId ?? "",
+        opts.priorStopped?.attemptId ?? "",
+        nowMs,
       );
     const written = await acquire.run();
     if (written.meta.changes === 1) return { ok: true };
