@@ -1919,18 +1919,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(botId, workspaceId);
     },
 
-    async getMountedAppIdForBot(botId: string, workspaceId: string): Promise<string | null> {
-      const res = await db
-        .prepare(
-          `SELECT DISTINCT ib.github_app_id FROM app_install_bots ib
-             JOIN github_apps g ON g.id = ib.github_app_id AND g.deleted_at IS NULL
-            WHERE ib.bot_id = ?1 AND ib.workspace_id = ?2`,
-        )
-        .bind(botId, workspaceId)
-        .all<{ github_app_id: string }>();
-      return res.results.length === 1 ? res.results[0]!.github_app_id : null;
-    },
-
     listWorkspaceAppsStatement(workspaceId: string): AppsStoreStatement {
       return db.prepare(WORKSPACE_APPS_SQL).bind(workspaceId);
     },
@@ -2482,11 +2470,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      */
     repoClaimsByAppStatement(appId: string): AppsStoreStatement {
       return db.prepare(REPO_CLAIMS_FOR_APP_SQL).bind(appId);
-    },
-
-    async listRepoClaimsByApp(appId: string): Promise<RepoClaimAppRow[]> {
-      const res = await db.prepare(REPO_CLAIMS_FOR_APP_SQL).bind(appId).all<RepoClaimAppRow>();
-      return res.results;
     },
 
     /**
@@ -3128,23 +3111,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return byApp;
     },
 
-    async listAppIdentities(
-      appIds: readonly string[],
-    ): Promise<Array<{ id: string; github_app_id: number; name: string }>> {
-      const unique = [...new Set(appIds)];
-      if (unique.length === 0) return [];
-      const placeholders = unique.map((_, index) => `?${index + 1}`).join(", ");
-      const res = await db
-        .prepare(
-          `SELECT g.id, g.github_app_id, COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS name
-             FROM github_apps g
-            WHERE g.deleted_at IS NULL AND g.id IN (${placeholders})`,
-        )
-        .bind(...unique)
-        .all<{ id: string; github_app_id: number; name: string }>();
-      return res.results;
-    },
-
     /**
      * Every pending installation across the Apps the caller can bind. `?1` is
      * the requesting workspace: an installation it already claimed repositories
@@ -3240,14 +3206,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return db
         .prepare(`SELECT chain FROM bot_model_chains WHERE bot_id = ? AND name = 'default'`)
         .bind(botId);
-    },
-
-    async readDefaultChainSummary(botId: string): Promise<string | null> {
-      const row = await db
-        .prepare(`SELECT chain FROM bot_model_chains WHERE bot_id = ? AND name = 'default'`)
-        .bind(botId)
-        .first<{ chain: string }>();
-      return row?.chain ?? null;
     },
 
     async getInstallation(
