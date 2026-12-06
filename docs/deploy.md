@@ -1842,10 +1842,13 @@ step/retry history.
    Observability → Overview** in Query Builder, or the account-level
    **Workers & Pages → Observability → Queries** page. Filter
    `$metadata.service` to the deployed Worker name and `attempt_id` to the
-   attempt UUID. Use the **Events** tab for timestamp order and the
+   attempt UUID. Cloudflare orders retained logs by log emission/ingestion,
+   not by attempt-event chronology. In the **Events** tab, display the
+   mirrored `ts` field and sort by it for a projected event-time view; use the
    **Invocations** tab to see related logs together. Add
    `log_type = "review_attempt_event"` when only the compact D1-event mirror is
-   wanted.
+   wanted. D1's `ORDER BY ts_ms, id` remains the canonical chronological
+   reconstruction.
 3. **Canonical D1 ledger.** Open **Workers & Pages → D1 SQL database → the
    database above → Console**. Run the read-only query below, substituting the
    attempt UUID and, for pre-admission facts, the delivery key:
@@ -1921,13 +1924,22 @@ step/retry history.
 Save reusable Query Builder queries at the account level from the **Queries**
 tab. These definitions use the structured fields emitted by the Worker; use
 the visual builder's field picker and preview before saving. Queue health is a
-native Queues Dashboard view, not a Workers Logs saved query.
+native Queues Dashboard view, not a Workers Logs saved query. Query Builder's
+`$metadata.service` filter selects the deployed Worker; it does not imply that
+the SQL dataset used by Monitors has the same field spelling.
+
+Cloudflare log emission/ingestion order is not attempt-event chronology. For a
+projected event-time view, display the mirrored `ts` field and sort by it; for
+canonical reconstruction, use D1 `ORDER BY ts_ms, id`.
 
 | Saved query or view | Surface | Definition | Use |
 |---|---|---|---|
-| `review-attempt-timeline` | Workers Logs | `$metadata.service = "<worker>"` AND `attempt_id = "<attempt UUID>"`; Events tab, timestamp order | All correlated Worker logs for one attempt |
+| `review-attempt-timeline` | Workers Logs | `$metadata.service = "<worker>"` AND `attempt_id = "<attempt UUID>"`; Events tab, display and sort by mirrored `ts` | Projected event-time view; not canonical chronology |
 | `review-attempt-event-projection` | Workers Logs | Timeline filters AND `log_type = "review_attempt_event"` | Compact mirror only; full payload stays in D1 |
 | `review-runner-stderr` | Workers Logs | Worker filter AND `attempt_id = "<attempt UUID>"` AND `event = "runner_stderr"` | Sanitized forwarded runner stderr lines |
+| `review-step-failures` | Workers Logs | Worker filter AND `log_type = "review_attempt_event"` AND `event = "workflow_step_failed"` | Workflow step failure events; inspect the Workflow instance for retry/error detail |
+| `review-unresolved` | Workers Logs | Worker filter AND `event = "review_unresolved"` | Handled/unknown signal, not settlement kind; classify settlement with the D1 settlement-kind query above |
+| `review-sandbox-teardown-unproven` | Workers Logs | Worker filter AND `event = "sandbox_teardown_unproven"` | Unproven teardown warning, not a settlement result |
 | `review-settlement-activity` | Workers Logs | Worker filter AND `log_type = "review_attempt_event"` AND `event = "workflow_settlement_finished"` | Settlement event activity only; `data.kind` is unavailable in Workers Logs |
 | `review-budget-cut-activity` | Workers Logs | Worker filter AND `event = "log_budget_exhausted"` | Mirrored handoff-cut input activity only; not all markers and cut kind is unavailable |
 | `review-backfill-drop-warning` | Workers Logs | Worker filter AND `event = "attempt_log_backfill_dropped"` | Separate Worker warning for backfill rows dropped by the SQL path |
@@ -1947,18 +1959,29 @@ report an issue that returns after inactivity. Creating or changing an
 automation is a separate operator action.
 
 **Monitors** are for threshold-based log signals. Open **Alerts → Monitors →
-Create a Monitor**, choose **Threshold**, select the **Workers Logs** dataset
-when available, use `COUNT` as the metric, and add only fields confirmed by the
-dataset builder. Preview the query before saving. Workers Logs monitors cannot
-detect settlement kind or budget cut kind because the mirror omits `data`; use
-the canonical D1 queries above for those classifications. Starting points:
+Create a Monitor**, choose **Threshold**, select the dataset, use `COUNT` as
+the metric, and add only fields confirmed by dataset discovery or the visual
+builder. The scope-field names below are placeholders, not assumed SQL column
+names: identify the actual Workers Logs service/script field and set it to the
+selected deployed Worker; for the `containers` dataset, identify the
+application field when one is exposed and set it to the selected container
+application. Do not copy Query Builder's `$metadata.service` spelling into the
+SQL dataset without discovery. Preview the query before saving.
 
-| Monitor | Filters | Example threshold |
-|---|---|---|
-| Settlement activity (not kind) | `log_type = "review_attempt_event"`, `event = "workflow_settlement_finished"` | 15-minute window, value `> 0` |
-| Mirrored handoff-cut activity | `event = "log_budget_exhausted"` | 15-minute window, value `> 0`; excludes SQL-generated ordinary markers |
-| Backfill drop warning | `event = "attempt_log_backfill_dropped"` | 15-minute window, value `> 0` |
-| Repeated Container errors | Dataset `containers`; discovered error-level/error field, or validated text search where no structured field exists | 15-minute window, value `>= 3` |
+Workers Logs monitors cannot detect settlement kind or budget cut kind because
+the mirror omits `data`; use the canonical D1 queries above for those
+classifications. `review_unresolved` is a handled/unknown signal, and neither
+it nor any other activity monitor establishes settlement kind.
+
+| Monitor | Dataset | Required scope filter | Signal filter | Example threshold |
+|---|---|---|---|---|
+| Settlement activity (not kind) | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `log_type = "review_attempt_event"`, `event = "workflow_settlement_finished"` | 15-minute window, value `> 0` |
+| Workflow step failures | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `log_type = "review_attempt_event"`, `event = "workflow_step_failed"` | 15-minute window, value `>= 1` |
+| Unresolved review warnings (handled/unknown) | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "review_unresolved"` | 15-minute window, value `>= 1` |
+| Unproven sandbox teardown | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "sandbox_teardown_unproven"` | 15-minute window, value `>= 1` |
+| Mirrored handoff-cut activity | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "log_budget_exhausted"` | 15-minute window, value `> 0`; excludes SQL-generated ordinary markers |
+| Backfill drop warning | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "attempt_log_backfill_dropped"` | 15-minute window, value `> 0` |
+| Repeated Container errors | `containers` | Discovered Container application field = `"<container-application>"` when exposed | Discovered error-level/error field, or validated text search where no structured field exists | 15-minute window, value `>= 3` |
 
 Use an execution interval supported by the selected dataset and no longer
 than the evaluation window. Head-based sampling can omit individual warnings,
