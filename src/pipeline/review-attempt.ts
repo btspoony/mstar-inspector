@@ -1772,10 +1772,14 @@ export function runtimeModelChain(
 function buildRunnerEnv(
   appCfg: RunnerAppConfig,
   customProviderIds: ReadonlySet<string>,
+  attemptId: string,
 ): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
     PI_CODING_AGENT_DIR: OMP_AGENT_DIR,
+    // The paid exec is the only place the runner can learn its attempt id;
+    // its structured stderr lines carry it into the container logs.
+    MSTAR_ATTEMPT_ID: attemptId,
   };
   const { chain } = effectiveModelChain(appCfg);
   if (chain !== undefined) {
@@ -1899,6 +1903,7 @@ const RUNNER_EXEC_ENV_PASSTHROUGH_NAMES: readonly string[] = [
   "OMP_REVIEW_MODEL",
   "HARNESS_PLUGIN_ROOT",
   "PI_CODING_AGENT_DIR",
+  "MSTAR_ATTEMPT_ID",
 ];
 
 /**
@@ -2489,6 +2494,7 @@ export async function runReviewAttempt(input: {
     ...(prContext !== undefined ? { prContext } : {}),
     ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
+    attemptId,
   };
   const runnerInputStdin = toBase64Utf8(JSON.stringify(runnerInput));
   const inputWriteWindowMs = deadlineMs - Date.now();
@@ -2528,7 +2534,7 @@ export async function runReviewAttempt(input: {
   }
 
   progress.failureStage = "runner";
-  const runnerEnv = buildRunnerEnv(appCfg, customProviderIds);
+  const runnerEnv = buildRunnerEnv(appCfg, customProviderIds, attemptId);
   const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders, attemptId);
   progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
   const gateSecretsEnc = await sealGateSecrets(

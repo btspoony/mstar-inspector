@@ -67,6 +67,7 @@ import {
 } from "../../shared/src/recheck-wire";
 import { redactSecretShapes } from "../../shared/src/secret-shapes";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../../shared/src/runtime";
+import { logRunnerEvent } from "./logging";
 import type { SubagentUsageSource } from "./token-usage";
 
 export { recheckAssignment, RECHECK_ASSIGNMENT_MAX_BYTES };
@@ -380,7 +381,7 @@ export async function runRecheckSeat(input: {
       `recheck seat skipped (tail): the review's outer deadline left ${remainingOuterMs(nowMs)}ms, ` +
         `the seat needs at least ${RECHECK_MIN_REMAINING_MS + PUBLICATION_TAIL_MS}ms`,
     );
-    console.error(JSON.stringify({ event: "recheck_skipped", reason: "budget", cause: "tail", error }));
+    logRunnerEvent({ event: "recheck_skipped", reason: "budget", cause: "tail", error });
     return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "budget", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error } };
   }
   const ask = fitRecheckInput(input.input, assignmentMaxBytes);
@@ -389,13 +390,11 @@ export async function runRecheckSeat(input: {
       `recheck seat skipped (config): assignment exceeds the seat's context budget: targets + discussion need ` +
         `at least ${ask.requiredBytes} bytes, the budget is ${assignmentMaxBytes}`,
     );
-    console.error(JSON.stringify({ event: "recheck_skipped", reason: "budget", cause: "config", error }));
+    logRunnerEvent({ event: "recheck_skipped", reason: "budget", cause: "config", error });
     return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "budget", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error } };
   }
   if (ask.omittedSlices > 0) {
-    console.error(
-      JSON.stringify({ event: "recheck_fitted", omitted: ask.omittedSlices, budget: assignmentMaxBytes }),
-    );
+    logRunnerEvent({ event: "recheck_fitted", omitted: ask.omittedSlices, budget: assignmentMaxBytes });
   }
   let gate: RecheckGateResult;
   let usage: SubagentUsageSource | undefined;
@@ -418,7 +417,7 @@ export async function runRecheckSeat(input: {
   } catch (error) {
     usage ??= settledChildResult(error);
     if (input.signal.aborted) {
-      console.error(JSON.stringify({ event: "recheck_seat_aborted", reason: "aborted" }));
+      logRunnerEvent({ event: "recheck_seat_aborted", reason: "aborted" });
       return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "aborted", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: null }, ...(usage === undefined ? {} : { usage }) };
     }
     const settled = settledChildResult(error);
@@ -431,13 +430,13 @@ export async function runRecheckSeat(input: {
           (error instanceof Error ? error.message : String(error)) ||
           "exit unknown",
       );
-      console.error(JSON.stringify({ event: "recheck_seat_failed", error: message }));
+      logRunnerEvent({ event: "recheck_seat_failed", error: message });
       return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "seat-failed", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error: message }, ...(usage === undefined ? {} : { usage }) };
     }
   }
   if (!gate.ok) {
     const error = redactedStatusError(gate.error);
-    console.error(JSON.stringify({ event: "recheck_seat_failed", error: `recheck document failed validation: ${error}` }));
+    logRunnerEvent({ event: "recheck_seat_failed", error: `recheck document failed validation: ${error}` });
     return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "invalid-document", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error }, ...(usage === undefined ? {} : { usage }) };
   }
   return {

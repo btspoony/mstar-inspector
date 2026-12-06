@@ -24,6 +24,14 @@
           "dockerfile": "./sandbox-image/Dockerfile",
           "build_context": "."
         }
+      },
+      // Explicit container logs, as in wrangler.jsonc: an omitted block leaves
+      // the application's existing setting alone.
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true
+        }
       }
     }
   ],

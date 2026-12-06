@@ -504,6 +504,7 @@ describe("createReviewConsumer", () => {
       outerDeadlineEpochMs: expect.any(Number),
       seats: 1,
       tokenUsageNonce: expect.any(String),
+      attemptId: expect.any(String),
     });
     expect(h.sandbox.calls[0]!.opts).toEqual({
       env: {
@@ -527,6 +528,7 @@ describe("createReviewConsumer", () => {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
         PI_CODING_AGENT_DIR: "/opt/omp-agent",
         OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash",
+        MSTAR_ATTEMPT_ID: runnerInput.attemptId,
       },
       stdin: encodeCredentialPayload({ "opencode-zen": ["opencode-key"] }),
       deadlineEpochMs: expect.any(Number),
@@ -2867,6 +2869,7 @@ describe("createReviewConsumer", () => {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
         PI_CODING_AGENT_DIR: "/opt/omp-agent",
         OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash,openrouter/anthropic/claude-sonnet-4",
+        MSTAR_ATTEMPT_ID: expect.any(String),
       },
       deadlineEpochMs: expect.any(Number),
     });
@@ -3174,6 +3177,7 @@ describe("createReviewConsumer", () => {
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
       OMP_REVIEW_MODEL: "openai/gpt-app",
+      MSTAR_ATTEMPT_ID: expect.any(String),
     });
     expect(runnerCredentialPools()).toEqual({
       "opencode-zen": ["opencode-key"],

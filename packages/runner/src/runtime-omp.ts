@@ -43,6 +43,7 @@ import {
 import type { PrContext, ReportDoc } from "../../shared/src/report-wire";
 import type { ReviewCoverage } from "../../shared/src/coverage-wire";
 import { RECHECK_MIN_REMAINING_MS, type RecheckDoc } from "../../shared/src/recheck-wire";
+import { logRunnerEvent, runnerEventLine } from "./logging";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../shared/src/budget-exhausted-wire";
 import {
   bucketsFromSession,
@@ -101,7 +102,7 @@ export function parseModelSelectors(raw: string | undefined): string[] {
 }
 
 function traceStage(stage: string): void {
-  console.error(JSON.stringify({ event: "review_stage", stage }));
+  logRunnerEvent({ event: "review_stage", stage });
 }
 
 const STAGE_SLUG_MAX_CHARS = 20;
@@ -202,7 +203,7 @@ async function tracedReportSeatFor(
 ): Promise<ReportDoc | null> {
   const eligibility = reportEligibility(input, envelope, signal);
   if (!eligibility.ok) {
-    console.error(JSON.stringify({ event: "report_skipped", reason: eligibility.reason }));
+    logRunnerEvent({ event: "report_skipped", reason: eligibility.reason });
     traceStage(reportSkipStage(eligibility.reason));
     return null;
   }
@@ -640,7 +641,7 @@ export function createSeatProgressReporter(
       ...(currentTool === undefined ? {} : { current_tool: currentTool.slice(0, 60) }),
       ...(model === undefined ? {} : { model }),
     };
-    emit(JSON.stringify(event));
+    emit(runnerEventLine(event));
   };
 }
 

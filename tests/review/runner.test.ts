@@ -242,6 +242,7 @@ afterEach(() => {
   for (const dir of statusDirs) rmSync(dir, { recursive: true, force: true });
   statusDirs.length = 0;
   delete process.env.OMP_REVIEW_MODEL;
+  delete process.env.MSTAR_ATTEMPT_ID;
   for (const name of Object.keys(process.env)) {
     if (name.startsWith("MSTAR_POOL_")) delete process.env[name];
   }
@@ -389,12 +390,22 @@ describe("runner entry (packages/runner/src/runner.ts)", () => {
       { recheck: { ...RECHECK_INPUT_DOC, evidence: "not-an-array" } },
       { recheck: { ...RECHECK_INPUT_DOC, discussion: null } },
       { recheck: { ...RECHECK_INPUT_DOC, discussion: [] } },
+      { capabilityHosts: [], attemptId: 42 },
+      { capabilityHosts: [], attemptId: "" },
+      { capabilityHosts: [], attemptId: "   " },
     ]) {
       const inputPath = writeInput(bad);
       const { code, stdout } = await runCli(["--level", "quick", "--input", inputPath]);
       expect(code).toBe(1);
       expect(stdout).toBe("");
     }
+  });
+
+  test("attemptId is optional; a supplied one is kept verbatim", () => {
+    expect(parseRunnerInput({ capabilityHosts: [], attemptId: "0b7a4c1e-9d2f" }).attemptId).toBe(
+      "0b7a4c1e-9d2f",
+    );
+    expect(parseRunnerInput({ capabilityHosts: [] }).attemptId).toBeUndefined();
   });
 
   test("customProviders.models_meta: every malformed shape exits 1 naming the field", async () => {
@@ -1117,6 +1128,7 @@ describe("runner entry — --report-out channel", () => {
   });
 
   test("--report-out write failure → structured warn, envelope still printed, exit 0", async () => {
+    process.env.MSTAR_ATTEMPT_ID = "attempt-correlated";
     fakeEnvelope = ENVELOPE;
     fakeReport = REPORT_DOC;
     const outDir = mkdtempSync(join(tmpdir(), "report-out-"));
@@ -1131,12 +1143,13 @@ describe("runner entry — --report-out channel", () => {
     ]);
 
     expect(code).toBe(0);
-    expect(JSON.parse(stdout)).toEqual(ENVELOPE);
+    expect(stdout).toBe(JSON.stringify(ENVELOPE));
     const warn = stderr
       .split("\n")
       .map((line) => JSON.parse(line) as Record<string, unknown>)
       .find((line) => line.event === "report_write_failed");
     expect(warn?.reason).toContain("ENOENT");
+    expect(warn?.attempt_id).toBe("attempt-correlated");
   });
 
   test("a malformed prContext is a usage-level input error (exit 1, no run)", async () => {
@@ -1591,6 +1604,20 @@ describe("runner entry — heartbeat", () => {
       stop();
       jest.advanceTimersByTime(120_000);
       expect(lines).toHaveLength(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("the paid exec's attempt id stamps the heartbeat line", () => {
+    process.env.MSTAR_ATTEMPT_ID = "attempt-heartbeat";
+    jest.useFakeTimers();
+    try {
+      const lines: string[] = [];
+      const stop = startRunnerHeartbeat("quick", (line) => lines.push(line));
+      jest.advanceTimersByTime(30_000);
+      expect((JSON.parse(lines[0]!) as Record<string, unknown>).attempt_id).toBe("attempt-heartbeat");
+      stop();
     } finally {
       jest.useRealTimers();
     }
