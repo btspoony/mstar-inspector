@@ -1,7 +1,6 @@
 # ADR: Use Cloudflare-native surfaces for review log access
 
 Status: proposed — the native projection, retention settings, and operator workflow have not landed yet; this record fixes the access decision before implementation
-Date: 2026-12-06
 Spec: docs/specs/architecture/ai-dense-review-logging.md § Read path, docs/specs/architecture/ai-dense-review-logging.md § Retention
 
 ## Problem
@@ -24,7 +23,7 @@ The native surfaces will have distinct, explicit roles:
 
 - **Workers Logs and Observability Query Builder** provide the seven-day structured query and live-tail projection.
 - **Workflows instance history** provides step, retry, and error history, with success and error retention set to 30 days and Issues enabled for staging and production.
-- **D1 Console** provides the native read surface for the canonical attempt ledger. The existing 30-day prune eligibility remains the retention boundary; it is not an unconditional guarantee that every row lives for exactly 30 days.
+- **D1 Console** provides the native read surface for the canonical attempt ledger. The existing [30-day prune eligibility](../../../../docs/specs/architecture/ai-dense-review-logging.md#retention) remains the retention boundary; it is not an unconditional guarantee that every row lives for exactly 30 days.
 - **Queues Dashboard** remains the queue-health and dead-letter triage surface.
 - **Containers observability** exposes runner stderr and process diagnostics, with observability explicitly enabled for every Durable Object-managed container entry rather than inherited by omission.
 
