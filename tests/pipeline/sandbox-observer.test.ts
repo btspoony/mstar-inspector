@@ -581,24 +581,68 @@ describe("observer timestamps", () => {
     expect(events[0]!.ts).toBe(new Date(enqueuedTs).toISOString());
   });
 
-  test("a milestone carries its evidence timestamp", async () => {
-    const attemptId = "att-milestone-ts";
-    const raw = createMigratedTestD1();
-    const run: MarkedRun = {
-      kind: "ran",
-      stdout: "{}",
-      stderr: "",
-      exitCode: 0,
-      evidence: evidenceOf(),
-    };
-    const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
-      attemptId,
-      progress: progressOf(),
+  test("a milestone's envelope time is the Worker enqueue instant and its evidence time is data", async () => {
+    await withFrozenClock(async (clock) => {
+      const attemptId = "att-milestone-ts";
+      const raw = createMigratedTestD1();
+      const run: MarkedRun = {
+        kind: "ran",
+        stdout: "{}",
+        stderr: "",
+        exitCode: 0,
+        evidence: evidenceOf(),
+      };
+      const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
+        attemptId,
+        progress: progressOf(),
+      });
+
+      const enqueuedAt = clock.now;
+      await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] });
+
+      const milestones = only(await persisted(raw, attemptId), "runner_milestone");
+      const enqueued = new Date(enqueuedAt).toISOString();
+      expect(milestones.map((event) => event.ts)).toEqual([enqueued, enqueued]);
+      expect(milestones.map((event) => event.data.runner_ts_ms)).toEqual([1, 2]);
     });
+  });
 
-    await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] });
+  test("a skewed container clock cannot reorder a milestone before its step or enqueue", async () => {
+    const attemptId = "att-milestone-skew";
+    const raw = createMigratedTestD1();
+    await withFrozenClock(async (clock) => {
+      const skewed = clock.now + 10 * 24 * 60 * 60 * 1000;
+      const evidence = evidenceOf({
+        milestones: [{ ts_ms: skewed, runner_event: "review_stage", line: '{"event":"review_stage","stage":"seats"}' }],
+      });
+      const run: MarkedRun = { kind: "ran", stdout: "{}", stderr: "", exitCode: 0, evidence };
+      const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
+        attemptId,
+        progress: progressOf(),
+      });
 
-    const milestones = only(await persisted(raw, attemptId), "runner_milestone");
-    expect(milestones.map((event) => event.ts)).toEqual([new Date(1).toISOString(), new Date(2).toISOString()]);
+      // The Workflow step that wraps the command is enqueued BEFORE it.
+      await appendAttemptEvents(raw, [
+        {
+          source: "workflow",
+          event: "workflow_step_started",
+          attempt_id: attemptId,
+          workflow_instance: attemptId,
+          data: { step: "review", step_attempt: 1 },
+          ts_ms: clock.now - 500,
+        },
+      ]);
+      const enqueuedAt = clock.now;
+      await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] });
+      for (const batch of drainSandboxDiagnostics(attemptId)) await appendAttemptEvents(raw, batch);
+
+      const events = await readAttemptEvents(raw, attemptId);
+      const stepIndex = events.findIndex((event) => event.event === "workflow_step_started");
+      const milestoneIndex = events.findIndex((event) => event.event === "runner_milestone");
+      expect(stepIndex).toBeGreaterThanOrEqual(0);
+      expect(milestoneIndex).toBeGreaterThan(stepIndex);
+      expect(events[milestoneIndex]!.ts).toBe(new Date(enqueuedAt).toISOString());
+      expect(events[milestoneIndex]!.data.runner_ts_ms).toBe(skewed);
+    });
   });
 });

@@ -221,8 +221,9 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
         workflow_instance: observe.attemptId,
         stage: observe.progress.failureStage,
         secrets,
-        ts_ms: milestone.ts_ms,
-        data: { runner_event: milestone.runner_event, line: milestone.line },
+        // The envelope time is the Worker's enqueue instant (stamped by the
+        // queue); the container's clock is evidence, never causal order.
+        data: { runner_event: milestone.runner_event, line: milestone.line, runner_ts_ms: milestone.ts_ms },
       });
     }
     for (const notice of evidence.notices) {

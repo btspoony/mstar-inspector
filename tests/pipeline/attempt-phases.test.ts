@@ -25,7 +25,6 @@ import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
-import { drainSandboxDiagnostics } from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
@@ -3770,9 +3769,6 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const failed = await collectAttempt(deps, ref, prepared.prepared);
     if (!("failure" in failed)) throw new Error(`collect did not fail: ${failed.kind}`);
     expect(failed.failure.class).toBe("budget");
-    // The fixture ran the phases OUTSIDE a step, so their in-isolate batches
-    // belong to no invocation's handoff; a replay must not sweep them up.
-    drainSandboxDiagnostics(ATTEMPT_ID);
 
     const store = new Map<string, unknown>([
       ["prepare", prepared],
@@ -6419,6 +6415,21 @@ describe("the Workflow's durable step trace", () => {
       .map((row) => ({ event: row.event, step: row.data.step, step_attempt: row.data.step_attempt }));
   }
 
+  /** The recorded error of a returned `status: "thrown"` phase wrapper, or null. */
+  function recordedThrowOf(value: unknown): { name: string; message: string } | null {
+    if (typeof value !== "object" || value === null || !("status" in value) || value.status !== "thrown") {
+      return null;
+    }
+    if (!("recorded" in value)) return null;
+    const recorded = value.recorded;
+    if (typeof recorded !== "object" || recorded === null || !("error" in recorded)) return null;
+    const error = recorded.error;
+    if (typeof error !== "object" || error === null || !("name" in error) || !("message" in error)) return null;
+    return typeof error.name === "string" && typeof error.message === "string"
+      ? { name: error.name, message: error.message }
+      : null;
+  }
+
   async function traceDeps(): Promise<{
     deps: ProcessDeps;
     db: TestD1;
@@ -6454,7 +6465,7 @@ describe("the Workflow's durable step trace", () => {
     ]);
   });
 
-  test("a failing review finishes its settlement with the ACTUAL unknown kind and still settles", async () => {
+  test("a returned recorded-thrown wrapper is a failed review step, settled with the ACTUAL unknown kind", async () => {
     const { deps, db, pending } = await traceDeps();
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
@@ -6469,10 +6480,12 @@ describe("the Workflow's durable step trace", () => {
       configOrCallback: unknown,
       maybeCallback?: unknown,
     ) => Promise<unknown>;
+    const reviewOutputs: unknown[] = [];
     const step = {
       ...base,
       do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
         const output = await doStep(name, configOrCallback, maybeCallback);
+        if (name === "review") reviewOutputs.push(output);
         if (name === "prepare") {
           db.raw
             .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
@@ -6485,15 +6498,25 @@ describe("the Workflow's durable step trace", () => {
     await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
     await Promise.allSettled(pending);
 
+    // The step ran ONCE: the wrapper returned its recorded-thrown result, so
+    // the platform was never handed a throw to retry.
+    expect(reviewOutputs).toHaveLength(1);
+    const recorded = recordedThrowOf(reviewOutputs[0]);
+    expect(recorded).not.toBeNull();
+    expect(recorded!.name).toBe("AttemptUnknownError");
+
+    // Failed, never completed; the recorded error is what the event carries.
+    expect(stepTrace(db).filter((row) => row.step === "review")).toEqual([
+      { event: "workflow_step_started", step: "review", step_attempt: 1 },
+      { event: "workflow_step_failed", step: "review", step_attempt: 1 },
+    ]);
+    const [failed] = traceRows(db).filter((row) => row.event === "workflow_step_failed");
+    expect(failed!.data.error_class).toBe(recorded!.name);
+    expect(failed!.data.detail).toBe(recorded!.message);
+
     const settlement = traceRows(db).filter((row) => row.event === "workflow_settlement_finished");
     expect(settlement).toHaveLength(1);
     expect(settlement[0]!.data.kind).toBe("unknown");
-    // The step trace covers the settled run: review ran, and settlement and
-    // cleanup completed after it.
-    expect(stepTrace(db).filter((row) => row.step === "review")).toEqual([
-      { event: "workflow_step_started", step: "review", step_attempt: 1 },
-      { event: "workflow_step_completed", step: "review", step_attempt: 1 },
-    ]);
     expect(stepTrace(db).filter((row) => row.step === "settle-failure")).toHaveLength(2);
     expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
   });
@@ -6572,6 +6595,59 @@ describe("the Workflow's durable step trace", () => {
 
     expect(stepTrace(db).filter((row) => row.step === "prepare")).toEqual([]);
     expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
+  });
+
+  test("a post-settlement retry submits exactly one settlement-finished event", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: ref.roundStartedAt,
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const recorded = new Map<string, unknown>();
+    const inner = stepStore(recorded);
+    const innerDo = inner.do.bind(inner) as (...args: unknown[]) => Promise<unknown>;
+    const step = {
+      ...inner,
+      do: async (...args: unknown[]) => {
+        const output = await innerDo(...args);
+        if (String(args[0]) === "prepare") {
+          db.raw
+            .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
+            .run(Date.now(), ATTEMPT_ID);
+        }
+        return output;
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+    await Promise.allSettled(pending);
+
+    // The `unknown` settlement leaves no settled mark, so the step's own
+    // early-return guard cannot fence the retry by itself.
+    expect((await readAttemptHandoff(db as never, deliveryKeyOf(payload)))?.settledMs).toBeNull();
+    expect(traceRows(db).filter((row) => row.event === "workflow_settlement_finished")).toHaveLength(1);
+
+    // The platform dies after the settlement returned but before the step is
+    // checkpointed: the retry replays the phases and re-runs settle-failure.
+    recorded.delete("settle-failure");
+    const resumed = await makeDeps({ db });
+    const resumedPending: Promise<unknown>[] = [];
+    resumed.deps.background = { waitUntil: (promise) => resumedPending.push(promise) };
+    await runReviewAttemptWorkflow(resumed.deps, ref, stepStore(recorded), async () => {});
+    await Promise.allSettled(resumedPending);
+
+    const settlements = traceRows(db).filter((row) => row.event === "workflow_settlement_finished");
+    expect(settlements).toHaveLength(1);
+    expect(settlements[0]!.data.kind).toBe("unknown");
   });
 
   test("a blocked trace write never blocks a step and keeps its submission timestamp", async () => {

@@ -528,7 +528,20 @@ async function tracedStep<T>(
     submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_started", name, attempt)]);
     try {
       const result = await callback(ctx);
-      submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_completed", name, attempt)]);
+      // A terminal phase hands its failure over as DATA: the callback returned
+      // a recorded-thrown wrapper instead of throwing. The step did fail, and
+      // the wrapper is returned unchanged so no platform retry is invited.
+      const recorded = isPhaseStepResult(result) && result.status === "thrown" ? result.recorded : null;
+      if (recorded === null) {
+        submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_completed", name, attempt)]);
+      } else {
+        submitWorkflowEvents(deps, ref, [
+          stepEventInput(ref, "workflow_step_failed", name, attempt, {
+            error_class: recorded.error.name,
+            detail: boundRecordedText(recorded.error.message),
+          }),
+        ]);
+      }
       return result;
     } catch (err) {
       submitWorkflowEvents(deps, ref, [
@@ -804,8 +817,18 @@ export async function runReviewAttemptWorkflow(
         );
         // A real return: the ACTUAL kind, and the effects the handoff now
         // carries, read inside the same background chain. An already-settled
-        // early return above never reaches this emit point.
+        // early return above never reaches this emit point. A retry that
+        // re-runs the step after the settlement but before its checkpoint may
+        // find no settled mark (the `unknown` kind leaves none), so the
+        // emitted row itself is the fence: one fact per attempt.
         enqueueTrace(deps, async (tsMs) => {
+          const existing = await deps.env.DB.prepare(
+            `SELECT 1 AS present FROM review_attempt_events
+              WHERE attempt_id = ? AND event = 'workflow_settlement_finished' LIMIT 1`,
+          )
+            .bind(ref.attemptId)
+            .first<{ present: number }>();
+          if (existing !== null) return 0;
           const settled = await readAttemptHandoff(deps.env.DB, deliveryKey);
           return appendAttemptEvents(deps.env.DB, [
             {

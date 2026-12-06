@@ -19,25 +19,8 @@ import {
 } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import type { AttemptRef } from "../../src/pipeline/review-attempt-execution";
-import type { D1Like } from "../../src/store/types";
 import type { WorkflowStepConfig } from "cloudflare:workers";
 const routeKv = { get: async () => null, put: async () => {}, delete: async () => {} };
-
-/** D1 has one writer; serialize batches so overlapping callers behave as in production. */
-function singleWriter(db: Awaited<ReturnType<typeof createSeededTestD1>>): D1Like {
-  let tail: Promise<unknown> = Promise.resolve();
-  return {
-    prepare: (query) => db.prepare(query),
-    batch: (statements) => {
-      const run = tail.then(() => db.batch(statements));
-      tail = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      return run;
-    },
-  };
-}
 
 const { WorkflowCreateAmbiguousError, createReviewConsumer, createWorkflowInstance } = await import(
   "../../src/pipeline/consumer"
@@ -66,7 +49,7 @@ describe("review route — the queue handler hands off only", () => {
     const db = await createSeededTestD1();
     const route = recordingStarter();
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       { ...h.overrides, startAttempt: route.startAttempt },
     );
@@ -105,7 +88,7 @@ describe("review route — the queue handler hands off only", () => {
     expect(seeded).toEqual({ ok: true });
     const route = recordingStarter();
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       { ...h.overrides, startAttempt: route.startAttempt },
     );
@@ -122,7 +105,7 @@ describe("review route — the queue handler hands off only", () => {
     db.raw.prepare("UPDATE github_apps SET review_enabled = 0 WHERE id = ?").run(TEST_APP_ID);
     const route = recordingStarter();
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       { ...h.overrides, startAttempt: route.startAttempt },
     );
@@ -138,7 +121,7 @@ describe("review route — the queue handler hands off only", () => {
   test("an ambiguous create acks and is never retried", async () => {
     const db = await createSeededTestD1();
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -171,7 +154,7 @@ describe("review route — the workflow is the only paid route", () => {
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -218,7 +201,7 @@ describe("review route — every handoff is a durable record", () => {
     const seen: { handoff: AttemptHandoff | null } = { handoff: null };
     let observedKey = "";
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -243,7 +226,7 @@ describe("review route — every handoff is a durable record", () => {
     const ids: string[] = [];
     let calls = 0;
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -285,7 +268,7 @@ describe("review route — every handoff is a durable record", () => {
     const payload = makePayload();
     const ids: string[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -400,7 +383,7 @@ describe("review route — a confirmed stop releases what it held", () => {
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -445,7 +428,7 @@ describe("review route — a confirmed stop releases what it held", () => {
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -485,7 +468,7 @@ describe("review route — workflow step results stay bound and survive throws",
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -681,7 +664,7 @@ describe("review route — workflow step results stay bound and survive throws",
       },
     } as WorkflowStep;
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -730,7 +713,7 @@ describe("review route — workflow step results stay bound and survive throws",
       },
     } as WorkflowStep;
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -763,7 +746,7 @@ describe("review route — workflow step results stay bound and survive throws",
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -802,7 +785,7 @@ describe("review route — workflow step results stay bound and survive throws",
     const steps: Array<{ name: string; config: WorkflowStepConfig | undefined; result?: unknown }> = [];
     const started: AttemptRef[] = [];
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
@@ -888,7 +871,7 @@ describe("review route — workflow step results stay bound and survive throws",
       },
     } as WorkflowStep;
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: singleWriter(db) as never }),
+      await h.makeEnv({ DB: db as never }),
       h.testLog,
       {
         ...h.overrides,
