@@ -5,6 +5,7 @@ import {
   appendSettlementFinished,
   pruneAttemptEvents,
   readAttemptEvents,
+  readDeliveryEvents,
 } from "../../src/store/attempt-log-store";
 import {
   ATTEMPT_LOG_RETENTION_DAYS,
@@ -159,6 +160,24 @@ describe("appendAttemptEvents / readAttemptEvents", () => {
     expect(events[0]?.attempt_id).toBeNull();
     expect(events[0]?.delivery_key).toBe(DELIVERY);
     expect(events[1]?.attempt_id).toBe(ATTEMPT);
+  });
+});
+
+describe("readDeliveryEvents", () => {
+  test("returns one delivery key's rows in (ts_ms, id) order, bound or not, and nothing else", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    await appendAttemptEvents(db, [
+      stepEvent(ATTEMPT, NOW + 1, { delivery_key: DELIVERY }),
+      stepEvent(null, NOW + 2, { delivery_key: DELIVERY, data: { reason: "held" } }),
+      stepEvent(null, NOW, { delivery_key: "delivery-other" }),
+    ]);
+
+    const events = await readDeliveryEvents(db, DELIVERY);
+    expect(events.map((event) => event.delivery_key)).toEqual([DELIVERY, DELIVERY]);
+    expect(events.map((event) => event.data.reason ?? null)).toEqual([null, "held"]);
+    expect(events.map((event) => event.attempt_id)).toEqual([ATTEMPT, null]);
+    expect(await readDeliveryEvents(db, "delivery-absent")).toEqual([]);
   });
 });
 

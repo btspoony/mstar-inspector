@@ -691,6 +691,29 @@ export async function readAttemptEvents(
   return rows.results.map(toEnvelope);
 }
 
+/**
+ * Every event a delivery key holds, whether or not an attempt id is bound yet
+ * (I1). The guard-held second delivery has no attempt, so its
+ * `consumer_admission_decided` row is readable only here.
+ */
+export async function readDeliveryEvents(
+  db: D1Like,
+  deliveryKey: string,
+): Promise<AttemptEventEnvelope[]> {
+  const rows = await db
+    .prepare(
+      `SELECT id, attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase,
+              stage, outcome, error_code, duration_ms, data_json, content
+         FROM review_attempt_events
+        WHERE delivery_key = ?
+        ORDER BY ts_ms, id
+        LIMIT ?`,
+    )
+    .bind(deliveryKey, ATTEMPT_MAX_EVENTS)
+    .all<EventRow>();
+  return rows.results.map(toEnvelope);
+}
+
 /** The cron lane's only bound on table growth: one batch of expired rows per pass. */
 export async function pruneAttemptEvents(db: D1Like, nowMs: number): Promise<number> {
   const cutoff = nowMs - ATTEMPT_LOG_RETENTION_DAYS * DAY_MS;

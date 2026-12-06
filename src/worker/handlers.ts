@@ -94,12 +94,17 @@ function queueWebhookEvents(
   void webhookEventTail.catch(() => undefined);
 }
 
+/** What a webhook-face diagnostic write needs: the store and the invocation's lifetime. */
+export type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil">;
+
 /**
  * One cataloged webhook-face event. `appendAttemptEvents` never throws, so a
  * log-write fault cannot change the delivery; the write is fire-and-forget.
+ * Exported for the Worker entry's route-gate refusal, which runs before
+ * `handleReviewJob` and must reuse this one queue.
  */
-function emitWebhookEvent(
-  deps: HandlerDeps,
+export function emitWebhookEvent(
+  deps: WebhookEventSink,
   event: AttemptEventName,
   deliveryKey: string,
   data: Record<string, unknown>,

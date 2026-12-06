@@ -21,7 +21,14 @@ import {
   webhookRepositoryFullName,
   type WebhookOutcome,
 } from "./webhooks";
-import { defaultLog, deliveryRefusalReason, handleReviewJob, type DeliveryRefusal } from "./handlers";
+import {
+  defaultLog,
+  deliveryRefusalReason,
+  emitWebhookEvent,
+  handleReviewJob,
+  type DeliveryRefusal,
+} from "./handlers";
+import { pruneAttemptEvents } from "../store/attempt-log-store";
 import { selectReviewBot } from "./select-review-bot";
 import { findCheckAttemptByRunId } from "../store/review-checks";
 import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
@@ -481,6 +488,18 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     );
     return c.text("db binding missing", 500);
   }
+  // A test request's Hono context carries no ExecutionContext; the queued
+  // diagnostic writes still run, they just have no invocation to outlive. The
+  // context is taken HERE because the route-gate refusal returns before the
+  // admission path.
+  let executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined;
+  try {
+    executionCtx = c.executionCtx;
+  } catch {
+    executionCtx = undefined;
+  }
+  const waitUntil =
+    executionCtx === undefined ? undefined : (promise: Promise<unknown>) => executionCtx!.waitUntil(promise);
   const appsStore = createReviewBotsStore(db);
 
   const workspaceId = c.req.param("workspaceId");
@@ -663,7 +682,19 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       });
       if (routeGate.degraded) console.warn(line);
       else console.log(line);
-        const outcome = deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, false, true);
+      const outcome = deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, false, true);
+      emitWebhookEvent(
+        { env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db }, waitUntil },
+        "webhook_delivery_refused",
+        // The refusal precedes bot/target resolution: those key slots are null.
+        deliveryKeyOf({ ...settled.payload, botRef: undefined, targetId: undefined } as unknown as ReviewJobPayload),
+        {
+          outcome: "skipped",
+          reason: routeGate.reason ?? "review.route.workflow off",
+          gate_degraded: routeGate.degraded,
+          delivery_outcome: outcome,
+        },
+      );
       try {
         await appsStore.recordDelivery({
           appId: row.id,
@@ -964,21 +995,13 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       }
     }
   }
-  // A test request's Hono context carries no ExecutionContext; the queued
-  // diagnostic writes still run, they just have no invocation to outlive.
-  let executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined;
-  try {
-    executionCtx = c.executionCtx;
-  } catch {
-    executionCtx = undefined;
-  }
   const handleOutcome = await handleReviewJob(
     admittedPayload,
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
     githubDeliveryId: githubDeliveryId ?? undefined,
-    waitUntil: executionCtx === undefined ? undefined : (promise) => executionCtx!.waitUntil(promise),
+    waitUntil,
     beforeEnqueue: async (payload) => {
       const attachDeliveryId = payload.attachDeliveryId ?? crypto.randomUUID();
       const attach = attachCheckOnAcceptance({ db, env: c.env, row, payload, deliveryId: attachDeliveryId });
@@ -1012,7 +1035,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
                 ),
             });
       try {
-        c.executionCtx.waitUntil(work);
+        waitUntil?.(work);
       } catch {
         void work;
       }
@@ -1245,6 +1268,17 @@ export default {
           detail: redactSecrets(error instanceof Error ? error.message : String(error)),
         },
         "route handoff reconcile failed",
+      );
+    }
+    try {
+      await pruneAttemptEvents(db, Date.now());
+    } catch (error) {
+      console.warn(
+        JSON.stringify({
+          event: "ops_attempt_log_prune_failed",
+          detail: redactSecrets(error instanceof Error ? error.message : String(error)),
+          msg: "attempt log prune failed — the retention lane retries on the next pass",
+        }),
       );
     }
   },
