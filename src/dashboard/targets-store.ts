@@ -824,17 +824,6 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
         .bind(workspaceId);
     },
 
-    async countLive(workspaceId: string): Promise<number> {
-      const row = await db
-        .prepare(
-          `SELECT COUNT(*) AS n FROM review_targets
-            WHERE workspace_id = ? AND deleted_at IS NULL`,
-        )
-        .bind(workspaceId)
-        .first<{ n: number }>();
-      return row?.n ?? 0;
-    },
-
     listLiveStatement(workspaceId: string): TargetsStoreStatement {
       return db
         .prepare(

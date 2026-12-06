@@ -56,7 +56,7 @@ A row that migration produced now carries three NULL repository columns (`repo_i
 
 | ID | Contract |
 |----|----------|
-| S1 | Reads: `listLive` (the workspace scope), `listLiveWithApp` (the list's one join carrying the application name and the newest review stamp), `listLiveByBot`, `countLive` (the list pill), `getInWorkspace(workspaceId, targetId)` (detail by UUID; foreign or deleted reads null) and `getForExecution(targetId)` (the queue's read, with no workspace predicate). |
+| S1 | Reads: `listLive` (the workspace scope), `listLiveWithApp` (the list's one join carrying the application name and the newest review stamp), `listLiveByBot`, `countLiveStatement` (the list pill), `getInWorkspace(workspaceId, targetId)` (detail by UUID; foreign or deleted reads null) and `getForExecution(targetId)` (the queue's read, with no workspace predicate). |
 | S2 | `create(...)` inserts one repository target and refuses as a duplicate when the same bot already holds a live row for that `repo_id`, or a live unclaimed row for the same owner/name — a migrated row is the same repository. The insert's `WHERE` carries the claim gate (`targetClaimGate`: App ownership, a live legacy binding of the repository's **own** installation — the `installationId` the walk recorded as admitting it — or this workspace's repo claim), so a claim removed between the caller's GitHub walk and the write is refused at the write itself as `repo_unclaimed`; a binding of a different installation never rescues it. Every refusal writes nothing and returns a value the caller reports per repository. |
 | S3 | `setReviewConfig` writes the row's policy columns with the store's vocabulary guards as the backstop behind the route's own parser; `setReviewEnabled` writes the business pause and refuses a foreign or deleted target. |
 | S4 | `selectByRepo` + `bindRepoIdentity` are the one execution-path resolver pair (R1–R6): the read picks the candidate and names the binding, the guarded write applies it after admission. The store no longer carries park, owner-overlap, allowlist or installation-binding operations; those code paths and their SQL are deleted, not retained behind a flag. |
@@ -133,7 +133,7 @@ Execution reads — webhook bot lookup, consumer credential load, publication re
 
 - `migrations/0067_repo_target_identity.sql`, `migrations/0068_target_repo_global_unique.sql`
 - `migrations/0131_installation_repo_claims.sql`
-- `src/dashboard/targets-store.ts` (`selectByRepo`, `bindRepoIdentity`, `create`, `targetClaimGate`, `listLiveWithApp`, `countLive`, `getInWorkspace`, `getForExecution`, `readEffectiveTargetSettings`, `setReviewConfig`, `setReviewEnabled`)
+- `src/dashboard/targets-store.ts` (`selectByRepo`, `bindRepoIdentity`, `create`, `targetClaimGate`, `listLiveWithApp`, `countLiveStatement`, `getInWorkspace`, `getForExecution`, `readEffectiveTargetSettings`, `setReviewConfig`, `setReviewEnabled`)
 - `src/worker/index.ts`, `src/worker/webhooks.ts` (repository classifier and target resolution)
 - `src/dashboard/index.ts` (the target and defaults routes, the application-settings gates, `installationsVisibleTo`, `walkInstallationRepositories`), `src/dashboard/apps-store.ts` (application visibility, installations, `canUseRepo`, `listRepoClaimInstallations`, `listWorkspaceRepoClaimIds`)
 - `src/pipeline/consumer.ts`, `src/contracts/review-job.ts` (execution reads)
