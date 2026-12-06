@@ -1,15 +1,5 @@
-import { useCallback, useDeferredValue, useState, type SubmitEvent } from "react";
-import {
-  Button,
-  CardContent,
-  CardHeader,
-  Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@design-system";
+import { useState, type SubmitEvent } from "react";
+import { Button, CardContent, CardHeader, Input } from "@design-system";
 import { t, type Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { PageHeader } from "../components/PageHeader";
@@ -20,96 +10,19 @@ import {
   AdminWriteError,
   createGrant,
   readGrants,
-  readWorkspaces,
   revokeGrant,
   useLoaded,
   type GrantRow,
-  type WorkspaceRow,
 } from "./api";
 import { ConsolePath, Screen } from "./screen";
-import { Pagination } from "./Pagination";
-import { TableSearch } from "./TableSearch";
-
-async function readSupportPage(): Promise<{ grants: GrantRow[]; workspaces: WorkspaceRow[] }> {
-  const [grants, page] = await Promise.all([
-    readGrants(),
-    readWorkspaces({ page: 1, q: "", limit: 200 }),
-  ]);
-  return { grants, workspaces: page.workspaces };
-}
-
-/**
- * The grant form's workspace choice. It searches and pages on the server, so a
- * deployment past the first page is still reachable — a plain `limit=200`
- * first page is not.
- */
-function WorkspacePicker({
-  locale,
-  value,
-  onChange,
-}: {
-  locale: Locale;
-  value: string;
-  onChange: (workspaceId: string) => void;
-}) {
-  const [page, setPage] = useState(1);
-  const [search, setSearch] = useState("");
-  const deferredSearch = useDeferredValue(search);
-  const query = deferredSearch.trim();
-  const read = useCallback(() => readWorkspaces({ page, q: query }), [page, query]);
-  const { state, reload } = useLoaded(read);
-  return (
-    <Screen
-      state={state}
-      failed={t(locale, "admin.workspaces.loadFailed")}
-      onRetry={reload}
-      locale={locale}
-    >
-      {(loaded) => (
-        <div className="flex flex-col gap-2">
-          <TableSearch
-            locale={locale}
-            value={search}
-            onChange={(next) => {
-              setSearch(next);
-              setPage(1);
-            }}
-            shown={loaded.workspaces.length}
-            total={loaded.pagination.total}
-            placeholderKey="admin.search.placeholder"
-            pending={deferredSearch !== search || loaded.pagination.page !== page}
-          />
-          <Select value={value} onValueChange={onChange}>
-            <SelectTrigger id="grant-workspace" aria-label={t(locale, "admin.supportGrants.workspaceLabel")}>
-              <SelectValue placeholder={t(locale, "admin.supportGrants.workspacePlaceholder")} />
-            </SelectTrigger>
-            <SelectContent>
-              {loaded.workspaces.map((row) => (
-                <SelectItem key={row.id} value={row.id}>
-                  {row.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Pagination
-            locale={locale}
-            pagination={loaded.pagination}
-            pending={loaded.pagination.page !== page}
-            onPage={setPage}
-          />
-        </div>
-      )}
-    </Screen>
-  );
-}
-
+import { WorkspacePicker } from "./WorkspacePicker";
 
 function windowStamp(iso: string): string {
   return `${iso.slice(0, 16).replace("T", " ")} UTC`;
 }
 
 export function SupportGrantsPage({ locale }: { locale: Locale }) {
-  const { state, reload, update } = useLoaded(readSupportPage);
+  const { state, reload, update } = useLoaded(readGrants);
   const [workspaceId, setWorkspaceId] = useState("");
   const [operatorLogin, setOperatorLogin] = useState("");
   const [reason, setReason] = useState("");
@@ -149,7 +62,7 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
     setRefusal(null);
     try {
       await revokeGrant(grant.id);
-      update((page) => ({ ...page, grants: page.grants.filter((item) => item.id !== grant.id) }));
+      update((grants) => grants.filter((item) => item.id !== grant.id));
     } catch (error) {
       const generic = t(locale, "admin.supportGrants.revokeFailed");
       setRefusal(
@@ -174,8 +87,7 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
         actions={<ConsolePath page="support-grants" />}
       />
       <Screen state={state} failed={t(locale, "admin.supportGrants.loadFailed")} onRetry={reload} locale={locale}>
-        {({ grants, workspaces }) => {
-          const workspaceName = (id: string) => workspaces.find((row) => row.id === id)?.name ?? id;
+        {(grants) => {
           const columns: DataTableColumn<GrantRow>[] = [
             {
               header: t(locale, "admin.supportGrants.operatorColumn"),
@@ -183,7 +95,9 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
             },
             {
               header: t(locale, "admin.supportGrants.workspaceColumn"),
-              cell: (row) => <span className="text-sm">{workspaceName(row.workspace_id)}</span>,
+              cell: (row) => (
+                <span className="text-sm">{row.workspace_name ?? row.workspace_id}</span>
+              ),
             },
             {
               header: t(locale, "admin.supportGrants.reasonColumn"),
@@ -219,7 +133,14 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
                   <form className="grid gap-4 sm:grid-cols-2" onSubmit={(event) => void submit(event)}>
                     <div className="flex flex-col gap-1.5 text-sm">
                       <span>{t(locale, "admin.supportGrants.workspaceLabel")}</span>
-                      <WorkspacePicker locale={locale} value={workspaceId} onChange={setWorkspaceId} />
+                      <WorkspacePicker
+                        locale={locale}
+                        id="grant-workspace"
+                        ariaLabelKey="admin.supportGrants.workspaceLabel"
+                        placeholderKey="admin.supportGrants.workspacePlaceholder"
+                        value={workspaceId}
+                        onChange={(row) => setWorkspaceId(row.id)}
+                      />
                     </div>
                     <label className="flex flex-col gap-1.5 text-sm" htmlFor="grant-operator">
                       {t(locale, "admin.supportGrants.operatorLabel")}

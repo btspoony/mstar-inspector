@@ -48,14 +48,6 @@ export type RelayInput = {
   level: "quick" | "default" | "deep";
 };
 
-const CHAIN_SQL = `
-  SELECT ib.bot_id AS bot_id, ib.position AS position, r.workspace_id AS workspace_id,
-         r.scope AS scope, r.monthly_rp AS monthly_rp, r.multiplier AS multiplier
-    FROM app_install_bots ib
-    JOIN review_bots r ON r.id = ib.bot_id AND r.deleted_at IS NULL AND r.archived_at IS NULL
-   WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2
-   ORDER BY ib.position ASC`;
-
 /** The install's ordered chain. One statement; no per-row read. */
 export async function readChain(
   db: DashboardD1,
@@ -63,10 +55,17 @@ export async function readChain(
   workspaceId: string,
 ): Promise<ChainBot[]> {
   const res = await db
-    // shortcut: tenant-bypass — the chain statement scopes by the install's own
-    // (app, workspace) key; the projection carries no tenant-visible name.
-    // upgrade: tenant-filter it once a caller reads the chain without naming its workspace.
-    .prepare(CHAIN_SQL)
+    // Tenant-scoped: the chain scopes by the install's own (app, workspace)
+    // key, and the projection carries no tenant-visible name. Inline so the
+    // review_bots read face audit sees this statement.
+    .prepare(
+      `SELECT ib.bot_id AS bot_id, ib.position AS position, r.workspace_id AS workspace_id,
+              r.scope AS scope, r.monthly_rp AS monthly_rp, r.multiplier AS multiplier
+         FROM app_install_bots ib
+         JOIN review_bots r ON r.id = ib.bot_id AND r.deleted_at IS NULL AND r.archived_at IS NULL
+        WHERE ib.github_app_id = ?1 AND ib.workspace_id = ?2
+        ORDER BY ib.position ASC`,
+    )
     .bind(appId, workspaceId)
     .all<{
       bot_id: string;

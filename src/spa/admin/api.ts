@@ -30,6 +30,8 @@ export type UserRow = {
 export type GrantRow = {
   id: string;
   workspace_id: string;
+  /** The workspace's server-resolved name; `null` when the row is gone. */
+  workspace_name: string | null;
   operator_login: string;
   reason: string;
   granted_by: string;
@@ -808,6 +810,8 @@ export async function setMaintenance(
 export type WorkspacesPayload = {
   workspaces: WorkspaceRow[];
   officialWorkspaceId: string | null;
+  /** Resolved server-side, so a designation outside the page still renders its name. */
+  officialWorkspaceName: string | null;
   pagination: AdminPagination;
 };
 
@@ -855,6 +859,8 @@ export async function readWorkspaces(request: AdminListRequest): Promise<Workspa
     })),
     officialWorkspaceId:
       body.officialWorkspaceId === undefined ? null : maybeText(body, "officialWorkspaceId"),
+    officialWorkspaceName:
+      body.officialWorkspaceName === undefined ? null : maybeText(body, "officialWorkspaceName"),
     pagination: paginationOf(body),
   };
 }
@@ -959,6 +965,7 @@ export async function readGrants(): Promise<GrantRow[]> {
   return list(body.grants, "grants").map((row) => ({
     id: text(row, "id"),
     workspace_id: text(row, "workspace_id"),
+    workspace_name: maybeText(row, "workspace_name"),
     operator_login: text(row, "operator_login"),
     reason: text(row, "reason"),
     granted_by: text(row, "granted_by"),

@@ -48,9 +48,17 @@ type Surface = {
   click: (node: DomElement | null) => Promise<void>;
   openSelect: (trigger: DomElement | null) => Promise<void>;
   pickOption: (label: string) => Promise<DomElement | null>;
-  type: (selector: string, value: string) => Promise<void>;
+  type: (target: string | DomElement | null, value: string) => Promise<void>;
   close: () => Promise<void>;
 };
+
+/**
+ * The page-level list search. A card with its own workspace picker renders a
+ * search input above it, so the table's one is the last in the document.
+ */
+function listSearch(surface: Surface): DomElement | null {
+  return [...surface.container.querySelectorAll('input[type="search"]')].at(-1) ?? null;
+}
 
 async function mount(element: ReactElement, respond: Respond): Promise<Surface> {
   const { win, cleanup } = installDom("http://localhost/_internal_admin");
@@ -103,8 +111,11 @@ async function mount(element: ReactElement, respond: Respond): Promise<Surface> 
       await act(async () => {});
       return option ?? null;
     },
-    async type(selector: string, value: string) {
-      const input = container.querySelector(selector) ?? win.document.querySelector(selector);
+    async type(target: string | DomElement | null, value: string) {
+      const input =
+        typeof target === "string"
+          ? (container.querySelector(target) ?? win.document.querySelector(target))
+          : target;
       const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
       await act(async () => {
         setValue?.call(input, value);
@@ -285,6 +296,7 @@ const USERS = [
 const GRANT = {
   id: "g1",
   workspace_id: "ws_1",
+  workspace_name: "Acme",
   operator_login: "ops",
   reason: "incident 42",
   granted_by: "octocat",
@@ -1731,13 +1743,13 @@ describe("Workspaces screen", () => {
       });
     const surface = await workspacesScreen(respond);
     expect(surface.text()).toContain("2 / 2");
-    await surface.type('input[type="search"]', "guild");
+    await surface.type(listSearch(surface), "guild");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Guild");
     expect(surface.container.querySelector("tbody")?.textContent).not.toContain("Acme");
     expect(surface.text()).toContain("1 / 1");
     expect(surface.sent.at(-1)?.url).toContain("q=guild");
-    await surface.type('input[type="search"]', "octocat");
+    await surface.type(listSearch(surface), "octocat");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("Acme");
     expect(surface.text()).toContain("1 / 1");
@@ -1750,7 +1762,7 @@ describe("Workspaces screen", () => {
         workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
       }),
     );
-    await surface.type('input[type="search"]', "zzz");
+    await surface.type(listSearch(surface), "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("No matches");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).not.toContain("No workspaces");
     await surface.close();
@@ -1764,7 +1776,7 @@ describe("Workspaces screen", () => {
 
   test("a typed query over an empty table reads as no matches", async () => {
     const surface = await workspacesScreen(() => json({ workspaces: [] }));
-    await surface.type('input[type="search"]', "zzz");
+    await surface.type(listSearch(surface), "zzz");
     const empty = surface.container.querySelector('[data-slot="empty-state"]');
     expect(empty?.textContent).toContain("No matches");
     expect(empty?.textContent).not.toContain("No workspaces");
@@ -1777,11 +1789,11 @@ describe("Workspaces screen", () => {
         workspaces: serverFiltered(WORKSPACES, request, (row) => [row.name, row.id, row.slug]),
       }),
     );
-    await surface.type('input[type="search"]', "x".repeat(201));
+    await surface.type(listSearch(surface), "x".repeat(201));
 
     const sentQ = new URL(surface.sent.at(-1)?.url ?? "", "http://localhost").searchParams.get("q") ?? "";
     expect(sentQ.length).toBe(200);
-    const input = surface.container.querySelector('input[type="search"]') as unknown as HTMLInputElement | null;
+    const input = listSearch(surface) as unknown as HTMLInputElement | null;
     expect(input?.value.length).toBe(200);
     expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
     await surface.close();
@@ -1797,10 +1809,10 @@ describe("Workspaces screen", () => {
           }),
     );
     failing = true;
-    await surface.type('input[type="search"]', "guild");
+    await surface.type(listSearch(surface), "guild");
 
     expect(surface.container.querySelector('[data-slot="error-state"]')).toBeNull();
-    expect(surface.container.querySelector('input[type="search"]')).not.toBeNull();
+    expect(listSearch(surface)).not.toBeNull();
     expect(surface.container.querySelector('[role="alert"]')?.textContent).toContain(
       "Could not load the workspace list.",
     );
@@ -1841,7 +1853,7 @@ describe("Workspaces screen", () => {
       });
     });
 
-    await surface.type('input[type="search"]', "old-co");
+    await surface.type(listSearch(surface), "old-co");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(surface.text()).toContain("1 / 1");
 
@@ -1860,7 +1872,7 @@ describe("Workspaces screen", () => {
     // The server-owned search result is refetched under the active query: the
     // renamed row cannot match it, and the total no longer counts it.
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
-    expect(surface.text()).not.toContain("Northwind");
+    expect(surface.container.querySelector("tbody")?.textContent ?? "").not.toContain("Northwind");
     expect(surface.text()).toContain("0 / 0");
     expect(surface.sent.at(-1)?.url).toContain("q=old-co");
     await surface.close();
@@ -1886,9 +1898,10 @@ describe("Workspaces screen", () => {
       });
     });
     const button = (label: string) =>
-      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
+      [...surface.container.querySelectorAll("button")].filter((node) => node.textContent === label).at(-1) ??
+      null;
 
-    await surface.type('input[type="search"]', "co");
+    await surface.type(listSearch(surface), "co");
     expect(rowContaining(surface, "Acme")).not.toBeNull();
     expect(surface.text()).toContain("Page 1 / 2");
     await surface.click(button("Next"));
@@ -1924,10 +1937,10 @@ describe("Workspaces screen", () => {
       "zh_CN",
     );
     expect(surface.text()).toContain("所有在线工作区。");
-    const input = surface.container.querySelector('input[type="search"]');
+    const input = listSearch(surface);
     expect(input?.getAttribute("placeholder")).toBe("搜索");
     expect(surface.text()).toContain("2 / 2");
-    await surface.type('input[type="search"]', "zzz");
+    await surface.type(listSearch(surface), "zzz");
     expect(surface.container.querySelector('[data-slot="empty-state"]')?.textContent).toContain("无匹配结果");
     await surface.close();
   });
@@ -1941,8 +1954,9 @@ describe("Workspaces screen", () => {
         pagination: { page, limit: 1, total: 2, totalPages: 2 },
       });
     });
+    // The official-workspace card's picker has its own pager above the table's.
     const navButton = (label: string) =>
-      [...surface.container.querySelectorAll("button")].find((node) => node.textContent === label) ??
+      [...surface.container.querySelectorAll("button")].filter((node) => node.textContent === label).at(-1) ??
       null;
     const disabled = (label: string): boolean | undefined =>
       (navButton(label) as unknown as HTMLButtonElement | null)?.disabled;
@@ -2160,7 +2174,14 @@ describe("Workspaces screen — official workspace card", () => {
   ): Promise<Surface> {
     return mount(createElement(WorkspacesPage, { locale }), (request) =>
       request.method === "GET" && new URL(request.url, "http://localhost").pathname.endsWith("/api/workspaces")
-        ? json({ workspaces: WORKSPACES, officialWorkspaceId })
+        ? json({
+            workspaces: WORKSPACES,
+            officialWorkspaceId,
+            officialWorkspaceName:
+              officialWorkspaceId === null
+                ? null
+                : (WORKSPACES.find((row) => row.id === officialWorkspaceId)?.name ?? null),
+          })
         : respond(request),
     );
   }
@@ -2274,12 +2295,13 @@ describe("Workspaces screen — official workspace card", () => {
       return json({
         workspaces: rows,
         officialWorkspaceId: "ws_1",
+        officialWorkspaceName: "Acme",
         pagination: { page: 1, limit: 50, total: rows.length, totalPages: rows.length === 0 ? 0 : 1 },
       });
     });
 
     expect((button(surface, "Clear") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
-    await surface.type('input[type="search"]', "zzz");
+    await surface.type(listSearch(surface), "zzz");
     expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
 
     const clear = button(surface, "Clear");
@@ -2315,6 +2337,57 @@ describe("Workspaces screen — official workspace card", () => {
     const surface = await page("ws_1");
     expect(designation(surface)).toBe("Acme");
     expect(surface.sent.filter((request) => request.url.endsWith("/api/runtime"))).toHaveLength(0);
+    await surface.close();
+  });
+
+  test("names a designation outside the current page from the server payload", async () => {
+    const surface = await mount(createElement(WorkspacesPage, { locale: "en" }), (request) => {
+      if (request.method !== "GET") return json({});
+      return json({
+        workspaces: [WORKSPACES[1]!],
+        officialWorkspaceId: "ws_old",
+        officialWorkspaceName: "Old Hall",
+        pagination: { page: 1, limit: 50, total: 1, totalPages: 1 },
+      });
+    });
+
+    expect(designation(surface)).toBe("Old Hall");
+    expect(surface.container.querySelector('[data-official-workspace="ws_old"]')).not.toBeNull();
+    await surface.close();
+  });
+
+  test("a zero-match table search keeps the designation, and its picker still reaches workspaces outside that page", async () => {
+    const surface = await mount(createElement(WorkspacesPage, { locale: "en" }), (request) => {
+      if (request.method === "PATCH") return json({ workspaceId: "ws_2" });
+      const q = new URL(request.url, "http://localhost").searchParams.get("q") ?? "";
+      const rows = q === "" ? [WORKSPACES[0]!] : q === "guild" ? [WORKSPACES[1]!] : [];
+      return json({
+        workspaces: rows,
+        officialWorkspaceId: null,
+        officialWorkspaceName: null,
+        pagination: { page: 1, limit: 50, total: rows.length, totalPages: rows.length === 0 ? 0 : 1 },
+      });
+    });
+
+    // The table page holds only Acme; a zero-match query empties it.
+    await surface.type(listSearch(surface), "zzz");
+    expect(surface.container.querySelectorAll("tbody tr")).toHaveLength(0);
+    expect(surface.container.querySelector("#official-workspace")).not.toBeNull();
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(true);
+
+    // The card picker searches on its own, so Guild is designatable even
+    // though it is on no table page the operator can see.
+    const cardSearch = surface.container.querySelector('input[type="search"]');
+    await surface.type(cardSearch as DomElement, "guild");
+    expect(surface.sent.some((request) => request.url.includes("q=guild"))).toBe(true);
+    await surface.openSelect(surface.container.querySelector("#official-workspace"));
+    await surface.pickOption("Guild");
+    await surface.click(button(surface, "Save"));
+
+    const patches = surface.sent.filter((request) => request.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.body).toEqual({ workspaceId: "ws_2" });
+    expect(designation(surface)).toBe("Guild");
     await surface.close();
   });
 });
@@ -2612,6 +2685,26 @@ describe("Support access screen", () => {
     expect(row?.textContent).toContain("ops");
     expect(row?.textContent).toContain("Acme");
     expect(row?.textContent).toContain("2026-10-26 09:00 UTC");
+    await surface.close();
+  });
+
+  test("names a granted workspace from its own row, not from any loaded workspace page", async () => {
+    const aged = {
+      ...GRANT,
+      id: "g_old",
+      workspace_id: "ws_old",
+      workspace_name: "Old Hall",
+      reason: "aged tenant",
+    };
+    const surface = await supportScreen((request) =>
+      request.method === "GET" && request.url.endsWith("/support-grants")
+        ? json({ grants: [aged] })
+        : json({ workspaces: WORKSPACES }),
+    );
+
+    const row = rowContaining(surface, "aged tenant");
+    expect(row?.textContent).toContain("Old Hall");
+    expect(row?.textContent).not.toContain("ws_old");
     await surface.close();
   });
 

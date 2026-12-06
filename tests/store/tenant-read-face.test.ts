@@ -167,16 +167,6 @@ function directReadFiles(): string[] {
 // remaining references in any of them. The bot table is read by the store
 // alone — the allowlist is the proof, not a leftover.
 const MAINTENANCE_SITES: Record<string, number> = {
-  // `readBotMultiplier` is the ONE bot row the metering path and the enqueue
-  // ceiling price a review from: the stored factor (one price column, addressed
-  // by the bot's own id), and the owner equality that decides whether THIS
-  // workspace pays it. The second read projects one constant flag and compares
-  // the row's workspace against the caller's — no identity or ownership column
-  // is selected, so nothing here can scope another workspace's row.
-  "store/quota-store.ts": 2,
-  // The relay's ceiling fallback: `review_bots` by the bot id the chain named,
-  // projecting one price column.
-  "worker/select-review-bot.ts": 1,
   // The split-integrity report's two maintenance counts over `review_bots`
   // liveness (Apps without a live Bot, chain rows whose Bot is gone); both
   // project COUNT(*) only.
@@ -203,6 +193,18 @@ const TENANT_DIRECT_SITES: Record<string, number> = {
   // only while that workspace exists. The workspace equality is on the
   // statement, so the pin proves the scope rather than assuming it.
   "dashboard/bot-setup-readiness.ts": 1,
+  // `readBotMultiplier` is the ONE bot row the metering path and the enqueue
+  // ceiling price a review from: the stored factor plus the ownership flag that
+  // decides whether THIS workspace pays it. The owner-vs-consumer rule needs
+  // both columns, so the projection compares the row's workspace with the
+  // caller's own — the workspace equality is the point of the read, which makes
+  // it tenant-scoped rather than a maintenance bypass.
+  "store/quota-store.ts": 1,
+  // The relay's chain: `review_bots` joined through the install's own
+  // (app, workspace) key. One statement carries the bot id, scope, ceiling and
+  // stored factor, so no per-bot ceiling fallback read remains; the workspace
+  // equality on the install is what scopes every row.
+  "worker/select-review-bot.ts": 1,
 };
 
 describe("tenant read face allowlist", () => {

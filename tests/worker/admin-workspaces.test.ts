@@ -729,6 +729,7 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
 type WorkspacesBody = {
   workspaces: Array<Record<string, unknown>>;
   officialWorkspaceId: string | null;
+  officialWorkspaceName: string | null;
   pagination: { page: number; limit: number; total: number; totalPages: number };
 };
 
@@ -768,6 +769,22 @@ describe("GET /_internal_admin/api/workspaces paging", () => {
     expect(body.pagination).toEqual({ page: 1, limit: 50, total: 4, totalPages: 1 });
     expect(body.workspaces.map((row) => row.id)).toEqual(["default", "ws-guild", "ws-beta", "ws-alpha"]);
     expect(body.officialWorkspaceId).toBeNull();
+    expect(body.officialWorkspaceName).toBeNull();
+  });
+
+  test("names the designation from the server even when it is not on the page", async () => {
+    const db = pagedFixture();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'ws-alpha', ?, ?)`,
+      )
+      .run(STAMP, OPERATOR);
+
+    const body = await pageOf(db, "/api/workspaces?page=1&limit=2");
+    expect(body.workspaces.map((row) => row.id)).toEqual(["default", "ws-guild"]);
+    expect(body.officialWorkspaceId).toBe("ws-alpha");
+    expect(body.officialWorkspaceName).toBe("Alpha");
   });
 
   test("a page slices the rows while the total stays the unfiltered count", async () => {

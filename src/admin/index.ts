@@ -54,7 +54,6 @@ import {
   parseRuntimeSettingsRows,
   parseSweepSettings,
   parseSystemConcurrency,
-  readOfficialWorkspaceId,
   resolveReviewRunState,
   runtimeSettingsStatement,
   setCheckBudgets,
@@ -122,7 +121,7 @@ import { createSupportGrant, revokeSupportGrant } from "./support-grants";
 import { listUsers } from "./users";
 import { adminPaginationOf, parseAdminListQuery } from "./list-page";
 import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
-import { WORKSPACE_SLUG_PATTERN, listWorkspaces, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
+import { WORKSPACE_SLUG_PATTERN, listWorkspaces, readOfficialWorkspace, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
 import {
   createQuotaVersion,
   listPlans,
@@ -864,13 +863,14 @@ async function readWorkspaces(c: AdminContext): Promise<Response> {
   if (!db) return c.notFound();
   const parsed = parseAdminListQuery((name) => c.req.query(name));
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-  const [page, officialWorkspaceId] = await Promise.all([
+  const [page, official] = await Promise.all([
     listWorkspaces(db, new Date().toISOString(), parsed.query),
-    readOfficialWorkspaceId(db),
+    readOfficialWorkspace(db),
   ]);
   return c.json({
     workspaces: page.rows,
-    officialWorkspaceId,
+    officialWorkspaceId: official?.id ?? null,
+    officialWorkspaceName: official?.name ?? null,
     pagination: adminPaginationOf(parsed.query, page.total),
   });
 }

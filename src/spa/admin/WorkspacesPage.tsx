@@ -35,6 +35,7 @@ import {
 import { ConsolePath, Screen } from "./screen";
 import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
+import { WorkspacePicker } from "./WorkspacePicker";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
 
@@ -65,30 +66,32 @@ function seatHeadroom(row: WorkspaceRow): string {
 
 function OfficialWorkspaceCard({
   locale,
-  workspaces,
   officialWorkspaceId,
+  officialWorkspaceName,
   onSaved,
 }: {
   locale: Locale;
-  workspaces: readonly WorkspaceRow[];
   officialWorkspaceId: string | null;
-  onSaved: (workspaceId: string | null) => void;
+  officialWorkspaceName: string | null;
+  onSaved: (workspaceId: string | null, name: string | null) => void;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<WorkspaceRow | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
 
   const current = officialWorkspaceId;
-  const currentName = current === null ? null : (workspaces.find((row) => row.id === current)?.name ?? current);
+  // The server resolves the designation's name, so one outside the table's
+  // current page still renders its name rather than its raw id.
+  const currentName = current === null ? null : (officialWorkspaceName ?? current);
   // No designation stays unselected; nothing is written until the operator picks.
-  const selection = draft ?? current;
+  const selection = draft?.id ?? current ?? "";
 
-  async function commit(workspaceId: string | null): Promise<void> {
+  async function commit(workspaceId: string | null, name: string | null): Promise<void> {
     setBusy(true);
     setNotice(null);
     try {
       const stored = await setOfficialWorkspace(workspaceId);
-      onSaved(stored);
+      onSaved(stored, stored === null ? null : name);
       setDraft(null);
       setNotice({
         kind: "success",
@@ -129,49 +132,40 @@ function OfficialWorkspaceCard({
           </strong>
           {current === null ? null : <code className="text-xs text-muted-foreground">{current}</code>}
         </div>
-        {workspaces.length === 0 ? null : (
-          <form
-            className="mt-4 flex flex-wrap items-end gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (draft === null || draft === current) return;
-              void commit(draft);
-            }}
-          >
-            <div className="flex flex-col gap-1.5">
-              <label className="text-sm font-medium" htmlFor="official-workspace">
-                {t(locale, "admin.workspaces.officialSelectLabel")}
-              </label>
-              <Select value={selection ?? ""} disabled={busy} onValueChange={setDraft}>
-                <SelectTrigger
-                  id="official-workspace"
-                  size="sm"
-                  className="w-64"
-                  aria-label={t(locale, "admin.workspaces.officialSelectAria")}
-                >
-                  <SelectValue placeholder={t(locale, "admin.workspaces.officialSelectPlaceholder")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {workspaces.map((row) => (
-                    <SelectItem key={row.id} value={row.id}>
-                      {row.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <Button type="submit" disabled={busy || draft === null || draft === current}>
-              {t(locale, "admin.workspaces.officialSave")}
-            </Button>
-          </form>
-        )}
+        {/* The picker searches and pages on its own: the designation never
+            depends on the table's page or active query. */}
+        <form
+          className="mt-4 flex flex-wrap items-end gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (draft === null || draft.id === current) return;
+            void commit(draft.id, draft.name);
+          }}
+        >
+          <div className="flex flex-col gap-1.5">
+            <label className="text-sm font-medium" htmlFor="official-workspace">
+              {t(locale, "admin.workspaces.officialSelectLabel")}
+            </label>
+            <WorkspacePicker
+              locale={locale}
+              id="official-workspace"
+              ariaLabelKey="admin.workspaces.officialSelectAria"
+              placeholderKey="admin.workspaces.officialSelectPlaceholder"
+              value={selection}
+              onChange={setDraft}
+            />
+          </div>
+          <Button type="submit" disabled={busy || draft === null || draft.id === current}>
+            {t(locale, "admin.workspaces.officialSave")}
+          </Button>
+        </form>
         {/* Clearing reads the stored designation, never the filtered page. */}
         <Button
           type="button"
           variant="outline"
           className="mt-4"
           disabled={busy || current === null}
-          onClick={() => void commit(null)}
+          onClick={() => void commit(null, null)}
         >
           {t(locale, "admin.workspaces.officialClear")}
         </Button>
@@ -382,10 +376,10 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
           <div className="flex flex-col gap-4">
             <OfficialWorkspaceCard
               locale={locale}
-              workspaces={loaded.workspaces}
               officialWorkspaceId={loaded.officialWorkspaceId}
-              onSaved={(stored) =>
-                update((data) => ({ ...data, officialWorkspaceId: stored }))
+              officialWorkspaceName={loaded.officialWorkspaceName}
+              onSaved={(stored, name) =>
+                update((data) => ({ ...data, officialWorkspaceId: stored, officialWorkspaceName: name }))
               }
             />
             <TableSearch

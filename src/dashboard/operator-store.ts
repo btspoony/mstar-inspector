@@ -324,21 +324,31 @@ export async function listActiveSupportGrants(
  * Every open support window across ALL workspaces, longest-lived first — the
  * console's list. Same one-row-per-(workspace, operator) rule as
  * `listActiveSupportGrants`, without the workspace filter, so one statement
- * answers the whole console table.
+ * answers the whole console table. Each row carries the workspace's own name,
+ * resolved in SQL so a name never depends on a client page of workspaces.
  */
 export async function listAllActiveSupportGrants(
   db: OperatorStoreD1,
   now: string,
-): Promise<SupportGrantRow[]> {
+): Promise<Array<SupportGrantRow & { workspace_name: string | null }>> {
   const { results } = await db
     .prepare(
-      `SELECT ${GRANT_COLUMNS} FROM support_grants g
+      `SELECT g.id AS id,
+              g.workspace_id AS workspace_id,
+              g.operator_login AS operator_login,
+              g.reason AS reason,
+              g.granted_by AS granted_by,
+              g.created_at AS created_at,
+              g.expires_at AS expires_at,
+              w.name AS workspace_name
+         FROM support_grants g
+         LEFT JOIN workspaces w ON w.id = g.workspace_id
         WHERE g.expires_at > ?
           AND ${NEWEST_GRANT_APPEND}
-        ORDER BY expires_at DESC, id ASC`,
+        ORDER BY g.expires_at DESC, g.id ASC`,
     )
     .bind(now)
-    .all<SupportGrantRow>();
+    .all<SupportGrantRow & { workspace_name: string | null }>();
   return results;
 }
 

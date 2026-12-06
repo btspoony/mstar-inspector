@@ -285,6 +285,25 @@ describe("GET /_internal_admin/api/support-grants", () => {
     const { grants } = (await res.json()) as { grants: Array<Record<string, unknown>> };
     expect(grants.map((grant) => grant.workspace_id)).toEqual(["ws-other"]);
     expect(grants[0]?.id).toBe(live.id);
+    expect(grants[0]?.workspace_name).toBe("other");
+  });
+
+  test("resolves each name in SQL, past the 200-row workspace page the console used to read", async () => {
+    const db = fixture();
+    // created_at DESC puts the grant's workspace last, so a capped first page
+    // would never contain it; the name must come from the grant's own row.
+    seed(db, "UPDATE workspaces SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = 'ws-acme'");
+    for (let index = 0; index < 205; index += 1) {
+      insertWorkspace(db, `ws-filler-${index}`, `filler-${index}`);
+    }
+    await seedGrant(db, "ws-acme", DAY_MS);
+
+    const res = await api(db, { method: "GET", path: "/api/support-grants" });
+    expect(res.status).toBe(200);
+    const { grants } = (await res.json()) as { grants: Array<Record<string, unknown>> };
+    expect(grants.map((grant) => [grant.workspace_id, grant.workspace_name])).toEqual([
+      ["ws-acme", "acme"],
+    ]);
   });
 });
 

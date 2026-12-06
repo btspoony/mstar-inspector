@@ -1,5 +1,6 @@
 import { FREE_PLAN_ID, resolveWorkspacePlan } from "../dashboard/entitlement";
 import type { DashboardD1, DashboardD1BatchResult } from "../dashboard/users";
+import { OFFICIAL_WORKSPACE_KEY } from "../dashboard/runtime-config-store";
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
 /** One `GET /_internal_admin/api/workspaces` row (spec §3.3). */
@@ -65,6 +66,24 @@ const COUNT_SQL = `
   SELECT COUNT(*) AS n
     FROM workspaces w
    WHERE w.deleted_at IS NULL AND ${searchSql("?1")}`;
+
+/**
+ * The designation together with its live workspace's name, in one row: the
+ * console card names a designation that is not on the current table page.
+ */
+export async function readOfficialWorkspace(
+  db: DashboardD1,
+): Promise<{ id: string; name: string } | null> {
+  return db
+    .prepare(
+      `SELECT w.id AS id, w.name AS name
+         FROM review_runtime_settings s
+         JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
+        WHERE s.key = ?`,
+    )
+    .bind(OFFICIAL_WORKSPACE_KEY)
+    .first<{ id: string; name: string }>();
+}
 
 /** One page of live workspaces plus the matching total the pager counts against. */
 export async function listWorkspaces(
