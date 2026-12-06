@@ -129,19 +129,22 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
                 <CardHeader>
                   <SectionCardTitle>{t(locale, "admin.supportGrants.newWindowTitle")}</SectionCardTitle>
                 </CardHeader>
-                <CardContent>
+                <CardContent className="flex flex-col gap-4">
+                  {/* The picker searches and pages on its own. It stays OUTSIDE
+                      the form — a search box inside it would submit the grant
+                      write on Enter. */}
+                  <div className="flex flex-col gap-1.5 text-sm">
+                    <label htmlFor="grant-workspace">{t(locale, "admin.supportGrants.workspaceLabel")}</label>
+                    <WorkspacePicker
+                      locale={locale}
+                      id="grant-workspace"
+                      ariaLabelKey="admin.supportGrants.workspaceLabel"
+                      placeholderKey="admin.supportGrants.workspacePlaceholder"
+                      value={workspaceId}
+                      onChange={(row) => setWorkspaceId(row.id)}
+                    />
+                  </div>
                   <form className="grid gap-4 sm:grid-cols-2" onSubmit={(event) => void submit(event)}>
-                    <div className="flex flex-col gap-1.5 text-sm">
-                      <span>{t(locale, "admin.supportGrants.workspaceLabel")}</span>
-                      <WorkspacePicker
-                        locale={locale}
-                        id="grant-workspace"
-                        ariaLabelKey="admin.supportGrants.workspaceLabel"
-                        placeholderKey="admin.supportGrants.workspacePlaceholder"
-                        value={workspaceId}
-                        onChange={(row) => setWorkspaceId(row.id)}
-                      />
-                    </div>
                     <label className="flex flex-col gap-1.5 text-sm" htmlFor="grant-operator">
                       {t(locale, "admin.supportGrants.operatorLabel")}
                       <Input

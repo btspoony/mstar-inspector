@@ -2411,6 +2411,34 @@ describe("Workspaces screen — official workspace card", () => {
     expect(designation(surface)).toBe("Guild");
     await surface.close();
   });
+
+  test("the picker keeps showing an off-page designation and retains a searched pick across query resets", async () => {
+    const surface = await mount(createElement(WorkspacesPage, { locale: "en" }), (request) => {
+      const q = new URL(request.url, "http://localhost").searchParams.get("q") ?? "";
+      const rows = q === "guild" ? [WORKSPACES[1]!] : [WORKSPACES[0]!];
+      return json({
+        workspaces: rows,
+        officialWorkspaceId: "ws_old",
+        officialWorkspaceName: "Old Hall",
+        pagination: { page: 1, limit: 50, total: rows.length, totalPages: 1 },
+      });
+    });
+
+    const trigger = (): DomElement | null => surface.container.querySelector("#official-workspace");
+    expect(trigger()?.hasAttribute("data-placeholder")).toBe(false);
+    expect(trigger()?.textContent).toContain("Old Hall");
+
+    const cardSearch = surface.container.querySelector('input[type="search"]');
+    await surface.type(cardSearch as DomElement, "guild");
+    await surface.openSelect(trigger());
+    await surface.pickOption("Guild");
+
+    await surface.type(cardSearch as DomElement, "");
+    expect(trigger()?.hasAttribute("data-placeholder")).toBe(false);
+    expect(trigger()?.textContent).toContain("Guild");
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+    await surface.close();
+  });
 });
 
 
@@ -2959,6 +2987,80 @@ describe("Support access screen", () => {
       (button) => button.textContent === "Next",
     );
     expect(nextAfterRetry?.disabled).toBe(false);
+    await surface.close();
+  });
+
+  test("the picker's search box is outside the grant form, so Enter cannot submit it", async () => {
+    const surface = await supportScreen((request) => {
+      if (request.method === "POST") return json({ grant: GRANT }, 201);
+      return json(
+        request.url.endsWith("/support-grants") ? { grants: [] } : { workspaces: WORKSPACES },
+      );
+    });
+
+    await surface.openSelect(surface.container.querySelector("#grant-workspace"));
+    await surface.pickOption("Acme");
+    await surface.type("#grant-operator", "ops");
+    await surface.type("#grant-reason", "incident 42");
+
+    const search = surface.container.querySelector(
+      'input[type="search"]',
+    ) as unknown as HTMLInputElement;
+    expect(search.form).toBeNull();
+    expect(surface.container.querySelectorAll('form button[type="submit"]')).toHaveLength(1);
+
+    await surface.type(search as unknown as DomElement, "guild");
+    expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(0);
+    await surface.close();
+  });
+
+  test("the picker keeps showing the selected workspace name after paging or searching away", async () => {
+    const many = Array.from({ length: 60 }, (_, index) => ({
+      ...WORKSPACES[0]!,
+      id: `ws-${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    const surface = await supportScreen((request) => {
+      if (request.method === "POST") return json({ grant: GRANT }, 201);
+      if (request.url.endsWith("/support-grants")) return json({ grants: [] });
+      const url = new URL(request.url, "http://localhost");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const limit = Number(url.searchParams.get("limit") ?? "50");
+      const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+      const matches = many.filter((row) => q === "" || row.name.toLowerCase().includes(q));
+      return json({
+        workspaces: matches.slice((page - 1) * limit, page * limit),
+        pagination: { page, limit, total: matches.length, totalPages: Math.ceil(matches.length / limit) },
+      });
+    });
+
+    const trigger = (): DomElement | null => surface.container.querySelector("#grant-workspace");
+    await surface.openSelect(trigger());
+    await surface.pickOption("Workspace 1");
+    expect(trigger()?.textContent).toContain("Workspace 1");
+    expect(trigger()?.hasAttribute("data-placeholder")).toBe(false);
+
+    const nextButton = [...surface.container.querySelectorAll("button")].find(
+      (node) => node.textContent === "Next",
+    );
+    await surface.click(nextButton ?? null);
+    expect(surface.text()).toContain("Page 2 / 2");
+    expect(trigger()?.textContent).toContain("Workspace 1");
+    expect(trigger()?.hasAttribute("data-placeholder")).toBe(false);
+
+    await surface.type('input[type="search"]', "Workspace 60");
+    expect(surface.sent.some((request) => request.url.includes("q=Workspace%2060"))).toBe(true);
+    expect(trigger()?.textContent).toContain("Workspace 1");
+    expect(trigger()?.hasAttribute("data-placeholder")).toBe(false);
+
+    await surface.type("#grant-operator", "ops");
+    await surface.type("#grant-reason", "incident 42");
+    await surface.click(surface.container.querySelector("form button[type=submit]"));
+
+    const posts = surface.sent.filter((request) => request.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect((posts[0]?.body as { workspaceId?: string } | undefined)?.workspaceId).toBe("ws-1");
     await surface.close();
   });
 
