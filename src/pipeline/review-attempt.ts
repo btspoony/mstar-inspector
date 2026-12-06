@@ -243,6 +243,21 @@ export class AttemptUnknownError extends Error {
 }
 
 /**
+ * The PAID exec was issued by THIS invocation and its reply was lost, so the
+ * child may still be running on a container nobody can read. This is the one
+ * originating reply-loss that authorises a forced stop. Other
+ * `review.paid.reply_lost` throws — a launch-fence store fault, a concurrent
+ * invocation's already-launched refusal, or a replay fence — may still have an
+ * active owner on the container, so they keep the retention veto (I-000913).
+ */
+export class PaidExecReplyLostError extends AttemptUnknownError {
+  constructor(message: string, cause?: string) {
+    super(message, "review.paid.reply_lost", cause);
+    this.name = "PaidExecReplyLostError";
+  }
+}
+
+/**
  * The slot could not be provisioned inside the caller's absolute deadline
  * (start, inactivity setting or marker write did not answer). TRANSIENT: the
  * next entry re-provisions from scratch, because the D1 row still proves no
@@ -2109,9 +2124,8 @@ async function runPaidCommand(
           : { ...fields, exec_cause: read.cause },
         "paid exec reply lost — the process may still be running",
       );
-      throw new AttemptUnknownError(
+      throw new PaidExecReplyLostError(
         `the paid exec was issued and its reply was lost${lostReplyCause(read)} — the process may still be running`,
-        "review.paid.reply_lost",
         read.cause,
       );
     default:

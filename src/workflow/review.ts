@@ -610,15 +610,17 @@ async function tracedStep<T>(
       throw err;
     }
   };
-  const run = step.do.bind(step) as (
-    name: string,
-    configOrCallback: unknown,
-    maybeCallback?: unknown,
-  ) => Promise<unknown>;
+  // `step.do` is a callable RPC proxy: it implements `apply` and nothing else,
+  // so it must be CALLED on `step` — `step.do.bind(step)` throws before any
+  // callback runs (I-000914).
+  type CallableStep = {
+    do(name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown>;
+  };
+  const callable = step as unknown as CallableStep;
   try {
     return (await (typeof configOrCallback === "function"
-      ? run(name, traced)
-      : run(name, configOrCallback, traced))) as T;
+      ? callable.do(name, traced)
+      : callable.do(name, configOrCallback, traced))) as T;
   } catch (err) {
     // The platform rejected the step itself (a timeout, an interruption, or a
     // failure before the callback ran). The callback's own throw already owns
@@ -847,6 +849,13 @@ export async function runReviewAttemptWorkflow(
             );
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
+    // The originating invocation issued the paid exec and lost its reply: the
+    // child may still run and its result can never be collected, so cleanup
+    // destroys the container as the stop proof before releasing the guard
+    // (I-000913). A fencing unknown never sets this.
+    if (failure?.class === "unknown" && failure.paidChildMayRun === true) {
+      cleanup.stopPaidChild = true;
+    }
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
     // A callback that threw before returning its recorded handoff (an
     // unexpected fault) still leaves its batch in this isolate's buffer. Merge

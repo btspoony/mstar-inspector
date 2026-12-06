@@ -79,8 +79,14 @@ it the same confirmed cap stop — 124 stays the platform `timeout`'s own kill. 
 relative `timeout` restarts when the process starts, so no host-side number can
 be absolute; the DO's early `deadline-spent` answer is only a fast path. A
 returned status (`124` included)
-is a confirmed stop and is recorded as one; a lost reply is `unknown` — no Check
-conclusion, no destruction, no capacity release.
+is a confirmed stop and is recorded as one; a lost reply is `unknown` — the
+settlement writes no Check conclusion, destroys nothing and releases nothing.
+The originating invocation's cleanup is the one stop owner: it destroys the
+attempt's container and releases capacity only after that destroy resolves.
+Every other unknown — a launch-fence store fault, a concurrent invocation, a
+replay fence — keeps the veto, and the lost-reply lane only ever selects a
+`launched` row that still has `result_outcome IS NULL`; a persisted row whose
+replay read faulted stays a veto and is never picked up by that sweep.
 
 A handoff row written before the deadline column existed carries
 `deadline_ms = NULL`. It means "not yet anchored": the next admission anchors
@@ -593,10 +599,11 @@ a kernel-side deadline, the wrapper's second sample is what it replaces.
   successors, unconfirmed handoffs and orphaned comment claims.
 - `src/workflow/review.ts` — the five durable phases, the settlement step and the successor step.
 - `src/store/inflight-store.ts` — the guard row; an expired row whose paid state is unknown holds the
-  PR and its capacity until a fact says the paid process stopped. A FAILED attempt is the exception:
+  PR and its capacity until a fact says the paid process stopped. A FAILED attempt is one exception:
   its outcome is terminal and the release that wrote it also shortened the lease, so the row stops
   counting toward the caps while the row itself STAYS — a same-PR successor must still prove the
-  container's stop before it takes the PR.
+  container's stop before it takes the PR. A lost PAID reply is the other: the originating invocation's
+  cleanup destroys the attempt's container (the stop proof) and only then deletes the row.
 - `src/pipeline/review-attempt-execution.ts` — derives each phase's windows from that instant and
   writes it as the Check row's `execution_deadline_ms`; writes the moved-head successor intent before
   it terminalizes the old Check; marks a settlement complete only at its own end.
