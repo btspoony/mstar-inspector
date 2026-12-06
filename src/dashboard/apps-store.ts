@@ -2366,54 +2366,6 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(appId, workspaceId);
     },
 
-    async listInstallationsWithClaim(
-      appId: string,
-      workspaceId: string,
-    ): Promise<
-      Array<
-        AppInstallationRow & {
-          bound_workspace_id: string | null;
-          bound_workspace_name: string | null;
-          removed_at: string | null;
-        }
-      >
-    > {
-      const res = await db
-        .prepare(
-          `SELECT i.installation_id, i.account_login, i.seen_at, i.removed_at,
-                  w.id AS bound_workspace_id, w.name AS bound_workspace_name
-             FROM github_app_installations i
-             LEFT JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
-            WHERE i.app_id = ?1
-              AND (w.id = ?2
-                   OR EXISTS (SELECT 1 FROM app_workspaces ow
-                                JOIN workspaces ows ON ows.id = ow.workspace_id AND ows.deleted_at IS NULL
-                               WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2)
-                   OR (i.removed_at IS NULL
-                       AND EXISTS (SELECT 1 FROM installation_repo_claims c
-                                    JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
-                                    WHERE c.app_id = i.app_id AND c.installation_id = i.installation_id
-                                      AND c.workspace_id = ?2)))
-            UNION
-            SELECT DISTINCT c.installation_id, NULL, NULL, NULL, NULL, NULL
-              FROM installation_repo_claims c
-              JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
-             WHERE c.app_id = ?1 AND c.workspace_id = ?2
-               AND NOT EXISTS (SELECT 1 FROM github_app_installations i
-                                WHERE i.app_id = c.app_id AND i.installation_id = c.installation_id)
-            ORDER BY seen_at DESC, installation_id`,
-        )
-        .bind(appId, workspaceId)
-        .all<
-          AppInstallationRow & {
-            bound_workspace_id: string | null;
-            bound_workspace_name: string | null;
-            removed_at: string | null;
-          }
-        >();
-      return res.results;
-    },
-
     boundInstallationForWorkspaceStatement(appId: string, workspaceId: string): AppsStoreStatement {
       return db
         .prepare(
