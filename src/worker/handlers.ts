@@ -12,8 +12,11 @@ import {
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { SharedBotRefusal } from "../dashboard/entitlement";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
+import { createDiagnosticQueue, enqueueDiagnostic, type DiagnosticQueue } from "../pipeline/review-attempt-execution";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
+import { appendAttemptEvents } from "../store/attempt-log-store";
+import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
 import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
 
@@ -51,6 +54,15 @@ export type HandlerDeps = {
   env: Pick<Env, "IDEMPOTENCY_KV" | "REVIEW_QUEUE"> & { DB: D1Database };
   log: HandlerLog;
   beforeEnqueue?: (payload: ReviewJobPayload) => Promise<ReviewJobPayload | void>;
+  /** The invocation's lifetime: queued diagnostic writes must outlive the answer. */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  /** The delivery's real GitHub delivery id, when the webhook face carried one. */
+  githubDeliveryId?: string;
+  /**
+   * This request's diagnostic queue. One request owns one queue, shared by the
+   * route-gate refusal and `handleReviewJob`; it is never the isolate's.
+   */
+  events?: DiagnosticQueue;
 };
 
 export type HandleOutcome =
@@ -65,6 +77,65 @@ export const defaultLog: HandlerLog = {
   info: (fields, msg) => console.log(JSON.stringify({ ...fields, msg: msg ?? "" })),
   warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
 };
+
+/**
+ * Diagnostic writes are submitted after the previous one, so each fact keeps
+ * the writer's timestamp/id order. Nothing awaits the chain: a slow or blocked
+ * store never delays the webhook answer. The queue is per request — the
+ * route-gate refusal and `handleReviewJob` share one through the request's
+ * `waitUntil` (or an explicit sink field), never through module state.
+ */
+const webhookQueues = new WeakMap<object, DiagnosticQueue>();
+
+function webhookQueueOf(sink: WebhookEventSink): DiagnosticQueue {
+  if (sink.events !== undefined) return sink.events;
+  const key: object = sink.waitUntil ?? sink;
+  let queue = webhookQueues.get(key);
+  if (queue === undefined) {
+    queue = createDiagnosticQueue();
+    webhookQueues.set(key, queue);
+  }
+  return queue;
+}
+
+function queueWebhookEvents(
+  db: D1Database,
+  events: readonly AttemptEventInput[],
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
+): void {
+  // The fact's time is fixed here, at submission, not when the queue reaches it.
+  const submittedAt = Date.now();
+  const stamped = events.map((event) =>
+    event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
+  );
+  const settled = enqueueDiagnostic(queue, () => appendAttemptEvents(db, stamped));
+  waitUntil?.(settled);
+}
+
+/** What a webhook-face diagnostic write needs: the store and the invocation's lifetime. */
+export type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil" | "events">;
+
+/**
+ * One cataloged webhook-face event. `appendAttemptEvents` never throws, so a
+ * log-write fault cannot change the delivery; the write is fire-and-forget.
+ * Exported for the Worker entry's route-gate refusal, which runs before
+ * `handleReviewJob` and must reuse this one request queue.
+ */
+export function emitWebhookEvent(
+  deps: WebhookEventSink,
+  event: AttemptEventName,
+  deliveryKey: string,
+  data: Record<string, unknown>,
+  tsMs?: number,
+): void {
+  queueWebhookEvents(
+    deps.env.DB,
+    [{ source: "webhook", event, delivery_key: deliveryKey, data, ...(tsMs === undefined ? {} : { ts_ms: tsMs }) }],
+    deps.waitUntil,
+    webhookQueueOf(deps),
+  );
+}
 
 function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
   return {
@@ -111,7 +182,12 @@ export async function idempotencyHit(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
-  abandoned?: { db: D1Database; deliveryKey: string },
+  abandoned?: {
+    db: D1Database;
+    deliveryKey: string;
+    waitUntil?: (promise: Promise<unknown>) => void;
+    events?: DiagnosticQueue;
+  },
 ): Promise<IdempotencyDecision> {
   // The two reads are independent, so they start together and the delivery
   // waits on the slower one instead of their sum. The D1 answer is only
@@ -133,6 +209,21 @@ export async function idempotencyHit(
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — reading the abandonment without a claim (D1 fallback): ${detail}`);
     value = null;
+    if (abandoned !== undefined) {
+      queueWebhookEvents(
+        abandoned.db,
+        [
+          {
+            source: "webhook",
+            event: "side_store_fault",
+            delivery_key: abandoned.deliveryKey,
+            data: { store: "idempotency_kv", op: "read", detail },
+          },
+        ],
+        abandoned.waitUntil,
+        abandoned.events ?? createDiagnosticQueue(),
+      );
+    }
   }
   // `done` outranks any abandonment: the review completed.
   if (value === IDEM_DONE) return { hit: true, abandonedDelivery: false };
@@ -157,12 +248,33 @@ export async function claimIdempotency(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
+  identity?: {
+    db: D1Database;
+    deliveryKey: string;
+    waitUntil?: (promise: Promise<unknown>) => void;
+    events?: DiagnosticQueue;
+  },
 ): Promise<void> {
   try {
     await kv.put(key, IDEM_ENQUEUED, { expirationTtl: IDEMPOTENCY_SECONDS });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV error — enqueueing anyway (D1 fallback): ${detail}`);
+    if (identity !== undefined) {
+      queueWebhookEvents(
+        identity.db,
+        [
+          {
+            source: "webhook",
+            event: "side_store_fault",
+            delivery_key: identity.deliveryKey,
+            data: { store: "idempotency_kv", op: "write", detail },
+          },
+        ],
+        identity.waitUntil,
+        identity.events ?? createDiagnosticQueue(),
+      );
+    }
   }
 }
 
@@ -178,6 +290,10 @@ async function runBeforeEnqueue(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `${onFailure}: ${detail}`);
+    void emitWebhookEvent(deps, "webhook_prepare_failed", deliveryKeyOf(payload), {
+      step: onFailure,
+      detail,
+    });
     return payload;
   }
 }
@@ -319,6 +435,11 @@ async function refuseDelivery(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `delivery refusal not recorded — delivery still skipped: ${detail}`);
+    void emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+      store: "review_failures",
+      op: "write",
+      detail,
+    });
   }
 
   const { quotaScope, quotaBotId } = quotaScopeOf(refusal);
@@ -328,6 +449,11 @@ async function refuseDelivery(
     fields,
     `delivery refused (${refusal.kind})${scopePart}${botPart} — skipping enqueue`,
   );
+  void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+    outcome: "skipped",
+    reason: deliveryRefusalReason(refusal),
+    gate_degraded: null,
+  });
   return { kind: "skipped", reason: deliveryRefusalReason(refusal) };
 }
 
@@ -355,6 +481,7 @@ export async function handleReviewJob(
   refusal: DeliveryRefusal | null = null,
 ): Promise<HandleOutcome> {
   const fields = toEventLog(payload);
+  const events = (deps.events ??= webhookQueueOf(deps));
   if (refusal !== null) return refuseDelivery(payload, deps, fields, refusal);
 
 
@@ -380,6 +507,8 @@ export async function handleReviewJob(
       decision = await idempotencyHit(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
         db: deps.env.DB,
         deliveryKey: deliveryKeyOf(payload),
+        waitUntil: deps.waitUntil,
+        events,
       });
     } catch (err) {
       // A D1 fault cannot prove the delivery is healthy: send NOTHING (the
@@ -391,10 +520,20 @@ export async function handleReviewJob(
         fields,
         `review admission: the delivery's abandonment could not be read (${detail}) — no send; redeliver this event to retry (manual GitHub redelivery)`,
       );
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "retry",
+        reason: "abandonment read fault",
+        gate_degraded: null,
+      });
       return { kind: "retry", reason: "abandonment read fault" };
     }
     if (decision.hit) {
       deps.log.info(fields, "idempotency hit — skipping enqueue");
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "skipped",
+        reason: "idempotency hit",
+        gate_degraded: null,
+      });
       return { kind: "skipped", reason: "idempotency hit" };
     }
     if (decision.abandonedDelivery) {
@@ -413,6 +552,11 @@ export async function handleReviewJob(
           fields,
           `review admission: the replacement claim faulted (${detail}) — no send; redeliver this event to reuse the persisted replacement (manual GitHub redelivery)`,
         );
+        void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+          outcome: "retry",
+          reason: "replacement claim fault",
+          gate_degraded: null,
+        });
         return { kind: "retry", reason: "replacement claim fault" };
       }
     }
@@ -450,6 +594,11 @@ export async function handleReviewJob(
       .run();
     if (claim.meta.changes === 0) {
       deps.log.info(fields, "duplicate comment trigger — skipping enqueue");
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "skipped",
+        reason: "duplicate comment trigger",
+        gate_degraded: null,
+      });
       return { kind: "skipped", reason: "duplicate comment trigger" };
     }
   }
@@ -461,6 +610,9 @@ export async function handleReviewJob(
     "pre-enqueue hook failed — enqueueing anyway",
   );
 
+  // The enqueue fact is timestamped when the send is submitted, so a consumer
+  // fact produced by this message can never sort before it.
+  const sentAtMs = Date.now();
   try {
     await deps.env.REVIEW_QUEUE.send(outgoing);
   } catch (err) {
@@ -482,14 +634,52 @@ export async function handleReviewJob(
       } catch (deleteErr) {
         const detail = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
         deps.log.warn(fields, `comment claim release failed — the sweep will re-send: ${detail}`);
+        void emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(outgoing), {
+          store: "comment_claim",
+          op: "write",
+          detail,
+        });
       }
     }
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `queue send failed — 500 for GitHub retry: ${detail}`);
+    void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(outgoing), {
+      outcome: "failed",
+      reason: "queue send failed",
+      gate_degraded: null,
+    });
     throw err;
   }
+  // Submitted before the idempotency claim: the send already happened, so the
+  // enqueue fact must exist (and be timestamped) ahead of any consumer fact.
+  queueWebhookEvents(
+    deps.env.DB,
+    [
+      {
+        source: "webhook",
+        event: "webhook_enqueued",
+        delivery_key: deliveryKeyOf(outgoing),
+        outcome: "ok",
+        data: {
+          // The webhook face holds GitHub's delivery id, not this handler.
+          github_delivery_id: deps.githubDeliveryId ?? null,
+          event: outgoing.triggered_by,
+          action: outgoing.action,
+          attach_delivery_id: outgoing.attachDeliveryId ?? null,
+        },
+        ts_ms: sentAtMs,
+      },
+    ],
+    deps.waitUntil,
+    events,
+  );
   if (key !== null) {
-    await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log);
+    await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
+      db: deps.env.DB,
+      deliveryKey: deliveryKeyOf(outgoing),
+      waitUntil: deps.waitUntil,
+      events,
+    });
   }
   deps.log.info(fields, "review job enqueued");
   return { kind: "enqueued", payload: outgoing };

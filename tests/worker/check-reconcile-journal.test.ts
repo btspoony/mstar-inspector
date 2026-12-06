@@ -33,6 +33,13 @@ import {
 
 const DEADLINE = T0 + 900_000;
 
+async function runTracked(db: TestD1, deps: Parameters<typeof run>[1] = {}) {
+  const pending: Promise<unknown>[] = [];
+  const summary = await run(db, { ...deps, waitUntil: (promise) => pending.push(promise) });
+  await Promise.all(pending);
+  return summary;
+}
+
 async function handedOverAttempt(db: TestD1) {
   const { attempt, lease } = await claim(db, { nowMs: T0, executionDeadlineMs: DEADLINE });
   const id = attempt.identity.attemptId;
@@ -733,19 +740,20 @@ function countingDb(db: TestD1): { db: TestD1; statements: () => number } {
 }
 
 describe("the proof wait's per-pass cost (spec §7.9/§7.11.2)", () => {
-  test("an attempt with no journal row pays the same six statements as any wait", async () => {
+  test("an attempt with no journal row pays the same nine statements as any wait", async () => {
     const baseline = countingDb(seededDb());
-    await run(baseline.db, { now: () => T0 + 120_000 });
+    await runTracked(baseline.db, { now: () => T0 + 120_000 });
     const selectorOnly = baseline.statements();
 
     const dead = countingDb(seededDb());
     const { id } = await handedOverAttempt(dead.db);
     const before = dead.statements();
-    const summary = await run(dead.db, { now: () => T0 + 120_000 });
+    const summary = await runTracked(dead.db, { now: () => T0 + 120_000 });
 
     expect(summary.examined).toBe(1);
     expect(summary.deferred).toBe(1);
-    expect(dead.statements() - before - selectorOnly).toBe(6);
+    // The diagnostic tail adds the attempt-id lookup, clock lookup and best-effort insert.
+    expect(dead.statements() - before - selectorOnly).toBe(9);
     const row = await rawRow(dead.db, id);
     expect(row.next_attempt_ms).toBe(T0 + 120_000 + CHECK_BACKOFF_MS[0]!);
     expect(row.holder).toBeNull();
@@ -767,19 +775,19 @@ describe("the proof wait's per-pass cost (spec §7.9/§7.11.2)", () => {
     );
   });
 
-  test("a journal-present wait costs the probe, the pair gate, the claim, the defer and the bump", async () => {
+  test("a journal-present wait costs the probe, the pair gate, the claim, the defer, the bump and diagnostic tail", async () => {
     const baseline = countingDb(seededDb());
-    await run(baseline.db, { now: () => T0 + 120_000 });
+    await runTracked(baseline.db, { now: () => T0 + 120_000 });
     const selectorOnly = baseline.statements();
 
     const counted = countingDb(seededDb());
     const { id } = await handedOverAttempt(counted.db);
     seedJournal(counted.db, SCOPE, SHA, "prepared");
     const before = counted.statements();
-    const summary = await run(counted.db, { now: () => T0 + 120_000 });
+    const summary = await runTracked(counted.db, { now: () => T0 + 120_000 });
 
     expect(summary.deferred).toBe(1);
-    expect(counted.statements() - before - selectorOnly).toBe(6);
+    expect(counted.statements() - before - selectorOnly).toBe(9);
     expect((await rawRow(counted.db, id)).holder).toBeNull();
   });
 

@@ -699,7 +699,8 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     store.set(key, { value: "1" });
     const { queue, sent } = makeQueueStub();
     const log = makeLog();
-    const db = abandonmentFaultDb(createMigratedTestD1() as unknown as D1Database);
+    const base = createMigratedTestD1();
+    const db = abandonmentFaultDb(base as unknown as D1Database);
 
     const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log });
 
@@ -707,6 +708,13 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     expect(queue.send).not.toHaveBeenCalled();
     expect(sent).toHaveLength(0);
     expect(log.warn.mock.calls[0]?.[1]).toContain("manual GitHub redelivery");
+    const refused = await webhookEventRows(base as unknown as D1Database, "webhook_delivery_refused");
+    expect(refused).toHaveLength(1);
+    expect(JSON.parse(refused[0]!.data_json)).toEqual({
+      outcome: "retry",
+      reason: "abandonment read fault",
+      gate_degraded: null,
+    });
   });
 
   test("a replacement id committed before a lost reply is reused by the explicit redelivery", async () => {
@@ -759,6 +767,12 @@ describe("handleReviewJob — a delivery-scoped abandonment governs admission", 
     expect(queue.send).not.toHaveBeenCalled();
     expect(sent).toHaveLength(0);
     expect(log.warn.mock.calls[0]?.[1]).toContain("manual GitHub redelivery");
+    const refused = await webhookEventRows(db, "webhook_delivery_refused");
+    expect(refused).toHaveLength(1);
+    expect(JSON.parse(refused[0]!.data_json)).toMatchObject({
+      outcome: "retry",
+      reason: "replacement claim fault",
+    });
     const persistedRow = (db as unknown as TestD1).raw
       .prepare("SELECT replacement_attach_delivery_id FROM review_settlement_abandonments WHERE delivery_key = ?")
       .get(deliveryKeyOf(prPayload()));
@@ -859,5 +873,315 @@ describe("claimIdempotency", () => {
 
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.warn.mock.calls[0]?.[1]).toContain("D1 fallback");
+  });
+});
+
+/** A DB whose attempt-event batch write fails: a log write must change no outcome. */
+function eventWriteFaultDb(db: D1Database): D1Database {
+  const doomed = new WeakSet<object>();
+  return {
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      if (query.includes("review_attempt_events")) doomed.add(statement as unknown as object);
+      return statement;
+    },
+    batch(statements: Parameters<D1Database["batch"]>[0]) {
+      if (statements.some((statement) => doomed.has(statement as unknown as object))) {
+        return Promise.reject(new Error("attempt event store down (test injection)"));
+      }
+      return db.batch(statements);
+    },
+  } as unknown as D1Database;
+}
+
+describe("handleReviewJob — the enqueued delivery is a durable fact", () => {
+  test("webhook_enqueued stores the delivery key and a null attempt id", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1();
+
+    const outcome = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kv, queue, db as unknown as D1Database),
+      log: makeLog(),
+      githubDeliveryId: "delivery-0123456789",
+    });
+
+    expect(outcome.kind).toBe("enqueued");
+    const rows = db.raw
+      .query("SELECT attempt_id, delivery_key, outcome, data_json FROM review_attempt_events WHERE event = 'webhook_enqueued'")
+      .all() as Array<{ attempt_id: string | null; delivery_key: string; outcome: string; data_json: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.attempt_id).toBeNull();
+    expect(rows[0]!.delivery_key).toBe(deliveryKeyOf(sent[0]!));
+    expect(rows[0]!.outcome).toBe("ok");
+    expect(JSON.parse(rows[0]!.data_json)).toEqual({
+      github_delivery_id: "delivery-0123456789",
+      event: "pull_request",
+      action: "opened",
+      attach_delivery_id: null,
+    });
+  });
+
+  test("a failed event write never changes the enqueue", async () => {
+    const { kv, store } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    const outcome = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kv, queue, eventWriteFaultDb(db)),
+      log: makeLog(),
+    });
+
+    expect(outcome.kind).toBe("enqueued");
+    expect(sent).toHaveLength(1);
+    expect(store.size).toBe(1);
+  });
+
+  test("an independent webhook request's events do not wait on another request's blocked write", async () => {
+    const { kv: kvA } = makeKvStub();
+    const { queue: queueA } = makeQueueStub();
+    const { kv: kvB } = makeKvStub();
+    const { queue: queueB } = makeQueueStub();
+    const dbA = createMigratedTestD1();
+    const dbB = createMigratedTestD1();
+    const gate = Promise.withResolvers<void>();
+    const firstWrite = Promise.withResolvers<void>();
+    let writes = 0;
+    const blockedA = {
+      prepare: (query: string) => dbA.prepare(query),
+      async batch(statements: Parameters<D1Database["batch"]>[0]) {
+        writes += 1;
+        if (writes === 1) {
+          firstWrite.resolve();
+          await gate.promise;
+        }
+        return dbA.batch(statements);
+      },
+    } as unknown as D1Database;
+
+    const pendingA: Promise<unknown>[] = [];
+    const outcomeA = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kvA, queueA, blockedA),
+      log: makeLog(),
+      waitUntil: (promise) => void pendingA.push(promise),
+    });
+    expect(outcomeA.kind).toBe("enqueued");
+    await firstWrite.promise;
+
+    const pendingB: Promise<unknown>[] = [];
+    const outcomeB = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kvB, queueB, dbB as unknown as D1Database),
+      log: makeLog(),
+      waitUntil: (promise) => void pendingB.push(promise),
+    });
+    expect(outcomeB.kind).toBe("enqueued");
+    await Promise.all(pendingB);
+
+    // B's fact lands before A's first write is released.
+    expect(webhookEnqueuedRows(dbB)).toHaveLength(1);
+    expect(webhookEnqueuedRows(dbA)).toHaveLength(0);
+
+    gate.resolve();
+    await Promise.all(pendingA);
+    expect(webhookEnqueuedRows(dbA)).toHaveLength(1);
+  });
+});
+
+function webhookEnqueuedRows(db: TestD1): unknown[] {
+  return db.raw
+    .query("SELECT attempt_id, delivery_key FROM review_attempt_events WHERE event = 'webhook_enqueued'")
+    .all();
+}
+
+/** A DB whose statements matching `fragment` fail; everything else delegates. */
+function faultedDb(db: D1Database, fragment: RegExp, message = "D1 fault (test injection)"): D1Database {
+  const prepare = (query: string) => {
+    const statement = db.prepare(query);
+    if (!fragment.test(query)) return statement;
+    const failing = {
+      bind: () => failing,
+      first: async () => {
+        throw new Error(message);
+      },
+      all: async () => {
+        throw new Error(message);
+      },
+      run: async () => {
+        throw new Error(message);
+      },
+    };
+    return failing;
+  };
+  return { prepare, batch: db.batch.bind(db) } as unknown as D1Database;
+}
+
+async function webhookEventRows(
+  db: D1Database,
+  event: string,
+): Promise<Array<{ attempt_id: string | null; delivery_key: string; data_json: string }>> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  return (db as unknown as TestD1).raw
+    .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+    .all(event) as Array<{ attempt_id: string | null; delivery_key: string; data_json: string }>;
+}
+
+describe("handleReviewJob — the webhook face's durable events", () => {
+  test("a before-enqueue failure stores webhook_prepare_failed and the delivery goes on", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    const outcome = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kv, queue, db),
+      log: makeLog(),
+      beforeEnqueue: async () => {
+        throw new Error("hook down");
+      },
+    });
+
+    expect(outcome.kind).toBe("enqueued");
+    expect(sent).toHaveLength(1);
+    const [prepared] = await webhookEventRows(db, "webhook_prepare_failed");
+    expect(prepared!.attempt_id).toBeNull();
+    expect(prepared!.delivery_key).toBe(deliveryKeyOf(sent[0]!));
+    expect(JSON.parse(prepared!.data_json)).toEqual({
+      step: "pre-enqueue hook failed — enqueueing anyway",
+      detail: "hook down",
+    });
+  });
+
+  test("a refused delivery stores webhook_delivery_refused with its reason", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() }, { kind: "quota-plan" });
+
+    expect(outcome.kind).toBe("skipped");
+    expect(sent).toHaveLength(0);
+    const [refused] = await webhookEventRows(db, "webhook_delivery_refused");
+    expect(JSON.parse(refused!.data_json)).toMatchObject({ outcome: "skipped", gate_degraded: null });
+  });
+
+  test("an idempotency hit stores webhook_delivery_refused skipped", async () => {
+    const { kv, store } = makeKvStub();
+    store.set(idemKey({ installation_id: 12345, owner: "acme", repo: "inspector", pr_number: 42, head_sha: HEAD_SHA }), { value: "1" });
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    const outcome = await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "idempotency hit" });
+    expect(sent).toHaveLength(0);
+    const [refused] = await webhookEventRows(db, "webhook_delivery_refused");
+    expect(JSON.parse(refused!.data_json)).toEqual({
+      outcome: "skipped",
+      reason: "idempotency hit",
+      gate_degraded: null,
+    });
+  });
+
+  test("a duplicate comment trigger stores webhook_delivery_refused skipped", async () => {
+    const { kv } = makeKvStub();
+    const { queue } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    insertClaim(db, "queued");
+    const outcome = await handleReviewJob(mentionPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
+
+    expect(outcome).toEqual({ kind: "skipped", reason: "duplicate comment trigger" });
+    const refused = await webhookEventRows(db, "webhook_delivery_refused");
+    expect(refused).toHaveLength(1);
+    expect(JSON.parse(refused[0]!.data_json)).toMatchObject({
+      outcome: "skipped",
+      reason: "duplicate comment trigger",
+    });
+  });
+
+  test("a failed queue send stores webhook_delivery_refused failed and still throws", async () => {
+    const { kv } = makeKvStub();
+    const { queue } = makeQueueStub();
+    queue.send.mockRejectedValueOnce(new Error("queue down"));
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    await expect(handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() })).rejects.toThrow(
+      "queue down",
+    );
+    const [refused] = await webhookEventRows(db, "webhook_delivery_refused");
+    expect(JSON.parse(refused!.data_json)).toEqual({
+      outcome: "failed",
+      reason: "queue send failed",
+      gate_degraded: null,
+    });
+  });
+
+  test("an idempotency KV read fault stores side_store_fault idempotency_kv read", async () => {
+    const { kv } = makeKvStub();
+    kv.get.mockRejectedValueOnce(new Error("kv read down"));
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
+
+    expect(sent).toHaveLength(1);
+    const [fault] = await webhookEventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "idempotency_kv",
+      op: "read",
+      detail: "kv read down",
+    });
+  });
+
+  test("a claim KV write fault stores side_store_fault idempotency_kv write", async () => {
+    const { kv } = makeKvStub();
+    kv.put.mockRejectedValueOnce(new Error("kv write down"));
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+
+    await handleReviewJob(prPayload(), { env: handlerEnv(kv, queue, db), log: makeLog() });
+
+    expect(sent).toHaveLength(1);
+    const [fault] = await webhookEventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toMatchObject({ store: "idempotency_kv", op: "write" });
+  });
+
+  test("a comment-claim release fault after a send failure stores side_store_fault comment_claim", async () => {
+    const { kv } = makeKvStub();
+    const { queue } = makeQueueStub();
+    queue.send.mockRejectedValueOnce(new Error("queue down"));
+    const db = createMigratedTestD1() as unknown as D1Database;
+    const failing = faultedDb(db, /DELETE FROM comment_trigger_claims/, "claim release down");
+
+    await expect(handleReviewJob(mentionPayload(), { env: handlerEnv(kv, queue, failing), log: makeLog() })).rejects.toThrow(
+      "queue down",
+    );
+    const [fault] = await webhookEventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "comment_claim",
+      op: "write",
+      detail: "claim release down",
+    });
+  });
+
+  test("a refused delivery whose failure row cannot be written stores side_store_fault review_failures", async () => {
+    const { kv } = makeKvStub();
+    const { queue, sent } = makeQueueStub();
+    const db = createMigratedTestD1() as unknown as D1Database;
+    const failing = faultedDb(db, /INSERT INTO\s+review_failures/, "failure row down");
+
+    const outcome = await handleReviewJob(
+      prPayload(),
+      { env: handlerEnv(kv, queue, failing), log: makeLog() },
+      { kind: "quota-plan" },
+    );
+
+    expect(outcome.kind).toBe("skipped");
+    expect(sent).toHaveLength(0);
+    const [fault] = await webhookEventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "review_failures",
+      op: "write",
+      detail: "failure row down",
+    });
+    expect(await webhookEventRows(db, "webhook_delivery_refused")).toHaveLength(1);
   });
 });

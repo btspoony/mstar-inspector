@@ -50,6 +50,7 @@ import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
 import { recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
+import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 import {
@@ -676,6 +677,8 @@ describe("a launch whose paid result is durable but whose Check is still open (I
     // note: No attempt spent by the readback pass, nothing terminal, still owed.
     expect(row.attempts).toBe(1);
     expect(row.terminal_ms).toBeNull();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(checkFactsOf(db).filter((fact) => fact.outcome === "deferred_dispatch_pending")).toHaveLength(1);
   });
 
   test("F-D: an in-progress remote run still concludes as before", async () => {
@@ -1482,6 +1485,10 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     expect(second.examined).toBe(0);
     expect(await reopenTerminalCorrection(db, attemptId, journalId, "success", clock + 60_000)).toBe(false);
     expect(await db.prepare(`SELECT COUNT(*) AS n FROM review_checks`).first<{ n: number }>()).toEqual({ n: 1 });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const reopenedFacts = checkFactsOf(db);
+    expect(reopenedFacts.filter((fact) => fact.outcome === "correction_reopened")).toHaveLength(1);
+    expect(reopenedFacts[reopenedFacts.length - 1]!.outcome).toBe("concluded");
   });
 
   test("§7.9a: the correction replaces the failure GitHub already carries, on that same run", async () => {
@@ -1568,6 +1575,10 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     });
     expect(second.examined).toBe(0);
     expect(pushed).toHaveLength(1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const plannedFacts = checkFactsOf(db);
+    expect(plannedFacts.filter((fact) => fact.outcome === "correction_remote_replacement_planned")).toHaveLength(1);
+    expect(plannedFacts.filter((fact) => fact.outcome === "correction_reopened")).toHaveLength(1);
   });
 
   test("§7.9a: a correction the request budget defers is delivered on the NEXT pass", async () => {
@@ -1736,6 +1747,10 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     });
     expect(after.examined).toBe(0);
     expect(after.completed).toBe(0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const droppedFacts = checkFactsOf(db).filter((fact) => fact.outcome === "correction_dropped");
+    expect(droppedFacts).toHaveLength(1);
+    expect(droppedFacts[0]!.observed).toBeNull();
   });
 
   test("§7.9a: an unreadable gate on a deferred pass keeps the owed correction", async () => {
@@ -1800,6 +1815,8 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     row = await rawRow(db, attemptId);
     expect(row.correction_generation).toBeNull();
     expect(row.observed).toBe("success");
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(checkFactsOf(db).filter((fact) => fact.outcome === "correction_held")).toHaveLength(1);
   });
 
   test("§7.9a: an unreadable gate never records a correction the row did not earn", async () => {
@@ -1892,6 +1909,13 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     expect(row.recovery_state).toBe("done");
     expect(row.correction_desired).toBeNull();
     expect(row.correction_dispatched_ms).toBeNull();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const replacedFacts = checkFactsOf(db).filter((fact) => fact.outcome === "correction_replaced");
+    expect(replacedFacts).toHaveLength(1);
+    expect(replacedFacts[0]!.owed_desired).toBe("failure");
+    expect(replacedFacts[0]!.desired).toBe("success");
+    // The re-decision is local: no remote conclusion was observed.
+    expect(replacedFacts[0]!.observed).toBeNull();
   });
 
   test("§7.9a: a possibly-dispatched revision is read back, never rewritten", async () => {
@@ -5407,6 +5431,8 @@ describe("the publication-proof wait decides when abandonment may conclude (spec
     const row = await rawRow(db, id);
     expect(row.observed).toBe("failure");
     expect(row.terminal_ms).not.toBeNull();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(checkFactsOf(db).filter((fact) => fact.outcome === "unconfirmed")).toHaveLength(1);
   });
 
   test("a category frozen under the recovery lease is DELIVERED, never re-decided as unknown", async () => {
@@ -5835,5 +5861,535 @@ describe("the Check names the executing Bot from the row (migration 0126)", () =
     expect(sent.summary).toContain("Review gate met");
     expect(sent.summary).not.toContain("Executed by");
     expect((await rawRow(db, id)).desired_summary).toBe(sent.summary);
+  });
+});
+
+/** Every durable Check fact this database holds, oldest first. */
+function checkFactsOf(db: TestD1): Array<{
+  attempt_id: string | null;
+  outcome: unknown;
+  check_id: unknown;
+  desired?: unknown;
+  observed?: unknown;
+  failure_status?: unknown;
+  conclusion_unproven?: unknown;
+  owed_desired?: unknown;
+  recomputed_desired?: unknown;
+}> {
+  const rows = db.raw
+    .query("SELECT attempt_id, data_json FROM review_attempt_events WHERE event = 'check_recovery_finished' ORDER BY id")
+    .all() as Array<{ attempt_id: string | null; data_json: string }>;
+  return rows.map((row) => {
+    const data = JSON.parse(row.data_json) as {
+      outcome?: unknown;
+      check_id?: unknown;
+      desired?: unknown;
+      observed?: unknown;
+      failure_status?: unknown;
+      conclusion_unproven?: unknown;
+      owed_desired?: unknown;
+      recomputed_desired?: unknown;
+    };
+    return {
+      attempt_id: row.attempt_id,
+      outcome: data.outcome,
+      check_id: data.check_id,
+      desired: data.desired,
+      observed: data.observed,
+      failure_status: data.failure_status,
+      conclusion_unproven: data.conclusion_unproven,
+      owed_desired: data.owed_desired,
+      recomputed_desired: data.recomputed_desired,
+    };
+  });
+}
+
+/** One pass whose registered diagnostic writes are awaited by the test, not the lane. */
+async function runTracked(db: TestD1, deps: CheckReconcileDeps = {}): Promise<Promise<unknown>[]> {
+  const pending: Promise<unknown>[] = [];
+  await run(db, { ...deps, waitUntil: (promise) => void pending.push(promise) });
+  return pending;
+}
+
+describe("Check recovery facts are durable events (spec §Event catalog)", () => {
+  test("a concluded Check stores the frozen launch pair's attempt id, never the Check row id", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const checkId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(checkId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES ('review-attempt-joined', 'provisioned', ?, ?, ?)`,
+      )
+      .run(CLAIM_AT, pair.attempt_key, pair.generation);
+
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      // The write is registered with the invocation, not awaited by the lane.
+      expect(pending.length).toBeGreaterThan(0);
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const facts = checkFactsOf(db);
+    expect(facts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "concluded"]);
+    expect(facts[0]!.attempt_id).toBe("review-attempt-joined");
+    expect(facts[0]!.check_id).toBe(checkId);
+  });
+
+  test("a Check with no frozen pair keeps its check_id and stores a null attempt id", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const facts = checkFactsOf(db);
+    expect(facts.map((fact) => [fact.attempt_id, fact.outcome, fact.check_id])).toEqual([
+      [null, "unconfirmed", attempt.identity.attemptId],
+      [null, "concluded", attempt.identity.attemptId],
+    ]);
+  });
+
+  test("a first failure is one deferred_recovery fact", async () => {
+    const db = seededDb();
+    await claim(db);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async () => ({ kind: "unavailable", reason: "check create failed: socket hang up" }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const deferralFacts = checkFactsOf(db);
+    expect(deferralFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_recovery"]);
+    expect(deferralFacts[1]).toMatchObject({ desired: "failure", observed: null });
+  });
+
+  test("the attempt cap is one gave_up fact", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    db.raw
+      .prepare(
+        `UPDATE review_checks SET holder = NULL, lease_until_ms = NULL, attempts = ?, create_state = 'known', check_run_id = 777 WHERE id = ?`,
+      )
+      .run(RECONCILE_DEFAULTS.checkMaxAttempts - 1, attempt.identity.attemptId);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, { fetch: async () => ({ kind: "unavailable", reason: "check get failed: 502" }) }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const gaveUpFacts = checkFactsOf(db);
+    expect(gaveUpFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "gave_up"]);
+    expect(gaveUpFacts[1]).toMatchObject({ desired: "failure", observed: null });
+  });
+
+  test("a zero-dispatch read refusal is one deferred_budget fact", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    db.raw.prepare(`UPDATE review_checks SET create_state = 'known', check_run_id = 321 WHERE id = ?`)
+      .run(attempt.identity.attemptId);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          fetch: async () => ({ kind: "unavailable", reason: "no review-write Checks client", requests: 0 }),
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const budgetFacts = checkFactsOf(db);
+    expect(budgetFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_budget"]);
+    expect(budgetFacts[1]).toMatchObject({ desired: "failure", observed: null });
+  });
+
+  test("a claim that moved before the zero-dispatch release is one claim_moved fact", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const id = attempt.identity.attemptId;
+    db.raw.prepare(`UPDATE review_checks SET create_state = 'known', check_run_id = 321 WHERE id = ?`).run(id);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          fetch: async () => {
+            // A rival takes the row while this pass holds the old lease.
+            db.raw.prepare(`UPDATE review_checks SET holder = 'rival', lease_epoch = lease_epoch + 1 WHERE id = ?`).run(id);
+            return { kind: "unavailable", reason: "no review-write Checks client", requests: 0 };
+          },
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "claim_moved"]);
+  });
+
+  test("a paused App's never-sent Check is one deferred_paused fact", async () => {
+    const db = seededDb();
+    await claim(db);
+    db.raw.prepare(`UPDATE github_apps SET review_enabled = 0 WHERE id = ?`).run(APP);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(
+          db,
+          {
+            adopt: async () => ({ kind: "absent" }),
+            begin: async (identity) => ({ kind: "ready", remote: remoteFor(identity, { status: "in_progress", conclusion: null }) }),
+          },
+          undefined,
+          SCOPE,
+          true,
+        ),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const pausedFacts = checkFactsOf(db);
+    expect(pausedFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_paused"]);
+    // The row's frozen intent is `failure`; the selector's `in_progress` snapshot is not a fact.
+    expect(pausedFacts[1]).toMatchObject({
+      desired: "failure",
+      observed: null,
+      failure_status: "unknown-failure",
+      conclusion_unproven: null,
+    });
+  });
+
+  test("a pass that waits for its publication proof is one deferred_pending_publication fact", async () => {
+    const db = seededDb();
+    await abandonedAttempt(db);
+    const stub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, { now: () => T0 + 120_000, credentials: async (input) => scriptedCredentials(db)(input) });
+    } finally {
+      stub.restore();
+    }
+    await Promise.all(pending);
+
+    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["deferred_pending_publication"]);
+  });
+
+  test("an unreadable stop evidence read is one stop_unreadable fact", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attempt.identity.attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES ('delivery-events-unreadable', ?, '{}', 'created', ?, ?)`,
+      )
+      .run(attempt.identity.attemptId, CLAIM_AT, CLAIM_AT);
+    const failing = withFailingReads(db, /AS launches/);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(failing, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["stop_unreadable"]);
+  });
+
+  test("two launches on the frozen pair leave the fact unjoined", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const checkId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(checkId) as { attempt_key: string; generation: number };
+    for (const rival of ["review-attempt-rival-a", "review-attempt-rival-b"]) {
+      db.raw
+        .prepare(
+          `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+           VALUES (?, 'provisioned', ?, ?, ?)`,
+        )
+        .run(rival, CLAIM_AT, pair.attempt_key, pair.generation);
+    }
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const concluded = checkFactsOf(db).filter((fact) => fact.outcome === "concluded");
+    expect(concluded).toHaveLength(1);
+    expect(concluded[0]!.attempt_id).toBeNull();
+    expect(concluded[0]!.check_id).toBe(checkId);
+  });
+
+  test("a later Check fact's write starts only after the earlier one resolves", async () => {
+    const db = seededDb();
+    await claim(db);
+    const gate = Promise.withResolvers<void>();
+    const firstBatch = Promise.withResolvers<void>();
+    let eventBatches = 0;
+    let lookups = 0;
+    const blocked: TestD1 = {
+      prepare(sql: string) {
+        if (sql.includes("AS launches") && sql.includes("AS attempt_id")) lookups += 1;
+        return db.prepare(sql);
+      },
+      async batch(statements) {
+        eventBatches += 1;
+        if (eventBatches === 1) {
+          firstBatch.resolve();
+          await gate.promise;
+        }
+        return db.batch(statements);
+      },
+      raw: db.raw,
+    } as TestD1;
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(blocked, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+
+    // The first (unconfirmed) write is blocked; the later conclusion has not started.
+    await firstBatch.promise;
+    expect(eventBatches).toBe(1);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_attempt_events").get()).toEqual({ n: 0 });
+
+    gate.resolve();
+    await Promise.all(pending);
+
+    expect(eventBatches).toBe(2);
+    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "concluded"]);
+    // One frozen-pair lookup served both facts.
+    expect(lookups).toBe(1);
+  });
+
+  test("independent reconcile invocations do not share one diagnostic tail", async () => {
+    const dbA = seededDb();
+    await claim(dbA);
+    const dbB = seededDb();
+    await claim(dbB);
+    const gate = Promise.withResolvers<void>();
+    const firstBatch = Promise.withResolvers<void>();
+    let eventBatches = 0;
+    const blockedA: TestD1 = {
+      prepare: (sql: string) => dbA.prepare(sql),
+      async batch(statements) {
+        eventBatches += 1;
+        if (eventBatches === 1) {
+          firstBatch.resolve();
+          await gate.promise;
+        }
+        return dbA.batch(statements);
+      },
+      raw: dbA.raw,
+    } as TestD1;
+    const deps = {
+      now: () => T0,
+      credentials: scriptedCredentials(dbA, agreeingScript(dbA, "failure")),
+    };
+    const fetchStub = stubFetch();
+    try {
+      const pendingA = await runTracked(blockedA, deps);
+      await firstBatch.promise;
+      expect(dbA.raw.query("SELECT COUNT(*) AS n FROM review_attempt_events").get()).toEqual({ n: 0 });
+
+      const pendingB = await runTracked(dbB, {
+        now: () => T0,
+        credentials: scriptedCredentials(dbB, agreeingScript(dbB, "failure")),
+      });
+      await Promise.all(pendingB);
+
+      // B's facts land while A's first write is still blocked.
+      expect(checkFactsOf(dbB).length).toBeGreaterThan(0);
+      expect(dbA.raw.query("SELECT COUNT(*) AS n FROM review_attempt_events").get()).toEqual({ n: 0 });
+
+      gate.resolve();
+      await Promise.all(pendingA);
+      expect(checkFactsOf(dbA).length).toBeGreaterThan(0);
+    } finally {
+      gate.resolve();
+      fetchStub.restore();
+    }
+  });
+
+  test("a stalled Check association lookup answers null at the diagnostic budget", async () => {
+    const db = seededDb();
+    await claim(db);
+    const held = Promise.withResolvers<void>();
+    let stalled = false;
+    const slowLookup: TestD1 = {
+      prepare(sql: string) {
+        const statement = db.prepare(sql);
+        if (!stalled && sql.includes("AS launches") && sql.includes("AS attempt_id")) {
+          stalled = true;
+          return {
+            bind: (...values: unknown[]) => ({
+              first: async () => {
+                await held.promise;
+                return statement.bind(...values).first();
+              },
+            }),
+          } as never;
+        }
+        return statement;
+      },
+      batch: (statements) => db.batch(statements),
+      raw: db.raw,
+    } as TestD1;
+    const fetchStub = stubFetch();
+    try {
+      const pending = await runTracked(slowLookup, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      await Promise.all(pending);
+
+      // The lookup never answered, yet the facts landed with no guessed identity.
+      const facts = checkFactsOf(db);
+      expect(stalled).toBe(true);
+      expect(facts.length).toBeGreaterThan(0);
+      expect(facts.every((fact) => fact.attempt_id === null)).toBe(true);
+    } finally {
+      held.resolve();
+      fetchStub.restore();
+    }
+  });
+
+  test("a Check fact joins the Workflow clock ahead of a lagging wall clock", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const attemptId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    // The Workflow issued a fact at a logical time the wall clock has not reached.
+    const workflowAt = Date.now() + 60_000;
+    await appendAttemptEvents(db, [
+      {
+        source: "workflow",
+        event: "workflow_settlement_finished",
+        attempt_id: attemptId,
+        workflow_instance: attemptId,
+        outcome: "ok",
+        ts_ms: workflowAt,
+        data: {},
+      },
+    ]);
+    const fetchStub = stubFetch();
+    try {
+      const pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      await Promise.all(pending);
+    } finally {
+      fetchStub.restore();
+    }
+
+    const rows = db.raw
+      .query("SELECT event, ts_ms FROM review_attempt_events ORDER BY ts_ms, id")
+      .all() as Array<{ event: string; ts_ms: number }>;
+    const workflowAtRow = rows.findIndex((row) => row.event === "workflow_settlement_finished");
+    const checkAtRow = rows.findIndex((row) => row.event === "check_recovery_finished");
+    expect(workflowAtRow).toBeGreaterThanOrEqual(0);
+    expect(checkAtRow).toBeGreaterThan(workflowAtRow);
+    expect(rows[checkAtRow]!.ts_ms).toBeGreaterThan(workflowAt);
+  });
+
+  test("a row whose adapter threw is one row_failed fact and leaves no guessed conclusion", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => {
+            throw new Error("adapter exploded");
+          },
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "row_failed"]);
+    expect((await rawRow(db, attempt.identity.attemptId)).terminal_ms).toBeNull();
   });
 });

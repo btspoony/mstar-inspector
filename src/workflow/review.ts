@@ -1,4 +1,9 @@
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import {
+  WorkflowEntrypoint,
+  type WorkflowEvent,
+  type WorkflowStep,
+  type WorkflowStepContext,
+} from "cloudflare:workers";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   createProcessDeps,
@@ -23,11 +28,26 @@ import {
   type AttemptRef,
   type CleanupInput,
   type AttemptPhase,
+  type CollectStep,
   type PhaseFailure,
+  type PhaseFailureStep,
   type PreparedAttempt,
+  type PrepareStep,
   type ProcessDeps,
+  type ProcessOutcome,
+  type ReviewOutcome,
+  type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import {
+  acquireAttemptEventClock,
+  drainSandboxDiagnostics,
+  nextAttemptEventMs,
+  readAttemptEventClock,
+  releaseAttemptEventClock,
+} from "../pipeline/sandbox-observer";
+import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
+import type { AttemptEventInput } from "../contracts/log-event";
 import { POST_RUNNER_READ_BUDGET_MS } from "../review-budget";
 import {
   beginAttemptSettlement,
@@ -58,6 +78,561 @@ export class PhaseFailed extends Error {
   }
 }
 
+/** Cloudflare's non-stream Workflow step result limit; keep explicit headroom. */
+const STEP_RESULT_MAX_BYTES = 1_048_576;
+const STEP_RESULT_SAFETY_BYTES = 128 * 1024;
+/** Aggregate diagnostic bytes one step result may carry. */
+const DIAGNOSTIC_TOTAL_MAX_BYTES = 256 * 1024;
+/** Best-effort prepare-path write budget when the handoff leaves the step result. */
+const PREPARE_DIAGNOSTIC_BUDGET_MS = 2_000;
+
+/** Recorded diagnostics + an explicit statement of what was dropped to fit. */
+type DiagnosticHandoff = {
+  diagnostics: AttemptEventInput[][];
+  dropped_batches: number;
+  dropped_events: number;
+  dropped_bytes: number;
+};
+
+/** A thrown phase failure, serializable so a replay re-raises the same record. */
+type RecordedThrown = {
+  failure: PhaseFailure | null;
+  transient: TransientFacts | undefined;
+  error: { name: string; message: string; cause?: string };
+};
+
+/** One phase step's recorded result: a normal outcome or a thrown failure. */
+type PhaseStepResult<Outcome> =
+  | { status: "ok"; outcome: Outcome; diagnostics: DiagnosticHandoff; recorded: null }
+  | { status: "thrown"; outcome: null; diagnostics: DiagnosticHandoff; recorded: RecordedThrown };
+
+class RecordedFailureError extends Error {
+  constructor(readonly record: RecordedThrown) {
+    super(record.error.message);
+    this.name = record.error.name;
+  }
+}
+
+const handoffEncoder = new TextEncoder();
+const handoffDecoder = new TextDecoder();
+
+/** Conservative per-field cap so the terminal thrown wrapper always fits. */
+const RECORDED_TEXT_MAX_BYTES = 16 * 1024;
+const RECORDED_TRUNCATION_MARKER = "…[truncated]";
+
+/**
+ * Truncate one variable-length recorded string to its byte budget, keeping a
+ * valid UTF-8 prefix and an explicit marker. A multi-MiB upstream error message
+ * therefore cannot make the terminal thrown wrapper cross the step-result
+ * bound, while classification fields (`class`, `code`, `phase`, `stage`,
+ * `headSha`, flags) are never touched.
+ */
+function boundRecordedText(text: string): string {
+  const bytes = handoffEncoder.encode(text);
+  if (bytes.byteLength <= RECORDED_TEXT_MAX_BYTES) return text;
+  const budget =
+    RECORDED_TEXT_MAX_BYTES - handoffEncoder.encode(RECORDED_TRUNCATION_MARKER).byteLength;
+  if (budget <= 0) return RECORDED_TRUNCATION_MARKER;
+  const prefix = handoffDecoder.decode(bytes.subarray(0, budget)).replace(/\uFFFD+$/, "");
+  return `${prefix}${RECORDED_TRUNCATION_MARKER}`;
+}
+
+function serializedBytes(value: unknown): number {
+  return handoffEncoder.encode(JSON.stringify(value) ?? "").byteLength;
+}
+
+function emptyHandoff(): DiagnosticHandoff {
+  return { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 };
+}
+
+function isPhaseStepResult<Outcome>(value: unknown): value is PhaseStepResult<Outcome> {
+  return typeof value === "object" && value !== null && "status" in value;
+}
+
+/**
+ * Bound the COMPLETE serialized step result: the existing phase result plus
+ * its diagnostic batches, against the platform's 1 MiB non-stream limit with a
+ * safety margin. Batches are dropped whole from the END; every dropped batch,
+ * event and byte is reported so the truncation is never silent.
+ *
+ * Used for the (small) thrown-failure wrapper and the outer-catch fallback; the
+ * normal outcome wrapper is measured exactly by `boundPhaseStepResult`.
+ */
+function boundDiagnostics(base: unknown, batches: AttemptEventInput[][]): DiagnosticHandoff {
+  const sizes = batches.map(serializedBytes);
+  const baseBytes = serializedBytes(base);
+  const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
+  let kept = batches.length;
+  let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
+  let droppedBatches = 0;
+  let droppedEvents = 0;
+  let droppedBytes = 0;
+  while (
+    kept > 0 &&
+    (baseBytes + diagnosticBytes > limit || diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES)
+  ) {
+    kept -= 1;
+    const size = sizes[kept]!;
+    droppedBatches += 1;
+    droppedEvents += batches[kept]!.length;
+    droppedBytes += size;
+    diagnosticBytes -= size;
+  }
+  return {
+    diagnostics: batches.slice(0, kept),
+    dropped_batches: droppedBatches,
+    dropped_events: droppedEvents,
+    dropped_bytes: droppedBytes,
+  };
+}
+
+/**
+ * Bound a normal phase result by its ACTUAL serialized shape: wrapper fields,
+ * diagnostics array, separators and drop metadata included. If no wrapper fits
+ * (the outcome alone is near the platform limit), the original outcome is
+ * returned unchanged and the batches are handed back for out-of-band
+ * best-effort persistence — logging metadata never rejects a valid outcome.
+ *
+ * Exported for the boundary regression.
+ */
+export function boundPhaseStepResult<Outcome, Plain = Outcome>(
+  batches: AttemptEventInput[][],
+  wrapper: (handoff: DiagnosticHandoff) => PhaseStepResult<Outcome>,
+  plain: Plain,
+): {
+  result: PhaseStepResult<Outcome> | Plain;
+  handoff: DiagnosticHandoff;
+  fallback: boolean;
+  outOfBand: AttemptEventInput[][];
+} {
+  const sizes = batches.map(serializedBytes);
+  const limit = STEP_RESULT_MAX_BYTES - STEP_RESULT_SAFETY_BYTES;
+  const handoffFor = (count: number): DiagnosticHandoff => ({
+    diagnostics: batches.slice(0, count),
+    dropped_batches: batches.length - count,
+    dropped_events: batches.slice(count).reduce((sum, batch) => sum + batch.length, 0),
+    dropped_bytes: sizes.slice(count).reduce((sum, size) => sum + size, 0),
+  });
+  // Aggregate diagnostic cap first (drop from the end), then fit the wrapper.
+  let kept = batches.length;
+  let diagnosticBytes = sizes.reduce((sum, size) => sum + size, 0);
+  while (kept > 0 && diagnosticBytes > DIAGNOSTIC_TOTAL_MAX_BYTES) {
+    kept -= 1;
+    diagnosticBytes -= sizes[kept]!;
+  }
+  for (let count = kept; count >= 0; count -= 1) {
+    const handoff = handoffFor(count);
+    const result = wrapper(handoff);
+    if (serializedBytes(result) <= limit) return { result, handoff, fallback: false, outOfBand: [] };
+  }
+  // The outcome alone is near the limit: state the ACTUAL out-of-band volume so
+  // the warning carries real counts before any best-effort write starts.
+  return {
+    result: plain,
+    handoff: {
+      diagnostics: [],
+      dropped_batches: batches.length,
+      dropped_events: batches.reduce((sum, batch) => sum + batch.length, 0),
+      dropped_bytes: sizes.reduce((sum, size) => sum + size, 0),
+    },
+    fallback: true,
+    outOfBand: batches,
+  };
+}
+
+/** Best-effort, bounded sequential persistence of batches outside a step result. */
+async function persistBatchesBounded(
+  deps: ProcessDeps,
+  batches: ReadonlyArray<ReadonlyArray<AttemptEventInput>>,
+  budgetMs: number,
+): Promise<number> {
+  const deadline = Date.now() + budgetMs;
+  let persisted = 0;
+  for (const batch of batches) {
+    if (Date.now() >= deadline) break;
+    try {
+      persisted += await appendAttemptEvents(deps.env.DB, batch);
+    } catch {
+      // Best-effort.
+    }
+  }
+  return persisted;
+}
+
+/**
+ * A near-limit outcome returns UNCHANGED, so its batches are persisted outside
+ * the paid path. They ride the invocation's background lifetime; the paid
+ * return never waits for the store.
+ */
+export function persistFallbackDiagnostics(deps: ProcessDeps, batches: AttemptEventInput[][]): void {
+  if (batches.length === 0) return;
+  deps.background?.waitUntil(persistBatchesBounded(deps, batches, PREPARE_DIAGNOSTIC_BUDGET_MS));
+}
+
+/**
+ * The fallback warning is count-only and MUST fire before the best-effort write:
+ * if that write is lost (review is fire-and-forget), this live-tail line is the
+ * only record that diagnostics existed. Exported for the fallback regression.
+ */
+export function warnFallbackDiagnostics(deps: ProcessDeps, ref: AttemptRef, handoff: DiagnosticHandoff): void {
+  if (handoff.dropped_batches === 0) return;
+  deps.log.warn(
+    {
+      ...payloadIdentityFields(ref.payload),
+      attempt_id: ref.attemptId,
+      error_cause: `attempt_log_fallback batches=${handoff.dropped_batches} events=${handoff.dropped_events} bytes=${handoff.dropped_bytes}`,
+    },
+    "diagnostics persisted out of band, best-effort: the phase outcome plus its wrapper would approach the Workflow step result bound, and a lost write leaves only this warning",
+  );
+}
+
+function mergeHandoffs(a: DiagnosticHandoff, b: DiagnosticHandoff): DiagnosticHandoff {
+  return {
+    diagnostics: [...a.diagnostics, ...b.diagnostics],
+    dropped_batches: a.dropped_batches + b.dropped_batches,
+    dropped_events: a.dropped_events + b.dropped_events,
+    dropped_bytes: a.dropped_bytes + b.dropped_bytes,
+  };
+}
+
+function warnDroppedDiagnostics(deps: ProcessDeps, ref: AttemptRef, handoff: DiagnosticHandoff): void {
+  if (handoff.dropped_batches === 0) return;
+  deps.log.warn(
+    {
+      ...payloadIdentityFields(ref.payload),
+      attempt_id: ref.attemptId,
+      error_cause: `attempt_log_truncated batches=${handoff.dropped_batches} events=${handoff.dropped_events} bytes=${handoff.dropped_bytes}`,
+    },
+    "diagnostic batches dropped to keep the Workflow step result under its bound",
+  );
+}
+
+/** The structured, replayable record of a thrown phase failure. */
+function recordThrownFailure(
+  ref: AttemptRef,
+  phase: AttemptPhase,
+  transient: TransientFacts | undefined,
+  err: unknown,
+  prepared: PreparedAttempt | null,
+): RecordedThrown {
+  const effective = err instanceof PhaseTransientError ? err.cause : err;
+  const failure = phaseFailureRecord(
+    {
+      phase,
+      stage: transient?.stage ?? "pipeline",
+      headSha: transient?.headSha ?? prepared?.headSha ?? null,
+      runnerReturned: transient?.runnerReturned ?? prepared !== null,
+      tier: ref.level,
+      budgetMs: prepared?.runnerEffectiveMs ?? 0,
+      ...(prepared === null ? {} : { limitedBy: prepared.runnerLimitedBy }),
+      changedLines: prepared?.observedChangedLines ?? null,
+      sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
+      ...(transient?.rateLimited === undefined ? {} : { rateLimited: transient.rateLimited }),
+    },
+    effective,
+  );
+  const boundedFailure =
+    failure === null
+      ? null
+      : {
+          ...failure,
+          message: boundRecordedText(failure.message),
+          ...(failure.cause === undefined ? {} : { cause: boundRecordedText(failure.cause) }),
+          ...(failure.lastStage === undefined ? {} : { lastStage: boundRecordedText(failure.lastStage) }),
+          ...(failure.errorClass === undefined ? {} : { errorClass: boundRecordedText(failure.errorClass) }),
+        };
+  const boundedTransient =
+    transient === undefined
+      ? undefined
+      : {
+          ...transient,
+          ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(transient.lastStage) }),
+          ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
+        };
+  const cause = errorCauseText(effective);
+  return {
+    failure: boundedFailure,
+    transient: boundedTransient,
+    error: {
+      name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
+      message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
+      ...(cause === undefined ? {} : { cause: boundRecordedText(cause) }),
+    },
+  };
+}
+
+/** Rebuild the live error, including the recorded cause, so ordinary settlement
+ * and the settlement callback's rethrow see the fault the phase actually hit. */
+function rebuiltError(record: RecordedThrown["error"]): Error {
+  const rebuilt = new Error(record.message);
+  rebuilt.name = record.name;
+  if (record.cause !== undefined) rebuilt.cause = record.cause;
+  return rebuilt;
+}
+
+/**
+ * Prepare may await its bounded out-of-band write; a near-limit outcome is
+ * returned UNCHANGED and its diagnostics are persisted here, best-effort.
+ */
+async function boundPrepareResult(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  outcome: PrepareStep,
+  batches: AttemptEventInput[][],
+): Promise<PhaseStepResult<PrepareStep> | PrepareStep> {
+  const bounded = boundPhaseStepResult(
+    batches,
+    (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
+    outcome,
+  );
+  if (bounded.fallback) {
+    warnFallbackDiagnostics(deps, ref, bounded.handoff);
+    await persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+  }
+  return bounded.result;
+}
+
+/**
+ * Persist the attempt's recorded command batches in their own best-effort step.
+ *
+ * The batches are drained inside `prepare`/`review`, BOUNDED together with the
+ * existing step result, and returned as those steps' recorded results, so a
+ * checkpoint replay still hands them over. Each command keeps its own
+ * `appendAttemptEvents` call (and its own 500 ms store budget); the checkpoint
+ * reports the REAL number of rows written and the explicit truncation metadata.
+ * A failed write or step changes no outcome.
+ *
+ * Tradeoff: the retained batches live in Workflow state between two steps.
+ * Their payloads are bounded and redacted, and the complete serialized step
+ * result has an explicit platform-limit safety budget; anything dropped is
+ * stated, never silent.
+ */
+async function persistAttemptDiagnostics(
+  deps: ProcessDeps,
+  step: WorkflowStep,
+  attemptId: string,
+  handoff: DiagnosticHandoff,
+): Promise<void> {
+  if (handoff.diagnostics.length === 0 && handoff.dropped_batches === 0) return;
+  try {
+    await step.do("attempt-log", { retries: { limit: 0, delay: 0 }, timeout: "1 minute" }, async () => {
+      let persisted = 0;
+      if (handoff.dropped_batches > 0) {
+        // R14: state the handoff cut durably BEFORE the retained batches. The
+        // marker is best-effort; a spent attempt budget leaves the checkpoint
+        // and the live-tail warning as the record.
+        try {
+          persisted += await appendAttemptEvents(deps.env.DB, [
+            {
+              source: "log",
+              event: "log_budget_exhausted",
+              attempt_id: attemptId,
+              workflow_instance: attemptId,
+              data: {
+                cut: "handoff",
+                limit: DIAGNOSTIC_TOTAL_MAX_BYTES,
+                events: handoff.dropped_events,
+                dropped_batches: handoff.dropped_batches,
+                dropped_bytes: handoff.dropped_bytes,
+              },
+              ts_ms: nextAttemptEventMs(attemptId),
+            },
+          ]);
+        } catch {
+          // Best-effort.
+        }
+      }
+      for (const batch of handoff.diagnostics) {
+        try {
+          persisted += await appendAttemptEvents(deps.env.DB, batch);
+        } catch {
+          // Best-effort: `appendAttemptEvents` never throws; this is belt and braces.
+        }
+      }
+      return {
+        persisted,
+        dropped_batches: handoff.dropped_batches,
+        dropped_events: handoff.dropped_events,
+        dropped_bytes: handoff.dropped_bytes,
+      };
+    });
+  } catch {
+    // A diagnostic step failure must not change the attempt's outcome.
+  }
+}
+
+/**
+ * One attempt's ordered diagnostic queue, keyed by the invocation's own deps so
+ * a workflow instance's facts chain together and nothing process-global leaks.
+ */
+const traceQueues = new WeakMap<ProcessDeps, { tail: Promise<unknown> }>();
+
+/**
+ * Submit one diagnostic task after every earlier one for this attempt. The
+ * task's timestamp is fixed HERE, at submission, and the chain is registered
+ * with the invocation's `waitUntil`; no step callback or paid return path
+ * awaits it (spec § Persistence failure and latency). A failed task is a lost
+ * diagnostic, never a changed outcome.
+ */
+function enqueueTrace(
+  deps: ProcessDeps,
+  attemptId: string,
+  task: (tsMs: number) => Promise<unknown>,
+): void {
+  const tsMs = nextAttemptEventMs(attemptId);
+  const queue = traceQueues.get(deps) ?? { tail: Promise.resolve() };
+  traceQueues.set(deps, queue);
+  const next = queue.tail.then(() => task(tsMs)).catch(() => undefined);
+  queue.tail = next;
+  deps.background?.waitUntil(next);
+}
+
+/**
+ * Release the attempt's logical clock only once every submitted trace write has
+ * drained. A resumed invocation then re-seeds from the persisted floor instead
+ * of starting before facts the previous invocation already wrote.
+ */
+function releaseTraceClockWhenDrained(deps: ProcessDeps, attemptId: string): void {
+  const tail = traceQueues.get(deps)?.tail ?? Promise.resolve();
+  const drained = tail.then(() => releaseAttemptEventClock(attemptId));
+  deps.background?.waitUntil(drained);
+  void drained.catch(() => undefined);
+}
+
+function stepEventInput(
+  ref: AttemptRef,
+  event: "workflow_step_started" | "workflow_step_completed" | "workflow_step_failed",
+  name: string,
+  attempt: number | null,
+  data: Record<string, unknown> = {},
+): AttemptEventInput {
+  return {
+    source: "workflow",
+    event,
+    attempt_id: ref.attemptId,
+    delivery_key: deliveryKeyOf(ref.payload),
+    workflow_instance: ref.attemptId,
+    data: { step: name, step_attempt: attempt, ...data },
+  };
+}
+
+function submitWorkflowEvents(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  events: readonly AttemptEventInput[],
+): void {
+  enqueueTrace(deps, ref.attemptId, (tsMs) =>
+    appendAttemptEvents(
+      deps.env.DB,
+      events.map((event) => ({ ...event, ts_ms: tsMs })),
+    ),
+  );
+}
+
+function successorEventInput(
+  ref: AttemptRef,
+  outcome: "none" | "enqueued" | "owed",
+  headSha: string | null,
+): AttemptEventInput {
+  return {
+    source: "workflow",
+    event: "workflow_successor_recorded",
+    attempt_id: ref.attemptId,
+    delivery_key: deliveryKeyOf(ref.payload),
+    workflow_instance: ref.attemptId,
+    data: { outcome, head_sha: headSha },
+  };
+}
+
+/**
+ * Wrap one domain `step.do` once: the original config object and callback
+ * arguments pass through unchanged, the same error object is rethrown, and the
+ * trace is recorded INSIDE the callback so every retry attempt is visible. The
+ * diagnostic `attempt-log` step is deliberately not traced.
+ */
+async function tracedStep<T>(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: WorkflowStep,
+  name: string,
+  configOrCallback: unknown,
+  maybeCallback?: unknown,
+): Promise<T> {
+  const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+    ctx: WorkflowStepContext,
+  ) => Promise<T>;
+  /** The most recent callback attempt; null when the platform never ran one. */
+  let latestAttempt: number | null = null;
+  /** Attempts with a terminal event (`completed` or `failed`), one per attempt. */
+  const terminal = new Set<number>();
+  /** Attempts the platform failed while the callback was still in flight. */
+  const platformFailed = new Set<number>();
+
+  const submitFailed = (attempt: number | null, err: unknown): void => {
+    submitWorkflowEvents(deps, ref, [
+      stepEventInput(ref, "workflow_step_failed", name, attempt, {
+        error_class: errorClassOf(err) ?? null,
+        detail: boundRecordedText(err instanceof Error ? err.message : String(err)),
+      }),
+    ]);
+  };
+
+  const traced = async (ctx: WorkflowStepContext): Promise<T> => {
+    const attempt = ctx.attempt;
+    latestAttempt = attempt;
+    submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_started", name, attempt)]);
+    try {
+      const result = await callback(ctx);
+      // The platform may already have failed this attempt (a timed-out
+      // callback that settles late): it owns the single terminal fact.
+      if (platformFailed.has(attempt)) return result;
+      // A terminal phase hands its failure over as DATA: the callback returned
+      // a recorded-thrown wrapper instead of throwing. The step did fail, and
+      // the wrapper is returned unchanged so no platform retry is invited.
+      const recorded = isPhaseStepResult(result) && result.status === "thrown" ? result.recorded : null;
+      if (recorded === null) {
+        submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_completed", name, attempt)]);
+      } else {
+        submitWorkflowEvents(deps, ref, [
+          stepEventInput(ref, "workflow_step_failed", name, attempt, {
+            error_class: recorded.error.name,
+            detail: boundRecordedText(recorded.error.message),
+          }),
+        ]);
+      }
+      terminal.add(attempt);
+      return result;
+    } catch (err) {
+      if (!platformFailed.has(attempt)) {
+        submitFailed(attempt, err);
+        terminal.add(attempt);
+      }
+      throw err;
+    }
+  };
+  const run = step.do.bind(step) as (
+    name: string,
+    configOrCallback: unknown,
+    maybeCallback?: unknown,
+  ) => Promise<unknown>;
+  try {
+    return (await (typeof configOrCallback === "function"
+      ? run(name, traced)
+      : run(name, configOrCallback, traced))) as T;
+  } catch (err) {
+    // The platform rejected the step itself (a timeout, an interruption, or a
+    // failure before the callback ran). The callback's own throw already owns
+    // its terminal event, so only a silent attempt is recorded here.
+    if (latestAttempt === null) {
+      submitFailed(null, err);
+    } else if (!terminal.has(latestAttempt) && !platformFailed.has(latestAttempt)) {
+      platformFailed.add(latestAttempt);
+      submitFailed(latestAttempt, err);
+    }
+    throw err;
+  }
+}
+
 /**
  * Compose the attempt's five phases as durable steps. Exported (not only a
  * method) so the whole route can be driven with a step double: the phases are
@@ -80,125 +655,311 @@ export async function runReviewAttemptWorkflow(
   step: WorkflowStep,
   enqueueSuccessor: SuccessorQueue,
 ): Promise<void> {
+  // A resumed invocation must not issue timestamps before facts already written
+  // for this attempt: acquire the shared clock (one owner) seeded from the
+  // persisted floor. One bounded, best-effort read at workflow start, outside
+  // every domain step. Overlapping invocations each hold their own owner, so a
+  // tail release decrements rather than erasing a live clock.
+  acquireAttemptEventClock(
+    ref.attemptId,
+    await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
+  );
   const cleanup: CleanupInput = {};
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
+  /**
+   * Diagnostics retained across phases. A checkpoint here would spend the
+   * attempt's remaining deadline before collect/publish/settlement, so the
+   * accumulated handoff is flushed once in the final `finally`.
+   */
+  let pendingHandoff: DiagnosticHandoff = emptyHandoff();
+  const retainDiagnostics = (handoff: DiagnosticHandoff): void => {
+    pendingHandoff = mergeHandoffs(pendingHandoff, handoff);
+  };
   try {
     if ((await ensureHostChannel(deps, ref)) === "paused") {
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
       return;
     }
-    const step1 = await step.do("prepare", async () => {
-      try {
-        await ensureRunnerConfig(ref.payload, deps);
-      } catch (err) {
-        const failure = phaseFailureRecord(
-          {
-            phase: "prepare",
-            stage: "pipeline",
-            headSha: null,
-            runnerReturned: false,
-            tier: ref.level,
-            budgetMs: 0,
-            changedLines: null,
-            sendAttemptPublicationId: null,
-          },
-          new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
-        );
-        if (failure !== null) return { kind: "failed" as const, failure };
-        throw err;
-      }
-      return prepareAttempt(deps, ref);
-    });
-    if (step1.kind === "settled") return;
-    if (step1.kind === "failed") throw new PhaseFailed(step1.failure);
-    prepared = step1.prepared;
+    const step1 = await tracedStep<PhaseStepResult<PrepareStep> | PrepareStep>(
+      deps,
+      ref,
+      step,
+      "prepare",
+      async (): Promise<PhaseStepResult<PrepareStep> | PrepareStep> => {
+        try {
+          try {
+            await ensureRunnerConfig(ref.payload, deps);
+          } catch (err) {
+            const failure = phaseFailureRecord(
+              {
+                phase: "prepare",
+                stage: "pipeline",
+                headSha: null,
+                runnerReturned: false,
+                tier: ref.level,
+                budgetMs: 0,
+                changedLines: null,
+                sendAttemptPublicationId: null,
+              },
+              new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
+            );
+            if (failure !== null) {
+              const outcome: PrepareStep = { kind: "failed", failure };
+              return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+            }
+            throw err;
+          }
+          const outcome = await prepareAttempt(deps, ref);
+          // The recorded step result is the durable handoff: a replay reuses it.
+          return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+        } catch (err) {
+          const batches = drainSandboxDiagnostics(ref.attemptId);
+          const recorded = recordThrownFailure(ref, "prepare", transientFactsOf(err), err, null);
+          if (recorded.failure === null) {
+            // Transient/unclassified: the step MUST fail so the platform retries
+            // it, and the ORIGINAL error (cause included) is what the retry sees.
+            // The drained diagnostics are persisted best-effort first.
+            await persistBatchesBounded(deps, batches, PREPARE_DIAGNOSTIC_BUDGET_MS);
+            throw err;
+          }
+          // A classified terminal prepare failure may hand off a replayable record.
+          const bounded = boundPhaseStepResult<PrepareStep, PhaseStepResult<PrepareStep>>(
+            batches,
+            (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
+            { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
+          );
+          if (bounded.fallback) {
+            warnFallbackDiagnostics(deps, ref, bounded.handoff);
+            await persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+          }
+          return bounded.result;
+        }
+      },
+    );
+    const step1IsResult = isPhaseStepResult<PrepareStep>(step1);
+    if (step1IsResult) retainDiagnostics(step1.diagnostics);
+    if (step1IsResult && step1.status === "thrown") {
+      throw new RecordedFailureError(step1.recorded);
+    }
+    const prepareOutcome: PrepareStep = step1IsResult ? step1.outcome : step1;
+    if (prepareOutcome.kind === "settled") return;
+    if (prepareOutcome.kind === "failed") throw new PhaseFailed(prepareOutcome.failure);
+    prepared = prepareOutcome.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
     const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
     inPhase = "review";
-    const reviewed = await step.do(
+    const reviewed = await tracedStep<PhaseStepResult<ReviewOutcome> | ReviewOutcome>(
+      deps,
+      ref,
+      step,
       "review",
       {
         retries: { limit: 0, delay: 0 },
         timeout: remainingMs + POST_RUNNER_READ_BUDGET_MS,
       },
-      async () => {
-        if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
-          await ensureRunnerConfig(ref.payload, deps);
+      async (): Promise<PhaseStepResult<ReviewOutcome> | ReviewOutcome> => {
+        try {
+          if ((await readDurablePaid(deps, ref.attemptId)).kind === "payable") {
+            await ensureRunnerConfig(ref.payload, deps);
+          }
+          const outcome = await reviewAttempt(deps, ref, handoff);
+          const bounded = boundPhaseStepResult(
+            drainSandboxDiagnostics(ref.attemptId),
+            (diagnostics) => ({ status: "ok" as const, outcome, diagnostics, recorded: null }),
+            outcome,
+          );
+          if (bounded.fallback) {
+            // The paid return path never waits: fire-and-forget, live-tail warned.
+            warnFallbackDiagnostics(deps, ref, bounded.handoff);
+            persistFallbackDiagnostics(deps, bounded.outOfBand);
+          }
+          return bounded.result;
+        } catch (err) {
+          // Review failures are not retried by policy: record them with the handoff.
+          const transient = transientFactsOf(err);
+          const recorded = recordThrownFailure(ref, "review", transient, err, handoff);
+          const bounded = boundPhaseStepResult<ReviewOutcome, PhaseStepResult<ReviewOutcome>>(
+            drainSandboxDiagnostics(ref.attemptId),
+            (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
+            { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
+          );
+          if (bounded.fallback) {
+            warnFallbackDiagnostics(deps, ref, bounded.handoff);
+            persistFallbackDiagnostics(deps, bounded.outOfBand);
+          }
+          return bounded.result;
         }
-        return reviewAttempt(deps, ref, handoff);
       },
     );
-    if ("failure" in reviewed) throw new PhaseFailed(reviewed.failure);
+    const reviewedIsResult = isPhaseStepResult<ReviewOutcome>(reviewed);
+    if (reviewedIsResult) retainDiagnostics(reviewed.diagnostics);
+    if (reviewedIsResult && reviewed.status === "thrown") {
+      throw new RecordedFailureError(reviewed.recorded);
+    }
+    const reviewOutcome: ReviewOutcome = reviewedIsResult ? reviewed.outcome : reviewed;
+    if ("failure" in reviewOutcome) throw new PhaseFailed(reviewOutcome.failure);
     inPhase = "collect";
-    const collected = await step.do("collect", () => collectAttempt(deps, ref, handoff));
+    const collected = await tracedStep<CollectStep>(deps, ref, step, "collect", () =>
+      collectAttempt(deps, ref, handoff),
+    );
     if (collected.kind === "settled") return;
     if (collected.kind === "failed") throw new PhaseFailed(collected.failure);
     inPhase = "publish";
-    const published = await step.do("publish", () =>
-      publishAttempt(deps, ref, collected.collected.publicationId),
+    const published = await tracedStep<ProcessOutcome | PhaseFailureStep>(
+      deps,
+      ref,
+      step,
+      "publish",
+      () => publishAttempt(deps, ref, collected.collected.publicationId),
     );
     if ("failure" in published) throw new PhaseFailed(published.failure);
   } catch (err) {
-    const transient = transientFactsOf(err);
+    // A recorded thrown failure is re-raised OUTSIDE its step as plain data:
+    // its classification and transient facts survive replay unchanged.
+    const recorded = err instanceof RecordedFailureError ? err.record : null;
+    const thrownError =
+      recorded !== null
+        ? rebuiltError(recorded.error)
+        : err instanceof PhaseTransientError
+          ? err.cause
+          : err;
+    const transient = recorded?.transient ?? transientFactsOf(err);
     const failure =
-      err instanceof PhaseFailed
-        ? err.failure
-        : phaseFailureRecord(
-            {
-              phase: inPhase,
-              stage: transient?.stage ?? "pipeline",
-              headSha: transient?.headSha ?? prepared?.headSha ?? null,
-              runnerReturned: transient?.runnerReturned ?? prepared !== null,
-              tier: ref.level,
-              budgetMs: prepared?.runnerEffectiveMs ?? 0,
-              ...(prepared === null ? {} : { limitedBy: prepared.runnerLimitedBy }),
-              changedLines: prepared?.observedChangedLines ?? null,
-              sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
-            },
-            err instanceof PhaseTransientError ? err.cause : err,
-          );
+      recorded !== null
+        ? recorded.failure
+        : err instanceof PhaseFailed
+          ? err.failure
+          : phaseFailureRecord(
+              {
+                phase: inPhase,
+                stage: transient?.stage ?? "pipeline",
+                headSha: transient?.headSha ?? prepared?.headSha ?? null,
+                runnerReturned: transient?.runnerReturned ?? prepared !== null,
+                tier: ref.level,
+                budgetMs: prepared?.runnerEffectiveMs ?? 0,
+                ...(prepared === null ? {} : { limitedBy: prepared.runnerLimitedBy }),
+                changedLines: prepared?.observedChangedLines ?? null,
+                sendAttemptPublicationId: transient?.sendAttemptPublicationId ?? null,
+              },
+              err instanceof PhaseTransientError ? err.cause : err,
+            );
     if (failure?.headSha !== undefined && failure.headSha !== null) cleanup.headSha = failure.headSha;
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
-    await step.do(
+    // A callback that threw before returning its recorded handoff (an
+    // unexpected fault) still leaves its batch in this isolate's buffer. Merge
+    // it with the retained handoff through the counter-preserving path: the
+    // prepare cuts survive, and only the NEW drops are added.
+    const fallback = drainSandboxDiagnostics(ref.attemptId);
+    if (fallback.length > 0) {
+      const bounded = boundDiagnostics({ kind: "failure" }, [
+        ...pendingHandoff.diagnostics,
+        ...fallback,
+      ]);
+      pendingHandoff = mergeHandoffs(
+        {
+          diagnostics: [],
+          dropped_batches: pendingHandoff.dropped_batches,
+          dropped_events: pendingHandoff.dropped_events,
+          dropped_bytes: pendingHandoff.dropped_bytes,
+        },
+        bounded,
+      );
+    }
+    await tracedStep<{ settled: true }>(
+      deps,
+      ref,
+      step,
       "settle-failure",
       { retries: { limit: 1, delay: 1 }, timeout: "5 minutes" },
       async () => {
         const deliveryKey = deliveryKeyOf(ref.payload);
         const handoff = await readAttemptHandoff(deps.env.DB, deliveryKey);
-        if (handoff !== null && handoff.settledMs !== null) return { settled: true };
+        if (handoff !== null && handoff.settledMs !== null) {
+          // The settlement already completed; an interruption before the step
+          // checkpoint may have lost its fact. The recovery write is fenced by
+          // the store: it lands only while no REAL settlement row exists.
+          enqueueTrace(deps, ref.attemptId, (tsMs) =>
+            appendSettlementFinished(deps.env.DB, {
+              source: "workflow",
+              event: "workflow_settlement_finished",
+              attempt_id: ref.attemptId,
+              delivery_key: deliveryKey,
+              workflow_instance: ref.attemptId,
+              data: {
+                kind: null,
+                detail: "settlement already marked on the handoff — recovery records the settled effects",
+              },
+              ts_ms: tsMs,
+            }),
+          );
+          return { settled: true };
+        }
         if (handoff !== null) await beginAttemptSettlement(deps.env.DB, deliveryKey, Date.now());
         const outcome = await settleAttemptFailure(
           deps,
           ref,
-          failure ??
-            ordinaryFailure(
-              err instanceof PhaseTransientError ? err.cause : err,
-              inPhase,
-              prepared,
-              transient,
-            ),
+          failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
           prepared,
         );
-        if (failure === null && outcome.kind !== "unknown") {
-          throw (err instanceof PhaseTransientError ? err.cause : err);
-        }
+        // A real return: the store's atomic guard decides whether the fact
+        // lands and embeds the handoff's effects in the same statement. No
+        // separate read runs in the ordered chain.
+        enqueueTrace(deps, ref.attemptId, (tsMs) =>
+          appendSettlementFinished(deps.env.DB, {
+            source: "workflow",
+            event: "workflow_settlement_finished",
+            attempt_id: ref.attemptId,
+            delivery_key: deliveryKey,
+            workflow_instance: ref.attemptId,
+            data: { kind: outcome.kind },
+            ts_ms: tsMs,
+          }),
+        );
+        if (failure === null && outcome.kind !== "unknown") throw thrownError;
         return { settled: true };
       },
     );
     if (moved !== null) {
-      await step.do("successor", { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" }, async () => {
-        await recordSuccessor(deps, ref, moved, enqueueSuccessor);
-        return { recorded: true };
-      });
+      await tracedStep<{ recorded: true }>(
+        deps,
+        ref,
+        step,
+        "successor",
+        { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+        async () => {
+          await recordSuccessor(deps, ref, moved, enqueueSuccessor);
+          return { recorded: true };
+        },
+      );
     }
   } finally {
-    await step.do("cleanup", { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" }, async () => {
-      await cleanupAttempt(deps, ref, cleanup);
-      return { cleaned: true };
-    });
+    try {
+      await tracedStep<{ cleaned: true }>(
+        deps,
+        ref,
+        step,
+        "cleanup",
+        { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+        async () => {
+          await cleanupAttempt(deps, ref, cleanup);
+          return { cleaned: true };
+        },
+      );
+    } finally {
+      try {
+        // The one diagnostic checkpoint: all domain work (including cleanup)
+        // has had its opportunity, and the write cannot change the outcome.
+        warnDroppedDiagnostics(deps, ref, pendingHandoff);
+        await persistAttemptDiagnostics(deps, step, ref.attemptId, pendingHandoff);
+      } finally {
+        // Every fact of the attempt has been submitted; the shared clock stops
+        // only after the trace tail actually drains.
+        releaseTraceClockWhenDrained(deps, ref.attemptId);
+      }
+    }
   }
 }
 
@@ -259,7 +1020,11 @@ function errorCauseText(err: unknown): string | undefined {
  */
 export class ReviewWorkflow extends WorkflowEntrypoint<ReviewWorkflowEnv, AttemptRef> {
   async run(event: Readonly<WorkflowEvent<AttemptRef>>, step: WorkflowStep): Promise<void> {
-    const deps = createProcessDeps(this.env);
+    // Trace writes are diagnostics: they ride the invocation's own lifetime and
+    // never delay a step.
+    const deps = createProcessDeps(this.env, undefined, undefined, {
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
     const queue = this.env.REVIEW_QUEUE;
     await runReviewAttemptWorkflow(deps, event.payload, step, (payload) =>
       queue.send(payload).then(() => undefined),
@@ -284,6 +1049,7 @@ async function recordSuccessor(
       { ...fields, event: "review_moved_head_no_successor" },
       "the attempt row carries another caller's identity and the checkout never observed a head — nothing to re-admit",
     );
+    submitWorkflowEvents(deps, ref, [successorEventInput(ref, "none", null)]);
     return;
   }
   const intent = successorIntentOf(ref.payload, moved.headSha);
@@ -300,11 +1066,13 @@ async function recordSuccessor(
       { ...fields, event: "review_moved_head_successor", head_sha: moved.headSha },
       "moved head settled as skipped — the observed head was re-admitted so a new attempt owns it",
     );
+    submitWorkflowEvents(deps, ref, [successorEventInput(ref, "enqueued", moved.headSha)]);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(
       { ...fields, event: "review_successor_enqueue_failed", head_sha: moved.headSha },
       `the moved head's successor is recorded and owed — the recovery pass will deliver it (${detail})`,
     );
+    submitWorkflowEvents(deps, ref, [successorEventInput(ref, "owed", moved.headSha)]);
   }
 }

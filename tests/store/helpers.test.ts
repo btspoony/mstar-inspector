@@ -15,6 +15,20 @@ const GUARDED_AUDIT_INSERT = `INSERT INTO audit_events (id, workspace_id, actor_
   SELECT ?, w.id, 'tester', 'probe', ? FROM workspaces w WHERE w.id = ? RETURNING workspace_id`;
 
 describe("test D1 double", () => {
+  test("concurrent batches serialize instead of nesting transactions", async () => {
+    const db = createMigratedTestD1();
+
+    await Promise.all([
+      db.batch([db.prepare(GUARDED_AUDIT_INSERT).bind("event-1", AT, "default")]),
+      db.batch([db.prepare(GUARDED_AUDIT_INSERT).bind("event-2", AT, "default")]),
+    ]);
+
+    expect(db.raw.query("SELECT id FROM audit_events ORDER BY id").all()).toEqual([
+      { id: "event-1" },
+      { id: "event-2" },
+    ]);
+  });
+
   test("a row-returning write reports the rows it changed", async () => {
     const db = createMigratedTestD1();
     const insert = (id: string, workspaceId: string) =>

@@ -4,8 +4,9 @@ import type { ReviewJobPayload } from "../contracts/review-job";
 import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
-import { payloadIdentityFields } from "./review-attempt-execution";
-import type { ConsumerLogFields } from "./review-attempt-execution";
+import { createDiagnosticQueue, enqueueDiagnostic, payloadIdentityFields } from "./review-attempt-execution";
+import { readAttemptEventClock } from "./sandbox-observer";
+import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 
 import {
@@ -15,6 +16,7 @@ import {
   clearRefusalPendingStatement,
   clearRecheckDutyStatement,
   deadLetterSettlement,
+  deliveryKeyOf,
   landFailureEffect,
   recordLandedEffectStatement,
   revokeUnsettledLaunchStatement,
@@ -52,6 +54,8 @@ import {
   type SettlementEffect,
 } from "../store/review-route-store";
 import type { D1StatementLike } from "../store/types";
+import { appendAttemptEvents } from "../store/attempt-log-store";
+import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
 
 /** A handoff is retried only after this quiet period (a live delivery is still trying). */
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -180,7 +184,62 @@ export type ReviewRouteEnv = {
    * port serves both without casting at either call site.
    */
   log?: { info?(fields: ReviewRouteLogFields, msg: string): void };
+  /**
+   * The scheduled invocation's lifetime hook: a diagnostic write that outlives
+   * this pass still finishes. Never awaited on the lane.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  /** This pass's diagnostic queue; allocated per invocation, never per isolate. */
+  eventQueue?: DiagnosticQueue;
 };
+
+/**
+ * One cataloged reconciliation fact. The write runs inside the invocation's
+ * tail, so fact order is write order; `appendAttemptEvents` never throws, so a
+ * fault can never change what the pass settles.
+ */
+function emitRouteEvent(
+  env: ReviewRouteEnv,
+  event:
+    | "reconcile_settlement_replayed"
+    | "reconcile_lost_reply_settled"
+    | "reconcile_lost_reply_deferred"
+    | "reconcile_lost_reply_failed"
+    | "reconcile_claim_restored"
+    | "side_store_fault",
+  attemptId: string | null,
+  deliveryKey: string | null,
+  data: Record<string, unknown>,
+  errorCode: FailureCode | null = null,
+): void {
+  // The fact's time is fixed at submission, not when the writer reaches it.
+  const submittedAt = Date.now();
+  const settled = enqueueDiagnostic((env.eventQueue ??= createDiagnosticQueue()), async () => {
+    try {
+      // A known attempt shares the Workflow's logical clock: its persisted
+      // floor outranks a frozen or lagging wall clock. A null identity keeps
+      // submission time (there is no attempt clock to join).
+      const floor =
+        attemptId === null ? null : await readAttemptEventClock(env.DB, attemptId, deliveryKey);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
+      await appendAttemptEvents(env.DB, [
+        {
+          source: "reconcile",
+          event,
+          attempt_id: attemptId,
+          delivery_key: deliveryKey,
+          workflow_instance: attemptId,
+          ts_ms: tsMs,
+          error_code: errorCode,
+          data,
+        },
+      ]);
+    } catch {
+      // The diagnostic never changes the pass.
+    }
+  });
+  env.waitUntil?.(settled);
+}
 
 /**
  * The head the row is attributed to: the reviewed head first, the delivery's own
@@ -251,7 +310,7 @@ async function landSettlementEffects(
    * settlement mark (C-002). Other lanes keep their own launch shapes.
    */
   replayEligible = false,
-): Promise<void> {
+): Promise<boolean> {
   await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
   if (!landed.has("failure-row")) {
@@ -269,7 +328,7 @@ async function landSettlementEffects(
     // the record nor the mark was written. Stop HERE — adding `failure-row` to a
     // plan nothing landed would let a later mark or dead letter certify a
     // record that does not exist (F-005).
-    if (!recorded.landed) return;
+    if (!recorded.landed) return false;
     owned = recorded.owned;
     landed.add("failure-row");
   }
@@ -309,10 +368,10 @@ async function landSettlementEffects(
     // A refused (or already-recorded-elsewhere) effect proves nothing HERE: the
     // settlement may not continue to the mark or the dead letter with
     // `claim-stamp` unmarked while the abandonment row exists.
-    if ((recorded?.meta.changes ?? 0) !== 1) return;
+    if ((recorded?.meta.changes ?? 0) !== 1) return false;
     landed.add("claim-stamp");
   }
-  await settleAttemptIfDischarged(
+  const settled = await settleAttemptIfDischarged(
     env.DB,
     { attemptId: handoff.attemptId, landed: [...landed], replayEligible },
     nowMs,
@@ -324,6 +383,56 @@ async function landSettlementEffects(
   // selected. The replayer's launch shape is this lane's guard only — the
   // lost-reply lane reaches the same write over the `launched` launch it released.
   await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
+  return settled;
+}
+
+/**
+ * Bound a diagnostic read to the writer's wait: a slow store answers "not
+ * settled" and never holds the pass's tail past its budget. The timer is
+ * cleared on success and on rejection.
+ */
+async function withinDiagnosticBudget<T>(read: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { promise, resolve } = Promise.withResolvers<null>();
+    timer = setTimeout(() => resolve(null), EVENT_WRITE_WAIT_MS);
+    return await Promise.race([read, promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The proof that an attempt actually settled, for the lost-reply FACT only.
+ * It runs after the lane, on the invocation's event tail, bounded by the
+ * writer's own wait: a slow or failing read answers "not settled" and never
+ * delays or changes a settlement.
+ */
+function queueLostReplyProof(env: ReviewRouteEnv, handoff: AttemptHandoff): void {
+  const submittedAt = Date.now();
+  const settled = enqueueDiagnostic((env.eventQueue ??= createDiagnosticQueue()), async () => {
+    try {
+      const marked = await withinDiagnosticBudget(readAttemptHandoffByAttempt(env.DB, handoff.attemptId));
+      if (marked === null || marked.settledMs == null) return;
+      const floor = await readAttemptEventClock(env.DB, handoff.attemptId, handoff.deliveryKey);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
+      await appendAttemptEvents(env.DB, [
+        {
+          source: "reconcile",
+          event: "reconcile_lost_reply_settled",
+          attempt_id: handoff.attemptId,
+          delivery_key: handoff.deliveryKey,
+          workflow_instance: handoff.attemptId,
+          ts_ms: tsMs,
+          error_code: "review.paid.reply_lost",
+          data: { code: "review.paid.reply_lost" },
+        },
+      ]);
+    } catch {
+      // A proof read that faults is not evidence of settlement.
+    }
+  });
+  env.waitUntil?.(settled);
 }
 
 /**
@@ -511,6 +620,14 @@ async function settleLostReplies(
     // waits for the next pass (the settlement start gave the incomplete lane
     // ownership of it), and nothing is settled from the selector's older snapshot.
     if (failure === null) {
+      emitRouteEvent(
+        env,
+        "reconcile_lost_reply_deferred",
+        handoff.attemptId,
+        handoff.deliveryKey,
+        { code: "review.paid.reply_lost" },
+        "review.paid.reply_lost",
+      );
       log?.info?.(
         { ...payloadIdentityFields(handoff.payload), attempt_id: handoff.attemptId, error_code: "review.paid.reply_lost" },
         `lost reply released past its attempt's hard-stop bound — its record could not be composed, so the settlement lane owes it`,
@@ -521,7 +638,10 @@ async function settleLostReplies(
     const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
     landed.add("failure-row");
     try {
-      await landSettlementEffects(env, handoff, landed, detail, nowMs, { code: "review.paid.reply_lost" }, owned);
+      const settled = await landSettlementEffects(env, handoff, landed, detail, nowMs, { code: "review.paid.reply_lost" }, owned);
+      // A refused failure row or claim stamp returns early; only the settled
+      // result earns the fact, and its proof is read off the lane.
+      if (settled) queueLostReplyProof(env, handoff);
       log?.info?.(
         { ...payloadIdentityFields(handoff.payload), attempt_id: handoff.attemptId, error_code: "review.paid.reply_lost" },
         owned
@@ -529,11 +649,20 @@ async function settleLostReplies(
           : `lost reply released past its attempt's hard-stop bound — its durable record already existed, so this pass wrote no second one, claimed nothing, and left the row to the stop proof`,
       );
     } catch (err) {
+      const errorCause = err instanceof Error ? err.message : String(err);
+      emitRouteEvent(
+        env,
+        "reconcile_lost_reply_failed",
+        handoff.attemptId,
+        handoff.deliveryKey,
+        { code: "review.paid.reply_lost", detail: errorCause },
+        "review.paid.reply_lost",
+      );
       log?.info?.(
         {
           ...payloadIdentityFields(handoff.payload),
           attempt_id: handoff.attemptId,
-          error_cause: err instanceof Error ? err.message : String(err),
+          error_cause: errorCause,
         },
         "lost-reply settlement faulted after the attempt became terminal — the incomplete-settlement lane owes the rest",
       );
@@ -573,6 +702,7 @@ async function settlementRefusal(
  * stops the pass, and the row stays owed for the next one.
  */
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {
+  env.eventQueue = createDiagnosticQueue();
   const queue = env.REVIEW_QUEUE;
   for (const successor of await listOwedSuccessors(env.DB, ROUTE_RECOVERY_LIMIT)) {
     try {
@@ -632,6 +762,10 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         null,
         true,
       );
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "incomplete",
+        landed: [...landed],
+      });
     } catch {
     }
   }
@@ -675,6 +809,10 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         null,
         true,
       );
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "unpublished",
+        landed: [...landed],
+      });
     } catch {
     }
   }
@@ -712,11 +850,17 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         message: authorFacingMessage(observed.code, observed),
       });
     } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      emitRouteEvent(env, "side_store_fault", handoff.attemptId, handoff.deliveryKey, {
+        store: "attempt_observation",
+        op: "write",
+        detail,
+      });
       env.log?.info?.(
         {
           event: "review_late_observation_sync_failed",
           attempt_id: handoff.attemptId,
-          error_cause: err instanceof Error ? err.message : String(err),
+          error_cause: detail,
         },
         "the late-observation sync faulted — the row stays selected for the next pass",
       );
@@ -732,6 +876,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   })) {
     try {
       if (!(await restoreCommentClaimForRecovery(env.DB, claim, nowMs))) continue;
+      emitRouteEvent(env, "reconcile_claim_restored", null, deliveryKeyOf(claim.payload), { queued_ms: nowMs });
       await queue.send(claim.payload);
     } catch {
     }

@@ -3,6 +3,7 @@ import type { CustomProviderDeclaration, ReviewLevel } from "../../packages/shar
 import { APPLIED_MODEL_MAX_CHARS, APPLIED_MODEL_PATH, APPLIED_MODEL_PATTERN } from "../../packages/shared/src/runtime";
 import { validateTokenUsageDoc, type TokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
 import type { FailureCode } from "../contracts/failure-codes";
+import type { AttemptEventInput } from "../contracts/log-event";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   type CustomProviderConsumerConfig,
@@ -59,6 +60,11 @@ import {
 } from "./gitops";
 import { tokenUsageStatements, type ReviewTokenUsageWrite } from "../store/token-usage-store";
 import type { DestroyOutcome, ExecObserve, MarkedRun, RetentionProof, ReviewSandbox } from "./sandbox";
+import {
+  enqueueSandboxDiagnostics,
+  observeSandbox,
+  type SandboxObserve,
+} from "./sandbox-observer";
 import { execCause, execSensitiveValues } from "./sandbox-errors";
 import type { ShellCommand } from "./shell-command";
 
@@ -109,6 +115,7 @@ export async function reviewAttemptSandbox(
     getSandbox: (binding: unknown, id: string) => Promise<ReviewSandbox>;
   },
   attemptId: string,
+  observe?: SandboxObserve,
 ): Promise<ReviewSandbox> {
   const activation = await readAttemptActivation(deps.env.DB, attemptId);
   if (activation === null || !activation.activated) {
@@ -130,7 +137,8 @@ export async function reviewAttemptSandbox(
     );
   }
   try {
-    return await deps.getSandbox(deps.env.SANDBOX, activation.sandboxId);
+    const handle = await deps.getSandbox(deps.env.SANDBOX, activation.sandboxId);
+    return observe === undefined ? handle : observeSandbox(handle, observe);
   } catch (err) {
     const detail = redactSecrets(err instanceof Error ? err.message : String(err));
     throw new AttemptUnknownError(
@@ -997,6 +1005,33 @@ export type AttemptLog = {
 };
 
 /**
+ * Buffer one diagnostic fact for the attempt. Purely synchronous: the paid
+ * step never waits for persistence, and every string must already be redacted
+ * because the drained batch crosses the Workflow step boundary without the
+ * exact secret values.
+ */
+const DOCUMENT_READ_DETAIL_MAX_CHARS = 500;
+
+/** One bounded, redacted detail: exact secrets first, then the shape pass. */
+function documentReadDetail(text: string, secretValues: readonly string[]): string {
+  return redactExactSecrets(redactSecrets(text), secretValues).slice(0, DOCUMENT_READ_DETAIL_MAX_CHARS);
+}
+
+function bufferAttemptEvent(
+  attemptId: string | undefined,
+  event: Omit<AttemptEventInput, "attempt_id" | "workflow_instance" | "ts_ms" | "secrets">,
+): void {
+  if (attemptId === undefined) return;
+  try {
+    enqueueSandboxDiagnostics(attemptId, [
+      { ...event, attempt_id: attemptId, workflow_instance: attemptId },
+    ]);
+  } catch {
+    // A diagnostic must never change the paid result.
+  }
+}
+
+/**
  * The facts one attempt carries across its steps: the coarse stage the caller's
  * failure path attributes a row to, the session's ACTUAL secret values (SEC-01
  * exact-value defense) and the runner's start instant (visibility only). They
@@ -1268,17 +1303,44 @@ async function readAppliedProvider(
   secretValues: string[],
   log: AttemptLog,
   fields: AttemptLogFields,
+  attemptId?: string,
 ): Promise<string | null> {
-  const read = await boundedRead(
-    sandbox,
-    marker,
-    readReportCommand(APPLIED_MODEL_PATH),
-    POST_RUNNER_READ_TIMEOUT_MS,
-    true,
-  );
+  let read: ReportBoundedRead;
+  try {
+    read = await boundedRead(
+      sandbox,
+      marker,
+      readReportCommand(APPLIED_MODEL_PATH),
+      POST_RUNNER_READ_TIMEOUT_MS,
+      true,
+    );
+  } catch (err) {
+    const detail = documentReadDetail(err instanceof Error ? err.message : String(err), secretValues);
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: { document: "applied_model", status: "read_failed", applied_provider: null, detail },
+    });
+    throw err;
+  }
   if (read.failure !== null) {
     if (read.failure !== "absent") {
-      log.warn({ ...fields, applied_model: read.failure }, `applied-model document ${read.failure}`);
+      const message = `applied-model document ${read.failure}`;
+      log.warn({ ...fields, applied_model: read.failure }, message);
+      bufferAttemptEvent(attemptId, {
+        source: "runner",
+        event: "runner_document_read",
+        phase: "review",
+        stage: "runner",
+        data: {
+          document: "applied_model",
+          status: read.failure,
+          applied_provider: null,
+          detail: documentReadDetail(message, secretValues),
+        },
+      });
     }
     return null;
   }
@@ -1288,6 +1350,18 @@ async function readAppliedProvider(
     parsed = JSON.parse(read.text);
   } catch {
     log.warn({ ...fields, applied_model: "invalid-json" }, "applied-model document is not JSON — left unrecorded");
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+      document: "applied_model",
+      status: "invalid_json",
+      applied_provider: null,
+      detail: "applied-model document is not JSON",
+    },
+    });
     return null;
   }
   const value = (parsed as { appliedModel?: unknown } | null)?.appliedModel;
@@ -1296,6 +1370,18 @@ async function readAppliedProvider(
       { ...fields, applied_model: "invalid-document" },
       "applied-model document carries no provider — left unrecorded",
     );
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "applied_model",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: "the document does not name a usable provider/model pair",
+      },
+    });
     return null;
   }
   const trimmed = value.trim();
@@ -1304,6 +1390,18 @@ async function readAppliedProvider(
       { ...fields, applied_model: "invalid-document" },
       "applied-model document exceeds the provider bound — left unrecorded",
     );
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "applied_model",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: "the document does not name a usable provider/model pair",
+      },
+    });
     return null;
   }
   const redacted = redactExactSecrets(redactSecrets(trimmed), secretValues).trim();
@@ -1312,10 +1410,43 @@ async function readAppliedProvider(
       { ...fields, applied_model: "invalid-document" },
       "applied-model document does not name a provider/model pair — left unrecorded",
     );
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "applied_model",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: "the document does not name a usable provider/model pair",
+      },
+    });
     return null;
   }
+  bufferAttemptEvent(attemptId, {
+    source: "runner",
+    event: "runner_document_read",
+    phase: "review",
+    stage: "runner",
+    data: { document: "applied_model", status: "read", applied_provider: redacted, detail: null },
+  });
   return redacted;
 }
+
+type TokenUsageRead = {
+  doc: TokenUsageDoc | null;
+  status:
+    | "applied"
+    | "read_failed"
+    | "overflow"
+    | "unreadable"
+    | "invalid_json"
+    | "invalid_document"
+    | "foreign_nonce"
+    | null;
+  detail: string | null;
+};
 
 async function readTokenUsage(
   sandbox: ReviewSandbox,
@@ -1323,7 +1454,7 @@ async function readTokenUsage(
   expectedNonce: string,
   log: AttemptLog,
   fields: AttemptLogFields,
-): Promise<TokenUsageDoc | null> {
+): Promise<TokenUsageRead> {
   let read: ReportBoundedRead;
   try {
     read = await boundedRead(
@@ -1334,25 +1465,27 @@ async function readTokenUsage(
       true,
     );
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
     log.warn(
-      { ...fields, token_usage: "read-failed", error: err instanceof Error ? err.message : String(err) },
+      { ...fields, token_usage: "read-failed", error: detail },
       "token-usage document read faulted — left unrecorded",
     );
-    return null;
+    return { doc: null, status: "read_failed", detail };
   }
   if (read.failure !== null) {
     if (read.failure !== "absent") {
       log.warn({ ...fields, token_usage: read.failure }, `token-usage document ${read.failure}`);
+      return { doc: null, status: read.failure, detail: `token-usage document ${read.failure}` };
     }
-    return null;
+    return { doc: null, status: null, detail: null };
   }
-  if (read.text === null || read.text.trim() === "") return null;
+  if (read.text === null || read.text.trim() === "") return { doc: null, status: null, detail: null };
   let parsed: unknown;
   try {
     parsed = JSON.parse(read.text);
   } catch {
     log.warn({ ...fields, token_usage: "invalid-json" }, "token-usage document is not JSON — left unrecorded");
-    return null;
+    return { doc: null, status: "invalid_json", detail: null };
   }
   const gate = validateTokenUsageDoc(parsed);
   if (!gate.ok) {
@@ -1360,16 +1493,16 @@ async function readTokenUsage(
       { ...fields, token_usage: "invalid-document", token_usage_error: gate.error },
       `token-usage document failed its gate — left unrecorded: ${gate.error}`,
     );
-    return null;
+    return { doc: null, status: "invalid_document", detail: gate.error };
   }
   if (gate.doc.nonce !== expectedNonce) {
     log.warn(
       { ...fields, token_usage: "foreign-nonce" },
       "token-usage document carries a foreign nonce — a stale document, left unrecorded",
     );
-    return null;
+    return { doc: null, status: "foreign_nonce", detail: null };
   }
-  return gate.doc;
+  return { doc: gate.doc, status: "applied", detail: null };
 }
 
 async function readReportDoc(
@@ -1379,17 +1512,53 @@ async function readReportDoc(
   expectedHeadSha: string,
   log: AttemptLog,
   fields: AttemptLogFields,
+  attemptId?: string,
 ): Promise<ReportDoc | null> {
-  const read = await boundedRead(sandbox, marker, readReportCommand(), POST_RUNNER_READ_TIMEOUT_MS, true);
+  let read: ReportBoundedRead;
+  try {
+    read = await boundedRead(sandbox, marker, readReportCommand(), POST_RUNNER_READ_TIMEOUT_MS, true);
+  } catch (err) {
+    const detail = documentReadDetail(err instanceof Error ? err.message : String(err), secretValues);
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: { document: "report", status: "read_failed", applied_provider: null, detail },
+    });
+    throw err;
+  }
   if (read.failure !== null) {
-    log.warn(
-      { ...fields, report_doc: read.failure },
-      `report document ${read.failure} — sections render none`,
-    );
+    const message = `report document ${read.failure} — sections render none`;
+    log.warn({ ...fields, report_doc: read.failure }, message);
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "report",
+        status: read.failure,
+        applied_provider: null,
+        detail: documentReadDetail(message, secretValues),
+      },
+    });
     return null;
   }
   if (read.text === null || read.text.trim() === "") {
     log.warn({ ...fields, report_doc: "empty" }, "report document empty — sections render none");
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "report",
+        status: "empty",
+        applied_provider: null,
+        detail: "report document empty",
+      },
+    });
     return null;
   }
   let parsed: unknown;
@@ -1397,6 +1566,18 @@ async function readReportDoc(
     parsed = JSON.parse(read.text);
   } catch {
     log.warn({ ...fields, report_doc: "invalid-json" }, "report document is not JSON — sections render none");
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "report",
+        status: "invalid_json",
+        applied_provider: null,
+        detail: "report document is not JSON",
+      },
+    });
     return null;
   }
   const redact = (text: string) => redactExactSecrets(redactSecrets(text), secretValues);
@@ -1407,6 +1588,18 @@ async function readReportDoc(
       { ...fields, report_doc: "invalid-document", report_doc_error: error },
       `report document failed its gate — sections render none: ${error}`,
     );
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "report",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: documentReadDetail(`report document failed its gate: ${error}`, secretValues),
+      },
+    });
     return null;
   }
   if (gate.doc.headSha !== expectedHeadSha) {
@@ -1418,8 +1611,30 @@ async function readReportDoc(
       },
       `report document is bound to head ${gate.doc.headSha}, not the reviewed head ${expectedHeadSha} — sections render none`,
     );
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "report",
+        status: "stale_head",
+        applied_provider: null,
+        detail: documentReadDetail(
+          `report document is bound to head ${gate.doc.headSha}, not the reviewed head ${expectedHeadSha}`,
+          secretValues,
+        ),
+      },
+    });
     return null;
   }
+  bufferAttemptEvent(attemptId, {
+    source: "runner",
+    event: "runner_document_read",
+    phase: "review",
+    stage: "runner",
+    data: { document: "report", status: "read", applied_provider: null, detail: null },
+  });
   return {
     schema: "mstar.report/v1",
     headSha: gate.doc.headSha,
@@ -1571,6 +1786,7 @@ function buildRunnerCredentials(
   log?: AttemptLog,
   fields?: AttemptLogFields,
   customProviders?: readonly CustomProviderConsumerConfig[],
+  attemptId?: string,
 ): { payload: string | undefined; keyValues: string[] } {
   const emit = log !== undefined && fields !== undefined;
   // Own-key-only dictionary: a declarable custom id may be `constructor`, and a
@@ -1592,6 +1808,12 @@ function buildRunnerCredentials(
         `provider key pool from App config: ${provider} (${keys.length} key(s))`,
       );
     }
+    bufferAttemptEvent(attemptId, {
+      source: "workflow",
+      event: "workflow_credential_pool",
+      phase: "prepare",
+      data: { provider, key_source: source, state: "accepted", key_count: keys.length },
+    });
     return keys.length;
   };
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
@@ -1604,6 +1826,12 @@ function buildRunnerCredentials(
           "stored provider key id is not on the PROVIDERS allowlist — row skipped",
         );
       }
+      bufferAttemptEvent(attemptId, {
+        source: "workflow",
+        event: "workflow_credential_pool",
+        phase: "prepare",
+        data: { provider, key_source: null, state: "dropped", key_count: null },
+      });
       continue;
     }
     appKeys += addPool(runtimeProviderId(provider), keys, "app");
@@ -1616,15 +1844,35 @@ function buildRunnerCredentials(
         { ...fields, provider: decl.provider_id, key_source: "custom" },
         "custom provider key pool is empty — no keys transported",
       );
+      bufferAttemptEvent(attemptId, {
+        source: "workflow",
+        event: "workflow_credential_pool",
+        phase: "prepare",
+        data: { provider: decl.provider_id, key_source: "custom", state: "empty", key_count: 0 },
+      });
     }
   }
   if (emit) {
     const customCount = customProviders?.length ?? 0;
+    const chainConfigured = effectiveModelChain(appCfg).chain !== undefined;
     log.info(
       { ...fields, config_source: "app" },
       `per-App credential payload: ${appKeys} provider key(s) from App config, ${customCount} custom` +
-        `${effectiveModelChain(appCfg).chain !== undefined ? ", model chain from App config" : ""}`,
+        `${chainConfigured ? ", model chain from App config" : ""}`,
     );
+    // The catalog says BOOLEAN: whether a chain is configured. The selector
+    // itself is user-controlled text and never belongs in this diagnostic.
+    bufferAttemptEvent(attemptId, {
+      source: "workflow",
+      event: "workflow_credentials_assembled",
+      phase: "prepare",
+      data: {
+        config_source: "app",
+        app_key_count: appKeys,
+        custom_count: customCount,
+        model_chain: chainConfigured,
+      },
+    });
   }
   return {
     payload: Object.keys(pools).length === 0 ? undefined : encodeCredentialPayload(pools),
@@ -2035,7 +2283,7 @@ export async function prepareReviewAttempt(input: {
   }
   if (sandbox === null) {
     progress.failureStage = "sandbox";
-    sandbox = await reviewAttemptSandbox(deps, attemptId);
+    sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
     input.onSandbox(sandbox);
   }
   const marker = attemptMarker(attemptId);
@@ -2267,7 +2515,7 @@ export async function runReviewAttempt(input: {
 
   progress.failureStage = "runner";
   const runnerEnv = buildRunnerEnv(appCfg, customProviderIds);
-  const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders);
+  const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders, attemptId);
   progress.secretValues = sessionSecretValues(runnerEnv, credentials.keyValues, token);
   const gateSecretsEnc = await sealGateSecrets(
     deps.env.DASHBOARD_ENCRYPTION_KEY,
@@ -2437,15 +2685,47 @@ export async function runReviewAttempt(input: {
 
   const report: ReportDoc | null =
     prContext !== undefined
-      ? await readReportDoc(sandbox, marker, progress.secretValues, headSha, deps.log, fields)
+      ? await readReportDoc(sandbox, marker, progress.secretValues, headSha, deps.log, fields, attemptId)
       : null;
 
   const [appliedProvider, tokenUsage] = await Promise.all([
-    readAppliedProvider(sandbox, marker, progress.secretValues, deps.log, fields),
+    readAppliedProvider(sandbox, marker, progress.secretValues, deps.log, fields, attemptId),
     targetId !== undefined && usageWorkspaceId !== undefined
       ? readTokenUsage(sandbox, marker, tokenUsageNonce, deps.log, fields)
-      : Promise.resolve(null),
+      : Promise.resolve<TokenUsageRead>({ doc: null, status: null, detail: null }),
   ]);
+  // The side document is read by a later command, after `runner_result` was
+  // already emitted: this is where the applied model and the buckets land. The
+  // event is buffered, never awaited here — diagnostics may not spend the
+  // attempt — and every string is redacted now because the drained batch
+  // crosses the Workflow step boundary without the exact secret values.
+  try {
+    const redact = (text: string | null): string | null =>
+      text === null ? null : redactExactSecrets(redactSecrets(text), progress.secretValues);
+    enqueueSandboxDiagnostics(attemptId, [
+      {
+        source: "runner",
+        event: "runner_token_usage",
+        attempt_id: attemptId,
+        workflow_instance: attemptId,
+        stage: progress.failureStage,
+        data: {
+          applied_provider: redact(appliedProvider),
+          buckets: (tokenUsage.doc?.buckets ?? []).map((bucket) => ({
+            provider: redact(bucket.provider),
+            model: redact(bucket.model),
+            total: bucket.total,
+            requests: bucket.requests,
+            cost_usd: bucket.costUsd,
+          })),
+          status: tokenUsage.status,
+          detail: redact(tokenUsage.detail),
+        },
+      },
+    ]);
+  } catch {
+    // A diagnostic must never change the paid result.
+  }
 
   const secretValues = progress.secretValues;
   const stdoutRedaction = redactDocument(run.stdout, secretValues, "run");
@@ -2464,14 +2744,14 @@ export async function runReviewAttempt(input: {
     const usageWrite: ReviewTokenUsageWrite | null =
       targetId !== undefined &&
       usageWorkspaceId !== undefined &&
-      tokenUsage !== null &&
-      tokenUsage.buckets.length > 0
+      tokenUsage.doc !== null &&
+      tokenUsage.doc.buckets.length > 0
         ? {
             attemptId,
             targetId,
             workspaceId: usageWorkspaceId,
             occurredAt: new Date(completedAtMs).toISOString(),
-            buckets: tokenUsage.buckets,
+            buckets: tokenUsage.doc.buckets,
           }
         : null;
     recorded = await completeReviewLaunch(deps.env.DB, attemptId, execution, completedAtMs, gateSecretsEnc, usageWrite);
@@ -2484,6 +2764,12 @@ export async function runReviewAttempt(input: {
       { ...fields, error: detail },
       "launch completion write failed — the result is not confirmed durable",
     );
+    bufferAttemptEvent(attemptId, {
+      source: "workflow",
+      event: "side_store_fault",
+      phase: "review",
+      data: { store: "launch", op: "write", detail },
+    });
   }
   if (!recorded) {
     throw new AttemptUnknownError(
@@ -2491,5 +2777,7 @@ export async function runReviewAttempt(input: {
       "review.paid.reply_lost",
     );
   }
+  // No diagnostic wait here: the buffered events are drained by the Workflow's
+  // own post-review step, outside this step's timeout.
   return execution;
 }

@@ -21,7 +21,14 @@ import {
   webhookRepositoryFullName,
   type WebhookOutcome,
 } from "./webhooks";
-import { defaultLog, deliveryRefusalReason, handleReviewJob, type DeliveryRefusal } from "./handlers";
+import {
+  defaultLog,
+  deliveryRefusalReason,
+  emitWebhookEvent,
+  handleReviewJob,
+  type DeliveryRefusal,
+} from "./handlers";
+import { pruneAttemptEvents } from "../store/attempt-log-store";
 import { selectReviewBot } from "./select-review-bot";
 import { findCheckAttemptByRunId } from "../store/review-checks";
 import { deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
@@ -481,6 +488,18 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     );
     return c.text("db binding missing", 500);
   }
+  // A test request's Hono context carries no ExecutionContext; the queued
+  // diagnostic writes still run, they just have no invocation to outlive. The
+  // context is taken HERE because the route-gate refusal returns before the
+  // admission path.
+  let executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined;
+  try {
+    executionCtx = c.executionCtx;
+  } catch {
+    executionCtx = undefined;
+  }
+  const waitUntil =
+    executionCtx === undefined ? undefined : (promise: Promise<unknown>) => executionCtx!.waitUntil(promise);
   const appsStore = createReviewBotsStore(db);
 
   const workspaceId = c.req.param("workspaceId");
@@ -663,7 +682,19 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       });
       if (routeGate.degraded) console.warn(line);
       else console.log(line);
-        const outcome = deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, false, true);
+      const outcome = deliveryOutcomeFromWebhook(settled, paused ? 0 : 1, reviewGlobal, false, true);
+      emitWebhookEvent(
+        { env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db }, waitUntil },
+        "webhook_delivery_refused",
+        // The refusal precedes bot/target resolution: those key slots are null.
+        deliveryKeyOf({ ...settled.payload, botRef: undefined, targetId: undefined } as unknown as ReviewJobPayload),
+        {
+          outcome: "skipped",
+          reason: routeGate.reason ?? "review.route.workflow off",
+          gate_degraded: routeGate.degraded,
+          delivery_outcome: outcome,
+        },
+      );
       try {
         await appsStore.recordDelivery({
           appId: row.id,
@@ -969,6 +1000,8 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     {
     env: { IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV, REVIEW_QUEUE: c.env.REVIEW_QUEUE, DB: db },
     log: defaultLog,
+    githubDeliveryId: githubDeliveryId ?? undefined,
+    waitUntil,
     beforeEnqueue: async (payload) => {
       const attachDeliveryId = payload.attachDeliveryId ?? crypto.randomUUID();
       const attach = attachCheckOnAcceptance({ db, env: c.env, row, payload, deliveryId: attachDeliveryId });
@@ -1002,7 +1035,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
                 ),
             });
       try {
-        c.executionCtx.waitUntil(work);
+        waitUntil?.(work);
       } catch {
         void work;
       }
@@ -1047,9 +1080,12 @@ const saasApp = new Hono<{ Bindings: Env }>()
  */
 export const CHECK_RECOVERY_CRON = "* * * * *";
 
-async function runCheckReconcileStage(env: ScheduledEnv): Promise<void> {
+async function runCheckReconcileStage(
+  env: ScheduledEnv,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
   try {
-    await reconcileReviewChecks(env);
+    await reconcileReviewChecks(env, waitUntil === undefined ? {} : { waitUntil });
   } catch (error) {
     defaultSweepLog.warn(
       {
@@ -1142,16 +1178,17 @@ export async function runReviewQueueBatch(
     );
   }
   const consumer = await loadConsumer();
+  const background = { waitUntil: (promise: Promise<unknown>) => ctx.waitUntil(promise) };
   if (run.state === "paused-maintenance") {
-    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env), undefined);
+    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env, undefined, {}, background), undefined);
     return;
   }
   if (maintenanceClosed(await getMaintenanceMode(env.DB))) {
-    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env), run.state);
+    await consumer.deferMaintenanceBatch(batch, consumer.createProcessDeps(env, undefined, {}, background), run.state);
     return;
   }
   if (run.state === "paused-platform") {
-    await consumer.settleHaltedBatch(batch, env, run.state);
+    await consumer.settleHaltedBatch(batch, env, run.state, undefined, {}, background);
     return;
   }
   console.log(
@@ -1160,7 +1197,7 @@ export async function runReviewQueueBatch(
       msg: `review route is closed (${REVIEW_ROUTE_WORKFLOW_KEY}) — every delivery in this batch is settled with a durable failure row and acked`,
     }),
   );
-  await consumer.settleHaltedBatch(batch, env, run.state);
+  await consumer.settleHaltedBatch(batch, env, run.state, undefined, {}, background);
 }
 
 export default {
@@ -1169,7 +1206,8 @@ export default {
   async queue(batch: MessageBatch<ReviewJobPayload>, env: ReviewQueueEnv, ctx: ExecutionContext): Promise<void> {
     await runReviewQueueBatch(batch, env, ctx);
   },
-  async scheduled(controller: ScheduledController, env: ScheduledEnv, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: ScheduledEnv, ctx: ExecutionContext): Promise<void> {
+    const waitUntil = (promise: Promise<unknown>): void => ctx.waitUntil?.(promise);
     if (env.DB) {
       const maintenance = await getMaintenanceMode(env.DB);
       if (maintenanceClosed(maintenance)) {
@@ -1181,7 +1219,7 @@ export default {
       }
     }
     if (controller.cron === CHECK_RECOVERY_CRON) {
-      await runCheckReconcileStage(env);
+      await runCheckReconcileStage(env, waitUntil);
       return;
     }
     const db = env.DB;
@@ -1204,7 +1242,7 @@ export default {
       );
     }
     try {
-      await reconcileReviewLifecycle(env);
+      await reconcileReviewLifecycle(env, { waitUntil });
     } catch (error) {
       defaultSweepLog.warn(
         {
@@ -1221,6 +1259,7 @@ export default {
         REVIEW_QUEUE: env.REVIEW_QUEUE,
         IDEMPOTENCY_KV: routeKv,
         log: defaultSweepLog,
+        waitUntil,
       });
     } catch (error) {
       defaultSweepLog.warn(
@@ -1229,6 +1268,17 @@ export default {
           detail: redactSecrets(error instanceof Error ? error.message : String(error)),
         },
         "route handoff reconcile failed",
+      );
+    }
+    try {
+      await pruneAttemptEvents(db, Date.now());
+    } catch (error) {
+      console.warn(
+        JSON.stringify({
+          event: "ops_attempt_log_prune_failed",
+          detail: redactSecrets(error instanceof Error ? error.message : String(error)),
+          msg: "attempt log prune failed — the retention lane retries on the next pass",
+        }),
       );
     }
   },

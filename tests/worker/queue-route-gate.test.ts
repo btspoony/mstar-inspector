@@ -2,8 +2,9 @@ import { afterAll, describe, expect, mock, test } from "bun:test";
 import type { ExecutionContext, MessageBatch } from "@cloudflare/workers-types";
 import "../helpers/cloudflare-workers-mock";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 
-const { runReviewQueueBatch } = await import("../../src/worker/index");
+const { default: worker, runReviewQueueBatch } = await import("../../src/worker/index");
 
 const logLines: string[] = [];
 const warnLines: string[] = [];
@@ -131,5 +132,75 @@ describe("the review route's deployment gate", () => {
     const line = JSON.parse(warnLines[0]!) as Record<string, unknown>;
     expect(line.answer).toBe("unreadable-state");
     expect(line.gate_reason).toBe("read-failed");
+  });
+});
+
+describe("the fifteen-minute cron's attempt-log prune", () => {
+  const CRON = "*/15 * * * *";
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  function scheduledCtx(): ExecutionContext {
+    return { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+  }
+
+  /** Count every prune statement the invocation prepares; optionally make it throw. */
+  function pruneCounting(db: TestD1, onPrune?: () => never): { db: TestD1; calls: { count: number } } {
+    const calls = { count: 0 };
+    return {
+      calls,
+      db: {
+        raw: db.raw,
+        batch: db.batch.bind(db),
+        prepare(sql: string) {
+          if (sql.includes("DELETE FROM review_attempt_events")) {
+            calls.count += 1;
+            onPrune?.();
+          }
+          return db.prepare(sql);
+        },
+      } as unknown as TestD1,
+    };
+  }
+
+  async function seedEvent(db: TestD1, deliveryKey: string, tsMs: number): Promise<void> {
+    await appendAttemptEvents(db, [
+      { source: "webhook", event: "webhook_enqueued", delivery_key: deliveryKey, data: {}, ts_ms: tsMs },
+    ]);
+  }
+
+  test("runs the prune once and keeps rows inside the retention period", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const now = Date.now();
+    await seedEvent(db, "expired", now - 31 * DAY_MS);
+    await seedEvent(db, "fresh", now - 1 * DAY_MS);
+
+    const counted = pruneCounting(db);
+    await worker.scheduled({ cron: CRON } as never, { DB: counted.db } as never, scheduledCtx());
+    expect(counted.calls.count).toBe(1);
+
+    // The every-minute Check lane is not a retention pass.
+    await worker.scheduled({ cron: "* * * * *" } as never, { DB: counted.db } as never, scheduledCtx());
+    expect(counted.calls.count).toBe(1);
+
+    const rows = db.raw
+      .query("SELECT delivery_key FROM review_attempt_events ORDER BY delivery_key")
+      .all() as Array<{ delivery_key: string }>;
+    expect(rows.map((row) => row.delivery_key)).toEqual(["fresh"]);
+    expect(warnLines.filter((line) => line.includes("ops_attempt_log_prune_failed"))).toHaveLength(0);
+  });
+
+  test("a throwing prune warns and leaves the invocation alive", async () => {
+    reset();
+    const db = createMigratedTestD1();
+    const counted = pruneCounting(db, () => {
+      throw new Error("prune unavailable");
+    });
+
+    await expect(
+      worker.scheduled({ cron: CRON } as never, { DB: counted.db } as never, scheduledCtx()),
+    ).resolves.toBeUndefined();
+    expect(counted.calls.count).toBe(1);
+    expect(warnLines.some((line) => line.includes("ops_attempt_log_prune_failed"))).toBe(true);
   });
 });

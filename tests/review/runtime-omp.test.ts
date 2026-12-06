@@ -3625,4 +3625,19 @@ describe("seat progress events", () => {
       "tool_count",
     ]);
   });
+
+  test("carries the seat's already-resolved model chain, and omits it when none was passed", () => {
+    const chain = ["ark/deepseek-v4-flash", "ark/backup-model"];
+    const withModel: string[] = [];
+    createSeatProgressReporter("code-seat-1", (line) => withModel.push(line), chain)({
+      status: "running",
+      requests: 0,
+      toolCount: 0,
+    });
+    expect(JSON.parse(withModel[0]!)).toMatchObject({ event: "review_progress", model: chain });
+
+    const without: string[] = [];
+    createSeatProgressReporter("code-seat-1", (line) => without.push(line))({ status: "running" });
+    expect(JSON.parse(without[0]!)).not.toHaveProperty("model");
+  });
 });
