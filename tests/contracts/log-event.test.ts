@@ -294,6 +294,31 @@ describe("enums closed by the emit-point inventory", () => {
       ),
     ).toBeNull();
   });
+
+  test("workflow_input_capture.input carries the lifecycle-target read", () => {
+    const event = built({
+      source: "workflow",
+      event: "workflow_input_capture",
+      data: {
+        input: "lifecycle_targets",
+        fallback: "context_unavailable",
+        step: "prepare",
+        reason: "capture_failed",
+        detail: "x",
+      },
+    });
+    expect(event.data.input).toBe("lifecycle_targets");
+    expect(
+      buildAttemptEvent(
+        {
+          source: "workflow",
+          event: "workflow_input_capture",
+          data: { input: "lifecycle", fallback: "context_unavailable" },
+        },
+        NOW,
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("SHA identity redaction", () => {

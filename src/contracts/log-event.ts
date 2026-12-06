@@ -215,6 +215,7 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     input: [
       "report_context",
       "lifecycle_journal",
+      "lifecycle_targets",
       "increment_base",
       "increment_diff",
       "diff",

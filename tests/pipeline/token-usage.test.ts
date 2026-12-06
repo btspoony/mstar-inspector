@@ -261,3 +261,64 @@ describe("the runner's token-usage side document", () => {
     expect(usageRows(db)).toEqual([]);
   });
 });
+
+describe("the post-runner document and credential diagnostics", () => {
+  test("a clean applied-model read and the assembled credential payload are buffered for the attempt", async () => {
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    const { drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+    const { APPLIED_MODEL_PATH } = await import("../../packages/shared/src/runtime");
+    // Earlier cases in this file share the attempt id and left their batches
+    // in the in-memory buffer; only THIS run's facts belong to the assertion.
+    drainSandboxDiagnostics(ATTEMPT);
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE);
+    const runMarked = sandbox.runMarked.bind(sandbox);
+    sandbox.runMarked = async (marker: string, command: string, opts?: { stdin?: string }) => {
+      if (command.includes(APPLIED_MODEL_PATH)) {
+        return {
+          kind: "ran" as const,
+          stdout: `${JSON.stringify({ appliedModel: "ark/deepseek-v4-flash" })}\n0\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return runMarked(marker, command, opts);
+    };
+
+    const execution = await runReviewAttempt({
+      ...executionInput(sandbox, db),
+      appCfg: {
+        keys: { opencode: ["sk-opencode"], "not-a-builtin": ["sk-other"] },
+        modelChain: "opencode/deepseek-v4-flash",
+      },
+    });
+
+    expect(execution.appliedProvider).toBe("ark/deepseek-v4-flash");
+    const events = drainSandboxDiagnostics(ATTEMPT).flat();
+    const reads = events.filter((event) => event.event === "runner_document_read");
+    expect(reads).toEqual([
+      expect.objectContaining({
+        source: "runner",
+        attempt_id: ATTEMPT,
+        data: { document: "applied_model", status: "read", applied_provider: "ark/deepseek-v4-flash" },
+      }),
+    ]);
+    const pools = events.filter((event) => event.event === "workflow_credential_pool");
+    expect(pools).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ data: expect.objectContaining({ state: "accepted", key_count: 1 }) }),
+        expect.objectContaining({ data: expect.objectContaining({ state: "dropped" }) }),
+      ]),
+    );
+    expect(events.filter((event) => event.event === "workflow_credentials_assembled")).toEqual([
+      expect.objectContaining({
+        data: {
+          config_source: "app",
+          app_key_count: 1,
+          custom_count: 0,
+          model_chain: "opencode/deepseek-v4-flash",
+        },
+      }),
+    ]);
+  });
+});

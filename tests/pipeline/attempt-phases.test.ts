@@ -7087,3 +7087,190 @@ describe("the Workflow's durable step trace", () => {
     });
   });
 });
+
+describe("the review-attempt execution log", () => {
+  type DurableEvent = { event: string; data: Record<string, unknown> };
+
+  function eventRows(db: TestD1, attemptId = ATTEMPT_ID): DurableEvent[] {
+    const rows = db.raw
+      .prepare("SELECT event, data_json FROM review_attempt_events WHERE attempt_id = ? ORDER BY id")
+      .all(attemptId) as Array<{ event: string; data_json: string }>;
+    return rows.map((row) => ({
+      event: row.event,
+      data: JSON.parse(row.data_json) as Record<string, unknown>,
+    }));
+  }
+
+  async function loggedDeps(
+    share?: { db: Awaited<ReturnType<typeof createSeededTestD1>> },
+  ): Promise<{
+    deps: ProcessDeps;
+    db: Awaited<ReturnType<typeof createSeededTestD1>>;
+    pending: Promise<unknown>[];
+  }> {
+    const { deps, db } = await makeDeps(share);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    return { deps, db, pending };
+  }
+
+  function ofFamily(rows: DurableEvent[], event: string): Array<Record<string, unknown>> {
+    return rows.filter((row) => row.event === event).map((row) => row.data);
+  }
+
+  test("a prepared attempt stores every Check write it made", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    deps.checks = {
+      begin: async () => HANDLE,
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async () => {},
+      abandonTerminalize: async () => true,
+    };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const settlement = deps.checkSettlements.get(ATTEMPT_ID);
+    if (settlement === undefined) throw new Error("prepare did not register its Check settlement");
+    await settlement.terminalize(null, "skipped", SHA);
+    await Promise.allSettled(pending);
+
+    const checks = ofFamily(eventRows(db), "check_update_finished");
+    expect(checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ action: "begin", outcome: "ok" }),
+        expect.objectContaining({ action: "in_progress", outcome: "ok" }),
+        expect.objectContaining({ action: "terminalize", outcome: "ok" }),
+      ]),
+    );
+  });
+
+  test("an already-reviewed head stores why the paid review does not run", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.kvState.getValue = "done";
+
+    expect(await prepareAttempt(deps, makeRef(payload))).toEqual({ kind: "settled", outcome: { kind: "ok" } });
+    await Promise.allSettled(pending);
+
+    const classified = ofFamily(eventRows(db), "workflow_review_classified");
+    expect(classified).toHaveLength(1);
+    expect(classified[0]).toMatchObject({ class: "already_reviewed", checked_out_head_sha: SHA });
+  });
+
+  test("a prepare whose usage is already charged and increment base fails stores both facts", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    deps.findIncrementBase = async () => {
+      throw new Error("increment lookup down");
+    };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    // A prior execution with this attempt's token: the charge is a no-op.
+    db.raw
+      .prepare(
+        `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at)
+         VALUES ('prior-execution', 1, ?, 'default', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(`usage-attempt:${ATTEMPT_ID}`);
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    await Promise.allSettled(pending);
+
+    const rows = eventRows(db);
+    expect(ofFamily(rows, "workflow_usage_applied")).toEqual([
+      expect.objectContaining({ applied: false, reason: "already_charged" }),
+    ]);
+    expect(ofFamily(rows, "workflow_input_capture")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ input: "increment_base", fallback: "full_diff", step: "prepare" }),
+      ]),
+    );
+  });
+
+  test("a failed settlement stores its path and the faulted failure row", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    deps.failureStore = {
+      record: async () => {
+        throw new Error("failure store down");
+      },
+    } as never;
+
+    const outcome = await settleAttemptFailure(
+      deps,
+      makeRef(makePayload()),
+      {
+        class: "failure",
+        phase: "review",
+        stage: "runner",
+        headSha: SHA,
+        runnerReturned: true,
+        message: "boom",
+        sendAttemptPublicationId: null,
+      },
+      null,
+    );
+    await Promise.allSettled(pending);
+
+    const rows = eventRows(db);
+    expect(ofFamily(rows, "workflow_settlement_path")).toEqual([
+      expect.objectContaining({ class: "failed", error_code: "review.internal.unclassified" }),
+    ]);
+    expect(ofFamily(rows, "side_store_fault")).toEqual([
+      expect.objectContaining({ store: "review_failures", op: "write" }),
+    ]);
+    expect(outcome.kind).toBe("ok");
+  });
+
+  test("a publication another lane holds stores not_dispatchable", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+    const reviewed = await reviewAttempt(deps, ref, prepared);
+    if (!("state" in reviewed)) throw new Error(`review did not persist: ${reviewed.failure.message}`);
+    const collected = await collectAttempt(deps, ref, prepared);
+    if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
+    const publicationId = collected.collected.publicationId;
+    expect(
+      await claimPublication(db as never, publicationId, "consumer:earlier", Date.now(), "prepared"),
+    ).not.toBeNull();
+
+    expect(await publishAttempt(deps, ref, publicationId)).toEqual({ kind: "ok" });
+    await Promise.allSettled(pending);
+
+    expect(ofFamily(eventRows(db), "workflow_publication_recorded")).toEqual([
+      expect.objectContaining({ surface: "overall", outcome: "not_dispatchable" }),
+    ]);
+  });
+
+  test("cleanup stores one teardown event with the branch's own result", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+    await reviewAttempt(deps, ref, prepared);
+
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained" });
+    await Promise.allSettled(pending);
+
+    expect(ofFamily(eventRows(db), "sandbox_teardown")).toEqual([
+      { result: "destroyed", retention: "retained", inflight_released: true },
+    ]);
+  });
+});
