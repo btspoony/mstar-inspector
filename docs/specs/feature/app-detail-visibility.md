@@ -102,7 +102,7 @@ RP is the internal accounting unit; every user-facing amount, ceiling and spend 
 
 ## Where it lives
 
-- `src/dashboard/index.ts`: `requireAppVisible`, `appDetailSettingsRoute`, `appSettingsRoute`, `appChainRoute`, `appBotRoute`, `usableBotsRoute`, `viewerRelationRead`, `appChainRead`, the bind start/callback, `appClientSecretFacts`, `appClientSecretRoute` (the creator-only credential write), and the `canManageApp` branches.
+- `src/dashboard/index.ts`: `requireAppVisible`, `appDetailSettingsRoute`, `appSettingsRoute`, `appChainRoute`, `appBotRoute`, `usableBotsRoute`, `appChainRead`, the bind start/callback, `appClientSecretFacts`, `appClientSecretRoute` (the creator-only credential write), and the `canManageApp` branches.
 - `src/dashboard/apps-store.ts`: `SCOPED_APP_SQL`, `replaceInstallChain`, `listInstallChainBots`, `listSharedApps`, the archive predicate and the bot read projections.
 - `src/dashboard/app-config-store.ts`: the bot write boundary (`requireBotWrite`, the in-batch liveness probe).
 - `src/dashboard/insights-store.ts`: `whereSql`, `windowEraWhere`, the bound target-id set.

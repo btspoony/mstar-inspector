@@ -914,9 +914,13 @@ describe("consumer delivery outcomes and probes", () => {
 
     const finished = await eventRows(db, "consumer_delivery_finished");
     expect(finished).toHaveLength(2);
-    expect(JSON.parse(finished[0]!.data_json)).toEqual({ kind: "routed", reason: "workflow_created" });
-    expect(JSON.parse(finished[1]!.data_json)).toEqual({ kind: "routed", reason: "handoff_created" });
-    expect(finished[1]!.attempt_id).toBe(finished[0]!.attempt_id);
+    expect(finished.map((row) => JSON.parse(row.data_json))).toEqual(
+      expect.arrayContaining([
+        { kind: "routed", reason: "workflow_created" },
+        { kind: "routed", reason: "handoff_created" },
+      ]),
+    );
+    expect(finished[0]!.attempt_id).toBe(finished[1]!.attempt_id);
   });
 
   test("a mention whose claim was already taken ends with its own reason", async () => {

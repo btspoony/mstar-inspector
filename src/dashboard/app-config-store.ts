@@ -1091,16 +1091,6 @@ export function decodeBotSetupConfigs(
   return configs;
 }
 
-export async function readBotSetupConfigs(
-  db: AppConfigD1,
-  botIds: readonly string[],
-): Promise<Map<string, BotSetupConfig | null>> {
-  const ids = [...new Set(botIds)];
-  if (ids.length === 0) return new Map();
-  const results = await db.batch(botSetupConfigsStatements(db, ids));
-  return decodeBotSetupConfigs(ids, results);
-}
-
 /** A retired/builtin provider id that still backs stored data in this App. */
 export class LegacyProviderIdInUseError extends Error {
   readonly providerId: string;
