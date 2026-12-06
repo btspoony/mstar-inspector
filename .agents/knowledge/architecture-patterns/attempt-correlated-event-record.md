@@ -169,8 +169,9 @@ There are two boundaries, one per transport:
 - **Buffered commands** are redacted by the observer on the Worker, where the raw bytes already
   arrive. A line that starts as JSON is decoded first (`redactCompleteJsonLine`, a leaf in
   `src/pipeline/redact.ts`) so a credential escaped inside an object key cannot survive; other lines
-  take exact-value then shape redaction. A line that cannot be proven clean is dropped with a
-  bounded marker.
+  take exact-value then shape redaction. A line that cannot be proven clean is replaced by the
+  empty string in the retained tail; no marker is emitted, so an empty retained line is a
+  refused-redaction drop, not program output.
 
 Environment values are never recorded, only their names. Reserved keys are refused in `data`. The
 only exemptions are narrow and validated: a top-level SHA identity scalar of exactly 40 or 64 hex
