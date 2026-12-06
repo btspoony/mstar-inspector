@@ -148,6 +148,7 @@ import {
   readGateSecretsEnvelope,
   AttemptUnknownError,
   AttemptRetiredError,
+  PaidExecReplyLostError,
   ContainerLostAfterClaimError,
   ConfigUnresolvedError,
   ContainerLostBeforePaidError,
@@ -2112,6 +2113,14 @@ export type PhaseFailure =
       class: "unknown";
       containerStateUnknown: boolean;
       code: FailureCode;
+      /**
+       * THIS invocation issued the PAID exec and lost its reply, so a live
+       * child may still be running: cleanup may stop the container before
+       * releasing capacity. Absent for every other unknown — a store fault, a
+       * concurrent invocation, or a replay fence may still own an active paid
+       * child, so those keep the retention veto.
+       */
+      paidChildMayRun?: true;
     })
   | (PhaseFailureBase & { class: "moved-head"; phase: "prepare" })
   | (PhaseFailureBase & { class: "container-lost"; phase: "review" })
@@ -3243,7 +3252,13 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
     // observation.
     const code: FailureCode = err instanceof AttemptUnknownError ? err.code : "review.container.retired";
     const containerStateUnknown = !(err instanceof AttemptRetiredError) && (ctx.runnerReturned || ctx.phase !== "prepare");
-    return { ...base, class: "unknown", containerStateUnknown, code };
+    return {
+      ...base,
+      class: "unknown",
+      containerStateUnknown,
+      code,
+      ...(err instanceof PaidExecReplyLostError ? { paidChildMayRun: true as const } : {}),
+    };
   }
   if (err instanceof ContainerLostBeforePaidError || err instanceof ContainerLostAfterClaimError) {
     return { ...base, class: "container-lost", phase: "review" };
@@ -5928,12 +5943,12 @@ export async function settleAttemptFailure(
         phase: failure.phase,
         stage: failure.stage,
       },
-      "review unresolved: the sealed credential set could not be opened — the failure detail is withheld; nothing was concluded, destroyed or reclaimed",
+      "review unresolved: the sealed credential set could not be opened — the failure detail is withheld; the settlement concluded nothing and released nothing",
     );
     emitSettlementPath(deps, attemptId, failure, "unresolved", {
       error_code: code,
       detail:
-        "the sealed credential set could not be opened — the failure detail is withheld; nothing was concluded, destroyed or reclaimed",
+        "the sealed credential set could not be opened — the failure detail is withheld; the settlement concluded nothing and released nothing",
     });
     try {
       if (!(await attemptFailureStoryExists(deps.env.DB, attemptId))) {
@@ -6048,7 +6063,7 @@ export async function settleAttemptFailure(
         attempt_id: attemptId,
         ...lastStageField(sanitizedLastStage),
       },
-      `review unresolved: ${detail} — the launch row records no readable paid outcome (${launchJudgement.kind}), so nothing was concluded, destroyed or reclaimed`,
+      `review unresolved: ${detail} — the launch row records no readable paid outcome (${launchJudgement.kind}), so the settlement concluded nothing and released nothing`,
     );
     emitSettlementPath(deps, attemptId, failure, "unobservable", {
       error_code: code,
@@ -6206,11 +6221,11 @@ export async function settleAttemptFailure(
           attempt_id: attemptId,
           ...lastStageField(sanitizedLastStage),
         },
-        `review unresolved: ${budgetDetail} — no durable outcome was recorded, so nothing was destroyed or reclaimed`,
+        `review unresolved: ${budgetDetail} — no durable outcome was recorded, so the settlement released nothing`,
       );
       emitSettlementPath(deps, attemptId, failure, "unresolved", {
         error_code: code,
-        detail: "no durable outcome was recorded, so nothing was destroyed or reclaimed",
+        detail: "no durable outcome was recorded, so the settlement released nothing",
       });
       return { kind: "unknown" };
     }
@@ -6237,11 +6252,11 @@ export async function settleAttemptFailure(
         attempt_id: attemptId,
         ...lastStageField(sanitizedLastStage),
       },
-      `review unresolved: ${detail} — nothing was collected, destroyed or reclaimed`,
+      `review unresolved: ${detail} — the settlement collected nothing and released nothing`,
     );
     emitSettlementPath(deps, attemptId, failure, "unresolved", {
       error_code: code,
-      detail: "nothing was collected, destroyed or reclaimed",
+      detail: "the settlement collected nothing and released nothing",
     });
     return { kind: "unknown" };
   }
@@ -6313,11 +6328,11 @@ export async function settleAttemptFailure(
         attempt_id: attemptId,
         ...lastStageField(sanitizedLastStage),
       },
-      `review unresolved: ${detail} — no durable outcome was recorded, so nothing was destroyed or reclaimed`,
+      `review unresolved: ${detail} — no durable outcome was recorded, so the settlement released nothing`,
     );
     emitSettlementPath(deps, attemptId, failure, "unresolved", {
       error_code: code,
-      detail: "no durable outcome was recorded, so nothing was destroyed or reclaimed",
+      detail: "no durable outcome was recorded, so the settlement released nothing",
     });
     return { kind: "unknown" };
   }
@@ -6370,9 +6385,11 @@ export async function settleAttemptFailure(
 }
 /**
  * Phase 5 — cleanup. Destroy only the proven container, once its result or a
- * confirmed no-result outcome is durable, then release the admission row.
- * Neither ordering nor evidence changed: capacity is never released on
- * unknown container state, and cleanup never replaces collection.
+ * confirmed no-result outcome is durable, then release the admission row. The
+ * one exception is a lost PAID reply: its child can never be collected, so the
+ * container is destroyed outright and that destroy is the stop proof the
+ * release requires. Capacity is never released on unknown container state, and
+ * cleanup never replaces collection.
  */
 export type CleanupInput = {
   headSha?: string | null;
@@ -6382,6 +6399,15 @@ export type CleanupInput = {
    * only that nothing was paid), so the veto rides here.
    */
   unproven?: boolean;
+  /**
+   * The originating invocation observed the PAID exec's reply loss: a live
+   * child may still be running on a container whose result can never be
+   * collected. Destroying the container is then the affirmative stop proof the
+   * successor's guard waits for, and capacity is released only after it
+   * (I-000913). A store fault or a replay fence never sets this — another
+   * owner may still be active there.
+   */
+  stopPaidChild?: boolean;
 };
 
 export async function cleanupAttempt(
@@ -6436,7 +6462,30 @@ export async function cleanupAttempt(
     }
   }
   let containerUnproven = retention === undefined || input.unproven === true;
-  if (containerUnproven) {
+  if (input.stopPaidChild === true && containerMayExist) {
+    // The originating invocation's lost paid reply is not evidence the child
+    // stopped, so no retention proof authorises a marked destroy. The attempt's
+    // own container is the one that may still run its uncollectable child: a
+    // plain destroy is the stop proof, and capacity moves only once it
+    // resolves.
+    try {
+      const sandbox = await reviewAttemptSandbox(deps, attemptId);
+      await sandbox.destroy();
+      discarded = "destroyed";
+      containerUnproven = false;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      containerUnproven = true;
+      deps.log.warn(
+        {
+          ...(fields ?? baseFields ?? payloadIdentityFields(payload)),
+          sandbox_id: sandboxId,
+          event: "sandbox_teardown_unproven",
+        },
+        `sandbox stop unproven: ${detail} — capacity held, nothing released`,
+      );
+    }
+  } else if (containerUnproven) {
     deps.log.warn(
       {
         ...(fields ?? baseFields ?? payloadIdentityFields(payload)),
