@@ -13,8 +13,10 @@
 import {
   COMMAND_HEAD_BYTES,
   COMMAND_TAIL_BYTES,
+  EVENT_WRITE_WAIT_MS,
   type AttemptEventInput,
 } from "../contracts/log-event";
+import type { D1Like } from "../store/types";
 import { redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
 import type { ExecStreamEvidence, MarkedRun, ProvisionOutcome, ReviewSandbox } from "./sandbox";
 import type { ReviewAttemptProgress } from "./review-attempt";
@@ -58,6 +60,44 @@ export function nextAttemptEventMs(attemptId: string): number {
 /** Forget the attempt's clock once its invocation is done. */
 export function releaseAttemptEventClock(attemptId: string): void {
   lastEventMs.delete(attemptId);
+}
+
+/**
+ * The persisted logical floor for an attempt's VISIBLE rows (bound plus the
+ * delivery key's unbound rows), so a resumed invocation can never issue a
+ * timestamp before a fact it already wrote. One bounded, best-effort read
+ * (`EVENT_WRITE_WAIT_MS`); a timeout or failure returns `null` and the clock
+ * falls back to wall time.
+ */
+export async function readAttemptEventClock(
+  db: D1Like,
+  attemptId: string,
+  deliveryKey: string | null,
+): Promise<number | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = Promise.withResolvers<null>();
+    timer = setTimeout(() => timeout.resolve(null), EVENT_WRITE_WAIT_MS);
+    const read = db
+      .prepare(
+        `SELECT MAX(ts_ms) AS floor FROM review_attempt_events
+          WHERE attempt_id = ? OR (attempt_id IS NULL AND delivery_key = ?)`,
+      )
+      .bind(attemptId, deliveryKey)
+      .first<{ floor: number | null }>();
+    const row = await Promise.race([read, timeout.promise]);
+    return row?.floor ?? null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Seed the in-memory clock from the persisted floor (a lower floor is ignored). */
+export function seedAttemptEventClock(attemptId: string, floorMs: number | null): void {
+  if (floorMs === null) return;
+  if (floorMs > (lastEventMs.get(attemptId) ?? 0)) lastEventMs.set(attemptId, floorMs);
 }
 
 /**

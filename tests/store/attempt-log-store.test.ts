@@ -1073,6 +1073,51 @@ describe("appendSettlementFinished — atomic self-guard", () => {
     expect(settlementsOf(db)).toHaveLength(0);
   });
 
+  function seedOrdinary(db: TestD1, count: number, target: "bound" | "unbound"): void {
+    const insert = db.raw.prepare(
+      `INSERT INTO review_attempt_events (attempt_id, delivery_key, ts_ms, source, event, data_json)
+       VALUES (?, ?, ?, 'sandbox', 'sandbox_command_finished', '{}')`,
+    );
+    db.raw.run("BEGIN");
+    for (let index = 0; index < count; index += 1) {
+      insert.run(target === "bound" ? ATTEMPT : null, target === "bound" ? null : DELIVERY, NOW + index);
+    }
+    db.raw.run("COMMIT");
+  }
+
+  test("unbound delivery rows consume the same visible budget as the public read", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    seedOrdinary(db, 400, "bound");
+    seedOrdinary(db, 108, "unbound");
+
+    expect(await appendSettlementFinished(db, settlementEvent("ok", NOW + 1_000))).toBe(false);
+    expect(settlementsOf(db)).toHaveLength(0);
+    const marker = markersOf(db, ATTEMPT).find((entry) => entry.cut === "events");
+    expect(marker).toEqual({ cut: "events", limit: ATTEMPT_MAX_EVENTS, events: 508 });
+
+    // 400 bound rows alone are far under the cap; it was the delivery's
+    // unbound rows that spent it.
+    const control = createMigratedTestD1();
+    seedHandoff(control, ATTEMPT, DELIVERY);
+    seedOrdinary(control, 400, "bound");
+    seedOrdinary(control, 100, "unbound");
+    expect(await appendSettlementFinished(control, settlementEvent("ok", NOW + 1_000))).toBe(true);
+    expect(settlementsOf(control)).toHaveLength(1);
+  });
+
+  test("a spent budget writes the reserved events-cut marker once", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    seedOrdinary(db, ORDINARY_CAP, "bound");
+
+    expect(await appendSettlementFinished(db, settlementEvent("unknown", NOW + 1_000))).toBe(false);
+    expect(await appendSettlementFinished(db, settlementEvent("unknown", NOW + 2_000))).toBe(false);
+
+    const markers = markersOf(db, ATTEMPT).filter((entry) => entry.cut === "events");
+    expect(markers).toEqual([{ cut: "events", limit: ATTEMPT_MAX_EVENTS, events: ORDINARY_CAP }]);
+  });
+
   test("concurrent duplicates settle to one row", async () => {
     const db = createMigratedTestD1();
     seedHandoff(db, ATTEMPT, DELIVERY);

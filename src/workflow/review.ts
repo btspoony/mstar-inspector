@@ -42,7 +42,9 @@ import { ConfigUnresolvedError } from "../pipeline/review-attempt";
 import {
   drainSandboxDiagnostics,
   nextAttemptEventMs,
+  readAttemptEventClock,
   releaseAttemptEventClock,
+  seedAttemptEventClock,
 } from "../pipeline/sandbox-observer";
 import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
@@ -470,6 +472,18 @@ function enqueueTrace(
   deps.background?.waitUntil(next);
 }
 
+/**
+ * Release the attempt's logical clock only once every submitted trace write has
+ * drained. A resumed invocation then re-seeds from the persisted floor instead
+ * of starting before facts the previous invocation already wrote.
+ */
+function releaseTraceClockWhenDrained(deps: ProcessDeps, attemptId: string): void {
+  const tail = traceQueues.get(deps)?.tail ?? Promise.resolve();
+  const drained = tail.then(() => releaseAttemptEventClock(attemptId));
+  deps.background?.waitUntil(drained);
+  void drained.catch(() => undefined);
+}
+
 function stepEventInput(
   ref: AttemptRef,
   event: "workflow_step_started" | "workflow_step_completed" | "workflow_step_failed",
@@ -626,6 +640,13 @@ export async function runReviewAttemptWorkflow(
   step: WorkflowStep,
   enqueueSuccessor: SuccessorQueue,
 ): Promise<void> {
+  // A resumed invocation must not issue timestamps before facts already written
+  // for this attempt: seed the logical clock from the persisted floor. One
+  // bounded, best-effort read at workflow start (outside every domain step).
+  seedAttemptEventClock(
+    ref.attemptId,
+    await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
+  );
   const cleanup: CleanupInput = {};
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
@@ -920,8 +941,9 @@ export async function runReviewAttemptWorkflow(
         },
       );
     } finally {
-      // Every fact of the attempt has been submitted; the shared clock stops.
-      releaseAttemptEventClock(ref.attemptId);
+      // Every fact of the attempt has been submitted; the shared clock stops
+      // only after the trace tail actually drains.
+      releaseTraceClockWhenDrained(deps, ref.attemptId);
     }
   }
 }

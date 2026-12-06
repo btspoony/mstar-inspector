@@ -179,10 +179,15 @@ const SETTLEMENT_RECOVERY_ROW_ABSENT = `NOT EXISTS (
 /**
  * One settlement fact, decided atomically together with the handoff read that
  * supplies `landed`: the guard kind picks which existing row fences the write,
- * and `settled_effects` is embedded by the same statement. `RETURNING event`
- * proves whether this call inserted the row or was fenced out.
+ * and `settled_effects` is embedded by the same statement. The budget is the
+ * SAME visible-set ordinary count the public read uses (bound rows plus the
+ * delivery key's unbound rows); when it is spent the fact is not dropped
+ * silently — the reserved events-cut marker states the cut when it is absent
+ * and the bound-row total still fits under the hard cap. `RETURNING event`
+ * proves whether the settlement row or the marker landed.
  */
 function settlementFinishedInsertSql(guard: string): string {
+  const visible = visibleCount("ordinary", "delivery");
   return `WITH src AS (
   SELECT ? AS attempt_id, ? AS delivery_key,
          COALESCE(?, (SELECT h.attempt_id FROM review_attempt_handoffs h WHERE h.delivery_key = ?)) AS owner,
@@ -196,9 +201,21 @@ SELECT src.owner, ?, ?, ?, src.delivery_key, ?, NULL, NULL, NULL, NULL, NULL,
        NULL
   FROM src
  WHERE src.owner IS NOT NULL
-   AND (SELECT COUNT(*) FROM review_attempt_events e
-         WHERE e.attempt_id = src.owner AND e.event <> '${MARKER_EVENT}') < ?
+   AND ${visible} < ?
    AND ${guard}
+UNION ALL
+SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
+       NULL, NULL, NULL, NULL, NULL,
+       json_object('cut', '${CUT_EVENTS}', 'limit', ${ATTEMPT_MAX_EVENTS}, 'events', ${visible}),
+       NULL
+  FROM src
+ WHERE src.owner IS NOT NULL
+   AND ${visible} >= ?
+   AND ${guard}
+   AND NOT EXISTS (SELECT 1 FROM review_attempt_events m
+         WHERE m.attempt_id = src.owner AND m.event = '${MARKER_EVENT}'
+           AND json_extract(m.data_json, '$.cut') = '${CUT_EVENTS}')
+   AND (SELECT COUNT(*) FROM review_attempt_events e WHERE e.attempt_id = src.owner) < ${ATTEMPT_MAX_EVENTS}
 RETURNING event`;
 }
 
@@ -584,6 +601,9 @@ export async function appendSettlementFinished(
         envelope.workflow_instance,
         kind,
         storedDetail,
+        ORDINARY_EVENT_CAP,
+        Date.parse(envelope.ts),
+        envelope.workflow_instance,
         ORDINARY_EVENT_CAP,
       );
     const remaining = EVENT_WRITE_WAIT_MS - (Date.now() - startedAt);

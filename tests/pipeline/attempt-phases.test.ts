@@ -25,7 +25,8 @@ import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
-import { releaseAttemptEventClock } from "../../src/pipeline/sandbox-observer";
+import { appendAttemptEvents } from "../../src/store/attempt-log-store";
+import { nextAttemptEventMs, releaseAttemptEventClock } from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
@@ -6965,6 +6966,93 @@ describe("the Workflow's durable step trace", () => {
       );
       expect(paidIndex).toBeGreaterThan(-1);
       expect(reviewDone).toBeGreaterThan(paidIndex);
+    });
+  });
+
+  test("a resumed invocation issues its facts after the persisted logical floor", async () => {
+    await withFrozenClock(async (clock) => {
+      releaseAttemptEventClock(ATTEMPT_ID);
+      const { deps, db, pending } = await traceDeps();
+      // The previous invocation advanced the logical clock well past the frozen
+      // wall time; the in-memory clock is then gone (a fresh isolate).
+      const floor = clock.now + 5_000;
+      await appendAttemptEvents(db as never, [
+        {
+          source: "workflow",
+          event: "workflow_step_started",
+          attempt_id: ATTEMPT_ID,
+          workflow_instance: ATTEMPT_ID,
+          data: { step: "prepare", step_attempt: 1 },
+          ts_ms: floor,
+        },
+      ]);
+      releaseAttemptEventClock(ATTEMPT_ID);
+
+      const store = new Map<string, unknown>([
+        [
+          "prepare",
+          {
+            status: "ok",
+            outcome: { kind: "settled", outcome: { kind: "ok" } },
+            diagnostics: { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 },
+            recorded: null,
+          },
+        ],
+      ]);
+      await runReviewAttemptWorkflow(deps, makeRef(makePayload()), stepStore(store), async () => {});
+      await Promise.allSettled(pending);
+
+      const rows = traceRows(db);
+      const cleanup = rows.filter(
+        (row) => row.event.startsWith("workflow_step_") && row.data.step === "cleanup",
+      );
+      expect(cleanup).toHaveLength(2);
+      for (const row of cleanup) expect(row.ts_ms).toBeGreaterThan(floor);
+      expect(rows[rows.length - 1]!.ts_ms).toBeGreaterThan(floor);
+    });
+  });
+
+  test("the logical clock is released only after the trace tail drains", async () => {
+    await withFrozenClock(async (clock) => {
+      releaseAttemptEventClock(ATTEMPT_ID);
+      const { deps, db, pending } = await traceDeps();
+      const eventStatements = new WeakSet<object>();
+      const gate = Promise.withResolvers<void>();
+      const blocking: D1Like = {
+        prepare(query) {
+          const statement = db.prepare(query);
+          if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+          return statement;
+        },
+        async batch(statements) {
+          if (statements.some((statement) => eventStatements.has(statement as object))) await gate.promise;
+          return db.batch(statements);
+        },
+      };
+      deps.env = { ...deps.env, DB: blocking as never };
+      const store = new Map<string, unknown>([
+        [
+          "prepare",
+          {
+            status: "ok",
+            outcome: { kind: "settled", outcome: { kind: "ok" } },
+            diagnostics: { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 },
+            recorded: null,
+          },
+        ],
+      ]);
+
+      await runReviewAttemptWorkflow(deps, makeRef(makePayload()), stepStore(store), async () => {});
+
+      // The trace tail is still pending: the clock has NOT been released, so a
+      // fact submitted now still lands after the workflow's facts.
+      expect(nextAttemptEventMs(ATTEMPT_ID)).toBeGreaterThan(clock.now);
+
+      gate.resolve();
+      await Promise.allSettled(pending);
+
+      // The release was chained on the drained tail and owned by the sink.
+      expect(nextAttemptEventMs(ATTEMPT_ID)).toBe(clock.now);
     });
   });
 });
