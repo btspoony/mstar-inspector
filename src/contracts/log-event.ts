@@ -434,6 +434,14 @@ const SHA_IDENTITY_KEYS: Readonly<Record<string, true>> = {
   base_sha: true,
   merge_sha: true,
 };
+/**
+ * `runner_result` is the one event whose documented `data.sha256` is the
+ * worker's digest of the whole stdout result. Only that event's top-level
+ * `sha256` key, and only a bare 64-hex value, skips the bare-hex shape.
+ */
+const DIGEST_IDENTITY_KEYS: Readonly<Record<string, true>> = { sha256: true };
+const NO_DIGEST_IDENTITY_KEYS: Readonly<Record<string, true>> = Object.freeze({});
+
 /** Exact whole-value check: no regex tail match, no trailing newline/CR surfacing. */
 function isBareShaIdentity(value: string): boolean {
   if (value.length !== 40 && value.length !== 64) return false;
@@ -535,10 +543,14 @@ function sanitizeValue(
   secrets: readonly string[],
   cut: Set<string>,
   key: string,
+  digestKeys: Readonly<Record<string, true>>,
 ): unknown {
   if (typeof value === "string") {
-    // Only a TOP-LEVEL scalar under a SHA-identity key skips the bare-hex
-    // shape: a nested string never inherits its parent's key.
+    // Only a TOP-LEVEL scalar under an identity key skips the bare-hex shape:
+    // a nested string never inherits its parent's key.
+    if (depth === 1 && digestKeys[key] === true && value.length === 64 && isBareShaIdentity(value)) {
+      return redact(value, secrets, true);
+    }
     return depth === 1 && SHA_IDENTITY_KEYS[key] === true && isBareShaIdentity(value)
       ? redact(value, secrets, true)
       : redact(value, secrets);
@@ -550,14 +562,14 @@ function sanitizeValue(
     return null;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValue(item, depth + 1, secrets, cut, key));
+    return value.map((item) => sanitizeValue(item, depth + 1, secrets, cut, key, digestKeys));
   }
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [name, item] of Object.entries(value as Record<string, unknown>)) {
       out[name] = RESERVED_DATA_KEYS.has(name.toLowerCase())
         ? REDACTED
-        : sanitizeValue(item, depth + 1, secrets, cut, key);
+        : sanitizeValue(item, depth + 1, secrets, cut, key, digestKeys);
     }
     return out;
   }
@@ -567,13 +579,14 @@ function sanitizeValue(
 function sanitizeData(
   input: Record<string, unknown>,
   secrets: readonly string[],
+  digestKeys: Readonly<Record<string, true>>,
 ): { data: Record<string, unknown>; cut: string[] } {
   const cut = new Set<string>();
   const data: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input)) {
     data[key] = RESERVED_DATA_KEYS.has(key.toLowerCase())
       ? REDACTED
-      : sanitizeValue(value, 1, secrets, cut, key);
+      : sanitizeValue(value, 1, secrets, cut, key, digestKeys);
   }
   return { data, cut: [...cut] };
 }
@@ -708,7 +721,11 @@ export function buildAttemptEvent(
     }
   }
 
-  const sanitized = sanitizeData({ ...(input.data ?? {}), ...streamPatch }, secrets);
+  const sanitized = sanitizeData(
+    { ...(input.data ?? {}), ...streamPatch },
+    secrets,
+    input.event === "runner_result" ? DIGEST_IDENTITY_KEYS : NO_DIGEST_IDENTITY_KEYS,
+  );
   const listKey = input.event === "sandbox_output" ? STREAM_TRUNCATED_KEYS : DATA_TRUNCATED_KEYS;
   const data = boundData(sanitized.data, sanitized.cut, listKey);
   if (data === null) return null;

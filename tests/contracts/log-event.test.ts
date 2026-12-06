@@ -498,3 +498,47 @@ describe("SHA identity redaction — exact, top-level, scalar", () => {
     expect(event.data.head_sha).toEqual({ detail: "[REDACTED]" });
   });
 });
+
+describe("runner result digest redaction", () => {
+  // sha256("test"): a real digest, not a repeated character.
+  const DIGEST = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  const SHA40 = "0123456789abcdef0123456789abcdef01234567";
+
+  function resultEvent(data: Record<string, unknown>, secrets?: readonly string[]) {
+    return built({
+      source: "runner",
+      event: "runner_result",
+      data: { result_kind: "review_envelope", ...data },
+      secrets,
+    });
+  }
+
+  test("a bare 64-hex digest on runner_result survives", () => {
+    expect(resultEvent({ sha256: DIGEST }).data.sha256).toBe(DIGEST);
+  });
+
+  test("a 40-hex, prefixed, or trailing-newline value keeps the hex redaction", () => {
+    expect(resultEvent({ sha256: SHA40 }).data.sha256).toBe("[REDACTED]");
+    expect(resultEvent({ sha256: `sha256:${DIGEST}` }).data.sha256).toBe("sha256:[REDACTED]");
+    expect(resultEvent({ sha256: `${DIGEST}\n` }).data.sha256).toBe("[REDACTED]\n");
+  });
+
+  test("a nested digest never inherits the top-level exemption", () => {
+    expect(resultEvent({ sha256: { sha256: DIGEST } }).data.sha256).toEqual({
+      sha256: "[REDACTED]",
+    });
+    expect(resultEvent({ sha256: [DIGEST] }).data.sha256).toEqual(["[REDACTED]"]);
+  });
+
+  test("an exact secret still redacts the digest", () => {
+    expect(resultEvent({ sha256: DIGEST }, [DIGEST]).data.sha256).toBe("[REDACTED]");
+  });
+
+  test("the exemption is runner_result only, and never free text", () => {
+    expect(
+      built({ source: "sandbox", event: "sandbox_command_finished", data: { sha256: DIGEST } }).data
+        .sha256,
+    ).toBe("[REDACTED]");
+    expect(resultEvent({ detail: DIGEST }).data.detail).toBe("[REDACTED]");
+  });
+});

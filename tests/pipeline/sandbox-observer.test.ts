@@ -15,6 +15,8 @@ const { observeSandbox, drainSandboxDiagnostics, nextAttemptEventMs, releaseAtte
 const { shellCommand } = await import("../../src/pipeline/sandbox");
 
 const MARKER = "mstar.review-attempt/v1:attempt-observer\n";
+// sha256("test"): a real 64-hex worker digest, not a repeated character.
+const RESULT_SHA256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 function progressOf(secretValues: string[] = []): ReviewAttemptProgress {
   return {
@@ -60,7 +62,7 @@ function evidenceOf(overrides: Partial<ExecStreamEvidence> = {}): ExecStreamEvid
       budget: null,
       applied_model: null,
       bytes: 38,
-      sha256: "a".repeat(64),
+      sha256: RESULT_SHA256,
       exit_code: 0,
       omitted: ["applied_model"],
       omission_complete: true,
@@ -373,6 +375,7 @@ describe("observeSandbox paid exec evidence", () => {
       verdict: "approve",
       score_pct: 91,
       applied_model: null,
+      sha256: RESULT_SHA256,
       exit_code: 0,
     });
     expect(only(events, "sandbox_output").map((event) => event.data.truncated)).toEqual([false, false]);
