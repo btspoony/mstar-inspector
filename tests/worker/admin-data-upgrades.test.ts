@@ -657,6 +657,40 @@ describe("the data-upgrade routes", () => {
     );
   });
 
+  test("a completed upgrade skips its preflight until the list is asked to recheck it", async () => {
+    const db = fixture(2);
+    let calls = 0;
+    const inner = fixtureItem();
+    register({
+      ...inner,
+      async preflight(dbApi) {
+        calls += 1;
+        return inner.preflight(dbApi);
+      },
+    });
+    db.raw
+      .prepare("INSERT INTO operator_data_upgrades (id, status, processed) VALUES (?, 'completed', 2)")
+      .run(ITEM_ID);
+
+    const listed = async (query = "") => {
+      const res = await api(db, "GET", `/api/data-upgrades${query}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        upgrades: Array<{ id: string; preflight: Record<string, number> }>;
+      };
+      return body.upgrades.find((item) => item.id === ITEM_ID)!;
+    };
+
+    expect((await listed()).preflight).toEqual({});
+    expect(calls).toBe(0);
+
+    expect((await listed(`?recheck=${ITEM_ID}`)).preflight).toEqual({ pending: 2 });
+    expect(calls).toBe(1);
+
+    expect((await listed("?recheck=all")).preflight).toEqual({ pending: 2 });
+    expect(calls).toBe(2);
+  });
+
   test("an unknown id is a 404 and a non-operator sees the namespace 404", async () => {
     const db = fixture(1);
     register(fixtureItem());

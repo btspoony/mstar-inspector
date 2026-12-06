@@ -25,8 +25,6 @@ export type VersionSurface =
   | { label: string; path: string; kind: "json" }
   | { label: string; path: string; kind: "ts-const" };
 
-export type VersionSurfaceKind = VersionSurface["kind"];
-
 /** Every file that must carry the release version. */
 export const VERSION_SURFACES: readonly VersionSurface[] = [
   { label: "package.json", path: "package.json", kind: "json" },

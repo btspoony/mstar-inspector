@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -7,7 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeft, ArrowUpRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Check, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -33,18 +35,19 @@ import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { RepositoryCombobox } from "../components/repository-combobox";
-import { fetchJson, ApiError, postJson } from "../api";
+import { ApiError, fetchJson, postJson } from "../api";
+import { cachedApiJson, cancelPrefetchApiJson, prefetchApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { formatRelativeTime } from "../relative-time";
 import { navigate } from "../router";
 import { spaClick } from "../spa-click";
+import { useActivatedTabs } from "../components/use-activated-tabs";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
-import { AppInsightsTab } from "./AppInsightsTab";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
-import { settingsErrorMessage } from "./SettingsPage";
+import { settingsErrorMessage } from "./settings-helpers";
 import {
   TargetSettingsTab,
   parseTargetPolicyPayload,
@@ -71,6 +74,10 @@ import {
   WorkspaceDefaultsTab,
   type WorkspaceDefaultsPayload,
 } from "./WorkspaceDefaultsTab";
+
+const AppInsightsTab = lazy(() =>
+  import("./AppInsightsTab").then((module) => ({ default: module.AppInsightsTab })),
+);
 /**
  * The page wayfinding link back to the list, derived from the page's own API
  * base so the rendered href is the real target under any workspace ref. ONE
@@ -106,8 +113,11 @@ export function TargetDetailShell({
   );
 }
 /** One repository target read under the given base (the caller owns the workspace). */
-export async function loadTargets(base: string): Promise<TargetListRow[] | null> {
-  return parseTargets(await fetchJson(`${base}/api/targets`));
+export async function loadTargets(
+  base: string,
+  options?: { force?: boolean },
+): Promise<TargetListRow[] | null> {
+  return parseTargets(await cachedApiJson<unknown>(`${base}/api/targets`, options).promise);
 }
 /**
  * The `GET /api/apps` face the dialog reads. A present-but-unreadable
@@ -211,6 +221,9 @@ export function TargetsView({
               className="text-sm font-semibold text-foreground no-underline hover:underline"
               href={allHref}
               onClick={(event) => spaClick(allHref, event)}
+              onMouseEnter={() => prefetchApiJson(`${base}/api/targets/all`)}
+              onFocus={() => prefetchApiJson(`${base}/api/targets/all`)}
+              onBlur={() => cancelPrefetchApiJson(`${base}/api/targets/all`)}
             >
               {t(locale, "targets.allRepositories")}
             </a>
@@ -222,6 +235,15 @@ export function TargetsView({
             className="text-sm font-semibold text-foreground no-underline hover:underline"
             href={href}
             onClick={(event) => spaClick(href, event)}
+            onMouseEnter={() =>
+              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+            }
+            onFocus={() =>
+              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+            }
+            onBlur={() =>
+              cancelPrefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+            }
           >
             {targetRepositoryName(row.target) || "—"}
           </a>
@@ -303,9 +325,16 @@ export function TargetsView({
             rowKey={(row) => (row.kind === "all" ? "all" : row.target.target_id)}
             rowProps={(row) => {
               const href = row.kind === "all" ? allHref : `${base}/repos/${row.target.target_id}`;
+              const read =
+                row.kind === "all"
+                  ? `${base}/api/targets/all`
+                  : `${base}/api/targets/${encodeURIComponent(row.target.target_id)}`;
               return {
                 className: "cursor-pointer",
                 onClick: (event) => spaClick(href, event),
+                onMouseEnter: () => prefetchApiJson(read),
+                // Leaving before the intent delay must not spend the read.
+                onMouseLeave: () => cancelPrefetchApiJson(read),
               };
             }}
           />
@@ -453,6 +482,8 @@ function AppCardMeta({
 export function AddRepositoryDialogBody({
   locale,
   apps,
+  appsLoading = false,
+  appsFailed = false,
   appId,
   platformApp,
   locked,
@@ -466,11 +497,15 @@ export function AddRepositoryDialogBody({
   onSelectApp,
   onToggleRepo,
   onRetryRepositories,
+  onRefreshRepositories,
+  onRetryApps,
   onSubmit,
   onCancel,
 }: {
   locale: SpaBoot["locale"];
   apps: readonly RepositoryAppOption[];
+  appsLoading?: boolean;
+  appsFailed?: boolean;
   appId: string;
   /** `default_app.platform_app`: null when no platform App is resolvable. */
   platformApp: {
@@ -491,9 +526,12 @@ export function AddRepositoryDialogBody({
   selectedRepoIds: ReadonlySet<number>;
   notice: { kind: NoticeKind; message: string } | null;
   busy: boolean;
+  onRetryApps?: () => void;
   onSelectApp?: (next: string) => void;
   onToggleRepo?: (repoId: number) => void;
   onRetryRepositories?: () => void;
+  /** Forces the server to walk GitHub again instead of its 30s cache. */
+  onRefreshRepositories?: () => void;
   onSubmit?: () => void;
   onCancel?: () => void;
 }) {
@@ -610,6 +648,25 @@ export function AddRepositoryDialogBody({
 
   return (
     <div className="flex flex-col gap-4" data-slot="add-repository-body">
+      {/*
+        The read failure and its retry answer to the App step, so they render
+        above the plan/membership branches: a locked Free dialog or an
+        unresolved membership must never hide the only actionable recovery.
+      */}
+      {appsFailed ? (
+        <div
+          role="alert"
+          data-slot="add-apps-read-failed"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--tone-warn-border) bg-(--tone-warn-bg) p-4"
+        >
+          <span className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.appsReadFailed")}</span>
+          {onRetryApps === undefined ? null : (
+            <Button type="button" variant="secondary" size="sm" onClick={onRetryApps}>
+              {t(locale, "common.retry")}
+            </Button>
+          )}
+        </div>
+      ) : null}
       {appChoiceUnavailable ? (
         <p className="text-sm text-muted-foreground">{t(locale, "targets.addDialog.workspaceUnknown")}</p>
       ) : (
@@ -637,7 +694,11 @@ export function AddRepositoryDialogBody({
               </div>
             ) : null}
 
-            {!locked && orderedApps.length === 0 ? (
+            {!locked && appsLoading ? (
+              <p role="status" className="p-4 text-sm text-muted-foreground">
+                {t(locale, "common.loading")}
+              </p>
+            ) : !locked && !appsFailed && orderedApps.length === 0 ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-dashed border-(--border-default) bg-(--surface-inset) p-4">
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="text-sm font-medium text-(--text-primary)">
@@ -793,15 +854,29 @@ export function AddRepositoryDialogBody({
           >
             <div className="flex items-center justify-between gap-2">
               <StepTitle label={t(locale, "targets.addDialog.stepRepos")} disabled={!step2Enabled} />
-              {!step2Enabled ? (
-                <span className="text-xs text-(--text-muted)">
-                  {t(locale, "targets.addDialog.waitingForApp")}
-                </span>
-              ) : selectedRepoIds.size > 0 ? (
-                <span className="text-xs text-(--text-muted) tabular-nums">
-                  {t(locale, "targets.addDialog.selectedCount", { count: selectedRepoIds.size })}
-                </span>
-              ) : null}
+              <div className="flex items-center gap-2">
+                {!step2Enabled ? (
+                  <span className="text-xs text-(--text-muted)">
+                    {t(locale, "targets.addDialog.waitingForApp")}
+                  </span>
+                ) : selectedRepoIds.size > 0 ? (
+                  <span className="text-xs text-(--text-muted) tabular-nums">
+                    {t(locale, "targets.addDialog.selectedCount", { count: selectedRepoIds.size })}
+                  </span>
+                ) : null}
+                {step2Enabled ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={t(locale, "targets.addDialog.refreshRepos")}
+                    disabled={repositories.state === "loading"}
+                    onClick={onRefreshRepositories}
+                  >
+                    <RefreshCw aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </div>
             </div>
 
             {!step2Enabled ? (
@@ -886,16 +961,21 @@ export function AddRepositoryDialog({
   open,
   onClose,
   apps,
+  appsLoading = false,
+  appsFailed = false,
   defaultApp,
   locked,
   appChoiceUnavailable = false,
   existingRepoIds,
   onAdded,
+  onRetryApps,
 }: {
   locale: SpaBoot["locale"];
   open: boolean;
   onClose: () => void;
   apps: readonly RepositoryAppOption[];
+  appsLoading?: boolean;
+  appsFailed?: boolean;
   defaultApp: ResolvedDefaultAppPayload | null;
   /** Free: the platform App is the only App this dialog may add through. */
   locked: boolean;
@@ -903,6 +983,7 @@ export function AddRepositoryDialog({
   appChoiceUnavailable?: boolean;
   existingRepoIds: ReadonlySet<number>;
   onAdded: () => void;
+  onRetryApps?: () => void;
 }) {
   const base = apiBase();
   const [pickedAppId, setPickedAppId] = useState<number | null>(null);
@@ -948,7 +1029,7 @@ export function AddRepositoryDialog({
   }, []);
   const requestRef = useRef(0);
   const loadRepositories = useCallback(
-    async (targetAppId: string): Promise<void> => {
+    async (targetAppId: string, refresh = false): Promise<void> => {
       const request = ++requestRef.current;
       if (targetAppId === "") {
         setRepositories({ state: "loading" });
@@ -957,14 +1038,24 @@ export function AddRepositoryDialog({
       setRepositories({ state: "loading" });
       try {
         const parsed = parseInstallationRepositories(
-          await fetchJson(`${base}/api/apps/${targetAppId}/installation-repositories`),
+          await fetchJson(
+            `${base}/api/apps/${targetAppId}/installation-repositories${refresh ? "?refresh=1" : ""}`,
+          ),
         );
         if (requestRef.current !== request) return;
-        setRepositories(
-          parsed === null
-            ? { state: "error" }
-            : { state: "ok", repositories: parsed.repositories, degraded: parsed.degraded },
-        );
+        if (parsed === null) {
+          setRepositories({ state: "error" });
+          return;
+        }
+        // An access refresh can revoke a granted repository without warning;
+        // the selection follows the returned list so the shown count and the
+        // submit payload can never name different repositories.
+        const available = new Set(parsed.repositories.map((repository) => repository.repo_id));
+        setSelected((current) => {
+          if ([...current].every((repoId) => available.has(repoId))) return current;
+          return new Set([...current].filter((repoId) => available.has(repoId)));
+        });
+        setRepositories({ state: "ok", repositories: parsed.repositories, degraded: parsed.degraded });
       } catch {
         if (requestRef.current === request) setRepositories({ state: "error" });
       }
@@ -1125,6 +1216,9 @@ export function AddRepositoryDialog({
         <AddRepositoryDialogBody
           locale={locale}
           apps={orderedApps}
+          appsLoading={appsLoading}
+          appsFailed={appsFailed}
+          onRetryApps={onRetryApps}
           appId={appId}
           platformApp={platformApp}
           locked={locked}
@@ -1150,6 +1244,7 @@ export function AddRepositoryDialog({
             });
           }}
           onRetryRepositories={() => void loadRepositories(appId)}
+          onRefreshRepositories={() => void loadRepositories(appId, true)}
           onSubmit={() => void submit()}
           onCancel={() => {
             resetDialog();
@@ -1168,46 +1263,75 @@ function canManageHere(boot: SpaBoot): boolean {
 export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const base = apiBase();
-  const [targets, setTargets] = useState<TargetListRow[] | null>(null);
+  const [targets, setTargets] = useState<TargetListRow[] | null>(() =>
+    parseTargets(cachedApiJson<unknown>(`${base}/api/targets`).snapshot),
+  );
   const [apps, setApps] = useState<RepositoryAppOption[]>([]);
   const [defaultApp, setDefaultApp] = useState<ResolvedDefaultAppPayload | null>(null);
   const [appsFailed, setAppsFailed] = useState(false);
-  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [state, setState] = useState<"loading" | "ok" | "error">(
+    targets === null ? "loading" : "ok",
+  );
+  const [notice, setNotice] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const requestRef = useRef(0);
-  const load = useCallback(async ({ background = false }: { background?: boolean } = {}): Promise<void> => {
+  const appsRequestRef = useRef(0);
+  const load = useCallback(async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
-    if (!background) setState("loading");
+    const snapshot = parseTargets(cachedApiJson<unknown>(`${base}/api/targets`).snapshot);
+    if (snapshot !== null) {
+      setTargets(snapshot);
+      setState("ok");
+    } else if (!background) {
+      setState("loading");
+    }
     let loaded: TargetListRow[] | null;
     try {
-      loaded = await loadTargets(base);
+      loaded = await loadTargets(base, { force });
     } catch {
       if (stamp !== requestRef.current) return;
-      if (!background) setState("error");
+      if (!background && snapshot === null) setState("error");
+      else setNotice(t(locale, "common.loadFailed"));
       return;
     }
     if (stamp !== requestRef.current) return;
     if (loaded === null) {
-      if (!background) setState("error");
+      if (!background && snapshot === null) setState("error");
+      else setNotice(t(locale, "common.loadFailed"));
       return;
     }
     setTargets(loaded);
     setState("ok");
+    setNotice(null);
+  }, [base, locale]);
+  /**
+   * The App options exist for the add dialog alone, so they are read when that
+   * dialog opens — never as a second mount-time waterfall behind the list.
+   */
+  const loadApps = useCallback(async (): Promise<void> => {
+    const stamp = ++appsRequestRef.current;
+    setAppsLoading(true);
     try {
       const loadedApps = await loadRepositoryApps(base);
-      if (stamp !== requestRef.current) return;
+      if (stamp !== appsRequestRef.current) return;
       setApps(loadedApps?.apps ?? []);
       setDefaultApp(loadedApps?.defaultApp ?? null);
       setAppsFailed(loadedApps === null);
     } catch {
-      if (stamp !== requestRef.current) return;
+      if (stamp !== appsRequestRef.current) return;
       setApps([]);
       setAppsFailed(true);
+    } finally {
+      if (stamp === appsRequestRef.current) setAppsLoading(false);
     }
   }, [base]);
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    if (dialogOpen) void loadApps();
+  }, [dialogOpen, loadApps]);
   const existingRepoIds = useMemo(
     () => new Set((targets ?? []).map((target) => target.repo_id).filter((id): id is number => id !== null)),
     [targets],
@@ -1223,6 +1347,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const membership = effectiveMembership(boot, addressedRef);
   return (
     <>
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       <TargetsView
         locale={locale}
         state={state}
@@ -1238,7 +1363,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
               {appsFailed ? (
                 <div className="flex items-center gap-2">
                   <p className="text-sm text-(--tone-warn-fg)">{t(locale, "targets.appsReadFailed")}</p>
-                  <Button type="button" variant="outline" onClick={() => void load({ background: true })}>
+                  <Button type="button" variant="outline" onClick={() => void loadApps()}>
                     {t(locale, "common.retry")}
                   </Button>
                 </div>
@@ -1253,6 +1378,8 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           open={dialogOpen}
           onClose={() => setDialogOpen(false)}
           apps={apps}
+          appsLoading={appsLoading}
+          appsFailed={appsFailed}
           defaultApp={defaultApp}
           // An absent block means this read knows no platform fact; the POST is
           // still refused, so the dialog is left exactly as it was.
@@ -1260,22 +1387,46 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
           appChoiceUnavailable={membership === undefined}
           existingRepoIds={existingRepoIds}
           onAdded={() => void load({ background: true })}
+          onRetryApps={() => void loadApps()}
         />
       ) : null}
     </>
   );
 }
 /** One repository target's policy read: what it runs with plus the workspace defaults. */
-export async function loadTargetDetail(base: string, targetId: string): Promise<TargetPolicyPayload | null> {
-  return parseTargetPolicyPayload(await fetchJson(`${base}/api/targets/${encodeURIComponent(targetId)}`));
+export async function loadTargetDetail(
+  base: string,
+  targetId: string,
+  options?: { force?: boolean },
+): Promise<TargetPolicyPayload | null> {
+  return parseTargetPolicyPayload(
+    await cachedApiJson<unknown>(`${base}/api/targets/${encodeURIComponent(targetId)}`, options).promise,
+  );
 }
 /** The 所有仓库 entry's read: the workspace defaults themselves plus the live count. */
-export async function loadWorkspaceDefaults(base: string): Promise<WorkspaceDefaultsPayload | null> {
-  return parseWorkspaceDefaults(await fetchJson(`${base}/api/targets/all`));
+export async function loadWorkspaceDefaults(
+  base: string,
+  options?: { force?: boolean },
+): Promise<WorkspaceDefaultsPayload | null> {
+  return parseWorkspaceDefaults(
+    await cachedApiJson<unknown>(`${base}/api/targets/all`, options).promise,
+  );
 }
 type TargetDetailData =
   | { kind: "target"; payload: TargetPolicyPayload }
   | { kind: "all"; payload: WorkspaceDefaultsPayload };
+function cachedTargetDetail(base: string, targetId: string, all: boolean): TargetDetailData | null {
+  const url = all
+    ? `${base}/api/targets/all`
+    : `${base}/api/targets/${encodeURIComponent(targetId)}`;
+  const raw = cachedApiJson<unknown>(url).snapshot;
+  if (all) {
+    const payload = parseWorkspaceDefaults(raw);
+    return payload === null ? null : { kind: "all", payload };
+  }
+  const payload = parseTargetPolicyPayload(raw);
+  return payload === null ? null : { kind: "target", payload };
+}
 const ALL_TARGETS = "all";
 /**
  * The repository detail page, one component for BOTH variants:
@@ -1297,12 +1448,23 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   const locale = boot.locale;
   const base = apiBase();
   const all = targetId === ALL_TARGETS;
-  const [data, setData] = useState<TargetDetailData | null>(null);
-  const [state, setState] = useState<"loading" | "ok" | "missing" | "error">("loading");
+  const [data, setData] = useState<TargetDetailData | null>(() =>
+    cachedTargetDetail(base, targetId, all),
+  );
+  const [state, setState] = useState<"loading" | "ok" | "missing" | "error">(
+    data === null ? "loading" : "ok",
+  );
   const [notice, setNotice] = useState<OpNotice | null>(null);
+  const requestKey = `${base}\u0000${all ? "all" : targetId}`;
+  // Warm data belongs to the address that produced it; a target switch must not
+  // present A's payload as B's.
+  const loaded = useRef<{ key: string; data: TargetDetailData } | null>(
+    data === null ? null : { key: requestKey, data },
+  );
   const [tab, setTab] = useState<TargetDetailTab>(() =>
     parseTargetDetailTab(window.location.search),
   );
+  const isActivated = useActivatedTabs(tab);
   const [search, setSearch] = useState<AppDetailSearch>({
     tab: "settings",
     window: "30",
@@ -1311,36 +1473,51 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   });
   const requestRef = useRef(0);
   const load = useCallback(
-    async ({ background = false }: { background?: boolean } = {}): Promise<boolean> => {
+    async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<boolean> => {
       const stamp = ++requestRef.current;
-      if (!background) setState("loading");
+      const snapshot = cachedTargetDetail(base, targetId, all);
+      if (snapshot !== null) {
+        loaded.current = { key: requestKey, data: snapshot };
+        setData(snapshot);
+        setState("ok");
+      } else if (!background) {
+        setNotice(null);
+        setState("loading");
+      }
       try {
-        const loaded: TargetDetailData | null = all
-          ? await loadWorkspaceDefaults(base).then((payload) =>
+        const next: TargetDetailData | null = all
+          ? await loadWorkspaceDefaults(base, { force }).then((payload) =>
               payload === null ? null : { kind: "all" as const, payload },
             )
-          : await loadTargetDetail(base, targetId).then((payload) =>
+          : await loadTargetDetail(base, targetId, { force }).then((payload) =>
               payload === null ? null : { kind: "target" as const, payload },
             );
         if (stamp !== requestRef.current) return false;
-        if (loaded === null) {
-          if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
-          else setState("error");
+        if (next === null) {
+          if (background || snapshot !== null || loaded.current?.key === requestKey) {
+            setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+          } else setState("error");
           return false;
         }
-        setData(loaded);
+        loaded.current = { key: requestKey, data: next };
+        setData(next);
         setState("ok");
         setNotice(null);
         return true;
       } catch (error) {
         if (stamp !== requestRef.current) return false;
-        if (!background && !all && error instanceof ApiError && error.status === 404) setState("missing");
-        else if (background) setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
-        else setState("error");
+        const warm = snapshot !== null || loaded.current?.key === requestKey;
+        if (!background && !all && error instanceof ApiError && error.status === 404 && !warm) {
+          setState("missing");
+        } else if (background || warm) {
+          setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+        } else {
+          setState("error");
+        }
         return false;
       }
     },
-    [base, targetId, all, locale],
+    [base, targetId, all, locale, requestKey],
   );
   useEffect(() => {
     void load();
@@ -1374,26 +1551,30 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       </TargetDetailShell>
     );
   }
-  if (state === "loading" || data === null) {
+  const warmData = loaded.current?.key === requestKey ? data : null;
+  if (state === "loading" || warmData === null) {
     return (
       <TargetDetailShell locale={locale}>
+        {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
         <PageSkeleton locale={locale} kind="forms" />
       </TargetDetailShell>
     );
   }
   let title: string;
   let description: string | undefined;
-  if (data.kind === "all") {
+  if (warmData.kind === "all") {
     title = t(locale, "targets.allRepositories");
-    description = repositoryCountLabel(locale, data.payload.target_count);
+    description = repositoryCountLabel(locale, warmData.payload.target_count);
   } else {
-    const { target } = data.payload;
+    const { target } = warmData.payload;
     const name = targetRepositoryName(target);
     title = name === "" ? t(locale, "targets.status.uninstalled") : name;
     description = target.app_name ?? undefined;
   }
   const scope: ReadScope =
-    data.kind === "all" ? { kind: "workspace" } : { kind: "target", targetId: data.payload.target.target_id };
+    warmData.kind === "all"
+      ? { kind: "workspace" }
+      : { kind: "target", targetId: warmData.payload.target.target_id };
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -1412,23 +1593,29 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
         </TabsList>
         <TabsContent value="settings" forceMount>
-          {data.kind === "all" ? (
+          {warmData.kind === "all" ? (
             <WorkspaceDefaultsTab
               locale={locale}
-              payload={data.payload}
+              payload={warmData.payload}
               canManage={canManageHere(boot)}
               onReload={load}
               onNotice={setNotice}
             />
           ) : (
-            <TargetSettingsTab locale={locale} payload={data.payload} onReload={load} onNotice={setNotice} />
+            <TargetSettingsTab locale={locale} payload={warmData.payload} onReload={load} onNotice={setNotice} />
           )}
         </TabsContent>
         <TabsContent value="insights" forceMount>
-          <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          {isActivated("insights") ? (
+            <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+              <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+            </Suspense>
+          ) : null}
         </TabsContent>
         <TabsContent value="pull-requests" forceMount>
-          <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          {isActivated("pull-requests") ? (
+            <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+          ) : null}
         </TabsContent>
       </Tabs>
     </div>

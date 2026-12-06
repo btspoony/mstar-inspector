@@ -201,6 +201,16 @@ describe("createFailureStore", () => {
     expect(await store.countGithubRateLimited24h()).toBe(matchesOnly);
   });
 
+  test("the rate-limit prefix matches exactly, never case-insensitively", async () => {
+    const db = createFailureDb();
+    const store = createFailureStore(db);
+    await store.record(failureRow("pipeline", `${GITHUB_RATE_LIMIT_PREFIX}secondary limit on comment update`));
+    // `LIKE` treats ASCII case as equal; the machine-written marker is exact, so
+    // a differently-cased sentence is not this counter's fact.
+    await store.record(failureRow("pipeline", `${GITHUB_RATE_LIMIT_PREFIX.toUpperCase()}secondary limit`));
+    expect(await store.countGithubRateLimited24h()).toBe(1);
+  });
+
   test("the trailing-24h pipeline read is served by its partial window index (0048)", () => {
     const db = createFailureDb();
     const exists = db.raw

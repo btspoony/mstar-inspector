@@ -159,6 +159,19 @@ export async function idempotencyHit(
   log: HandlerLog,
   abandoned?: { db: D1Database; deliveryKey: string; waitUntil?: (promise: Promise<unknown>) => void },
 ): Promise<IdempotencyDecision> {
+  // The two reads are independent, so they start together and the delivery
+  // waits on the slower one instead of their sum. The D1 answer is only
+  // CONSULTED on a trajectory that needs it, and a fault is kept so the path
+  // that needs it still fails closed (a retryable admission fault) while a
+  // `done` KV answer stays authoritative.
+  let abandonmentFault: unknown;
+  const abandonmentRead =
+    abandoned === undefined
+      ? null
+      : (async () => hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey))().catch((err: unknown) => {
+          abandonmentFault = err;
+          return false;
+        });
   let value: string | null;
   try {
     value = await kv.get(key);
@@ -184,9 +197,10 @@ export async function idempotencyHit(
   // `done` outranks any abandonment: the review completed.
   if (value === IDEM_DONE) return { hit: true, abandonedDelivery: false };
   const claimed = value === IDEM_ENQUEUED;
-  if (abandoned === undefined) return { hit: claimed, abandonedDelivery: false };
-  // Deliberately uncaught: a D1 read fault is a retryable admission fault.
-  const delivered = await hasSettlementAbandonment(abandoned.db, abandoned.deliveryKey);
+  if (abandonmentRead === null) return { hit: claimed, abandonedDelivery: false };
+  const delivered = await abandonmentRead;
+  // Deliberately rethrown: a D1 read fault is a retryable admission fault.
+  if (abandonmentFault !== undefined) throw abandonmentFault;
   return delivered
     ? { hit: false, abandonedDelivery: true }
     : { hit: claimed, abandonedDelivery: false };

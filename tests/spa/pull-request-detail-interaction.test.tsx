@@ -1,12 +1,16 @@
 import { describe, expect, jest, test } from "bun:test";
 import { act, createElement, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
 import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
+import { cachedApiJson } from "../../src/spa/query-cache";
+import { installDom } from "./dom";
 import {
   DETAIL,
   FAILURES,
+  REVIEWS,
   detailFetch,
   jsonResponse,
   mountDetailView,
@@ -85,6 +89,107 @@ describe("detail fetch stub (pure)", () => {
 });
 
 describe("pull request detail (mounted)", () => {
+  /**
+   * The head answers one microtask turn AFTER a section's completion chain has
+   * run (settled marker set, in-flight key cleared) but BEFORE React commits
+   * the queued section state. The family dedupe must read the completion
+   * itself, not the committed render.
+   */
+  async function mountPreCommitOrdering(strict: boolean) {
+    const sceneValue = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
+    const base = detailFetch(() => sceneValue);
+    // Each head call needs its own body (StrictMode mounts the effect twice),
+    // so the gate hands every waiter a fresh response once released.
+    let headInput: RequestInfo | URL | null = null;
+    let headSettled = false;
+    const headWaiters: Array<(response: Response) => void> = [];
+    const headResponse = async (): Promise<Response> =>
+      await base.fetch(headInput as RequestInfo | URL);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (/\/pull-requests\/[^/]+\/[^/]+\/\d+$/.test(url.pathname)) {
+        headInput ??= input;
+        if (headSettled) return await headResponse();
+        return new Promise<Response>((resolve) => headWaiters.push(resolve));
+      }
+      const response = await base.fetch(input, init);
+      if (!/\/(findings|reviews|failures)\?/.test(String(input))) return response;
+      return {
+        ok: response.ok,
+        status: response.status,
+        type: response.type,
+        headers: response.headers,
+        json: async () => {
+          const data = await response.json();
+          // Two microtask hops land the head callback after the section's
+          // `.then`/`.finally` bookkeeping and before any render commit.
+          queueMicrotask(() =>
+            queueMicrotask(() => {
+              if (headWaiters.length === 0) return;
+              headSettled = true;
+              void headResponse().then((fresh) => {
+                for (const resolve of headWaiters.splice(0)) resolve(fresh.clone());
+              });
+            }),
+          );
+          return data;
+        },
+      } as unknown as Response;
+    }) as typeof globalThis.fetch;
+    return mountDetailView(
+      sceneValue,
+      strict ? (view) => createElement(StrictMode, null, view) : undefined,
+      { fetch: fetchImpl },
+    );
+  }
+
+  for (const strict of [false, true]) {
+    test(`a family completed before the head callback is fetched once (${strict ? "StrictMode" : "non-StrictMode"})`, async () => {
+      const { container, fetches, unmount } = await mountPreCommitOrdering(strict);
+      try {
+        expect(fetches.filter((url) => url.includes("/reviews?")).length).toBe(1);
+        expect(fetches.filter((url) => url.includes("/failures?")).length).toBe(1);
+        expect(container.textContent ?? "").toContain(
+          t("en", "pullRequests.reviewRound", { round: 2 }),
+        );
+      } finally {
+        await unmount();
+      }
+    });
+  }
+
+  test("a default family that already landed is not requested again when the head arrives", async () => {
+    const sceneValue = scene({ findings: page([]), reviews: page(REVIEWS), failures: page([]) });
+    const base = detailFetch(() => sceneValue);
+    let releaseHead: () => void = () => {};
+    const headHeld = new Promise<void>((resolve) => {
+      releaseHead = resolve;
+    });
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (/\/pull-requests\/[^/]+\/[^/]+\/\d+$/.test(url.pathname)) await headHeld;
+      return base.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    const { container, fetches, unmount } = await mountDetailView(sceneValue, undefined, { fetch: fetchImpl });
+    try {
+      // The speculative families answered while the head is still pending.
+      const sectionReads = (section: string) =>
+        fetches.filter((url) => url.includes(`/${section}?`)).length;
+      expect(sectionReads("reviews")).toBe(1);
+      expect(sectionReads("failures")).toBe(1);
+
+      releaseHead();
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      // The head selects reviews (no findings, no failures): already fetched.
+      expect(sectionReads("reviews")).toBe(1);
+      expect(sectionReads("failures")).toBe(1);
+      expect(container.textContent ?? "").toContain(t("en", "pullRequests.reviewRound", { round: 2 }));
+    } finally {
+      await unmount();
+    }
+  });
+
   test("each family trigger answers to its announced name, separator included", async () => {
     const { container, win, unmount } = await mountDetailView(scene());
     try {
@@ -1268,6 +1373,49 @@ describe("the failures scope control reaches history over the wire", () => {
       expect(container.querySelectorAll('[data-slot="failure-stage"]')).toHaveLength(1);
     } finally {
       await unmount();
+    }
+  });
+});
+
+describe("pull request detail warm revalidation", () => {
+  test("a failed stale revalidation keeps the warm detail and shows a notice", async () => {
+    const url = "/dashboard/api/targets/1/pull-requests/acme/web/133";
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+    const realFetch = globalThis.fetch;
+    jest.useFakeTimers();
+    const startedAt = Date.now();
+    jest.setSystemTime(startedAt);
+    try {
+      globalThis.fetch = (async () => jsonResponse(DETAIL)) as unknown as typeof fetch;
+      await cachedApiJson(url).promise;
+      jest.setSystemTime(startedAt + 20_000);
+      globalThis.fetch = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(
+          createElement(PullRequestDetail, {
+            locale: "en",
+            scope: { kind: "target", targetId: "1" },
+            prKey: "acme/web/133",
+            prRef: { owner: "acme", repo: "web", number: 133 },
+            onBack: () => {},
+          }),
+        ),
+      );
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      const text = container.textContent ?? "";
+      expect(text).toContain("Fix the login flow");
+      expect(text).toContain(t("en", "common.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      globalThis.fetch = realFetch;
+      jest.useRealTimers();
+      cleanup();
     }
   });
 });

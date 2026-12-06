@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type ReconcileValues } from "../../contracts/reconcile-settings";
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
@@ -30,6 +30,8 @@ export type UserRow = {
 export type GrantRow = {
   id: string;
   workspace_id: string;
+  /** The workspace's server-resolved name; `null` when the row is gone. */
+  workspace_name: string | null;
   operator_login: string;
   reason: string;
   granted_by: string;
@@ -39,7 +41,9 @@ export type GrantRow = {
 export type Loaded<T> =
   | { status: "loading" }
   | { status: "error"; detail: string }
-  | { status: "ready"; data: T };
+  // `refreshError` keeps the last good data on a failed reload: the screen stays
+  // operable and its retry runs the same read again.
+  | { status: "ready"; data: T; refreshError?: string };
 /**
  * The operator console is the surface that explains a broken deployment, so a
  * failed read carries the status and the server's own sentence — never a bare
@@ -243,7 +247,8 @@ export type RuntimeConfig = {
   maintenance: MaintenanceConfig | null;
   admissionDrops24h: AdmissionDropCounts | null;
   queue: QueueBacklog | null;
-  githubRateLimited24h: number;
+  /** `null` = the count could not be read — never a measured zero. */
+  githubRateLimited24h: number | null;
   officialWorkspaceId: string | null;
 };
 function parseReconcile(row: Json): ReconcileConfig | null {
@@ -459,9 +464,9 @@ function parseReviewsRunning(row: Json): ReviewsRunningConfig | null {
     appsHref: typeof block.appsHref === "string" ? block.appsHref : null,
   };
 }
-function parseGithubRateLimited(row: Json): number {
+function parseGithubRateLimited(row: Json): number | null {
   const value = row.githubRateLimited24h;
-  return typeof value === "number" ? value : 0;
+  return typeof value === "number" ? value : null;
 }
 export async function readRuntime(): Promise<RuntimeConfig> {
   const body = map(await fetchJson(`${BASE}/runtime`), "runtime response");
@@ -801,20 +806,63 @@ export async function setMaintenance(
   }
   return { ...stored, enabled: value.enabled };
 }
-export async function readWorkspaces(): Promise<WorkspaceRow[]> {
-  const body = map(await fetchJson(`${BASE}/workspaces`), "workspaces response");
-  return list(body.workspaces, "workspaces").map((row) => ({
-    id: text(row, "id"),
-    name: text(row, "name"),
-    slug: text(row, "slug"),
-    ownerLogin: maybeText(row, "ownerLogin"),
-    memberCount: num(row, "memberCount"),
-    pendingInviteCount: num(row, "pendingInviteCount"),
-    planId: text(row, "planId"),
-    planName: text(row, "planName"),
-    includedMembers: maybeNum(row, "includedMembers"),
-    createdAt: text(row, "createdAt"),
-  }));
+/** The workspaces list plus the platform's designation, so the card needs no second read. */
+export type WorkspacesPayload = {
+  workspaces: WorkspaceRow[];
+  officialWorkspaceId: string | null;
+  /** Resolved server-side, so a designation outside the page still renders its name. */
+  officialWorkspaceName: string | null;
+  pagination: AdminPagination;
+};
+
+/** One Admin large table's query, matching the server's D16 paging contract. */
+export type AdminListRequest = { page: number; q: string; limit?: number };
+
+/** The server's `pagination` envelope. */
+export type AdminPagination = {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+};
+
+function listQuery({ page, q, limit }: AdminListRequest): string {
+  let query = `page=${page}`;
+  if (limit !== undefined) query += `&limit=${limit}`;
+  return q === "" ? query : `${query}&q=${encodeURIComponent(q)}`;
+}
+
+function paginationOf(body: Json): AdminPagination {
+  const paging = map(body.pagination, "pagination");
+  return {
+    page: num(paging, "page"),
+    limit: num(paging, "limit"),
+    total: num(paging, "total"),
+    totalPages: num(paging, "totalPages"),
+  };
+}
+
+export async function readWorkspaces(request: AdminListRequest): Promise<WorkspacesPayload> {
+  const body = map(await fetchJson(`${BASE}/workspaces?${listQuery(request)}`), "workspaces response");
+  return {
+    workspaces: list(body.workspaces, "workspaces").map((row) => ({
+      id: text(row, "id"),
+      name: text(row, "name"),
+      slug: text(row, "slug"),
+      ownerLogin: maybeText(row, "ownerLogin"),
+      memberCount: num(row, "memberCount"),
+      pendingInviteCount: num(row, "pendingInviteCount"),
+      planId: text(row, "planId"),
+      planName: text(row, "planName"),
+      includedMembers: maybeNum(row, "includedMembers"),
+      createdAt: text(row, "createdAt"),
+    })),
+    officialWorkspaceId:
+      body.officialWorkspaceId === undefined ? null : maybeText(body, "officialWorkspaceId"),
+    officialWorkspaceName:
+      body.officialWorkspaceName === undefined ? null : maybeText(body, "officialWorkspaceName"),
+    pagination: paginationOf(body),
+  };
 }
 /** A bot's scope: `owned` serves its workspace only, `shared` is offered platform-wide. */
 export type BotScope = "owned" | "shared";
@@ -831,9 +879,11 @@ export type BotRow = {
   installationCount: number;
   liveTargetCount: number;
 };
-export async function readBots(): Promise<BotRow[]> {
-  const body = map(await fetchJson(`${BASE}/bots`), "bots response");
-  return list(body.bots, "bots").map((row) => {
+export async function readBots(
+  request: AdminListRequest,
+): Promise<{ bots: BotRow[]; pagination: AdminPagination }> {
+  const body = map(await fetchJson(`${BASE}/bots?${listQuery(request)}`), "bots response");
+  const bots = list(body.bots, "bots").map((row): BotRow => {
     const scope = text(row, "scope");
     if (scope !== "owned" && scope !== "shared") {
       throw new Error("admin API: bot scope is not owned|shared");
@@ -851,6 +901,7 @@ export async function readBots(): Promise<BotRow[]> {
       liveTargetCount: num(row, "liveTargetCount"),
     };
   });
+  return { bots, pagination: paginationOf(body) };
 }
 /**
  * Move one bot between `owned` and `shared`. Only an unshare carries the
@@ -874,38 +925,47 @@ export type UsageRow = {
   ownReviews: number;
 };
 /**
- * The month the route answered for plus every live workspace's two counts, in
- * the server's decided order. One request, no paging: the screen filters what
- * it was given.
+ * The month the route answered for plus one page of live workspaces' two
+ * counts, in the server's decided order.
  */
-export async function readUsage(): Promise<{ month: string; rows: UsageRow[] }> {
-  const body = map(await fetchJson(`${BASE}/usage`), "usage response");
+export async function readUsage(
+  request: AdminListRequest,
+): Promise<{ month: string; workspaces: UsageRow[]; pagination: AdminPagination }> {
+  const body = map(await fetchJson(`${BASE}/usage?${listQuery(request)}`), "usage response");
   return {
     month: text(body, "month"),
-    rows: list(body.workspaces, "usage").map((row) => ({
+    workspaces: list(body.workspaces, "usage").map((row) => ({
       workspaceId: text(row, "workspaceId"),
       workspaceName: text(row, "workspaceName"),
       workspaceSlug: text(row, "workspaceSlug"),
       sharedReviews: num(row, "sharedReviews"),
       ownReviews: num(row, "ownReviews"),
     })),
+    pagination: paginationOf(body),
   };
 }
-export async function readUsers(): Promise<UserRow[]> {
-  const body = map(await fetchJson(`${BASE}/users`), "users response");
-  return list(body.users, "users").map((row) => ({
-    login: text(row, "login"),
-    createdAt: text(row, "createdAt"),
-    workspaceCount: num(row, "workspaceCount"),
-    activeGrantCount: num(row, "activeGrantCount"),
-    isOperator: bool(row, "isOperator"),
-  }));
+
+export async function readUsers(
+  request: AdminListRequest,
+): Promise<{ users: UserRow[]; pagination: AdminPagination }> {
+  const body = map(await fetchJson(`${BASE}/users?${listQuery(request)}`), "users response");
+  return {
+    users: list(body.users, "users").map((row) => ({
+      login: text(row, "login"),
+      createdAt: text(row, "createdAt"),
+      workspaceCount: num(row, "workspaceCount"),
+      activeGrantCount: num(row, "activeGrantCount"),
+      isOperator: bool(row, "isOperator"),
+    })),
+    pagination: paginationOf(body),
+  };
 }
 export async function readGrants(): Promise<GrantRow[]> {
   const body = map(await fetchJson(`${BASE}/support-grants`), "support grants response");
   return list(body.grants, "grants").map((row) => ({
     id: text(row, "id"),
     workspace_id: text(row, "workspace_id"),
+    workspace_name: maybeText(row, "workspace_name"),
     operator_login: text(row, "operator_login"),
     reason: text(row, "reason"),
     granted_by: text(row, "granted_by"),
@@ -1192,19 +1252,26 @@ export function useLoaded<T>(read: () => Promise<T>) {
         if (live) setState({ status: "ready", data });
       },
       (error: unknown) => {
-        if (live) setState({ status: "error", detail: errorDetail(error) });
+        if (!live) return;
+        const detail = errorDetail(error);
+        setState((previous) =>
+          previous.status === "ready"
+            ? { status: "ready", data: previous.data, refreshError: detail }
+            : { status: "error", detail },
+        );
       },
     );
     return () => {
       live = false;
     };
   }, [read, attempt]);
-  return {
-    state,
-    reload: () => setAttempt((count) => count + 1),
-    update: (change: (data: T) => T) =>
+  const reload = useCallback(() => setAttempt((count) => count + 1), []);
+  const update = useCallback(
+    (change: (data: T) => T) =>
       setState((previous) =>
         previous.status === "ready" ? { status: "ready", data: change(previous.data) } : previous,
       ),
-  };
+    [],
+  );
+  return { state, reload, update };
 }

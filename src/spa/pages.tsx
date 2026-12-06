@@ -1,19 +1,58 @@
+import { lazy, Suspense } from "react";
 import type { SpaBoot } from "./boot";
 import type { ClientRoute } from "./router";
 import { t } from "../i18n";
 import styles from "./pages.module.css";
-import { AppDetailPage } from "./pages/AppDetailPage";
-import { BotDetailPage } from "./pages/BotDetailPage";
-import { BotsPage } from "./pages/BotsPage";
-import { AppsPage } from "./pages/AppsPage";
-import { LoginPage } from "./pages/LoginPage";
-import { MembersPage } from "./pages/MembersPage";
-import { SupportPage } from "./pages/SupportPage";
-import { TargetDetailPage, TargetsPage } from "./pages/TargetsPage";
+import { PageSkeleton } from "./components/state/PageSkeleton";
 import { WorkspaceSetupPage } from "./pages/WorkspaceSetupPage";
-import { WorkspaceSettingsPage } from "./pages/WorkspaceSettingsPage";
+
+// Every other page is its own chunk: the shell paints first, then the
+// addressed route's code arrives. The dynamic imports are literal so Vite can
+// see them. The setup route is the one static import: a newcomer's
+// `/dashboard` is the root onboarding address, so its creation surface must be
+// in the first paint instead of a skeleton.
+const AppDetailPage = lazy(() =>
+  import("./pages/AppDetailPage").then((module) => ({ default: module.AppDetailPage })),
+);
+const BotDetailPage = lazy(() =>
+  import("./pages/BotDetailPage").then((module) => ({ default: module.BotDetailPage })),
+);
+const BotsPage = lazy(() =>
+  import("./pages/BotsPage").then((module) => ({ default: module.BotsPage })),
+);
+const AppsPage = lazy(() =>
+  import("./pages/AppsPage").then((module) => ({ default: module.AppsPage })),
+);
+const LoginPage = lazy(() =>
+  import("./pages/LoginPage").then((module) => ({ default: module.LoginPage })),
+);
+const MembersPage = lazy(() =>
+  import("./pages/MembersPage").then((module) => ({ default: module.MembersPage })),
+);
+const SupportPage = lazy(() =>
+  import("./pages/SupportPage").then((module) => ({ default: module.SupportPage })),
+);
+const TargetsPage = lazy(() =>
+  import("./pages/TargetsPage").then((module) => ({ default: module.TargetsPage })),
+);
+const TargetDetailPage = lazy(() =>
+  import("./pages/TargetsPage").then((module) => ({ default: module.TargetDetailPage })),
+);
+const WorkspaceSettingsPage = lazy(() =>
+  import("./pages/WorkspaceSettingsPage").then((module) => ({
+    default: module.WorkspaceSettingsPage,
+  })),
+);
 
 export function DashboardPage({ route, boot }: { route: ClientRoute; boot: SpaBoot }) {
+  return (
+    <Suspense fallback={<PageSkeleton locale={boot.locale} kind="cards" />}>
+      <Page route={route} boot={boot} />
+    </Suspense>
+  );
+}
+
+function Page({ route, boot }: { route: ClientRoute; boot: SpaBoot }) {
   if (boot.needsWorkspace === true && route.page !== "login") {
     return <WorkspaceSetupPage boot={boot} />;
   }

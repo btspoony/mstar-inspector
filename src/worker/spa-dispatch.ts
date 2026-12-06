@@ -1,19 +1,43 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { getCookie } from "hono/cookie";
 import { resolveLocale, type Locale } from "../i18n";
-import { getUserByLogin, type DashboardD1 } from "../dashboard/users";
+import { getUserByLogin, type DashboardD1, type DashboardD1Statement } from "../dashboard/users";
 import {
+  assembleWorkspaceBoot,
   isPlatformOperator,
   operatorSupportWorkspace,
   signedInLanding,
   workspaceBoot,
   pendingInvitesForLogin,
   workspaceMembershipsWithPlans,
+  type DashboardVariables,
   type WorkspaceBoot,
 } from "../dashboard/index";
-import { checkEntitlement } from "../dashboard/entitlement";
-import { countFreeMembershipsForLogin } from "../dashboard/workspace-store";
-import { isFlagEnabled } from "../admin/flags";
+import { checkEntitlement, isFreeTierPlan } from "../dashboard/entitlement";
+import {
+  countFreeMembershipsForLogin,
+  countLiveWorkspacesStatement,
+  parseSoleWorkspaceAccessRows,
+  parseWorkspaceAccessByRefRows,
+  parseWorkspaceMembershipsWithPlans,
+  soleWorkspaceAccessStatement,
+  workspaceAccessByRefStatement,
+  workspaceMembershipOptionsStatement,
+  workspaceMembershipsWithPlanNamesStatement,
+  type WorkspaceAccessRow,
+  type WorkspaceMembershipOption,
+  type WorkspaceMembershipWithPlanRow,
+} from "../dashboard/workspace-store";
+import { inviteDiscoveryForLoginStatement } from "../dashboard/invite-store";
+import {
+  activeSupportGrantsForRefStatement,
+  activeSupportGrantsForSoleWorkspaceStatement,
+  hasValidGrantForRefStatement,
+  hasValidGrantForSoleWorkspaceStatement,
+  parseSupportGrantSummaries,
+  type SupportGrantSummaryRow,
+} from "../dashboard/operator-store";
+import { flagEnabledStatement, isFlagEnabled, parseFlagEnabledRow } from "../admin/flags";
 import {
   FIRST_INSTANCE_COOKIE,
   LAST_WORKSPACE_COOKIE,
@@ -31,6 +55,7 @@ import { injectSpaBoot, type SpaBoot } from "../spa/boot";
 import { documentFaceOf, pageDocumentTitle } from "../spa/document-title";
 import { localizeDocument } from "./document-locale";
 import {
+  APP_ASSET_CACHE_CONTROL,
   DASHBOARD_ROOT_PATHS,
   isSpaAssetPath,
   matchSpaRoute,
@@ -41,7 +66,7 @@ import {
 } from "../spa/routes";
 import { deploymentModeOf, type DeploymentMode, type Env } from "./env";
 
-type SpaContext = Context<{ Bindings: Env }>;
+type SpaContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
 
 type ShellAuth =
   | { kind: "shell"; boot: SpaBoot; setCookies?: string[] }
@@ -63,7 +88,11 @@ async function readShellAuth(c: SpaContext): Promise<ShellAuth> {
   if (!session) return noSessionShell(c, locale);
   const db = (c.env as Env & { DB?: DashboardD1 }).DB;
   if (!db) return { kind: "deny", response: c.text("dashboard storage is not configured", 500) };
-  const user = await getUserByLogin(db, session.login);
+  const preloaded = c.get("preloadedAuth");
+  const user =
+    preloaded && preloaded.login === session.login
+      ? preloaded.user
+      : await getUserByLogin(db, session.login);
   if (!user) {
     console.warn(
       JSON.stringify({
@@ -110,6 +139,138 @@ async function workspaceCreationBlock(
   return verdict.ok ? null : "free_slot";
 }
 
+type SpaBootBundle = {
+  extras: WorkspaceBoot;
+  supportRef: string | null;
+  memberships: Array<WorkspaceMembershipOption & { plan: string; planId: string }>;
+  pendingInvites: NonNullable<SpaBoot["pendingInvites"]>;
+  createBlockedReason: SpaBoot["createWorkspaceBlockedReason"];
+  supportGrants?: SupportGrantSummaryRow[];
+};
+
+async function loadBatchedSpaBoot(
+  c: SpaContext,
+  db: DashboardD1,
+  login: string,
+  routeRef: string | undefined,
+  deploymentMode: DeploymentMode,
+  includeSupportGrants: boolean,
+): Promise<SpaBootBundle> {
+  const now = new Date().toISOString();
+  const isOp = isPlatformOperator(c.env, login);
+  const statements: DashboardD1Statement[] = [
+    routeRef !== undefined
+      ? workspaceAccessByRefStatement(db, routeRef, login)
+      : soleWorkspaceAccessStatement(db, login),
+    deploymentMode === "saas"
+      ? workspaceMembershipsWithPlanNamesStatement(db, login)
+      : workspaceMembershipOptionsStatement(db, login),
+    inviteDiscoveryForLoginStatement(db, login, now),
+    flagEnabledStatement(db, "workspace_creation_open"),
+  ];
+  const liveWorkspacesIdx =
+    routeRef === undefined ? statements.push(countLiveWorkspacesStatement(db)) - 1 : undefined;
+  const grantCheckIdx = isOp
+    ? statements.push(
+        routeRef !== undefined
+          ? hasValidGrantForRefStatement(db, routeRef, login, now)
+          : hasValidGrantForSoleWorkspaceStatement(db, login, now),
+      ) - 1
+    : undefined;
+  const supportGrantsIdx = includeSupportGrants
+    ? statements.push(
+        routeRef !== undefined
+          ? activeSupportGrantsForRefStatement(db, routeRef, login, now)
+          : activeSupportGrantsForSoleWorkspaceStatement(db, login, now),
+      ) - 1
+    : undefined;
+
+  const results = await db.batch(statements);
+  const accessRows = (results[0]?.results ?? []) as WorkspaceAccessRow[];
+  const access =
+    routeRef !== undefined
+      ? parseWorkspaceAccessByRefRows(accessRows, routeRef)
+      : parseSoleWorkspaceAccessRows(accessRows);
+  const rawMemberships = (results[1]?.results ?? []) as Array<
+    WorkspaceMembershipOption | WorkspaceMembershipWithPlanRow
+  >;
+  const memberships = parseWorkspaceMembershipsWithPlans(rawMemberships, deploymentMode);
+  const pendingInvites = (results[2]?.results ?? []) as NonNullable<SpaBoot["pendingInvites"]>;
+  const flagEnabled = parseFlagEnabledRow(
+    (results[3]?.results ?? [])[0] as { enabled: number } | undefined,
+  );
+  const freeCount = memberships.filter((m) => isFreeTierPlan(m.planId)).length;
+  const createBlockedReason: SpaBoot["createWorkspaceBlockedReason"] = !flagEnabled
+    ? "flag"
+    : deploymentMode === "self-hosted" || freeCount < 1
+      ? null
+      : "free_slot";
+  const liveWorkspaceCount =
+    liveWorkspacesIdx !== undefined
+      ? Number(((results[liveWorkspacesIdx]?.results ?? [])[0] as { n: number } | undefined)?.n ?? 0)
+      : undefined;
+  const extras = assembleWorkspaceBoot(access, memberships, liveWorkspaceCount);
+  const hasInviteHere =
+    access !== null && pendingInvites.some((invite) => invite.workspaceRef === access.id);
+  const grantRow =
+    grantCheckIdx !== undefined
+      ? ((results[grantCheckIdx]?.results ?? [])[0] as { live: number } | undefined)
+      : undefined;
+  const supportRef =
+    isOp &&
+    access !== null &&
+    access.user !== null &&
+    access.role === null &&
+    !hasInviteHere &&
+    grantRow?.live === 1
+      ? access.id
+      : null;
+  const supportGrants =
+    supportGrantsIdx !== undefined &&
+    supportRef === null &&
+    access !== null &&
+    access.role !== null
+      ? parseSupportGrantSummaries(
+          (results[supportGrantsIdx]?.results ?? []) as SupportGrantSummaryRow[],
+        )
+      : undefined;
+  return {
+    extras,
+    supportRef,
+    memberships,
+    pendingInvites,
+    createBlockedReason,
+    ...(supportGrants === undefined ? {} : { supportGrants }),
+  };
+}
+
+async function loadLegacySpaBoot(
+  c: SpaContext,
+  db: DashboardD1 | undefined,
+  login: string | null,
+  routeRef: string | undefined,
+  deploymentMode: DeploymentMode,
+): Promise<SpaBootBundle> {
+  if (login === null) {
+    return {
+      extras: { access: null, memberships: [] },
+      supportRef: null,
+      memberships: [],
+      pendingInvites: [],
+      createBlockedReason: null,
+    };
+  }
+  const workspace = workspaceBoot(c.env, login, routeRef);
+  const [extras, supportRef, memberships, pendingInvites, createBlockedReason] = await Promise.all([
+    workspace,
+    workspace.then((boot) => operatorSupportWorkspace(c.env, boot)),
+    workspace.then(({ memberships: rows }) => workspaceMembershipsWithPlans(c.env, rows)),
+    pendingInvitesForLogin(c.env, login),
+    !db ? null : workspaceCreationBlock(db, login, deploymentMode),
+  ]);
+  return { extras, supportRef, memberships, pendingInvites, createBlockedReason };
+}
+
 export async function serveSpaIndex(c: SpaContext): Promise<Response> {
   const assets = c.env.ASSETS;
   if (!assets) return new Response("SPA assets unbound", { status: 500 });
@@ -139,15 +300,18 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
   const route = matchSpaRoute(c.req.path);
   const routeRef = route !== null && "workspaceRef" in route ? route.workspaceRef : undefined;
   const login = auth.boot.login !== null && route?.page !== "login" ? auth.boot.login : null;
-  const workspace: Promise<WorkspaceBoot> =
-    login === null
-      ? Promise.resolve({ access: null, memberships: [] })
-      : workspaceBoot(c.env, login, routeRef);
-  const support = workspace.then((extras) => operatorSupportWorkspace(c.env, extras));
-  if (DASHBOARD_ROOT_PATHS.has(c.req.path) && login !== null) {
-    const [extras, supportRef, preferredWorkspaceId] = await Promise.all([
-      workspace,
-      support,
+  const db = (c.env as Env & { DB?: DashboardD1 }).DB;
+  const isRootPath = DASHBOARD_ROOT_PATHS.has(c.req.path);
+  const loadBoot = (): Promise<SpaBootBundle> =>
+    login !== null && db && typeof db.batch === "function"
+      ? loadBatchedSpaBoot(c, db, login, routeRef, deploymentMode, !isRootPath)
+      : loadLegacySpaBoot(c, db, login, routeRef, deploymentMode);
+
+  let bootBundle: SpaBootBundle;
+  let assetResponse: Awaited<ReturnType<NonNullable<Env["ASSETS"]>["fetch"]>>;
+  if (isRootPath && login !== null) {
+    const [loaded, preferredWorkspaceId] = await Promise.all([
+      loadBoot(),
       c.env.DASHBOARD_SESSION_SECRET
         ? readLastWorkspaceValue(
             getCookie(c, LAST_WORKSPACE_COOKIE),
@@ -156,20 +320,21 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
           )
         : Promise.resolve(null),
     ]);
-    if (supportRef !== null) return c.redirect(`/dashboard/${supportRef}/repos`, 302);
-    const landing = await signedInLanding(c.env, login, extras, preferredWorkspaceId);
+    if (loaded.supportRef !== null) {
+      return c.redirect(`/dashboard/${loaded.supportRef}/repos`, 302);
+    }
+    const landing = await signedInLanding(c.env, login, loaded.extras, preferredWorkspaceId);
     if (landing !== "/dashboard") return c.redirect(landing, 302);
-  }
-  const db = (c.env as Env & { DB?: DashboardD1 }).DB;
-  const [extras, supportRef, memberships, pendingInvites, createBlockedReason, assetResponse] =
-    await Promise.all([
-      workspace,
-      support,
-      workspace.then(({ memberships }) => workspaceMembershipsWithPlans(c.env, memberships)),
-      login === null ? [] : pendingInvitesForLogin(c.env, login),
-      login === null || !db ? null : workspaceCreationBlock(db, login, deploymentMode),
+    bootBundle = loaded;
+    assetResponse = await assets.fetch(new URL("/index.html", c.req.url));
+  } else {
+    [bootBundle, assetResponse] = await Promise.all([
+      loadBoot(),
       assets.fetch(new URL("/index.html", c.req.url)),
     ]);
+  }
+  const { extras, supportRef, memberships, pendingInvites, createBlockedReason, supportGrants } =
+    bootBundle;
   const boot: SpaBoot = {
     ...auth.boot,
     deploymentMode,
@@ -197,6 +362,7 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
       : { supportOnly: true }),
     ...(pendingInvites.length === 0 ? {} : { pendingInvites }),
     ...(memberships.length === 0 ? {} : { memberships }),
+    ...(supportGrants === undefined ? {} : { supportGrants }),
   };
   if (c.req.method === "HEAD") {
     return new Response(null, { status: assetResponse.status });
@@ -248,7 +414,7 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
   );
 }
 
-export function spaDispatch(): MiddlewareHandler<{ Bindings: Env }> {
+export function spaDispatch(): MiddlewareHandler<{ Bindings: Env; Variables: DashboardVariables }> {
   return async (c, next) => {
     const method = c.req.method;
     if (method !== "GET" && method !== "HEAD") return next();
@@ -267,7 +433,17 @@ export function spaDispatch(): MiddlewareHandler<{ Bindings: Env }> {
       return serveSpaIndex(c);
     }
     if (pathname === "/index.html") return serveSpaIndex(c);
-    if (isSpaAssetPath(pathname)) return assets.fetch(new URL(c.req.url)) as unknown as Promise<Response>;
+    if (isSpaAssetPath(pathname)) {
+      const asset = await assets.fetch(new URL(c.req.url));
+      if (!asset.ok) return asset as unknown as Response;
+      // A fetch response's headers are immutable; rebuild them with the policy.
+      const headers: Record<string, string> = {};
+      asset.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+      headers["cache-control"] = APP_ASSET_CACHE_CONTROL;
+      return new Response(asset.body, { status: asset.status, headers });
+    }
     return next();
   };
 }

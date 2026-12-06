@@ -50,6 +50,14 @@ const PROFILE_COLUMNS = `id            AS id,
             base_deep     AS base_deep,
             rp_per_credit AS rp_per_credit`;
 
+const PROFILE_COLUMNS_P = `p.id            AS id,
+            p.version       AS version,
+            p.effective_from AS effective_from,
+            p.base_quick    AS base_quick,
+            p.base_standard AS base_standard,
+            p.base_deep     AS base_deep,
+            p.rp_per_credit AS rp_per_credit`;
+
 /** The one error an empty `quota_profiles` table produces, on every read path. */
 export const QUOTA_PROFILES_EMPTY_ERROR = "quota_profiles is empty; apply migration 0063_quota_profiles.sql";
 
@@ -76,24 +84,20 @@ export function pickQuotaProfile<T extends QuotaProfile>(profiles: readonly T[],
  * EARLIEST profile. Throws only when the table is empty.
  */
 export async function resolveQuotaProfile(db: D1Like, at: string): Promise<QuotaProfile> {
-  const atOrBefore = await db
+  const row = await db
     .prepare(
       `SELECT ${PROFILE_COLUMNS} FROM quota_profiles
-        WHERE effective_from <= ?1
-        ORDER BY effective_from DESC
-        LIMIT 1`,
+        WHERE id = COALESCE(
+          (SELECT id FROM quota_profiles WHERE effective_from <= ?1 ORDER BY effective_from DESC LIMIT 1),
+          (SELECT id FROM quota_profiles ORDER BY effective_from ASC LIMIT 1)
+        )`,
     )
     .bind(at)
     .first<QuotaProfileRow>();
-  if (atOrBefore !== null) return quotaProfile(atOrBefore);
-
-  const earliest = await db
-    .prepare(`SELECT ${PROFILE_COLUMNS} FROM quota_profiles ORDER BY effective_from ASC LIMIT 1`)
-    .first<QuotaProfileRow>();
-  if (earliest === null) {
+  if (row === null) {
     throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
   }
-  return quotaProfile(earliest);
+  return quotaProfile(row);
 }
 
 /**
@@ -112,17 +116,66 @@ export async function resolveWorkspaceQuotaProfile(
   month: string,
   at: string,
 ): Promise<QuotaProfile> {
-  const bound = await db
+  const row = await db
     .prepare(
-      `SELECT ${PROFILE_COLUMNS}
-         FROM workspace_quota_binding b
-         JOIN quota_profiles p ON p.id = b.profile_id
-        WHERE b.workspace_id = ?1 AND b.month = ?2`,
+      `SELECT ${PROFILE_COLUMNS} FROM quota_profiles
+        WHERE id = COALESCE(
+          (SELECT b.profile_id FROM workspace_quota_binding b WHERE b.workspace_id = ?1 AND b.month = ?2),
+          (SELECT q.id FROM quota_profiles q WHERE q.effective_from <= ?3 ORDER BY q.effective_from DESC LIMIT 1),
+          (SELECT q.id FROM quota_profiles q ORDER BY q.effective_from ASC LIMIT 1)
+        )`,
     )
-    .bind(workspaceId, month)
+    .bind(workspaceId, month, at)
     .first<QuotaProfileRow>();
-  if (bound !== null) return quotaProfile(bound);
-  return resolveQuotaProfile(db, at);
+  if (row === null) {
+    throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
+  }
+  return quotaProfile(row);
+}
+
+type WorkspaceQuotaProfileJoinRow = QuotaProfileRow & {
+  plan_id: string | null;
+  monthly_rp: number | null;
+};
+
+/**
+ * Statement reading a workspace's active quota profile together with all of its
+ * plan ceilings so a route batch can derive both `rpPerCredit` and `monthlyRp`
+ * in one roundtrip without knowing `planId` ahead of time.
+ */
+export function workspaceQuotaProfileWithPlansStatement(
+  db: Pick<D1Like, "prepare">,
+  workspaceId: string,
+  month: string,
+  at: string,
+) {
+  return db
+    .prepare(
+      `SELECT ${PROFILE_COLUMNS_P},
+              qpp.plan_id AS plan_id,
+              qpp.monthly_rp AS monthly_rp
+         FROM quota_profiles p
+         LEFT JOIN quota_profile_plans qpp ON qpp.profile_id = p.id
+        WHERE p.id = COALESCE(
+          (SELECT b.profile_id FROM workspace_quota_binding b WHERE b.workspace_id = ?1 AND b.month = ?2),
+          (SELECT q.id FROM quota_profiles q WHERE q.effective_from <= ?3 ORDER BY q.effective_from DESC LIMIT 1),
+          (SELECT q.id FROM quota_profiles q ORDER BY q.effective_from ASC LIMIT 1)
+        )`,
+    )
+    .bind(workspaceId, month, at);
+}
+
+/** Decode rows from {@link workspaceQuotaProfileWithPlansStatement}; returns `null` when `quota_profiles` is empty. */
+export function decodeWorkspaceQuotaProfileWithPlans(
+  rows: readonly WorkspaceQuotaProfileJoinRow[],
+): { profile: QuotaProfile; monthlyRpByPlan: Record<string, number | null> } | null {
+  const first = rows[0];
+  if (first === undefined) return null;
+  const monthlyRpByPlan: Record<string, number | null> = {};
+  for (const row of rows) {
+    if (row.plan_id !== null) monthlyRpByPlan[row.plan_id] = row.monthly_rp;
+  }
+  return { profile: quotaProfile(first), monthlyRpByPlan };
 }
 
 /**
@@ -144,22 +197,20 @@ export async function readBotMultiplier(
   workspaceId: string,
 ): Promise<number | null> {
   const row = await db
-    // shortcut: tenant-bypass — addressed by the bot's own id, and the
-    // projection is that single price column: no identity, no ownership.
-    // upgrade: collapse this read and the ownership probe below into one
-    // workspace-scoped statement.
-    .prepare(`SELECT multiplier FROM review_bots WHERE id = ? AND deleted_at IS NULL`)
-    .bind(botId)
-    .first<{ multiplier: number }>();
-  if (row === null || row === undefined) return null;
-  const own = await db
-    // shortcut: tenant-bypass — by the bot's own id, plus the caller's own
-    // workspace; the projection is one constant flag. upgrade: same collapse —
-    // one workspace-scoped statement answers both price and ownership.
-    .prepare(`SELECT 1 AS owned FROM review_bots WHERE id = ?1 AND workspace_id = ?2 AND deleted_at IS NULL`)
+    // shortcut: tenant-bypass — a SHARED bot's price is readable from any
+    // workspace that names it (the id came from the caller's own chain); the
+    // projection is that factor plus one boolean ownership comparison, never a
+    // row filter and never an identity column.
+    // upgrade: when a caller can supply a bot id it did not resolve from its
+    // own chain.
+    .prepare(
+      `SELECT multiplier AS multiplier, CASE WHEN workspace_id = ?2 THEN 1 ELSE 0 END AS owned
+         FROM review_bots WHERE id = ?1 AND deleted_at IS NULL`,
+    )
     .bind(botId, workspaceId)
-    .first<{ owned: number }>();
-  return own === null || own === undefined ? row.multiplier : 1;
+    .first<{ multiplier: number; owned: number }>();
+  if (row === null || row === undefined) return null;
+  return row.owned === 1 ? 1 : row.multiplier;
 }
 
 /**
@@ -179,17 +230,52 @@ export async function resolveWorkspaceMonthlyQuota(
   now: Date,
 ): Promise<{ profile: QuotaProfile; monthlyRp: number | null }> {
   const month = quotaMonth(now);
-  const profile = await resolveWorkspaceQuotaProfile(db, workspaceId, month.month, now.toISOString());
   const row = await db
-    .prepare(`SELECT monthly_rp AS monthlyRp FROM quota_profile_plans WHERE profile_id = ? AND plan_id = ?`)
-    .bind(profile.id, planId)
-    .first<{ monthlyRp: number | null }>();
+    .prepare(
+      `SELECT ${PROFILE_COLUMNS_P},
+              qpp.plan_id AS matched_plan_id,
+              qpp.monthly_rp AS monthlyRp
+         FROM quota_profiles p
+         LEFT JOIN quota_profile_plans qpp ON qpp.profile_id = p.id AND qpp.plan_id = ?4
+        WHERE p.id = COALESCE(
+          (SELECT b.profile_id FROM workspace_quota_binding b WHERE b.workspace_id = ?1 AND b.month = ?2),
+          (SELECT q.id FROM quota_profiles q WHERE q.effective_from <= ?3 ORDER BY q.effective_from DESC LIMIT 1),
+          (SELECT q.id FROM quota_profiles q ORDER BY q.effective_from ASC LIMIT 1)
+        )`,
+    )
+    .bind(workspaceId, month.month, now.toISOString(), planId)
+    .first<QuotaProfileRow & { matched_plan_id: string | null; monthlyRp: number | null }>();
   if (row === null) {
-    throw new Error(
-      `quota profile ${profile.id} has no ceiling for plan '${planId}'; publish a profile that covers it`,
-    );
+    throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
   }
+  const profile = quotaProfile(row);
+  if (row.matched_plan_id === null) throw missingCeilingError(profile.id, planId);
   return { profile, monthlyRp: row.monthlyRp };
+}
+
+/** The one configuration defect a ceiling lookup can name. */
+function missingCeilingError(profileId: string, planId: string): Error {
+  return new Error(
+    `quota profile ${profileId} has no ceiling for plan '${planId}'; publish a profile that covers it`,
+  );
+}
+
+/**
+ * The month ceiling a profile publishes for `planId`; `null` means unlimited.
+ * A profile's plan set is closed and complete, so a plan it does not list is a
+ * configuration defect, never "no ceiling". The same rule as
+ * {@link resolveWorkspaceMonthlyQuota}, for a caller already holding the
+ * profile's whole plan map.
+ */
+export function planMonthlyRp(
+  profileId: string,
+  ceilings: Readonly<Record<string, number | null>>,
+  planId: string,
+): number | null {
+  // `Object.hasOwn`: a plan id naming an inherited property (`toString`,
+  // `constructor`) must fail closed like any other unpublished plan.
+  if (!Object.hasOwn(ceilings, planId)) throw missingCeilingError(profileId, planId);
+  return ceilings[planId] ?? null;
 }
 
 /**

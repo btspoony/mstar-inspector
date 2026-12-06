@@ -27,9 +27,11 @@ export function SupportPage({ boot }: { boot: SpaBoot }) {
   const base = apiBase();
   const [view, setView] = useState<SupportWorkspaceView | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
+    setState("loading");
     void (async () => {
       try {
         const parsed = parseSupportView(await fetchJson(`${base}/api/support/workspace`));
@@ -43,7 +45,7 @@ export function SupportPage({ boot }: { boot: SpaBoot }) {
     return () => {
       live = false;
     };
-  }, [base]);
+  }, [base, attempt]);
 
   if (state === "loading") return <PageSkeleton locale={locale} kind="table" />;
 
@@ -62,7 +64,7 @@ export function SupportPage({ boot }: { boot: SpaBoot }) {
     <div className="flex flex-col gap-6">
       <PageHeader title={t(locale, "support.heading")} description={t(locale, "support.readOnly")} />
       {state === "error" || view === null ? (
-        <ErrorState locale={locale} onRetry={() => window.location.reload()} />
+        <ErrorState locale={locale} onRetry={() => setAttempt((value) => value + 1)} />
       ) : (
         <>
           <div className="flex flex-col">

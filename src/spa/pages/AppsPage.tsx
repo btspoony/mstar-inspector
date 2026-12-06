@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -13,8 +13,9 @@ import {
 } from "@design-system";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
-import { fetchJson, saveDefaultApp } from "../api";
-import { settingsErrorMessage } from "./SettingsPage";
+import { saveDefaultApp } from "../api";
+import { cachedApiJson } from "../query-cache";
+import { settingsErrorMessage } from "./settings-helpers";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
@@ -36,17 +37,17 @@ import {
   type ResolvedDefaultAppPayload,
   type UsableBotsPayload,
 } from "./data";
-import { postInstallationBind } from "./SettingsPage";
+import { postInstallationBind } from "./settings-helpers";
 import { NoticeRegion, type OpNotice } from "./PageNotice";
-import {
-  AppInstallationFlow,
-  parseInstallIntent,
-  withoutInstallIntent,
-} from "./AppInstallationFlow";
+import { parseInstallIntent, withoutInstallIntent } from "./app-install-intent";
 import { legacyBotsTabRedirect } from "../routes";
 import { requestOwnership } from "../request-ownership";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
+
+const AppInstallationFlow = lazy(() =>
+  import("./AppInstallationFlow").then((module) => ({ default: module.AppInstallationFlow })),
+);
 /**
  * Why the create entry is unavailable for the workspace the PATH addresses,
  * recomputed per render — the once-injected `boot.canCreateApp` snapshot goes
@@ -95,14 +96,29 @@ export function canManageWorkspaceFor(boot: SpaBoot, addressedRef: string | null
  * `apiBase()` inside, so the caller decides which workspace is read — the
  * page derives it per render and a test can drive both pathnames.
  */
-export async function loadApps(base: string): Promise<AppsPayload | null> {
-  return parseApps(await fetchJson(`${base}/api/apps`));
+export async function loadApps(
+  base: string,
+  options?: { force?: boolean },
+): Promise<AppsPayload | null> {
+  return parseApps(await cachedApiJson<unknown>(`${base}/api/apps`, options).promise);
 }
 /** One "Bots I can use" read — the server already serves the D18 ordering. */
-export async function loadUsableBots(base: string): Promise<UsableBotsPayload> {
-  const parsed = parseUsableBots(await fetchJson(`${base}/api/review-bots`));
+export async function loadUsableBots(
+  base: string,
+  options?: { force?: boolean },
+): Promise<UsableBotsPayload> {
+  const parsed = parseUsableBots(
+    await cachedApiJson<unknown>(`${base}/api/review-bots`, options).promise,
+  );
   if (parsed === null) throw new Error("unreadable bot list");
   return parsed;
+}
+/** The warm snapshot the page may paint without a skeleton. */
+export function cachedUsableBots(base: string): UsableBotsPayload | null {
+  return parseUsableBots(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot);
+}
+function cachedApps(base: string): AppsPayload | null {
+  return parseApps(cachedApiJson<unknown>(`${base}/api/apps`).snapshot);
 }
 /**
  * The write's re-resolved `default_app` block — the same shape the read
@@ -282,7 +298,10 @@ export function DefaultAppSelector({
 }
 export function AppsPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
-  const [apps, setApps] = useState<AppsReadState>({ kind: "loading" });
+  const [apps, setApps] = useState<AppsReadState>(() => {
+    const snapshot = cachedApps(apiBase());
+    return snapshot === null ? { kind: "loading" } : { kind: "ok", payload: snapshot };
+  });
   /**
    * The panel this address asks for, read from the address itself (the router
    * tracks the pathname only, and a continuation may be reached by Back or by a
@@ -304,27 +323,37 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   const membership = effectiveMembership(boot, addressedRef);
   const defaultAppPlanFixed = membership !== undefined && isFreeTierPlan(membership.planId);
   const appsRequestRef = useRef(0);
-  const load = useCallback(async (): Promise<void> => {
-    const request = ++appsRequestRef.current;
-    const addressed = base;
-    setApps({ kind: "loading" });
-    try {
-      const parsed = await loadApps(base);
-      // A late read from a previous workspace must not replace this one's list.
-      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
-      setApps(
-        parsed === null
-          ? { kind: "error", message: t(locale, "common.loadFailed") }
-          : { kind: "ok", payload: parsed },
-      );
-    } catch (err) {
-      if (appsRequestRef.current !== request || apiBase() !== addressed) return;
-      setApps({
-        kind: "error",
-        message: err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed"),
-      });
-    }
-  }, [base, locale]);
+  const [loadNotice, setLoadNotice] = useState<OpNotice | null>(null);
+  const load = useCallback(
+    async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
+      const request = ++appsRequestRef.current;
+      const addressed = base;
+      const snapshot = cachedApps(base);
+      if (snapshot !== null) setApps({ kind: "ok", payload: snapshot });
+      else if (!background) setApps({ kind: "loading" });
+      try {
+        const parsed = await loadApps(base, { force });
+        // A late read from a previous workspace must not replace this one's list.
+        if (appsRequestRef.current !== request || apiBase() !== addressed) return;
+        if (parsed === null) {
+          const keepTree = background || snapshot !== null;
+          if (keepTree) setLoadNotice({ kind: "error", message: t(locale, "common.loadFailed") });
+          else setApps({ kind: "error", message: t(locale, "common.loadFailed") });
+          return;
+        }
+        setApps({ kind: "ok", payload: parsed });
+        setLoadNotice(null);
+      } catch (err) {
+        if (appsRequestRef.current !== request || apiBase() !== addressed) return;
+        const message =
+          err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
+        // A background failure rides the page notice; the loaded tree stays.
+        if (background || snapshot !== null) setLoadNotice({ kind: "error", message });
+        else setApps({ kind: "error", message });
+      }
+    },
+    [base, locale],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -342,6 +371,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
   useEffect(() => {
     defaultAppRequestRef.current += 1;
     setDefaultWrite({ saving: false, saved: false, failure: null });
+    setLoadNotice(null);
   }, [base]);
   const chooseDefaultApp = useCallback(
     async (botId: string): Promise<void> => {
@@ -407,7 +437,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
           return;
         }
         // "setup" and "authorize" have already navigated the caller.
-        if (outcome === "bound") await load();
+        if (outcome === "bound") await load({ background: true });
       } finally {
         // Only the owning request may clear busy: a stale one landing after a
         // newer bind started would re-enable the row the newer one owns.
@@ -457,7 +487,7 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
     closeInstallFlow();
     setInstallNotice({ kind: "success", message: t(locale, "apps.installFlow.installed") });
     // The list's installation facts moved; re-read rather than patch a guess.
-    void load();
+    void load({ background: true });
   }, [closeInstallFlow, load, locale]);
   // A switch re-addresses the page: the previous workspace's completion is not
   // this workspace's news.
@@ -500,16 +530,18 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
       }}
       installationFlow={
         <>
-          <NoticeRegion notice={installNotice} />
+          <NoticeRegion notice={loadNotice ?? installNotice} />
           {installIntent === null ? null : (
-            <AppInstallationFlow
-              locale={locale}
-              base={base}
-              githubAppId={installIntent}
-              claimWorkspaceId={membership?.id ?? null}
-              onClose={closeInstallFlow}
-              onInstalled={installedInstallFlow}
-            />
+            <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
+              <AppInstallationFlow
+                locale={locale}
+                base={base}
+                githubAppId={installIntent}
+                claimWorkspaceId={membership?.id ?? null}
+                onClose={closeInstallFlow}
+                onInstalled={installedInstallFlow}
+              />
+            </Suspense>
           )}
         </>
       }

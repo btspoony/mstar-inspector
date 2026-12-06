@@ -4547,7 +4547,6 @@ async function settleGateRefusal(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  progress: ReviewAttemptProgress,
   refusal: Error,
 ): Promise<"settled" | "unknown"> {
   const deliveryKey = deliveryKeyOf(ref.payload);
@@ -4764,7 +4763,7 @@ async function collectPhase(
     const degradedRefusal = credentialEchoRefusal(gateSecrets, [redactedStdout, redactedError]);
     if (degradedRefusal !== null) {
       await accountRecheckRound([], true);
-      const outcome = await settleGateRefusal(deps, ref, prepared, progress, degradedRefusal);
+      const outcome = await settleGateRefusal(deps, ref, prepared, degradedRefusal);
       return { kind: "settled", outcome: { kind: outcome === "unknown" ? "unknown" : "ok" } };
     }
     refusePublicationPastDeadline(ref.deadlineMs);
@@ -4901,7 +4900,7 @@ async function collectPhase(
   );
   const reconciled = await accountRecheckRound(output.findings, publishRefusal !== null);
   if (publishRefusal !== null) {
-    const outcome = await settleGateRefusal(deps, ref, prepared, progress, publishRefusal);
+    const outcome = await settleGateRefusal(deps, ref, prepared, publishRefusal);
     return { kind: "settled", outcome: { kind: outcome === "unknown" ? "unknown" : "ok" } };
   }
   const contextCoverage: Coverage = staleContext
@@ -5100,7 +5099,7 @@ export async function publishAttempt(
   const progress = beginProgress();
   const sent: { publicationId: string | null } = { publicationId: null };
   try {
-    return await publishPhase(deps, ref, publicationId, progress, sent);
+    return await publishPhase(deps, ref, publicationId, sent);
   } catch (err) {
     const failure = phaseFailureRecord(
       {
@@ -5176,7 +5175,6 @@ async function publishPhase(
   deps: ProcessDeps,
   ref: AttemptRef,
   publicationId: string,
-  progress: ReviewAttemptProgress,
   sentRecord: { publicationId: string | null },
 ): Promise<ProcessOutcome> {
   const { payload, attemptId, level } = ref;

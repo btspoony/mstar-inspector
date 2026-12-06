@@ -489,7 +489,9 @@ describe("migration 0066 (the preview's month index)", () => {
         .map((row) => row.detail)
         .join(" | ");
     expect(plan(usageByWorkspaceSql())).toContain("idx_usage_events_occurred_rp");
-    expect(plan(usageByWorkspaceSql("workspace_id = 'default'"))).toContain("usage_events_workspace_occurred");
+    expect(plan(usageByWorkspaceSql("workspace_id = 'default'"))).toContain(
+      "idx_usage_events_ws_occurred_cover",
+    );
   });
 });
 

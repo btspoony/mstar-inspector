@@ -331,6 +331,21 @@ export async function getInviteInWorkspace(
     .first<WorkspaceInviteRow>();
 }
 
+export function inviteDiscoveryForLoginStatement(
+  db: Pick<InviteStoreD1, "prepare">,
+  login: string,
+  now: string,
+): InviteStoreStatement {
+  return db
+    .prepare(
+      `SELECT i.id AS inviteId, w.id AS workspaceRef, i.role AS role, i.expires_at AS expiresAt
+         FROM workspace_invites i JOIN workspaces w ON w.id = i.workspace_id
+        WHERE i.github_login = ? COLLATE NOCASE AND i.${LIVE} AND w.deleted_at IS NULL
+        ORDER BY i.created_at ASC, i.id ASC`,
+    )
+    .bind(login, now);
+}
+
 /**
  * The login's live pending invites across every workspace, each paired with its
  * workspace's path ref — the SPA boot payload's discovery rows.
@@ -342,15 +357,12 @@ export async function listInviteDiscoveryForLogin(
   login: string,
   now: string,
 ): Promise<Array<{ inviteId: string; workspaceRef: string; role: InviteRole; expiresAt: string }>> {
-  const { results } = await db
-    .prepare(
-      `SELECT i.id AS inviteId, w.id AS workspaceRef, i.role AS role, i.expires_at AS expiresAt
-         FROM workspace_invites i JOIN workspaces w ON w.id = i.workspace_id
-        WHERE i.github_login = ? COLLATE NOCASE AND i.${LIVE} AND w.deleted_at IS NULL
-        ORDER BY i.created_at ASC, i.id ASC`,
-    )
-    .bind(login, now)
-    .all<{ inviteId: string; workspaceRef: string; role: InviteRole; expiresAt: string }>();
+  const { results } = await inviteDiscoveryForLoginStatement(db, login, now).all<{
+    inviteId: string;
+    workspaceRef: string;
+    role: InviteRole;
+    expiresAt: string;
+  }>();
   return results;
 }
 

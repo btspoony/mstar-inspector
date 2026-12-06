@@ -79,7 +79,6 @@ function renderFace(payload: SettingsPayload): string {
       locale: "en",
       appId: "7301",
       payload,
-      groups: [],
       notice: null,
       search: { tab: "settings", window: "30", repo: "", pr: "" },
       from: "installed",

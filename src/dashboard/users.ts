@@ -52,15 +52,21 @@ export function parseLoginList(value: string | undefined): string[] {
 }
 
 
+export function userByLoginStatement(
+  db: Pick<DashboardD1, "prepare">,
+  login: string,
+): DashboardD1Statement {
+  return db
+    .prepare("SELECT * FROM users WHERE github_login = ? COLLATE NOCASE")
+    .bind(login);
+}
+
 /** Case-insensitive lookup (GitHub logins are case-insensitive upstream). */
 export async function getUserByLogin(
   db: DashboardD1,
   login: string,
 ): Promise<DashboardUserRow | null> {
-  return db
-    .prepare("SELECT * FROM users WHERE github_login = ? COLLATE NOCASE")
-    .bind(login)
-    .first<DashboardUserRow>();
+  return userByLoginStatement(db, login).first<DashboardUserRow>();
 }
 
 /**

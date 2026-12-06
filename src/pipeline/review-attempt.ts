@@ -566,12 +566,6 @@ export function launchVerdict(state: ReviewLaunchState | null): LaunchVerdict {
 }
 
 /**
- * The attempt's TERMINAL outcome as its own row records it — the only authority
- * retention reads. `null` means no outcome is durable yet, whatever the state.
- */
-export type ReviewLaunchOutcome = "persisted" | "failed";
-
-/**
  * Where one attempt is in the paid-step machine, as the row records it. The
  * state IS the retention contract (plan Task 4b): `provisioned` has not sent
  * the paid exec, `launched` has and carries no outcome yet, and the two

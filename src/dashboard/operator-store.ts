@@ -83,6 +83,111 @@ export const NEWEST_GRANT_APPEND = `g.rowid = (
 
 const AUDIT_COLUMNS = `id, workspace_id, actor_login, action, created_at`;
 
+export type SupportGrantSummaryRow = {
+  operator_login: string;
+  reason: string;
+  expires_at: string;
+};
+
+export function hasValidGrantForRefStatement(
+  db: Pick<OperatorStoreD1, "prepare">,
+  ref: string,
+  login: string,
+  now: string,
+): OperatorStoreStatement {
+  return db
+    .prepare(
+      `SELECT g.expires_at > ?1 AS live
+         FROM support_grants g
+         JOIN workspaces w ON w.id = g.workspace_id
+        WHERE (w.slug = ?2 OR w.id = ?2) AND w.deleted_at IS NULL
+          AND g.operator_login = ?3
+        ORDER BY g.rowid DESC LIMIT 1`,
+    )
+    .bind(now, ref, login);
+}
+
+export function hasValidGrantForSoleWorkspaceStatement(
+  db: Pick<OperatorStoreD1, "prepare">,
+  login: string,
+  now: string,
+): OperatorStoreStatement {
+  return db
+    .prepare(
+      `SELECT g.expires_at > ?1 AS live
+         FROM support_grants g
+         JOIN workspaces w ON w.id = g.workspace_id
+        WHERE w.deleted_at IS NULL
+          AND g.operator_login = ?2
+        ORDER BY g.rowid DESC LIMIT 1`,
+    )
+    .bind(now, login);
+}
+
+export function activeSupportGrantsForRefStatement(
+  db: Pick<OperatorStoreD1, "prepare">,
+  ref: string,
+  login: string,
+  now: string,
+): OperatorStoreStatement {
+  return db
+    .prepare(
+      `SELECT g.operator_login AS operator_login, g.reason AS reason, g.expires_at AS expires_at
+         FROM support_grants g
+        WHERE g.expires_at > ?1
+          AND g.workspace_id = (
+            SELECT w.id
+              FROM workspaces w
+              JOIN users u ON u.github_login = ?3 COLLATE NOCASE
+              JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = u.id
+             WHERE (w.slug = ?2 OR w.id = ?2) AND w.deleted_at IS NULL
+             LIMIT 1
+          )
+          AND (
+            SELECT COUNT(*) FROM workspaces w2
+             WHERE (w2.slug = ?2 OR w2.id = ?2) AND w2.deleted_at IS NULL
+          ) = 1
+          AND ${NEWEST_GRANT_APPEND}
+        ORDER BY g.expires_at DESC, g.id ASC`,
+    )
+    .bind(now, ref, login);
+}
+
+export function activeSupportGrantsForSoleWorkspaceStatement(
+  db: Pick<OperatorStoreD1, "prepare">,
+  login: string,
+  now: string,
+): OperatorStoreStatement {
+  return db
+    .prepare(
+      `SELECT g.operator_login AS operator_login, g.reason AS reason, g.expires_at AS expires_at
+         FROM support_grants g
+        WHERE g.expires_at > ?1
+          AND g.workspace_id = (
+            SELECT w.id
+              FROM workspaces w
+              JOIN users u ON u.github_login = ?2 COLLATE NOCASE
+              JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = u.id
+             WHERE w.deleted_at IS NULL
+             LIMIT 1
+          )
+          AND (SELECT COUNT(*) FROM workspaces w2 WHERE w2.deleted_at IS NULL) = 1
+          AND ${NEWEST_GRANT_APPEND}
+        ORDER BY g.expires_at DESC, g.id ASC`,
+    )
+    .bind(now, login);
+}
+
+export function parseSupportGrantSummaries(
+  rows: ReadonlyArray<SupportGrantSummaryRow>,
+): SupportGrantSummaryRow[] {
+  return rows.map((row) => ({
+    operator_login: row.operator_login,
+    reason: row.reason,
+    expires_at: row.expires_at,
+  }));
+}
+
 /**
  * Whether `login` holds an open support window on `workspaceId` — the
  * `operator-granted` half of the gate's principal classification. The lookup
@@ -219,21 +324,31 @@ export async function listActiveSupportGrants(
  * Every open support window across ALL workspaces, longest-lived first — the
  * console's list. Same one-row-per-(workspace, operator) rule as
  * `listActiveSupportGrants`, without the workspace filter, so one statement
- * answers the whole console table.
+ * answers the whole console table. Each row carries the workspace's own name,
+ * resolved in SQL so a name never depends on a client page of workspaces.
  */
 export async function listAllActiveSupportGrants(
   db: OperatorStoreD1,
   now: string,
-): Promise<SupportGrantRow[]> {
+): Promise<Array<SupportGrantRow & { workspace_name: string | null }>> {
   const { results } = await db
     .prepare(
-      `SELECT ${GRANT_COLUMNS} FROM support_grants g
+      `SELECT g.id AS id,
+              g.workspace_id AS workspace_id,
+              g.operator_login AS operator_login,
+              g.reason AS reason,
+              g.granted_by AS granted_by,
+              g.created_at AS created_at,
+              g.expires_at AS expires_at,
+              w.name AS workspace_name
+         FROM support_grants g
+         LEFT JOIN workspaces w ON w.id = g.workspace_id
         WHERE g.expires_at > ?
           AND ${NEWEST_GRANT_APPEND}
-        ORDER BY expires_at DESC, id ASC`,
+        ORDER BY g.expires_at DESC, g.id ASC`,
     )
     .bind(now)
-    .all<SupportGrantRow>();
+    .all<SupportGrantRow & { workspace_name: string | null }>();
   return results;
 }
 

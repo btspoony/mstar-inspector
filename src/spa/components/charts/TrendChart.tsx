@@ -1,5 +1,7 @@
+import { memo } from "react";
 import { Bar as RBar, BarChart as RBarChart, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
+import { CHART_FRAME_HEIGHT } from "./chartMetrics";
 import { chartClasses } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
 import { useContainerWidth } from "./useContainerWidth";
@@ -11,7 +13,7 @@ export interface TrendPoint {
 }
 
 const LEGEND_H = 24;
-const CHART_H = 190 - LEGEND_H;
+const CHART_H = CHART_FRAME_HEIGHT - LEGEND_H;
 const PAD_TOP = 4;
 const PAD_R = 8;
 const AXIS_H = 20;
@@ -21,7 +23,7 @@ const X_LABEL_MAX_VISIBLE = 8;
 const REVIEWS = chartClasses(5);
 const FINDINGS = chartClasses(3);
 
-export function TrendChart({
+export const TrendChart = memo(function TrendChart({
   points,
   seriesLabels,
   ariaLabel,
@@ -86,4 +88,4 @@ export function TrendChart({
       </RBarChart>
     </div>
   );
-}
+});

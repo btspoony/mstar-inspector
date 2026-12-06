@@ -3,7 +3,7 @@ import {
   DEFAULT_CHECK_MIN_SCORE,
   isCheckMinScoreValue,
 } from "../contracts/review-gate";
-import type { DashboardD1 } from "./users";
+import type { DashboardD1, DashboardD1Statement } from "./users";
 import type { DeploymentMode } from "../worker/env";
 import { SWEEP_FIELDS, type SweepField, type SweepLimits, type SweepValues } from "../contracts/sweep-settings";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
@@ -96,39 +96,59 @@ export type SeatSettingsRead = {
 };
 
 /**
- * Both `review.seats.*` settings in ONE statement (one read per attempt). Only
- * absent rows are the documented defaults; an untrusted stored value or a read
- * failure answers both defaults with `degraded: true` and never throws — the
- * attempt must still pick a seat count.
+ * Both small-diff seat settings parsed from one settings read. Only absent rows
+ * are the documented defaults; an untrusted stored value or a failed read
+ * answers both defaults with `degraded: true` — the attempt must still pick a
+ * seat count.
  */
-export async function getReviewSeatSettings(db: DashboardD1): Promise<SeatSettingsRead> {
+export function parseReviewSeatSettings(settings: RuntimeSettings | null): SeatSettingsRead {
   const degraded = (maxLines: number, seats: number): SeatSettingsRead => ({
     smallDiffMaxLines: maxLines,
     smallDiffSeats: seats,
     degraded: true,
   });
+  if (settings === null) {
+    return degraded(SEATS_SMALL_DIFF_LINES_DEFAULT, SEATS_SMALL_DIFF_SEATS_DEFAULT);
+  }
+  const linesStored = settings.has(SEATS_SMALL_DIFF_LINES_KEY)
+    ? parseInRange(
+        settings.get(SEATS_SMALL_DIFF_LINES_KEY),
+        SEATS_SMALL_DIFF_LINES_MIN,
+        SEATS_SMALL_DIFF_LINES_MAX,
+      )
+    : SEATS_SMALL_DIFF_LINES_DEFAULT;
+  const seatsStored = settings.has(SEATS_SMALL_DIFF_SEATS_KEY)
+    ? parseInRange(
+        settings.get(SEATS_SMALL_DIFF_SEATS_KEY),
+        SEATS_SMALL_DIFF_SEATS_MIN,
+        SEATS_SMALL_DIFF_SEATS_MAX,
+      )
+    : SEATS_SMALL_DIFF_SEATS_DEFAULT;
+  if (
+    linesStored === undefined ||
+    seatsStored === undefined ||
+    Number.isNaN(linesStored) ||
+    Number.isNaN(seatsStored)
+  ) {
+    return degraded(SEATS_SMALL_DIFF_LINES_DEFAULT, SEATS_SMALL_DIFF_SEATS_DEFAULT);
+  }
+  return {
+    smallDiffMaxLines: linesStored,
+    smallDiffSeats: seatsStored,
+    degraded: false,
+  };
+}
+
+/** Both `review.seats.*` settings in ONE statement (one read per attempt). */
+export async function getReviewSeatSettings(db: DashboardD1): Promise<SeatSettingsRead> {
   try {
     const { results } = await db
       .prepare(`SELECT key, value FROM review_runtime_settings WHERE key IN (?1, ?2)`)
       .bind(SEATS_SMALL_DIFF_LINES_KEY, SEATS_SMALL_DIFF_SEATS_KEY)
       .all<{ key: string; value: unknown }>();
-    const rows = new Map(results.map(({ key, value }) => [key, value]));
-    const linesStored = rows.has(SEATS_SMALL_DIFF_LINES_KEY)
-      ? parseInRange(rows.get(SEATS_SMALL_DIFF_LINES_KEY), SEATS_SMALL_DIFF_LINES_MIN, SEATS_SMALL_DIFF_LINES_MAX)
-      : SEATS_SMALL_DIFF_LINES_DEFAULT;
-    const seatsStored = rows.has(SEATS_SMALL_DIFF_SEATS_KEY)
-      ? parseInRange(rows.get(SEATS_SMALL_DIFF_SEATS_KEY), SEATS_SMALL_DIFF_SEATS_MIN, SEATS_SMALL_DIFF_SEATS_MAX)
-      : SEATS_SMALL_DIFF_SEATS_DEFAULT;
-    if (linesStored === undefined || seatsStored === undefined || Number.isNaN(linesStored) || Number.isNaN(seatsStored)) {
-      return degraded(SEATS_SMALL_DIFF_LINES_DEFAULT, SEATS_SMALL_DIFF_SEATS_DEFAULT);
-    }
-    return {
-      smallDiffMaxLines: linesStored,
-      smallDiffSeats: seatsStored,
-      degraded: false,
-    };
+    return parseReviewSeatSettings(runtimeSettingsMap(results));
   } catch {
-    return degraded(SEATS_SMALL_DIFF_LINES_DEFAULT, SEATS_SMALL_DIFF_SEATS_DEFAULT);
+    return parseReviewSeatSettings(null);
   }
 }
 
@@ -156,6 +176,30 @@ function parseWorkspaceStored(value: unknown): number | undefined {
   const parsed = typeof value === "number" ? value : Number(value);
   if (!Number.isInteger(parsed) || parsed < CONCURRENCY_MIN) return Number.NaN;
   return Math.min(parsed, WORKSPACE_CONCURRENCY_MAX);
+}
+
+/**
+ * Every setting of one read, keyed by its PK. The parsers below take this map,
+ * so a single statement can feed them all; `null` is the read itself failing,
+ * which each parser answers with its documented degraded shape.
+ */
+export type RuntimeSettings = ReadonlyMap<string, unknown>;
+
+/** Wrap the rows one `SELECT key, value …` answered. */
+export function runtimeSettingsMap(
+  rows: ReadonlyArray<{ key: string; value: unknown }>,
+): RuntimeSettings {
+  return new Map(rows.map(({ key, value }) => [key, value]));
+}
+
+/** One getter's `first()` row adapted for the map parsers; a missing row stays missing. */
+function singleSetting(key: string, row: RuntimeSettingRow | null): RuntimeSettings {
+  return row === null ? new Map() : new Map([[key, row.value]]);
+}
+
+/** An aggregate row the fake or a malformed read answered without its fields. */
+function missingSettingRow(keys: readonly string[]): RuntimeSettings {
+  return new Map(keys.map((key) => [key, undefined]));
 }
 
 /**
@@ -251,21 +295,34 @@ export type EffectiveConcurrency = {
 type RuntimeSettingRow = { value?: unknown };
 
 /**
- * The system cap on its own: an absent row reads as the default, anything
- * untrusted as 1 with `degraded: true`, and a read failure answers the same
- * conservative pair (the module's read contract).
+ * The system cap, parsed from one settings read. An absent row is the default,
+ * anything untrusted is 1 with `degraded: true`, and a failed read answers the
+ * same conservative pair (the module's read contract).
  */
+export function parseSystemConcurrency(settings: RuntimeSettings | null): ConcurrencyRead {
+  if (settings === null) return { concurrency: CONCURRENCY_MIN, degraded: true, reason: "read-failed" };
+  if (!settings.has(SYSTEM_CONCURRENCY_KEY)) {
+    return { concurrency: SYSTEM_CONCURRENCY_DEFAULT, degraded: false };
+  }
+  const value = settings.get(SYSTEM_CONCURRENCY_KEY);
+  if (value === undefined) return { concurrency: CONCURRENCY_MIN, degraded: true, reason: "malformed" };
+  const parsed = parseInRange(value, CONCURRENCY_MIN, SYSTEM_CONCURRENCY_MAX);
+  if (parsed === undefined) return { concurrency: SYSTEM_CONCURRENCY_DEFAULT, degraded: false };
+  return Number.isNaN(parsed)
+    ? { concurrency: CONCURRENCY_MIN, degraded: true, reason: "untrusted" }
+    : { concurrency: parsed, degraded: false };
+}
+
+/** The system cap on its own: one point read, fed to {@link parseSystemConcurrency}. */
 export async function getSystemConcurrency(db: DashboardD1): Promise<ConcurrencyRead> {
   try {
     const row = await db
       .prepare("SELECT value FROM review_runtime_settings WHERE key = ?")
       .bind(SYSTEM_CONCURRENCY_KEY)
       .first<RuntimeSettingRow>();
-    return resolveRow(row, SYSTEM_CONCURRENCY_DEFAULT, (value) =>
-      parseInRange(value, CONCURRENCY_MIN, SYSTEM_CONCURRENCY_MAX),
-    );
+    return parseSystemConcurrency(singleSetting(SYSTEM_CONCURRENCY_KEY, row));
   } catch {
-    return { concurrency: CONCURRENCY_MIN, degraded: true, reason: "read-failed" };
+    return parseSystemConcurrency(null);
   }
 }
 
@@ -546,13 +603,38 @@ function degradedCheckBudgets(reason: DegradedReason): CheckBudgets {
 }
 
 /**
- * Both check budgets in ONE statement (one read per decision point). Only an
- * absent row is the default; a present value the parse cannot trust, a
- * malformed result row or a read failure answers the defaults with
- * `degraded: true` and never throws — a Check never blocks or delays the
- * review, so there is no conservative fallback smaller than the default worth
+ * Both check budgets parsed from one settings read. Only an absent row is the
+ * default; a field the read could not supply is `malformed`, a present value
+ * the parse cannot trust is `untrusted`, and both answer the documented
+ * defaults with `degraded: true` — a Check never blocks or delays the review,
+ * so there is no conservative fallback smaller than the default worth
  * inventing.
  */
+export function parseCheckBudgets(settings: RuntimeSettings | null): CheckBudgets {
+  if (settings === null) return degradedCheckBudgets("read-failed");
+  if (
+    (settings.has(CHECK_TERMINALIZE_KEY) && settings.get(CHECK_TERMINALIZE_KEY) === undefined) ||
+    (settings.has(CHECK_UPDATE_KEY) && settings.get(CHECK_UPDATE_KEY) === undefined)
+  ) {
+    return degradedCheckBudgets("malformed");
+  }
+  const terminalize = parseInRange(
+    settings.get(CHECK_TERMINALIZE_KEY),
+    CHECK_TERMINALIZE_MIN,
+    CHECK_TERMINALIZE_MAX,
+  );
+  const update = parseInRange(settings.get(CHECK_UPDATE_KEY), CHECK_UPDATE_MIN, CHECK_UPDATE_MAX);
+  if (Number.isNaN(terminalize) || Number.isNaN(update)) {
+    return degradedCheckBudgets("untrusted");
+  }
+  return {
+    terminalizeMs: terminalize ?? CHECK_TERMINALIZE_DEFAULT,
+    updateMs: update ?? CHECK_UPDATE_DEFAULT,
+    degraded: false,
+  };
+}
+
+/** Both check budgets in ONE statement (one read per decision point). */
 export async function getCheckBudgets(db: DashboardD1): Promise<CheckBudgets> {
   try {
     const row = await db
@@ -562,26 +644,16 @@ export async function getCheckBudgets(db: DashboardD1): Promise<CheckBudgets> {
       )
       .bind(CHECK_TERMINALIZE_KEY, CHECK_UPDATE_KEY)
       .first<{ terminalize_value?: unknown; update_value?: unknown }>();
-    if (row === null) return degradedCheckBudgets("malformed");
-    if (row.terminalize_value === undefined || row.update_value === undefined) {
-      return degradedCheckBudgets("malformed");
-    }
-    const terminalize = parseInRange(
-      row.terminalize_value,
-      CHECK_TERMINALIZE_MIN,
-      CHECK_TERMINALIZE_MAX,
+    return parseCheckBudgets(
+      row === null
+        ? missingSettingRow([CHECK_TERMINALIZE_KEY, CHECK_UPDATE_KEY])
+        : new Map([
+            [CHECK_TERMINALIZE_KEY, row.terminalize_value],
+            [CHECK_UPDATE_KEY, row.update_value],
+          ]),
     );
-    const update = parseInRange(row.update_value, CHECK_UPDATE_MIN, CHECK_UPDATE_MAX);
-    if (Number.isNaN(terminalize) || Number.isNaN(update)) {
-      return degradedCheckBudgets("untrusted");
-    }
-    return {
-      terminalizeMs: terminalize ?? CHECK_TERMINALIZE_DEFAULT,
-      updateMs: update ?? CHECK_UPDATE_DEFAULT,
-      degraded: false,
-    };
   } catch {
-    return degradedCheckBudgets("read-failed");
+    return parseCheckBudgets(null);
   }
 }
 
@@ -676,12 +748,46 @@ export type ReviewAttemptCap = {
 export type ReviewAttemptCapSetting = ReviewAttemptCap & { saved: boolean };
 
 /**
- * The end-to-end attempt cap in ONE read, plus whether a stored row produced
- * it. Only an absent row is the default; a present value the parse cannot
- * trust or a read failure answers the default with `degraded: true` and never
- * throws — admission REFUSES a degraded answer (retrying the delivery) and the
- * operator surface reports it as unreadable instead of showing a number.
+ * The end-to-end attempt cap parsed from one settings read, plus whether a
+ * stored row produced it. Only an absent row is the default; a present value
+ * the parse cannot trust or a failed read answers the default with
+ * `degraded: true` — admission REFUSES a degraded answer (retrying the
+ * delivery) and the operator surface reports it as unreadable instead of
+ * showing a number.
  */
+export function parseReviewAttemptCapSetting(
+  settings: RuntimeSettings | null,
+): ReviewAttemptCapSetting {
+  if (settings === null) {
+    return { capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS, saved: false, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(REVIEW_ATTEMPT_CAP_KEY)) {
+    return { capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS, saved: false, degraded: false };
+  }
+  const value = settings.get(REVIEW_ATTEMPT_CAP_KEY);
+  if (value === undefined) {
+    return {
+      capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS,
+      saved: false,
+      degraded: true,
+      reason: "malformed",
+    };
+  }
+  const capMs = parseInRange(value, REVIEW_ATTEMPT_CAP_MIN_MS, REVIEW_ATTEMPT_CAP_MAX_MS);
+  if (Number.isNaN(capMs)) {
+    return {
+      capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS,
+      saved: false,
+      degraded: true,
+      reason: "untrusted",
+    };
+  }
+  return capMs === undefined
+    ? { capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS, saved: false, degraded: false }
+    : { capMs, saved: true, degraded: false };
+}
+
+/** The end-to-end attempt cap in ONE read, plus whether a stored row produced it. */
 export async function getReviewAttemptCapSetting(
   db: DashboardD1,
 ): Promise<ReviewAttemptCapSetting> {
@@ -690,31 +796,9 @@ export async function getReviewAttemptCapSetting(
       .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
       .bind(REVIEW_ATTEMPT_CAP_KEY)
       .first<RuntimeSettingRow>();
-    if (row === null) {
-      return { capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS, saved: false, degraded: false };
-    }
-    if (row.value === undefined) {
-      return {
-        capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS,
-        saved: false,
-        degraded: true,
-        reason: "malformed",
-      };
-    }
-    const capMs = parseInRange(row.value, REVIEW_ATTEMPT_CAP_MIN_MS, REVIEW_ATTEMPT_CAP_MAX_MS);
-    if (Number.isNaN(capMs)) {
-      return {
-        capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS,
-        saved: false,
-        degraded: true,
-        reason: "untrusted",
-      };
-    }
-    return capMs === undefined
-      ? { capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS, saved: false, degraded: false }
-      : { capMs, saved: true, degraded: false };
+    return parseReviewAttemptCapSetting(singleSetting(REVIEW_ATTEMPT_CAP_KEY, row));
   } catch {
-    return { capMs: REVIEW_ATTEMPT_CAP_DEFAULT_MS, saved: false, degraded: true, reason: "read-failed" };
+    return parseReviewAttemptCapSetting(null);
   }
 }
 
@@ -752,27 +836,38 @@ export const LOST_REPLY_SETTLE_MAX_MS = 3_600_000;
 export type LostReplySettleRead = { settleMs: number; degraded: boolean; reason?: DegradedReason };
 
 /**
- * The lost-reply window on its own. Only an absent row is the default; an
- * untrusted stored value or a read failure answers the default with
- * `degraded: true` and never throws — the reconciliation pass must still run.
+ * The lost-reply window parsed from one settings read. Only an absent row is
+ * the default; an untrusted value or a failed read answers the default with
+ * `degraded: true` — the reconciliation pass must still run.
  */
+export function parseLostReplySettle(settings: RuntimeSettings | null): LostReplySettleRead {
+  if (settings === null) {
+    return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(LOST_REPLY_SETTLE_KEY)) {
+    return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: false };
+  }
+  const value = settings.get(LOST_REPLY_SETTLE_KEY);
+  if (value === undefined) {
+    return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(value, LOST_REPLY_SETTLE_MIN_MS, LOST_REPLY_SETTLE_MAX_MS);
+  if (Number.isNaN(parsed)) {
+    return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: true, reason: "untrusted" };
+  }
+  return { settleMs: parsed ?? LOST_REPLY_SETTLE_DEFAULT_MS, degraded: false };
+}
+
+/** The lost-reply window on its own. */
 export async function getLostReplySettleMs(db: DashboardD1): Promise<LostReplySettleRead> {
   try {
     const row = await db
       .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
       .bind(LOST_REPLY_SETTLE_KEY)
       .first<RuntimeSettingRow>();
-    if (row === null) return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: false };
-    if (row.value === undefined) {
-      return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: true, reason: "malformed" };
-    }
-    const parsed = parseInRange(row.value, LOST_REPLY_SETTLE_MIN_MS, LOST_REPLY_SETTLE_MAX_MS);
-    if (Number.isNaN(parsed)) {
-      return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: true, reason: "untrusted" };
-    }
-    return { settleMs: parsed ?? LOST_REPLY_SETTLE_DEFAULT_MS, degraded: false };
+    return parseLostReplySettle(singleSetting(LOST_REPLY_SETTLE_KEY, row));
   } catch {
-    return { settleMs: LOST_REPLY_SETTLE_DEFAULT_MS, degraded: true, reason: "read-failed" };
+    return parseLostReplySettle(null);
   }
 }
 
@@ -828,9 +923,33 @@ export type ReviewRouteWorkflowGate = {
  * May a queue delivery create a Workflow instance? The setting is the gate:
  * absent is OFF (a fresh deploy must not route live reviews just because the
  * migration shipped), a stored `on` is the only admission, and every
- * unreadable shape is OFF — a refusal, never permission. The consumer's queue
- * handler reads this per batch; nothing else in the pipeline consults it.
+ * unreadable shape is OFF — a refusal, never permission.
  */
+export function parseReviewRouteWorkflowGate(
+  settings: RuntimeSettings | null,
+): ReviewRouteWorkflowGate {
+  if (settings === null) {
+    return { mode: "off", saved: false, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(REVIEW_ROUTE_WORKFLOW_KEY)) {
+    return { mode: "off", saved: false, degraded: false };
+  }
+  const raw = settings.get(REVIEW_ROUTE_WORKFLOW_KEY);
+  if (raw === undefined) {
+    return { mode: "off", saved: false, degraded: true, reason: "malformed" };
+  }
+  if (raw === "on") return { mode: "on", saved: true, degraded: false };
+  if (raw === "off") return { mode: "off", saved: true, degraded: false };
+  return {
+    mode: "off",
+    saved: false,
+    degraded: true,
+    reason: "untrusted",
+    rejected: typeof raw === "string" ? JSON.stringify(raw) : String(raw),
+  };
+}
+
+/** The consumer's per-batch read of {@link parseReviewRouteWorkflowGate}. */
 export async function getReviewRouteWorkflowGate(
   db: DashboardD1,
 ): Promise<ReviewRouteWorkflowGate> {
@@ -839,22 +958,9 @@ export async function getReviewRouteWorkflowGate(
       .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
       .bind(REVIEW_ROUTE_WORKFLOW_KEY)
       .first<RuntimeSettingRow>();
-    if (row === null) return { mode: "off", saved: false, degraded: false };
-    if (row.value === undefined) {
-      return { mode: "off", saved: false, degraded: true, reason: "malformed" };
-    }
-    const raw = row.value;
-    if (raw === "on") return { mode: "on", saved: true, degraded: false };
-    if (raw === "off") return { mode: "off", saved: true, degraded: false };
-    return {
-      mode: "off",
-      saved: false,
-      degraded: true,
-      reason: "untrusted",
-      rejected: typeof raw === "string" ? JSON.stringify(raw) : String(raw),
-    };
+    return parseReviewRouteWorkflowGate(singleSetting(REVIEW_ROUTE_WORKFLOW_KEY, row));
   } catch {
-    return { mode: "off", saved: false, degraded: true, reason: "read-failed" };
+    return parseReviewRouteWorkflowGate(null);
   }
 }
 
@@ -914,6 +1020,34 @@ export async function reviewRunState(db: DashboardD1, knownMaintenance?: Mainten
   } catch {
     platform = { enabled: false, unreadable: true };
   }
+  // These answers precede the maintenance overlay, so a paused platform must not
+  // pay for the window read either — the paused branch resolves before it looks.
+  if (gate.reason === "read-failed" || platform.unreadable || gate.mode !== "on" || !platform.enabled) {
+    return resolveReviewRunState(gate, platform, OPEN_MAINTENANCE);
+  }
+  const maintenance = knownMaintenance ?? (await getMaintenanceMode(db));
+  return resolveReviewRunState(gate, platform, maintenance);
+}
+
+/** The open window the early (maintenance-independent) branches resolve with. */
+const OPEN_MAINTENANCE: MaintenanceMode = {
+  enabled: false,
+  reason: null,
+  since: null,
+  unreadable: false,
+};
+
+/**
+ * The same precedence over facts already read, so a caller holding the gate,
+ * the platform switch and the maintenance window in one read answers exactly
+ * what the queue acts on. Branches that precede the maintenance overlay do not
+ * consult `maintenance`.
+ */
+export function resolveReviewRunState(
+  gate: ReviewRouteWorkflowGate,
+  platform: ReviewPlatformRead,
+  maintenance: MaintenanceMode,
+): ReviewRunState {
   if (gate.reason === "read-failed") {
     return { state: "unreadable-state", gate, platform, unreadableSource: "gate" };
   }
@@ -922,7 +1056,6 @@ export async function reviewRunState(db: DashboardD1, knownMaintenance?: Mainten
   }
   if (gate.mode !== "on") return { state: "blocked-deployment-gate", gate, platform };
   if (!platform.enabled) return { state: "paused-platform", gate, platform };
-  const maintenance = knownMaintenance ?? (await getMaintenanceMode(db));
   if (maintenance.unreadable) {
     return { state: "unreadable-state", gate, platform, unreadableSource: "maintenance" };
   }
@@ -992,13 +1125,52 @@ function degradedCommentClaimSettings(): CommentClaimSettings {
 }
 
 /**
- * All three comment-claim settings in ONE statement (one read per sweep).
- * Only an absent row is the default; a present value the parse cannot trust, a
- * malformed result row or a read failure answers the defaults with
- * `degraded: true` and never throws — a broken settings read must not stop the
- * cron from recovering a claim, and there is no safer fallback than the
- * documented window/cap.
+ * All three comment-claim settings parsed from one settings read. Only an
+ * absent row is the default; a field the read could not supply, a present
+ * value the parse cannot trust or a failed read answers the defaults with
+ * `degraded: true` — a broken settings read must not stop the cron from
+ * recovering a claim, and there is no safer fallback than the documented
+ * window/cap.
  */
+export function parseCommentClaimSettings(
+  settings: RuntimeSettings | null,
+): CommentClaimSettings {
+  if (settings === null) return degradedCommentClaimSettings();
+  if (
+    (settings.has(COMMENT_CLAIM_RETRY_KEY) && settings.get(COMMENT_CLAIM_RETRY_KEY) === undefined) ||
+    (settings.has(COMMENT_CLAIM_ATTEMPTS_KEY) &&
+      settings.get(COMMENT_CLAIM_ATTEMPTS_KEY) === undefined) ||
+    (settings.has(COMMENT_CLAIM_OUTBOX_KEY) && settings.get(COMMENT_CLAIM_OUTBOX_KEY) === undefined)
+  ) {
+    return degradedCommentClaimSettings();
+  }
+  const retryMs = parseInRange(
+    settings.get(COMMENT_CLAIM_RETRY_KEY),
+    COMMENT_CLAIM_RETRY_MIN,
+    COMMENT_CLAIM_RETRY_MAX,
+  );
+  const maxAttempts = parseInRange(
+    settings.get(COMMENT_CLAIM_ATTEMPTS_KEY),
+    COMMENT_CLAIM_ATTEMPTS_MIN,
+    COMMENT_CLAIM_ATTEMPTS_MAX,
+  );
+  const outboxCap = parseInRange(
+    settings.get(COMMENT_CLAIM_OUTBOX_KEY),
+    COMMENT_CLAIM_OUTBOX_MIN,
+    COMMENT_CLAIM_OUTBOX_MAX,
+  );
+  if (Number.isNaN(retryMs) || Number.isNaN(maxAttempts) || Number.isNaN(outboxCap)) {
+    return degradedCommentClaimSettings();
+  }
+  return {
+    retryMs: retryMs ?? COMMENT_CLAIM_RETRY_DEFAULT,
+    maxAttempts: maxAttempts ?? COMMENT_CLAIM_ATTEMPTS_DEFAULT,
+    outboxCap: outboxCap ?? COMMENT_CLAIM_OUTBOX_DEFAULT,
+    degraded: false,
+  };
+}
+
+/** All three comment-claim settings in ONE statement (one read per sweep). */
 export async function getCommentClaimSettings(db: DashboardD1): Promise<CommentClaimSettings> {
   try {
     const row = await db
@@ -1009,32 +1181,17 @@ export async function getCommentClaimSettings(db: DashboardD1): Promise<CommentC
       )
       .bind(COMMENT_CLAIM_RETRY_KEY, COMMENT_CLAIM_ATTEMPTS_KEY, COMMENT_CLAIM_OUTBOX_KEY)
       .first<{ retry_value?: unknown; attempts_value?: unknown; outbox_value?: unknown }>();
-    if (row === null) return degradedCommentClaimSettings();
-    if (
-      row.retry_value === undefined ||
-      row.attempts_value === undefined ||
-      row.outbox_value === undefined
-    ) {
-      return degradedCommentClaimSettings();
-    }
-    const retryMs = parseInRange(row.retry_value, COMMENT_CLAIM_RETRY_MIN, COMMENT_CLAIM_RETRY_MAX);
-    const maxAttempts = parseInRange(
-      row.attempts_value,
-      COMMENT_CLAIM_ATTEMPTS_MIN,
-      COMMENT_CLAIM_ATTEMPTS_MAX,
+    return parseCommentClaimSettings(
+      row === null
+        ? missingSettingRow([COMMENT_CLAIM_RETRY_KEY, COMMENT_CLAIM_ATTEMPTS_KEY, COMMENT_CLAIM_OUTBOX_KEY])
+        : new Map([
+            [COMMENT_CLAIM_RETRY_KEY, row.retry_value],
+            [COMMENT_CLAIM_ATTEMPTS_KEY, row.attempts_value],
+            [COMMENT_CLAIM_OUTBOX_KEY, row.outbox_value],
+          ]),
     );
-    const outboxCap = parseInRange(row.outbox_value, COMMENT_CLAIM_OUTBOX_MIN, COMMENT_CLAIM_OUTBOX_MAX);
-    if (Number.isNaN(retryMs) || Number.isNaN(maxAttempts) || Number.isNaN(outboxCap)) {
-      return degradedCommentClaimSettings();
-    }
-    return {
-      retryMs: retryMs ?? COMMENT_CLAIM_RETRY_DEFAULT,
-      maxAttempts: maxAttempts ?? COMMENT_CLAIM_ATTEMPTS_DEFAULT,
-      outboxCap: outboxCap ?? COMMENT_CLAIM_OUTBOX_DEFAULT,
-      degraded: false,
-    };
   } catch {
-    return degradedCommentClaimSettings();
+    return parseCommentClaimSettings(null);
   }
 }
 
@@ -1054,25 +1211,34 @@ export const RECHECK_ASSIGNMENT_MAX = 262_144;
 export type RecheckAssignmentRead = { maxBytes: number; degraded: boolean };
 
 /**
- * The recheck seat's ask budget on its own. Only an absent row is the default;
- * an untrusted stored value or a read failure answers the default with
- * `degraded: true` and never throws — a round must still be asked.
+ * The recheck seat's ask budget parsed from one settings read. Only an absent
+ * row is the default; an untrusted value or a failed read answers the default
+ * with `degraded: true` — a round must still be asked.
  */
+export function parseRecheckAssignmentMaxBytes(
+  settings: RuntimeSettings | null,
+): RecheckAssignmentRead {
+  if (settings === null) return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: true };
+  if (!settings.has(RECHECK_ASSIGNMENT_KEY)) {
+    return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: false };
+  }
+  const value = settings.get(RECHECK_ASSIGNMENT_KEY);
+  if (value === undefined) return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: true };
+  const parsed = parseInRange(value, RECHECK_ASSIGNMENT_MIN, RECHECK_ASSIGNMENT_MAX);
+  if (Number.isNaN(parsed)) return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: true };
+  return { maxBytes: parsed ?? RECHECK_ASSIGNMENT_DEFAULT, degraded: false };
+}
+
+/** The recheck seat's ask budget on its own. */
 export async function getRecheckAssignmentMaxBytes(db: DashboardD1): Promise<RecheckAssignmentRead> {
   try {
     const row = await db
       .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
       .bind(RECHECK_ASSIGNMENT_KEY)
       .first<RuntimeSettingRow>();
-    if (row === null) return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: false };
-    if (row === undefined || row.value === undefined) {
-      return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: true };
-    }
-    const parsed = parseInRange(row.value, RECHECK_ASSIGNMENT_MIN, RECHECK_ASSIGNMENT_MAX);
-    if (Number.isNaN(parsed)) return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: true };
-    return { maxBytes: parsed ?? RECHECK_ASSIGNMENT_DEFAULT, degraded: false };
+    return parseRecheckAssignmentMaxBytes(singleSetting(RECHECK_ASSIGNMENT_KEY, row));
   } catch {
-    return { maxBytes: RECHECK_ASSIGNMENT_DEFAULT, degraded: true };
+    return parseRecheckAssignmentMaxBytes(null);
   }
 }
 
@@ -1243,18 +1409,33 @@ export type DefaultReviewLevelRead = { value: ReviewLevel; degraded: boolean };
  * a review must run, so there is no stricter fallback worth inventing. This is
  * the ONE read an App with no depth of its own costs.
  */
+export function defaultReviewLevelStatement(db: Pick<DashboardD1, "prepare">) {
+  return db.prepare("SELECT value FROM review_runtime_settings WHERE key = ?").bind(REVIEW_LEVEL_KEY);
+}
+
+/** The operator default review depth parsed from one settings read. */
+export function parseDefaultReviewLevel(settings: RuntimeSettings | null): DefaultReviewLevelRead {
+  if (settings === null) return { value: REVIEW_LEVEL_DEFAULT, degraded: true };
+  if (!settings.has(REVIEW_LEVEL_KEY)) return { value: REVIEW_LEVEL_DEFAULT, degraded: false };
+  const value = settings.get(REVIEW_LEVEL_KEY);
+  return isReviewLevel(value)
+    ? { value, degraded: false }
+    : { value: REVIEW_LEVEL_DEFAULT, degraded: true };
+}
+
+export function parseDefaultReviewLevelRows(rows: readonly unknown[]): DefaultReviewLevelRead {
+  const row = rows[0] as RuntimeSettingRow | undefined;
+  return row === undefined
+    ? parseDefaultReviewLevel(new Map())
+    : parseDefaultReviewLevel(new Map([[REVIEW_LEVEL_KEY, row.value]]));
+}
+
 export async function readDefaultReviewLevel(db: DashboardD1): Promise<DefaultReviewLevelRead> {
   try {
-    const row = await db
-      .prepare("SELECT value FROM review_runtime_settings WHERE key = ?")
-      .bind(REVIEW_LEVEL_KEY)
-      .first<RuntimeSettingRow>();
-    if (row === null) return { value: REVIEW_LEVEL_DEFAULT, degraded: false };
-    return isReviewLevel(row.value)
-      ? { value: row.value, degraded: false }
-      : { value: REVIEW_LEVEL_DEFAULT, degraded: true };
+    const row = await defaultReviewLevelStatement(db).first<RuntimeSettingRow>();
+    return parseDefaultReviewLevelRows(row === null ? [] : [row]);
   } catch {
-    return { value: REVIEW_LEVEL_DEFAULT, degraded: true };
+    return parseDefaultReviewLevel(null);
   }
 }
 
@@ -1299,27 +1480,35 @@ const RECONCILE_KEYS = RECONCILE_FIELDS.map((field) => RECONCILE_RULES[field].ke
 
 type ReconcileSettingsIssue = { kind: "read_failed" } | { kind: "invalid_rows"; keys: string[] };
 
+/** The reconcile budgets parsed from one settings read. */
+export function parseReconcileSettings(settings: RuntimeSettings | null): {
+  values: ReconcileValues;
+  issue: ReconcileSettingsIssue | null;
+} {
+  if (settings === null) return { values: { ...RECONCILE_DEFAULTS }, issue: { kind: "read_failed" } };
+  const values = { ...RECONCILE_DEFAULTS };
+  const invalid: ReconcileField[] = [];
+  for (const field of RECONCILE_FIELDS) {
+    const { key, min, max } = RECONCILE_RULES[field];
+    if (!settings.has(key)) continue;
+    const parsed = parseInRange(settings.get(key), min, max);
+    if (parsed === undefined || Number.isNaN(parsed)) invalid.push(field);
+    else values[field] = parsed;
+  }
+  invalid.push(...invalidReconcileRelations(values));
+  if (invalid.length > 0) {
+    return { values: { ...RECONCILE_DEFAULTS }, issue: { kind: "invalid_rows", keys: [...new Set(invalid.map((field) => RECONCILE_RULES[field].key))] } };
+  }
+  return { values, issue: null };
+}
+
 export async function getReconcileSettings(db: DashboardD1): Promise<{ values: ReconcileValues; issue: ReconcileSettingsIssue | null }> {
   try {
     const { results } = await db.prepare(`SELECT key, value FROM review_runtime_settings WHERE key IN (${RECONCILE_KEYS.map(() => "?").join(", ")})`)
       .bind(...RECONCILE_KEYS).all<{ key: string; value: unknown }>();
-    const rows = new Map(results.map(({ key, value }) => [key, value]));
-    const values = { ...RECONCILE_DEFAULTS };
-    const invalid: ReconcileField[] = [];
-    for (const field of RECONCILE_FIELDS) {
-      const { key, min, max } = RECONCILE_RULES[field];
-      if (!rows.has(key)) continue;
-      const parsed = parseInRange(rows.get(key), min, max);
-      if (parsed === undefined || Number.isNaN(parsed)) invalid.push(field);
-      else values[field] = parsed;
-    }
-    invalid.push(...invalidReconcileRelations(values));
-    if (invalid.length > 0) {
-      return { values: { ...RECONCILE_DEFAULTS }, issue: { kind: "invalid_rows", keys: [...new Set(invalid.map((field) => RECONCILE_RULES[field].key))] } };
-    }
-    return { values, issue: null };
+    return parseReconcileSettings(runtimeSettingsMap(results));
   } catch {
-    return { values: { ...RECONCILE_DEFAULTS }, issue: { kind: "read_failed" } };
+    return parseReconcileSettings(null);
   }
 }
 
@@ -1365,6 +1554,7 @@ const SWEEP_RULES = {
   inviteLapseCap: { key: "platform.sweep.invite_lapse_cap", fallback: 500, min: 1, max: 500 },
   pullRequestRetentionDays: { key: "platform.sweep.pull_request_retention_days", fallback: 90, min: 1, max: 365 },
   pullRequestRetentionCap: { key: "platform.sweep.pull_request_retention_cap", fallback: 500, min: 1, max: 500 },
+  inflightPruneCap: { key: "platform.sweep.inflight_prune_cap", fallback: 100, min: 1, max: 500 },
 } satisfies Record<SweepField, { key: string; fallback: number; min: number; max: number }>;
 
 export const SWEEP_LIMITS = Object.fromEntries(
@@ -1380,20 +1570,14 @@ type SweepSettingsIssue =
   | { kind: "read_failed"; error: unknown }
   | { kind: "invalid_rows"; keys: string[]; fields: SweepField[] };
 
-export async function getSweepSettings(
-  db: DashboardD1,
-): Promise<{ values: SweepValues; issue: SweepSettingsIssue | null }> {
-  let rows = new Map<string, unknown>();
-  let issue: SweepSettingsIssue | null = null;
-  try {
-    const { results } = await db
-      .prepare(`SELECT key, value FROM review_runtime_settings WHERE key IN (${SWEEP_KEYS.map(() => "?").join(", ")})`)
-      .bind(...SWEEP_KEYS)
-      .all<{ key: string; value: string }>();
-    rows = new Map(results.map(({ key, value }) => [key, value]));
-  } catch (error) {
-    issue = { kind: "read_failed", error };
-  }
+/** The sweep budgets parsed from one settings read. */
+export function parseSweepSettings(
+  settings: RuntimeSettings | null,
+  failure?: unknown,
+): { values: SweepValues; issue: SweepSettingsIssue | null } {
+  const rows = settings ?? new Map<string, unknown>();
+  let issue: SweepSettingsIssue | null =
+    settings === null ? { kind: "read_failed", error: failure } : null;
   const values = {} as SweepValues;
   const invalidFields: SweepField[] = [];
   for (const field of SWEEP_FIELDS) {
@@ -1407,6 +1591,20 @@ export async function getSweepSettings(
     issue = { kind: "invalid_rows", keys: invalidFields.map((field) => SWEEP_RULES[field].key), fields: invalidFields };
   }
   return { values, issue };
+}
+
+export async function getSweepSettings(
+  db: DashboardD1,
+): Promise<{ values: SweepValues; issue: SweepSettingsIssue | null }> {
+  try {
+    const { results } = await db
+      .prepare(`SELECT key, value FROM review_runtime_settings WHERE key IN (${SWEEP_KEYS.map(() => "?").join(", ")})`)
+      .bind(...SWEEP_KEYS)
+      .all<{ key: string; value: string }>();
+    return parseSweepSettings(runtimeSettingsMap(results));
+  } catch (error) {
+    return parseSweepSettings(null, error);
+  }
 }
 
 const SWEEP_BEFORE_SQL = SWEEP_FIELDS.map((field, index) => {
@@ -1471,6 +1669,24 @@ type SettingReadD1 = {
   };
 };
 
+/** The Pro App cap parsed from one settings read. */
+export function parseProAppLimit(settings: RuntimeSettings | null): ProAppLimitRead {
+  if (settings === null) {
+    return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(PRO_APP_LIMIT_KEY)) return { value: PRO_APP_LIMIT_DEFAULT, degraded: false };
+  const value = settings.get(PRO_APP_LIMIT_KEY);
+  if (value === undefined) {
+    return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX);
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    // A present row that is not a stored integer — NULL, empty text, out of range — is not the absent default.
+    return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "untrusted" };
+  }
+  return { value: parsed, degraded: false };
+}
+
 /**
  * The Pro App cap on its own. Only an absent row is the default; an untrusted
  * stored value or a read failure answers the default with `degraded: true` and
@@ -1482,18 +1698,9 @@ export async function getProAppLimit(db: SettingReadD1): Promise<ProAppLimitRead
       .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
       .bind(PRO_APP_LIMIT_KEY)
       .first<RuntimeSettingRow>();
-    if (row === null) return { value: PRO_APP_LIMIT_DEFAULT, degraded: false };
-    if (row.value === undefined) {
-      return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "malformed" };
-    }
-    const parsed = parseInRange(row.value, PRO_APP_LIMIT_MIN, PRO_APP_LIMIT_MAX);
-    if (parsed === undefined || Number.isNaN(parsed)) {
-      // A present row that is not a stored integer — NULL, empty text, out of range — is not the absent default.
-      return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "untrusted" };
-    }
-    return { value: parsed, degraded: false };
+    return parseProAppLimit(singleSetting(PRO_APP_LIMIT_KEY, row));
   } catch {
-    return { value: PRO_APP_LIMIT_DEFAULT, degraded: true, reason: "read-failed" };
+    return parseProAppLimit(null);
   }
 }
 
@@ -1563,18 +1770,57 @@ export function isRuntimeSettingKey(key: unknown): key is string {
 
 const OFFICIAL_WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * The designation and its live workspace's name: the console card names a
+ * designation that is not on the current table page.
+ */
 const OFFICIAL_WORKSPACE_READ_SQL = `
-  SELECT w.id AS id
+  SELECT w.id AS id, w.name AS name
     FROM review_runtime_settings s
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
    WHERE s.key = ?`;
 
+export function officialWorkspaceIdStatement(db: Pick<DashboardD1, "prepare">) {
+  return db.prepare(OFFICIAL_WORKSPACE_READ_SQL).bind(OFFICIAL_WORKSPACE_KEY);
+}
+
 export async function readOfficialWorkspaceId(db: DashboardD1): Promise<string | null> {
-  const row = await db
-    .prepare(OFFICIAL_WORKSPACE_READ_SQL)
-    .bind(OFFICIAL_WORKSPACE_KEY)
-    .first<{ id: string }>();
+  const row = await officialWorkspaceIdStatement(db).first<{ id: string }>();
   return row?.id ?? null;
+}
+
+/**
+ * Every setting row in ONE statement, plus the live workspace its official
+ * designation resolves to, so the operator's runtime read touches
+ * `review_runtime_settings` once and still answers `null` for a deleted or
+ * unknown target exactly as {@link officialWorkspaceIdStatement} does.
+ */
+const RUNTIME_SETTINGS_SQL = `
+  SELECT s.key, s.value,
+         CASE WHEN s.key = ?1
+              THEN (SELECT w.id FROM workspaces w
+                     WHERE w.id = s.value AND w.deleted_at IS NULL)
+         END AS official_workspace_id
+    FROM review_runtime_settings s`;
+
+export function runtimeSettingsStatement(db: Pick<DashboardD1, "prepare">): DashboardD1Statement {
+  return db.prepare(RUNTIME_SETTINGS_SQL).bind(OFFICIAL_WORKSPACE_KEY);
+}
+
+/** What one settings statement answers: the parsers' input plus the designation. */
+export type RuntimeSettingsSnapshot = {
+  settings: RuntimeSettings;
+  officialWorkspaceId: string | null;
+};
+
+export function parseRuntimeSettingsRows(
+  rows: ReadonlyArray<{ key: string; value: unknown; official_workspace_id?: string | null }>,
+): RuntimeSettingsSnapshot {
+  return {
+    settings: runtimeSettingsMap(rows),
+    officialWorkspaceId:
+      rows.find((row) => row.key === OFFICIAL_WORKSPACE_KEY)?.official_workspace_id ?? null,
+  };
 }
 
 /**
@@ -1799,6 +2045,36 @@ export function maintenanceClosed(mode: MaintenanceMode): boolean {
   return mode.enabled || mode.unreadable;
 }
 
+export const MAINTENANCE_MODE_SQL =
+  "SELECT key, value FROM review_runtime_settings WHERE key IN (?1, ?2, ?3)";
+
+export function maintenanceModeStatement(db: Pick<DashboardD1, "prepare">): DashboardD1Statement {
+  return db
+    .prepare(MAINTENANCE_MODE_SQL)
+    .bind(MAINTENANCE_ENABLED_KEY, MAINTENANCE_REASON_KEY, MAINTENANCE_SINCE_KEY);
+}
+
+export function parseMaintenanceModeRows(
+  rows: ReadonlyArray<{ key: string; value: string }>,
+): MaintenanceMode {
+  return parseMaintenanceSettings(runtimeSettingsMap(rows));
+}
+
+/** The window parsed from one settings read; `null` is the failed read. */
+export function parseMaintenanceSettings(settings: RuntimeSettings | null): MaintenanceMode {
+  if (settings === null) {
+    return { enabled: false, reason: null, since: null, unreadable: true };
+  }
+  const reason = settings.get(MAINTENANCE_REASON_KEY);
+  const since = settings.get(MAINTENANCE_SINCE_KEY);
+  return {
+    enabled: settings.get(MAINTENANCE_ENABLED_KEY) === "1",
+    reason: typeof reason === "string" ? reason : null,
+    since: typeof since === "string" ? since : null,
+    unreadable: false,
+  };
+}
+
 /**
  * The maintenance window in ONE statement. Only an ABSENT `enabled` row is the
  * documented default — off. `reason` / `since` describe a running window only,
@@ -1812,17 +2088,8 @@ export function maintenanceClosed(mode: MaintenanceMode): boolean {
  */
 export async function getMaintenanceMode(db: DashboardD1): Promise<MaintenanceMode> {
   try {
-    const rows = await db
-      .prepare("SELECT key, value FROM review_runtime_settings WHERE key IN (?1, ?2, ?3)")
-      .bind(MAINTENANCE_ENABLED_KEY, MAINTENANCE_REASON_KEY, MAINTENANCE_SINCE_KEY)
-      .all<{ key: string; value: string }>();
-    const stored = new Map(rows.results.map((row) => [row.key, row.value]));
-    return {
-      enabled: stored.get(MAINTENANCE_ENABLED_KEY) === "1",
-      reason: stored.get(MAINTENANCE_REASON_KEY) ?? null,
-      since: stored.get(MAINTENANCE_SINCE_KEY) ?? null,
-      unreadable: false,
-    };
+    const rows = await maintenanceModeStatement(db).all<{ key: string; value: string }>();
+    return parseMaintenanceModeRows(rows.results);
   } catch (error) {
     console.warn(
       JSON.stringify({
@@ -1830,7 +2097,7 @@ export async function getMaintenanceMode(db: DashboardD1): Promise<MaintenanceMo
         detail: error instanceof Error ? error.message : String(error),
       }),
     );
-    return { enabled: false, reason: null, since: null, unreadable: true };
+    return parseMaintenanceSettings(null);
   }
 }
 

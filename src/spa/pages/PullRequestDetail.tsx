@@ -10,6 +10,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -17,11 +18,13 @@ import {
   TabsTrigger,
 } from "@design-system";
 import { fetchJson } from "../api";
+import { cachedApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
+import { PageNotice } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
   githubCommitUrl,
@@ -100,10 +103,13 @@ export type SectionState<K extends RecordSection> = {
 /** Every section's state, keyed by family. */
 export type RecordSections = { [K in RecordSection]: SectionState<K> };
 type PageRequest = { offset: number; severity: string; history?: boolean };
+function requestKey(request: PageRequest): string {
+  return `${request.offset}\u0000${request.severity}\u0000${request.history === true ? 1 : 0}`;
+}
 function useRecordSection<K extends RecordSection>(
   section: K,
   endpoint: (page: { offset: number; limit: number; severity?: string; history?: boolean }) => string,
-): [SectionState<K>, (request: PageRequest) => void] {
+): [SectionState<K>, (request: PageRequest) => void, (request: PageRequest) => void] {
   const [state, setState] = useState<SectionState<K>>({
     offset: 0,
     severity: "",
@@ -113,8 +119,12 @@ function useRecordSection<K extends RecordSection>(
   });
   const ticket = useRef(0);
   const inFlight = useRef<string | null>(null);
+  // The last request that answered SUCCESSFULLY. It is set by the request's own
+  // completion (before any render), so a caller that runs between completion and
+  // the section state's commit still sees the answer and does not re-request it.
+  const settled = useRef<string | null>(null);
   const load = (request: PageRequest): void => {
-    const key = `${request.offset}\u0000${request.severity}\u0000${request.history === true ? 1 : 0}`;
+    const key = requestKey(request);
     if (inFlight.current === key) return;
     inFlight.current = key;
     const mine = (ticket.current += 1);
@@ -130,6 +140,7 @@ function useRecordSection<K extends RecordSection>(
       .then((raw) => {
         if (mine !== ticket.current) return;
         const page = parseRecordPage(section, raw);
+        settled.current = page === null ? null : key;
         setState((previous) => ({
           ...previous,
           offset: request.offset,
@@ -150,6 +161,7 @@ function useRecordSection<K extends RecordSection>(
       })
       .catch(() => {
         if (mine !== ticket.current) return;
+        settled.current = null;
         setState((previous) => ({
           ...previous,
           offset: request.offset,
@@ -162,7 +174,13 @@ function useRecordSection<K extends RecordSection>(
         if (mine === ticket.current) inFlight.current = null;
       });
   };
-  return [state, load];
+  /** Start the request unless it is in flight or its answer already landed. */
+  const ensure = (request: PageRequest): void => {
+    const key = requestKey(request);
+    if (inFlight.current === key || settled.current === key) return;
+    load(request);
+  };
+  return [state, load, ensure];
 }
 function SectionPager<K extends RecordSection>({
   locale,
@@ -254,67 +272,107 @@ export function PullRequestDetail({
 }) {
   const { owner, repo, number } = prRef;
   const scopeKey = readScopeKey(scope);
-  const [read, setRead] = useState<DetailRead | null>(null);
+  const [read, setRead] = useState<DetailRead | null>(() => {
+    const snapshot = parsePullRequestDetail(
+      cachedApiJson<unknown>(
+        scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }),
+      ).snapshot,
+    );
+    return snapshot === null ? null : { pr: prKey, kind: "ok", data: snapshot };
+  });
   const [nonce, setNonce] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
   const current = currentDetailRead(read, prKey);
-  const [findings, loadFindings] = useRecordSection("findings", (page) =>
+  const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),
   );
-  const [reviews, loadReviews] = useRecordSection("reviews", (page) =>
+  const [reviews, loadReviews, ensureReviews] = useRecordSection("reviews", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "reviews", page),
   );
-  const [failures, loadFailures] = useRecordSection("failures", (page) => {
+  const [failures, loadFailures, ensureFailures] = useRecordSection("failures", (page) => {
     const url = scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "failures", page);
     return page.history === true ? `${url}&scope=all` : url;
   });
   const records: RecordSections = { findings, reviews, failures };
+  // The head callback and the pagers read the CURRENT section state, never the
+  // state of the render that created them: a speculative family that landed (or
+  // is in flight) must not be requested a second time when the head picks it.
+  const latestRecords = useRef<RecordSections>(records);
+  latestRecords.current = records;
   const loadPage = (section: RecordSection, page: Partial<PageRequest>): void => {
+    const state = latestRecords.current[section];
     if (section === "findings") {
-      loadFindings({ offset: page.offset ?? findings.offset, severity: page.severity ?? findings.severity });
+      loadFindings({ offset: page.offset ?? state.offset, severity: page.severity ?? state.severity });
     } else if (section === "reviews") {
-      loadReviews({ offset: page.offset ?? reviews.offset, severity: page.severity ?? reviews.severity });
+      loadReviews({ offset: page.offset ?? state.offset, severity: page.severity ?? state.severity });
     } else {
       loadFailures({
-        offset: page.offset ?? failures.offset,
-        severity: page.severity ?? failures.severity,
-        history: page.history ?? (failures.history === true),
+        offset: page.offset ?? state.offset,
+        severity: page.severity ?? state.severity,
+        history: page.history ?? (state.history === true),
       });
     }
   };
   const ensureSection = (section: RecordSection): void => {
-    const state = section === "findings" ? findings : section === "reviews" ? reviews : failures;
+    const state = latestRecords.current[section];
     if (state.page !== null || state.status === "loading") return;
-    loadPage(section, { offset: state.offset, severity: state.severity });
+    if (section === "findings") {
+      ensureFindings({ offset: state.offset, severity: state.severity });
+    } else if (section === "reviews") {
+      ensureReviews({ offset: state.offset, severity: state.severity });
+    } else {
+      ensureFailures({
+        offset: state.offset,
+        severity: state.severity,
+        history: state.history === true,
+      });
+    }
   };
   useEffect(() => {
     let cancelled = false;
-    setRead({ pr: prKey, kind: "loading" });
-    fetchJson(scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }))
+    // The reviews and failures families answer without the head read's counts,
+    // so they start alongside it; only the default family waits for the counts.
+    ensureSection("reviews");
+    ensureSection("failures");
+    const cached = cachedApiJson<unknown>(
+      scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number }),
+    );
+    const snapshot = cached.snapshot === null ? null : parsePullRequestDetail(cached.snapshot);
+    const warm = snapshot !== null || currentDetailRead(read, prKey)?.kind === "ok";
+    if (snapshot === null) setRead({ pr: prKey, kind: "loading" });
+    else {
+      setRead({ pr: prKey, kind: "ok", data: snapshot });
+      ensureSection(defaultFamily(snapshot.counts));
+    }
+    cached.promise
       .then((raw) => {
         if (cancelled) return;
         const parsed = parsePullRequestDetail(raw);
         if (parsed === null) {
-          setRead({ pr: prKey, kind: "error" });
+          if (warm) setNotice(t(locale, "common.loadFailed"));
+          else setRead({ pr: prKey, kind: "error" });
           return;
         }
         setRead({ pr: prKey, kind: "ok", data: parsed });
+        setNotice(null);
         ensureSection(defaultFamily(parsed.counts));
-        ensureSection("reviews");
-        ensureSection("failures");
       })
       .catch(() => {
-        if (!cancelled) setRead({ pr: prKey, kind: "error" });
+        if (cancelled) return;
+        if (warm) setNotice(t(locale, "common.loadFailed"));
+        else setRead({ pr: prKey, kind: "error" });
       });
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, prKey, owner, repo, number, nonce]);
+  }, [scopeKey, prKey, owner, repo, number, nonce, locale]);
   const retry = (): void => {
     setRead({ pr: prKey, kind: "loading" });
     setNonce((value) => value + 1);
   };
   return (
     <div className="flex flex-col gap-6">
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       <Button type="button" variant="ghost" size="sm" className="self-start" onClick={onBack}>
         <ArrowLeft aria-hidden="true" />
         {t(locale, "pullRequests.backToList")}
@@ -331,10 +389,33 @@ export function PullRequestDetail({
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
         ) : (
-          <p role="status" className="text-sm text-muted-foreground">
-            {t(locale, "common.loading")}
-          </p>
+          <div data-slot="pr-detail-skeleton" role="status" className="flex flex-col gap-3">
+            <span className="sr-only">{t(locale, "common.loading")}</span>
+            <div aria-hidden="true" className="flex flex-col gap-3">
+              <Skeleton className="h-7 w-2/3" />
+              <Skeleton className="h-4 w-1/3" />
+              <Skeleton className="h-24 w-full rounded-md" />
+              <Skeleton className="h-40 w-full rounded-md" />
+            </div>
+          </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The record families' loading face — a few row shapes at the list's own
+ * height, so switching families never collapses the panel to a text line.
+ */
+function RecordSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
+  return (
+    <div data-slot="record-list-skeleton" role="status" className="flex flex-col gap-2">
+      <span className="sr-only">{t(locale, "common.loading")}</span>
+      <div aria-hidden="true" className="flex flex-col gap-2">
+        {Array.from({ length: 3 }, (_, row) => (
+          <Skeleton key={row} className="h-16 w-full rounded-md" />
+        ))}
       </div>
     </div>
   );
@@ -662,9 +743,7 @@ export function PullRequestDetailView({
                 />
               ) : findingsPage === null ? (
                 records.findings.status === "loading" ? (
-                  <p role="status" className="text-sm text-(--text-muted)">
-                    {t(locale, "common.loading")}
-                  </p>
+                  <RecordSkeleton locale={locale} />
                 ) : (
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFindings")}</p>
                 )
@@ -772,9 +851,7 @@ export function PullRequestDetailView({
                 />
               ) : reviewsPage === null ? (
                 records.reviews.status === "loading" ? (
-                  <p role="status" className="text-sm text-(--text-muted)">
-                    {t(locale, "common.loading")}
-                  </p>
+                  <RecordSkeleton locale={locale} />
                 ) : (
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noReviews")}</p>
                 )
@@ -1075,9 +1152,7 @@ export function PullRequestDetailView({
                 />
               ) : failuresPage === null ? (
                 records.failures.status === "loading" ? (
-                  <p role="status" className="text-sm text-(--text-muted)">
-                    {t(locale, "common.loading")}
-                  </p>
+                  <RecordSkeleton locale={locale} />
                 ) : (
                   <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.noFailures")}</p>
                 )

@@ -2919,8 +2919,13 @@ describe("migrations/0057_review_targets.sql", () => {
     expect(() => applySplit(db)).toThrow(/guard_queued_claim_without_target/);
   });
 
-  test("creates idx_review_targets_app_id ON review_targets(app_id) (0125 renamed 0057's bot-named index)", () => {
-    const db = createMigratedTestD1();
+  test("creates idx_review_targets_app_id ON review_targets(app_id) before 0135 drops it (0125 renamed 0057's bot-named index)", () => {
+    const db = createTestD1();
+    for (const name of migrationsAfter("0002_mstar_review_v1.sql").filter(
+      (migration) => migrationNumber(migration) < 135,
+    )) {
+      execMigrationScript(db.raw, readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+    }
     const index = db.raw
       .query("SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'idx_review_targets_app_id'")
       .get() as { tbl_name: string } | null;
@@ -3512,7 +3517,7 @@ describe("migrations/0073_maintenance_replay_rotation_index.sql", () => {
     const db = createMigratedTestD1();
     const plan = db.raw
       .query(`EXPLAIN QUERY PLAN ${MAINTENANCE_REPLAY_OUTBOX_SQL}`)
-      .all(JSON.stringify([]), 1) as Array<{ detail: string }>;
+      .all(1) as Array<{ detail: string }>;
     const details = plan.map((row) => row.detail).join("\n");
     expect(details).toContain("USING INDEX idx_review_failures_maintenance_replay_rotation");
     expect(details).not.toContain("TEMP B-TREE");
