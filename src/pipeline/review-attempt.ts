@@ -1778,7 +1778,8 @@ function buildRunnerEnv(
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
     PI_CODING_AGENT_DIR: OMP_AGENT_DIR,
     // The paid exec is the only place the runner can learn its attempt id;
-    // its structured stderr lines carry it into the container logs.
+    // its structured stderr lines carry it on the Worker's sanitized
+    // stderr → Workers Logs forwarding path.
     MSTAR_ATTEMPT_ID: attemptId,
   };
   const { chain } = effectiveModelChain(appCfg);
