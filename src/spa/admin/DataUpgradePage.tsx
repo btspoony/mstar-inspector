@@ -316,7 +316,12 @@ export function DataUpgradeView({
                     disabled={busy}
                     onClick={() => onPreflight(row)}
                   >
-                    {t(locale, "admin.dataUpgrades.preflightAction")}
+                    {t(
+                      locale,
+                      done
+                        ? "admin.dataUpgrades.recheckAction"
+                        : "admin.dataUpgrades.preflightAction",
+                    )}
                   </Button>
                   {state.status === "pending" ? (
                     <Button

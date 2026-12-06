@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useDeferredValue, useState } from "react";
 import {
   Button,
   Dialog,
@@ -17,6 +17,7 @@ import { EmptyState } from "../components/state/EmptyState";
 import { PageNotice } from "../pages/PageNotice";
 import { AdminWriteError, readBots, setBotScope, useLoaded, type BotRow } from "./api";
 import { ConsolePath, Screen } from "./screen";
+import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 function opposite(scope: BotRow["scope"]): BotRow["scope"] {
@@ -28,11 +29,15 @@ function sharedStamp(value: string | null): string {
 }
 
 export function BotsPage({ locale }: { locale: Locale }) {
-  const { state, reload } = useLoaded(readBots);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
+  const query = deferredSearch.trim();
+  const read = useCallback(() => readBots({ page, q: query }), [page, query]);
+  const { state, reload } = useLoaded(read);
   const [pending, setPending] = useState<BotRow | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
 
   async function commit(row: BotRow): Promise<void> {
     setBusyId(row.botId);
@@ -130,43 +135,47 @@ export function BotsPage({ locale }: { locale: Locale }) {
         actions={<ConsolePath page="bots" />}
       />
       <Screen state={state} failed={t(locale, "admin.bots.loadFailed")} onRetry={reload} locale={locale}>
-        {(bots) => {
-          const query = search.trim().toLowerCase();
-          const filtered = query
-            ? bots.filter((row) => row.name.toLowerCase().includes(query))
-            : bots;
-          return (
-            <div className="flex flex-col gap-4">
-              <TableSearch
-                locale={locale}
-                value={search}
-                onChange={setSearch}
-                shown={filtered.length}
-                total={bots.length}
-                placeholderKey="admin.search.placeholder"
-              />
-              {refusal ? <PageNotice kind="error" message={refusal} /> : null}
-              <DataTable
-                columns={columns}
-                rows={filtered}
-                rowKey={(row) => row.botId}
-                empty={
-                  query && bots.length > 0 ? (
-                    <EmptyState
-                      title={t(locale, "admin.search.emptyTitle")}
-                      description={t(locale, "admin.search.emptyDescription")}
-                    />
-                  ) : (
-                    <EmptyState
-                      title={t(locale, "admin.bots.emptyTitle")}
-                      description={t(locale, "admin.bots.emptyDescription")}
-                    />
-                  )
-                }
-              />
-            </div>
-          );
-        }}
+        {(data) => (
+          <div className="flex flex-col gap-4">
+            <TableSearch
+              locale={locale}
+              value={search}
+              onChange={(value) => {
+                setSearch(value);
+                setPage(1);
+              }}
+              shown={data.bots.length}
+              total={data.pagination.total}
+              placeholderKey="admin.search.placeholder"
+              pending={deferredSearch !== search || data.pagination.page !== page}
+            />
+            {refusal ? <PageNotice kind="error" message={refusal} /> : null}
+            <DataTable
+              columns={columns}
+              rows={data.bots}
+              rowKey={(row) => row.botId}
+              empty={
+                query !== "" ? (
+                  <EmptyState
+                    title={t(locale, "admin.search.emptyTitle")}
+                    description={t(locale, "admin.search.emptyDescription")}
+                  />
+                ) : (
+                  <EmptyState
+                    title={t(locale, "admin.bots.emptyTitle")}
+                    description={t(locale, "admin.bots.emptyDescription")}
+                  />
+                )
+              }
+            />
+            <Pagination
+              locale={locale}
+              pagination={data.pagination}
+              pending={data.pagination.page !== page}
+              onPage={setPage}
+            />
+          </div>
+        )}
       </Screen>
       <Dialog open={pending !== null} onOpenChange={(open) => (open ? undefined : setPending(null))}>
         {pending ? (

@@ -38,6 +38,8 @@ import {
   type CheckBudgetConfig,
   type CommentClaimConfig,
   type DurationPercentiles,
+  type DurationReport,
+  type Loaded,
   type LostReplySettleConfig,
   type MaintenanceConfig,
   type ProAppLimitConfig,
@@ -190,11 +192,18 @@ function CardOutcome({
     </div>
   );
 }
-function DurationReportCard({ locale }: { locale: Locale }) {
+function DurationReportCard({
+  locale,
+  state,
+  reload,
+  onApply,
+}: {
+  locale: Locale;
+  state: Loaded<DurationReport>;
+  reload: () => void;
+  onApply: (capMs: number) => void;
+}) {
   const [candidate, setCandidate] = useState("");
-  const [capMs, setCapMs] = useState<number | null>(null);
-  const read = useMemo(() => () => readDurationReport(capMs), [capMs]);
-  const { state, reload } = useLoaded(read);
   const candidateValue = Number(candidate);
   const candidateValid =
     candidate.trim() !== "" &&
@@ -306,7 +315,7 @@ function DurationReportCard({ locale }: { locale: Locale }) {
                   className="mt-4 flex flex-wrap items-end gap-2"
                   onSubmit={(event) => {
                     event.preventDefault();
-                    if (candidateValid) setCapMs(candidateValue);
+                    if (candidateValid) onApply(candidateValue);
                   }}
                 >
                   <div className="flex flex-col gap-1.5">
@@ -372,6 +381,11 @@ function DurationReportCard({ locale }: { locale: Locale }) {
 }
 export function RuntimePage({ locale }: { locale: Locale }) {
   const { state, reload, update } = useLoaded(readRuntime);
+  const [durationCapMs, setDurationCapMs] = useState<number | null>(null);
+  // Read alongside the snapshot, not after it: the analysis card no longer waits
+  // for the runtime payload, so both requests are in flight together.
+  const durationRead = useMemo(() => () => readDurationReport(durationCapMs), [durationCapMs]);
+  const duration = useLoaded(durationRead);
   const [draft, setDraft] = useState<string | null>(null);
   const [terminalizeDraft, setTerminalizeDraft] = useState<string | null>(null);
   const [updateDraft, setUpdateDraft] = useState<string | null>(null);
@@ -1826,13 +1840,20 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                       {t(locale, "admin.runtime.githubRateLimitedLabel")}
                     </dt>
                     <dd className="text-lg font-medium" data-queue="rate-limited">
-                      {data.githubRateLimited24h}
+                      {data.githubRateLimited24h === null
+                        ? t(locale, "admin.runtime.queueUnreadable")
+                        : data.githubRateLimited24h}
                     </dd>
                   </div>
                 </dl>
               </CardContent>
             </SectionCard>
-            <DurationReportCard locale={locale} />
+            <DurationReportCard
+              locale={locale}
+              state={duration.state}
+              reload={duration.reload}
+              onApply={setDurationCapMs}
+            />
           </div>
           );
         }}

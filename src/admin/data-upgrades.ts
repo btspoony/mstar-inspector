@@ -195,28 +195,44 @@ export type DataUpgradeListing = {
   preflight: UpgradeCounts;
 };
 
+/** Which items a list read must still preflight: `all`, or the ids it names. */
+export type PreflightRecheck = "all" | ReadonlySet<string>;
+
 /**
  * Every registered upgrade with its state and preflight counts, in `order`.
  * States come from ONE read of the state table (`log_json` included in the row
  * shape only), never one statement per item.
+ *
+ * A `completed` item is done work: its preflight is skipped (an empty count
+ * map, which the console renders as "—") unless `recheck` names it or is
+ * `all`. `?recheck=<id>` on the list read, and the console's own Re-check
+ * control, are the only ways to pay for that read again.
  */
-export async function listDataUpgrades(db: DashboardD1): Promise<DataUpgradeListing[]> {
+export async function listDataUpgrades(
+  db: DashboardD1,
+  recheck?: PreflightRecheck,
+): Promise<DataUpgradeListing[]> {
   const rows = await db
     .prepare(`SELECT ${STATE_COLUMNS} FROM operator_data_upgrades`)
     .all<DataUpgradeRow>();
   const stored = new Map(rows.results.map((row) => [row.id, stateFromRow(row)]));
+  const measure = (id: string, status: DataUpgradeStatus): boolean =>
+    status !== "completed" || recheck === "all" || recheck?.has(id) === true;
   return Promise.all(
     [...DATA_UPGRADES]
       .sort((a, b) => a.order - b.order)
-      .map(async (item) => ({
-        id: item.id,
-        title: item.title,
-        impact: item.impact,
-        requiresDowntime: item.requiresDowntime,
-        order: item.order,
-        state: stored.get(item.id) ?? pendingState(item.id),
-        preflight: await item.preflight(db),
-      })),
+      .map(async (item) => {
+        const state = stored.get(item.id) ?? pendingState(item.id);
+        return {
+          id: item.id,
+          title: item.title,
+          impact: item.impact,
+          requiresDowntime: item.requiresDowntime,
+          order: item.order,
+          state,
+          preflight: measure(item.id, state.status) ? await item.preflight(db) : {},
+        };
+      }),
   );
 }
 

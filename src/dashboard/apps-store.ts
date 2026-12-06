@@ -1130,6 +1130,133 @@ function installStateSweep(db: AppsStoreD1, appId: string): AppsStoreStatement[]
 
 
 /**
+ * One verified delivery row. The outcome is checked here, in the builder, so a
+ * refusal leaves the whole bookkeeping batch unwritten.
+ */
+function deliveryInsertStatement(db: AppsStoreD1, input: RecordDeliveryInput): AppsStoreStatement {
+  if (!DELIVERY_OUTCOMES.includes(input.outcome)) {
+    throw new Error(
+      `apps-store: outcome ${JSON.stringify(input.outcome)} is not on the producer vocabulary (${DELIVERY_OUTCOMES.join(" | ")}) — zero rows written`,
+    );
+  }
+  const eventName = input.eventName === null ? null : truncateBounded(input.eventName, EVENT_NAME_MAX_LENGTH);
+  const repositoryFullName =
+    input.repositoryFullName === null
+      ? null
+      : truncateBounded(input.repositoryFullName, REPOSITORY_FULL_NAME_MAX_LENGTH);
+  const reason = input.reason === null ? null : truncateBounded(input.reason, DELIVERY_REASON_MAX_LENGTH);
+  return db
+    .prepare(
+      `INSERT INTO webhook_deliveries (id, app_id, event_name, outcome, status_code, repository_full_name, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      input.appId,
+      eventName,
+      input.outcome,
+      input.statusCode,
+      repositoryFullName,
+      reason,
+    );
+}
+
+function pullRequestUpsertStatement(db: AppsStoreD1, input: UpsertPullRequestInput): AppsStoreStatement {
+  if (typeof input.targetId !== "string" || input.targetId === "") {
+    throw new Error("upsertPullRequest: targetId is required — the ledger key is (target_id, owner, repo, pr_number)");
+  }
+  const seenAt = normalizeRfc3339(input.updatedAt) ?? null;
+  const headAt = input.headSha === undefined || input.headSha === null ? null : seenAt;
+  return db
+    .prepare(
+      `INSERT INTO pull_requests
+         (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, head_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
+       ON CONFLICT (target_id, owner, repo, pr_number) DO UPDATE SET
+         title = COALESCE(excluded.title, title),
+         state = CASE
+           WHEN pull_requests.state = 'merged' THEN 'merged'
+           WHEN excluded.last_seen_at >= pull_requests.last_seen_at THEN excluded.state
+           ELSE pull_requests.state
+         END,
+         head_sha = CASE
+           WHEN excluded.head_at IS NULL THEN COALESCE(head_sha, excluded.head_sha)
+           WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_sha
+           ELSE head_sha
+         END,
+         head_at = CASE
+           WHEN excluded.head_at IS NULL THEN head_at
+           WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_at
+           ELSE head_at
+         END,
+         last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      input.appId,
+      input.targetId,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      input.title ?? null,
+      input.state,
+      input.headSha ?? null,
+      headAt,
+      seenAt,
+    );
+}
+
+function touchLastWebhookStatement(db: AppsStoreD1, appId: string): AppsStoreStatement {
+  return db
+    .prepare(`UPDATE github_apps SET last_webhook_at = datetime('now') WHERE id = ?`)
+    .bind(appId);
+}
+
+/** The installation write plus, when authoritative, the install-state pair. */
+async function installationUpsertStatements(
+  db: AppsStoreD1,
+  input: UpsertInstallationInput,
+): Promise<AppsStoreStatement[]> {
+  const sql = input.authoritative ? UPSERT_INSTALLATION_SQL.authoritative : UPSERT_INSTALLATION_SQL.inferred;
+  const upsert = db
+    .prepare(sql)
+    .bind(crypto.randomUUID(), input.appId, input.installationId, input.accountLogin ?? null);
+  if (!input.authoritative) return [upsert];
+  const stamp = await readClock(db);
+  return [
+    upsert,
+    installStateFromInstallations(db, input.appId, input.installationId, stamp),
+    installChainForCreatedStates(db, input.appId, input.installationId, stamp),
+  ];
+}
+
+/**
+ * The webhook's four best-effort writes as ONE grouped database operation:
+ * delivery record, PR ledger row, `last_webhook_at` touch and installation
+ * upsert. `db.batch` is a transaction, so a fault leaves every part unwritten —
+ * the caller reports it per pending write and never lets it change the webhook
+ * response.
+ */
+export type WebhookBookkeepingInput = {
+  delivery: RecordDeliveryInput;
+  pullRequest: UpsertPullRequestInput | null;
+  installation: UpsertInstallationInput | null;
+};
+
+async function runWebhookBookkeeping(
+  db: AppsStoreD1,
+  input: WebhookBookkeepingInput,
+): Promise<void> {
+  const statements: AppsStoreStatement[] = [deliveryInsertStatement(db, input.delivery)];
+  if (input.pullRequest !== null) statements.push(pullRequestUpsertStatement(db, input.pullRequest));
+  statements.push(touchLastWebhookStatement(db, input.delivery.appId));
+  if (input.installation !== null) {
+    statements.push(...(await installationUpsertStatements(db, input.installation)));
+  }
+  await db.batch(statements);
+}
+
+/**
  * The two execution-facing App resolutions plus the operator list. FROZEN —
  * do not reword them; call sites and tests assert these exact strings.
  * `listApps` deliberately does NOT filter on `workspaces.deleted_at`: it is
@@ -1976,10 +2103,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async touchLastWebhook(id: string): Promise<void> {
-      await db
-        .prepare(`UPDATE github_apps SET last_webhook_at = datetime('now') WHERE id = ?`)
-        .bind(id)
-        .run();
+      await touchLastWebhookStatement(db, id).run();
     },
 
     async saveGithubMetadata(id: string, metadata: GithubAppMetadataInput): Promise<boolean> {
@@ -2014,20 +2138,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async upsertInstallation(input: UpsertInstallationInput): Promise<void> {
-      const sql = input.authoritative ? UPSERT_INSTALLATION_SQL.authoritative : UPSERT_INSTALLATION_SQL.inferred;
-      const upsert = db
-        .prepare(sql)
-        .bind(crypto.randomUUID(), input.appId, input.installationId, input.accountLogin ?? null);
-      if (!input.authoritative) {
-        await upsert.run();
+      const statements = await installationUpsertStatements(db, input);
+      if (statements.length === 1) {
+        await statements[0]!.run();
         return;
       }
-      const stamp = await readClock(db);
-      await db.batch([
-        upsert,
-        installStateFromInstallations(db, input.appId, input.installationId, stamp),
-        installChainForCreatedStates(db, input.appId, input.installationId, stamp),
-      ]);
+      await db.batch(statements);
     },
 
     async listInstallations(appId: string): Promise<AppInstallationRow[]> {
@@ -3261,32 +3377,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async recordDelivery(input: RecordDeliveryInput): Promise<void> {
-      if (!DELIVERY_OUTCOMES.includes(input.outcome)) {
-        throw new Error(
-          `apps-store: outcome ${JSON.stringify(input.outcome)} is not on the producer vocabulary (${DELIVERY_OUTCOMES.join(" | ")}) — zero rows written`,
-        );
-      }
-      const eventName = input.eventName === null ? null : truncateBounded(input.eventName, EVENT_NAME_MAX_LENGTH);
-      const repositoryFullName =
-        input.repositoryFullName === null
-          ? null
-          : truncateBounded(input.repositoryFullName, REPOSITORY_FULL_NAME_MAX_LENGTH);
-      const reason = input.reason === null ? null : truncateBounded(input.reason, DELIVERY_REASON_MAX_LENGTH);
-      await db
-        .prepare(
-          `INSERT INTO webhook_deliveries (id, app_id, event_name, outcome, status_code, repository_full_name, reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-          crypto.randomUUID(),
-          input.appId,
-          eventName,
-          input.outcome,
-          input.statusCode,
-          repositoryFullName,
-          reason,
-        )
-        .run();
+      await deliveryInsertStatement(db, input).run();
+    },
+
+    /** The webhook's four bookkeeping writes as one grouped operation. */
+    async recordWebhookBookkeeping(input: WebhookBookkeepingInput): Promise<void> {
+      await runWebhookBookkeeping(db, input);
     },
 
     deliverySummaryStatements(
@@ -3416,49 +3512,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async upsertPullRequest(input: UpsertPullRequestInput): Promise<void> {
-      if (typeof input.targetId !== "string" || input.targetId === "") {
-        throw new Error("upsertPullRequest: targetId is required — the ledger key is (target_id, owner, repo, pr_number)");
-      }
-      const seenAt = normalizeRfc3339(input.updatedAt) ?? null;
-      const headAt = input.headSha === undefined || input.headSha === null ? null : seenAt;
-      await db
-        .prepare(
-          `INSERT INTO pull_requests
-             (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, head_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
-           ON CONFLICT (target_id, owner, repo, pr_number) DO UPDATE SET
-             title = COALESCE(excluded.title, title),
-             state = CASE
-               WHEN pull_requests.state = 'merged' THEN 'merged'
-               WHEN excluded.last_seen_at >= pull_requests.last_seen_at THEN excluded.state
-               ELSE pull_requests.state
-             END,
-             head_sha = CASE
-               WHEN excluded.head_at IS NULL THEN COALESCE(head_sha, excluded.head_sha)
-               WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_sha
-               ELSE head_sha
-             END,
-             head_at = CASE
-               WHEN excluded.head_at IS NULL THEN head_at
-               WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_at
-               ELSE head_at
-             END,
-             last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`,
-        )
-        .bind(
-          crypto.randomUUID(),
-          input.appId,
-          input.targetId,
-          input.owner,
-          input.repo,
-          input.prNumber,
-          input.title ?? null,
-          input.state,
-          input.headSha ?? null,
-          headAt,
-          seenAt,
-        )
-        .run();
+      await pullRequestUpsertStatement(db, input).run();
     },
 
     async selectPrHead(input: {
@@ -4052,7 +4106,7 @@ export function targetStateOf(result: { results: unknown[] } | undefined): Targe
   return row.live === 1 ? "live" : "archived";
 }
 
-const BOT_SCOPE_LIST_SQL = `
+const BOT_SCOPE_LIST_SELECT = `
   SELECT b.id, b.name, b.github_app_id, w.workspace_id, b.scope, b.shared_at, b.deleted_at,
          rb.scope AS bot_scope, rb.shared_at AS bot_shared_at,
          ws.name AS workspace_name,
@@ -4067,9 +4121,23 @@ const BOT_SCOPE_LIST_SQL = `
     FROM github_apps b
     LEFT JOIN review_bots rb ON rb.id = b.id
     LEFT JOIN app_workspaces w ON w.app_id = b.id
+    LEFT JOIN workspaces ws ON ws.id = w.workspace_id`;
+
+/** `instr` on the lowercased bot name, never `LIKE` (D1 pattern-complexity 500). */
+const botSearchSql = (ref: string) => `(${ref} = '' OR instr(lower(b.name), lower(${ref})) > 0)`;
+
+const BOT_SCOPE_LIST_SQL = `${BOT_SCOPE_LIST_SELECT}
+   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}
+   ORDER BY b.name, b.id
+   LIMIT ?2 OFFSET ?3`;
+
+const BOT_SCOPE_COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM github_apps b
+    LEFT JOIN review_bots rb ON rb.id = b.id
+    LEFT JOIN app_workspaces w ON w.app_id = b.id
     LEFT JOIN workspaces ws ON ws.id = w.workspace_id
-   WHERE b.deleted_at IS NULL
-   ORDER BY b.name, b.id`;
+   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}`;
 
 const officialWorkspaceGuardSql = (botIdRef: string) => `EXISTS (
            SELECT 1 FROM app_workspaces w
@@ -4449,9 +4517,21 @@ export async function readBotOwnerWorkspace(
   return (await readBotWriteTarget(db, botId))?.workspaceId ?? null;
 }
 
-export async function listBotScopes(db: AppsStoreD1): Promise<BotScopeRow[]> {
-  const res = await db.prepare(BOT_SCOPE_LIST_SQL).all<BotScopeRow>();
-  return res.results;
+/** One Admin page of live bots, plus the matching total the pager counts against. */
+export async function listBotScopes(
+  db: AppsStoreD1,
+  query: { page: number; limit: number; q: string },
+): Promise<{ rows: BotScopeRow[]; total: number }> {
+  const [countResult, pageResult] = await db.batch([
+    db.prepare(BOT_SCOPE_COUNT_SQL).bind(query.q),
+    db
+      .prepare(BOT_SCOPE_LIST_SQL)
+      .bind(query.q, query.limit, (query.page - 1) * query.limit),
+  ]);
+  return {
+    rows: (pageResult?.results ?? []) as BotScopeRow[],
+    total: Number((countResult?.results[0] as { n?: number } | undefined)?.n ?? 0),
+  };
 }
 
 /**

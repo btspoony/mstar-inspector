@@ -809,6 +809,35 @@ describe("idempotencyHit", () => {
   });
 });
 
+describe("idempotencyHit — the abandonment read runs beside the KV read", () => {
+  test("the durable abandonment read is already in flight when the KV answer arrives", async () => {
+    const db = createMigratedTestD1() as unknown as D1Database;
+    const payload = prPayload();
+    let abandonmentStarted = false;
+    const observedDb = {
+      prepare(query: string) {
+        if (query.includes("FROM review_settlement_abandonments")) abandonmentStarted = true;
+        return db.prepare(query);
+      },
+      batch: db.batch.bind(db),
+    } as unknown as D1Database;
+    const { kv } = makeKvStub();
+    kv.get.mockImplementationOnce(async () => {
+      // A sequential read would not have issued the D1 statement yet.
+      expect(abandonmentStarted).toBe(true);
+      return "1";
+    });
+
+    const result = await idempotencyHit(kv, "idem:1:a/b:2:sha", {} as never, makeLog(), {
+      db: observedDb,
+      deliveryKey: deliveryKeyOf(payload),
+    });
+
+    expect(abandonmentStarted).toBe(true);
+    expect(result).toEqual({ hit: true, abandonedDelivery: false });
+  });
+});
+
 describe("claimIdempotency", () => {
   test("writes the key with TTL", async () => {
     const { kv, store } = makeKvStub();

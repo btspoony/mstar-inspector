@@ -159,6 +159,7 @@ const DEFAULT_SWEEP = {
     inviteLapseCap: 500,
     pullRequestRetentionDays: 90,
     pullRequestRetentionCap: 500,
+    inflightPruneCap: 100,
   },
   limits: SWEEP_LIMITS,
   degraded: false,
@@ -174,6 +175,7 @@ const SWEEP_OVERRIDES = {
   inviteLapseCap: 250,
   pullRequestRetentionDays: 45,
   pullRequestRetentionCap: 150,
+  inflightPruneCap: 25,
 };
 
 function storedBudgets(db: TestD1): Record<string, string> {
@@ -791,20 +793,31 @@ describe("PATCH /_internal_admin/api/runtime proAppLimit", () => {
     expect(await getProAppLimit(rowShape(null))).toEqual({ value: 5, degraded: false });
   });
 
-  test("a throwing settings read degrades the Pro cap to 5 and the operator read reports it", async () => {
+  test("a throwing settings read degrades the Pro cap and the operator read reports it", async () => {
     const { db } = fixture();
-    const broken = throwingProLimitRead(db);
+    expect(await getProAppLimit(throwingProLimitRead(db))).toEqual({
+      value: 5,
+      degraded: true,
+      reason: "read-failed",
+    });
 
-    expect(await getProAppLimit(broken)).toEqual({ value: 5, degraded: true, reason: "read-failed" });
-
-    const body = (await (await runtimeApi(broken, { method: "GET" })).json()) as {
+    // The endpoint reads every setting in ONE statement: a fault there makes
+    // every settings block unreadable, not the Pro cap alone.
+    const brokenSnapshot = {
+      ...db,
+      prepare(query: string) {
+        if (query.includes("review_runtime_settings")) {
+          throw new Error("D1_ERROR: settings read failed");
+        }
+        return db.prepare(query);
+      },
+    } as unknown as TestD1;
+    const body = (await (await runtimeApi(brokenSnapshot, { method: "GET" })).json()) as {
       proAppLimit: Record<string, unknown>;
       checkBudgets: Record<string, unknown>;
     };
     expect(body.proAppLimit).toEqual({ value: 5, min: 1, max: 100, degraded: true });
-    // The fixture breaks ONE read: the combined budget query shares the SQL
-    // prefix, so its own binds must still reach the statement.
-    expect(body.checkBudgets).toEqual(DEFAULT_CHECK_BUDGETS);
+    expect(body.checkBudgets).toEqual({ ...DEFAULT_CHECK_BUDGETS, degraded: true });
   });
 });
 
@@ -1029,6 +1042,7 @@ describe("PATCH /_internal_admin/api/runtime sweep", () => {
       "platform.sweep.invite_lapse_cap": "250",
       "platform.sweep.pull_request_retention_days": "45",
       "platform.sweep.pull_request_retention_cap": "150",
+      "platform.sweep.inflight_prune_cap": "25",
     });
     const rows = db.raw.query(
       "SELECT actor_login, detail_json FROM platform_audit_events WHERE action = 'platform.sweep.set' ORDER BY rowid",
@@ -1069,6 +1083,8 @@ describe("PATCH /_internal_admin/api/runtime sweep", () => {
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionDays: 366 } },
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionCap: 0 } },
       { sweep: { ...SWEEP_OVERRIDES, pullRequestRetentionCap: 501 } },
+      { sweep: { ...SWEEP_OVERRIDES, inflightPruneCap: 0 } },
+      { sweep: { ...SWEEP_OVERRIDES, inflightPruneCap: 501 } },
       { sweep: { ...SWEEP_OVERRIDES, windowHours: "12" } },
       { sweep: { ...SWEEP_OVERRIDES, webhookTimeoutMs: 1_200.5 } },
       { sweep: { windowHours: 6 } },

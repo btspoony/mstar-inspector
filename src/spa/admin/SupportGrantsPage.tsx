@@ -1,15 +1,5 @@
 import { useState, type SubmitEvent } from "react";
-import {
-  Button,
-  CardContent,
-  CardHeader,
-  Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@design-system";
+import { Button, CardContent, CardHeader, Input } from "@design-system";
 import { t, type Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { PageHeader } from "../components/PageHeader";
@@ -20,25 +10,19 @@ import {
   AdminWriteError,
   createGrant,
   readGrants,
-  readWorkspaces,
   revokeGrant,
   useLoaded,
   type GrantRow,
-  type WorkspaceRow,
 } from "./api";
 import { ConsolePath, Screen } from "./screen";
-
-async function readSupportPage(): Promise<{ grants: GrantRow[]; workspaces: WorkspaceRow[] }> {
-  const [grants, workspaces] = await Promise.all([readGrants(), readWorkspaces()]);
-  return { grants, workspaces };
-}
+import { WorkspacePicker } from "./WorkspacePicker";
 
 function windowStamp(iso: string): string {
   return `${iso.slice(0, 16).replace("T", " ")} UTC`;
 }
 
 export function SupportGrantsPage({ locale }: { locale: Locale }) {
-  const { state, reload, update } = useLoaded(readSupportPage);
+  const { state, reload, update } = useLoaded(readGrants);
   const [workspaceId, setWorkspaceId] = useState("");
   const [operatorLogin, setOperatorLogin] = useState("");
   const [reason, setReason] = useState("");
@@ -78,7 +62,7 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
     setRefusal(null);
     try {
       await revokeGrant(grant.id);
-      update((page) => ({ ...page, grants: page.grants.filter((item) => item.id !== grant.id) }));
+      update((grants) => grants.filter((item) => item.id !== grant.id));
     } catch (error) {
       const generic = t(locale, "admin.supportGrants.revokeFailed");
       setRefusal(
@@ -103,8 +87,7 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
         actions={<ConsolePath page="support-grants" />}
       />
       <Screen state={state} failed={t(locale, "admin.supportGrants.loadFailed")} onRetry={reload} locale={locale}>
-        {({ grants, workspaces }) => {
-          const workspaceName = (id: string) => workspaces.find((row) => row.id === id)?.name ?? id;
+        {(grants) => {
           const columns: DataTableColumn<GrantRow>[] = [
             {
               header: t(locale, "admin.supportGrants.operatorColumn"),
@@ -112,7 +95,9 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
             },
             {
               header: t(locale, "admin.supportGrants.workspaceColumn"),
-              cell: (row) => <span className="text-sm">{workspaceName(row.workspace_id)}</span>,
+              cell: (row) => (
+                <span className="text-sm">{row.workspace_name ?? row.workspace_id}</span>
+              ),
             },
             {
               header: t(locale, "admin.supportGrants.reasonColumn"),
@@ -146,21 +131,17 @@ export function SupportGrantsPage({ locale }: { locale: Locale }) {
                 </CardHeader>
                 <CardContent>
                   <form className="grid gap-4 sm:grid-cols-2" onSubmit={(event) => void submit(event)}>
-                    <label className="flex flex-col gap-1.5 text-sm" htmlFor="grant-workspace">
-                      {t(locale, "admin.supportGrants.workspaceLabel")}
-                      <Select value={workspaceId} onValueChange={setWorkspaceId}>
-                        <SelectTrigger id="grant-workspace" aria-label={t(locale, "admin.supportGrants.workspaceLabel")}>
-                          <SelectValue placeholder={t(locale, "admin.supportGrants.workspacePlaceholder")} />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {workspaces.map((row) => (
-                            <SelectItem key={row.id} value={row.id}>
-                              {row.name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </label>
+                    <div className="flex flex-col gap-1.5 text-sm">
+                      <span>{t(locale, "admin.supportGrants.workspaceLabel")}</span>
+                      <WorkspacePicker
+                        locale={locale}
+                        id="grant-workspace"
+                        ariaLabelKey="admin.supportGrants.workspaceLabel"
+                        placeholderKey="admin.supportGrants.workspacePlaceholder"
+                        value={workspaceId}
+                        onChange={(row) => setWorkspaceId(row.id)}
+                      />
+                    </div>
                     <label className="flex flex-col gap-1.5 text-sm" htmlFor="grant-operator">
                       {t(locale, "admin.supportGrants.operatorLabel")}
                       <Input

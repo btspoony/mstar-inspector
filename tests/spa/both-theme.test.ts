@@ -332,6 +332,7 @@ const ADMIN_GRANTS = [
   {
     id: "g1",
     workspace_id: "ws_0123456789abcdefghijkl",
+    workspace_name: "Acme",
     operator_login: "operator",
     reason: "incident 42",
     granted_by: "operator",
@@ -391,8 +392,18 @@ const adminApi = (url: string): unknown => {
       },
       maintenance: { enabled: true, reason: "data upgrade", since: "2026-11-16T07:59:00.000Z" },
     };
-  if (url.includes("/workspaces")) return { workspaces: ADMIN_WORKSPACES };
-  if (url.includes("/users")) return { users: ADMIN_USERS };
+  if (url.includes("/workspaces"))
+    return {
+      workspaces: ADMIN_WORKSPACES,
+      officialWorkspaceId: null,
+      officialWorkspaceName: null,
+      pagination: { page: 1, limit: 50, total: ADMIN_WORKSPACES.length, totalPages: 1 },
+    };
+  if (url.includes("/users"))
+    return {
+      users: ADMIN_USERS,
+      pagination: { page: 1, limit: 50, total: ADMIN_USERS.length, totalPages: 1 },
+    };
   if (url.includes("/support-grants")) return { grants: ADMIN_GRANTS };
   return { flags: ADMIN_FLAGS };
 };

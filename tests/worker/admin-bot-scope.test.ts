@@ -505,6 +505,7 @@ describe("GET /_internal_admin/api/bots", () => {
           deletedAt: null,
         },
       ],
+      pagination: { page: 1, limit: 50, total: 2, totalPages: 1 },
     });
     expect(audits(db)).toEqual([]);
   });
@@ -539,6 +540,7 @@ describe("GET /_internal_admin/api/bots", () => {
           deletedAt: null,
         },
       ],
+      pagination: { page: 1, limit: 50, total: 1, totalPages: 1 },
     });
 
     const runtime = await adminRequest(db, "/api/runtime", { method: "GET" });
@@ -596,5 +598,73 @@ describe("GET /_internal_admin/api/runtime", () => {
     expect((await set.json()) as { officialWorkspaceId: unknown }).toMatchObject({
       officialWorkspaceId: "acme",
     });
+  });
+});
+
+
+type BotsBody = {
+  bots: Array<{ botId: string; name: string }>;
+  pagination: { page: number; limit: number; total: number; totalPages: number };
+};
+
+async function botsBody(db: TestD1, query = ""): Promise<BotsBody> {
+  const res = await adminRequest(db, `/api/bots${query}`, { method: "GET" });
+  expect(res.status).toBe(200);
+  return (await res.json()) as BotsBody;
+}
+
+function sqlCapturingDb(db: TestD1): { db: TestD1; sqls: string[] } {
+  const sqls: string[] = [];
+  return {
+    db: {
+      ...db,
+      prepare(query: string) {
+        sqls.push(query);
+        return db.prepare(query);
+      },
+    },
+    sqls,
+  };
+}
+
+describe("GET /_internal_admin/api/bots paging", () => {
+  function pagedFixture(): TestD1 {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    seedBot(db, "bot-zulu", { githubAppId: 7401, workspaceId: "default", name: "Zulu" });
+    seedBot(db, "bot-mike", { githubAppId: 7402, workspaceId: "default", name: "Mike" });
+    seedBot(db, "bot-alpha", { githubAppId: 7403, workspaceId: "default", name: "Alpha" });
+    return db;
+  }
+
+  test("defaults to page 1 / limit 50; a page slices the name-ordered rows", async () => {
+    const db = pagedFixture();
+    const first = await botsBody(db);
+    expect(first.bots.map((row) => row.name)).toEqual(["Alpha", "Mike", "Zulu"]);
+    expect(first.pagination).toEqual({ page: 1, limit: 50, total: 3, totalPages: 1 });
+
+    const second = await botsBody(db, "?page=2&limit=2");
+    expect(second.bots.map((row) => row.name)).toEqual(["Zulu"]);
+    expect(second.pagination).toEqual({ page: 2, limit: 2, total: 3, totalPages: 2 });
+  });
+
+  test("q filters the bot name case-insensitively with instr, never LIKE", async () => {
+    const db = pagedFixture();
+    const captured = sqlCapturingDb(db);
+    const body = await botsBody(captured.db, "?q=ALP");
+    expect(body.bots.map((row) => row.name)).toEqual(["Alpha"]);
+    expect(body.pagination.total).toBe(1);
+    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
+    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+  });
+
+  test("invalid page, limit and an oversized q are 400", async () => {
+    const db = pagedFixture();
+    const status = async (query: string) =>
+      (await adminRequest(db, `/api/bots${query}`, { method: "GET" })).status;
+    expect(await status("?page=0")).toBe(400);
+    expect(await status("?limit=0")).toBe(400);
+    expect(await status(`?q=${"x".repeat(201)}`)).toBe(400);
+    expect(await status("?limit=1000")).toBe(200);
   });
 });

@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
+import { Button } from "@design-system";
 import { t, type Locale } from "../../i18n";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
+import { PageNotice } from "../pages/PageNotice";
 import type { Loaded } from "./api";
 import type { AdminPageId } from "./pages";
 
@@ -30,7 +32,19 @@ export function Screen<T>({
   if (state.status === "error") {
     return <ErrorState locale={locale} message={withDetail(locale, failed, state.detail)} onRetry={onRetry} />;
   }
-  return <>{children(state.data)}</>;
+  return (
+    <>
+      {state.refreshError === undefined ? null : (
+        <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+          <PageNotice kind="error" message={withDetail(locale, failed, state.refreshError)} />
+          <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+            {t(locale, "common.retry")}
+          </Button>
+        </div>
+      )}
+      {children(state.data)}
+    </>
+  );
 }
 
 /** The console path beside a page title — the design's wayfinding detail. */
