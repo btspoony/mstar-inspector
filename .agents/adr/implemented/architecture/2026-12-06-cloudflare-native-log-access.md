@@ -1,6 +1,6 @@
 # ADR: Use Cloudflare-native surfaces for review log access
 
-Status: implemented — structured Worker logs, the compact attempt-event mirror, runner correlation, native retention/observability settings and the operator workflow have landed
+Status: implemented — the Cloudflare-native access route is the standing operator path; the linked spec owns its operational contract
 Spec: docs/specs/architecture/ai-dense-review-logging.md § Cloudflare-native projection
 
 ## Problem
@@ -15,19 +15,11 @@ The access path must make an attempt easy to find across Cloudflare's native sur
 
 Use Cloudflare-native Observability, Workflows, D1 Console, Queues and Containers surfaces as the default operator path. No product log API, log CLI, custom query service, Tail Worker or default Logpush pipeline is introduced.
 
-The application emits Worker diagnostics as structured objects rather than pre-serialized JSON strings. At the validated attempt-event boundary it also mirrors one compact, best-effort object per event into Workers Logs. The mirror carries only `log_type`, `attempt_id`, `delivery_key`, `workflow_instance`, `ts`, `source`, `event`, `phase`, `stage`, `outcome`, `error_code` and `duration_ms`; it omits `data`, `content` and every raw or secret-bearing value. Identifier values are redacted for the projection only, while D1 keeps the canonical identity. The D1 batch is dispatched before mirroring, so a throwing mirror cannot prevent the write attempt; the original function-entry deadline remains the single bound.
+D1 remains the canonical attempt ledger. The native route uses structured Worker logging and a compact, best-effort Workers Logs projection for correlation and filtering, not a second canonical store. The [Cloudflare-native projection spec](../../../../docs/specs/architecture/ai-dense-review-logging.md#cloudflare-native-projection) owns the exact projection allowlist, emission order, redaction, correlation carriers, retention settings and surface boundaries; this record owns why that route was chosen.
 
-`attempt_id` remains the cross-surface key. The Workflow instance id equals the attempt UUID. Facts that precede attempt creation retain `delivery_key` until the existing handoff backfill binds them. Structured runner stderr diagnostics are stamped with `attempt_id` from `MSTAR_ATTEMPT_ID` and reach Workers Logs through the Durable Object's existing sanitized forwarding path; stdout and the paid result envelope are unchanged. Container observability explicitly covers the container application's own output. It is not relied on as the transport for piped `exec()` streams and is not a claim that runner stderr is natively indexed as Container logs.
+`attempt_id` remains the cross-surface key, the Workflow instance id equals the attempt UUID, and pre-attempt facts remain reachable through `delivery_key` until the existing backfill binds them. Runner stderr stays on the existing sanitized Workers Logs forwarding path. Container observability covers the container application's own output and is not relied on as the transport for piped `exec()` streams.
 
-The native surfaces have distinct, explicit roles:
-
-- **Workers Logs and Observability Query Builder** provide the seven-day structured query and live-tail projection.
-- **Workflows instance history** provides step, retry, error and output history, with 30-day success and error retention configured and Issues enabled in both environment configurations.
-- **D1 Console** provides the native read surface for the canonical attempt ledger. The existing [30-day prune eligibility](../../../../docs/specs/architecture/ai-dense-review-logging.md#retention) remains the retention boundary; it is not an unconditional guarantee that every row lives for exactly 30 days.
-- **Queues Dashboard** remains the queue-health and dead-letter triage surface. It exposes current messages and metrics, not durable message history or native replay.
-- **Containers logs** expose the container application's own output in the `containers` dataset for seven days, with observability explicitly enabled for every Durable Object-managed container entry.
-
-Logging and mirroring remain off the decision path: emission does not await diagnostic I/O, throw into review handling, or change admission, paid-step retry or billing semantics, publication, teardown or deadlines. The [operator runbook](../../../../docs/deploy.md#cloudflare-native-review-log-access-read-only-runbook) documents the Dashboard paths, saved-query and monitor definitions, permissions, retention and limitations. This decision creates no live Cloudflare resource.
+Logging and mirroring remain off the decision path: they do not await diagnostic I/O, throw into review handling, or change admission, paid-step retry or billing semantics, publication, teardown or deadlines. The [operator runbook](../../../../docs/deploy.md#cloudflare-native-review-log-access-read-only-runbook) owns the Dashboard workflow, permissions, saved-query and monitor guidance, and limitations. This decision creates no live Cloudflare resource.
 
 ## Alternatives considered
 
@@ -41,10 +33,10 @@ Logging and mirroring remain off the decision path: emission does not await diag
 
 - **Native logs expire after seven days.** An older investigation must fall back to D1 and Workflow history within their own windows; the runbook states that boundary rather than implying that the projection is durable evidence.
 - **Cloudflare access is permission-bound.** An operator without the required account permissions may be unable to query history even when the events exist. Dashboard membership and the documented Observability query permission are operator prerequisites, not product tokens exposed to end users.
-- **The projection remains a disclosure boundary.** The mirror allowlist is closed, redaction happens before emission, and fields that cannot be proven safe are omitted. A future field added to the compact mirror requires the same review as the canonical envelope.
+- **The projection remains a disclosure boundary.** Its allowlist and redaction rules live in the spec and require the same review as the canonical envelope when they change; fields that cannot be proven safe must stay out of the native projection.
 - **D1 retention is a prune throughput ceiling, not a guarantee.** Sustained arrival above the prune ceiling can leave rows older than the 30-day eligibility window; table size and oldest-row age remain operational checks.
 - **Correlation is incomplete before admission.** Pre-attempt facts have no `attempt_id`; the existing `delivery_key` backfill is therefore required, and the Workflow instance id must remain the attempt UUID.
-- **Native query and Dashboard constraints can hide detail.** Structured fields improve filtering, but native logs are not a replacement for the bounded D1 event payload or Workflow history. Operators need the documented surface order.
-- **Runner stderr and Container logs are different surfaces.** The sanitized Workers Logs forwarding path carries piped runner stderr; Container observability carries the container application's own output. Configuration drift can silently remove either visibility, so both settings remain explicit in every relevant environment.
-- **Diagnostic overhead stays bounded.** The mirror is compact and best-effort, shares the canonical write's function-entry deadline, and cannot change a review outcome. Excessive object volume can still increase noise and cost.
+- **Native queries cannot carry every canonical field.** The compact projection improves correlation but omits event payloads, so classifications such as settlement kind and budget cut kind require the D1 ledger. Operators need the documented surface order rather than treating Workers Logs as a complete mirror.
+- **Runner stderr and Container logs are different surfaces.** The sanitized Workers Logs forwarding path carries piped runner stderr; Container observability carries the container application's own output. Conflating them would create a false retention and indexing guarantee.
+- **Diagnostic overhead stays bounded.** The projection is compact and best-effort, shares the canonical write's function-entry deadline, and cannot change a review outcome. Excessive object volume can still increase noise and cost.
 - **Operational resources are not created by the decision.** Saved queries, monitors, Issue automations, credentials and any future export remain explicit operator actions. No live Cloudflare resource was created with this record.
