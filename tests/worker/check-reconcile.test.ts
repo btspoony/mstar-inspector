@@ -6230,6 +6230,98 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     expect(lookups).toBe(1);
   });
 
+  test("independent reconcile invocations do not share one diagnostic tail", async () => {
+    const dbA = seededDb();
+    await claim(dbA);
+    const dbB = seededDb();
+    await claim(dbB);
+    const gate = Promise.withResolvers<void>();
+    const firstBatch = Promise.withResolvers<void>();
+    let eventBatches = 0;
+    const blockedA: TestD1 = {
+      prepare: (sql: string) => dbA.prepare(sql),
+      async batch(statements) {
+        eventBatches += 1;
+        if (eventBatches === 1) {
+          firstBatch.resolve();
+          await gate.promise;
+        }
+        return dbA.batch(statements);
+      },
+      raw: dbA.raw,
+    } as TestD1;
+    const deps = {
+      now: () => T0,
+      credentials: scriptedCredentials(dbA, agreeingScript(dbA, "failure")),
+    };
+    const fetchStub = stubFetch();
+    try {
+      const pendingA = await runTracked(blockedA, deps);
+      await firstBatch.promise;
+      expect(dbA.raw.query("SELECT COUNT(*) AS n FROM review_attempt_events").get()).toEqual({ n: 0 });
+
+      const pendingB = await runTracked(dbB, {
+        now: () => T0,
+        credentials: scriptedCredentials(dbB, agreeingScript(dbB, "failure")),
+      });
+      await Promise.all(pendingB);
+
+      // B's facts land while A's first write is still blocked.
+      expect(checkFactsOf(dbB).length).toBeGreaterThan(0);
+      expect(dbA.raw.query("SELECT COUNT(*) AS n FROM review_attempt_events").get()).toEqual({ n: 0 });
+
+      gate.resolve();
+      await Promise.all(pendingA);
+      expect(checkFactsOf(dbA).length).toBeGreaterThan(0);
+    } finally {
+      gate.resolve();
+      fetchStub.restore();
+    }
+  });
+
+  test("a stalled Check association lookup answers null at the diagnostic budget", async () => {
+    const db = seededDb();
+    await claim(db);
+    const held = Promise.withResolvers<void>();
+    let stalled = false;
+    const slowLookup: TestD1 = {
+      prepare(sql: string) {
+        const statement = db.prepare(sql);
+        if (!stalled && sql.includes("AS launches") && sql.includes("AS attempt_id")) {
+          stalled = true;
+          return {
+            bind: (...values: unknown[]) => ({
+              first: async () => {
+                await held.promise;
+                return statement.bind(...values).first();
+              },
+            }),
+          } as never;
+        }
+        return statement;
+      },
+      batch: (statements) => db.batch(statements),
+      raw: db.raw,
+    } as TestD1;
+    const fetchStub = stubFetch();
+    try {
+      const pending = await runTracked(slowLookup, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      await Promise.all(pending);
+
+      // The lookup never answered, yet the facts landed with no guessed identity.
+      const facts = checkFactsOf(db);
+      expect(stalled).toBe(true);
+      expect(facts.length).toBeGreaterThan(0);
+      expect(facts.every((fact) => fact.attempt_id === null)).toBe(true);
+    } finally {
+      held.resolve();
+      fetchStub.restore();
+    }
+  });
+
   test("a row whose adapter threw is one row_failed fact and leaves no guessed conclusion", async () => {
     const db = seededDb();
     const { attempt } = await claim(db);

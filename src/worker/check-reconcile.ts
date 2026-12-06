@@ -51,6 +51,12 @@ import {
   type StopEvidenceSnapshot,
 } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
+import {
+  createDiagnosticQueue,
+  enqueueDiagnostic,
+  type DiagnosticQueue,
+} from "../pipeline/review-attempt-execution";
 import { findPublicationJournal, PUBLICATION_PROOF_WAIT_PHASES } from "../store/finding-lifecycle";
 import {
   CHECK_SUMMARIES,
@@ -176,7 +182,17 @@ type CheckEventContext = {
   db: D1Like;
   waitUntil?: (promise: Promise<unknown>) => void;
   attemptIds: Map<string, Promise<string | null>>;
+  /** This reconcile invocation's diagnostic queue; never the isolate's. */
+  queue: DiagnosticQueue;
 };
+
+/** One pass's diagnostic queue, allocated with its context. */
+function checkEventContext(
+  db: D1Like,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): CheckEventContext {
+  return { db, waitUntil, attemptIds: new Map(), queue: createDiagnosticQueue() };
+}
 
 /**
  * What a cataloged Check fact states. `desired` is the intent the row held at
@@ -212,16 +228,30 @@ function frozenCheckFact(
   };
 }
 
-let checkEventTail: Promise<unknown> = Promise.resolve();
-
 function reviewAttemptIdOf(ctx: CheckEventContext, checkId: string): Promise<string | null> {
   const cached = ctx.attemptIds.get(checkId);
   if (cached !== undefined) return cached;
   // The pending lookup is shared: a second fact for the same Check joins it.
-  // A failed read is not evidence of a pair, so it answers `null`.
-  const lookup = readReviewAttemptIdForCheck(ctx.db, checkId).catch(() => null);
+  // A failed or slow read is not evidence of a pair, so it answers `null` — and
+  // it can never hold the pass's tail past the diagnostic budget.
+  const lookup = boundedReviewAttemptId(ctx.db, checkId);
   ctx.attemptIds.set(checkId, lookup);
   return lookup;
+}
+
+async function boundedReviewAttemptId(db: D1Like, checkId: string): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { promise: bound, resolve } = Promise.withResolvers<null>();
+    timer = setTimeout(() => resolve(null), EVENT_WRITE_WAIT_MS);
+    const answer = await Promise.race([
+      readReviewAttemptIdForCheck(db, checkId).catch(() => null),
+      bound,
+    ]);
+    return answer ?? null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -240,7 +270,7 @@ function emitCheckEvent(
 ): void {
   // The fact's time is fixed at submission, not when the writer reaches it.
   const submittedAt = Date.now();
-  const write = checkEventTail.then(async () => {
+  const settled = enqueueDiagnostic(ctx.queue, async () => {
     try {
       const attemptId = await reviewAttemptIdOf(ctx, checkId);
       await appendAttemptEvents(ctx.db, [
@@ -265,8 +295,7 @@ function emitCheckEvent(
       // The diagnostic never changes the pass.
     }
   });
-  checkEventTail = write;
-  ctx.waitUntil?.(checkEventTail);
+  ctx.waitUntil?.(settled);
 }
 
 
@@ -443,7 +472,7 @@ export async function reconcileReviewChecks(
     const transport = buildTransport(budget, now, deps.fetchImpl);
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
-    const events: CheckEventContext = { db, waitUntil: deps.waitUntil, attemptIds: new Map() };
+    const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
 
     await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
 

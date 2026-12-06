@@ -4,8 +4,8 @@ import type { ReviewJobPayload } from "../contracts/review-job";
 import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
-import { payloadIdentityFields } from "./review-attempt-execution";
-import type { ConsumerLogFields } from "./review-attempt-execution";
+import { createDiagnosticQueue, enqueueDiagnostic, payloadIdentityFields } from "./review-attempt-execution";
+import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 
 import {
@@ -188,14 +188,14 @@ export type ReviewRouteEnv = {
    * this pass still finishes. Never awaited on the lane.
    */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /** This pass's diagnostic queue; allocated per invocation, never per isolate. */
+  eventQueue?: DiagnosticQueue;
 };
 
-let routeEventTail: Promise<unknown> = Promise.resolve();
-
 /**
- * One cataloged reconciliation fact. The write runs inside the tail, so fact
- * order is write order; `appendAttemptEvents` never throws, so a fault can
- * never change what the pass settles.
+ * One cataloged reconciliation fact. The write runs inside the invocation's
+ * tail, so fact order is write order; `appendAttemptEvents` never throws, so a
+ * fault can never change what the pass settles.
  */
 function emitRouteEvent(
   env: ReviewRouteEnv,
@@ -213,7 +213,7 @@ function emitRouteEvent(
 ): void {
   // The fact's time is fixed at submission, not when the writer reaches it.
   const submittedAt = Date.now();
-  const write = routeEventTail.then(async () => {
+  const settled = enqueueDiagnostic((env.eventQueue ??= createDiagnosticQueue()), async () => {
     try {
       await appendAttemptEvents(env.DB, [
         {
@@ -231,8 +231,7 @@ function emitRouteEvent(
       // The diagnostic never changes the pass.
     }
   });
-  routeEventTail = write;
-  env.waitUntil?.(routeEventTail);
+  env.waitUntil?.(settled);
 }
 
 /**
@@ -381,19 +380,32 @@ async function landSettlementEffects(
 }
 
 /**
+ * Bound a diagnostic read to the writer's wait: a slow store answers "not
+ * settled" and never holds the pass's tail past its budget. The timer is
+ * cleared on success and on rejection.
+ */
+async function withinDiagnosticBudget<T>(read: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { promise, resolve } = Promise.withResolvers<null>();
+    timer = setTimeout(() => resolve(null), EVENT_WRITE_WAIT_MS);
+    return await Promise.race([read, promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * The proof that an attempt actually settled, for the lost-reply FACT only.
- * It runs after the lane, on the event tail, bounded by the writer's own wait:
- * a slow or failing read answers "not settled" and never delays or changes a
- * settlement, and the replay facts still land after their helper returns.
+ * It runs after the lane, on the invocation's event tail, bounded by the
+ * writer's own wait: a slow or failing read answers "not settled" and never
+ * delays or changes a settlement.
  */
 function queueLostReplyProof(env: ReviewRouteEnv, handoff: AttemptHandoff): void {
   const submittedAt = Date.now();
-  const proof = routeEventTail.then(async () => {
+  const settled = enqueueDiagnostic((env.eventQueue ??= createDiagnosticQueue()), async () => {
     try {
-      const bound = Promise.withResolvers<null>();
-      const timer = setTimeout(() => bound.resolve(null), EVENT_WRITE_WAIT_MS);
-      const marked = await Promise.race([readAttemptHandoffByAttempt(env.DB, handoff.attemptId), bound.promise]);
-      clearTimeout(timer);
+      const marked = await withinDiagnosticBudget(readAttemptHandoffByAttempt(env.DB, handoff.attemptId));
       if (marked === null || marked.settledMs == null) return;
       await appendAttemptEvents(env.DB, [
         {
@@ -411,8 +423,7 @@ function queueLostReplyProof(env: ReviewRouteEnv, handoff: AttemptHandoff): void
       // A proof read that faults is not evidence of settlement.
     }
   });
-  routeEventTail = proof;
-  env.waitUntil?.(routeEventTail);
+  env.waitUntil?.(settled);
 }
 
 /**
@@ -682,6 +693,7 @@ async function settlementRefusal(
  * stops the pass, and the row stays owed for the next one.
  */
 export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now()): Promise<void> {
+  env.eventQueue = createDiagnosticQueue();
   const queue = env.REVIEW_QUEUE;
   for (const successor of await listOwedSuccessors(env.DB, ROUTE_RECOVERY_LIMIT)) {
     try {

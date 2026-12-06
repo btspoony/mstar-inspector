@@ -5,6 +5,7 @@ import "../helpers/cloudflare-workers-mock";
 
 import {
   SHA,
+  PRIOR_SHA,
   TEST_APP_ID,
   TEST_KEY,
   TEST_OWNER,
@@ -51,7 +52,7 @@ import {
   readKnownStopForCheck,
   reserveAttemptHandoff,
 } from "../../src/store/review-route-store";
-import { CHECK_NAME, attachCheckRunId, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
+import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecovery, releaseCheckClaim, setCheckCreateState } from "../../src/store/review-checks";
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
 import type { TestD1 } from "../store/helpers";
@@ -8084,8 +8085,7 @@ describe("the review-attempt log · fix 2 regressions", () => {
     expect(events[0]!.detail).toContain("promotion budget spent");
   });
 
-  test("a moved head stores its classification with unavailable SHAs null", async () => {
-    const { PRIOR_SHA } = await import("../helpers/consumer-fixtures");
+  test("a moved head records the claimed and checked-out SHAs from a real attempt key", async () => {
     const { deps, db } = await makeDeps();
     const pending: Promise<unknown>[] = [];
     deps.background = { waitUntil: (promise) => pending.push(promise) };
@@ -8093,7 +8093,19 @@ describe("the review-attempt log · fix 2 regressions", () => {
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = PRIOR_SHA;
     await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
-    expect(await freezeAttemptIdentity(db as never, ATTEMPT_ID, { key: "frozen-other", generation: 7 })).toBe(true);
+    // A real 40-hex-bearing attempt key: the detail still redacts it, so only
+    // the SHA-named fields can name the head the checkout observed.
+    const frozenKey = attemptKey({
+      appId: SCOPE.appId,
+      installationId: SCOPE.installationId,
+      owner: SCOPE.owner,
+      repo: SCOPE.repo,
+      prNumber: SCOPE.prNumber,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+    });
+    expect(await freezeAttemptIdentity(db as never, ATTEMPT_ID, { key: frozenKey, generation: 7 })).toBe(true);
     const claimed = await claimAttempt(db as never, {
       scope: SCOPE,
       githubAppId: 424242,
@@ -8120,9 +8132,9 @@ describe("the review-attempt log · fix 2 regressions", () => {
         class: "moved_head",
         assignment_max_bytes: null,
         required_bytes: null,
-        claimed_head_sha: null,
-        checked_out_head_sha: null,
-        detail: expect.stringContaining("frozen-other"),
+        claimed_head_sha: SHA,
+        checked_out_head_sha: PRIOR_SHA,
+        detail: expect.stringContaining("[REDACTED]"),
       }),
     ]);
   });

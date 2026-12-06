@@ -566,6 +566,33 @@ export type CheckHandle = { attemptId: string; reviewAttemptId?: string; scope: 
 export type CheckBackgroundSink = { waitUntil(promise: Promise<unknown>): void };
 
 /**
+ * One invocation's ordered diagnostic writes. The queue belongs to the request,
+ * delivery or Workflow run that created it, so a slow store on one invocation
+ * can never hold another invocation's tail. The stored promise never rejects.
+ */
+export type DiagnosticQueue = { tail: Promise<unknown> };
+
+export function createDiagnosticQueue(): DiagnosticQueue {
+  return { tail: Promise.resolve() };
+}
+
+/** Submit a diagnostic write after this invocation's previous one. */
+export function enqueueDiagnostic(
+  queue: DiagnosticQueue,
+  write: () => Promise<unknown>,
+): Promise<unknown> {
+  // A rejected write is recovered by invoking the next write from the rejection
+  // handler, so one fault never stops the facts behind it.
+  const next = queue.tail.then(write, write);
+  queue.tail = next;
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return settled;
+}
+
+/**
  * Every direct diagnostic write is submitted in fact order and never awaited:
  * a slow or blocked store must not spend the review's deadline or delay
  * settlement. `attempt_id` is always the REVIEW attempt id, never a Check
@@ -573,9 +600,11 @@ export type CheckBackgroundSink = { waitUntil(promise: Promise<unknown>): void }
  * logical clock, so they cannot sort before an observer or step fact that
  * already advanced it beyond wall time.
  */
-let executionEventTail: Promise<unknown> = Promise.resolve();
-
-type ExecutionEventSink = { env: { DB: D1Database }; background?: CheckBackgroundSink };
+type ExecutionEventSink = {
+  env: { DB: D1Database };
+  background?: CheckBackgroundSink;
+  eventQueue?: DiagnosticQueue;
+};
 
 type ExecutionEventFields = {
   source?: AttemptEventSource;
@@ -590,20 +619,19 @@ function queueExecutionEvents(
   sink: ExecutionEventSink,
   attemptId: string | null,
   events: readonly AttemptEventInput[],
+  secrets?: readonly string[],
 ): void {
   if (events.length === 0) return;
   // One stamp per batch, issued at submission by the attempt's shared clock.
   // A pre-attempt fact has no clock to share and keeps wall time.
   const submittedAt = attemptId === null ? Date.now() : nextAttemptEventMs(attemptId);
-  const stamped = events.map((event) =>
-    event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
-  );
-  const write = executionEventTail.then(() => appendAttemptEvents(sink.env.DB, stamped));
-  const settled = write.then(
-    () => undefined,
-    () => undefined,
-  );
-  executionEventTail = settled;
+  const stamped = events.map((event) => ({
+    ...event,
+    ...(event.ts_ms === undefined ? { ts_ms: submittedAt } : {}),
+    ...(secrets === undefined || event.secrets !== undefined ? {} : { secrets }),
+  }));
+  const queue = (sink.eventQueue ??= createDiagnosticQueue());
+  const settled = enqueueDiagnostic(queue, () => appendAttemptEvents(sink.env.DB, stamped));
   sink.background?.waitUntil(settled);
 }
 
@@ -613,6 +641,7 @@ function emitExecutionEvent(
   event: AttemptEventName,
   data: Record<string, unknown>,
   fields: ExecutionEventFields = {},
+  secrets?: readonly string[],
 ): void {
   queueExecutionEvents(sink, attemptId, [
     {
@@ -633,6 +662,7 @@ function emitCheckUpdate(
   outcome: AttemptEventOutcome,
   detail: string,
   deliveryKey?: string,
+  secrets?: readonly string[],
 ): void {
   queueExecutionEvents(sink, attemptId, [
     {
@@ -645,7 +675,7 @@ function emitCheckUpdate(
       outcome,
       data: { action, outcome, detail: redactSecrets(detail) },
     },
-  ]);
+  ], secrets);
 }
 
 function emitStoreFault(
@@ -654,12 +684,13 @@ function emitStoreFault(
   store: string,
   op: "read" | "write" | "mixed",
   detail: string,
+  secrets?: readonly string[],
 ): void {
   emitExecutionEvent(sink, attemptId, "side_store_fault", {
     store,
     op,
     detail: redactSecrets(detail),
-  });
+  }, {}, secrets);
 }
 
 function emitInputCapture(
@@ -671,6 +702,7 @@ function emitInputCapture(
   step: string | null,
   reason: string | null,
   detail: string,
+  secrets?: readonly string[],
 ): void {
   emitExecutionEvent(
     sink,
@@ -678,6 +710,7 @@ function emitInputCapture(
     "workflow_input_capture",
     { input, fallback, step, reason, detail: redactSecrets(detail) },
     { phase },
+    secrets,
   );
 }
 
@@ -686,8 +719,9 @@ function emitReviewClassified(
   attemptId: string | null,
   phase: AttemptPhase | null,
   data: Record<string, unknown>,
+  secrets?: readonly string[],
 ): void {
-  emitExecutionEvent(sink, attemptId, "workflow_review_classified", data, { phase });
+  emitExecutionEvent(sink, attemptId, "workflow_review_classified", data, { phase }, secrets);
 }
 
 function emitPublicationRecorded(
@@ -696,6 +730,7 @@ function emitPublicationRecorded(
   surface: string,
   outcome: string,
   detail: string,
+  secrets?: readonly string[],
 ): void {
   emitExecutionEvent(
     sink,
@@ -703,6 +738,7 @@ function emitPublicationRecorded(
     "workflow_publication_recorded",
     { surface, outcome, detail: redactSecrets(detail) },
     { phase: "publish" },
+    secrets,
   );
 }
 
@@ -717,6 +753,7 @@ function emitSettlementPath(
     reason?: string;
     budget_outcome?: unknown;
   },
+  secrets?: readonly string[],
 ): void {
   emitExecutionEvent(
     sink,
@@ -730,6 +767,7 @@ function emitSettlementPath(
       detail: redactSecrets(fields.detail),
     },
     { phase: failure.phase, stage: failure.stage, error_code: fields.error_code },
+    secrets,
   );
 }
 
@@ -1753,6 +1791,8 @@ export type ProcessDeps = {
   runnerConfigs: Map<string, RunnerConfig>;
   checkSettlements: Map<string, CheckSettlement>;
   credentials: Map<string, string>;
+  /** This invocation's diagnostic write queue; never shared across invocations. */
+  eventQueue?: DiagnosticQueue;
 };
 
 /**
@@ -1898,13 +1938,18 @@ export async function bindUnboundThreads(
     fields: ConsumerLogFields;
     attemptId?: string;
     background?: CheckBackgroundSink;
+    eventQueue?: DiagnosticQueue;
   },
   scope: Scope,
   targets: RecheckTarget[],
 ): Promise<{ bound: number; skipped: number }> {
   const result = { bound: 0, skipped: 0 };
   if (targets.length === 0 || deps.commenter.discoverThread === undefined) return result;
-  const sink = { env: { DB: deps.DB }, background: deps.background };
+  const sink = {
+    env: { DB: deps.DB },
+    background: deps.background,
+    eventQueue: deps.eventQueue,
+  };
   const attemptId = deps.attemptId ?? null;
   const placeholders = targets.map(() => "?").join(",");
   let rows: Array<{ id: string; intent_json: string }>;
@@ -2837,8 +2882,8 @@ async function settleMovedHead(
     class: "moved_head",
     assignment_max_bytes: null,
     required_bytes: null,
-    claimed_head_sha: null,
-    checked_out_head_sha: null,
+    claimed_head_sha: ref.payload.head_sha ?? null,
+    checked_out_head_sha: headSha,
     detail: `frozen ${frozenKey} is not the observed ${observedKey}`,
   });
   deps.log.warn(
@@ -3913,7 +3958,15 @@ async function preparePhase(
   const catalogBudgetExcluded: ReadonlySet<string> = catalog.catalogBudgetExcluded;
 
   const bound = await bindUnboundThreads(
-    { DB: deps.env.DB, commenter, log: deps.log, fields, attemptId, background: deps.background },
+    {
+      DB: deps.env.DB,
+      commenter,
+      log: deps.log,
+      fields,
+      attemptId,
+      background: deps.background,
+      eventQueue: deps.eventQueue,
+    },
     lifecycleScope,
     targets,
   );
@@ -4763,7 +4816,7 @@ async function collectPhase(
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `recheck round accounting failed (continuing to publish): ${detail}`);
-        emitStoreFault(deps, attemptId, "recheck_accounting", "mixed", detail);
+        emitStoreFault(deps, attemptId, "recheck_accounting", "mixed", detail, progress.secretValues);
       }
       return reconciled;
     }
@@ -4799,7 +4852,7 @@ async function collectPhase(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `review_failures insert failed (degrade continues): ${detail}`);
-      emitStoreFault(deps, attemptId, "review_failures", "write", detail);
+      emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
     }
     const degradedRefusal = credentialEchoRefusal(gateSecrets, [redactedStdout, redactedError]);
     if (degradedRefusal !== null) {
@@ -4868,7 +4921,7 @@ async function collectPhase(
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(fields, `degraded row reclassify failed (the row keeps its pre-publish summary): ${detail}`);
-          emitStoreFault(deps, attemptId, "review_failures", "write", detail);
+          emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
         }
       }
     }
@@ -4900,7 +4953,7 @@ async function collectPhase(
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `degraded-claim ownership read failed — skipping the KV claim: ${detail}`);
-        emitStoreFault(deps, attemptId, "attempt_settlement", "read", detail);
+        emitStoreFault(deps, attemptId, "attempt_settlement", "read", detail, progress.secretValues);
       }
       if (!recoveryOwned) {
         try {
@@ -4913,7 +4966,7 @@ async function collectPhase(
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(fields, `degraded-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
-          emitStoreFault(deps, attemptId, "idempotency_kv", "write", detail);
+          emitStoreFault(deps, attemptId, "idempotency_kv", "write", detail, progress.secretValues);
         }
       }
     }

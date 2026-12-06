@@ -936,7 +936,62 @@ describe("handleReviewJob — the enqueued delivery is a durable fact", () => {
     expect(sent).toHaveLength(1);
     expect(store.size).toBe(1);
   });
+
+  test("an independent webhook request's events do not wait on another request's blocked write", async () => {
+    const { kv: kvA } = makeKvStub();
+    const { queue: queueA } = makeQueueStub();
+    const { kv: kvB } = makeKvStub();
+    const { queue: queueB } = makeQueueStub();
+    const dbA = createMigratedTestD1();
+    const dbB = createMigratedTestD1();
+    const gate = Promise.withResolvers<void>();
+    const firstWrite = Promise.withResolvers<void>();
+    let writes = 0;
+    const blockedA = {
+      prepare: (query: string) => dbA.prepare(query),
+      async batch(statements: Parameters<D1Database["batch"]>[0]) {
+        writes += 1;
+        if (writes === 1) {
+          firstWrite.resolve();
+          await gate.promise;
+        }
+        return dbA.batch(statements);
+      },
+    } as unknown as D1Database;
+
+    const pendingA: Promise<unknown>[] = [];
+    const outcomeA = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kvA, queueA, blockedA),
+      log: makeLog(),
+      waitUntil: (promise) => void pendingA.push(promise),
+    });
+    expect(outcomeA.kind).toBe("enqueued");
+    await firstWrite.promise;
+
+    const pendingB: Promise<unknown>[] = [];
+    const outcomeB = await handleReviewJob(prPayload(), {
+      env: handlerEnv(kvB, queueB, dbB as unknown as D1Database),
+      log: makeLog(),
+      waitUntil: (promise) => void pendingB.push(promise),
+    });
+    expect(outcomeB.kind).toBe("enqueued");
+    await Promise.all(pendingB);
+
+    // B's fact lands before A's first write is released.
+    expect(webhookEnqueuedRows(dbB)).toHaveLength(1);
+    expect(webhookEnqueuedRows(dbA)).toHaveLength(0);
+
+    gate.resolve();
+    await Promise.all(pendingA);
+    expect(webhookEnqueuedRows(dbA)).toHaveLength(1);
+  });
 });
+
+function webhookEnqueuedRows(db: TestD1): unknown[] {
+  return db.raw
+    .query("SELECT attempt_id, delivery_key FROM review_attempt_events WHERE event = 'webhook_enqueued'")
+    .all();
+}
 
 /** A DB whose statements matching `fragment` fail; everything else delegates. */
 function faultedDb(db: D1Database, fragment: RegExp, message = "D1 fault (test injection)"): D1Database {

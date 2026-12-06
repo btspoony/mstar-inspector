@@ -185,6 +185,8 @@ import {
 } from "../review-budget";
 import {
   boundedBestEffort,
+  createDiagnosticQueue,
+  enqueueDiagnostic,
   findIncrementBase,
   journalHandoffRow,
   kvDoneHit,
@@ -248,17 +250,18 @@ export const defaultConsumerLog: ConsumerLog = {
 };
 
 /**
- * Diagnostic writes are submitted after the previous one, so each fact keeps
- * the writer's timestamp/id order. Nothing awaits the chain: a slow or blocked
- * store never spends the review's deadline or delays settlement.
+ * One delivery invocation's diagnostic writes are submitted after the previous
+ * one, so each fact keeps the writer's timestamp/id order. Nothing awaits the
+ * chain: a slow or blocked store never spends the review's deadline or delays
+ * settlement. The queue belongs to the invocation's deps, never to the isolate.
  */
-let eventWriteTail: Promise<unknown> = Promise.resolve();
-
 /** A delivery's facts are stamped strictly after the queue message that caused them. */
 type DeliveryDeps = ProcessDeps & { eventFloorMs?: number };
 
 function withQueueFloor(deps: ProcessDeps, queueTsMs: number | null): DeliveryDeps {
-  return queueTsMs === null ? deps : { ...deps, eventFloorMs: queueTsMs + 1 };
+  const eventQueue = (deps.eventQueue ??= createDiagnosticQueue());
+  const withQueue: DeliveryDeps = { ...deps, eventQueue };
+  return queueTsMs === null ? withQueue : { ...withQueue, eventFloorMs: queueTsMs + 1 };
 }
 
 function queueAttemptEvents(
@@ -273,9 +276,9 @@ function queueAttemptEvents(
   const stamped = events.map((event) =>
     event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
   );
-  eventWriteTail = eventWriteTail.then(() => appendAttemptEvents(deps.env.DB, stamped, opts));
-  deps.background?.waitUntil(eventWriteTail);
-  void eventWriteTail.catch(() => undefined);
+  const queue = (deps.eventQueue ??= createDiagnosticQueue());
+  const settled = enqueueDiagnostic(queue, () => appendAttemptEvents(deps.env.DB, stamped, opts));
+  deps.background?.waitUntil(settled);
 }
 
 /**
@@ -1081,6 +1084,7 @@ export function createProcessDeps(
     attemptCapMs: overrides.attemptCapMs,
     log,
     background,
+    eventQueue: createDiagnosticQueue(),
   };
   deps.checks =
     overrides.checks ??

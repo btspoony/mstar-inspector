@@ -12,6 +12,7 @@ import {
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { SharedBotRefusal } from "../dashboard/entitlement";
 import { CHECK_SUMMARIES } from "../pipeline/checks";
+import { createDiagnosticQueue, enqueueDiagnostic, type DiagnosticQueue } from "../pipeline/review-attempt-execution";
 import { FAILURE_SUMMARIES, type FailureCode } from "../contracts/failure-codes";
 import { createFailureStore, type FailureStage } from "../store/failure-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
@@ -57,6 +58,11 @@ export type HandlerDeps = {
   waitUntil?: (promise: Promise<unknown>) => void;
   /** The delivery's real GitHub delivery id, when the webhook face carried one. */
   githubDeliveryId?: string;
+  /**
+   * This request's diagnostic queue. One request owns one queue, shared by the
+   * route-gate refusal and `handleReviewJob`; it is never the isolate's.
+   */
+  events?: DiagnosticQueue;
 };
 
 export type HandleOutcome =
@@ -75,33 +81,46 @@ export const defaultLog: HandlerLog = {
 /**
  * Diagnostic writes are submitted after the previous one, so each fact keeps
  * the writer's timestamp/id order. Nothing awaits the chain: a slow or blocked
- * store never delays the webhook answer.
+ * store never delays the webhook answer. The queue is per request — the
+ * route-gate refusal and `handleReviewJob` share one through the request's
+ * `waitUntil` (or an explicit sink field), never through module state.
  */
-let webhookEventTail: Promise<unknown> = Promise.resolve();
+const webhookQueues = new WeakMap<object, DiagnosticQueue>();
+
+function webhookQueueOf(sink: WebhookEventSink): DiagnosticQueue {
+  if (sink.events !== undefined) return sink.events;
+  const key: object = sink.waitUntil ?? sink;
+  let queue = webhookQueues.get(key);
+  if (queue === undefined) {
+    queue = createDiagnosticQueue();
+    webhookQueues.set(key, queue);
+  }
+  return queue;
+}
 
 function queueWebhookEvents(
   db: D1Database,
   events: readonly AttemptEventInput[],
-  waitUntil?: (promise: Promise<unknown>) => void,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): void {
   // The fact's time is fixed here, at submission, not when the queue reaches it.
   const submittedAt = Date.now();
   const stamped = events.map((event) =>
     event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
   );
-  webhookEventTail = webhookEventTail.then(() => appendAttemptEvents(db, stamped));
-  waitUntil?.(webhookEventTail);
-  void webhookEventTail.catch(() => undefined);
+  const settled = enqueueDiagnostic(queue, () => appendAttemptEvents(db, stamped));
+  waitUntil?.(settled);
 }
 
 /** What a webhook-face diagnostic write needs: the store and the invocation's lifetime. */
-export type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil">;
+export type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil" | "events">;
 
 /**
  * One cataloged webhook-face event. `appendAttemptEvents` never throws, so a
  * log-write fault cannot change the delivery; the write is fire-and-forget.
  * Exported for the Worker entry's route-gate refusal, which runs before
- * `handleReviewJob` and must reuse this one queue.
+ * `handleReviewJob` and must reuse this one request queue.
  */
 export function emitWebhookEvent(
   deps: WebhookEventSink,
@@ -114,6 +133,7 @@ export function emitWebhookEvent(
     deps.env.DB,
     [{ source: "webhook", event, delivery_key: deliveryKey, data, ...(tsMs === undefined ? {} : { ts_ms: tsMs }) }],
     deps.waitUntil,
+    webhookQueueOf(deps),
   );
 }
 
@@ -162,7 +182,12 @@ export async function idempotencyHit(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
-  abandoned?: { db: D1Database; deliveryKey: string; waitUntil?: (promise: Promise<unknown>) => void },
+  abandoned?: {
+    db: D1Database;
+    deliveryKey: string;
+    waitUntil?: (promise: Promise<unknown>) => void;
+    events?: DiagnosticQueue;
+  },
 ): Promise<IdempotencyDecision> {
   // The two reads are independent, so they start together and the delivery
   // waits on the slower one instead of their sum. The D1 answer is only
@@ -196,6 +221,7 @@ export async function idempotencyHit(
           },
         ],
         abandoned.waitUntil,
+        abandoned.events ?? createDiagnosticQueue(),
       );
     }
   }
@@ -222,7 +248,12 @@ export async function claimIdempotency(
   key: string,
   fields: WorkerEventLog,
   log: HandlerLog,
-  identity?: { db: D1Database; deliveryKey: string; waitUntil?: (promise: Promise<unknown>) => void },
+  identity?: {
+    db: D1Database;
+    deliveryKey: string;
+    waitUntil?: (promise: Promise<unknown>) => void;
+    events?: DiagnosticQueue;
+  },
 ): Promise<void> {
   try {
     await kv.put(key, IDEM_ENQUEUED, { expirationTtl: IDEMPOTENCY_SECONDS });
@@ -241,6 +272,7 @@ export async function claimIdempotency(
           },
         ],
         identity.waitUntil,
+        identity.events ?? createDiagnosticQueue(),
       );
     }
   }
@@ -449,6 +481,7 @@ export async function handleReviewJob(
   refusal: DeliveryRefusal | null = null,
 ): Promise<HandleOutcome> {
   const fields = toEventLog(payload);
+  const events = (deps.events ??= webhookQueueOf(deps));
   if (refusal !== null) return refuseDelivery(payload, deps, fields, refusal);
 
 
@@ -475,6 +508,7 @@ export async function handleReviewJob(
         db: deps.env.DB,
         deliveryKey: deliveryKeyOf(payload),
         waitUntil: deps.waitUntil,
+        events,
       });
     } catch (err) {
       // A D1 fault cannot prove the delivery is healthy: send NOTHING (the
@@ -637,12 +671,14 @@ export async function handleReviewJob(
       },
     ],
     deps.waitUntil,
+    events,
   );
   if (key !== null) {
     await claimIdempotency(deps.env.IDEMPOTENCY_KV, key, fields, deps.log, {
       db: deps.env.DB,
       deliveryKey: deliveryKeyOf(outgoing),
       waitUntil: deps.waitUntil,
+      events,
     });
   }
   deps.log.info(fields, "review job enqueued");
