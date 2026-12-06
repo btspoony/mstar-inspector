@@ -142,7 +142,7 @@ const USAGE =
   "(input JSON: { capabilityHosts: [{ id, catalogProviderId, apiKeyEnv, baseUrl, api, auth, models }], " +
   "worktreePath?: string, reconFacts?: string[], modelOverrides?: Record<string, string>, " +
   "recheckAssignmentMaxBytes?: integer > 0, outerDeadlineEpochMs?: integer epoch ms, " +
-  "tokenUsageNonce?: string, attemptId?: string, " +
+  "tokenUsageNonce?: string, " +
   "prContext?: { prBody: string, issues: [{ number, title, body }] } })";
 
 function parseCustomProviderEntry(entry: unknown, index: number): CustomProviderDeclaration {
@@ -240,7 +240,6 @@ export type RunnerInputJson = {
   seats?: number;
   prContext?: PrContext;
   tokenUsageNonce?: string;
-  attemptId?: string;
 };
 
 function parseArgs(argv: string[]): {
@@ -470,13 +469,6 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       throw new Error("input JSON field `tokenUsageNonce` must be a non-blank string when present");
     }
     input.tokenUsageNonce = nonce;
-  }
-  if (record.attemptId !== undefined) {
-    const attemptId = record.attemptId;
-    if (typeof attemptId !== "string" || attemptId.trim() === "") {
-      throw new Error("input JSON field `attemptId` must be a non-blank string when present");
-    }
-    input.attemptId = attemptId;
   }
   return input;
 }

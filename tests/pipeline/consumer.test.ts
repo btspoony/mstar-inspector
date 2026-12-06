@@ -504,8 +504,10 @@ describe("createReviewConsumer", () => {
       outerDeadlineEpochMs: expect.any(Number),
       seats: 1,
       tokenUsageNonce: expect.any(String),
-      attemptId: expect.any(String),
     });
+    // Correlation rides the paid exec env only: the input contract has no
+    // attempt field, so the env is the single carrier.
+    expect(runnerInput).not.toHaveProperty("attemptId");
     expect(h.sandbox.calls[0]!.opts).toEqual({
       env: {
         GIT_CONFIG_COUNT: "1",
@@ -528,11 +530,13 @@ describe("createReviewConsumer", () => {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
         PI_CODING_AGENT_DIR: "/opt/omp-agent",
         OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash",
-        MSTAR_ATTEMPT_ID: runnerInput.attemptId,
+        MSTAR_ATTEMPT_ID: expect.any(String),
       },
       stdin: encodeCredentialPayload({ "opencode-zen": ["opencode-key"] }),
       deadlineEpochMs: expect.any(Number),
     });
+    const paidRunnerEnv = (h.sandbox.calls[6]!.opts as { env: Record<string, string> }).env;
+    expect(paidRunnerEnv.MSTAR_ATTEMPT_ID).toMatch(/^[0-9a-f-]{36}$/);
     expect(runnerExecDeadline()).toBe(runnerInput.outerDeadlineEpochMs as number);
     expect(h.commenterCalls.filter((c) => c.op === "token")).toHaveLength(1);
     expect(h.commenterCalls.map((c) => c.op)).toEqual(["token", "plan", "post-prepared", "line-comments", "delete-degraded"]);

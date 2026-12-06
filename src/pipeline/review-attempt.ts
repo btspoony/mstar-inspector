@@ -2495,7 +2495,6 @@ export async function runReviewAttempt(input: {
     ...(prContext !== undefined ? { prContext } : {}),
     ...(seats !== undefined ? { seats } : {}),
     tokenUsageNonce,
-    attemptId,
   };
   const runnerInputStdin = toBase64Utf8(JSON.stringify(runnerInput));
   const inputWriteWindowMs = deadlineMs - Date.now();

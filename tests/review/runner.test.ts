@@ -390,22 +390,12 @@ describe("runner entry (packages/runner/src/runner.ts)", () => {
       { recheck: { ...RECHECK_INPUT_DOC, evidence: "not-an-array" } },
       { recheck: { ...RECHECK_INPUT_DOC, discussion: null } },
       { recheck: { ...RECHECK_INPUT_DOC, discussion: [] } },
-      { capabilityHosts: [], attemptId: 42 },
-      { capabilityHosts: [], attemptId: "" },
-      { capabilityHosts: [], attemptId: "   " },
     ]) {
       const inputPath = writeInput(bad);
       const { code, stdout } = await runCli(["--level", "quick", "--input", inputPath]);
       expect(code).toBe(1);
       expect(stdout).toBe("");
     }
-  });
-
-  test("attemptId is optional; a supplied one is kept verbatim", () => {
-    expect(parseRunnerInput({ capabilityHosts: [], attemptId: "0b7a4c1e-9d2f" }).attemptId).toBe(
-      "0b7a4c1e-9d2f",
-    );
-    expect(parseRunnerInput({ capabilityHosts: [] }).attemptId).toBeUndefined();
   });
 
   test("customProviders.models_meta: every malformed shape exits 1 naming the field", async () => {
