@@ -45,9 +45,13 @@ const pending = new Map<string, AttemptEventInput[][]>();
  */
 export function enqueueSandboxDiagnostics(attemptId: string, events: AttemptEventInput[]): void {
   if (events.length === 0) return;
+  // The attempt-log step persists these later; stamping HERE keeps a sandbox
+  // fact in its enqueue-time place beside the Workflow steps around it.
+  const tsMs = Date.now();
+  const stamped = events.map((event) => (event.ts_ms === undefined ? { ...event, ts_ms: tsMs } : event));
   const list = pending.get(attemptId);
-  if (list === undefined) pending.set(attemptId, [events]);
-  else list.push(events);
+  if (list === undefined) pending.set(attemptId, [stamped]);
+  else list.push(stamped);
 }
 
 /**
@@ -217,6 +221,7 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
         workflow_instance: observe.attemptId,
         stage: observe.progress.failureStage,
         secrets,
+        ts_ms: milestone.ts_ms,
         data: { runner_event: milestone.runner_event, line: milestone.line },
       });
     }

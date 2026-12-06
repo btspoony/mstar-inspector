@@ -25,6 +25,7 @@ import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
+import { drainSandboxDiagnostics } from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
@@ -49,7 +50,7 @@ import { CHECK_NAME, attachCheckRunId, claimAttempt, claimCheckRecovery, release
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
 import type { TestD1 } from "../store/helpers";
-import type { D1StatementLike } from "../../src/store/types";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type { Lease } from "../../src/store/finding-lifecycle";
@@ -119,12 +120,28 @@ beforeEach(() => {
  * restart case builds a SECOND deps over the same database instead
  * (`makeDeps({ db })`), so nothing in-memory crosses the boundary there.
  */
+/** D1 has one writer; serialize batches so overlapping callers behave as in production. */
+function singleWriter(db: TestD1): D1Like {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    prepare: (query) => db.prepare(query),
+    batch: (statements) => {
+      const run = tail.then(() => db.batch(statements));
+      tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+  };
+}
+
 async function makeDeps(
   share?: { db: Awaited<ReturnType<typeof createSeededTestD1>> },
 ): Promise<{ deps: ProcessDeps; db: Awaited<ReturnType<typeof createSeededTestD1>> }> {
   const db = share?.db ?? (await createSeededTestD1());
   const deps: ProcessDeps = {
-    env: await h.makeEnv({ DB: db as never }),
+    env: await h.makeEnv({ DB: singleWriter(db) as never }),
     store: createArtifactStore(db as never),
     targets: createTargetsStore(db as never),
     failureStore: createFailureStore(db as never),
@@ -3753,6 +3770,9 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const failed = await collectAttempt(deps, ref, prepared.prepared);
     if (!("failure" in failed)) throw new Error(`collect did not fail: ${failed.kind}`);
     expect(failed.failure.class).toBe("budget");
+    // The fixture ran the phases OUTSIDE a step, so their in-isolate batches
+    // belong to no invocation's handoff; a replay must not sweep them up.
+    drainSandboxDiagnostics(ATTEMPT_ID);
 
     const store = new Map<string, unknown>([
       ["prepare", prepared],
@@ -6378,5 +6398,233 @@ describe("the delivered Check summary never carries free text (P3 bite)", () => 
     expect(String(row.error)).not.toContain(secret);
     expect(String(row.error)).not.toContain("-and-more");
     expect(String(row.error)).toContain("boom");
+  });
+});
+
+describe("the Workflow's durable step trace", () => {
+  type TraceRow = { event: string; ts_ms: number; data_json: string };
+
+  function traceRows(db: TestD1): Array<TraceRow & { data: Record<string, unknown> }> {
+    const rows = db.raw
+      .prepare(
+        "SELECT event, ts_ms, data_json FROM review_attempt_events WHERE attempt_id = ? ORDER BY ts_ms, id",
+      )
+      .all(ATTEMPT_ID) as TraceRow[];
+    return rows.map((row) => ({ ...row, data: JSON.parse(row.data_json) as Record<string, unknown> }));
+  }
+
+  function stepTrace(db: TestD1): Array<{ event: string; step: unknown; step_attempt: unknown }> {
+    return traceRows(db)
+      .filter((row) => row.event.startsWith("workflow_step_"))
+      .map((row) => ({ event: row.event, step: row.data.step, step_attempt: row.data.step_attempt }));
+  }
+
+  async function traceDeps(): Promise<{
+    deps: ProcessDeps;
+    db: TestD1;
+    pending: Promise<unknown>[];
+  }> {
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    return { deps, db, pending };
+  }
+
+  test("a completed attempt stores started/completed for every domain step in order", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+
+    await runReviewAttemptWorkflow(deps, makeRef(payload), inlineWorkflowStep(), async () => {});
+    await Promise.allSettled(pending);
+
+    expect(stepTrace(db)).toEqual([
+      { event: "workflow_step_started", step: "prepare", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "prepare", step_attempt: 1 },
+      { event: "workflow_step_started", step: "review", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "review", step_attempt: 1 },
+      { event: "workflow_step_started", step: "collect", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "collect", step_attempt: 1 },
+      { event: "workflow_step_started", step: "publish", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "publish", step_attempt: 1 },
+      { event: "workflow_step_started", step: "cleanup", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "cleanup", step_attempt: 1 },
+    ]);
+  });
+
+  test("a failing review finishes its settlement with the ACTUAL unknown kind and still settles", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    // Between prepare and review the launch row stops being payable, so the
+    // paid step is not taken and the review callback hands over a class
+    // `unknown` record — the settlement's honest kind.
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const output = await doStep(name, configOrCallback, maybeCallback);
+        if (name === "prepare") {
+          db.raw
+            .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
+            .run(Date.now(), ATTEMPT_ID);
+        }
+        return output;
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
+    await Promise.allSettled(pending);
+
+    const settlement = traceRows(db).filter((row) => row.event === "workflow_settlement_finished");
+    expect(settlement).toHaveLength(1);
+    expect(settlement[0]!.data.kind).toBe("unknown");
+    // The step trace covers the settled run: review ran, and settlement and
+    // cleanup completed after it.
+    expect(stepTrace(db).filter((row) => row.step === "review")).toEqual([
+      { event: "workflow_step_started", step: "review", step_attempt: 1 },
+      { event: "workflow_step_completed", step: "review", step_attempt: 1 },
+    ]);
+    expect(stepTrace(db).filter((row) => row.step === "settle-failure")).toHaveLength(2);
+    expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
+  });
+
+  test("a retried step stores both attempts and rethrows the same error", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.cloneExitCode = 1;
+
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const thrown: unknown[] = [];
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (name !== "prepare") return doStep(name, configOrCallback, maybeCallback);
+        const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+          ctx: unknown,
+        ) => Promise<unknown>;
+        try {
+          return await callback({ step: { name, count: 1 }, attempt: 1, config: {} });
+        } catch (err) {
+          // The wrapper's own throw, not a rebuilt error: its class and cause
+          // survive. The platform's retry then calls it again.
+          thrown.push(err);
+          h.sandbox.cloneExitCode = 0;
+          return callback({ step: { name, count: 2 }, attempt: 2, config: {} });
+        }
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
+    await Promise.allSettled(pending);
+
+    expect(thrown).toHaveLength(1);
+    const [retried] = thrown;
+    expect(retried).toBeInstanceOf(PhaseTransientError);
+    if (!(retried instanceof PhaseTransientError)) throw new Error("expected the transient prepare error");
+    expect(String(retried.cause)).toContain("clone failed");
+    expect(stepTrace(db).filter((row) => row.step === "prepare")).toEqual([
+      { event: "workflow_step_started", step: "prepare", step_attempt: 1 },
+      { event: "workflow_step_failed", step: "prepare", step_attempt: 1 },
+      { event: "workflow_step_started", step: "prepare", step_attempt: 2 },
+      { event: "workflow_step_completed", step: "prepare", step_attempt: 2 },
+    ]);
+    const failed = traceRows(db).find((row) => row.event === "workflow_step_failed")!;
+    expect(failed.data.error_class).toBe("PhaseTransientError");
+    expect(String(failed.data.detail)).toContain("clone failed");
+  });
+
+  test("a replayed completed step writes no duplicate trace", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    // The recorded prepare result is replayed by the platform: the callback
+    // never runs, so no prepare trace may be written.
+    const store = new Map<string, unknown>([
+      [
+        "prepare",
+        {
+          status: "ok",
+          outcome: { kind: "settled", outcome: { kind: "ok" } },
+          diagnostics: { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 },
+          recorded: null,
+        },
+      ],
+    ]);
+
+    await runReviewAttemptWorkflow(deps, makeRef(payload), stepStore(store), async () => {});
+    await Promise.allSettled(pending);
+
+    expect(stepTrace(db).filter((row) => row.step === "prepare")).toEqual([]);
+    expect(stepTrace(db).filter((row) => row.step === "cleanup")).toHaveLength(2);
+  });
+
+  test("a blocked trace write never blocks a step and keeps its submission timestamp", async () => {
+    await withFrozenClock(async (clock) => {
+      const { deps, db, pending } = await traceDeps();
+      const submittedAt = clock.now;
+      const eventStatements = new WeakSet<object>();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const blocking: D1Like = {
+        prepare(query) {
+          const statement = db.prepare(query);
+          if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+          return statement;
+        },
+        async batch(statements) {
+          if (statements.some((statement) => eventStatements.has(statement as object))) await held;
+          return db.batch(statements);
+        },
+      };
+      deps.env = { ...deps.env, DB: blocking as never };
+      const store = new Map<string, unknown>([
+        [
+          "prepare",
+          {
+            status: "ok",
+            outcome: { kind: "settled", outcome: { kind: "ok" } },
+            diagnostics: { diagnostics: [], dropped_batches: 0, dropped_events: 0, dropped_bytes: 0 },
+            recorded: null,
+          },
+        ],
+      ]);
+
+      await runReviewAttemptWorkflow(deps, makeRef(makePayload()), stepStore(store), async () => {});
+
+      // The invocation returned while its trace write is still pending, and
+      // `waitUntil` owns that lifetime.
+      expect(pending.length).toBeGreaterThan(0);
+      const before = db.raw.prepare("SELECT COUNT(*) AS n FROM review_attempt_events").get() as { n: number };
+      expect(before.n).toBe(0);
+
+      // Releasing much later proves the timestamp was fixed at submission.
+      clock.now += 60_000;
+      release();
+      await Promise.allSettled(pending);
+
+      const rows = db.raw
+        .prepare("SELECT event, ts_ms FROM review_attempt_events WHERE attempt_id = ? ORDER BY id")
+        .all(ATTEMPT_ID) as Array<{ event: string; ts_ms: number }>;
+      expect(rows.map((row) => row.event)).toEqual(["workflow_step_started", "workflow_step_completed"]);
+      for (const row of rows) expect(row.ts_ms).toBe(submittedAt);
+    });
   });
 });

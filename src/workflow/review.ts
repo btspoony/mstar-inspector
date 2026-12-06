@@ -1,4 +1,9 @@
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import {
+  WorkflowEntrypoint,
+  type WorkflowEvent,
+  type WorkflowStep,
+  type WorkflowStepContext,
+} from "cloudflare:workers";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   createProcessDeps,
@@ -23,10 +28,13 @@ import {
   type AttemptRef,
   type CleanupInput,
   type AttemptPhase,
+  type CollectStep,
   type PhaseFailure,
+  type PhaseFailureStep,
   type PreparedAttempt,
   type PrepareStep,
   type ProcessDeps,
+  type ProcessOutcome,
   type ReviewOutcome,
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
@@ -432,6 +440,117 @@ async function persistAttemptDiagnostics(
 }
 
 /**
+ * One attempt's ordered diagnostic queue, keyed by the invocation's own deps so
+ * a workflow instance's facts chain together and nothing process-global leaks.
+ */
+const traceQueues = new WeakMap<ProcessDeps, { tail: Promise<unknown> }>();
+
+/**
+ * Submit one diagnostic task after every earlier one for this attempt. The
+ * task's timestamp is fixed HERE, at submission, and the chain is registered
+ * with the invocation's `waitUntil`; no step callback or paid return path
+ * awaits it (spec § Persistence failure and latency). A failed task is a lost
+ * diagnostic, never a changed outcome.
+ */
+function enqueueTrace(deps: ProcessDeps, task: (tsMs: number) => Promise<unknown>): void {
+  const tsMs = Date.now();
+  const queue = traceQueues.get(deps) ?? { tail: Promise.resolve() };
+  traceQueues.set(deps, queue);
+  const next = queue.tail.then(() => task(tsMs)).catch(() => undefined);
+  queue.tail = next;
+  deps.background?.waitUntil(next);
+}
+
+function stepEventInput(
+  ref: AttemptRef,
+  event: "workflow_step_started" | "workflow_step_completed" | "workflow_step_failed",
+  name: string,
+  attempt: number,
+  data: Record<string, unknown> = {},
+): AttemptEventInput {
+  return {
+    source: "workflow",
+    event,
+    attempt_id: ref.attemptId,
+    delivery_key: deliveryKeyOf(ref.payload),
+    workflow_instance: ref.attemptId,
+    data: { step: name, step_attempt: attempt, ...data },
+  };
+}
+
+function submitWorkflowEvents(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  events: readonly AttemptEventInput[],
+): void {
+  enqueueTrace(deps, (tsMs) =>
+    appendAttemptEvents(
+      deps.env.DB,
+      events.map((event) => ({ ...event, ts_ms: tsMs })),
+    ),
+  );
+}
+
+function successorEventInput(
+  ref: AttemptRef,
+  outcome: "none" | "enqueued" | "owed",
+  headSha: string | null,
+): AttemptEventInput {
+  return {
+    source: "workflow",
+    event: "workflow_successor_recorded",
+    attempt_id: ref.attemptId,
+    delivery_key: deliveryKeyOf(ref.payload),
+    workflow_instance: ref.attemptId,
+    data: { outcome, head_sha: headSha },
+  };
+}
+
+/**
+ * Wrap one domain `step.do` once: the original config object and callback
+ * arguments pass through unchanged, the same error object is rethrown, and the
+ * trace is recorded INSIDE the callback so every retry attempt is visible. The
+ * diagnostic `attempt-log` step is deliberately not traced.
+ */
+async function tracedStep<T>(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  step: WorkflowStep,
+  name: string,
+  configOrCallback: unknown,
+  maybeCallback?: unknown,
+): Promise<T> {
+  const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+    ctx: WorkflowStepContext,
+  ) => Promise<T>;
+  const traced = async (ctx: WorkflowStepContext): Promise<T> => {
+    const attempt = ctx.attempt;
+    submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_started", name, attempt)]);
+    try {
+      const result = await callback(ctx);
+      submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_completed", name, attempt)]);
+      return result;
+    } catch (err) {
+      submitWorkflowEvents(deps, ref, [
+        stepEventInput(ref, "workflow_step_failed", name, attempt, {
+          error_class: errorClassOf(err) ?? null,
+          detail: boundRecordedText(err instanceof Error ? err.message : String(err)),
+        }),
+      ]);
+      throw err;
+    }
+  };
+  const run = step.do.bind(step) as (
+    name: string,
+    configOrCallback: unknown,
+    maybeCallback?: unknown,
+  ) => Promise<unknown>;
+  return (typeof configOrCallback === "function"
+    ? run(name, traced)
+    : run(name, configOrCallback, traced)) as Promise<T>;
+}
+
+/**
  * Compose the attempt's five phases as durable steps. Exported (not only a
  * method) so the whole route can be driven with a step double: the phases are
  * the same calls either way.
@@ -464,56 +583,62 @@ export async function runReviewAttemptWorkflow(
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
       return;
     }
-    const step1 = await step.do("prepare", async (): Promise<PhaseStepResult<PrepareStep> | PrepareStep> => {
-      try {
+    const step1 = await tracedStep<PhaseStepResult<PrepareStep> | PrepareStep>(
+      deps,
+      ref,
+      step,
+      "prepare",
+      async (): Promise<PhaseStepResult<PrepareStep> | PrepareStep> => {
         try {
-          await ensureRunnerConfig(ref.payload, deps);
-        } catch (err) {
-          const failure = phaseFailureRecord(
-            {
-              phase: "prepare",
-              stage: "pipeline",
-              headSha: null,
-              runnerReturned: false,
-              tier: ref.level,
-              budgetMs: 0,
-              changedLines: null,
-              sendAttemptPublicationId: null,
-            },
-            new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
-          );
-          if (failure !== null) {
-            const outcome: PrepareStep = { kind: "failed", failure };
-            return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+          try {
+            await ensureRunnerConfig(ref.payload, deps);
+          } catch (err) {
+            const failure = phaseFailureRecord(
+              {
+                phase: "prepare",
+                stage: "pipeline",
+                headSha: null,
+                runnerReturned: false,
+                tier: ref.level,
+                budgetMs: 0,
+                changedLines: null,
+                sendAttemptPublicationId: null,
+              },
+              new ConfigUnresolvedError(err instanceof Error ? err.message : String(err)),
+            );
+            if (failure !== null) {
+              const outcome: PrepareStep = { kind: "failed", failure };
+              return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+            }
+            throw err;
           }
-          throw err;
+          const outcome = await prepareAttempt(deps, ref);
+          // The recorded step result is the durable handoff: a replay reuses it.
+          return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
+        } catch (err) {
+          const batches = drainSandboxDiagnostics(ref.attemptId);
+          const recorded = recordThrownFailure(ref, "prepare", transientFactsOf(err), err, null);
+          if (recorded.failure === null) {
+            // Transient/unclassified: the step MUST fail so the platform retries
+            // it, and the ORIGINAL error (cause included) is what the retry sees.
+            // The drained diagnostics are persisted best-effort first.
+            await persistBatchesBounded(deps, batches, PREPARE_DIAGNOSTIC_BUDGET_MS);
+            throw err;
+          }
+          // A classified terminal prepare failure may hand off a replayable record.
+          const bounded = boundPhaseStepResult<PrepareStep, PhaseStepResult<PrepareStep>>(
+            batches,
+            (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
+            { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
+          );
+          if (bounded.fallback) {
+            warnFallbackDiagnostics(deps, ref, bounded.handoff);
+            await persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+          }
+          return bounded.result;
         }
-        const outcome = await prepareAttempt(deps, ref);
-        // The recorded step result is the durable handoff: a replay reuses it.
-        return boundPrepareResult(deps, ref, outcome, drainSandboxDiagnostics(ref.attemptId));
-      } catch (err) {
-        const batches = drainSandboxDiagnostics(ref.attemptId);
-        const recorded = recordThrownFailure(ref, "prepare", transientFactsOf(err), err, null);
-        if (recorded.failure === null) {
-          // Transient/unclassified: the step MUST fail so the platform retries
-          // it, and the ORIGINAL error (cause included) is what the retry sees.
-          // The drained diagnostics are persisted best-effort first.
-          await persistBatchesBounded(deps, batches, PREPARE_DIAGNOSTIC_BUDGET_MS);
-          throw err;
-        }
-        // A classified terminal prepare failure may hand off a replayable record.
-        const bounded = boundPhaseStepResult<PrepareStep, PhaseStepResult<PrepareStep>>(
-          batches,
-          (diagnostics) => ({ status: "thrown" as const, outcome: null, diagnostics, recorded }),
-          { status: "thrown" as const, outcome: null, diagnostics: emptyHandoff(), recorded },
-        );
-        if (bounded.fallback) {
-          warnFallbackDiagnostics(deps, ref, bounded.handoff);
-          await persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
-        }
-        return bounded.result;
-      }
-    });
+      },
+    );
     const step1IsResult = isPhaseStepResult<PrepareStep>(step1);
     prepareHandoff = step1IsResult ? step1.diagnostics : null;
     if (prepareHandoff !== null) warnDroppedDiagnostics(deps, ref, prepareHandoff);
@@ -543,7 +668,10 @@ export async function runReviewAttemptWorkflow(
     cleanup.headSha = handoff.headSha;
     const remainingMs = Math.max(1, handoff.runnerDeadlineMs - Date.now());
     inPhase = "review";
-    const reviewed = await step.do(
+    const reviewed = await tracedStep<PhaseStepResult<ReviewOutcome> | ReviewOutcome>(
+      deps,
+      ref,
+      step,
       "review",
       {
         retries: { limit: 0, delay: 0 },
@@ -600,12 +728,18 @@ export async function runReviewAttemptWorkflow(
     const reviewOutcome: ReviewOutcome = reviewedIsResult ? reviewed.outcome : reviewed;
     if ("failure" in reviewOutcome) throw new PhaseFailed(reviewOutcome.failure);
     inPhase = "collect";
-    const collected = await step.do("collect", () => collectAttempt(deps, ref, handoff));
+    const collected = await tracedStep<CollectStep>(deps, ref, step, "collect", () =>
+      collectAttempt(deps, ref, handoff),
+    );
     if (collected.kind === "settled") return;
     if (collected.kind === "failed") throw new PhaseFailed(collected.failure);
     inPhase = "publish";
-    const published = await step.do("publish", () =>
-      publishAttempt(deps, ref, collected.collected.publicationId),
+    const published = await tracedStep<ProcessOutcome | PhaseFailureStep>(
+      deps,
+      ref,
+      step,
+      "publish",
+      () => publishAttempt(deps, ref, collected.collected.publicationId),
     );
     if ("failure" in published) throw new PhaseFailed(published.failure);
   } catch (err) {
@@ -651,7 +785,10 @@ export async function runReviewAttemptWorkflow(
     } else {
       drainSandboxDiagnostics(ref.attemptId);
     }
-    await step.do(
+    await tracedStep<{ settled: true }>(
+      deps,
+      ref,
+      step,
       "settle-failure",
       { retries: { limit: 1, delay: 1 }, timeout: "5 minutes" },
       async () => {
@@ -665,21 +802,52 @@ export async function runReviewAttemptWorkflow(
           failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
           prepared,
         );
+        // A real return: the ACTUAL kind, and the effects the handoff now
+        // carries, read inside the same background chain. An already-settled
+        // early return above never reaches this emit point.
+        enqueueTrace(deps, async (tsMs) => {
+          const settled = await readAttemptHandoff(deps.env.DB, deliveryKey);
+          return appendAttemptEvents(deps.env.DB, [
+            {
+              source: "workflow",
+              event: "workflow_settlement_finished",
+              attempt_id: ref.attemptId,
+              delivery_key: deliveryKey,
+              workflow_instance: ref.attemptId,
+              data: { kind: outcome.kind, landed: settled?.settledEffects ?? [] },
+              ts_ms: tsMs,
+            },
+          ]);
+        });
         if (failure === null && outcome.kind !== "unknown") throw thrownError;
         return { settled: true };
       },
     );
     if (moved !== null) {
-      await step.do("successor", { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" }, async () => {
-        await recordSuccessor(deps, ref, moved, enqueueSuccessor);
-        return { recorded: true };
-      });
+      await tracedStep<{ recorded: true }>(
+        deps,
+        ref,
+        step,
+        "successor",
+        { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+        async () => {
+          await recordSuccessor(deps, ref, moved, enqueueSuccessor);
+          return { recorded: true };
+        },
+      );
     }
   } finally {
-    await step.do("cleanup", { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" }, async () => {
-      await cleanupAttempt(deps, ref, cleanup);
-      return { cleaned: true };
-    });
+    await tracedStep<{ cleaned: true }>(
+      deps,
+      ref,
+      step,
+      "cleanup",
+      { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+      async () => {
+        await cleanupAttempt(deps, ref, cleanup);
+        return { cleaned: true };
+      },
+    );
   }
 }
 
@@ -740,7 +908,11 @@ function errorCauseText(err: unknown): string | undefined {
  */
 export class ReviewWorkflow extends WorkflowEntrypoint<ReviewWorkflowEnv, AttemptRef> {
   async run(event: Readonly<WorkflowEvent<AttemptRef>>, step: WorkflowStep): Promise<void> {
-    const deps = createProcessDeps(this.env);
+    // Trace writes are diagnostics: they ride the invocation's own lifetime and
+    // never delay a step.
+    const deps = createProcessDeps(this.env, undefined, undefined, {
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
     const queue = this.env.REVIEW_QUEUE;
     await runReviewAttemptWorkflow(deps, event.payload, step, (payload) =>
       queue.send(payload).then(() => undefined),
@@ -765,6 +937,7 @@ async function recordSuccessor(
       { ...fields, event: "review_moved_head_no_successor" },
       "the attempt row carries another caller's identity and the checkout never observed a head — nothing to re-admit",
     );
+    submitWorkflowEvents(deps, ref, [successorEventInput(ref, "none", null)]);
     return;
   }
   const intent = successorIntentOf(ref.payload, moved.headSha);
@@ -781,11 +954,13 @@ async function recordSuccessor(
       { ...fields, event: "review_moved_head_successor", head_sha: moved.headSha },
       "moved head settled as skipped — the observed head was re-admitted so a new attempt owns it",
     );
+    submitWorkflowEvents(deps, ref, [successorEventInput(ref, "enqueued", moved.headSha)]);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(
       { ...fields, event: "review_successor_enqueue_failed", head_sha: moved.headSha },
       `the moved head's successor is recorded and owed — the recovery pass will deliver it (${detail})`,
     );
+    submitWorkflowEvents(deps, ref, [successorEventInput(ref, "owed", moved.headSha)]);
   }
 }

@@ -5,6 +5,7 @@ import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { AttemptEventEnvelope } from "../../src/contracts/log-event";
 import type { ExecStreamEvidence, MarkedRun, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { ReviewAttemptProgress } from "../../src/pipeline/review-attempt";
+import { withFrozenClock } from "../helpers/clock";
 import "../helpers/cloudflare-workers-mock";
 
 // The module mock must be registered before `cloudflare:workers` resolves, so
@@ -540,5 +541,64 @@ describe("observeSandbox paid exec evidence", () => {
       omission_complete: true,
     });
     expect(summary!.data.truncated).toBeUndefined();
+  });
+});
+
+describe("observer timestamps", () => {
+  test("a sandbox fact keeps its enqueue time and reads before a later Workflow step, even when committed after it", async () => {
+    const attemptId = "att-enqueue-order";
+    const raw = createMigratedTestD1();
+    let enqueuedTs = 0;
+    await withFrozenClock(async (clock) => {
+      const observed = observeSandbox(
+        handleOf({ runCommand: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }) }),
+        { attemptId, progress: progressOf() },
+      );
+      await observed.runCommand(shellCommand("git status"));
+      enqueuedTs = clock.now;
+      const batches = drainSandboxDiagnostics(attemptId);
+      expect(batches[0]![0]!.ts_ms).toBe(enqueuedTs);
+
+      // The Workflow step that wrapped the command completes a second later;
+      // its event is committed FIRST, the sandbox batch by the later
+      // attempt-log step. Enqueue-time stamping still orders them.
+      clock.now += 1_000;
+      await appendAttemptEvents(raw, [
+        {
+          source: "workflow",
+          event: "workflow_step_completed",
+          attempt_id: attemptId,
+          workflow_instance: attemptId,
+          data: { step: "review", step_attempt: 1 },
+          ts_ms: clock.now,
+        },
+      ]);
+      for (const batch of batches) await appendAttemptEvents(raw, batch);
+    });
+
+    const events = await readAttemptEvents(raw, attemptId);
+    expect(events.map((event) => event.event)).toEqual(["sandbox_command_finished", "workflow_step_completed"]);
+    expect(events[0]!.ts).toBe(new Date(enqueuedTs).toISOString());
+  });
+
+  test("a milestone carries its evidence timestamp", async () => {
+    const attemptId = "att-milestone-ts";
+    const raw = createMigratedTestD1();
+    const run: MarkedRun = {
+      kind: "ran",
+      stdout: "{}",
+      stderr: "",
+      exitCode: 0,
+      evidence: evidenceOf(),
+    };
+    const observed = observeSandbox(handleOf({ runMarked: async () => run }), {
+      attemptId,
+      progress: progressOf(),
+    });
+
+    await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [] });
+
+    const milestones = only(await persisted(raw, attemptId), "runner_milestone");
+    expect(milestones.map((event) => event.ts)).toEqual([new Date(1).toISOString(), new Date(2).toISOString()]);
   });
 });
