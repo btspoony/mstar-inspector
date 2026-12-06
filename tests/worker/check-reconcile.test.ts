@@ -50,6 +50,7 @@ import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
 import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
 import { recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
+import { appendAttemptEvents } from "../../src/store/attempt-log-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 import {
@@ -6320,6 +6321,53 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
       held.resolve();
       fetchStub.restore();
     }
+  });
+
+  test("a Check fact joins the Workflow clock ahead of a lagging wall clock", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const attemptId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(attemptId) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+         VALUES (?, 'provisioned', ?, ?, ?)`,
+      )
+      .run(attemptId, CLAIM_AT, pair.attempt_key, pair.generation);
+    // The Workflow issued a fact at a logical time the wall clock has not reached.
+    const workflowAt = Date.now() + 60_000;
+    await appendAttemptEvents(db, [
+      {
+        source: "workflow",
+        event: "workflow_settlement_finished",
+        attempt_id: attemptId,
+        workflow_instance: attemptId,
+        outcome: "ok",
+        ts_ms: workflowAt,
+        data: {},
+      },
+    ]);
+    const fetchStub = stubFetch();
+    try {
+      const pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+      await Promise.all(pending);
+    } finally {
+      fetchStub.restore();
+    }
+
+    const rows = db.raw
+      .query("SELECT event, ts_ms FROM review_attempt_events ORDER BY ts_ms, id")
+      .all() as Array<{ event: string; ts_ms: number }>;
+    const workflowAtRow = rows.findIndex((row) => row.event === "workflow_settlement_finished");
+    const checkAtRow = rows.findIndex((row) => row.event === "check_recovery_finished");
+    expect(workflowAtRow).toBeGreaterThanOrEqual(0);
+    expect(checkAtRow).toBeGreaterThan(workflowAtRow);
+    expect(rows[checkAtRow]!.ts_ms).toBeGreaterThan(workflowAt);
   });
 
   test("a row whose adapter threw is one row_failed fact and leaves no guessed conclusion", async () => {

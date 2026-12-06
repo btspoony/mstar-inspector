@@ -5,6 +5,7 @@ import { getLostReplySettleMs } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
 import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import { createDiagnosticQueue, enqueueDiagnostic, payloadIdentityFields } from "./review-attempt-execution";
+import { readAttemptEventClock } from "./sandbox-observer";
 import type { ConsumerLogFields, DiagnosticQueue } from "./review-attempt-execution";
 import { settlementFailureRowStatement, type ReviewFailureInput } from "../store/failure-store";
 
@@ -215,6 +216,12 @@ function emitRouteEvent(
   const submittedAt = Date.now();
   const settled = enqueueDiagnostic((env.eventQueue ??= createDiagnosticQueue()), async () => {
     try {
+      // A known attempt shares the Workflow's logical clock: its persisted
+      // floor outranks a frozen or lagging wall clock. A null identity keeps
+      // submission time (there is no attempt clock to join).
+      const floor =
+        attemptId === null ? null : await readAttemptEventClock(env.DB, attemptId, deliveryKey);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
       await appendAttemptEvents(env.DB, [
         {
           source: "reconcile",
@@ -222,7 +229,7 @@ function emitRouteEvent(
           attempt_id: attemptId,
           delivery_key: deliveryKey,
           workflow_instance: attemptId,
-          ts_ms: submittedAt,
+          ts_ms: tsMs,
           error_code: errorCode,
           data,
         },
@@ -407,6 +414,8 @@ function queueLostReplyProof(env: ReviewRouteEnv, handoff: AttemptHandoff): void
     try {
       const marked = await withinDiagnosticBudget(readAttemptHandoffByAttempt(env.DB, handoff.attemptId));
       if (marked === null || marked.settledMs == null) return;
+      const floor = await readAttemptEventClock(env.DB, handoff.attemptId, handoff.deliveryKey);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
       await appendAttemptEvents(env.DB, [
         {
           source: "reconcile",
@@ -414,7 +423,7 @@ function queueLostReplyProof(env: ReviewRouteEnv, handoff: AttemptHandoff): void
           attempt_id: handoff.attemptId,
           delivery_key: handoff.deliveryKey,
           workflow_instance: handoff.attemptId,
-          ts_ms: submittedAt,
+          ts_ms: tsMs,
           error_code: "review.paid.reply_lost",
           data: { code: "review.paid.reply_lost" },
         },

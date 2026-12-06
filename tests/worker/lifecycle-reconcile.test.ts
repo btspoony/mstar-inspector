@@ -70,8 +70,28 @@ const SILENT_LOG = { warn: () => {}, info: () => {} };
 
 const NOOP_QUEUE = { send: async () => {} } as unknown as ScheduledEnv["REVIEW_QUEUE"];
 
+/**
+ * Real D1 batches are independent; the SQLite test double serialises them on
+ * one connection. Serialising the batches here keeps a concurrent diagnostic
+ * write from nesting inside a domain transaction.
+ */
+function serializedBatches(db: TestD1): D1Like {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    prepare: (query) => db.prepare(query),
+    batch: (statements) => {
+      const run = tail.then(() => db.batch(statements));
+      tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+  };
+}
+
 function asEnv(db: TestD1): ScheduledEnv {
-  return { DB: db as unknown as ScheduledEnv["DB"], REVIEW_QUEUE: NOOP_QUEUE };
+  return { DB: serializedBatches(db) as unknown as ScheduledEnv["DB"], REVIEW_QUEUE: NOOP_QUEUE };
 }
 
 async function reconcile(db: TestD1, deps: Omit<LifecycleReconcileDeps, "log"> = {}): Promise<

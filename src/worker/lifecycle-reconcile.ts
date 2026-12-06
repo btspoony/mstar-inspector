@@ -44,6 +44,7 @@ import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavai
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import { readAttemptEventClock } from "../pipeline/sandbox-observer";
 import {
   createDiagnosticQueue,
   enqueueDiagnostic,
@@ -247,13 +248,18 @@ function emitPublicationEvent(
   const submittedAt = Date.now();
   const settled = enqueueDiagnostic(queue, async () => {
     try {
+      // A known attempt shares the Workflow's logical clock: its persisted
+      // floor outranks a frozen or lagging wall clock. A null identity keeps
+      // submission time (there is no attempt clock to join).
+      const floor = attemptId === null ? null : await readAttemptEventClock(db, attemptId, null);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
       await appendAttemptEvents(db, [
         {
           source: "reconcile",
           event: "reconcile_publication_finished",
           attempt_id: attemptId,
           workflow_instance: attemptId,
-          ts_ms: submittedAt,
+          ts_ms: tsMs,
           data: { lane, outcome, ...(detail === undefined ? {} : { detail }) },
         },
       ]);

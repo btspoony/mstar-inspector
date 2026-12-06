@@ -52,6 +52,7 @@ import {
 } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
+import { readAttemptEventClock } from "../pipeline/sandbox-observer";
 import {
   createDiagnosticQueue,
   enqueueDiagnostic,
@@ -273,13 +274,18 @@ function emitCheckEvent(
   const settled = enqueueDiagnostic(ctx.queue, async () => {
     try {
       const attemptId = await reviewAttemptIdOf(ctx, checkId);
+      // A known attempt shares the Workflow's logical clock: its persisted
+      // floor outranks a frozen or lagging wall clock. A null identity keeps
+      // submission time (there is no attempt clock to join).
+      const floor = attemptId === null ? null : await readAttemptEventClock(ctx.db, attemptId, null);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
       await appendAttemptEvents(ctx.db, [
         {
           source: "check",
           event: "check_recovery_finished",
           attempt_id: attemptId,
           workflow_instance: attemptId,
-          ts_ms: submittedAt,
+          ts_ms: tsMs,
           data: {
             check_id: checkId,
             outcome,
