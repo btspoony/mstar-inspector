@@ -10,6 +10,7 @@ These specifications describe current contracts; decision history lives in the A
 | Architecture | [Insights window bucketing](architecture/insights-window-bucketing.md) |
 | Architecture | [Review budget](architecture/review-budget.md) |
 | Architecture | [AI-dense review logging](architecture/ai-dense-review-logging.md) |
+| Architecture | [AI-dense review logging emit points](architecture/ai-dense-review-logging-emit-points.md) |
 | Feature | [Review lifecycle](feature/review-lifecycle.md) |
 | Feature | [Review trigger policy](feature/review-trigger-policy.md) |
 | Feature | [App detail visibility](feature/app-detail-visibility.md) |
