@@ -1963,10 +1963,13 @@ Create a Monitor**, choose **Threshold**, select the dataset, use `COUNT` as
 the metric, and add only fields confirmed by dataset discovery or the visual
 builder. The scope-field names below are placeholders, not assumed SQL column
 names: identify the actual Workers Logs service/script field and set it to the
-selected deployed Worker; for the `containers` dataset, identify the
-application field when one is exposed and set it to the selected container
-application. Do not copy Query Builder's `$metadata.service` spelling into the
-SQL dataset without discovery. Preview the query before saving.
+selected deployed Worker. An environment-specific Container Monitor must not
+be saved unless the selected application can be verified as the query scope
+through a discovered application field. Error-level and text-search filters
+are signal filters, not scope. If no application field exists, label any
+fallback explicitly as account-wide or use another scoped signal. Do not copy
+Query Builder's `$metadata.service` spelling into the SQL dataset without
+discovery. Preview the query before saving.
 
 Workers Logs monitors cannot detect settlement kind or budget cut kind because
 the mirror omits `data`; use the canonical D1 queries above for those
@@ -1981,7 +1984,7 @@ it nor any other activity monitor establishes settlement kind.
 | Unproven sandbox teardown | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "sandbox_teardown_unproven"` | 15-minute window, value `>= 1` |
 | Mirrored handoff-cut activity | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "log_budget_exhausted"` | 15-minute window, value `> 0`; excludes SQL-generated ordinary markers |
 | Backfill drop warning | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "attempt_log_backfill_dropped"` | 15-minute window, value `> 0` |
-| Repeated Container errors | `containers` | Discovered Container application field = `"<container-application>"` when exposed | Discovered error-level/error field, or validated text search where no structured field exists | 15-minute window, value `>= 3` |
+| Repeated Container errors | `containers` | Verified discovered Container application field = `"<container-application>"`; otherwise do not save as environment-specific | Discovered error-level/error field, or validated text search; these are signal filters, not scope | 15-minute window, value `>= 3` |
 
 Use an execution interval supported by the selected dataset and no longer
 than the evaluation window. Head-based sampling can omit individual warnings,
