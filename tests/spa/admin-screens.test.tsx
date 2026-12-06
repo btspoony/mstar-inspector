@@ -2242,6 +2242,27 @@ describe("Workspaces screen — official workspace card", () => {
     await empty.close();
   });
 
+  test("the picker's search box is outside the designation form, so Enter cannot submit it", async () => {
+    const surface = await page(null);
+    await surface.openSelect(surface.container.querySelector("#official-workspace"));
+    await surface.pickOption("Guild");
+    expect((button(surface, "Save") as unknown as HTMLButtonElement | null)?.disabled).toBe(false);
+
+    const search = surface.container.querySelector(
+      'input[type="search"]',
+    ) as unknown as HTMLInputElement;
+    // Implicit submission follows form ownership: a search box owned by no
+    // form cannot submit the platform-wide designation write.
+    expect(search.form).toBeNull();
+    const submits = surface.container.querySelectorAll('button[type="submit"]');
+    expect(submits).toHaveLength(1);
+    expect(submits[0]?.textContent).toBe("Save");
+
+    await surface.type(search as unknown as DomElement, "guild");
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toHaveLength(0);
+    await surface.close();
+  });
+
   test("no designation reads as the empty state and withholds Clear", async () => {
     const surface = await page(null);
     expect(

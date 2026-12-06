@@ -1770,8 +1770,12 @@ export function isRuntimeSettingKey(key: unknown): key is string {
 
 const OFFICIAL_WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * The designation and its live workspace's name: the console card names a
+ * designation that is not on the current table page.
+ */
 const OFFICIAL_WORKSPACE_READ_SQL = `
-  SELECT w.id AS id
+  SELECT w.id AS id, w.name AS name
     FROM review_runtime_settings s
     JOIN workspaces w ON w.id = s.value AND w.deleted_at IS NULL
    WHERE s.key = ?`;

@@ -6,6 +6,7 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { MemberCapError, resolveWorkspacePlan } from "../../src/dashboard/entitlement";
 import { createInvite } from "../../src/dashboard/invite-store";
 import { setWorkspaceSlug } from "../../src/admin/workspaces";
+import { officialWorkspaceIdStatement } from "../../src/dashboard/runtime-config-store";
 import type { DashboardD1 } from "../../src/dashboard/users";
 
 const SESSION_SECRET = ["test", "workspace", "plan", "secret", "32-bytes"].join("-");
@@ -785,6 +786,28 @@ describe("GET /_internal_admin/api/workspaces paging", () => {
     expect(body.workspaces.map((row) => row.id)).toEqual(["default", "ws-guild"]);
     expect(body.officialWorkspaceId).toBe("ws-alpha");
     expect(body.officialWorkspaceName).toBe("Alpha");
+  });
+
+  test("the designation read reuses the exported statement, name projection included", async () => {
+    const db = pagedFixture();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'ws-alpha', ?, ?)`,
+      )
+      .run(STAMP, OPERATOR);
+
+    const capture = capturingDb(db);
+    const body = await pageOf(capture.db);
+    expect(body.officialWorkspaceName).toBe("Alpha");
+
+    const shared = capturingDb(db);
+    officialWorkspaceIdStatement(shared.db);
+    const designationSql = shared.sqls[0]!;
+    expect(designationSql).toContain("w.name AS name");
+    // One statement — the exported one — answers the designation here: a
+    // second copy of the join/filter would show up twice in the same read.
+    expect(capture.sqls.filter((sql) => sql === designationSql)).toHaveLength(1);
   });
 
   test("a page slices the rows while the total stays the unfiltered count", async () => {

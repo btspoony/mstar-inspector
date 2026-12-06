@@ -133,15 +133,10 @@ function OfficialWorkspaceCard({
           {current === null ? null : <code className="text-xs text-muted-foreground">{current}</code>}
         </div>
         {/* The picker searches and pages on its own: the designation never
-            depends on the table's page or active query. */}
-        <form
-          className="mt-4 flex flex-wrap items-end gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (draft === null || draft.id === current) return;
-            void commit(draft.id, draft.name);
-          }}
-        >
+            depends on the table's page or active query. It stays OUTSIDE the
+            form — a search box inside it would submit this platform-wide write
+            on Enter. */}
+        <div className="mt-4 flex flex-wrap items-end gap-2">
           <div className="flex flex-col gap-1.5">
             <label className="text-sm font-medium" htmlFor="official-workspace">
               {t(locale, "admin.workspaces.officialSelectLabel")}
@@ -155,10 +150,18 @@ function OfficialWorkspaceCard({
               onChange={setDraft}
             />
           </div>
-          <Button type="submit" disabled={busy || draft === null || draft.id === current}>
-            {t(locale, "admin.workspaces.officialSave")}
-          </Button>
-        </form>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (draft === null || draft.id === current) return;
+              void commit(draft.id, draft.name);
+            }}
+          >
+            <Button type="submit" disabled={busy || draft === null || draft.id === current}>
+              {t(locale, "admin.workspaces.officialSave")}
+            </Button>
+          </form>
+        </div>
         {/* Clearing reads the stored designation, never the filtered page. */}
         <Button
           type="button"
