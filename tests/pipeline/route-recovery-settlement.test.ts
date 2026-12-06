@@ -3037,9 +3037,12 @@ describe("a launched attempt whose paid reply was lost", () => {
     expect(failureRows(db)).toEqual(settled);
     expect(launchRow(db, attemptId)).toEqual({ state: "failed", result_outcome: "failed" });
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    const lostReplies = routeFactsOf(db, "reconcile_lost_reply_settled");
-    expect(lostReplies).toHaveLength(1);
-    expect(lostReplies[0]!.data).toEqual({ code: "review.paid.reply_lost" });
+    // The Check still owes its remote proof: the attempt's effects landed, but
+    // the settlement mark did not, so no fact may claim it settled.
+    expect(
+      db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId),
+    ).toEqual({ settled_ms: null });
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
   });
 
   test("the crash window's handoff is released, and stops being scheduled once its Check concludes", async () => {
@@ -4654,6 +4657,99 @@ describe("a launched attempt whose paid reply was lost", () => {
       .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(attemptId) as { settled_ms: number | null };
     expect(handoff.settled_ms).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+
+
+  test("a lost reply with no Check obligation settles once and states it once", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-no-check";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const env = await h.makeEnv({ DB: db as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(
+      db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId),
+    ).toEqual({ settled_ms: expect.any(Number) });
+    const lostReplies = routeFactsOf(db, "reconcile_lost_reply_settled");
+    expect(lostReplies).toHaveLength(1);
+    expect(lostReplies[0]!.data).toEqual({ code: "review.paid.reply_lost" });
+  });
+
+  test("an outstanding Check settles only on the later completion, and that settlement is the replay's", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-open-check";
+    const check = await openCheck(db, payload, LAUNCHED_AT);
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT, check });
+    noteContainerId(db, attemptId);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    const settledMs = (): unknown =>
+      (db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId) as {
+        settled_ms: number | null;
+      }).settled_ms;
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // Outstanding Check: the effects landed, the mark did not.
+    expect(settledMs()).toBeNull();
+    expect(
+      (db.raw.prepare("SELECT terminal_ms FROM review_checks WHERE id = ?").get(check.id) as {
+        terminal_ms: number | null;
+      }).terminal_ms,
+    ).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+
+    // The Check lane concludes it; the attempt's own settlement is then owed.
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, recovery_state = 'done', desired = 'failure', observed = 'failure'
+          WHERE id = ?`,
+      )
+      .run(SETTLES_AT, check.id);
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT + HANDOFF_RECOVERY_AFTER_MS + 1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(settledMs()).toEqual(expect.any(Number));
+    // The lost-reply lane already released the row; the completion is the
+    // incomplete-settlement lane's replay fact.
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_settlement_replayed")).toHaveLength(1);
+  });
+
+  test("a refused mark leaves no lost-reply-settled fact even when the dead letter runs", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-refused-mark";
+    const check = await openCheck(db, payload, LAUNCHED_AT);
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT, check });
+    noteContainerId(db, attemptId);
+    // A locally abandoned Check: the mark cannot discharge, the dead letter can.
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, recovery_state = 'local-error', desired = 'failure', observed = 'failure'
+          WHERE id = ?`,
+      )
+      .run(SETTLES_AT - 1_000, check.id);
+    const env = await h.makeEnv({ DB: db as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    const handoff = db.raw
+      .prepare("SELECT settled_ms, settlement_dead_letter FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { settled_ms: number | null; settlement_dead_letter: string | null };
+    expect(handoff).toEqual({ settled_ms: null, settlement_dead_letter: "check-local-abandoned" });
     expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
   });
 

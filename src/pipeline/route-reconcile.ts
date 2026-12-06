@@ -358,7 +358,7 @@ async function landSettlementEffects(
     if ((recorded?.meta.changes ?? 0) !== 1) return false;
     landed.add("claim-stamp");
   }
-  await settleAttemptIfDischarged(
+  const settled = await settleAttemptIfDischarged(
     env.DB,
     { attemptId: handoff.attemptId, landed: [...landed], replayEligible },
     nowMs,
@@ -370,7 +370,11 @@ async function landSettlementEffects(
   // selected. The replayer's launch shape is this lane's guard only — the
   // lost-reply lane reaches the same write over the `launched` launch it released.
   await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
-  return true;
+  // Reaching the rule is not settlement: the guarded mark still matches when a
+  // Check obligation keeps `settled_ms` NULL, so the durable mark is the proof.
+  if (!settled) return false;
+  const marked = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
+  return marked?.settledMs != null;
 }
 
 /**
