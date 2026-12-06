@@ -112,6 +112,88 @@ function singleWriter(db: TestD1): D1Like {
   };
 }
 
+describe("appendAttemptEvents Workers Logs mirror", () => {
+  const MIRROR_KEYS = [
+    "attempt_id",
+    "delivery_key",
+    "duration_ms",
+    "error_code",
+    "event",
+    "log_type",
+    "outcome",
+    "phase",
+    "source",
+    "stage",
+    "ts",
+    "workflow_instance",
+  ];
+
+  function captureMirror(): { records: Record<string, unknown>[]; restore: () => void } {
+    const records: Record<string, unknown>[] = [];
+    const sink = spyOn(console, "log").mockImplementation((record: unknown) => {
+      if (typeof record === "object" && record !== null) records.push(record as Record<string, unknown>);
+    });
+    return { records, restore: () => sink.mockRestore() };
+  }
+
+  test("mirrors one compact object per validated event and omits data/content", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const mirror = captureMirror();
+    try {
+      const written = await appendAttemptEvents(db, [
+        stepEvent(ATTEMPT, NOW, { data: { step: "review", step_attempt: 1, prompt: "not-mirrored" } }),
+        chunkEvent(ATTEMPT, NOW + 1, "stream-content"),
+      ]);
+      // The D1 write result is unchanged by the mirror.
+      expect(written).toBe(2);
+      expect(mirror.records).toHaveLength(2);
+      const [step, chunk] = mirror.records;
+      expect(Object.keys(step!).sort()).toEqual(MIRROR_KEYS);
+      expect(step).toEqual({
+        log_type: "review_attempt_event",
+        attempt_id: ATTEMPT,
+        delivery_key: null,
+        workflow_instance: null,
+        ts: new Date(NOW).toISOString(),
+        source: "workflow",
+        event: "workflow_step_started",
+        phase: null,
+        stage: null,
+        outcome: null,
+        error_code: null,
+        duration_ms: null,
+      });
+      expect("content" in (chunk as Record<string, unknown>)).toBe(false);
+      expect(JSON.stringify(mirror.records)).not.toContain("not-mirrored");
+      expect(JSON.stringify(mirror.records)).not.toContain("stream-content");
+
+      // The canonical D1 rows still carry the full event.
+      const rows = await readAttemptEvents(db, ATTEMPT);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.data.prompt).toBe("not-mirrored");
+      expect(rows[1]?.content).toBe("stream-content");
+    } finally {
+      mirror.restore();
+    }
+  });
+
+  test("a refused event is not mirrored", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const mirror = captureMirror();
+    try {
+      const written = await appendAttemptEvents(db, [
+        { ...stepEvent(ATTEMPT, NOW), event: "not_a_catalog_event" as never },
+      ]);
+      expect(written).toBe(0);
+      expect(mirror.records).toHaveLength(0);
+    } finally {
+      mirror.restore();
+    }
+  });
+});
+
 describe("appendAttemptEvents / readAttemptEvents", () => {
   test("writes a batch and reads it back in (ts_ms, id) order", async () => {
     const db = createMigratedTestD1();

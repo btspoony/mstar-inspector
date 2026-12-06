@@ -6,6 +6,7 @@ import {
   type CommentClaimSettingsLogFields,
 } from "../pipeline/comment-claim-settings-reader";
 import type { ConsumerLog } from "../pipeline/consumer";
+import { writeWorkerLog } from "../observability/workers-log";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { expireLapsedInvites } from "../dashboard/invite-store";
@@ -199,10 +200,10 @@ function warnDetail(error: unknown, alertUrl?: string): string {
   return detail.length <= SWEEP_LOG_DETAIL_MAX ? detail : `${detail.slice(0, SWEEP_LOG_DETAIL_MAX - 1)}…`;
 }
 
-/** Default sink: structured JSON lines on stderr. No secrets are logged. */
+/** Default sink: structured objects on stderr. No secrets are logged. */
 export const defaultSweepLog: SweepLog = {
-  info: (fields, msg) => console.info(JSON.stringify({ ...fields, msg: msg ?? "" })),
-  warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
+  info: (fields, msg) => writeWorkerLog("info", fields, msg),
+  warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
 };
 
 const QUOTA_SPREAD_SQL = `(SELECT COUNT(DISTINCT t.workspace_id)

@@ -27,6 +27,7 @@ import {
   type AttemptEventSource,
   type AttemptPhase,
 } from "../contracts/log-event";
+import { writeWorkerLog } from "../observability/workers-log";
 import type { FailureCode } from "../contracts/failure-codes";
 import type { FailureStage } from "./failure-store";
 import { readAttemptHandoffByAttempt } from "./review-route-store";
@@ -416,6 +417,27 @@ async function persistFault(
 }
 
 /**
+ * Best-effort Workers Logs projection: compact, already-redacted envelope
+ * metadata only. D1 stays canonical; the mirror never carries data/content.
+ */
+function mirrorAttemptEvent(envelope: AttemptEventEnvelope): void {
+  writeWorkerLog("info", {
+    log_type: "review_attempt_event",
+    attempt_id: envelope.attempt_id,
+    delivery_key: envelope.delivery_key,
+    workflow_instance: envelope.workflow_instance,
+    ts: envelope.ts,
+    source: envelope.source,
+    event: envelope.event,
+    phase: envelope.phase,
+    stage: envelope.stage,
+    outcome: envelope.outcome,
+    error_code: envelope.error_code,
+    duration_ms: envelope.duration_ms,
+  });
+}
+
+/**
  * Build, bound and insert one batch. A spent per-attempt budget drops the
  * event and writes a cut marker in the reserved slot — the chunk cut and the
  * event cut are tracked separately, so one never masks the other. Returns the
@@ -444,6 +466,7 @@ export async function appendAttemptEvents(
       report(`${rejectedBuilds} event(s) refused by the envelope validator`);
     }
     if (envelopes.length === 0) return 0;
+    for (const envelope of envelopes) mirrorAttemptEvent(envelope);
     faultSource = envelopes[0];
 
     const backfillSource = opts.backfillDeliveryKey

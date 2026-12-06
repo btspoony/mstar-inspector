@@ -130,6 +130,7 @@ import { type PublicationRow } from "../store/finding-lifecycle";
 import { rerunCheckRunIdOfAttemptKey } from "../store/review-checks";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
+import { writeWorkerLog } from "../observability/workers-log";
 import { type Scope } from "../../packages/shared/src/recheck-wire";
 import type { D1Like } from "../store/types";
 import { getSandbox, type ReviewSandbox } from "./sandbox";
@@ -242,11 +243,11 @@ export { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 
 
 
-/** Default sink: structured JSON lines on stdout/stderr. No secrets logged. */
+/** Default sink: structured objects on stdout/stderr. No secrets logged. */
 export const defaultConsumerLog: ConsumerLog = {
-  info: (fields, msg) => console.log(JSON.stringify({ ...fields, msg: msg ?? "" })),
-  warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
-  error: (fields, msg) => console.error(JSON.stringify({ ...fields, msg: msg ?? "" })),
+  info: (fields, msg) => writeWorkerLog("info", fields, msg),
+  warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
+  error: (fields, msg) => writeWorkerLog("error", fields, msg),
 };
 
 /**

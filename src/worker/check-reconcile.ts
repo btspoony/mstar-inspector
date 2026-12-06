@@ -52,6 +52,7 @@ import {
 } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
+import { writeWorkerLog } from "../observability/workers-log";
 import { readAttemptEventClock } from "../pipeline/sandbox-observer";
 import {
   createDiagnosticQueue,
@@ -97,15 +98,15 @@ const CREDENTIAL_REQUESTS = RECONCILE_REQUEST_ESTIMATES.credentials;
 const HOLDER = "check-reconcile";
 
 
-/** Structured JSON-lines log (warn for failures, one info summary line). */
+/** Structured log (warn for failures, one info summary line). */
 export type CheckReconcileLog = {
   warn: (fields: { event: string; detail: string }, msg?: string) => void;
   info: (fields: Record<string, unknown>, msg?: string) => void;
 };
 
 export const defaultCheckReconcileLog: CheckReconcileLog = {
-  warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
-  info: (fields, msg) => console.log(JSON.stringify({ ...fields, msg: msg ?? "" })),
+  warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
+  info: (fields, msg) => writeWorkerLog("info", fields, msg),
 };
 
 /**

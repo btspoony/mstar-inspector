@@ -11,6 +11,7 @@ import {
   RESULT_SUMMARY_MAX_BYTES,
   STDOUT_TAIL_BYTES,
 } from "../contracts/log-event";
+import { writeWorkerLog } from "../observability/workers-log";
 import { parseBudgetExhaustedSignal, parseReviewOutput } from "../review/schema";
 
 /** The Worker binding shape (pinned; `PipelineEnv.SANDBOX`). */
@@ -429,9 +430,12 @@ async function summarizeResult(
 
 /** Terminal event for a paid exec whose dispatch never produced a process. */
 function emitExecLost(observe: ExecObserve, cause: string): void {
-  console.log(
-    JSON.stringify({ attempt: observe.attemptId, event: "runner_exec_lost", cause, recent_stderr: "" }),
-  );
+  writeWorkerLog("info", {
+    attempt_id: observe.attemptId,
+    event: "runner_exec_lost",
+    cause,
+    recent_stderr: "",
+  });
 }
 
 /** Locked contract (compass contracts B). */
@@ -922,7 +926,7 @@ export class SandboxV1 extends DurableObject {
     describeError: (err: unknown) => string,
   ): Promise<{ stdout: string; stderr: string; exitCode: number } | ExecDeadlineSpent | ExecReplyLost> {
     const log = (fields: Record<string, unknown>): void => {
-      console.log(JSON.stringify({ attempt: observe.attemptId, ...fields }));
+      writeWorkerLog("info", { attempt_id: observe.attemptId, ...fields });
     };
     /** One retained piece of a stream: redacted text plus the original bytes it covers. */
     type TailSegment = { text: string; rawBytes: number; clean: boolean };
