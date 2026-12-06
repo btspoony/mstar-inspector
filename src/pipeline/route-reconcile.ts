@@ -54,6 +54,7 @@ import {
 } from "../store/review-route-store";
 import type { D1StatementLike } from "../store/types";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import { EVENT_WRITE_WAIT_MS } from "../contracts/log-event";
 
 /** A handoff is retried only after this quiet period (a live delivery is still trying). */
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -370,11 +371,42 @@ async function landSettlementEffects(
   // selected. The replayer's launch shape is this lane's guard only — the
   // lost-reply lane reaches the same write over the `launched` launch it released.
   await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
-  // Reaching the rule is not settlement: the guarded mark still matches when a
-  // Check obligation keeps `settled_ms` NULL, so the durable mark is the proof.
-  if (!settled) return false;
-  const marked = await readAttemptHandoffByAttempt(env.DB, handoff.attemptId);
-  return marked?.settledMs != null;
+  return settled;
+}
+
+/**
+ * The proof that an attempt actually settled, for the lost-reply FACT only.
+ * It runs after the lane, on the event tail, bounded by the writer's own wait:
+ * a slow or failing read answers "not settled" and never delays or changes a
+ * settlement, and the replay facts still land after their helper returns.
+ */
+function queueLostReplyProof(env: ReviewRouteEnv, handoff: AttemptHandoff): void {
+  const submittedAt = Date.now();
+  const proof = routeEventTail.then(async () => {
+    try {
+      const bound = Promise.withResolvers<null>();
+      const timer = setTimeout(() => bound.resolve(null), EVENT_WRITE_WAIT_MS);
+      const marked = await Promise.race([readAttemptHandoffByAttempt(env.DB, handoff.attemptId), bound.promise]);
+      clearTimeout(timer);
+      if (marked === null || marked.settledMs == null) return;
+      await appendAttemptEvents(env.DB, [
+        {
+          source: "reconcile",
+          event: "reconcile_lost_reply_settled",
+          attempt_id: handoff.attemptId,
+          delivery_key: handoff.deliveryKey,
+          workflow_instance: handoff.attemptId,
+          ts_ms: submittedAt,
+          error_code: "review.paid.reply_lost",
+          data: { code: "review.paid.reply_lost" },
+        },
+      ]);
+    } catch {
+      // A proof read that faults is not evidence of settlement.
+    }
+  });
+  routeEventTail = proof;
+  env.waitUntil?.(routeEventTail);
 }
 
 /**
@@ -573,18 +605,9 @@ async function settleLostReplies(
     landed.add("failure-row");
     try {
       const settled = await landSettlementEffects(env, handoff, landed, detail, nowMs, { code: "review.paid.reply_lost" }, owned);
-      // Only a helper that reached `settleAttemptIfDischarged` settled the
-      // attempt; a refused failure row or claim stamp returns early.
-      if (settled) {
-        emitRouteEvent(
-          env,
-          "reconcile_lost_reply_settled",
-          handoff.attemptId,
-          handoff.deliveryKey,
-          { code: "review.paid.reply_lost" },
-          "review.paid.reply_lost",
-        );
-      }
+      // A refused failure row or claim stamp returns early; only the settled
+      // result earns the fact, and its proof is read off the lane.
+      if (settled) queueLostReplyProof(env, handoff);
       log?.info?.(
         { ...payloadIdentityFields(handoff.payload), attempt_id: handoff.attemptId, error_code: "review.paid.reply_lost" },
         owned

@@ -4669,9 +4669,15 @@ describe("a launched attempt whose paid reply was lost", () => {
     await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
     noteContainerId(db, attemptId);
     const env = await h.makeEnv({ DB: db as never });
+    const pending: Promise<unknown>[] = [];
 
-    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    // The proof is a registered background task, never a lane wait.
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
 
     expect(
       db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId),
@@ -4751,6 +4757,155 @@ describe("a launched attempt whose paid reply was lost", () => {
       .get(attemptId) as { settled_ms: number | null; settlement_dead_letter: string | null };
     expect(handoff).toEqual({ settled_ms: null, settlement_dead_letter: "check-local-abandoned" });
     expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+
+
+  /**
+   * The attempt's own handoff reads, in order: the lane's observation read,
+   * then the settlement proof. `onRead` sees each and may delay or throw.
+   */
+  function handoffReadControl(
+    db: TestD1,
+    attemptId: string,
+    onRead?: (read: number) => Promise<void>,
+  ): TestD1 {
+    let reads = 0;
+    const prepare = db.prepare.bind(db);
+    return {
+      prepare(sql: string) {
+        const statement = prepare(sql);
+        if (!sql.includes("FROM review_attempt_handoffs WHERE attempt_id = ?")) return statement;
+        const bind = statement.bind.bind(statement);
+        statement.bind = (...values: unknown[]) => {
+          const bound = bind(...values);
+          if (!values.includes(attemptId)) return bound;
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            reads += 1;
+            await onRead?.(reads);
+            return first();
+          };
+          return bound;
+        };
+        return statement;
+      },
+      batch: (statements) => db.batch(statements),
+      raw: db.raw,
+    } as TestD1;
+  }
+
+  test("a slow settlement proof never delays the lane or its replay facts", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-slow-proof";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    // A second, incomplete settlement proves the replay fact is not blocked.
+    const replayPayload = makePayload({ head_sha: null });
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(replayPayload),
+      attemptId: "attempt-replay-slow-proof",
+      payload: replayPayload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: SETTLES_AT + 600_000,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = 1_000 WHERE attempt_id = ?")
+      .run("attempt-replay-slow-proof");
+
+    const gate = Promise.withResolvers<void>();
+    const proofStarted = Promise.withResolvers<void>();
+    let postMark = 0;
+    const slow = handoffReadControl(db, attemptId, async () => {
+      const settled = (db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(attemptId) as { settled_ms: number | null }).settled_ms;
+      if (settled === null) return;
+      // The first read after the mark is the dead letter's plan; the next is the proof.
+      postMark += 1;
+      if (postMark !== 2) return;
+      proofStarted.resolve();
+      await gate.promise;
+    });
+    const env = await h.makeEnv({ DB: slow as never });
+    const pending: Promise<unknown>[] = [];
+    let returned = false;
+    const lane = reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    ).then(() => {
+      returned = true;
+    });
+
+    await proofStarted.promise;
+    // A short grace: the lane must be done while its proof read is still held.
+    const grace = Promise.withResolvers<void>();
+    setTimeout(() => grace.resolve(), 100);
+    await grace.promise;
+
+    expect(returned).toBe(true);
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_settlement_replayed")).toHaveLength(1);
+
+    gate.resolve();
+    await lane;
+    await Promise.all(pending);
+
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(1);
+  });
+
+  test("a throwing settlement proof suppresses only the lost-reply fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-throwing-proof";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const replayPayload = makePayload({ head_sha: null });
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(replayPayload),
+      attemptId: "attempt-replay-throwing-proof",
+      payload: replayPayload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: SETTLES_AT + 600_000,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = 1_000 WHERE attempt_id = ?")
+      .run("attempt-replay-throwing-proof");
+
+    let postMark = 0;
+    const throwing = handoffReadControl(db, attemptId, async () => {
+      const settled = (db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(attemptId) as { settled_ms: number | null }).settled_ms;
+      if (settled === null) return;
+      postMark += 1;
+      if (postMark === 2) throw new Error("handoff read down");
+    });
+    const env = await h.makeEnv({ DB: throwing as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    await Promise.all(pending);
+
+    // The settlement itself completed; only its diagnostic fact is suppressed.
+    expect(
+      (db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId) as {
+        settled_ms: number | null;
+      }).settled_ms,
+    ).toEqual(expect.any(Number));
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+    // The incomplete lane's fact is not suppressed by the lost-reply proof.
+    const replayed = routeFactsOf(db, "reconcile_settlement_replayed");
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]!.data).toMatchObject({ lane: "incomplete" });
   });
 
 });
