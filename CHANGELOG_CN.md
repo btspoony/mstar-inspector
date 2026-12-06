@@ -6,6 +6,47 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-06
+
+### Added
+
+- **应用页现在把「可以安装什么」和「自己创建了什么」分成两个区块。** 可安装应用列出本次读取提供的全部应用（工作区自有、共享目录、已解析的平台应用），每个应用一张卡片，标出安装状态（未安装、安装未完成、已安装）、下一步动作，以及唯一的「安装／继续／打开」按钮。下方的「我创建的应用」保留唯一的创建入口。
+- **安装由管理员确认一次，状态是推导出来的，不重复存储。** `app_installations.bot_selection_confirmed_at` 记录管理员确认的 Bot 选择；只有该确认存在、挂载链非空且本次读取中每个已挂载 Bot 都就绪时，安装才显示为已安装。从应用所有者复制来的链、绑定和仓库认领都不算选择，且该确认不参与投递、准入或权益判断。
+- **就绪状态由已保存的非机密配置分类得出。** 新的安装引导读取接口会为每个 Bot 给出是否就绪及原因（已归档、运行时不可用、缺少模型链、缺少服务商配置、配置无效）。它不解密任何密钥、不调用任何服务商，也不承诺评审能够成功运行。
+- **安装流程在控制台内继续。** 安装或认领成功后落在 `/dashboard/<workspace>/apps?install=<githubAppId>`，在应用页上方展开「GitHub → 认领 → Bot」三步面板。工作区没有就绪 Bot 时，面板就地创建一个，并使用应用设置编辑器自身的分区完成配置，然后通过既有链路由以 `confirmInstallation: true` 确认。关闭面板不写入任何内容，卡片仍可继续。
+- **`GET /dashboard/<workspace>/api/apps` 改为返回 `available_apps`**（取代 `shared_apps`），其中包含每个应用的安装状态；新增成员可读的 `GET /dashboard/<workspace>/api/apps/:appId/installation-setup`，提供面板所需的 Bot、就绪状态与待认领安装。
+- **洞察页新增按时间分桶的 Token 用量与预估费用图表，覆盖单个仓库与整个工作区两种范围。** 洞察标签页的 Token 用量卡片新增堆叠 Token 图（输入 / 缓存读取 / 缓存写入 / 输出）、按 USD 小数格式化的堆叠预估费用图，以及包含窗口合计、尝试次数与平均每次尝试的汇总行，并保留原有的按供应商/模型表格。尝试次数与平均值均标注为"有用量记录的尝试"，因为失败或中断的尝试可能没有用量记录。每张图表附带可折叠的"查看图表数据"表格，无需图形即可读取每个分桶的数值。工作区范围读取新的工作区级 Token 用量接口并支持仓库筛选；预估费用已明确标注为目录定价估算，并非账单。
+
+### Changed
+
+- **记住上次访问的工作区**：用户通过切换器切换工作区后，使用签名 `HttpOnly` Cookie 记住当前选择；再次访问 `/dashboard` 时自动回到该工作区，若工作区已不可访问则安全回退到首个可用工作区。
+- **官方平台默认应用自动持久化**：在官方工作区共享活跃应用时，若 `workspaces.default_app_id` 为空或失效，会在同一批事务中自动写入且不覆盖已有的有效平台应用；当官方工作区当前选中的共享活跃应用尚未持久化为默认应用时，默认应用选择器提供一键「设为默认应用」按钮。
+- **Free 方案应用页精简**：仅在可安装应用列表为空且无平台应用时展示「平台应用未配置」提示（不再重复叠加空列表文案）；将 Free 工作区「我创建的应用」下的多行升级卡片精简为居中单行提示，并移除下方多余空状态文案。
+- **应用详情页共享按钮状态**：应用处于已共享状态时，详情页共享按钮切换为 `destructive-outline` 样式与「停止共享」文案，与机器人设置页保持一致，同时保留 `role="switch"` 与 `aria-checked` 语义。
+- **控制台文案与间距精简**：精简应用、机器人、仓库与设置页面的冗余说明文案并收紧区块间距，突出核心操作与当前状态。
+- **Harness 升至 5.2.1，omp SDK 升至 19.4.4**：根目录 engine、runner 精确 pin、sandbox CLI、`HARNESS_VERSION` 与镜像 clone 均从 5.1.0 升到 5.2.1，`harnessRef` 使用已解引用的 `v5.2.1` 提交 `d6062aa4f3729f9e83dc15f0963ae34b6ac7f401`。同一变更中，根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.4.3 升到 19.4.4，相关 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.4.4 副本。19.4.4 相对 19.4.3 没有新的破坏性变更（OpenAI 兼容推理字段探测、TLS/EPROTO 重试、OpenAI 登录回退端口、以及 Claude Code 模式省略 `diagnostics`），因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.4.4 按既有 models.dev 2026-12-04 输入重新提取了 vendored provider-catalog 快照；记录的源版本与提取日期更新，并纳入该包带来的词汇更新（含部分供应商上移除的模型 id）。因 runner / CLI 清单、lock 与 catalog 快照都是镜像输入，同步刷新了 `# image-inputs:` 指纹。
+- **Harness 升至 5.3.1，omp SDK 升至 19.4.5**：根目录 engine、runner 精确 pin、sandbox CLI、`HARNESS_VERSION` 与镜像 clone 均从 5.2.1 升到 5.3.1，`harnessRef` 使用已解引用的 `v5.3.1` 提交 `7975a5b438f221d40bf6a10dcaecfda49b9f5837`。同一变更中，根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.4.4 升到 19.4.5，相关 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.4.5 副本。19.4.5 相对 19.4.4 没有新的破坏性变更（usage reset 日志、auth-broker 版本状态、`usage.refreshInterval`、`fallbackImageCountBudget`、resume/tree 分支 UI，以及若干终端/浏览器/Windows 修复），因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.4.5 按既有 models.dev 2026-12-04 输入重新提取了 vendored provider-catalog 快照；仅记录的源版本与提取日期更新，包内词汇没有变化。因 runner / CLI 清单、lock 与 catalog 快照头都是镜像输入，同步刷新了 `# image-inputs:` 指纹。
+- **omp SDK 升至 19.4.2（根与 runner）**：根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 均从 `19.4.1` 升到 `19.4.2`，两个 lock 重新解析，整组 `@oh-my-pi/*` 保持单一的 19.4.2 副本。harness engine、CLI 与镜像 ref 仍停留在 5.1.0。19.4.2 声明的破坏性变更（`CursorExecHandlers.mcpEffect`、`withThinkingLoopGuard` 改为接收 request context、`complete`/`completeSimple` 不再对 thinking-loop 错误重采样，以及 OpenAI 兼容请求仅在路由声明时携带 `top_k`）未被本仓库的 session 选项或 review runner 使用，因此没有运行时契约改动。从已安装的 `@oh-my-pi/pi-catalog` 19.4.2 按既有 models.dev 2026-12-03 输入重新提取了 vendored provider-catalog 快照；记录的源版本与提取日期更新，并纳入该包带来的词汇更新（含新列出的模型）。同一提交中刷新了 `# image-inputs:` 指纹，因为 `packages/runner/package.json` 及其 lock 是镜像输入。
+- **OpenCode 现在是唯一的内置 provider，并按其上游运行时身份运行。** OpenCode 的 key、模型链与模型记录继续使用原存储 id，审查运行时则以 `opencode-zen` 访问；其余原内置 provider 以上游 id 保留在目录模板层，元数据取自当前安装的 omp 记录，仍可发现其 provider 与模型元数据，并可作为自定义声明物化使用。原生协议没有声明等价物的厂商（Google、Azure、OpenRouter、Cloudflare AI Gateway）以 catalog-only 条目保留可发现性，走自定义端点表单而不是物化，其 key 也通过该声明验证而非内置规格。已按旧 provider id 存储的 key 与模型链无需迁移即可继续工作：生成的 `LEGACY_BUILTIN_RUNTIME_IDS` 以 App 实际存储的 id 为键（`gemini`、`copilot`、`ai-gateway`、`umans`、`wafer-serverless` 等），在审查边界改写到上游运行时 id，存储 id、加密行与已记录的模型保持不变。不同上游 id 的模板始终可以物化；退役产品 id（例如 `openai`、`zai`）在该 App 尚无对应存量数据时同样可以物化。当存在同一 provider 的历史 key 行（包括 `google` ↔ `gemini` 这类 canonical 运行时匹配），或在创建时存在引用它的已存模型链，声明会在任何出站验证之前被拒绝，因此声明不会与历史 key pool 合并。声明创建后可保存自己的模型链，并继续更新声明或轮换 key。模型下拉继续提供存储的产品前缀（`opencode/...`），而不是内部运行时 id。`ark`/`ark-plan` 与 `cursor` 没有运行时目标：前者返回指向 `volcengine` 模板的可操作退役提示，后者返回从模型链移除的提示，且都发生在任何审查容器启动之前。Cursor 已从目录移除：其运行时协议（`cursor-agent`）没有对应的自定义声明等价物，且没有存量数据需要迁移。
+
+### Removed
+
+- 清理四个无人引用的 App 存储便捷读取：`getMountedAppIdForBot`、`listAppIdentities`、`listRepoClaimsByApp`、`readDefaultChainSummary`。线上路径使用批量中的 `repoClaimsByAppStatement`、`readDefaultChainSummaryStatement` 或现有安装批量读取，已无调用方；经全仓符号扫描（worker、SPA、scripts、tests）与 `tsc --noUnusedLocals --noUnusedParameters` 确认方法体及其 SQL 无其他消费者。列出被删 claim 读取的 feature spec 已改为 statement 形式。行为不变。
+- 清理 #507 批量读取改造后遗留的无引用 dashboard 辅助代码：路由文件里的 `installationsRosterVisibleTo`、`viewerRelationRead`，应用配置存储里的 `readBotSetupConfigs`，以及仅被 roster 辅助函数调用的 `listInstallationsWithClaim` 方法（线上路径使用 `installationsWithClaimStatement`）；同时移除仅被 dashboard 路由导入的 `countUsageEventsSince` 及仅被这些代码引用的导入。经全仓符号扫描与 `tsc --noUnusedLocals --noUnusedParameters` 确认零引用；线上路径均使用现有 statement 形式，行为不变。两个列出被删符号的 feature spec 已同步更新。
+- **清理评审流水线、worker 扫描与 dashboard 中的无用局部变量。** 六个声明没有读取方——类型检查器均报告为「声明但从未读取」：`src/pipeline/comment.ts` 两个空数组局部量（位于提前返回之前，已无效）、`src/worker/sweep.ts` 的 `delivered` 标志（被赋值但从未读取）、`src/admin/quota-versions.ts` 的 `month`、`src/pipeline/review-attempt-execution.ts` 的 `observedChangedLines`，以及 `scripts/check-adr-anchors.ts` 对 `entries` 的捕获（`readdirSync` 调用与其拒绝路径保留）。行为不变。
+- 清理 review-targets 存储里的 `countLive` 便捷读取。列表计数在 dashboard 批量读取中通过 `countLiveStatement` 取得（`src/dashboard/index.ts`），异步包装已无调用方：全仓符号扫描（worker、SPA、scripts、tests）只剩定义，且对象方法不会被 `tsc --noUnusedLocals` 发现。两份列出该符号的 feature spec 已改为 statement 形式。行为不变。
+- 清理 **五个无人引用的类型声明**：dashboard 应用存储里的 `ReviewBotRow`、评审尝试流水线里的 `ReviewLaunchOutcome`、store 行类型里的 `ReviewFindingRoundRow` 与 `ReviewThreadRow`，以及发布面脚本里的 `VersionSurfaceKind`。经全仓符号扫描与 `tsc --noUnusedLocals` 确认均无引用；类型在编译期擦除，行为不变。
+- **删除 usage-bot attribution 升级中已废弃的分桶计数查询。** 四个单桶 `COUNT(*)`
+  语句在 preflight/verify 计数改为统一的 `PERMANENTLY_UNATTRIBUTABLE_SQL` 聚合后
+  已无读取方。行为不变：升级仍报告相同的分桶并扫描相同的行。
+- **清理 SPA 在 claim-flow 改造后遗留的未使用导入。** `src/spa/Layout.tsx`、`src/spa/pages/SettingsPage.tsx`、`src/spa/pages/TargetsPage.tsx` 中共九个导入绑定没有读取方——类型检查器均报告为「声明但从未读取」。`SettingsPage` 还整体不再导入两个模块（`../delivery-outcome`、`./settings-providers`）；它们仍被其他页面加载，导入期行为不变。
+- **清理 inspector 中 18 个未被使用的导入绑定，涉及 11 个源文件。** 这些绑定在类型
+  检查器中都是「声明但从未读取」。其中两个文件因此不再导入某个模块（`review-budget.ts`
+  的 engine 汇总导出、`check-reconcile.ts` 的 apps store）；这两个模块只声明导出，
+  没有导入期副作用。行为不变。`packages/runner` 刻意未动：它是沙箱镜像的输入，
+  同样的改动会强制重建容器。
+- 清理 **未使用的形参**：`settleGateRefusal` 与 `publishPhase` 未使用的 `progress` 形参，sandbox `writeMarker` 未使用的 `marker` 形参，以及 `reviewerForPair` 未使用的 `budget` 形参。调用点已同步，行为不变。
+
 ## [1.3.3] - 2026-12-03
 
 ### Fixed
