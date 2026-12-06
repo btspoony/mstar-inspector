@@ -2,8 +2,8 @@
  * The versioned, attempt-correlated log-event envelope: the closed vocabulary
  * and the constructor every emit point builds through.
  *
- * Contract: `.mstar/iterations/v1.33-review-recovery-observability/specs/
- * ai-dense-review-logging.md` § Event envelope, § Bounds, § Redaction.
+ * Contract: `docs/specs/architecture/ai-dense-review-logging.md`
+ * § Event envelope, § Bounds, § Redaction.
  *
  * Deliberately pure: no I/O, no `src/pipeline` import and no store import. A
  * caller that holds the session's exact secret values passes them in through
