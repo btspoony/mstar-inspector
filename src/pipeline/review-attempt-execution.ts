@@ -640,6 +640,8 @@ function emitCheckUpdate(
       event: "check_update_finished",
       attempt_id: attemptId,
       delivery_key: deliveryKey ?? null,
+      // The Workflow instance IS the attempt; a pre-attempt fact has neither.
+      workflow_instance: attemptId,
       outcome,
       data: { action, outcome, detail: redactSecrets(detail) },
     },
@@ -2538,6 +2540,9 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
       );
       if (waited === null) {
         if (!warned) {
+          // The detached operation is still live: its later warning or
+          // rejection must log, never emit a second event for this decision.
+          warned = true;
           emitCheckUpdate(deps, attemptId, "in_progress", "failed", `promotion budget spent (${budgetMs}ms)`);
         }
         return "abandoned";
@@ -3811,8 +3816,8 @@ async function preparePhase(
         "diff",
         "declined",
         captured.step,
-        "oversized",
-        `oversized diff fallback declined at ${captured.step}`,
+        captured.reason,
+        `oversized diff fallback declined at ${captured.step} (${captured.reason})`,
       );
       if (captured.reason === "budget") {
         throw new RoundBudgetSpent(

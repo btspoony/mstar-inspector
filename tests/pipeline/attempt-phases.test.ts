@@ -7369,15 +7369,19 @@ describe("the review-attempt log · branch matrix", () => {
       await settleSkippedRow(deps, payload, SHA, "paused");
       await Promise.allSettled(pending);
       const rows = db.raw
-        .prepare("SELECT attempt_id, delivery_key, event, data_json FROM review_attempt_events WHERE delivery_key = ?")
+        .prepare(
+          "SELECT attempt_id, delivery_key, workflow_instance, event, data_json FROM review_attempt_events WHERE delivery_key = ?",
+        )
         .all(deliveryKeyOf(payload)) as Array<{
         attempt_id: string | null;
         delivery_key: string;
+        workflow_instance: string | null;
         event: string;
         data_json: string;
       }>;
       expect(rows).toHaveLength(1);
       expect(rows[0]!.attempt_id).toBeNull();
+      expect(rows[0]!.workflow_instance).toBeNull();
       expect(rows[0]!.event).toBe("check_update_finished");
       expect(JSON.parse(rows[0]!.data_json)).toMatchObject({ action: "settle", outcome: "ok" });
     });
@@ -7952,7 +7956,7 @@ describe("the review-attempt log · classifications and publish paths", () => {
 });
 
 describe("the review-attempt log · declined capture metadata", () => {
-  test("a declined oversized capture stores its own step and reason", async () => {
+  test("a base-ref decline stores the capture's own step and reason", async () => {
     const { deps, db } = await makeDeps();
     const pending: Promise<unknown>[] = [];
     deps.background = { waitUntil: (promise) => pending.push(promise) };
@@ -7972,7 +7976,201 @@ describe("the review-attempt log · declined capture metadata", () => {
       }>
     ).map((row) => JSON.parse(row.data_json) as Record<string, unknown>);
     expect(events).toEqual([
-      expect.objectContaining({ input: "diff", fallback: "declined", step: "base ref", reason: "oversized" }),
+      expect.objectContaining({ input: "diff", fallback: "declined", step: "base ref", reason: "base-ref-empty" }),
     ]);
+  });
+
+  test("a fetch decline stores its own step and reason", async () => {
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.diffExitCode = 1;
+    h.sandbox.diffStderr = "gh: HTTP 406 too_large";
+    h.sandbox.fetchExitCode = 1;
+
+    await prepareAttempt(deps, makeRef(payload)).catch(() => undefined);
+    await Promise.allSettled(pending);
+
+    const events = (
+      db.raw.prepare("SELECT data_json FROM review_attempt_events WHERE event = 'workflow_input_capture'").all() as Array<{
+        data_json: string;
+      }>
+    ).map((row) => JSON.parse(row.data_json) as Record<string, unknown>);
+    expect(events).toEqual([
+      expect.objectContaining({ input: "diff", fallback: "declined", step: "fetch", reason: "fetch-exit" }),
+    ]);
+  });
+});
+
+describe("the review-attempt log · fix 2 regressions", () => {
+  type MatrixRow = { event: string; data: Record<string, unknown> };
+
+  function rowsOf(db: Awaited<ReturnType<typeof createSeededTestD1>>, attemptId: string | null = ATTEMPT_ID): MatrixRow[] {
+    const rows = db.raw
+      .prepare("SELECT event, data_json FROM review_attempt_events WHERE attempt_id IS ? ORDER BY id")
+      .all(attemptId) as Array<{ event: string; data_json: string }>;
+    return rows.map((row) => ({ event: row.event, data: JSON.parse(row.data_json) as Record<string, unknown> }));
+  }
+
+  function family(rows: MatrixRow[], event: string): Array<Record<string, unknown>> {
+    return rows.filter((row) => row.event === event).map((row) => row.data);
+  }
+
+  test("an attempt-owned Check event keeps the Workflow instance; a pre-attempt one does not", async () => {
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    deps.checks = { begin: async () => HANDLE, terminalize: async () => {}, settleSkipped: async () => true };
+    const payload = makePayload({ attachDeliveryId: "attach-envelope" });
+
+    await settleSkippedRow(deps, payload, SHA, "owned", { attemptId: ATTEMPT_ID });
+    await settleSkippedRow(deps, payload, SHA, "pre-admission");
+    await Promise.allSettled(pending);
+
+    const rows = db.raw
+      .prepare("SELECT attempt_id, delivery_key, workflow_instance, outcome FROM review_attempt_events ORDER BY id")
+      .all() as Array<{
+      attempt_id: string | null;
+      delivery_key: string | null;
+      workflow_instance: string | null;
+      outcome: string;
+    }>;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      attempt_id: ATTEMPT_ID,
+      workflow_instance: ATTEMPT_ID,
+      delivery_key: null,
+      outcome: "ok",
+    });
+    expect(rows[1]).toMatchObject({
+      attempt_id: null,
+      workflow_instance: null,
+      delivery_key: deliveryKeyOf(payload),
+      outcome: "ok",
+    });
+  });
+
+  test("a late promotion warning after the budget wins emits no second event", async () => {
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    deps.checks = {
+      begin: async () => HANDLE,
+      markInProgress: async (input: { warn: (detail: string) => void }) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        input.warn("late promotion warning");
+        throw new Error("late promotion rejection");
+      },
+      terminalize: async () => {},
+    };
+    const settlement = createCheckSettlement({
+      deps,
+      payload: makePayload(),
+      attemptId: ATTEMPT_ID,
+      checkBudgets: { terminalizeMs: 100, updateMs: 1, degraded: false },
+      deadlineMs: Date.now() + 900_000,
+    });
+    await settlement.begin(SCOPE, 424242, SHA);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await Promise.allSettled(pending);
+
+    const events = family(rowsOf(db), "check_update_finished").filter((data) => data.action === "in_progress");
+    expect(events).toHaveLength(1);
+    expect(events[0]!.outcome).toBe("failed");
+    expect(events[0]!.detail).toContain("promotion budget spent");
+  });
+
+  test("a moved head stores its classification with unavailable SHAs null", async () => {
+    const { PRIOR_SHA } = await import("../helpers/consumer-fixtures");
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = PRIOR_SHA;
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    expect(await freezeAttemptIdentity(db as never, ATTEMPT_ID, { key: "frozen-other", generation: 7 })).toBe(true);
+    const claimed = await claimAttempt(db as never, {
+      scope: SCOPE,
+      githubAppId: 424242,
+      headSha: PRIOR_SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: `consumer:${ATTEMPT_ID}`,
+      nowMs: Date.now(),
+      executionDeadlineMs: Date.now() + 600_000,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`the test could not create the row: ${claimed.kind}`);
+    deps.checks = {
+      begin: async () => ({ ...HANDLE, attemptId: claimed.attempt.identity.attemptId, headSha: PRIOR_SHA }),
+      markInProgress: async () => ({ kind: "settled" as const, promoted: true }),
+      terminalize: async () => {},
+      abandonTerminalize: async () => true,
+    };
+
+    await prepareAttempt(deps, { ...makeRef(payload), checkClaimSha: PRIOR_SHA }).catch(() => undefined);
+    await Promise.allSettled(pending);
+
+    expect(family(rowsOf(db), "workflow_review_classified")).toEqual([
+      expect.objectContaining({
+        class: "moved_head",
+        assignment_max_bytes: null,
+        required_bytes: null,
+        claimed_head_sha: null,
+        checked_out_head_sha: null,
+        detail: expect.stringContaining("frozen-other"),
+      }),
+    ]);
+  });
+
+  test("a recheck ask that cannot fit stores byte fields", async () => {
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    await seedPriorPublication(db);
+    await seedOpenTarget(db);
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('review.recheck.assignment_max_bytes', '8192', ?)",
+      )
+      .run(Date.now());
+    h.commenterState.discussion = {
+      items: Array.from({ length: 10 }, (_, index) => ({
+        source: "issue" as const,
+        associationId: null,
+        id: `issue-${index}`,
+        author: "reviewer",
+        createdAt: `2026-01-01T00:00:0${index}.000Z`,
+        updatedAt: `2026-01-01T00:00:0${index}.000Z`,
+        body: "z".repeat(1200),
+        ownAuthor: false,
+      })),
+      issueCoverage: "complete",
+      issueModelCoverage: "complete",
+      issueDigest: "digest",
+      capturedMs: 0,
+      threads: [],
+    };
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+    expect(step.kind).toBe("prepared");
+    await Promise.allSettled(pending);
+
+    const classified = family(rowsOf(db), "workflow_review_classified");
+    expect(classified).toEqual([
+      expect.objectContaining({
+        class: "recheck_no_fit",
+        assignment_max_bytes: 8_192,
+        claimed_head_sha: null,
+        checked_out_head_sha: SHA,
+      }),
+    ]);
+    expect(classified[0]!.required_bytes as number).toBeGreaterThan(8_192);
   });
 });
