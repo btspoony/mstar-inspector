@@ -225,7 +225,10 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
     fallback: ["full_diff", "local_clone", "context_unavailable", "later_round", "declined", "none"],
   },
   workflow_usage_applied: { reason: ["row_not_written", "already_charged"] },
-  workflow_review_degraded: { reason: ["schema_invalid", "settlement_started"], phase: ATTEMPT_PHASES },
+  workflow_review_degraded: {
+    reason: ["schema_invalid", "settlement_started"],
+    phase: ["confirmed", "unknown", "settlement-owned", "failed"],
+  },
   workflow_publication_recorded: {
     surface: ["overall", "line_comments", "inline_resolve", "degraded_cleanup"],
     outcome: [

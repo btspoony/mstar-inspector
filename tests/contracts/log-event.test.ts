@@ -295,6 +295,40 @@ describe("enums closed by the emit-point inventory", () => {
     ).toBeNull();
   });
 
+  test("workflow_review_degraded.phase is the degraded publication phase", () => {
+    for (const phase of ["confirmed", "unknown", "settlement-owned", "failed"]) {
+      const event = built({
+        source: "workflow",
+        event: "workflow_review_degraded",
+        phase: "collect",
+        data: { reason: "schema_invalid", diagnostic: "x", phase, detail: "x" },
+      });
+      expect(event.phase).toBe("collect");
+      expect(event.data.phase).toBe(phase);
+    }
+    expect(
+      buildAttemptEvent(
+        {
+          source: "workflow",
+          event: "workflow_review_degraded",
+          outcome: "failed",
+          data: { reason: "schema_invalid", phase: "collect" },
+        },
+        NOW,
+      ),
+    ).toBeNull();
+    expect(
+      buildAttemptEvent(
+        {
+          source: "workflow",
+          event: "workflow_review_degraded",
+          data: { reason: "schema_invalid", phase: "invented" },
+        },
+        NOW,
+      ),
+    ).toBeNull();
+  });
+
   test("workflow_input_capture.input carries the lifecycle-target read", () => {
     const event = built({
       source: "workflow",

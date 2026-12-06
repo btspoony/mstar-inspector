@@ -1010,6 +1010,13 @@ export type AttemptLog = {
  * because the drained batch crosses the Workflow step boundary without the
  * exact secret values.
  */
+const DOCUMENT_READ_DETAIL_MAX_CHARS = 500;
+
+/** One bounded, redacted detail: exact secrets first, then the shape pass. */
+function documentReadDetail(text: string, secretValues: readonly string[]): string {
+  return redactExactSecrets(redactSecrets(text), secretValues).slice(0, DOCUMENT_READ_DETAIL_MAX_CHARS);
+}
+
 function bufferAttemptEvent(
   attemptId: string | undefined,
   event: Omit<AttemptEventInput, "attempt_id" | "workflow_instance" | "ts_ms" | "secrets">,
@@ -1298,22 +1305,41 @@ async function readAppliedProvider(
   fields: AttemptLogFields,
   attemptId?: string,
 ): Promise<string | null> {
-  const read = await boundedRead(
-    sandbox,
-    marker,
-    readReportCommand(APPLIED_MODEL_PATH),
-    POST_RUNNER_READ_TIMEOUT_MS,
-    true,
-  );
+  let read: ReportBoundedRead;
+  try {
+    read = await boundedRead(
+      sandbox,
+      marker,
+      readReportCommand(APPLIED_MODEL_PATH),
+      POST_RUNNER_READ_TIMEOUT_MS,
+      true,
+    );
+  } catch (err) {
+    const detail = documentReadDetail(err instanceof Error ? err.message : String(err), secretValues);
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: { document: "applied_model", status: "read_failed", applied_provider: null, detail },
+    });
+    throw err;
+  }
   if (read.failure !== null) {
     if (read.failure !== "absent") {
-      log.warn({ ...fields, applied_model: read.failure }, `applied-model document ${read.failure}`);
+      const message = `applied-model document ${read.failure}`;
+      log.warn({ ...fields, applied_model: read.failure }, message);
       bufferAttemptEvent(attemptId, {
         source: "runner",
         event: "runner_document_read",
         phase: "review",
         stage: "runner",
-        data: { document: "applied_model", status: read.failure, applied_provider: null },
+        data: {
+          document: "applied_model",
+          status: read.failure,
+          applied_provider: null,
+          detail: documentReadDetail(message, secretValues),
+        },
       });
     }
     return null;
@@ -1329,7 +1355,12 @@ async function readAppliedProvider(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "applied_model", status: "invalid_json", applied_provider: null },
+      data: {
+      document: "applied_model",
+      status: "invalid_json",
+      applied_provider: null,
+      detail: "applied-model document is not JSON",
+    },
     });
     return null;
   }
@@ -1344,7 +1375,12 @@ async function readAppliedProvider(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "applied_model", status: "invalid_document", applied_provider: null },
+      data: {
+        document: "applied_model",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: "the document does not name a usable provider/model pair",
+      },
     });
     return null;
   }
@@ -1359,7 +1395,12 @@ async function readAppliedProvider(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "applied_model", status: "invalid_document", applied_provider: null },
+      data: {
+        document: "applied_model",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: "the document does not name a usable provider/model pair",
+      },
     });
     return null;
   }
@@ -1374,7 +1415,12 @@ async function readAppliedProvider(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "applied_model", status: "invalid_document", applied_provider: null },
+      data: {
+        document: "applied_model",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: "the document does not name a usable provider/model pair",
+      },
     });
     return null;
   }
@@ -1383,7 +1429,7 @@ async function readAppliedProvider(
     event: "runner_document_read",
     phase: "review",
     stage: "runner",
-    data: { document: "applied_model", status: "read", applied_provider: redacted },
+    data: { document: "applied_model", status: "read", applied_provider: redacted, detail: null },
   });
   return redacted;
 }
@@ -1468,18 +1514,34 @@ async function readReportDoc(
   fields: AttemptLogFields,
   attemptId?: string,
 ): Promise<ReportDoc | null> {
-  const read = await boundedRead(sandbox, marker, readReportCommand(), POST_RUNNER_READ_TIMEOUT_MS, true);
-  if (read.failure !== null) {
-    log.warn(
-      { ...fields, report_doc: read.failure },
-      `report document ${read.failure} — sections render none`,
-    );
+  let read: ReportBoundedRead;
+  try {
+    read = await boundedRead(sandbox, marker, readReportCommand(), POST_RUNNER_READ_TIMEOUT_MS, true);
+  } catch (err) {
+    const detail = documentReadDetail(err instanceof Error ? err.message : String(err), secretValues);
     bufferAttemptEvent(attemptId, {
       source: "runner",
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "report", status: read.failure, applied_provider: null },
+      data: { document: "report", status: "read_failed", applied_provider: null, detail },
+    });
+    throw err;
+  }
+  if (read.failure !== null) {
+    const message = `report document ${read.failure} — sections render none`;
+    log.warn({ ...fields, report_doc: read.failure }, message);
+    bufferAttemptEvent(attemptId, {
+      source: "runner",
+      event: "runner_document_read",
+      phase: "review",
+      stage: "runner",
+      data: {
+        document: "report",
+        status: read.failure,
+        applied_provider: null,
+        detail: documentReadDetail(message, secretValues),
+      },
     });
     return null;
   }
@@ -1490,7 +1552,12 @@ async function readReportDoc(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "report", status: "empty", applied_provider: null },
+      data: {
+        document: "report",
+        status: "empty",
+        applied_provider: null,
+        detail: "report document empty",
+      },
     });
     return null;
   }
@@ -1504,7 +1571,12 @@ async function readReportDoc(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "report", status: "invalid_json", applied_provider: null },
+      data: {
+        document: "report",
+        status: "invalid_json",
+        applied_provider: null,
+        detail: "report document is not JSON",
+      },
     });
     return null;
   }
@@ -1521,7 +1593,12 @@ async function readReportDoc(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "report", status: "invalid_document", applied_provider: null, detail: error },
+      data: {
+        document: "report",
+        status: "invalid_document",
+        applied_provider: null,
+        detail: documentReadDetail(`report document failed its gate: ${error}`, secretValues),
+      },
     });
     return null;
   }
@@ -1539,7 +1616,15 @@ async function readReportDoc(
       event: "runner_document_read",
       phase: "review",
       stage: "runner",
-      data: { document: "report", status: "stale_head", applied_provider: null },
+      data: {
+        document: "report",
+        status: "stale_head",
+        applied_provider: null,
+        detail: documentReadDetail(
+          `report document is bound to head ${gate.doc.headSha}, not the reviewed head ${expectedHeadSha}`,
+          secretValues,
+        ),
+      },
     });
     return null;
   }
@@ -1548,7 +1633,7 @@ async function readReportDoc(
     event: "runner_document_read",
     phase: "review",
     stage: "runner",
-    data: { document: "report", status: "read", applied_provider: null },
+    data: { document: "report", status: "read", applied_provider: null, detail: null },
   });
   return {
     schema: "mstar.report/v1",
@@ -1769,11 +1854,14 @@ function buildRunnerCredentials(
   }
   if (emit) {
     const customCount = customProviders?.length ?? 0;
+    const chainConfigured = effectiveModelChain(appCfg).chain !== undefined;
     log.info(
       { ...fields, config_source: "app" },
       `per-App credential payload: ${appKeys} provider key(s) from App config, ${customCount} custom` +
-        `${effectiveModelChain(appCfg).chain !== undefined ? ", model chain from App config" : ""}`,
+        `${chainConfigured ? ", model chain from App config" : ""}`,
     );
+    // The catalog says BOOLEAN: whether a chain is configured. The selector
+    // itself is user-controlled text and never belongs in this diagnostic.
     bufferAttemptEvent(attemptId, {
       source: "workflow",
       event: "workflow_credentials_assembled",
@@ -1782,7 +1870,7 @@ function buildRunnerCredentials(
         config_source: "app",
         app_key_count: appKeys,
         custom_count: customCount,
-        model_chain: effectiveModelChain(appCfg).chain ?? null,
+        model_chain: chainConfigured,
       },
     });
   }

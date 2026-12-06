@@ -300,7 +300,7 @@ describe("the post-runner document and credential diagnostics", () => {
       expect.objectContaining({
         source: "runner",
         attempt_id: ATTEMPT,
-        data: { document: "applied_model", status: "read", applied_provider: "ark/deepseek-v4-flash" },
+        data: { document: "applied_model", status: "read", applied_provider: "ark/deepseek-v4-flash", detail: null },
       }),
     ]);
     const pools = events.filter((event) => event.event === "workflow_credential_pool");
@@ -316,9 +316,190 @@ describe("the post-runner document and credential diagnostics", () => {
           config_source: "app",
           app_key_count: 1,
           custom_count: 0,
-          model_chain: "opencode/deepseek-v4-flash",
+          model_chain: true,
         },
       }),
     ]);
+  });
+});
+
+
+describe("runner document reads", () => {
+  type Wire = { stdout?: string; code?: number; throws?: boolean };
+
+  const REPORT_DOC = JSON.stringify({
+    schema: "mstar.report/v1",
+    headSha: SHA,
+    overview: "overview",
+    linkedIssueAc: "none",
+    verified: "none",
+    rejected: "none",
+    planToFix: "none",
+  });
+
+  function answer(wire: Wire) {
+    if (wire.throws === true) throw new Error("transport dropped the read reply");
+    return { kind: "ran" as const, stdout: wire.stdout ?? "", stderr: "", exitCode: wire.code ?? 0 };
+  }
+
+  async function readEvents(
+    applied: Wire,
+    report?: Wire,
+  ): Promise<Array<{ event: string; attempt_id?: string | null; data: Record<string, unknown> }>> {
+    const { drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+    const { APPLIED_MODEL_PATH } = await import("../../packages/shared/src/runtime");
+    const { REPORT_OUTPUT_PATH } = await import("../../packages/shared/src/report-wire");
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    drainSandboxDiagnostics(ATTEMPT);
+    const sandbox = sandboxDouble(VALID_DOC_TEMPLATE);
+    const runMarked = sandbox.runMarked.bind(sandbox);
+    sandbox.runMarked = async (marker: string, command: string, opts?: { stdin?: string }) => {
+      // Only the bounded reads start with the existence probe; the paid exec
+      // mentions the report path as its output argument and must not match.
+      if (command.startsWith("if [ -e '")) {
+        if (command.includes(APPLIED_MODEL_PATH)) return answer(applied);
+        if (command.includes(REPORT_OUTPUT_PATH)) return answer(report ?? { stdout: `${REPORT_DOC}\n0\n` });
+      }
+      return runMarked(marker, command, opts);
+    };
+    const input = {
+      ...executionInput(sandbox, db),
+      prContext: report === undefined ? undefined : { prBody: "pr body", issues: [] },
+    };
+    const run = runReviewAttempt(input);
+    if (applied.throws === true || report?.throws === true) {
+      await expect(run).rejects.toBeInstanceOf(AttemptUnknownError);
+    } else {
+      await run;
+    }
+    return drainSandboxDiagnostics(ATTEMPT)
+      .flat()
+      .filter((event) => event.event === "runner_document_read")
+      .map((event) => ({ event: event.event, attempt_id: event.attempt_id, data: event.data as Record<string, unknown> }));
+  }
+
+  const appliedCases: Array<{ name: string; wire: Wire; status: string }> = [
+    { name: "overflow", wire: { stdout: "{}\n3\n" }, status: "overflow" },
+    { name: "unreadable", wire: { stdout: "", code: 1 }, status: "unreadable" },
+    { name: "invalid_json", wire: { stdout: "not-json\n0\n" }, status: "invalid_json" },
+    { name: "invalid_document", wire: { stdout: '{"appliedModel":123}\n0\n' }, status: "invalid_document" },
+    { name: "read_failed", wire: { throws: true }, status: "read_failed" },
+  ];
+  for (const item of appliedCases) {
+    test(`an applied-model ${item.name} read stores a status and a bounded detail`, async () => {
+      const events = await readEvents(item.wire);
+      const read = events.find((event) => event.data.document === "applied_model");
+      expect(read).toBeDefined();
+      expect(read!.attempt_id).toBe(ATTEMPT);
+      expect(read!.data.status).toBe(item.status);
+      expect(typeof read!.data.detail).toBe("string");
+      expect((read!.data.detail as string).length).toBeGreaterThan(0);
+      expect((read!.data.detail as string).length).toBeLessThanOrEqual(500);
+    });
+  }
+
+  const reportCases: Array<{ name: string; wire: Wire; status: string }> = [
+    { name: "overflow", wire: { stdout: "x\n3\n" }, status: "overflow" },
+    { name: "unreadable", wire: { stdout: "", code: 1 }, status: "unreadable" },
+    { name: "empty", wire: { stdout: "\n0\n" }, status: "empty" },
+    { name: "invalid_json", wire: { stdout: "not-json\n0\n" }, status: "invalid_json" },
+    { name: "invalid_document", wire: { stdout: '{"schema":"mstar.report/v1"}\n0\n' }, status: "invalid_document" },
+    {
+      name: "stale_head",
+      wire: { stdout: `${REPORT_DOC.replace(SHA, "b".repeat(40))}\n0\n` },
+      status: "stale_head",
+    },
+    { name: "read_failed", wire: { throws: true }, status: "read_failed" },
+  ];
+  for (const item of reportCases) {
+    test(`a report ${item.name} read stores a status and a bounded detail`, async () => {
+      const events = await readEvents({ stdout: `${JSON.stringify({ appliedModel: "ark/deepseek-v4-flash" })}\n0\n` }, item.wire);
+      const read = events.find((event) => event.data.document === "report");
+      expect(read).toBeDefined();
+      expect(read!.attempt_id).toBe(ATTEMPT);
+      expect(read!.data.status).toBe(item.status);
+      expect(typeof read!.data.detail).toBe("string");
+      expect((read!.data.detail as string).length).toBeGreaterThan(0);
+      expect((read!.data.detail as string).length).toBeLessThanOrEqual(500);
+    });
+  }
+
+  test("a clean report read stores the success status", async () => {
+    const events = await readEvents({ stdout: `${JSON.stringify({ appliedModel: "ark/deepseek-v4-flash" })}\n0\n` }, { stdout: `${REPORT_DOC}\n0\n` });
+    expect(events.find((event) => event.data.document === "report")?.data).toEqual({
+      document: "report",
+      status: "read",
+      applied_provider: null,
+      detail: null,
+    });
+  });
+
+  test("an absent model chain is stored as boolean false and no selector is persisted", async () => {
+    const { drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    drainSandboxDiagnostics(ATTEMPT);
+    await runReviewAttempt({
+      ...executionInput(sandboxDouble(VALID_DOC_TEMPLATE), db),
+      appCfg: { keys: {}, modelChain: null },
+    });
+    const events = drainSandboxDiagnostics(ATTEMPT).flat();
+    const assembled = events.filter((event) => event.event === "workflow_credentials_assembled");
+    expect(assembled).toEqual([
+      expect.objectContaining({
+        data: { config_source: "app", app_key_count: 0, custom_count: 0, model_chain: false },
+      }),
+    ]);
+    expect(JSON.stringify(assembled)).not.toContain("deepseek-v4-flash");
+  });
+
+  test("an empty custom provider pool is stored as such", async () => {
+    const { drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    drainSandboxDiagnostics(ATTEMPT);
+    const input = {
+      ...executionInput(sandboxDouble(VALID_DOC_TEMPLATE), db),
+      appCfg: { keys: {}, modelChain: null },
+      customProviders: [
+        {
+          provider_id: "custom-empty",
+          base_url: "https://example.test",
+          api: "openai-completions" as const,
+          model_ids: ["m"],
+          api_keys: [],
+        },
+      ],
+    };
+    await runReviewAttempt(input);
+    const pools = drainSandboxDiagnostics(ATTEMPT)
+      .flat()
+      .filter((event) => event.event === "workflow_credential_pool");
+    expect(pools).toEqual([
+      expect.objectContaining({
+        data: { provider: "custom-empty", key_source: "custom", state: "empty", key_count: 0 },
+      }),
+    ]);
+  });
+
+  test("a launch-completion write that fails stores the side-store fault", async () => {
+    const { drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+    const db = createMigratedTestD1();
+    await claimedAttempt(db);
+    drainSandboxDiagnostics(ATTEMPT);
+    const broken = failingDb(db, "SET state = 'persisted'");
+    await expect(
+      runReviewAttempt({
+        ...executionInput(sandboxDouble(VALID_DOC_TEMPLATE), db),
+        targetId: undefined,
+        usageWorkspaceId: undefined,
+        deps: { log: logCapture(), env: { DB: broken, DASHBOARD_ENCRYPTION_KEY: TEST_KEY } },
+      }),
+    ).rejects.toBeInstanceOf(AttemptUnknownError);
+    const faults = drainSandboxDiagnostics(ATTEMPT)
+      .flat()
+      .filter((event) => event.event === "side_store_fault");
+    expect(faults).toEqual([expect.objectContaining({ data: expect.objectContaining({ store: "launch", op: "write" }) })]);
   });
 });

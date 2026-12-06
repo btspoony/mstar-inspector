@@ -188,6 +188,7 @@ import {
   type AttemptEventSource,
 } from "../contracts/log-event";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import { nextAttemptEventMs } from "./sandbox-observer";
 import {
   buildPreparedDegradedBody,
   buildPreparedReviewBody,
@@ -458,6 +459,11 @@ export async function settleSkippedRow(
   reason: string,
   opts: { announceNoOp?: boolean; paused?: boolean; attemptId?: string } = {},
 ): Promise<void> {
+  // Pre-attempt callers hold no attempt id; the delivery key is the correlation
+  // identity the read path and the backfill can still resolve.
+  const deliveryKey = opts.attemptId === undefined ? deliveryKeyOf(payload) : undefined;
+  const emitOutcome = (outcome: AttemptEventOutcome, detail: string): void =>
+    emitCheckUpdate(deps, opts.attemptId ?? null, "settle", outcome, detail, deliveryKey);
   if (
     deps.checks?.settleSkipped === undefined ||
     attachedHeadSha === null ||
@@ -469,12 +475,20 @@ export async function settleSkippedRow(
         payloadIdentityFields(payload),
         `check skip settlement skipped — nothing to settle for this delivery (${reason})`,
       );
-      emitCheckUpdate(deps, opts.attemptId ?? null, "settle", "skipped", `nothing to settle (${reason})`);
+      emitOutcome("skipped", `nothing to settle (${reason})`);
     }
     return;
   }
+  // A warning is the only failure fact: the returned boolean may also be false
+  // after it, and a second event would double-report the same decision.
+  let failed = false;
+  const failOnce = (detail: string): void => {
+    if (failed) return;
+    failed = true;
+    emitOutcome("failed", detail);
+  };
   try {
-    await deps.checks.settleSkipped({
+    const applied = await deps.checks.settleSkipped({
       scope: {
         appId: payload.botRef.appId,
         installationId: payload.installation_id,
@@ -491,17 +505,18 @@ export async function settleSkippedRow(
       ...(opts.paused === true ? { paused: true } : {}),
       warn: (detail) => {
         deps.log.warn(payloadIdentityFields(payload), detail);
-        emitCheckUpdate(deps, opts.attemptId ?? null, "settle", "failed", detail);
+        failOnce(detail);
       },
     });
-    emitCheckUpdate(deps, opts.attemptId ?? null, "settle", "ok", reason);
+    if (failed) return;
+    emitOutcome(applied ? "ok" : "skipped", applied ? reason : "settlement not applied");
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(
       { ...payloadIdentityFields(payload), event: "check_skip_settle_failed" },
       `check skip settlement failed (the row is left to the recovery lane): ${detail}`,
     );
-    emitCheckUpdate(deps, opts.attemptId ?? null, "settle", "failed", detail);
+    failOnce(detail);
   }
 }
 
@@ -554,7 +569,9 @@ export type CheckBackgroundSink = { waitUntil(promise: Promise<unknown>): void }
  * Every direct diagnostic write is submitted in fact order and never awaited:
  * a slow or blocked store must not spend the review's deadline or delay
  * settlement. `attempt_id` is always the REVIEW attempt id, never a Check
- * handle's own id.
+ * handle's own id. Attempt-correlated facts are stamped by the attempt's shared
+ * logical clock, so they cannot sort before an observer or step fact that
+ * already advanced it beyond wall time.
  */
 let executionEventTail: Promise<unknown> = Promise.resolve();
 
@@ -569,9 +586,15 @@ type ExecutionEventFields = {
   duration_ms?: number | null;
 };
 
-function queueExecutionEvents(sink: ExecutionEventSink, events: readonly AttemptEventInput[]): void {
+function queueExecutionEvents(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  events: readonly AttemptEventInput[],
+): void {
   if (events.length === 0) return;
-  const submittedAt = Date.now();
+  // One stamp per batch, issued at submission by the attempt's shared clock.
+  // A pre-attempt fact has no clock to share and keeps wall time.
+  const submittedAt = attemptId === null ? Date.now() : nextAttemptEventMs(attemptId);
   const stamped = events.map((event) =>
     event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
   );
@@ -591,7 +614,7 @@ function emitExecutionEvent(
   data: Record<string, unknown>,
   fields: ExecutionEventFields = {},
 ): void {
-  queueExecutionEvents(sink, [
+  queueExecutionEvents(sink, attemptId, [
     {
       ...fields,
       source: fields.source ?? "workflow",
@@ -609,14 +632,18 @@ function emitCheckUpdate(
   action: string,
   outcome: AttemptEventOutcome,
   detail: string,
+  deliveryKey?: string,
 ): void {
-  emitExecutionEvent(
-    sink,
-    attemptId,
-    "check_update_finished",
-    { action, outcome, detail: redactSecrets(detail) },
-    { source: "check", outcome },
-  );
+  queueExecutionEvents(sink, attemptId, [
+    {
+      source: "check",
+      event: "check_update_finished",
+      attempt_id: attemptId,
+      delivery_key: deliveryKey ?? null,
+      outcome,
+      data: { action, outcome, detail: redactSecrets(detail) },
+    },
+  ]);
 }
 
 function emitStoreFault(
@@ -639,8 +666,8 @@ function emitInputCapture(
   phase: AttemptPhase,
   input: string,
   fallback: string,
-  step: string,
-  reason: string,
+  step: string | null,
+  reason: string | null,
   detail: string,
 ): void {
   emitExecutionEvent(
@@ -1922,8 +1949,8 @@ export async function bindUnboundThreads(
         "prepare",
         "thread_binding",
         "later_round",
-        "prepare",
-        "unreadable_intent",
+        null,
+        null,
         detail,
       );
       await stampRotation(row.id);
@@ -1944,8 +1971,8 @@ export async function bindUnboundThreads(
         "prepare",
         "thread_binding",
         "later_round",
-        "prepare",
-        discovery.kind,
+        null,
+        null,
         detail,
       );
     } catch (err) {
@@ -1959,8 +1986,8 @@ export async function bindUnboundThreads(
         "prepare",
         "thread_binding",
         "later_round",
-        "prepare",
-        "binding_failed",
+        null,
+        null,
         message,
       );
     }
@@ -2478,6 +2505,9 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   const promoteCheckInProgress = async (handle: CheckHandle): Promise<CheckPromotion["kind"]> => {
     if (deps.checks?.markInProgress === undefined) return "settled";
     const budgetMs = checkBudgets?.updateMs ?? CHECK_UPDATE_DEFAULT;
+    // A warning already states the failure; the returned result must not add a
+    // second, contradictory event for the same decision.
+    let warned = false;
     const warn = (detail: string) => {
       deps.log.warn(
         {
@@ -2487,6 +2517,8 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         },
         detail,
       );
+      if (warned) return;
+      warned = true;
       emitCheckUpdate(deps, attemptId, "in_progress", "failed", detail);
     };
     try {
@@ -2505,16 +2537,20 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         budgetMs,
       );
       if (waited === null) {
-        emitCheckUpdate(deps, attemptId, "in_progress", "failed", `promotion budget spent (${budgetMs}ms)`);
+        if (!warned) {
+          emitCheckUpdate(deps, attemptId, "in_progress", "failed", `promotion budget spent (${budgetMs}ms)`);
+        }
         return "abandoned";
       }
-      emitCheckUpdate(
-        deps,
-        attemptId,
-        "in_progress",
-        waited.value.kind === "abandoned" ? "failed" : waited.value.promoted ? "ok" : "skipped",
-        waited.value.kind === "abandoned" ? "promotion abandoned" : `promoted=${waited.value.promoted}`,
-      );
+      if (!warned) {
+        emitCheckUpdate(
+          deps,
+          attemptId,
+          "in_progress",
+          waited.value.kind === "abandoned" ? "failed" : waited.value.promoted ? "ok" : "skipped",
+          waited.value.kind === "abandoned" ? "promotion abandoned" : `promoted=${waited.value.promoted}`,
+        );
+      }
       return waited.value.kind;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -3587,8 +3623,8 @@ async function preparePhase(
         "prepare",
         "lifecycle_journal",
         "context_unavailable",
-        "prepare",
-        "apply_failed",
+        null,
+        null,
         detail,
       );
     }
@@ -3603,8 +3639,8 @@ async function preparePhase(
       "prepare",
       "lifecycle_journal",
       "context_unavailable",
-      "prepare",
-      "read_failed",
+      null,
+      null,
       message,
     );
   }
@@ -3626,8 +3662,8 @@ async function preparePhase(
       "prepare",
       "lifecycle_targets",
       "context_unavailable",
-      "prepare",
-      "capture_failed",
+      null,
+      null,
       message,
     );
   }
@@ -3645,8 +3681,8 @@ async function preparePhase(
       "prepare",
       "increment_base",
       "full_diff",
-      "prepare",
-      "lookup_failed",
+      null,
+      null,
       message,
     );
   }
@@ -3666,8 +3702,8 @@ async function preparePhase(
           "prepare",
           "increment_base",
           "full_diff",
-          "prepare",
-          `exit_${compare.exitCode}`,
+          null,
+          null,
           message,
         );
       } else {
@@ -3683,8 +3719,8 @@ async function preparePhase(
             "prepare",
             "increment_base",
             "full_diff",
-            "prepare",
-            "unusable",
+            null,
+            null,
             message,
           );
         } else if (gate.branchWork) {
@@ -3698,8 +3734,8 @@ async function preparePhase(
             "prepare",
             "increment_base",
             "full_diff",
-            "prepare",
-            "ahead_merge",
+            null,
+            null,
             message,
           );
         } else {
@@ -3711,8 +3747,8 @@ async function preparePhase(
             "prepare",
             "increment_base",
             "full_diff",
-            "prepare",
-            gate.status,
+            null,
+            null,
             message,
           );
         }
@@ -3727,8 +3763,8 @@ async function preparePhase(
         "prepare",
         "increment_base",
         "full_diff",
-        "prepare",
-        "unavailable",
+        null,
+        null,
         message,
       );
     }
@@ -3774,8 +3810,8 @@ async function preparePhase(
         "prepare",
         "diff",
         "declined",
-        "prepare",
-        captured.reason,
+        captured.step,
+        "oversized",
         `oversized diff fallback declined at ${captured.step}`,
       );
       if (captured.reason === "budget") {
@@ -3797,8 +3833,8 @@ async function preparePhase(
       "prepare",
       "diff",
       "local_clone",
-      "prepare",
-      "oversized_local",
+      null,
+      null,
       "the GitHub diff was too large — captured the merge-base..head diff from the clone",
     );
   }
@@ -3830,8 +3866,8 @@ async function preparePhase(
         "prepare",
         "increment_diff",
         "full_diff",
-        "prepare",
-        "too_large",
+        null,
+        null,
         message,
       );
       sinceSha = null;
@@ -3849,8 +3885,8 @@ async function preparePhase(
           "prepare",
           "increment_diff",
           "context_unavailable",
-          "prepare",
-          "unreadable",
+          null,
+          null,
           message,
         );
       } else if (diffFileState === "empty") {
@@ -3885,8 +3921,8 @@ async function preparePhase(
       "prepare",
       "thread_binding",
       "later_round",
-      "prepare",
-      "skipped",
+      null,
+      null,
       detail,
     );
   }
@@ -3931,8 +3967,8 @@ async function preparePhase(
         "prepare",
         "discussion",
         "context_unavailable",
-        "prepare",
-        "capture_failed",
+        null,
+        null,
         message,
       );
     }
@@ -4171,8 +4207,8 @@ async function preparePhase(
       "prepare",
       "increment_diff",
       "context_unavailable",
-      "prepare",
-      "empty",
+      null,
+      null,
       detail,
     );
   }
@@ -4189,8 +4225,8 @@ async function preparePhase(
       "prepare",
       "diff",
       "context_unavailable",
-      "prepare",
-      diffCaptureFailure,
+      null,
+      null,
       detail,
     );
   }
@@ -4215,8 +4251,8 @@ async function preparePhase(
         "prepare",
         "report_context",
         "context_unavailable",
-        "prepare",
-        cause,
+        null,
+        null,
         detail,
       ),
   );
@@ -4797,7 +4833,7 @@ async function collectPhase(
         {
           reason: "settlement_started",
           diagnostic: null,
-          phase: "collect",
+          phase: "settlement-owned",
           detail:
             "the attempt's settlement already started — the settlement lane owns the outcome",
         },
@@ -4843,7 +4879,7 @@ async function collectPhase(
       {
         reason: "schema_invalid",
         diagnostic,
-        phase: "collect",
+        phase: degradedOutcome.phase,
         detail: `degraded publication ${degradedOutcome.phase}`,
       },
       { phase: "collect" },
