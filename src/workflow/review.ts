@@ -39,8 +39,12 @@ import {
   type TransientFacts,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
-import { drainSandboxDiagnostics } from "../pipeline/sandbox-observer";
-import { appendAttemptEvents } from "../store/attempt-log-store";
+import {
+  drainSandboxDiagnostics,
+  nextAttemptEventMs,
+  releaseAttemptEventClock,
+} from "../pipeline/sandbox-observer";
+import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
 import { POST_RUNNER_READ_BUDGET_MS } from "../review-budget";
 import {
@@ -414,6 +418,7 @@ async function persistAttemptDiagnostics(
                 dropped_batches: handoff.dropped_batches,
                 dropped_bytes: handoff.dropped_bytes,
               },
+              ts_ms: nextAttemptEventMs(attemptId),
             },
           ]);
         } catch {
@@ -452,8 +457,12 @@ const traceQueues = new WeakMap<ProcessDeps, { tail: Promise<unknown> }>();
  * awaits it (spec § Persistence failure and latency). A failed task is a lost
  * diagnostic, never a changed outcome.
  */
-function enqueueTrace(deps: ProcessDeps, task: (tsMs: number) => Promise<unknown>): void {
-  const tsMs = Date.now();
+function enqueueTrace(
+  deps: ProcessDeps,
+  attemptId: string,
+  task: (tsMs: number) => Promise<unknown>,
+): void {
+  const tsMs = nextAttemptEventMs(attemptId);
   const queue = traceQueues.get(deps) ?? { tail: Promise.resolve() };
   traceQueues.set(deps, queue);
   const next = queue.tail.then(() => task(tsMs)).catch(() => undefined);
@@ -465,7 +474,7 @@ function stepEventInput(
   ref: AttemptRef,
   event: "workflow_step_started" | "workflow_step_completed" | "workflow_step_failed",
   name: string,
-  attempt: number,
+  attempt: number | null,
   data: Record<string, unknown> = {},
 ): AttemptEventInput {
   return {
@@ -483,7 +492,7 @@ function submitWorkflowEvents(
   ref: AttemptRef,
   events: readonly AttemptEventInput[],
 ): void {
-  enqueueTrace(deps, (tsMs) =>
+  enqueueTrace(deps, ref.attemptId, (tsMs) =>
     appendAttemptEvents(
       deps.env.DB,
       events.map((event) => ({ ...event, ts_ms: tsMs })),
@@ -523,11 +532,31 @@ async function tracedStep<T>(
   const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
     ctx: WorkflowStepContext,
   ) => Promise<T>;
+  /** The most recent callback attempt; null when the platform never ran one. */
+  let latestAttempt: number | null = null;
+  /** Attempts with a terminal event (`completed` or `failed`), one per attempt. */
+  const terminal = new Set<number>();
+  /** Attempts the platform failed while the callback was still in flight. */
+  const platformFailed = new Set<number>();
+
+  const submitFailed = (attempt: number | null, err: unknown): void => {
+    submitWorkflowEvents(deps, ref, [
+      stepEventInput(ref, "workflow_step_failed", name, attempt, {
+        error_class: errorClassOf(err) ?? null,
+        detail: boundRecordedText(err instanceof Error ? err.message : String(err)),
+      }),
+    ]);
+  };
+
   const traced = async (ctx: WorkflowStepContext): Promise<T> => {
     const attempt = ctx.attempt;
+    latestAttempt = attempt;
     submitWorkflowEvents(deps, ref, [stepEventInput(ref, "workflow_step_started", name, attempt)]);
     try {
       const result = await callback(ctx);
+      // The platform may already have failed this attempt (a timed-out
+      // callback that settles late): it owns the single terminal fact.
+      if (platformFailed.has(attempt)) return result;
       // A terminal phase hands its failure over as DATA: the callback returned
       // a recorded-thrown wrapper instead of throwing. The step did fail, and
       // the wrapper is returned unchanged so no platform retry is invited.
@@ -542,14 +571,13 @@ async function tracedStep<T>(
           }),
         ]);
       }
+      terminal.add(attempt);
       return result;
     } catch (err) {
-      submitWorkflowEvents(deps, ref, [
-        stepEventInput(ref, "workflow_step_failed", name, attempt, {
-          error_class: errorClassOf(err) ?? null,
-          detail: boundRecordedText(err instanceof Error ? err.message : String(err)),
-        }),
-      ]);
+      if (!platformFailed.has(attempt)) {
+        submitFailed(attempt, err);
+        terminal.add(attempt);
+      }
       throw err;
     }
   };
@@ -558,9 +586,22 @@ async function tracedStep<T>(
     configOrCallback: unknown,
     maybeCallback?: unknown,
   ) => Promise<unknown>;
-  return (typeof configOrCallback === "function"
-    ? run(name, traced)
-    : run(name, configOrCallback, traced)) as Promise<T>;
+  try {
+    return (await (typeof configOrCallback === "function"
+      ? run(name, traced)
+      : run(name, configOrCallback, traced))) as T;
+  } catch (err) {
+    // The platform rejected the step itself (a timeout, an interruption, or a
+    // failure before the callback ran). The callback's own throw already owns
+    // its terminal event, so only a silent attempt is recorded here.
+    if (latestAttempt === null) {
+      submitFailed(null, err);
+    } else if (!terminal.has(latestAttempt) && !platformFailed.has(latestAttempt)) {
+      platformFailed.add(latestAttempt);
+      submitFailed(latestAttempt, err);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -807,7 +848,26 @@ export async function runReviewAttemptWorkflow(
       async () => {
         const deliveryKey = deliveryKeyOf(ref.payload);
         const handoff = await readAttemptHandoff(deps.env.DB, deliveryKey);
-        if (handoff !== null && handoff.settledMs !== null) return { settled: true };
+        if (handoff !== null && handoff.settledMs !== null) {
+          // The settlement already completed; an interruption before the step
+          // checkpoint may have lost its fact. The recovery write is fenced by
+          // the store: it lands only while no REAL settlement row exists.
+          enqueueTrace(deps, ref.attemptId, (tsMs) =>
+            appendSettlementFinished(deps.env.DB, {
+              source: "workflow",
+              event: "workflow_settlement_finished",
+              attempt_id: ref.attemptId,
+              delivery_key: deliveryKey,
+              workflow_instance: ref.attemptId,
+              data: {
+                kind: null,
+                detail: "settlement already marked on the handoff — recovery records the settled effects",
+              },
+              ts_ms: tsMs,
+            }),
+          );
+          return { settled: true };
+        }
         if (handoff !== null) await beginAttemptSettlement(deps.env.DB, deliveryKey, Date.now());
         const outcome = await settleAttemptFailure(
           deps,
@@ -815,33 +875,20 @@ export async function runReviewAttemptWorkflow(
           failure ?? ordinaryFailure(thrownError, inPhase, prepared, transient),
           prepared,
         );
-        // A real return: the ACTUAL kind, and the effects the handoff now
-        // carries, read inside the same background chain. An already-settled
-        // early return above never reaches this emit point. A retry that
-        // re-runs the step after the settlement but before its checkpoint may
-        // find no settled mark (the `unknown` kind leaves none), so the
-        // emitted row itself is the fence: one fact per attempt.
-        enqueueTrace(deps, async (tsMs) => {
-          const existing = await deps.env.DB.prepare(
-            `SELECT 1 AS present FROM review_attempt_events
-              WHERE attempt_id = ? AND event = 'workflow_settlement_finished' LIMIT 1`,
-          )
-            .bind(ref.attemptId)
-            .first<{ present: number }>();
-          if (existing !== null) return 0;
-          const settled = await readAttemptHandoff(deps.env.DB, deliveryKey);
-          return appendAttemptEvents(deps.env.DB, [
-            {
-              source: "workflow",
-              event: "workflow_settlement_finished",
-              attempt_id: ref.attemptId,
-              delivery_key: deliveryKey,
-              workflow_instance: ref.attemptId,
-              data: { kind: outcome.kind, landed: settled?.settledEffects ?? [] },
-              ts_ms: tsMs,
-            },
-          ]);
-        });
+        // A real return: the store's atomic guard decides whether the fact
+        // lands and embeds the handoff's effects in the same statement. No
+        // separate read runs in the ordered chain.
+        enqueueTrace(deps, ref.attemptId, (tsMs) =>
+          appendSettlementFinished(deps.env.DB, {
+            source: "workflow",
+            event: "workflow_settlement_finished",
+            attempt_id: ref.attemptId,
+            delivery_key: deliveryKey,
+            workflow_instance: ref.attemptId,
+            data: { kind: outcome.kind },
+            ts_ms: tsMs,
+          }),
+        );
         if (failure === null && outcome.kind !== "unknown") throw thrownError;
         return { settled: true };
       },
@@ -860,17 +907,22 @@ export async function runReviewAttemptWorkflow(
       );
     }
   } finally {
-    await tracedStep<{ cleaned: true }>(
-      deps,
-      ref,
-      step,
-      "cleanup",
-      { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
-      async () => {
-        await cleanupAttempt(deps, ref, cleanup);
-        return { cleaned: true };
-      },
-    );
+    try {
+      await tracedStep<{ cleaned: true }>(
+        deps,
+        ref,
+        step,
+        "cleanup",
+        { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+        async () => {
+          await cleanupAttempt(deps, ref, cleanup);
+          return { cleaned: true };
+        },
+      );
+    } finally {
+      // Every fact of the attempt has been submitted; the shared clock stops.
+      releaseAttemptEventClock(ref.attemptId);
+    }
   }
 }
 

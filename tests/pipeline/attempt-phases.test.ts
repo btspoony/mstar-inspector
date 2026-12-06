@@ -25,6 +25,7 @@ import { FINDING_BODY_MAX } from "../../src/review/schema";
 import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
+import { releaseAttemptEventClock } from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
@@ -6671,6 +6672,8 @@ describe("the Workflow's durable step trace", () => {
         },
       };
       deps.env = { ...deps.env, DB: blocking as never };
+      // Start this attempt's logical clock at the frozen instant.
+      releaseAttemptEventClock(ATTEMPT_ID);
       const store = new Map<string, unknown>([
         [
           "prepare",
@@ -6691,7 +6694,8 @@ describe("the Workflow's durable step trace", () => {
       const before = db.raw.prepare("SELECT COUNT(*) AS n FROM review_attempt_events").get() as { n: number };
       expect(before.n).toBe(0);
 
-      // Releasing much later proves the timestamp was fixed at submission.
+      // Releasing much later proves the stamps were fixed at submission, one
+      // strictly-increasing logical millisecond apart.
       clock.now += 60_000;
       release();
       await Promise.allSettled(pending);
@@ -6699,8 +6703,268 @@ describe("the Workflow's durable step trace", () => {
       const rows = db.raw
         .prepare("SELECT event, ts_ms FROM review_attempt_events WHERE attempt_id = ? ORDER BY id")
         .all(ATTEMPT_ID) as Array<{ event: string; ts_ms: number }>;
-      expect(rows.map((row) => row.event)).toEqual(["workflow_step_started", "workflow_step_completed"]);
-      for (const row of rows) expect(row.ts_ms).toBe(submittedAt);
+      expect(rows.map((row) => [row.event, row.ts_ms])).toEqual([
+        ["workflow_step_started", submittedAt],
+        ["workflow_step_completed", submittedAt + 1],
+      ]);
+    });
+  });
+
+  test("a permanently blocked settlement store is abandoned within its deadline and cleanup lands", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const settlementStatements = new WeakSet<object>();
+    const blocking: D1Like = {
+      prepare(query) {
+        const statement = db.prepare(query);
+        if (query.includes("workflow_settlement_finished")) settlementStatements.add(statement as object);
+        return statement;
+      },
+      batch(statements) {
+        // Only the settlement fact's batch never answers; every other write
+        // (including the fault fallback) is served normally.
+        if (statements.some((statement) => settlementStatements.has(statement as object))) {
+          return new Promise(() => {});
+        }
+        return db.batch(statements);
+      },
+    };
+    deps.env = { ...deps.env, DB: blocking as never };
+    const executed: string[] = [];
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        executed.push(name);
+        const output = await doStep(name, configOrCallback, maybeCallback);
+        if (name === "prepare") {
+          db.raw
+            .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
+            .run(Date.now(), ATTEMPT_ID);
+        }
+        return output;
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
+    const started = Date.now();
+    await Promise.allSettled(pending);
+    expect(settlementStatements).toBeDefined();
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(executed).toContain("settle-failure");
+    expect(executed).toContain("cleanup");
+  });
+
+  test("an already-settled step records a recovery fact for the lost real settlement", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: ref.roundStartedAt,
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    // The settlement completed before a pre-checkpoint interruption, and its
+    // event was never written.
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settled_ms = ?, settled_effects = ? WHERE attempt_id = ?")
+      .run(Date.now(), JSON.stringify(["failure-row"]), ATTEMPT_ID);
+
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        const output = await doStep(name, configOrCallback, maybeCallback);
+        if (name === "prepare") {
+          db.raw
+            .prepare("UPDATE review_launches SET state = 'abandoned', abandoned_at_ms = ? WHERE attempt_id = ?")
+            .run(Date.now(), ATTEMPT_ID);
+        }
+        return output;
+      },
+    } as unknown as WorkflowStep;
+
+    await runReviewAttemptWorkflow(deps, ref, step, async () => {});
+    await Promise.allSettled(pending);
+
+    const settlements = traceRows(db).filter((row) => row.event === "workflow_settlement_finished");
+    expect(settlements).toHaveLength(1);
+    expect(settlements[0]!.data.kind).toBeNull();
+    expect(settlements[0]!.data.landed).toEqual(["failure-row"]);
+    expect(String(settlements[0]!.data.detail)).toContain("already marked");
+
+    // Replaying the same instance writes nothing more: a recovery row never
+    // suppresses a later REAL outcome, but here the real outcome is the one
+    // the handoff already recorded.
+    const resumed = await makeDeps({ db });
+    const resumedPending: Promise<unknown>[] = [];
+    resumed.deps.background = { waitUntil: (promise) => resumedPending.push(promise) };
+    await runReviewAttemptWorkflow(resumed.deps, ref, stepStore(new Map()), async () => {}).catch(() => undefined);
+    await Promise.allSettled(resumedPending);
+    expect(traceRows(db).filter((row) => row.event === "workflow_settlement_finished")).toHaveLength(1);
+  });
+
+  test("a platform-failed step records one failure and a late callback adds no terminal event", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const platform = new Error("the platform timed out the review step");
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const lateCallbacks: Array<Promise<unknown>> = [];
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (name !== "review") return doStep(name, configOrCallback, maybeCallback);
+        const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+          ctx: unknown,
+        ) => Promise<unknown>;
+        lateCallbacks.push(callback({ step: { name, count: 1 }, attempt: 1, config: {} }));
+        throw platform;
+      },
+    } as unknown as WorkflowStep;
+
+    await expect(
+      runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {}),
+    ).rejects.toThrow(/timed out the review/);
+    await Promise.allSettled(lateCallbacks);
+    await Promise.allSettled(pending);
+
+    const review = traceRows(db).filter((row) => row.data.step === "review");
+    const failed = review.filter((row) => row.event === "workflow_step_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.data.step_attempt).toBe(1);
+    expect(failed[0]!.data.error_class).toBe("Error");
+    expect(String(failed[0]!.data.detail)).toContain("timed out the review");
+    expect(review.filter((row) => row.event === "workflow_step_completed")).toHaveLength(0);
+  });
+
+  test("two exhausted callback attempts record exactly two failures and the platform rejection adds none", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.cloneExitCode = 1;
+    const platform = new Error("the platform exhausted the prepare attempts");
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (name !== "prepare") return doStep(name, configOrCallback, maybeCallback);
+        const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+          ctx: unknown,
+        ) => Promise<unknown>;
+        for (const attempt of [1, 2]) {
+          await callback({ step: { name, count: attempt }, attempt, config: {} }).catch(() => undefined);
+        }
+        throw platform;
+      },
+    } as unknown as WorkflowStep;
+
+    await expect(
+      runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {}),
+    ).rejects.toThrow(/exhausted the prepare attempts/);
+    await Promise.allSettled(pending);
+
+    const failed = traceRows(db).filter(
+      (row) => row.event === "workflow_step_failed" && row.data.step === "prepare",
+    );
+    expect(failed.map((row) => row.data.step_attempt)).toEqual([1, 2]);
+  });
+
+  test("a platform failure before the callback records one failure with a null attempt", async () => {
+    const { deps, db, pending } = await traceDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const platform = new Error("the platform failed before the collect callback");
+    const base = inlineWorkflowStep();
+    const doStep = base.do.bind(base) as (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => Promise<unknown>;
+    const step = {
+      ...base,
+      do: async (name: string, configOrCallback: unknown, maybeCallback?: unknown) => {
+        if (name === "collect") throw platform;
+        return doStep(name, configOrCallback, maybeCallback);
+      },
+    } as unknown as WorkflowStep;
+
+    await expect(
+      runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {}),
+    ).rejects.toThrow(/before the collect callback/);
+    await Promise.allSettled(pending);
+
+    const collect = traceRows(db).filter((row) => row.data.step === "collect");
+    expect(collect.filter((row) => row.event === "workflow_step_started")).toHaveLength(0);
+    const failed = collect.filter((row) => row.event === "workflow_step_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.data.step_attempt).toBeNull();
+    expect(String(failed[0]!.data.detail)).toContain("before the collect callback");
+  });
+
+  test("a frozen-clock attempt issues increasing logical stamps and completes after its facts", async () => {
+    await withFrozenClock(async () => {
+      releaseAttemptEventClock(ATTEMPT_ID);
+      const { deps, db, pending } = await traceDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+
+      await runReviewAttemptWorkflow(deps, makeRef(payload), inlineWorkflowStep(), async () => {});
+      await Promise.allSettled(pending);
+
+      const rows = traceRows(db);
+      expect(rows.length).toBeGreaterThan(5);
+      for (let index = 1; index < rows.length; index += 1) {
+        expect(rows[index]!.ts_ms).toBeGreaterThanOrEqual(rows[index - 1]!.ts_ms);
+      }
+      const stepStamps = rows
+        .filter((row) => row.event.startsWith("workflow_step_"))
+        .map((row) => row.ts_ms);
+      for (let index = 1; index < stepStamps.length; index += 1) {
+        expect(stepStamps[index]!).toBeGreaterThan(stepStamps[index - 1]!);
+      }
+      const paidIndex = rows.findIndex(
+        (row) => row.event === "sandbox_command_finished" && row.data.method === "run_marked",
+      );
+      const reviewDone = rows.findIndex(
+        (row) => row.event === "workflow_step_completed" && row.data.step === "review",
+      );
+      expect(paidIndex).toBeGreaterThan(-1);
+      expect(reviewDone).toBeGreaterThan(paidIndex);
     });
   });
 });

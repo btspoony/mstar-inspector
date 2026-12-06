@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   appendAttemptEvents,
+  appendSettlementFinished,
   pruneAttemptEvents,
   readAttemptEvents,
 } from "../../src/store/attempt-log-store";
@@ -980,5 +981,109 @@ describe("pruneAttemptEvents", () => {
 
     expect(await pruneAttemptEvents(db, NOW)).toBe(5);
     expect(rowsOf(db, "SELECT ts_ms FROM review_attempt_events")).toHaveLength(2);
+  });
+});
+
+describe("appendSettlementFinished — atomic self-guard", () => {
+  function seedSettledHandoff(
+    db: TestD1,
+    attemptId: string,
+    deliveryKey: string,
+    settledMs: number | null,
+    effects: string[] | null,
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, settled_ms, settled_effects)
+         VALUES (?, ?, '{}', 'created', ?, ?, ?, ?)`,
+      )
+      .run(deliveryKey, attemptId, NOW, NOW, settledMs, effects === null ? null : JSON.stringify(effects));
+  }
+
+  function settlementEvent(
+    kind: "unknown" | "ok" | "budget-exhausted" | null,
+    tsMs: number,
+    deliveryKey: string | null = DELIVERY,
+  ): AttemptEventInput {
+    return {
+      source: "workflow",
+      event: "workflow_settlement_finished",
+      attempt_id: ATTEMPT,
+      delivery_key: deliveryKey,
+      workflow_instance: ATTEMPT,
+      data: kind === null ? { kind: null, detail: "recovery" } : { kind },
+      ts_ms: tsMs,
+    };
+  }
+
+  function settlementsOf(db: TestD1): Array<Record<string, unknown>> {
+    return rowsOf(
+      db,
+      `SELECT data_json FROM review_attempt_events
+        WHERE attempt_id = ? AND event = 'workflow_settlement_finished'
+        ORDER BY ts_ms, id`,
+      ATTEMPT,
+    ).map((row) => JSON.parse(row.data_json as string) as Record<string, unknown>);
+  }
+
+  test("a real settlement inserts once and embeds the handoff's effects", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, ATTEMPT, DELIVERY, NOW, ["failure-row", "skip"]);
+
+    expect(await appendSettlementFinished(db, settlementEvent("ok", NOW))).toBe(true);
+    expect(await appendSettlementFinished(db, settlementEvent("ok", NOW + 1))).toBe(false);
+
+    expect(settlementsOf(db)).toEqual([{ kind: "ok", landed: ["failure-row", "skip"], detail: null }]);
+  });
+
+  test("an unknown fact never suppresses the later marked outcome", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+
+    expect(await appendSettlementFinished(db, settlementEvent("unknown", NOW))).toBe(true);
+    expect(await appendSettlementFinished(db, settlementEvent("unknown", NOW + 1))).toBe(false);
+    expect(await appendSettlementFinished(db, settlementEvent("budget-exhausted", NOW + 2))).toBe(true);
+    expect(await appendSettlementFinished(db, settlementEvent("ok", NOW + 3))).toBe(false);
+
+    expect(settlementsOf(db).map((row) => row.kind)).toEqual(["unknown", "budget-exhausted"]);
+  });
+
+  test("a lost real settlement is recovered from the handoff mark, and a real row fences recovery", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, ATTEMPT, DELIVERY, NOW + 500, ["failure-row"]);
+
+    // The interruption lost the real write; the recovery supplies it once.
+    expect(await appendSettlementFinished(db, settlementEvent(null, NOW))).toBe(true);
+    expect(await appendSettlementFinished(db, settlementEvent(null, NOW + 1))).toBe(false);
+    expect(settlementsOf(db)).toEqual([{ kind: null, landed: ["failure-row"], detail: "recovery" }]);
+
+    // A later real outcome still lands (no real row existed), and then the
+    // recovery fence holds.
+    expect(await appendSettlementFinished(db, settlementEvent("ok", NOW + 2))).toBe(true);
+    expect(await appendSettlementFinished(db, settlementEvent(null, NOW + 3))).toBe(false);
+    expect(settlementsOf(db).map((row) => row.kind)).toEqual([null, "ok"]);
+  });
+
+  test("recovery without a settled handoff writes nothing", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+
+    expect(await appendSettlementFinished(db, settlementEvent(null, NOW))).toBe(false);
+    expect(settlementsOf(db)).toHaveLength(0);
+  });
+
+  test("concurrent duplicates settle to one row", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const writer = singleWriter(db);
+
+    const results = await Promise.all([
+      appendSettlementFinished(writer, settlementEvent("unknown", NOW)),
+      appendSettlementFinished(writer, settlementEvent("unknown", NOW + 1)),
+    ]);
+
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(settlementsOf(db)).toHaveLength(1);
   });
 });

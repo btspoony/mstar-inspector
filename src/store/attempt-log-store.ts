@@ -145,8 +145,7 @@ SELECT src.owner, ?, '${MARKER_SOURCE}', '${MARKER_EVENT}', src.delivery_key, ?,
          WHERE m.attempt_id = src.owner AND m.event = '${MARKER_EVENT}'
            AND json_extract(m.data_json, '$.cut') = ?)`;
 
-/**
- * The failure path's own guarded insert: one precise `side_store_fault` row, or
+/** The failure path's own guarded insert: one precise `side_store_fault` row, or
  * nothing. It never writes a cut marker, and `RETURNING event` proves which row
  * landed, so a spent budget cannot be mistaken for a persisted fault.
  */
@@ -159,6 +158,49 @@ SELECT src.attempt_id, ?, ?, ?, src.delivery_key, ?, ?, ?, NULL, NULL, NULL, ?, 
   FROM src
  WHERE src.owner IS NULL OR ${visibleCount("ordinary", "delivery")} < ?
 RETURNING event`;
+
+/** No settlement fact at all for the attempt: the fence an `unknown` result uses. */
+const SETTLEMENT_ANY_ROW_ABSENT = `NOT EXISTS (
+  SELECT 1 FROM review_attempt_events e
+   WHERE e.attempt_id = src.owner AND e.event = 'workflow_settlement_finished')`;
+
+/** No REAL settlement fact (a recovery row carries no kind): the fence a marked outcome uses. */
+const SETTLEMENT_REAL_ROW_ABSENT = `NOT EXISTS (
+  SELECT 1 FROM review_attempt_events e
+   WHERE e.attempt_id = src.owner AND e.event = 'workflow_settlement_finished'
+     AND json_extract(e.data_json, '$.kind') IN ('ok', 'budget-exhausted'))`;
+
+/** No recovery fact yet: one recovery row states the lost real settlement exactly once. */
+const SETTLEMENT_RECOVERY_ROW_ABSENT = `NOT EXISTS (
+  SELECT 1 FROM review_attempt_events e
+   WHERE e.attempt_id = src.owner AND e.event = 'workflow_settlement_finished'
+     AND json_extract(e.data_json, '$.kind') IS NULL)`;
+
+/**
+ * One settlement fact, decided atomically together with the handoff read that
+ * supplies `landed`: the guard kind picks which existing row fences the write,
+ * and `settled_effects` is embedded by the same statement. `RETURNING event`
+ * proves whether this call inserted the row or was fenced out.
+ */
+function settlementFinishedInsertSql(guard: string): string {
+  return `WITH src AS (
+  SELECT ? AS attempt_id, ? AS delivery_key,
+         COALESCE(?, (SELECT h.attempt_id FROM review_attempt_handoffs h WHERE h.delivery_key = ?)) AS owner,
+         (SELECT h.settled_ms FROM review_attempt_handoffs h WHERE h.attempt_id = ?) AS settled_ms,
+         (SELECT h.settled_effects FROM review_attempt_handoffs h WHERE h.attempt_id = ?) AS settled_effects
+)
+INSERT INTO review_attempt_events ${COLUMNS}
+SELECT src.owner, ?, ?, ?, src.delivery_key, ?, NULL, NULL, NULL, NULL, NULL,
+       json_object('kind', json_quote(?), 'landed', json(COALESCE(src.settled_effects, '[]')),
+                   'detail', json_quote(?)),
+       NULL
+  FROM src
+ WHERE src.owner IS NOT NULL
+   AND (SELECT COUNT(*) FROM review_attempt_events e
+         WHERE e.attempt_id = src.owner AND e.event <> '${MARKER_EVENT}') < ?
+   AND ${guard}
+RETURNING event`;
+}
 
 /**
  * Bind at most the remaining capacity of the delivery key's pre-admission rows
@@ -470,6 +512,116 @@ export async function appendAttemptEvents(
       report,
     );
     return 0;
+  }
+}
+
+/**
+ * Record one settlement fact with an atomic self-guard, so overlapping resumed
+ * invocations cannot insert the same fact twice and a lost real settlement can
+ * still be recovered later. The matrix:
+ *
+ * - `kind: "unknown"` — inserts only while the attempt has NO settlement row.
+ * - `kind: "ok" | "budget-exhausted"` — inserts only while no REAL row exists,
+ *   so a recorded `unknown` never suppresses the later marked outcome.
+ * - `kind: null` — replay recovery: inserts only while no real row and no
+ *   recovery row exists AND the handoff is marked settled, supplying the
+ *   effects that never landed (one recovery per lost settlement).
+ *
+ * `landed` is the handoff's `settled_effects`, read by the same statement.
+ * Returns whether this call inserted the row; a fenced, refused or failed
+ * write is `false` and never throws.
+ */
+export async function appendSettlementFinished(
+  db: D1Like,
+  event: AttemptEventInput,
+): Promise<boolean> {
+  const startedAt = Date.now();
+  const report = reportOnce();
+  const exactSecrets = event.secrets ?? [];
+  if (event.source !== "workflow" || event.event !== "workflow_settlement_finished") {
+    report(`settlement store refused ${event.source}/${event.event}`);
+    return false;
+  }
+  const rawKind = event.data?.kind;
+  const kind: "unknown" | "ok" | "budget-exhausted" | null =
+    rawKind === "unknown" || rawKind === "ok" || rawKind === "budget-exhausted" ? rawKind : null;
+  if (rawKind !== undefined && rawKind !== null && kind === null) {
+    report("settlement event carries an unknown kind");
+    return false;
+  }
+  const guard =
+    kind === "unknown"
+      ? SETTLEMENT_ANY_ROW_ABSENT
+      : kind === null
+        ? `${SETTLEMENT_REAL_ROW_ABSENT} AND ${SETTLEMENT_RECOVERY_ROW_ABSENT} AND src.settled_ms IS NOT NULL`
+        : SETTLEMENT_REAL_ROW_ABSENT;
+  const detail = typeof event.data?.detail === "string" ? event.data.detail : undefined;
+  const envelope = buildAttemptEvent(
+    {
+      ...event,
+      data: { kind, ...(detail === undefined ? {} : { detail }) },
+    },
+    Date.now(),
+  );
+  if (envelope === null) {
+    report("settlement event refused by the envelope validator");
+    return false;
+  }
+  const storedDetail = typeof envelope.data.detail === "string" ? envelope.data.detail : null;
+  try {
+    const statement = db
+      .prepare(settlementFinishedInsertSql(guard))
+      .bind(
+        envelope.attempt_id,
+        envelope.delivery_key,
+        envelope.attempt_id,
+        envelope.delivery_key,
+        envelope.attempt_id,
+        envelope.attempt_id,
+        Date.parse(envelope.ts),
+        envelope.source,
+        envelope.event,
+        envelope.workflow_instance,
+        kind,
+        storedDetail,
+        ORDINARY_EVENT_CAP,
+      );
+    const remaining = EVENT_WRITE_WAIT_MS - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      await persistFault(
+        db,
+        envelope,
+        "preparation exceeded EVENT_WRITE_WAIT_MS",
+        exactSecrets,
+        startedAt,
+        report,
+      );
+      return false;
+    }
+    const results = await withinDeadline(db.batch([statement]), remaining);
+    if (results === null) {
+      await persistFault(
+        db,
+        envelope,
+        "write exceeded EVENT_WRITE_WAIT_MS",
+        exactSecrets,
+        startedAt,
+        report,
+      );
+      return false;
+    }
+    const inserted = results[0]?.results?.[0] as { event?: string } | undefined;
+    return inserted?.event === "workflow_settlement_finished";
+  } catch (error) {
+    await persistFault(
+      db,
+      envelope,
+      error instanceof Error ? error.message : String(error),
+      exactSecrets,
+      startedAt,
+      report,
+    );
+    return false;
   }
 }
 

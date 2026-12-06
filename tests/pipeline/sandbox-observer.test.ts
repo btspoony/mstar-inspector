@@ -10,7 +10,8 @@ import "../helpers/cloudflare-workers-mock";
 
 // The module mock must be registered before `cloudflare:workers` resolves, so
 // these load dynamically exactly as `sandbox.test.ts` does (test-only seam).
-const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+const { observeSandbox, drainSandboxDiagnostics, nextAttemptEventMs, releaseAttemptEventClock } =
+  await import("../../src/pipeline/sandbox-observer");
 const { shellCommand } = await import("../../src/pipeline/sandbox");
 
 const MARKER = "mstar.review-attempt/v1:attempt-observer\n";
@@ -545,24 +546,28 @@ describe("observeSandbox paid exec evidence", () => {
 });
 
 describe("observer timestamps", () => {
-  test("a sandbox fact keeps its enqueue time and reads before a later Workflow step, even when committed after it", async () => {
+  test("a sandbox fact keeps its enqueue time and reads before the completion issued next, even when committed after it", async () => {
     const attemptId = "att-enqueue-order";
     const raw = createMigratedTestD1();
-    let enqueuedTs = 0;
-    await withFrozenClock(async (clock) => {
+    let commandTs = 0;
+    let completionTs = 0;
+    await withFrozenClock(async () => {
+      releaseAttemptEventClock(attemptId);
       const observed = observeSandbox(
         handleOf({ runCommand: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }) }),
         { attemptId, progress: progressOf() },
       );
       await observed.runCommand(shellCommand("git status"));
-      enqueuedTs = clock.now;
       const batches = drainSandboxDiagnostics(attemptId);
-      expect(batches[0]![0]!.ts_ms).toBe(enqueuedTs);
+      const first = batches[0]![0]!;
+      commandTs = typeof first.ts_ms === "number" ? first.ts_ms : -1;
 
-      // The Workflow step that wrapped the command completes a second later;
-      // its event is committed FIRST, the sandbox batch by the later
-      // attempt-log step. Enqueue-time stamping still orders them.
-      clock.now += 1_000;
+      // The Workflow completion is submitted next WITHOUT advancing the wall
+      // clock: the shared logical clock issues the very next millisecond. Its
+      // row is committed FIRST and the sandbox batch afterwards.
+      completionTs = nextAttemptEventMs(attemptId);
+      expect(completionTs).toBe(commandTs + 1);
+      expect(completionTs).toBe(Date.now() + 1);
       await appendAttemptEvents(raw, [
         {
           source: "workflow",
@@ -570,7 +575,7 @@ describe("observer timestamps", () => {
           attempt_id: attemptId,
           workflow_instance: attemptId,
           data: { step: "review", step_attempt: 1 },
-          ts_ms: clock.now,
+          ts_ms: completionTs,
         },
       ]);
       for (const batch of batches) await appendAttemptEvents(raw, batch);
@@ -578,7 +583,8 @@ describe("observer timestamps", () => {
 
     const events = await readAttemptEvents(raw, attemptId);
     expect(events.map((event) => event.event)).toEqual(["sandbox_command_finished", "workflow_step_completed"]);
-    expect(events[0]!.ts).toBe(new Date(enqueuedTs).toISOString());
+    expect(events[0]!.ts).toBe(new Date(commandTs).toISOString());
+    expect(events[1]!.ts).toBe(new Date(completionTs).toISOString());
   });
 
   test("a milestone's envelope time is the Worker enqueue instant and its evidence time is data", async () => {

@@ -40,14 +40,36 @@ export type SandboxObserve = {
 const pending = new Map<string, AttemptEventInput[][]>();
 
 /**
+ * The last event millisecond issued for each attempt. Every writer of an
+ * attempt's facts draws from it (the observer's batches and the Workflow's
+ * trace queue), so facts submitted in causal order carry strictly increasing
+ * timestamps even while the wall clock is frozen or two writers land in the
+ * same millisecond.
+ */
+const lastEventMs = new Map<string, number>();
+
+/** The next strictly increasing event millisecond for this attempt. */
+export function nextAttemptEventMs(attemptId: string): number {
+  const next = Math.max(Date.now(), (lastEventMs.get(attemptId) ?? 0) + 1);
+  lastEventMs.set(attemptId, next);
+  return next;
+}
+
+/** Forget the attempt's clock once its invocation is done. */
+export function releaseAttemptEventClock(attemptId: string): void {
+  lastEventMs.delete(attemptId);
+}
+
+/**
  * Append one command's batch to the attempt's diagnostic buffer. Purely
  * synchronous: the command path never waits for (or touches) persistence.
  */
 export function enqueueSandboxDiagnostics(attemptId: string, events: AttemptEventInput[]): void {
   if (events.length === 0) return;
   // The attempt-log step persists these later; stamping HERE keeps a sandbox
-  // fact in its enqueue-time place beside the Workflow steps around it.
-  const tsMs = Date.now();
+  // fact in its enqueue-time place beside the Workflow steps around it. One
+  // stamp per batch, issued by the shared attempt clock.
+  const tsMs = nextAttemptEventMs(attemptId);
   const stamped = events.map((event) => (event.ts_ms === undefined ? { ...event, ts_ms: tsMs } : event));
   const list = pending.get(attemptId);
   if (list === undefined) pending.set(attemptId, [stamped]);
