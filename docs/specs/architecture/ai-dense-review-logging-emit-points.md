@@ -6,27 +6,27 @@ One row per log call, classified as the parser sees it (a multi-line call is one
 
 ## Reconciliation
 
-Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`, for the standard call forms. Rows are the rows written for that file; the two agree for every file. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
+Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`, for the standard call forms. Calls are counted in the current source, with this command and, for the optional-call form, with the second command below. Rows classify those calls, in the tables below or in the last section; the two agree for every file. Six further rows are catalog emit points without a log call; they are listed in the last section only. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
 
-| File | Calls when the rows were written | Rows | Difference |
+| File | Calls now | Rows | Difference |
 |---|---|---|---|
-| `src/pipeline/consumer.ts` | 50 | 50 | — |
-| `src/workflow/review.ts` | 3 | 3 | — |
+| `src/pipeline/consumer.ts` | 49 | 49 | — |
+| `src/workflow/review.ts` | 5 | 5 | — |
 | `src/worker/handlers.ts` | 14 | 14 | — |
 | `src/worker/webhooks.ts` | 6 | 6 | — |
-| `src/worker/index.ts` | 13 | 13 | — |
+| `src/worker/index.ts` | 14 | 14 | — |
 | `src/pipeline/review-attempt.ts` | 25 | 25 | — |
 | `src/pipeline/review-attempt-execution.ts` | 117 | 117 | — |
 | `src/pipeline/checks.ts` | 4 | 4 | — |
 | `src/pipeline/comment.ts` | 0 | 0 | — |
 | `src/pipeline/review-threads.ts` | absent | — | the file does not exist |
-| `src/pipeline/route-reconcile.ts` | 0 | 0 | — |
+| `src/pipeline/route-reconcile.ts` | 0 by this command; 5 by the optional-call command | 5 | — |
 | `src/pipeline/check-budgets-reader.ts` | 1 | 1 | — |
 | `src/pipeline/comment-claim-settings-reader.ts` | 1 | 1 | — |
 | `src/pipeline/concurrency-reader.ts` | 1 | 1 | — |
 | `src/worker/check-reconcile.ts` | 31 | 31 | — |
 | `src/worker/lifecycle-reconcile.ts` | 24 | 24 | — |
-| `src/worker/sweep.ts` | 19 | 19 | — |
+| `src/worker/sweep.ts` | 21 | 21 | — |
 | `src/pipeline/sandbox.ts` | 2 | 2 | — |
 | `packages/runner/src/models-synthesis.ts` | 0 | 0 | — |
 | `packages/runner/src/recheck.ts` | 6 | 6 | — |
@@ -35,11 +35,13 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `packages/runner/src/runtime-omp.ts` | 13 | 13 | — |
 | `packages/runner/src/seat-failover-probe.ts` | 0 | 0 | — |
 | `packages/runner/src/token-usage.ts` | 0 | 0 | — |
-| **Total** | **363** | **363** | — |
+| **Total** | **372** | **372** | — |
 
 Files with a count of 0 carry no emit point and get no rows: `src/pipeline/comment.ts`, `src/pipeline/route-reconcile.ts` (its five calls use the optional-call form described below), `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
 
-Twelve emit points sit outside the 363 rows and are listed under § Emit points outside the count-pattern rows: six catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`), and six log calls without a row in the table — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and the attempt-log prune warning in `src/worker/index.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the table or below it, maps to a catalog event or to an exclusion.
+One row was removed after the source changed: the second held-check relabel warning in `src/pipeline/consumer.ts` (`:316` when written), the catch branch's own log call. That call no longer exists — one helper now logs every relabel failure and writes `check_update_finished` (`queued_relabel`, `failed`) beside it — so the fact keeps its row through that helper's call, written as `:274`.
+
+Sixteen emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: six catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`), and ten log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and five written after the per-file tables: two in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
 
 ## Mapping rules
 
@@ -49,12 +51,12 @@ Twelve emit points sit outside the 363 rows and are listed under § Emit points 
 - **(b) `duplicated-detail`** — free text at a point whose fact the same point already records as a durable event, or a logger sink/relay that carries no fact of its own.
 - **(b) `runner-stderr-tail`** — a runner stderr line that is neither a milestone nor a deciding fact. The tail is best-effort and bounded: a line may be cut and is not guaranteed retained. A structured deciding line, or one of the three recognised plain-text seat lines, is collected into the evidence's `facts` and recorded as `runner_fact` by the sandbox observer; the other lines stay live-tail-only.
 - **Execution emit points beyond the log calls** — `src/pipeline/review-attempt-execution.ts` emits catalog events through seven helpers (`emitCheckUpdate`, `emitStoreFault`, `emitPublicationRecorded`, `emitInputCapture`, `emitExecutionEvent`, `emitSettlementPath`, `emitReviewClassified`). They cover branches that have no log call, so they are a superset of the 117 rows below for that file, which classify its log calls. Every helper writes through the invocation's ordered execution queue, stamped by the attempt's shared clock; a fact written before the attempt id exists keeps wall time and is correlated by `delivery_key`.
-- **Store warnings, outside the 363 rows** — `src/store/attempt-log-store.ts` writes two live-tail warnings. Both carry attempt-lifecycle facts and are durable first: `attempt_log_persist_failed` maps to (a) `side_store_fault` (`store` `attempt_log`, `op` `write`, redacted `detail` with counts and cause), and the warning is the supplemental fallback for when that durable write cannot succeed; `attempt_log_backfill_dropped` maps to (a) `log_budget_exhausted` (`cut` `backfill`, `limit` `512`, `events` the dropped count; the oldest excess row converted in place into the marker before the delete, keeping its `ts_ms` and `id`; a marker of its own, so it stays durable even after an event cut), and the warning is supplemental. `sandbox_output` has no `(a)` row here; its data-cut key list is `truncated_keys`, beside the stream's own boolean `truncated`.
-- **Workflow-boundary warnings, outside the 363 rows** — `src/workflow/review.ts` writes two live-tail warnings on the log's `error_cause` field (`ConsumerLogFields` is closed), each carrying three counts: `attempt_log_truncated batches=<n> events=<n> bytes=<n>` when whole diagnostic batches are dropped to keep a `prepare` / `review` step result under its bound — durable as (a) `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; and `attempt_log_fallback batches=<n> events=<n> bytes=<n>` when no wrapper fits and the valid outcome is returned unchanged so the diagnostics are persisted out of band instead; its counts are the actual out-of-band volume and it is emitted before the best-effort write, so it is the only record if that write is lost. The fallback warning is live-tail-only transport metadata: it drops no attempt fact, because the batches it names are persisted out of band as their own durable events, and a failed out-of-band write is recorded by the existing durable `side_store_fault` (`store` `attempt_log`) path or its live-tail fallback. A catalog event that only said the fallback transport was used would duplicate the batch events without adding attempt evidence.
+- **Store warnings, outside the per-file tables** — `src/store/attempt-log-store.ts` writes two live-tail warnings. Both carry attempt-lifecycle facts and are durable first: `attempt_log_persist_failed` maps to (a) `side_store_fault` (`store` `attempt_log`, `op` `write`, redacted `detail` with counts and cause), and the warning is the supplemental fallback for when that durable write cannot succeed; `attempt_log_backfill_dropped` maps to (a) `log_budget_exhausted` (`cut` `backfill`, `limit` `512`, `events` the dropped count; the oldest excess row converted in place into the marker before the delete, keeping its `ts_ms` and `id`; a marker of its own, so it stays durable even after an event cut), and the warning is supplemental. `sandbox_output` has no `(a)` row here; its data-cut key list is `truncated_keys`, beside the stream's own boolean `truncated`.
+- **Workflow-boundary warnings, rows in the last section** — `src/workflow/review.ts` writes two live-tail warnings on the log's `error_cause` field (`ConsumerLogFields` is closed), each carrying three counts: `attempt_log_truncated batches=<n> events=<n> bytes=<n>` when whole diagnostic batches are dropped to keep a `prepare` / `review` step result under its bound — durable as (a) `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; and `attempt_log_fallback batches=<n> events=<n> bytes=<n>` when no wrapper fits and the valid outcome is returned unchanged so the diagnostics are persisted out of band instead; its counts are the actual out-of-band volume and it is emitted before the best-effort write, so it is the only record if that write is lost. The fallback warning is live-tail-only transport metadata: it drops no attempt fact, because the batches it names are persisted out of band as their own durable events, and a failed out-of-band write is recorded by the existing durable `side_store_fault` (`store` `attempt_log`) path or its live-tail fallback. A catalog event that only said the fallback transport was used would duplicate the batch events without adding attempt evidence.
 
 ## Rows
 
-### `src/pipeline/consumer.ts` — 50 emit points
+### `src/pipeline/consumer.ts` — 49 emit points
 
 | Emit point | Mapping | Reason |
 |---|---|---|
@@ -63,7 +65,6 @@ Twelve emit points sit outside the 363 rows and are listed under § Emit points 
 | `src/pipeline/consumer.ts:245` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
 | `src/pipeline/consumer.ts:274` | (a) `check_update_finished` | held-check relabel warning; `action` `queued_relabel`, `outcome` `failed`, source `consumer` (the emitter is `emitConsumerEvent`, which stamps `consumer`; the catalog's `consumer` row is the pair), `detail` the failure. The one confirmed success, which has no log call, writes `outcome` `ok` once |
 | `src/pipeline/consumer.ts:278` | (a) `consumer_settings_degraded` | relay of the check budgets reader fallback; `setting` is `check_budgets` |
-| `src/pipeline/consumer.ts:316` | (a) `check_update_finished` | held-check relabel failure; `action` `queued_relabel`, `outcome` `failed`, source `consumer` (the emitter is `emitConsumerEvent`, which stamps `consumer`; the catalog's `consumer` row is the pair), `detail` the failure. The one confirmed success, which has no log call, writes `outcome` `ok` once |
 | `src/pipeline/consumer.ts:361` | (a) `side_store_fault` | comment-claim restoration failed. Not a drop: on the pre-retry call the handler goes on to drop, on the post-intent call it throws and the delivery stays unacked; `store` is `comment_claim`, `op` is `write` |
 | `src/pipeline/consumer.ts:371` | (a) `consumer_guard_retry` | a held delivery schedules its delayed retry |
 | `src/pipeline/consumer.ts:380` | (a) `consumer_drop_decided` | pre-settlement: the handler decides to drop this held delivery; `cause` is `retries_exhausted` or `claim_restore_failed`. The drop itself is `consumer_delivery_dropped`, emitted only once the benign-duplicate check, the owed-intent write, the claim restore and the ack have actually completed |
@@ -548,3 +549,17 @@ Emit points the table above does not hold: catalog emit points that have no log 
 | Emit point | Mapping | Reason |
 |---|---|---|
 | `src/worker/index.ts:1276` | (b) `lane-ops` | the guarded fifteen-minute prune faulted: `ops_attempt_log_prune_failed`, a redacted live-tail warning, and the next pass retries. The lane's own run diagnostic; no delivery or attempt identity |
+
+### `src/workflow/review.ts` — 2 log calls written after the per-file tables
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/workflow/review.ts:279` | (b) `duplicated-detail` | `attempt_log_fallback batches=<n> events=<n> bytes=<n>`: transport metadata for the near-limit fallback — no wrapper fits, the valid outcome is returned unchanged and the diagnostics are persisted out of band. The batches it counts are written as their own durable events by the same point; a failed out-of-band write is `side_store_fault` (`store` `attempt_log`). Live-tail only: no dedicated event exists for the transport |
+| `src/workflow/review.ts:300` | (b) `duplicated-detail` | `attempt_log_truncated batches=<n> events=<n> bytes=<n>`: free text for the diagnostic batches dropped to keep a `prepare` / `review` step result under its bound. The durable record is `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; the same counts sit in the step result |
+
+### `src/worker/sweep.ts` — 2 log calls written after the per-file tables
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/sweep.ts:391` | (b) `lane-ops` | the sweep lane's expired-lease purge result: `inflight_pruned`, the number of `review_inflight` leases deleted — a maintenance lane's own run diagnostic, with no delivery or attempt identity on the line. Durable state counterpart: the purged `review_inflight` rows themselves; no event |
+| `src/worker/sweep.ts:394` | (b) `lane-ops` | the sweep lane's expired-lease purge fault: `inflight_prune_failed`, a maintenance handler's own failure, which the lane swallows before continuing with the rest of the pass; the next pass retries. Durable state counterpart: none — an unpruned lease stays in `review_inflight` until a later pass removes it; no event |
