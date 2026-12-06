@@ -1,9 +1,12 @@
 /**
  * why: Structured runner diagnostics live on stderr; stdout stays the result
  * carrier. The paid exec carries the attempt id in `MSTAR_ATTEMPT_ID`, so
- * stamping every structured line with `attempt_id` lets Cloudflare container
- * logs join the attempt's D1 rows. A direct CLI caller has no such env and
- * keeps the previous line shape (no key), so both shapes stay valid.
+ * stamping every structured line with `attempt_id` gives the Worker's existing
+ * sanitized stderr → Workers Logs forwarding path the attempt key it needs.
+ * This is not a claim that piped container stderr is natively indexed as
+ * Container logs — that surface carries the container application's own
+ * output. A direct CLI caller has no such env and keeps the previous line
+ * shape (no key), so both shapes stay valid.
  */
 
 /** The attempt this process runs for, when the paid exec supplied one. */

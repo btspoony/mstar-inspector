@@ -139,8 +139,9 @@
       },
       // Explicit: DO-managed containers only toggle logs, and an omitted block
       // preserves the existing application instead of inheriting the Worker's
-      // observability. Container logs are the native surface attempt stderr
-      // correlates against.
+      // observability. This enables the container application's own output;
+      // the runner's piped stderr reaches Workers Logs through the existing
+      // sanitized forwarding path, not as guaranteed Container logs.
       "observability": {
         "enabled": true,
         "logs": {
