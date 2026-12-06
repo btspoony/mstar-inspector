@@ -125,7 +125,12 @@ function prepareStatements(src: string): { line: number; sql: string }[] {
         sql += ch;
       }
     }
-    out.push({ line: callLine, sql: sql.replace(/\s+/g, " ").trim().toLowerCase() });
+    // `.prepare` captures the opening quote of its string literal; dropping it
+    // keeps a quoted SELECT a SELECT instead of one opaque token.
+    out.push({
+      line: callLine,
+      sql: sql.replace(/\s+/g, " ").trim().replace(/^["'`]/, "").toLowerCase(),
+    });
     pos = i;
   }
 }
@@ -153,6 +158,13 @@ function projection(sql: string): string {
 const WORKSPACE_COMPARISON =
   /\bworkspace_id\b\s*(?:=|<>|!=|is\b|in\b)|(?:=|<>|!=)\s*(?:\w+\.)?workspace_id\b/gi;
 const TENANT_COLUMN = /\b(?:workspace_id|github_slug|name)\b/i;
+
+// A SELECT scopes rows with the predicates after its list; an UPDATE has no list.
+function workspaceScoped(sql: string): boolean {
+  const list = /^select\b/.test(sql) ? projection(sql) : "";
+  const predicates = sql.slice(list.length);
+  return predicates.replace(WORKSPACE_COMPARISON, "") !== predicates;
+}
 
 function isAnnotated(lines: string[], prepareLine: number): boolean {
   for (let k = prepareLine - 1; k >= 0 && lines[k]!.trim().startsWith("//"); k--) {
@@ -239,16 +251,38 @@ describe("tenant read face allowlist", () => {
   test("a tenant direct read filters rows by the workspace, not a projected value", () => {
     for (const rel of Object.keys(TENANT_DIRECT_SITES)) {
       for (const site of readSites(readFileSync(join(SRC_DIR, rel), "utf8"))) {
-        // An UPDATE has no select list; a SELECT's list is everything before its FROM.
-        const list = /^select\b/.test(site.sql) ? projection(site.sql) : "";
-        const predicates = site.sql.slice(list.length);
-        expect({
+        expect({ file: rel, line: site.line + 1, scoped: workspaceScoped(site.sql) }).toEqual({
           file: rel,
           line: site.line + 1,
-          scoped: predicates.replace(WORKSPACE_COMPARISON, "") !== predicates,
-        }).toEqual({ file: rel, line: site.line + 1, scoped: true });
+          scoped: true,
+        });
       }
     }
+  });
+
+  test("a quoted inline SELECT is classified by its select list, not its whole text", () => {
+    const source = (where: string): string =>
+      [
+        "db",
+        "  .prepare(",
+        "    `SELECT r.multiplier AS multiplier,",
+        "            CASE WHEN r.workspace_id = ?2 THEN 1 ELSE 0 END AS owned",
+        "       FROM review_bots r",
+        `      WHERE ${where}`,
+        "      AND r.deleted_at IS NULL`,",
+        "  )",
+        "  .bind(botId, workspaceId);",
+      ].join("\n");
+    const classify = (where: string) =>
+      readSites(source(where)).map((site) => ({
+        startsWithSelect: site.sql.startsWith("select"),
+        scoped: workspaceScoped(site.sql),
+      }));
+    // The production statement is a backticked literal: its opening quote must
+    // not hide the select list from the guard.
+    expect(classify("r.workspace_id = ?3")).toEqual([{ startsWithSelect: true, scoped: true }]);
+    // A projected CASE scopes nothing; with no workspace in WHERE the read fails.
+    expect(classify("r.id = ?1")).toEqual([{ startsWithSelect: true, scoped: false }]);
   });
 
   test("every maintenance direct read carries its tenant-bypass annotation", () => {
