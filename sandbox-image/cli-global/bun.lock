@@ -4,7 +4,7 @@
   "workspaces": {
     "": {
       "dependencies": {
-        "@mstar-harness/cli": "5.2.1",
+        "@mstar-harness/cli": "5.3.1",
       },
     },
   },
@@ -13,7 +13,7 @@
 
     "@modelcontextprotocol/server": ["@modelcontextprotocol/server@2.4.0", "", { "dependencies": { "@modelcontextprotocol/core": "2.4.0", "zod": "^4.2.0" } }, "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q=="],
 
-    "@mstar-harness/cli": ["@mstar-harness/cli@5.2.1", "", { "dependencies": { "@modelcontextprotocol/server": "2.4.0", "commander": "^15.1.0", "picocolors": "^1.1.1", "zod": "^4.2.0" }, "bin": { "mstar": "dist/mstar-harness.js", "mstar-harness": "dist/mstar-harness.js" } }, "sha512-p5fJFzghmCI+ghK3uLZf0jjLBkKvRRCDsYjyScN1jtapT73MPtcqHhoATwisGkes7D2hI0FPP/qNZ9wktiBnkQ=="],
+    "@mstar-harness/cli": ["@mstar-harness/cli@5.3.1", "", { "dependencies": { "@modelcontextprotocol/server": "2.4.0", "commander": "^15.1.0", "picocolors": "^1.1.1", "zod": "^4.2.0" }, "bin": { "mstar": "dist/mstar-harness.js", "mstar-harness": "dist/mstar-harness.js" } }, "sha512-UMlea/G7WlCjAapgM3hlxHFr/Whf1Yi+Yw10WjJk4JGfcn4mGZdFolwqcPtt8ZSswB3pxoqDezppQTn6NRyEoQ=="],
 
     "commander": ["commander@15.1.0", "", {}, "sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ=="],
 
