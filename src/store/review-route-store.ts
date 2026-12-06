@@ -465,29 +465,46 @@ export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string):
 /**
  * The review attempt a Check row belongs to: `review_checks.id` → its frozen
  * `(attempt_key, generation)` → `review_launches.attempt_id`. The Check row id
- * is never an attempt id; `null` means no launch row carries that pair.
+ * is never an attempt id; only exactly one matching launch identifies it, so
+ * zero or several matches answer `null` (the fact keeps its `check_id`).
  */
 export async function readReviewAttemptIdForCheck(db: D1Like, checkId: string): Promise<string | null> {
   const row = await db
     .prepare(
-      `SELECT l.attempt_id AS attempt_id
+      `SELECT
+         (SELECT COUNT(*) FROM review_launches l
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS launches,
+         (SELECT l.attempt_id FROM review_launches l
+           WHERE l.attempt_key = c.attempt_key
+             AND l.attempt_generation = c.generation) AS attempt_id
          FROM review_checks c
-         JOIN review_launches l
-           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
         WHERE c.id = ?`,
     )
     .bind(checkId)
-    .first<{ attempt_id: string }>();
-  return row?.attempt_id ?? null;
+    .first<{ launches: number; attempt_id: string | null }>();
+  if (row === null || (row.launches ?? 0) !== 1) return null;
+  return typeof row.attempt_id === "string" && row.attempt_id !== "" ? row.attempt_id : null;
 }
 
-/** The review attempt a publication's payload recorded when it was admitted. */
+/**
+ * The review attempt a publication's payload recorded when it was admitted.
+ * `json_extract` yields the scalar; absent, JSON null, numeric, object and
+ * array values are not an attempt id and answer `null`.
+ */
 export async function readReviewAttemptIdForPublication(db: D1Like, publicationId: string): Promise<string | null> {
   const row = await db
-    .prepare(`SELECT payload_json -> '$.admittedAttemptId' AS attempt_id FROM review_publications WHERE id = ?`)
+    .prepare(
+      `SELECT json_extract(payload_json, '$.admittedAttemptId') AS attempt_id,
+              json_type(payload_json, '$.admittedAttemptId') AS attempt_type
+         FROM review_publications WHERE id = ?`,
+    )
     .bind(publicationId)
-    .first<{ attempt_id: string | null }>();
-  return typeof row?.attempt_id === "string" && row.attempt_id !== "" ? row.attempt_id : null;
+    .first<{ attempt_id: unknown; attempt_type: string | null }>();
+  // Only a JSON string is an id: a number, object or array is not, and an
+  // absent or JSON-null value has no type at all.
+  if (row?.attempt_type !== "text") return null;
+  return typeof row.attempt_id === "string" && row.attempt_id !== "" ? row.attempt_id : null;
 }
 
 /**

@@ -192,8 +192,9 @@ export type ReviewRouteEnv = {
 let routeEventTail: Promise<unknown> = Promise.resolve();
 
 /**
- * One cataloged reconciliation fact. `appendAttemptEvents` never throws, so a
- * fault can never change what the pass settles; the write is fire-and-forget.
+ * One cataloged reconciliation fact. The write runs inside the tail, so fact
+ * order is write order; `appendAttemptEvents` never throws, so a fault can
+ * never change what the pass settles.
  */
 function emitRouteEvent(
   env: ReviewRouteEnv,
@@ -205,21 +206,26 @@ function emitRouteEvent(
 ): void {
   // The fact's time is fixed at submission, not when the writer reaches it.
   const submittedAt = Date.now();
-  const write = appendAttemptEvents(env.DB, [
-    {
-      source: "reconcile",
-      event,
-      attempt_id: attemptId,
-      delivery_key: deliveryKey,
-      workflow_instance: attemptId,
-      ts_ms: submittedAt,
-      error_code: errorCode,
-      data,
-    },
-  ]).then(() => undefined, () => undefined);
-  routeEventTail = routeEventTail.then(() => write);
+  const write = routeEventTail.then(async () => {
+    try {
+      await appendAttemptEvents(env.DB, [
+        {
+          source: "reconcile",
+          event,
+          attempt_id: attemptId,
+          delivery_key: deliveryKey,
+          workflow_instance: attemptId,
+          ts_ms: submittedAt,
+          error_code: errorCode,
+          data,
+        },
+      ]);
+    } catch {
+      // The diagnostic never changes the pass.
+    }
+  });
+  routeEventTail = write;
   env.waitUntil?.(routeEventTail);
-  void routeEventTail.catch(() => undefined);
 }
 
 /**
@@ -291,7 +297,7 @@ async function landSettlementEffects(
    * settlement mark (C-002). Other lanes keep their own launch shapes.
    */
   replayEligible = false,
-): Promise<void> {
+): Promise<boolean> {
   await ensureRecheckAccounting(env, handoff, nowMs, replayEligible);
   let owned = created === true;
   if (!landed.has("failure-row")) {
@@ -309,7 +315,7 @@ async function landSettlementEffects(
     // the record nor the mark was written. Stop HERE — adding `failure-row` to a
     // plan nothing landed would let a later mark or dead letter certify a
     // record that does not exist (F-005).
-    if (!recorded.landed) return;
+    if (!recorded.landed) return false;
     owned = recorded.owned;
     landed.add("failure-row");
   }
@@ -349,7 +355,7 @@ async function landSettlementEffects(
     // A refused (or already-recorded-elsewhere) effect proves nothing HERE: the
     // settlement may not continue to the mark or the dead letter with
     // `claim-stamp` unmarked while the abandonment row exists.
-    if ((recorded?.meta.changes ?? 0) !== 1) return;
+    if ((recorded?.meta.changes ?? 0) !== 1) return false;
     landed.add("claim-stamp");
   }
   await settleAttemptIfDischarged(
@@ -364,6 +370,7 @@ async function landSettlementEffects(
   // selected. The replayer's launch shape is this lane's guard only — the
   // lost-reply lane reaches the same write over the `launched` launch it released.
   await deadLetterSettlement(env.DB, { attemptId: handoff.attemptId, landed: [...landed], owned, replayEligible }, nowMs);
+  return true;
 }
 
 /**
@@ -561,15 +568,19 @@ async function settleLostReplies(
     const landed = new Set<SettlementEffect>(handoff.settledEffects ?? []);
     landed.add("failure-row");
     try {
-      await landSettlementEffects(env, handoff, landed, detail, nowMs, { code: "review.paid.reply_lost" }, owned);
-      emitRouteEvent(
-        env,
-        "reconcile_lost_reply_settled",
-        handoff.attemptId,
-        handoff.deliveryKey,
-        { code: "review.paid.reply_lost" },
-        "review.paid.reply_lost",
-      );
+      const settled = await landSettlementEffects(env, handoff, landed, detail, nowMs, { code: "review.paid.reply_lost" }, owned);
+      // Only a helper that reached `settleAttemptIfDischarged` settled the
+      // attempt; a refused failure row or claim stamp returns early.
+      if (settled) {
+        emitRouteEvent(
+          env,
+          "reconcile_lost_reply_settled",
+          handoff.attemptId,
+          handoff.deliveryKey,
+          { code: "review.paid.reply_lost" },
+          "review.paid.reply_lost",
+        );
+      }
       log?.info?.(
         { ...payloadIdentityFields(handoff.payload), attempt_id: handoff.attemptId, error_code: "review.paid.reply_lost" },
         owned

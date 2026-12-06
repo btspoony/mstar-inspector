@@ -1747,7 +1747,9 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     expect(after.examined).toBe(0);
     expect(after.completed).toBe(0);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(checkFactsOf(db).filter((fact) => fact.outcome === "correction_dropped")).toHaveLength(1);
+    const droppedFacts = checkFactsOf(db).filter((fact) => fact.outcome === "correction_dropped");
+    expect(droppedFacts).toHaveLength(1);
+    expect(droppedFacts[0]!.observed).toBeNull();
   });
 
   test("§7.9a: an unreadable gate on a deferred pass keeps the owed correction", async () => {
@@ -1911,6 +1913,8 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
     expect(replacedFacts).toHaveLength(1);
     expect(replacedFacts[0]!.owed_desired).toBe("failure");
     expect(replacedFacts[0]!.desired).toBe("success");
+    // The re-decision is local: no remote conclusion was observed.
+    expect(replacedFacts[0]!.observed).toBeNull();
   });
 
   test("§7.9a: a possibly-dispatched revision is read back, never rewritten", async () => {
@@ -5860,18 +5864,41 @@ describe("the Check names the executing Bot from the row (migration 0126)", () =
 });
 
 /** Every durable Check fact this database holds, oldest first. */
-function checkFactsOf(db: TestD1): Array<{ attempt_id: string | null; outcome: unknown; check_id: unknown; owed_desired?: unknown; desired?: unknown }> {
+function checkFactsOf(db: TestD1): Array<{
+  attempt_id: string | null;
+  outcome: unknown;
+  check_id: unknown;
+  desired?: unknown;
+  observed?: unknown;
+  failure_status?: unknown;
+  conclusion_unproven?: unknown;
+  owed_desired?: unknown;
+  recomputed_desired?: unknown;
+}> {
   const rows = db.raw
     .query("SELECT attempt_id, data_json FROM review_attempt_events WHERE event = 'check_recovery_finished' ORDER BY id")
     .all() as Array<{ attempt_id: string | null; data_json: string }>;
   return rows.map((row) => {
-    const data = JSON.parse(row.data_json) as { outcome?: unknown; check_id?: unknown; owed_desired?: unknown; desired?: unknown };
+    const data = JSON.parse(row.data_json) as {
+      outcome?: unknown;
+      check_id?: unknown;
+      desired?: unknown;
+      observed?: unknown;
+      failure_status?: unknown;
+      conclusion_unproven?: unknown;
+      owed_desired?: unknown;
+      recomputed_desired?: unknown;
+    };
     return {
       attempt_id: row.attempt_id,
       outcome: data.outcome,
       check_id: data.check_id,
-      owed_desired: data.owed_desired,
       desired: data.desired,
+      observed: data.observed,
+      failure_status: data.failure_status,
+      conclusion_unproven: data.conclusion_unproven,
+      owed_desired: data.owed_desired,
+      recomputed_desired: data.recomputed_desired,
     };
   });
 }
@@ -5958,7 +5985,9 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     }
     await Promise.all(pending);
 
-    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_recovery"]);
+    const deferralFacts = checkFactsOf(db);
+    expect(deferralFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_recovery"]);
+    expect(deferralFacts[1]).toMatchObject({ desired: "failure", observed: null });
   });
 
   test("the attempt cap is one gave_up fact", async () => {
@@ -5981,7 +6010,9 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     }
     await Promise.all(pending);
 
-    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "gave_up"]);
+    const gaveUpFacts = checkFactsOf(db);
+    expect(gaveUpFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "gave_up"]);
+    expect(gaveUpFacts[1]).toMatchObject({ desired: "failure", observed: null });
   });
 
   test("a zero-dispatch read refusal is one deferred_budget fact", async () => {
@@ -6003,7 +6034,9 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     }
     await Promise.all(pending);
 
-    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_budget"]);
+    const budgetFacts = checkFactsOf(db);
+    expect(budgetFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_budget"]);
+    expect(budgetFacts[1]).toMatchObject({ desired: "failure", observed: null });
   });
 
   test("a claim that moved before the zero-dispatch release is one claim_moved fact", async () => {
@@ -6057,7 +6090,15 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     }
     await Promise.all(pending);
 
-    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_paused"]);
+    const pausedFacts = checkFactsOf(db);
+    expect(pausedFacts.map((fact) => fact.outcome)).toEqual(["unconfirmed", "deferred_paused"]);
+    // The row's frozen intent is `failure`; the selector's `in_progress` snapshot is not a fact.
+    expect(pausedFacts[1]).toMatchObject({
+      desired: "failure",
+      observed: null,
+      failure_status: "unknown-failure",
+      conclusion_unproven: null,
+    });
   });
 
   test("a pass that waits for its publication proof is one deferred_pending_publication fact", async () => {
@@ -6107,6 +6148,86 @@ describe("Check recovery facts are durable events (spec §Event catalog)", () =>
     await Promise.all(pending);
 
     expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["stop_unreadable"]);
+  });
+
+  test("two launches on the frozen pair leave the fact unjoined", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const checkId = attempt.identity.attemptId;
+    const pair = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(checkId) as { attempt_key: string; generation: number };
+    for (const rival of ["review-attempt-rival-a", "review-attempt-rival-b"]) {
+      db.raw
+        .prepare(
+          `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, attempt_key, attempt_generation)
+           VALUES (?, 'provisioned', ?, ?, ?)`,
+        )
+        .run(rival, CLAIM_AT, pair.attempt_key, pair.generation);
+    }
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(db, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    await Promise.all(pending);
+
+    const concluded = checkFactsOf(db).filter((fact) => fact.outcome === "concluded");
+    expect(concluded).toHaveLength(1);
+    expect(concluded[0]!.attempt_id).toBeNull();
+    expect(concluded[0]!.check_id).toBe(checkId);
+  });
+
+  test("a later Check fact's write starts only after the earlier one resolves", async () => {
+    const db = seededDb();
+    await claim(db);
+    const gate = Promise.withResolvers<void>();
+    const firstBatch = Promise.withResolvers<void>();
+    let eventBatches = 0;
+    let lookups = 0;
+    const blocked: TestD1 = {
+      prepare(sql: string) {
+        if (sql.includes("AS launches") && sql.includes("AS attempt_id")) lookups += 1;
+        return db.prepare(sql);
+      },
+      async batch(statements) {
+        eventBatches += 1;
+        if (eventBatches === 1) {
+          firstBatch.resolve();
+          await gate.promise;
+        }
+        return db.batch(statements);
+      },
+      raw: db.raw,
+    } as TestD1;
+    const fetchStub = stubFetch();
+    let pending: Promise<unknown>[] = [];
+    try {
+      pending = await runTracked(blocked, {
+        now: () => T0,
+        credentials: scriptedCredentials(db, agreeingScript(db, "failure")),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+
+    // The first (unconfirmed) write is blocked; the later conclusion has not started.
+    await firstBatch.promise;
+    expect(eventBatches).toBe(1);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM review_attempt_events").get()).toEqual({ n: 0 });
+
+    gate.resolve();
+    await Promise.all(pending);
+
+    expect(eventBatches).toBe(2);
+    expect(checkFactsOf(db).map((fact) => fact.outcome)).toEqual(["unconfirmed", "concluded"]);
+    // One frozen-pair lookup served both facts.
+    expect(lookups).toBe(1);
   });
 
   test("a row whose adapter threw is one row_failed fact and leaves no guessed conclusion", async () => {

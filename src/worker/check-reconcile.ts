@@ -35,7 +35,15 @@ import {
   suspendCheckForPause,
   suspendCheckRecovery,
 } from "../store/review-checks";
-import type { CheckIdentity, CheckOwnership, Lease, PublicationProof, PublishedReview } from "../store/review-checks";
+import type {
+  CheckDesired,
+  CheckFailureStatus,
+  CheckIdentity,
+  CheckOwnership,
+  Lease,
+  PublicationProof,
+  PublishedReview,
+} from "../store/review-checks";
 import {
   readReviewAttemptIdForCheck,
   readStopEvidenceForCheck,
@@ -162,57 +170,103 @@ type CheckRecoveryOutcome =
 
 /**
  * One pass's diagnostic context: the frozen-pair reader answers once per Check
- * row, and every write is submitted in fact order and registered with the
- * scheduled invocation.
+ * row, and every write is scheduled on one tail so fact order is write order.
  */
 type CheckEventContext = {
   db: D1Like;
   waitUntil?: (promise: Promise<unknown>) => void;
-  attemptIds: Map<string, string | null>;
+  attemptIds: Map<string, Promise<string | null>>;
 };
+
+/**
+ * What a cataloged Check fact states. `desired` is the intent the row held at
+ * the fact, `observed` is a REMOTE conclusion only — a locally recomputed
+ * conclusion is never `observed` — and `conclusion_unproven` is null unless
+ * the fact is a conclusion.
+ */
+type CheckFact = {
+  desired: CheckDesired | null;
+  observed: string | null;
+  failure_status: CheckFailureStatus | null;
+  conclusion_unproven: boolean | null;
+};
+
+const NO_CHECK_FACT: CheckFact = {
+  desired: null,
+  observed: null,
+  failure_status: null,
+  conclusion_unproven: null,
+};
+
+/** The fact a frozen intent states; `observed` is the remote conclusion or null. */
+function frozenCheckFact(
+  frozen: CheckConclusion,
+  observed: string | null,
+  conclusionUnproven: boolean,
+): CheckFact {
+  return {
+    desired: frozen.desired,
+    observed,
+    failure_status: frozen.failureStatus ?? null,
+    conclusion_unproven: conclusionUnproven,
+  };
+}
 
 let checkEventTail: Promise<unknown> = Promise.resolve();
 
-async function reviewAttemptIdOf(ctx: CheckEventContext, checkId: string): Promise<string | null> {
+function reviewAttemptIdOf(ctx: CheckEventContext, checkId: string): Promise<string | null> {
   const cached = ctx.attemptIds.get(checkId);
   if (cached !== undefined) return cached;
-  // A failed read is not evidence of a pair: it answers `null` once, and the
-  // fact keeps its `check_id`.
-  const attemptId = await readReviewAttemptIdForCheck(ctx.db, checkId).catch(() => null);
-  ctx.attemptIds.set(checkId, attemptId);
-  return attemptId;
+  // The pending lookup is shared: a second fact for the same Check joins it.
+  // A failed read is not evidence of a pair, so it answers `null`.
+  const lookup = readReviewAttemptIdForCheck(ctx.db, checkId).catch(() => null);
+  ctx.attemptIds.set(checkId, lookup);
+  return lookup;
 }
 
 /**
- * One cataloged Check fact. `appendAttemptEvents` never throws, so a fault can
- * never change the pass; the write is fire-and-forget by design and its
- * `attempt_id` is the review attempt, never the Check row id.
+ * One cataloged Check fact. The read and the write run INSIDE the tail, so a
+ * later fact never commits before an earlier one; `ts_ms` is fixed at
+ * submission. `appendAttemptEvents` never throws, so a fault can never change
+ * the pass, and the write is registered with the invocation, never awaited on
+ * the lane.
  */
 function emitCheckEvent(
   ctx: CheckEventContext,
   checkId: string,
   outcome: CheckRecoveryOutcome,
-  data: Record<string, unknown> = {},
+  fact: CheckFact = NO_CHECK_FACT,
+  extra: Record<string, unknown> = {},
 ): void {
   // The fact's time is fixed at submission, not when the writer reaches it.
   const submittedAt = Date.now();
-  const write = reviewAttemptIdOf(ctx, checkId)
-    .then((attemptId) =>
-      appendAttemptEvents(ctx.db, [
+  const write = checkEventTail.then(async () => {
+    try {
+      const attemptId = await reviewAttemptIdOf(ctx, checkId);
+      await appendAttemptEvents(ctx.db, [
         {
           source: "check",
           event: "check_recovery_finished",
           attempt_id: attemptId,
           workflow_instance: attemptId,
           ts_ms: submittedAt,
-          data: { check_id: checkId, outcome, ...data },
+          data: {
+            check_id: checkId,
+            outcome,
+            desired: fact.desired,
+            observed: fact.observed,
+            failure_status: fact.failure_status,
+            conclusion_unproven: fact.conclusion_unproven,
+            ...extra,
+          },
         },
-      ]),
-    )
-    .then(() => undefined, () => undefined);
-  checkEventTail = checkEventTail.then(() => write);
+      ]);
+    } catch {
+      // The diagnostic never changes the pass.
+    }
+  });
+  checkEventTail = write;
   ctx.waitUntil?.(checkEventTail);
-  void checkEventTail.catch(() => undefined);
 }
 
 
@@ -412,7 +466,7 @@ export async function reconcileReviewChecks(
           },
           "check reconcile row failed — row left to its next due time",
         );
-        emitCheckEvent(events, row.identity.attemptId, "row_failed", { detail });
+        emitCheckEvent(events, row.identity.attemptId, "row_failed", NO_CHECK_FACT, { detail });
       } finally {
         budget.rowActive = false;
       }
@@ -617,7 +671,12 @@ async function reopenTerminalCheck(
     { event: "ops_check_terminal_correction_reopened", attempt_id: attemptId, publication_id: publicationId },
     "terminal Check reopened for its own publication's confirmed outcome — one revision",
   );
-  emitCheckEvent(events, attemptId, "correction_reopened", { desired: owed.desired });
+  emitCheckEvent(events, attemptId, "correction_reopened", {
+    desired: owed.desired,
+    observed: null,
+    failure_status: owed.failureStatus ?? null,
+    conclusion_unproven: null,
+  });
   const reopened = await getCheckAttempt(db, attemptId);
   if (reopened === null) return;
   await reconcileCheckAttempt(
@@ -694,7 +753,7 @@ async function reconcileCheckAttempt(
         },
         "check recovery waiting for the publication proof — claim given back, no attempt spent",
       );
-      emitCheckEvent(events, attemptId, "deferred_pending_publication", { desired: row.desired });
+      emitCheckEvent(events, attemptId, "deferred_pending_publication", NO_CHECK_FACT);
       return;
     }
   }
@@ -733,6 +792,11 @@ async function reconcileCheckAttempt(
       "owed correction dropped — its target generation moved, row parked, nothing sent",
     );
     emitCheckEvent(events, attemptId, "correction_dropped", {
+      desired: current.desired,
+      observed: null,
+      failure_status: current.terminalFailureStatus,
+      conclusion_unproven: null,
+    }, {
       detail: `generation ${current.identity.generation} no longer matches the owed correction`,
     });
     return;
@@ -754,7 +818,14 @@ async function reconcileCheckAttempt(
       { event: "ops_check_terminal_correction_held", attempt_id: attemptId },
       "correction held — evidence unreadable this pass; the owed conclusion is retried",
     );
-    emitCheckEvent(events, attemptId, "correction_held", { detail: "correction evidence unreadable this pass" });
+    emitCheckEvent(events, attemptId, "correction_held", {
+      desired: owned.desired,
+      observed: null,
+      failure_status: owned.terminalFailureStatus,
+      conclusion_unproven: null,
+    }, {
+      detail: "correction evidence unreadable this pass",
+    });
     return;
   }
   const gate = gateRead.kind === "read" ? gateRead.value : null;
@@ -767,7 +838,12 @@ async function reconcileCheckAttempt(
   let stopSnapshot: StopEvidenceSnapshot | null = null;
   let conclusion: CheckConclusion;
   if (stopDerived) {
-    const evidence = await readStopEvidence(db, attemptId, log, events);
+    const evidence = await readStopEvidence(db, attemptId, log, {
+      desired: owned.desired,
+      observed: null,
+      failure_status: owned.terminalFailureStatus,
+      conclusion_unproven: null,
+    }, events);
     if (evidence.kind === "unreadable") {
       // Unvalidated evidence is not absence: leave the intent unfrozen and let
       // the recovery lane retry rather than freeze a generic conclusion.
@@ -798,7 +874,12 @@ async function reconcileCheckAttempt(
       );
       emitCheckEvent(events, attemptId, "correction_dropped", {
         desired: owedDesired,
-        observed: conclusion.desired,
+        observed: null,
+        failure_status: null,
+        conclusion_unproven: null,
+      }, {
+        recomputed_desired: conclusion.desired,
+        recomputed_failure_status: conclusion.failureStatus ?? null,
       });
       return;
     }
@@ -816,8 +897,12 @@ async function reconcileCheckAttempt(
       "owed correction re-decided in place — the evidence changed before anything was sent",
     );
     emitCheckEvent(events, attemptId, "correction_replaced", {
-      owed_desired: owedDesired,
       desired: conclusion.desired,
+      observed: null,
+      failure_status: conclusion.failureStatus ?? null,
+      conclusion_unproven: null,
+    }, {
+      owed_desired: owedDesired,
     });
   }
   if (proof === null && !beforeDeadline) {
@@ -830,7 +915,12 @@ async function reconcileCheckAttempt(
       },
       "check recovery concluding unconfirmed — the evidence the deadline could not read",
     );
-    emitCheckEvent(events, attemptId, "unconfirmed", { desired: owned.desired, detail: cause });
+    emitCheckEvent(events, attemptId, "unconfirmed", {
+      desired: owned.desired,
+      observed: null,
+      failure_status: owned.terminalFailureStatus,
+      conclusion_unproven: true,
+    }, { detail: cause });
   }
 
   const intentPublicationId = proof?.publicationId ?? null;
@@ -852,7 +942,12 @@ async function reconcileCheckAttempt(
       // The storage boundary refused: the evidence changed between the read and
       // the freeze. Re-evaluate under the SAME recovery lease; an unreadable
       // re-read leaves the intent unfrozen for a later pass.
-      const late = await readStopEvidence(db, attemptId, log, events);
+      const late = await readStopEvidence(db, attemptId, log, {
+        desired: owned.desired,
+        observed: null,
+        failure_status: owned.terminalFailureStatus,
+        conclusion_unproven: null,
+      }, events);
       if (late.kind === "read") {
         conclusion = terminalConclusion(owned, proof, gate, review, executor, late.stop);
         intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
@@ -904,7 +999,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           `a matching run exists but the attempt's durable create state is '${intent.createState}' — attachment refused`,
-          log, summary, events,
+          log, summary, frozenCheckFact(frozen, adopted.remote.conclusion, proof === null), events,
         );
         return;
       }
@@ -914,7 +1009,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           "a create may already have been sent and no run is observable — read-only adoption only",
-          log, summary, events,
+          log, summary, frozenCheckFact(frozen, null, proof === null), events,
         );
         return;
       }
@@ -932,7 +1027,12 @@ async function reconcileCheckAttempt(
             { event: "ops_check_reconcile_paused_deferral", detail: `attempt=${attemptId}` },
             "paused App holds a never-sent Check — deferred out of the due batch, no create",
           );
-          emitCheckEvent(events, attemptId, "deferred_paused", { desired: row.desired });
+          emitCheckEvent(events, attemptId, "deferred_paused", {
+            desired: intent.desired,
+            observed: null,
+            failure_status: intent.terminalFailureStatus,
+            conclusion_unproven: null,
+          });
         } else {
           summary.errors += 1;
         }
@@ -952,7 +1052,11 @@ async function reconcileCheckAttempt(
               "zero-dispatch refusal hit a claim that had already moved",
             );
             emitCheckEvent(events, attemptId, "claim_moved", {
-              desired: row.desired,
+              desired: intent.desired,
+              observed: null,
+              failure_status: intent.terminalFailureStatus,
+              conclusion_unproven: null,
+            }, {
               detail: "zero-dispatch refusal hit a claim that had already moved",
             });
             return;
@@ -961,10 +1065,15 @@ async function reconcileCheckAttempt(
             { event: "ops_check_reconcile_zero_dispatch_deferral", detail: `attempt=${attemptId}` },
             "no-request create refusal — row released, no attempt spent",
           );
-          emitCheckEvent(events, attemptId, "deferred_budget", { desired: row.desired });
+          emitCheckEvent(events, attemptId, "deferred_budget", {
+            desired: intent.desired,
+            observed: null,
+            failure_status: intent.terminalFailureStatus,
+            conclusion_unproven: null,
+          });
           return;
         }
-        await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, ready.reason, log, summary, events);
+        await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, ready.reason, log, summary, frozenCheckFact(frozen, null, proof === null), events);
         return;
       }
       const attached = await attachCheckRunId(db, attemptId, lease, ready.remote.id, now());
@@ -972,7 +1081,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           "the created run could not be attached to this attempt's durable state",
-          log, summary, events,
+          log, summary, frozenCheckFact(frozen, null, proof === null), events,
         );
         return;
       }
@@ -981,7 +1090,7 @@ async function reconcileCheckAttempt(
       await settleFailedAttempt(
         db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
         `adoption is ${adopted.kind} — absence unproven, no create`,
-        log, summary, events,
+        log, summary, frozenCheckFact(frozen, null, proof === null), events,
       );
       return;
     }
@@ -994,14 +1103,14 @@ async function reconcileCheckAttempt(
   }
   if (fetched.kind === "unavailable") {
     if (fetched.requests === 0) {
-      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "fetch", fetched.reason, frozen.desired, events);
+      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "fetch", fetched.reason, frozenCheckFact(frozen, null, proof === null), events);
       return;
     }
-    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, fetched.reason, log, summary, events);
+    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, fetched.reason, log, summary, frozenCheckFact(frozen, null, proof === null), events);
     return;
   }
   if (fetched.kind === "absent") {
-    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, "the recorded check run is absent remotely", log, summary, events);
+    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, "the recorded check run is absent remotely", log, summary, frozenCheckFact(frozen, null, proof === null), events);
     return;
   }
   if (fetched.remote.status === "completed") {
@@ -1010,7 +1119,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           `remote run concluded ${fetched.remote.conclusion ?? "null"}, persisted intent is ${frozen.desired}`,
-          log, summary, events,
+          log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, proof === null), events,
         );
         return;
       }
@@ -1021,6 +1130,8 @@ async function reconcileCheckAttempt(
       emitCheckEvent(events, attemptId, "correction_remote_replacement_planned", {
         desired: frozen.desired,
         observed: fetched.remote.conclusion,
+        failure_status: frozen.failureStatus ?? null,
+        conclusion_unproven: proof === null,
       });
     } else if (fetched.remote.summary === frozen.summary) {
       const recorded = await recordTerminal(db, attemptId, lease, fetched.remote, frozen, now, summary, proof === null, events);
@@ -1028,7 +1139,7 @@ async function reconcileCheckAttempt(
         await settleFailedAttempt(
           db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
           "the reread run is not the persisted terminal intent",
-          log, summary, events,
+          log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, proof === null), events,
         );
       }
       return;
@@ -1040,13 +1151,18 @@ async function reconcileCheckAttempt(
           { event: "ops_check_reconcile_dispatch_pending", detail: `attempt=${attemptId}` },
           "a terminal update was already dispatched — concluded-run readback only, no second send",
         );
-        emitCheckEvent(events, attemptId, "deferred_dispatch_pending", { desired: frozen.desired });
+        emitCheckEvent(events, attemptId, "deferred_dispatch_pending", {
+          desired: frozen.desired,
+          observed: fetched.remote.conclusion,
+          failure_status: frozen.failureStatus ?? null,
+          conclusion_unproven: proof === null,
+        });
         return;
       }
       await settleFailedAttempt(
         db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
         `remote run is already concluded ${fetched.remote.conclusion ?? "null"} with different text — an already-concluded Check is never rewritten`,
-        log, summary, events,
+        log, summary, frozenCheckFact(frozen, fetched.remote.conclusion, proof === null), events,
       );
       return;
     }
@@ -1059,13 +1175,18 @@ async function reconcileCheckAttempt(
         { event: "ops_check_reconcile_dispatch_pending", detail: `attempt=${attemptId}` },
         "a terminal update was already dispatched — readback only, no second send",
       );
-      emitCheckEvent(events, attemptId, "deferred_dispatch_pending", { desired: frozen.desired });
+      emitCheckEvent(events, attemptId, "deferred_dispatch_pending", {
+        desired: frozen.desired,
+        observed: fetched.remote.conclusion,
+        failure_status: frozen.failureStatus ?? null,
+        conclusion_unproven: proof === null,
+      });
       return;
     }
     await settleFailedAttempt(
       db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
       "a terminal update was dispatched and could not be confirmed by readback — never re-sent",
-      log, summary, events,
+      log, summary, frozenCheckFact(frozen, null, proof === null), events,
     );
     return;
   }
@@ -1074,7 +1195,7 @@ async function reconcileCheckAttempt(
     await settleFailedAttempt(
       db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
       `the persisted ${intent.desired} intent could not be replaced by ${conclusion.desired} — not sent`,
-      log, summary, events,
+      log, summary, frozenCheckFact(frozen, null, proof === null), events,
     );
     return;
   }
@@ -1094,10 +1215,10 @@ async function reconcileCheckAttempt(
   }
   if (completed.kind === "unavailable") {
     if (completed.requests === 0) {
-      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "complete", completed.reason, frozen.desired, events);
+      await releaseUndispatchedClaim(db, attemptId, lease, now, log, "complete", completed.reason, frozenCheckFact(frozen, null, proof === null), events);
       return;
     }
-    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, completed.reason, log, summary, events);
+    await settleFailedAttempt(db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease, completed.reason, log, summary, frozenCheckFact(frozen, null, proof === null), events);
     return;
   }
   const recorded = await recordTerminal(db, attemptId, lease, completed.remote, frozen, now, summary, proof === null, events);
@@ -1105,7 +1226,7 @@ async function reconcileCheckAttempt(
     await settleFailedAttempt(
       db, now, budget.settings.checkMaxAttempts, attemptsBefore, row, lease,
       "the validated response did not match the persisted terminal intent",
-      log, summary, events,
+      log, summary, frozenCheckFact(frozen, completed.remote.conclusion, proof === null), events,
     );
   }
 }
@@ -1133,7 +1254,7 @@ async function recordTerminal(
   emitCheckEvent(events, attemptId, "concluded", {
     desired: frozen.desired,
     observed: remote.conclusion,
-    ...(frozen.failureStatus === undefined ? {} : { failure_status: frozen.failureStatus }),
+    failure_status: frozen.failureStatus ?? null,
     conclusion_unproven: conclusionUnproven,
   });
   return "recorded";
@@ -1147,18 +1268,18 @@ async function releaseUndispatchedClaim(
   log: CheckReconcileLog,
   op: string,
   reason: string,
-  desired: CheckConclusion["desired"],
+  fact: CheckFact,
   events: CheckEventContext,
 ): Promise<void> {
   const detail = `attempt=${attemptId} op=${op} reason=${reason}`;
   const released = await releaseExpiredCheckClaim(db, attemptId, lease, now());
   if (!released) {
     log.warn({ event: "ops_check_reconcile_zero_dispatch_release_missed", detail }, "zero-dispatch refusal hit a claim that had already moved");
-    emitCheckEvent(events, attemptId, "claim_moved", { desired, detail });
+    emitCheckEvent(events, attemptId, "claim_moved", fact, { detail });
     return;
   }
   log.info({ event: "ops_check_reconcile_zero_dispatch_deferral", detail }, "no-request refusal — row released, no attempt spent");
-  emitCheckEvent(events, attemptId, "deferred_budget", { desired });
+  emitCheckEvent(events, attemptId, "deferred_budget", fact);
 }
 
 async function settleFailedAttempt(
@@ -1171,6 +1292,7 @@ async function settleFailedAttempt(
   reason: string,
   log: CheckReconcileLog,
   summary: CheckReconcileSummary,
+  fact: CheckFact,
   events: CheckEventContext,
 ): Promise<void> {
   const attemptId = row.identity.attemptId;
@@ -1182,7 +1304,7 @@ async function settleFailedAttempt(
       await clearCheckOwed(db, attemptId).catch(() => {});
       summary.gaveUp += 1;
       log.warn({ event: "ops_check_reconcile_gave_up", detail: line }, "check recovery gave up at the attempt cap");
-      emitCheckEvent(events, attemptId, "gave_up", { desired: row.desired, detail: reason });
+      emitCheckEvent(events, attemptId, "gave_up", fact, { detail: reason });
     } else {
       summary.errors += 1;
     }
@@ -1200,7 +1322,7 @@ async function settleFailedAttempt(
   });
   if (deferred) {
     summary.unconfirmed += 1;
-    emitCheckEvent(events, attemptId, "deferred_recovery", { desired: row.desired, detail: reason });
+    emitCheckEvent(events, attemptId, "deferred_recovery", fact, { detail: reason });
   }
   summary.errors += 1;
 }
@@ -1392,6 +1514,7 @@ async function readStopEvidence(
   db: D1Like,
   attemptId: string,
   log: CheckReconcileLog,
+  fact: CheckFact,
   events: CheckEventContext,
 ): Promise<
   | { kind: "read"; stop: KnownStop | null; snapshot: StopEvidenceSnapshot | null }
@@ -1406,7 +1529,7 @@ async function readStopEvidence(
       { event: "ops_check_stop_fact_unreadable", detail: `attempt=${attemptId} ${detail}` },
       "the recorded stop could not be read — the row keeps its open intent for a later pass",
     );
-    emitCheckEvent(events, attemptId, "stop_unreadable", { detail });
+    emitCheckEvent(events, attemptId, "stop_unreadable", fact, { detail });
     return { kind: "unreadable" };
   }
 }

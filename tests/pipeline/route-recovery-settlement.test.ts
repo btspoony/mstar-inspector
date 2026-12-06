@@ -18,6 +18,7 @@ import {
   listUnpublishedLaunchSettlements,
   markAttemptSettled,
   readAttemptHandoff,
+  readReviewAttemptIdForPublication,
   recordAttemptObservation,
   recordReviewedHead,
   reserveAttemptHandoff,
@@ -4583,6 +4584,79 @@ describe("a launched attempt whose paid reply was lost", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.comment_id).toBe(9511);
   });
+
+
+  test("a refused failure row leaves no lost-reply-settled fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-refused";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    let armed = false;
+    let fired = false;
+    const racingDb: D1Like = {
+      prepare(sql: string) {
+        const statement = db.prepare(sql);
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?3")) armed = true;
+        return statement;
+      },
+      async batch(statements: D1StatementLike[]) {
+        if (armed && !fired) {
+          fired = true;
+          armed = false;
+          // A concurrent lane terminalizes the launch, so the guarded record refuses.
+          db.raw
+            .prepare(
+              `UPDATE review_launches SET state = 'failed', failed_at_ms = 900, result_outcome = 'failed'
+                WHERE attempt_id = ?`,
+            )
+            .run(attemptId);
+        }
+        return db.batch(statements);
+      },
+      raw: db.raw,
+    } as D1Like;
+    const env = await h.makeEnv({ DB: racingDb as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(fired).toBe(true);
+    expect(failureRows(db)).toHaveLength(0);
+    expect(
+      (db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId) as {
+        settled_ms: number | null;
+      }).settled_ms,
+    ).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+  test("a claim stamp another owner recorded leaves no lost-reply-settled fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-foreign-stamp";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    // Another owner holds this delivery's abandonment; this pass's stamp cannot land.
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, 'another-owner', 0)`,
+      )
+      .run(deliveryKeyOf(payload));
+    const env = await h.makeEnv({ DB: db as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(failureRows(db)).toHaveLength(1);
+    const handoff = db.raw
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { settled_ms: number | null };
+    expect(handoff.settled_ms).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
 });
 
 // note: ---------------------------------------------------------------------------
@@ -4926,5 +5000,47 @@ describe("route reconciliation facts are durable events", () => {
     expect(restored[0]!.attempt_id).toBeNull();
     expect(restored[0]!.delivery_key).toBe(deliveryKeyOf(payload));
     expect(restored[0]!.data).toEqual({ queued_ms: at });
+  });
+});
+
+describe("the publication attempt reader", () => {
+  function seedPayload(db: TestD1, id: string, payload: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, attempts, recovery_state, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, 0, 'pending', 0, 0)`,
+      )
+      .run(
+        id,
+        TEST_APP_ID,
+        TEST_INSTALLATION_ID,
+        TEST_OWNER,
+        TEST_REPO,
+        TEST_PR_NUMBER,
+        id.padEnd(40, "0").slice(0, 40),
+        payload,
+      );
+  }
+
+  test("a real admitted id is the scalar, never the quoted JSON text", async () => {
+    const db = await createSeededTestD1();
+    seedPayload(db, "pub-scalar", JSON.stringify({ admittedAttemptId: "attempt-real" }));
+    expect(await readReviewAttemptIdForPublication(db as never, "pub-scalar")).toBe("attempt-real");
+  });
+
+  test("absent, null, empty and non-string values are not an attempt id", async () => {
+    const db = await createSeededTestD1();
+    seedPayload(db, "pub-absent", JSON.stringify({}));
+    seedPayload(db, "pub-null", JSON.stringify({ admittedAttemptId: null }));
+    seedPayload(db, "pub-empty", JSON.stringify({ admittedAttemptId: "" }));
+    seedPayload(db, "pub-number", JSON.stringify({ admittedAttemptId: 42 }));
+    seedPayload(db, "pub-object", JSON.stringify({ admittedAttemptId: { id: "attempt-object" } }));
+    seedPayload(db, "pub-array", JSON.stringify({ admittedAttemptId: ["attempt-array"] }));
+    for (const id of ["pub-absent", "pub-null", "pub-empty", "pub-number", "pub-object", "pub-array"]) {
+      expect(await readReviewAttemptIdForPublication(db as never, id)).toBeNull();
+    }
+    expect(await readReviewAttemptIdForPublication(db as never, "pub-missing")).toBeNull();
   });
 });

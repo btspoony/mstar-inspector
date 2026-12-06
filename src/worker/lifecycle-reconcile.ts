@@ -227,8 +227,9 @@ let lifecycleEventTail: Promise<unknown> = Promise.resolve();
 
 /**
  * One cataloged publication or thread-line fact. The attempt is the staged
- * payload's own `admittedAttemptId` — never re-queried — and the write is
- * fire-and-forget, so a fault can never change what the pass settles.
+ * payload's own `admittedAttemptId` — never re-queried — and the write runs
+ * inside the tail, so fact order is write order. Fire-and-forget: a fault can
+ * never change what the pass settles.
  */
 function emitPublicationEvent(
   db: D1Like,
@@ -240,19 +241,24 @@ function emitPublicationEvent(
 ): void {
   const attemptId = payload.admittedAttemptId ?? null;
   const submittedAt = Date.now();
-  const write = appendAttemptEvents(db, [
-    {
-      source: "reconcile",
-      event: "reconcile_publication_finished",
-      attempt_id: attemptId,
-      workflow_instance: attemptId,
-      ts_ms: submittedAt,
-      data: { lane, outcome, ...(detail === undefined ? {} : { detail }) },
-    },
-  ]).then(() => undefined, () => undefined);
-  lifecycleEventTail = lifecycleEventTail.then(() => write);
+  const write = lifecycleEventTail.then(async () => {
+    try {
+      await appendAttemptEvents(db, [
+        {
+          source: "reconcile",
+          event: "reconcile_publication_finished",
+          attempt_id: attemptId,
+          workflow_instance: attemptId,
+          ts_ms: submittedAt,
+          data: { lane, outcome, ...(detail === undefined ? {} : { detail }) },
+        },
+      ]);
+    } catch {
+      // The diagnostic never changes the pass.
+    }
+  });
+  lifecycleEventTail = write;
   waitUntil?.(lifecycleEventTail);
-  void lifecycleEventTail.catch(() => undefined);
 }
 
 
