@@ -37,7 +37,7 @@ Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <
 | `packages/runner/src/token-usage.ts` | 0 | 0 | — |
 | **Total** | **372** | **372** | — |
 
-Files with a count of 0 carry no emit point and get no rows: `src/pipeline/comment.ts`, `src/pipeline/route-reconcile.ts` (its five calls use the optional-call form described below), `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
+Files whose count-command output is 0 and that have no rows in either section carry no emit point: `src/pipeline/comment.ts`, `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. `src/pipeline/route-reconcile.ts` also reports 0 by the count command, but its five optional-call rows are listed below and counted in the table. `src/pipeline/review-threads.ts` does not exist. `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
 
 One row was removed after the source changed: the second held-check relabel warning in `src/pipeline/consumer.ts` (`:316` when written), the catch branch's own log call. That call no longer exists — one helper now logs every relabel failure and writes `check_update_finished` (`queued_relabel`, `failed`) beside it — so the fact keeps its row through that helper's call, written as `:274`.
 
