@@ -98,7 +98,7 @@ type DiagnosticHandoff = {
 type RecordedThrown = {
   failure: PhaseFailure | null;
   transient: TransientFacts | undefined;
-  error: { name: string; message: string };
+  error: { name: string; message: string; cause?: string };
 };
 
 /** One phase step's recorded result: a normal outcome or a thrown failure. */
@@ -260,6 +260,16 @@ async function persistBatchesBounded(
 }
 
 /**
+ * A near-limit outcome returns UNCHANGED, so its batches are persisted outside
+ * the paid path. They ride the invocation's background lifetime; the paid
+ * return never waits for the store.
+ */
+export function persistFallbackDiagnostics(deps: ProcessDeps, batches: AttemptEventInput[][]): void {
+  if (batches.length === 0) return;
+  deps.background?.waitUntil(persistBatchesBounded(deps, batches, PREPARE_DIAGNOSTIC_BUDGET_MS));
+}
+
+/**
  * The fallback warning is count-only and MUST fire before the best-effort write:
  * if that write is lost (review is fire-and-forget), this live-tail line is the
  * only record that diagnostics existed. Exported for the fallback regression.
@@ -339,19 +349,24 @@ function recordThrownFailure(
           ...(transient.lastStage === undefined ? {} : { lastStage: boundRecordedText(transient.lastStage) }),
           ...(transient.errorClass === undefined ? {} : { errorClass: boundRecordedText(transient.errorClass) }),
         };
+  const cause = errorCauseText(effective);
   return {
     failure: boundedFailure,
     transient: boundedTransient,
     error: {
       name: boundRecordedText(effective instanceof Error ? effective.name : "Error"),
       message: boundRecordedText(effective instanceof Error ? effective.message : String(effective)),
+      ...(cause === undefined ? {} : { cause: boundRecordedText(cause) }),
     },
   };
 }
 
+/** Rebuild the live error, including the recorded cause, so ordinary settlement
+ * and the settlement callback's rethrow see the fault the phase actually hit. */
 function rebuiltError(record: RecordedThrown["error"]): Error {
   const rebuilt = new Error(record.message);
   rebuilt.name = record.name;
+  if (record.cause !== undefined) rebuilt.cause = record.cause;
   return rebuilt;
 }
 
@@ -652,9 +667,15 @@ export async function runReviewAttemptWorkflow(
   const cleanup: CleanupInput = {};
   let prepared: PreparedAttempt | null = null;
   let inPhase: AttemptPhase = "prepare";
-  /** The recorded prepare handoff; a later throw still persists it. */
-  let prepareHandoff: DiagnosticHandoff | null = null;
-  let diagnosticsPersisted = false;
+  /**
+   * Diagnostics retained across phases. A checkpoint here would spend the
+   * attempt's remaining deadline before collect/publish/settlement, so the
+   * accumulated handoff is flushed once in the final `finally`.
+   */
+  let pendingHandoff: DiagnosticHandoff = emptyHandoff();
+  const retainDiagnostics = (handoff: DiagnosticHandoff): void => {
+    pendingHandoff = mergeHandoffs(pendingHandoff, handoff);
+  };
   try {
     if ((await ensureHostChannel(deps, ref)) === "paused") {
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
@@ -717,29 +738,13 @@ export async function runReviewAttemptWorkflow(
       },
     );
     const step1IsResult = isPhaseStepResult<PrepareStep>(step1);
-    prepareHandoff = step1IsResult ? step1.diagnostics : null;
-    if (prepareHandoff !== null) warnDroppedDiagnostics(deps, ref, prepareHandoff);
+    if (step1IsResult) retainDiagnostics(step1.diagnostics);
     if (step1IsResult && step1.status === "thrown") {
-      await persistAttemptDiagnostics(deps, step, ref.attemptId, prepareHandoff ?? emptyHandoff());
-      diagnosticsPersisted = true;
       throw new RecordedFailureError(step1.recorded);
     }
     const prepareOutcome: PrepareStep = step1IsResult ? step1.outcome : step1;
-    if (prepareOutcome.kind === "settled") {
-      // Every command batch the prepare phase issued is still persisted.
-      if (prepareHandoff !== null) {
-        await persistAttemptDiagnostics(deps, step, ref.attemptId, prepareHandoff);
-        diagnosticsPersisted = true;
-      }
-      return;
-    }
-    if (prepareOutcome.kind === "failed") {
-      if (prepareHandoff !== null) {
-        await persistAttemptDiagnostics(deps, step, ref.attemptId, prepareHandoff);
-        diagnosticsPersisted = true;
-      }
-      throw new PhaseFailed(prepareOutcome.failure);
-    }
+    if (prepareOutcome.kind === "settled") return;
+    if (prepareOutcome.kind === "failed") throw new PhaseFailed(prepareOutcome.failure);
     prepared = prepareOutcome.prepared;
     const handoff = prepared;
     cleanup.headSha = handoff.headSha;
@@ -768,7 +773,7 @@ export async function runReviewAttemptWorkflow(
           if (bounded.fallback) {
             // The paid return path never waits: fire-and-forget, live-tail warned.
             warnFallbackDiagnostics(deps, ref, bounded.handoff);
-            void persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+            persistFallbackDiagnostics(deps, bounded.outOfBand);
           }
           return bounded.result;
         } catch (err) {
@@ -782,23 +787,14 @@ export async function runReviewAttemptWorkflow(
           );
           if (bounded.fallback) {
             warnFallbackDiagnostics(deps, ref, bounded.handoff);
-            void persistBatchesBounded(deps, bounded.outOfBand, PREPARE_DIAGNOSTIC_BUDGET_MS);
+            persistFallbackDiagnostics(deps, bounded.outOfBand);
           }
           return bounded.result;
         }
       },
     );
     const reviewedIsResult = isPhaseStepResult<ReviewOutcome>(reviewed);
-    const reviewedHandoff = reviewedIsResult
-      ? mergeHandoffs(prepareHandoff ?? emptyHandoff(), reviewed.diagnostics)
-      : prepareHandoff;
-    if (reviewedHandoff !== null) {
-      warnDroppedDiagnostics(deps, ref, reviewedHandoff);
-      if (reviewedHandoff.diagnostics.length > 0 || reviewedHandoff.dropped_batches > 0) {
-        await persistAttemptDiagnostics(deps, step, ref.attemptId, reviewedHandoff);
-        diagnosticsPersisted = true;
-      }
-    }
+    if (reviewedIsResult) retainDiagnostics(reviewed.diagnostics);
     if (reviewedIsResult && reviewed.status === "thrown") {
       throw new RecordedFailureError(reviewed.recorded);
     }
@@ -823,7 +819,12 @@ export async function runReviewAttemptWorkflow(
     // A recorded thrown failure is re-raised OUTSIDE its step as plain data:
     // its classification and transient facts survive replay unchanged.
     const recorded = err instanceof RecordedFailureError ? err.record : null;
-    const thrownError = recorded === null ? err : rebuiltError(recorded.error);
+    const thrownError =
+      recorded !== null
+        ? rebuiltError(recorded.error)
+        : err instanceof PhaseTransientError
+          ? err.cause
+          : err;
     const transient = recorded?.transient ?? transientFactsOf(err);
     const failure =
       recorded !== null
@@ -848,19 +849,24 @@ export async function runReviewAttemptWorkflow(
     if (failure?.class === "unknown" && failure.containerStateUnknown) cleanup.unproven = true;
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
     // A callback that threw before returning its recorded handoff (an
-    // unexpected fault) still leaves its batch in this isolate's buffer; the
-    // recorded prepare handoff is added back, and nothing is persisted twice.
-    if (!diagnosticsPersisted) {
-      const fallback = drainSandboxDiagnostics(ref.attemptId);
-      const handoff: DiagnosticHandoff = boundDiagnostics(
-        { kind: "failure" },
-        [...(prepareHandoff?.diagnostics ?? []), ...fallback],
+    // unexpected fault) still leaves its batch in this isolate's buffer. Merge
+    // it with the retained handoff through the counter-preserving path: the
+    // prepare cuts survive, and only the NEW drops are added.
+    const fallback = drainSandboxDiagnostics(ref.attemptId);
+    if (fallback.length > 0) {
+      const bounded = boundDiagnostics({ kind: "failure" }, [
+        ...pendingHandoff.diagnostics,
+        ...fallback,
+      ]);
+      pendingHandoff = mergeHandoffs(
+        {
+          diagnostics: [],
+          dropped_batches: pendingHandoff.dropped_batches,
+          dropped_events: pendingHandoff.dropped_events,
+          dropped_bytes: pendingHandoff.dropped_bytes,
+        },
+        bounded,
       );
-      warnDroppedDiagnostics(deps, ref, handoff);
-      await persistAttemptDiagnostics(deps, step, ref.attemptId, handoff);
-      diagnosticsPersisted = true;
-    } else {
-      drainSandboxDiagnostics(ref.attemptId);
     }
     await tracedStep<{ settled: true }>(
       deps,
@@ -943,9 +949,16 @@ export async function runReviewAttemptWorkflow(
         },
       );
     } finally {
-      // Every fact of the attempt has been submitted; the shared clock stops
-      // only after the trace tail actually drains.
-      releaseTraceClockWhenDrained(deps, ref.attemptId);
+      try {
+        // The one diagnostic checkpoint: all domain work (including cleanup)
+        // has had its opportunity, and the write cannot change the outcome.
+        warnDroppedDiagnostics(deps, ref, pendingHandoff);
+        await persistAttemptDiagnostics(deps, step, ref.attemptId, pendingHandoff);
+      } finally {
+        // Every fact of the attempt has been submitted; the shared clock stops
+        // only after the trace tail actually drains.
+        releaseTraceClockWhenDrained(deps, ref.attemptId);
+      }
     }
   }
 }

@@ -3785,7 +3785,8 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
     const ran: string[] = [];
     const { deps: first } = await makeDeps({ db });
     await runReviewAttemptWorkflow(first, ref, replayStep(store, (name) => ran.push(name)), async () => {});
-    expect(ran).toEqual(["settle-failure", "cleanup"]);
+    // The diagnostic flush is the one step after cleanup; no phase is re-run.
+    expect(ran).toEqual(["settle-failure", "cleanup", "attempt-log"]);
     const budgetRows = failureRows(db).filter((row) => String(row.error).includes("budget-exhausted:"));
     expect(budgetRows).toHaveLength(1);
 
