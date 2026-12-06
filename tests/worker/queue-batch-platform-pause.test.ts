@@ -23,6 +23,7 @@ import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { reviewRunState, setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { handleReviewJob } from "../../src/worker/handlers";
 import { withFrozenClock } from "../helpers/clock";
+import { logLine } from "../helpers/log-capture";
 // Static import cannot work here: `src/worker/index` loads the workerd shim at
 // module scope, so the shim above must be registered first (same seam as
 // tests/worker/queue-route-gate.test.ts).
@@ -32,10 +33,10 @@ const lines: string[] = [];
 const realLog = console.log;
 const realWarn = console.warn;
 console.log = (...args: unknown[]) => {
-  lines.push(args.map(String).join(" "));
+  lines.push(args.map(logLine).join(" "));
 };
 console.warn = (...args: unknown[]) => {
-  lines.push(args.map(String).join(" "));
+  lines.push(args.map(logLine).join(" "));
 };
 
 afterAll(() => {

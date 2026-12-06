@@ -297,13 +297,37 @@ The in-isolate drain is only the fallback for a platform step fault — a callba
 
 ### Retention
 
-The fifteen-minute cron lane calls `pruneAttemptEvents` once per pass, deleting at most `PRUNE_BATCH_ROWS` (5 000) rows whose `ts_ms` is older than `ATTEMPT_LOG_RETENTION_DAYS` (30 days), oldest first. D1 has no row TTL, so this pass is the only bound on table growth, and it is a throughput ceiling, not an unconditional retention guarantee: 5 000 rows per 15 minutes, about 480 000 rows per uninterrupted day, is the most one pass can retire. Maintenance skips, faults and a backlog reduce that; a sustained arrival rate above it keeps expired rows accumulating even while every pass succeeds, and the oldest retained row keeps aging. Rows older than 30 days can therefore outlive 30 days, and `ATTEMPT_LOG_RETENTION_DAYS` bounds eligibility, not observed retention. Operators must monitor table size and the age of the oldest row and choose catch-up capacity if the supported rate exceeds the pass ceiling (I-000875, QC3-06). The call is guarded: a fault is caught and written as one live-tail warning, `ops_attempt_log_prune_failed`, redacted, and the next pass retries; a failed prune never fails the cron or the other lanes on it.
+The fifteen-minute cron lane calls `pruneAttemptEvents` once per pass, deleting at most `PRUNE_BATCH_ROWS` (5 000) rows whose `ts_ms` is older than `ATTEMPT_LOG_RETENTION_DAYS` (30 days), oldest first. D1 has no row TTL, so this pass is the only bound on table growth, and it is a throughput ceiling, not an unconditional retention guarantee: 5 000 rows per 15 minutes, about 480 000 rows per uninterrupted day, is the most one pass can retire. Maintenance skips, faults and a backlog reduce that; a sustained arrival rate above it keeps expired rows accumulating even while every pass succeeds, and the oldest retained row keeps aging. Rows older than 30 days can therefore outlive 30 days, and `ATTEMPT_LOG_RETENTION_DAYS` bounds eligibility, not observed retention.
+
+Workers Logs and Containers logs are separate supplemental native surfaces, each retained for at most seven days. Workflow instance state and logs are configured for 30-day success and error retention in both deployed environments. These native windows do not replace the D1 ledger or its 30-day prune-eligibility boundary.
 
 ### Read path
 
 `readAttemptEvents(db, attemptId)` reads the attempt's handoff row for its `delivery_key`, then runs one `SELECT id, attempt_id, ts_ms, source, event, delivery_key, workflow_instance, phase, stage, outcome, error_code, duration_ms, data_json, content FROM review_attempt_events WHERE attempt_id = ? OR (attempt_id IS NULL AND delivery_key = ?) ORDER BY ts_ms, id`. It is bounded by `ATTEMPT_MAX_EVENTS`, fills each event's `delivery_key`, and never returns another attempt's rows. That order rests on the stamping rule in § Correlation: a queue-derived consumer fact is stamped strictly after the queue message that caused it, and every fact of an attempt is stamped by that attempt's shared clock.
 
 `readDeliveryEvents(db, deliveryKey)` reads every event one delivery key holds, whether or not an attempt id is bound yet: `SELECT … FROM review_attempt_events WHERE delivery_key = ? ORDER BY ts_ms, id`, bounded by `ATTEMPT_MAX_EVENTS`. It is the read for a guard-held delivery's facts that never get an attempt — its `consumer_admission_decided` row, for example — and the reconstruction proof uses it for those instead of raw SQL.
+
+These functions are library contracts, not a product-facing log API. Operator access uses the Cloudflare-native surfaces below and the D1 Console; no product log endpoint, log CLI, custom query service, Tail Worker or default Logpush pipeline is introduced.
+
+## Cloudflare-native projection
+
+`writeWorkerLog` emits the log object itself rather than a pre-serialized JSON string, so Workers Logs can index its fields. For every validated envelope, `appendAttemptEvents` dispatches the D1 batch first and then emits one best-effort compact Workers Logs object through `mirrorAttemptEvent`. The mirror contains only `log_type` (`review_attempt_event`), `attempt_id`, `delivery_key`, `workflow_instance`, `ts`, `source`, `event`, `phase`, `stage`, `outcome`, `error_code` and `duration_ms`. It never contains `data`, `content`, raw payloads, prompts, tool arguments, model output, environment values or secrets. Identifier values pass shape-then-exact-secret redaction for the projection only; D1 keeps the canonical identity.
+
+The D1 batch is dispatched before mirroring, so a throwing mirror cannot prevent the write attempt; the original function-entry `EVENT_WRITE_WAIT_MS` deadline remains the single bound. The mirror is supplemental: a missing mirror row is not a missing durable event, and a mirror row is not a substitute for the bounded D1 payload.
+
+Runner diagnostics remain on stderr. `packages/runner/src/logging.ts` stamps structured stderr events with `attempt_id` from the process-local `MSTAR_ATTEMPT_ID`; the Durable Object's existing streaming path redacts and forwards those lines to Workers Logs. The paid stdout result envelope is unchanged. Container observability explicitly enables the container application's own output, but it is not the transport relied on for piped `exec()` streams and does not guarantee that runner stderr is indexed as Container logs.
+
+`attempt_id` is the cross-surface correlation key, and the Workflow instance id equals the attempt UUID. Facts emitted before attempt creation retain `delivery_key` until the existing handoff backfill binds them. The operator evidence order is Workflow instance history, Workers Logs projection, D1 Console ledger, then Queues or Containers as needed.
+
+| Surface | Operator role | Retention boundary |
+|---|---|---|
+| Workers Logs / Query Builder | Seven-day structured query and live-tail projection, including the compact event mirror and forwarded runner stderr | At most 7 days |
+| Workflows instance history | Step, retry, error and output history for the attempt instance | 30-day success and error retention configured |
+| D1 Console | Canonical `review_attempt_events` ledger, including full redacted `data` and `content` | Rows become prune-eligible after 30 days; prune throughput is not a guarantee |
+| Queues Dashboard | Backlog, lag, retries and current dead-letter outcomes | Product metrics and current queue state; no native message history or replay |
+| Containers logs | Container application's own output in the `containers` dataset | At most 7 days |
+
+The native projection is an access decision, not a second canonical store. A future export such as Logpush or OpenTelemetry is a separate, explicitly authorized requirement when retention beyond these native windows is needed; Logpush does not query or backfill the native logs, and a Tail Worker is not the default path.
 
 ## Invariants
 
@@ -321,7 +345,10 @@ The fifteen-minute cron lane calls `pruneAttemptEvents` once per pass, deleting 
 ## Where it lives
 
 - `src/contracts/log-event.ts` — the envelope type, the enums, the bound constants, the validator and the envelope constructor.
-- `src/store/attempt-log-store.ts` — `appendAttemptEvents`, `appendSettlementFinished`, `readAttemptEvents`, `readDeliveryEvents`, `pruneAttemptEvents`.
+- `src/store/attempt-log-store.ts` — `appendAttemptEvents`, `appendSettlementFinished`, `readAttemptEvents`, `readDeliveryEvents`, `pruneAttemptEvents`, and the compact Workers Logs mirror.
+- `src/observability/workers-log.ts` — `writeWorkerLog`, the structured-object Worker log sink.
+- `packages/runner/src/logging.ts` — `attemptIdFromEnv`, `runnerEventLine` and `logRunnerEvent`, which stamp structured stderr diagnostics from `MSTAR_ATTEMPT_ID`.
+- `wrangler.jsonc` — explicit Workers Logs, Issues, Workflow retention and Container observability settings for staging and production.
 - `migrations/0140_review_attempt_events.sql` — the table and its indexes.
 - `migrations/0141_review_attempt_events_delivery_index.sql` — replaces the partial delivery index with the full `(delivery_key, ts_ms, id)` index.
 - `src/pipeline/sandbox-observer.ts` — `SandboxObserve`, `observeSandbox` (the transparent proxy), the buffered-output redaction and the per-attempt diagnostic buffer (`enqueueSandboxDiagnostics` appends one command's batch with the shared clock's stamp; `drainSandboxDiagnostics` returns the per-command batches, not a flat list), and the per-attempt shared event clock (`nextAttemptEventMs`, `acquireAttemptEventClock`, `releaseAttemptEventClock`, `readAttemptEventClock`).
@@ -341,7 +368,7 @@ The fifteen-minute cron lane calls `pruneAttemptEvents` once per pass, deleting 
 
 ## Change obligations
 
-A change to the envelope keys, an enum, an event in the catalog, a bound, the redaction rules or the retention period updates this page and the tests above in the same change and bumps `v` when an existing key changes meaning. A new log emit point on the review pipeline is added to the inventory in the same change, mapped to a durable event or to a live-tail-only exclusion. A new container command needs no emit point of its own: it is captured by the observer as long as it goes through the sandbox handle. A new cut kind reserves its own marker slot and lowers the ordinary-event cap by one in the same change. `consumer_handoff_created` has exactly one writer and that writer passes `backfillDeliveryKey: true`; a write of it without the option is a contract violation, not a degraded mode. The store's two live-tail warnings (`attempt_log_persist_failed`, `attempt_log_backfill_dropped`) are supplemental: each has a durable event (`side_store_fault` with `store` `attempt_log` for the first, `log_budget_exhausted` for the second), and the warning is written beside it. A change that drops either durable event, or adds a cut kind, updates this page in the same change.
+A change to the envelope keys, an enum, an event in the catalog, a bound, the redaction rules or the retention period updates this page and the tests above in the same change and bumps `v` when an existing key changes meaning. A change to the compact mirror allowlist, the structured Worker log sink, runner stderr correlation, native retention or the Container/Workers Logs boundary also updates this page and the operator runbook in the same change. A new log emit point on the review pipeline is added to the inventory in the same change, mapped to a durable event or to a live-tail-only exclusion. A new container command needs no emit point of its own: it is captured by the observer as long as it goes through the sandbox handle. A new cut kind reserves its own marker slot and lowers the ordinary-event cap by one in the same change. `consumer_handoff_created` has exactly one writer and that writer passes `backfillDeliveryKey: true`; a write of it without the option is a contract violation, not a degraded mode. The store's two live-tail warnings (`attempt_log_persist_failed`, `attempt_log_backfill_dropped`) are supplemental: each has a durable event (`side_store_fault` with `store` `attempt_log` for the first, `log_budget_exhausted` for the second), and the warning is written beside it. A change that drops either durable event, or adds a cut kind, updates this page in the same change.
 
 ## Known limits
 

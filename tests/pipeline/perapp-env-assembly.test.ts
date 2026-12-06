@@ -586,12 +586,14 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
       OMP_REVIEW_MODEL: "opencode-zen/gpt-app",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
+      MSTAR_ATTEMPT_ID: expect.any(String),
     });
     expect(xPools).toEqual({ "opencode-zen": [APP_KEY, sk("x-openai-SECRET")] });
     expect(yEnv).toEqual({
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
       OMP_REVIEW_MODEL: "opencode-zen/claude-app",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
+      MSTAR_ATTEMPT_ID: expect.any(String),
     });
     expect(yPools).toEqual({ "opencode-zen": [APP_KEY, sk("y-anthropic-SECRET")] });
     expect(xPoolsAgain).toEqual(xPools);
@@ -700,6 +702,7 @@ describe("per-App runner env assembly (spec § Per-App BYOK)", () => {
       HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
       PI_CODING_AGENT_DIR: "/opt/omp-agent",
       OMP_REVIEW_MODEL: "opencode-zen/deepseek-v4.1-flash",
+      MSTAR_ATTEMPT_ID: expect.any(String),
     });
     expect(runnerPools()[0]).toEqual({ "opencode-zen": [APP_KEY] });
     const warn = logLines.find((l) => l.level === "warn" && l.fields.provider === "not-a-provider");

@@ -213,6 +213,54 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     expectSameSet("containers[]", containerFingerprints);
   });
 
+  test("every container entry explicitly enables container logs (staging, production, smoke)", () => {
+    const smoke = JSON.parse(
+      stripJsonComments(readFileSync(join(REPO_ROOT, "wrangler.smoke.jsonc"), "utf8")),
+    ) as Json;
+    for (const [label, block] of [
+      ["wrangler.jsonc top level (staging)", staging],
+      ["wrangler.jsonc env.production", production],
+      ["wrangler.smoke.jsonc", smoke],
+    ] as [string, Json][]) {
+      const containers = asArray(block.containers);
+      expect(containers.length, `${label}: no containers declared`).toBeGreaterThan(0);
+      for (const entry of containers) {
+        expect(
+          asObject(asObject(entry.observability).logs).enabled,
+          `${label}: ${String(entry.name)} must explicitly enable container logs — a DO-managed container ` +
+            `only toggles logs and an omitted block inherits nothing`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  test("both Workflows retain successful and errored instances for 30 days", () => {
+    for (const [label, block] of [
+      ["wrangler.jsonc top level (staging)", staging],
+      ["wrangler.jsonc env.production", production],
+    ] as [string, Json][]) {
+      const workflows = asArray(block.workflows);
+      expect(workflows.length, `${label}: no workflows declared`).toBeGreaterThan(0);
+      for (const workflow of workflows) {
+        expect(
+          asObject(workflow.default_retention),
+          `${label}: ${String(workflow.name)} default_retention`,
+        ).toEqual({ success_retention: "30 days", error_retention: "30 days" });
+      }
+    }
+  });
+
+  test("real-time Issues are enabled in both environments", () => {
+    for (const [label, block] of [
+      ["wrangler.jsonc top level (staging)", staging],
+      ["wrangler.jsonc env.production", production],
+    ] as [string, Json][]) {
+      expect(asObject(asObject(block.observability).issues).enabled, `${label}: observability.issues`).toBe(
+        true,
+      );
+    }
+  });
+
   test("assets (directory, binding, run_worker_first) match between the top level and env.production", () => {
     expectSameSet("assets", (block) => leafFingerprints(asObject(block.assets), "assets"));
   });

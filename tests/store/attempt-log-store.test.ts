@@ -112,6 +112,156 @@ function singleWriter(db: TestD1): D1Like {
   };
 }
 
+const MIRROR_KEYS = [
+  "attempt_id",
+  "delivery_key",
+  "duration_ms",
+  "error_code",
+  "event",
+  "log_type",
+  "outcome",
+  "phase",
+  "source",
+  "stage",
+  "ts",
+  "workflow_instance",
+];
+
+function captureMirror(): { records: Record<string, unknown>[]; restore: () => void } {
+  const records: Record<string, unknown>[] = [];
+  const sink = spyOn(console, "log").mockImplementation((record: unknown) => {
+    if (typeof record === "object" && record !== null) records.push(record as Record<string, unknown>);
+  });
+  return { records, restore: () => sink.mockRestore() };
+}
+
+describe("appendAttemptEvents Workers Logs mirror", () => {
+  test("mirrors one compact object per validated event and omits data/content", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const mirror = captureMirror();
+    try {
+      const written = await appendAttemptEvents(db, [
+        stepEvent(ATTEMPT, NOW, { data: { step: "review", step_attempt: 1, prompt: "not-mirrored" } }),
+        chunkEvent(ATTEMPT, NOW + 1, "stream-content"),
+      ]);
+      // The D1 write result is unchanged by the mirror.
+      expect(written).toBe(2);
+      expect(mirror.records).toHaveLength(2);
+      const [step, chunk] = mirror.records;
+      expect(Object.keys(step!).sort()).toEqual(MIRROR_KEYS);
+      expect(step).toEqual({
+        log_type: "review_attempt_event",
+        attempt_id: ATTEMPT,
+        delivery_key: null,
+        workflow_instance: null,
+        ts: new Date(NOW).toISOString(),
+        source: "workflow",
+        event: "workflow_step_started",
+        phase: null,
+        stage: null,
+        outcome: null,
+        error_code: null,
+        duration_ms: null,
+      });
+      expect("content" in (chunk as Record<string, unknown>)).toBe(false);
+      expect(JSON.stringify(mirror.records)).not.toContain("not-mirrored");
+      expect(JSON.stringify(mirror.records)).not.toContain("stream-content");
+
+      // The canonical D1 rows still carry the full event.
+      const rows = await readAttemptEvents(db, ATTEMPT);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.data.prompt).toBe("not-mirrored");
+      expect(rows[1]?.content).toBe("stream-content");
+    } finally {
+      mirror.restore();
+    }
+  });
+
+  test("a refused event is not mirrored", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const mirror = captureMirror();
+    try {
+      const written = await appendAttemptEvents(db, [
+        { ...stepEvent(ATTEMPT, NOW), event: "not_a_catalog_event" as never },
+      ]);
+      expect(written).toBe(0);
+      expect(mirror.records).toHaveLength(0);
+    } finally {
+      mirror.restore();
+    }
+  });
+
+  test("projects identifiers redacted while D1 keeps the canonical values", async () => {
+    const db = createMigratedTestD1();
+    const secret = "delivery-secret-9f3a2b7c1d";
+    const shaped = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
+    const attemptId = `att-${secret}`;
+    const deliveryKey = `key-${secret}`;
+    const mirror = captureMirror();
+    try {
+      const written = await appendAttemptEvents(db, [
+        stepEvent(attemptId, NOW, {
+          delivery_key: deliveryKey,
+          workflow_instance: shaped,
+          secrets: [secret],
+        }),
+      ]);
+      expect(written).toBe(1);
+      expect(mirror.records).toHaveLength(1);
+      const [record] = mirror.records;
+      // Exact secret, then secret shape; the projection never emits either.
+      expect(record!.attempt_id).toBe("att-[REDACTED]");
+      expect(record!.delivery_key).toBe("key-[REDACTED]");
+      expect(record!.workflow_instance).toBe("[REDACTED]");
+      expect(JSON.stringify(record)).not.toContain(secret);
+      expect(JSON.stringify(record)).not.toContain(shaped);
+    } finally {
+      mirror.restore();
+    }
+    // The canonical D1 identifiers are unchanged.
+    expect(
+      rowsOf(
+        db,
+        "SELECT attempt_id, delivery_key, workflow_instance FROM review_attempt_events",
+      ),
+    ).toEqual([{ attempt_id: attemptId, delivery_key: deliveryKey, workflow_instance: shaped }]);
+  });
+
+  test("a slow mirror sink never suppresses the dispatched write", async () => {
+    const db = createMigratedTestD1();
+    seedHandoff(db, ATTEMPT, DELIVERY);
+    const order: string[] = [];
+    const writing: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: (statements) => {
+        order.push("write");
+        return db.batch(statements);
+      },
+    };
+    let clock = NOW;
+    const now = spyOn(Date, "now").mockImplementation(() => clock);
+    const log = spyOn(console, "log").mockImplementation(() => {
+      order.push("mirror");
+      // The sink alone spends the whole write budget.
+      clock += EVENT_WRITE_WAIT_MS + 1;
+    });
+    let written = 0;
+    try {
+      written = await appendAttemptEvents(writing, [stepEvent(ATTEMPT, NOW)]);
+    } finally {
+      log.mockRestore();
+      now.mockRestore();
+    }
+    expect(order.slice(0, 2)).toEqual(["write", "mirror"]);
+    expect(written).toBe(1);
+    expect(rowsOf(db, "SELECT attempt_id FROM review_attempt_events")).toEqual([
+      { attempt_id: ATTEMPT },
+    ]);
+  });
+});
+
 describe("appendAttemptEvents / readAttemptEvents", () => {
   test("writes a batch and reads it back in (ts_ms, id) order", async () => {
     const db = createMigratedTestD1();
@@ -1054,6 +1204,68 @@ describe("appendSettlementFinished — atomic self-guard", () => {
     expect(await appendSettlementFinished(db, settlementEvent("ok", NOW + 1))).toBe(false);
 
     expect(settlementsOf(db)).toEqual([{ kind: "ok", landed: ["failure-row", "skip"], detail: null }]);
+  });
+
+  test("mirrors a validated settlement after dispatching its fenced write", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, ATTEMPT, DELIVERY, NOW, ["failure-row"]);
+    const order: string[] = [];
+    const records: Record<string, unknown>[] = [];
+    const writing: D1Like = {
+      prepare: (query) => db.prepare(query),
+      batch: (statements) => {
+        order.push("write");
+        return db.batch(statements);
+      },
+    };
+    const sink = spyOn(console, "log").mockImplementation((record: unknown) => {
+      order.push("mirror");
+      if (typeof record === "object" && record !== null) records.push(record as Record<string, unknown>);
+    });
+    try {
+      expect(await appendSettlementFinished(writing, settlementEvent("ok", NOW))).toBe(true);
+      // A fenced duplicate is still a validated event: it mirrors, D1 does not insert.
+      expect(await appendSettlementFinished(writing, settlementEvent("ok", NOW + 1))).toBe(false);
+    } finally {
+      sink.mockRestore();
+    }
+    expect(order.slice(0, 4)).toEqual(["write", "mirror", "write", "mirror"]);
+    expect(records).toHaveLength(2);
+    for (const record of records) {
+      expect(Object.keys(record).sort()).toEqual(MIRROR_KEYS);
+      expect(record).toMatchObject({
+        log_type: "review_attempt_event",
+        attempt_id: ATTEMPT,
+        delivery_key: DELIVERY,
+        workflow_instance: ATTEMPT,
+        source: "workflow",
+        event: "workflow_settlement_finished",
+      });
+      expect("data" in record).toBe(false);
+    }
+    expect(JSON.stringify(records)).not.toContain("failure-row");
+    // The fence still holds: exactly one canonical row.
+    expect(settlementsOf(db)).toEqual([{ kind: "ok", landed: ["failure-row"], detail: null }]);
+  });
+
+  test("mirrors the recovery fact while keeping the recovery fence", async () => {
+    const db = createMigratedTestD1();
+    seedSettledHandoff(db, ATTEMPT, DELIVERY, NOW + 500, ["failure-row"]);
+    const mirror = captureMirror();
+    try {
+      expect(await appendSettlementFinished(db, settlementEvent(null, NOW))).toBe(true);
+      expect(await appendSettlementFinished(db, settlementEvent(null, NOW + 1))).toBe(false);
+      expect(mirror.records).toHaveLength(2);
+      expect(mirror.records[0]).toMatchObject({
+        log_type: "review_attempt_event",
+        event: "workflow_settlement_finished",
+        attempt_id: ATTEMPT,
+      });
+      expect("data" in mirror.records[0]!).toBe(false);
+    } finally {
+      mirror.restore();
+    }
+    expect(settlementsOf(db)).toEqual([{ kind: null, landed: ["failure-row"], detail: "recovery" }]);
   });
 
   test("an unknown fact never suppresses the later marked outcome", async () => {

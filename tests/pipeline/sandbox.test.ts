@@ -1259,8 +1259,8 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
-      if (String(line).includes("review_stage")) markForwarded();
+      lines.push(JSON.stringify(line));
+      if (JSON.stringify(line).includes("review_stage")) markForwarded();
     });
     try {
       const pending = sandbox.runMarked(
@@ -1273,7 +1273,7 @@ describe("SandboxV1 paid exec observer", () => {
       // The evidence arrived WHILE the child was still running: `exitCode` has
       // not settled, so nothing here can have come from the reply.
       const forwarded = parseForwarded(lines);
-      expect(forwarded.some((event) => event.event === "runner_progress" && event.attempt === "att-1")).toBe(true);
+      expect(forwarded.some((event) => event.event === "runner_progress" && event.attempt_id === "att-1")).toBe(true);
       expect(forwarded.some((event) => event.event === "runner_stderr" && event.line === "token [REDACTED]")).toBe(true);
       expect(lines.join("\n")).not.toContain(secret);
       settle(0);
@@ -1302,7 +1302,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1346,7 +1346,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1373,7 +1373,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], streamOf([encoder.encode("phase one ok\n")]), never));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const started = Date.now();
@@ -1408,7 +1408,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1450,7 +1450,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1490,7 +1490,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1559,7 +1559,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const started = Date.now();
@@ -1633,7 +1633,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1676,7 +1676,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1716,7 +1716,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1759,7 +1759,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1802,7 +1802,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1847,7 +1847,7 @@ describe("SandboxV1 paid exec observer", () => {
     installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1885,7 +1885,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1921,7 +1921,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1957,7 +1957,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -1991,7 +1991,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -2068,7 +2068,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -2105,7 +2105,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const started = Date.now();
@@ -2142,7 +2142,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -2183,7 +2183,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -2916,7 +2916,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     jest.useFakeTimers();
     try {
@@ -2973,7 +2973,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -3009,7 +3009,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -3043,7 +3043,7 @@ describe("SandboxV1 paid exec observer", () => {
     );
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     try {
       const read = await sandbox.runMarked(
@@ -3121,7 +3121,7 @@ describe("SandboxV1 paid exec observer", () => {
     });
     const lines: string[] = [];
     const log = spyOn(console, "log").mockImplementation((line: unknown) => {
-      lines.push(String(line));
+      lines.push(JSON.stringify(line));
     });
     jest.useFakeTimers();
     try {

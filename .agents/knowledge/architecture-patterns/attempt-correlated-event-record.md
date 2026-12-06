@@ -1,6 +1,7 @@
 ---
 module: review attempt event record
 date: 2026-12-06
+last_updated: 2026-12-07
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -189,6 +190,26 @@ predicate implies the index's. A partial index is a twin of the broader one, not
 planner-proof discipline is in
 [`hot-path-performance-contract-proofs.md`](../best-practices/hot-path-performance-contract-proofs.md)
 §7.
+
+### 9. Project native access without creating a second ledger
+
+Keep the durable ledger canonical and treat native logs as a supplemental access projection. Emit
+structured objects rather than pre-serialized JSON so the platform can index fields, but mirror only a
+compact allowlist of correlation and filtering fields. Dispatch the canonical batch first, then mirror
+best-effort under the same deadline; a missing mirror is not a missing durable event, and native
+retention never replaces ledger retention.
+
+Use `attempt_id` as the cross-surface key, keep the Workflow instance id equal to the attempt UUID, and
+leave pre-attempt facts reachable by `delivery_key` until backfill binds them. Keep the Worker and
+Container boundary explicit: sanitized runner stderr is forwarded to Workers Logs, while Container logs
+cover the container application's own output and are not the transport for piped `exec()` streams.
+
+Investigate in evidence order: Workflow instance history → Workers Logs projection → D1 Console ledger
+→ Queues or Containers as needed. This narrows the canonical query without pretending the short-lived
+projection is complete. The exact allowlist, retention and boundaries belong in the
+[projection spec](../../../docs/specs/architecture/ai-dense-review-logging.md#cloudflare-native-projection);
+the access decision and rejected alternatives belong in the
+[implemented ADR](../../adr/implemented/architecture/2026-12-06-cloudflare-native-log-access.md).
 
 ## Why This Matters
 

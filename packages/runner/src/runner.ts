@@ -113,6 +113,7 @@ import {
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "../../shared/src/runtime";
+import { logRunnerEvent, runnerEventLine } from "./logging";
 import { anchorRecheckDeadline } from "./recheck";
 import { ompAgentRuntime, parseModelSelectors } from "./runtime-omp";
 import {
@@ -550,7 +551,7 @@ async function loadCredentialPool(json: RunnerInputJson, payload: string): Promi
         providerId,
         keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
       );
-      console.error(JSON.stringify({ event: "credential_pool", provider: providerId, pool_size: keys.length }));
+      logRunnerEvent({ event: "credential_pool", provider: providerId, pool_size: keys.length });
     }
   } catch (error) {
     storage.close();
@@ -671,13 +672,11 @@ function clearTokenUsageDoc(path: string): boolean {
     rmSync(path, { force: true });
     return true;
   } catch (error) {
-    console.error(
-      JSON.stringify({
-        event: "token_usage_clear_failed",
-        path,
-        reason: (error as Error).message,
-      }),
-    );
+    logRunnerEvent({
+      event: "token_usage_clear_failed",
+      path,
+      reason: (error as Error).message,
+    });
   }
   try {
     writeFileSync(path, "");
@@ -781,7 +780,7 @@ export function startRunnerHeartbeat(
       elapsed_ms: Date.now() - startedAt,
       ...(level === undefined || level === "" ? {} : { level }),
     };
-    emit(JSON.stringify(event));
+    emit(runnerEventLine(event));
   }, RUNNER_HEARTBEAT_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
@@ -809,7 +808,7 @@ export function installFatalHandlers(
   exit: (code: number) => void = (code) => process.exit(code),
 ): void {
   const handle = (kind: RunnerFatalEvent["kind"]) => (reason: unknown): void => {
-    emit(JSON.stringify(runnerFatalEvent(kind, reason)));
+    emit(runnerEventLine(runnerFatalEvent(kind, reason)));
     exit(1);
   };
   target.on("uncaughtException", handle("uncaught_exception"));
@@ -886,13 +885,11 @@ export async function main(
       });
       agentDir = dir;
       for (const providerId of skippedCollisions) {
-        console.error(
-          JSON.stringify({
-            event: "custom_provider_collision",
-            provider_id: providerId,
-            count: skippedCollisions.length,
-          }),
-        );
+        logRunnerEvent({
+          event: "custom_provider_collision",
+          provider_id: providerId,
+          count: skippedCollisions.length,
+        });
       }
       const credentialPayload = await readStdin();
       setFatalRedactValues(credentialValues(credentialPayload));
@@ -932,25 +929,21 @@ export async function main(
         try {
           rmSync(appliedModelPath, { force: true });
         } catch (error) {
-          console.error(
-            JSON.stringify({
-              event: "applied_model_clear_failed",
-              path: appliedModelPath,
-              reason: (error as Error).message,
-            }),
-          );
+          logRunnerEvent({
+            event: "applied_model_clear_failed",
+            path: appliedModelPath,
+            reason: (error as Error).message,
+          });
         }
       } else {
         try {
           writeFileSync(appliedModelPath, JSON.stringify({ appliedModel } satisfies AppliedModelDoc));
         } catch (error) {
-          console.error(
-            JSON.stringify({
-              event: "applied_model_write_failed",
-              path: appliedModelPath,
-              reason: (error as Error).message,
-            }),
-          );
+          logRunnerEvent({
+            event: "applied_model_write_failed",
+            path: appliedModelPath,
+            reason: (error as Error).message,
+          });
         }
       }
       if (tokenUsageClearFailed || tokenUsageNonce === undefined || tokenUsage === undefined || tokenUsage.length === 0) {
@@ -962,13 +955,11 @@ export async function main(
             JSON.stringify({ version: 1, nonce: tokenUsageNonce, buckets: tokenUsage } satisfies TokenUsageDoc),
           );
         } catch (error) {
-          console.error(
-            JSON.stringify({
-              event: "token_usage_write_failed",
-              path: tokenUsagePath,
-              reason: (error as Error).message,
-            }),
-          );
+          logRunnerEvent({
+            event: "token_usage_write_failed",
+            path: tokenUsagePath,
+            reason: (error as Error).message,
+          });
         }
       }
       if (recheckOutPath !== undefined && recheck !== null) {
@@ -983,13 +974,11 @@ export async function main(
         try {
           writeFileSync(reportOutPath, JSON.stringify(report));
         } catch (error) {
-          console.error(
-            JSON.stringify({
-              event: "report_write_failed",
-              path: reportOutPath,
-              reason: (error as Error).message,
-            }),
-          );
+          logRunnerEvent({
+            event: "report_write_failed",
+            path: reportOutPath,
+            reason: (error as Error).message,
+          });
         }
       }
       if (recheckOutPath !== undefined && recheckStatus !== undefined) {
@@ -1014,13 +1003,11 @@ export async function main(
           try {
             writeFileSync(appliedModelPath, JSON.stringify({ appliedModel: error.appliedModel } satisfies AppliedModelDoc));
           } catch (writeError) {
-            console.error(
-              JSON.stringify({
-                event: "applied_model_write_failed",
-                path: appliedModelPath,
-                reason: (writeError as Error).message,
-              }),
-            );
+            logRunnerEvent({
+              event: "applied_model_write_failed",
+              path: appliedModelPath,
+              reason: (writeError as Error).message,
+            });
           }
         }
         if (recheckOutPath !== undefined && error.recheck !== null) {

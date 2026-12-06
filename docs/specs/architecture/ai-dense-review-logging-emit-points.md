@@ -41,7 +41,7 @@ Files whose count-command output is 0 and that have no rows in either section ca
 
 One row was removed after the source changed: the second held-check relabel warning in `src/pipeline/consumer.ts` (`:316` when written), the catch branch's own log call. That call no longer exists — one helper now logs every relabel failure and writes `check_update_finished` (`queued_relabel`, `failed`) beside it — so the fact keeps its row through that helper's call, written as `:274`.
 
-Sixteen emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: six catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`), and ten log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and five written after the per-file tables: two in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
+Seventeen emit points sit outside the per-file tables above and are listed under § Emit points outside the count-pattern rows: six catalog emit points that have no log call (a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`), ten log calls — five in `src/pipeline/route-reconcile.ts`, written in the optional-call form `log?.info?.(` that the count command does not match, and five written after the per-file tables: two in `src/workflow/review.ts`, two in `src/worker/sweep.ts` and the attempt-log prune warning in `src/worker/index.ts` — and one Workers Logs mirror relay in `src/store/attempt-log-store.ts`. Count the optional-call form with `rg -c "log\?\.(info|warn|error)\?\.\(" <file>`. Every row, in the tables or below them, maps to a catalog event or to an exclusion.
 
 ## Mapping rules
 
@@ -563,3 +563,9 @@ Emit points the table above does not hold: catalog emit points that have no log 
 |---|---|---|
 | `src/worker/sweep.ts:391` | (b) `lane-ops` | the sweep lane's expired-lease purge result: `inflight_pruned`, the number of `review_inflight` leases deleted — a maintenance lane's own run diagnostic, with no delivery or attempt identity on the line. Durable state counterpart: the purged `review_inflight` rows themselves; no event |
 | `src/worker/sweep.ts:394` | (b) `lane-ops` | the sweep lane's expired-lease purge fault: `inflight_prune_failed`, a maintenance handler's own failure, which the lane swallows before continuing with the rest of the pass; the next pass retries. Durable state counterpart: none — an unpruned lease stays in `review_inflight` until a later pass removes it; no event |
+
+### `src/store/attempt-log-store.ts` — 1 Workers Logs mirror relay
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/store/attempt-log-store.ts:429` | (b) `duplicated-detail` | `mirrorAttemptEvent` relays the same validated envelope metadata to Workers Logs. It carries no fact beyond the durable event, omits `data` and `content`, and is a best-effort projection rather than a second catalog emit point. |

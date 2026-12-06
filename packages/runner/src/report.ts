@@ -10,6 +10,7 @@ import {
 import type { RecheckDoc, RecheckInput } from "../../shared/src/recheck-wire";
 import { redactSecretShapes } from "../../shared/src/secret-shapes";
 import type { ReviewLevel } from "../../shared/src/runtime";
+import { logRunnerEvent } from "./logging";
 import { remainingOuterMs } from "./recheck";
 import type { SubagentUsageSource } from "./token-usage";
 
@@ -182,13 +183,13 @@ export async function runReportSeat(input: {
 }): Promise<ReportDoc | null> {
   const external = input.signal ?? new AbortController().signal;
   if (external.aborted) {
-    console.error(JSON.stringify({ event: "report_seat_aborted" }));
+    logRunnerEvent({ event: "report_seat_aborted" });
     input.onEmpty?.("aborted");
     return null;
   }
   const maxRuntimeMs = remainingOuterMs(Date.now(), input.level) - REPORT_TAIL_MARGIN_MS;
   if (maxRuntimeMs <= 0) {
-    console.error(JSON.stringify({ event: "report_skipped", reason: "budget" }));
+    logRunnerEvent({ event: "report_skipped", reason: "budget" });
     input.onEmpty?.("budget");
     return null;
   }
@@ -224,13 +225,13 @@ export async function runReportSeat(input: {
     const settled = (error as { result?: unknown } | null | undefined)?.result;
     if (settled !== null && typeof settled === "object") input.usage?.push(settled as SubagentUsageSource);
     if (external.aborted) {
-      console.error(JSON.stringify({ event: "report_seat_aborted" }));
+      logRunnerEvent({ event: "report_seat_aborted" });
       input.onEmpty?.("aborted");
       return null;
     }
     const reason = timedOut ? "timeout" : "seat-failed";
     const message = redactedError(error instanceof Error ? error.message : String(error));
-    console.error(JSON.stringify({ event: "report_seat_failed", reason, error: message }));
+    logRunnerEvent({ event: "report_seat_failed", reason, error: message });
     throw error;
   } finally {
     clearTimeout(timer);
@@ -243,16 +244,14 @@ export async function runReportSeat(input: {
     const settled = (error as { result?: unknown } | null | undefined)?.result;
     if (settled !== null && typeof settled === "object") input.usage?.push(settled as SubagentUsageSource);
     if (external.aborted) {
-      console.error(JSON.stringify({ event: "report_seat_aborted" }));
+      logRunnerEvent({ event: "report_seat_aborted" });
       input.onEmpty?.("aborted");
       return null;
     }
-    console.error(
-      JSON.stringify({
-        event: "report_seat_failed",
-        error: redactedError(error instanceof Error ? error.message : String(error)),
-      }),
-    );
+    logRunnerEvent({
+      event: "report_seat_failed",
+      error: redactedError(error instanceof Error ? error.message : String(error)),
+    });
     input.onEmpty?.("no-document");
     return null;
   }
@@ -262,9 +261,10 @@ export async function runReportSeat(input: {
       : data;
   const gate = validateReportDoc(bound);
   if (!gate.ok) {
-    console.error(
-      JSON.stringify({ event: "report_seat_failed", error: redactedError(`report document failed validation: ${gate.error}`) }),
-    );
+    logRunnerEvent({
+      event: "report_seat_failed",
+      error: redactedError(`report document failed validation: ${gate.error}`),
+    });
     input.onEmpty?.("no-document");
     return null;
   }

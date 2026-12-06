@@ -94,7 +94,13 @@
     {
       "name": "mstar-inspector-review-attempt",
       "binding": "REVIEW_WORKFLOW",
-      "class_name": "ReviewWorkflow"
+      "class_name": "ReviewWorkflow",
+      // 30 days both ways: the native instance history is the fallback when a
+      // D1 launch row cannot explain a stuck attempt.
+      "default_retention": {
+        "success_retention": "30 days",
+        "error_retention": "30 days"
+      }
     }
   ],
   // 06: Sandbox container binding. Sandbox SDK 1.0 migration (containers
@@ -129,6 +135,17 @@
         "sandbox": {
           "dockerfile": "./sandbox-image/Dockerfile",
           "build_context": "."
+        }
+      },
+      // Explicit: DO-managed containers only toggle logs, and an omitted block
+      // preserves the existing application instead of inheriting the Worker's
+      // observability. This enables the container application's own output;
+      // the runner's piped stderr reaches Workers Logs through the existing
+      // sanitized forwarding path, not as guaranteed Container logs.
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true
         }
       }
     }
@@ -170,6 +187,11 @@
       "enabled": true,
       "head_sampling_rate": 1,
       "persist": true
+    },
+    // Native error grouping over the Worker's own exceptions; the D1 failure
+    // rows stay canonical.
+    "issues": {
+      "enabled": true
     }
   },
   // Vite SPA assets. run_worker_first is ROUTE-SCOPED: the Worker is the
@@ -261,7 +283,11 @@
         {
           "name": "mstar-inspector-production-review-attempt",
           "binding": "REVIEW_WORKFLOW",
-          "class_name": "ReviewWorkflow"
+          "class_name": "ReviewWorkflow",
+          "default_retention": {
+            "success_retention": "30 days",
+            "error_retention": "30 days"
+          }
         }
       ],
       // Same 1.0 container as the top level (same Dockerfile, same
@@ -278,6 +304,13 @@
             "sandbox": {
               "dockerfile": "./sandbox-image/Dockerfile",
               "build_context": "."
+            }
+          },
+          // Same explicit toggle as staging (see the rationale there).
+          "observability": {
+            "enabled": true,
+            "logs": {
+              "enabled": true
             }
           }
         }
@@ -316,6 +349,9 @@
           "enabled": true,
           "head_sampling_rate": 1,
           "persist": true
+        },
+        "issues": {
+          "enabled": true
         }
       },
       "assets": {

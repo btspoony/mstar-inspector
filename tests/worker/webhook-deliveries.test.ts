@@ -18,6 +18,7 @@ import { createUser } from "../../src/dashboard/users";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { logFields } from "../helpers/log-capture";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 
@@ -864,10 +865,11 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(1);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("delivery_record_failed"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string };
-    expect(fields.event).toBe("delivery_record_failed");
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "delivery_record_failed");
+    expect(fields).toBeDefined();
+    expect(fields!.event).toBe("delivery_record_failed");
   });
 
   function raceParentMutation(
@@ -944,10 +946,11 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(1);
     expect(deliveriesFor(db, appRow.id)).toEqual([]);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("delivery_record_failed"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string };
-    expect(fields.event).toBe("delivery_record_failed");
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "delivery_record_failed");
+    expect(fields).toBeDefined();
+    expect(fields!.event).toBe("delivery_record_failed");
   });
 
   test("bookkeeping: the four writes are ONE db.batch group", async () => {
@@ -1018,9 +1021,7 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(1);
-    const events = warn.mock.calls
-      .map((call) => JSON.parse(String(call[0])) as { event: string })
-      .map((fields) => fields.event);
+    const events = warn.mock.calls.map((call) => String(logFields(call[0]).event));
     for (const event of [
       "delivery_record_failed",
       "pull_request_record_failed",
@@ -1056,10 +1057,11 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(res.status).toBe(401);
     expect(await res.text()).toBe("signature verification failed");
     expect(sent).toHaveLength(0);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("delivery_record_failed"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string };
-    expect(fields.event).toBe("delivery_record_failed");
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "delivery_record_failed");
+    expect(fields).toBeDefined();
+    expect(fields!.event).toBe("delivery_record_failed");
   });
 
   test("pre-classify failures record NOTHING: unknown slug → 404", async () => {
@@ -1135,10 +1137,11 @@ describe("per-App webhook face — best-effort delivery recording", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("delivery_record_failed"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string };
-    expect(fields.event).toBe("delivery_record_failed");
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "delivery_record_failed");
+    expect(fields).toBeDefined();
+    expect(fields!.event).toBe("delivery_record_failed");
   });
 
   test("route gate off: a paused App's delivery records 'paused' — the gate does not rewrite the visible reason", async () => {

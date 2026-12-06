@@ -27,6 +27,7 @@ import {
   type AttemptEventSource,
   type AttemptPhase,
 } from "../contracts/log-event";
+import { writeWorkerLog } from "../observability/workers-log";
 import type { FailureCode } from "../contracts/failure-codes";
 import type { FailureStage } from "./failure-store";
 import { readAttemptHandoffByAttempt } from "./review-route-store";
@@ -415,6 +416,32 @@ async function persistFault(
   report(safeDetail);
 }
 
+/** Project an identifier through shape-then-exact-secret redaction; D1 keeps the canonical value. */
+function projectIdentifier(value: string | null, secrets: readonly string[]): string | null {
+  return value === null ? null : redactLogText(value, secrets);
+}
+
+/**
+ * Best-effort Workers Logs projection: compact, already-redacted envelope
+ * metadata only. D1 stays canonical; the mirror never carries data/content.
+ */
+function mirrorAttemptEvent(envelope: AttemptEventEnvelope, secrets: readonly string[]): void {
+  writeWorkerLog("info", {
+    log_type: "review_attempt_event",
+    attempt_id: projectIdentifier(envelope.attempt_id, secrets),
+    delivery_key: projectIdentifier(envelope.delivery_key, secrets),
+    workflow_instance: projectIdentifier(envelope.workflow_instance, secrets),
+    ts: envelope.ts,
+    source: envelope.source,
+    event: envelope.event,
+    phase: envelope.phase,
+    stage: envelope.stage,
+    outcome: envelope.outcome,
+    error_code: envelope.error_code,
+    duration_ms: envelope.duration_ms,
+  });
+}
+
 /**
  * Build, bound and insert one batch. A spent per-attempt budget drops the
  * event and writes a cut marker in the reserved slot — the chunk cut and the
@@ -488,7 +515,12 @@ export async function appendAttemptEvents(
       );
       return 0;
     }
-    const results = await withinDeadline(db.batch(statements), remaining);
+    // Dispatch the write BEFORE the diagnostic projection: a slow mirror sink
+    // must never suppress the write attempt, and the mirror spends the SAME
+    // function-entry budget.
+    const write = db.batch(statements);
+    for (const envelope of envelopes) mirrorAttemptEvent(envelope, exactSecrets);
+    const results = await withinDeadline(write, EVENT_WRITE_WAIT_MS - (Date.now() - startedAt));
     if (results === null) {
       await persistFault(
         db,
@@ -618,7 +650,12 @@ export async function appendSettlementFinished(
       );
       return false;
     }
-    const results = await withinDeadline(db.batch([statement]), remaining);
+    // Dispatch the fenced statement BEFORE the diagnostic projection: a slow
+    // mirror sink must never suppress the write attempt, and the mirror spends
+    // the SAME function-entry budget.
+    const write = db.batch([statement]);
+    mirrorAttemptEvent(envelope, exactSecrets);
+    const results = await withinDeadline(write, EVENT_WRITE_WAIT_MS - (Date.now() - startedAt));
     if (results === null) {
       await persistFault(
         db,

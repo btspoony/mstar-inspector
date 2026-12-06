@@ -1780,69 +1780,233 @@ wrangler tail --env production
 --env production` streams the production Worker's log — the same evidence the
 staging checks read from a flag-free `wrangler tail`.
 
-### Production Worker log access (read-only runbook)
+### Cloudflare-native review log access (read-only runbook)
 
-1. **Configured today.** `env.production` observability has logs enabled and
-   persisted, sampling `1`, and invocation logs on (`wrangler.jsonc:294-302`).
-   No Logpush and no Tail Worker are configured. Workers Logs retention is at
-   most 7 days (Cloudflare's documented maximum); a log older than that is not
-   retrievable by any route below.
+This is the default operator path for one review attempt. It uses Cloudflare's
+native Dashboard surfaces; it does not add a product log API, log CLI, custom
+query service, Tail Worker or default Logpush pipeline. The repository
+configuration enables persisted Workers Logs, Issues, 30-day Workflow
+success/error retention and explicit Container observability for staging and
+production. This change creates no live Cloudflare resource: saved queries,
+monitors, automations and credentials below are operator steps and have not
+been executed here.
 
-2. **Historical query — dashboard.** Open Workers & Pages →
-   `mstar-inspector-production` → Observability (Query Builder). Filter on the
-   structured fields the Worker already emits: `attempt_id = "<Workflow instance
-   id>"` (the instance id is the attempt id), or run one query per warning value
-   with `event = "review_unresolved"` / `event = "sandbox_teardown_unproven"`.
-   Dashboard access depends on the signed-in account's permissions; this runbook
-   does not establish a specific dashboard role.
+#### Environments
 
-3. **Historical query — API.** Use
-   `POST /accounts/{account_id}/workers/observability/telemetry/query` with
-   `dry: true`, a bounded `timeframe`, and `parameters.view: "events"`. Its
-   documented accepted permissions are `Observability Write` /
-   `Workers Observability Write`. Wrangler's OAuth login does not carry them, so
-   `403 {"success":false,"errors":[{"message":"Forbidden"}]}` is the permission
-   boundary, not missing application logging: do not retry, and do not create a
-   credential during an incident without the account owner.
+| | Staging | Production |
+|---|---|---|
+| Worker | `mstar-inspector` | `mstar-inspector-production` |
+| Workflow | `mstar-inspector-review-attempt` | `mstar-inspector-production-review-attempt` |
+| D1 | `mstar-inspector-db` | `mstar-inspector-prod-db` |
+| Queue / DLQ | `review-queue` / `review-dlq` | `review-queue-prod` / `review-dlq-prod` |
+| Container application | `mstar-inspector-sandbox-v2` | `mstar-inspector-production-sandboxv1-sandbox` |
 
-4. **Live only (no history).** Cloudflare documents
-   `cf observability tail --worker mstar-inspector-production` for Workers Logs.
-   It requires Workers Logs, streams only new events, allows one live tail per
-   Worker and one account-wide tail per user, and can drop messages under
-   high-volume sampling. The installed `cf` CLI does not expose that subcommand
-   (`Unknown command: tail`), so use `wrangler tail --env production` on this
-   workstation. That command also starts at the moment it runs, does not recover
-   earlier events, and can sample/drop messages at high volume. Check
-   `cf observability tail --help` before relying on it on another installation.
+The Workflow instance id is the attempt UUID. `attempt_id` is the correlation
+key in Workers Logs and D1; `delivery_key` covers facts emitted before the
+attempt exists and remains available through the existing handoff backfill.
 
-5. **Durable substitutes when logs are unreachable.** Use the D1 handoff
-   observation (`review_attempt_handoffs.payload_json.$.attemptObservation`),
-   the Workflow instance history (dashboard → Workflows, or
-   `Workflow.get(id).status()`), the `review_failures` row after settlement,
-   and, once deployed, the pending-settlement block on the pull-request failures
-   surface.
+#### Permissions and retention
 
-6. **If API access is required.** The account owner creates an account-scoped
-   API token carrying `Workers Observability: Write` (the query endpoint's
-   documented permission). That is a production credential change requiring
-   separate explicit authorization; this runbook does not perform it. A durable
-   export (Workers Logpush or a Tail Worker) is likewise a separate change.
+- **Dashboard:** the operator needs account membership with access to the
+  relevant Worker/Observability, Workflows, D1 and Queues pages. Dashboard
+  access is account-scoped; this runbook does not grant a role.
+- **Query Builder API, only if used outside the Dashboard:** Cloudflare's
+  documented Workers Observability query permission is `Observability Write`
+  or `Workers Observability Write`. Wrangler OAuth login does not imply either
+  permission. Do not create or share a token during an incident without the
+  account owner, and never expose an operator token to end users.
+- **D1 Console:** use an account role that can read the target database; D1
+  Read/Write permissions apply as appropriate to the operator's role. The
+  queries in this runbook are read-only.
+- **Workers Logs and Containers logs:** retained for at most **7 days**.
+- **Workflow instance state and logs:** **30-day** success and error retention
+  is configured for both environments.
+- **D1 `review_attempt_events`:** rows become prune-eligible after **30 days**.
+  The fifteen-minute prune pass is a throughput ceiling, not a guarantee that
+  every row survives exactly 30 days; sustained arrival above the prune ceiling
+  can leave older rows in the table.
 
-7. **Verification record (2026-12-03).** Account identifiers and credentials
-   are redacted.
+Evidence order for one attempt is **Workflow instance → Workers Logs projection
+→ D1 Console ledger → Queues/Containers as needed**. A native log gap does not
+erase the D1 event, and a D1 row does not contain the Workflow platform's full
+step/retry history.
 
-   - **(a)** `wrangler whoami` → exit `0`. Neither `Observability Write` nor
-     `Workers Observability Write` was present in the OAuth scopes, which is the
-     relevant permission boundary for the telemetry query in (b).
-   - **(b)** One `dry: true` `events` query over a one-minute window, limited to
-     one event and filtered to `$workers.scriptName = "mstar-inspector-production"`
-     → HTTP `403`, body
-     `{"success":false,"errors":[{"message":"Forbidden"}],"messages":[]}`.
-   - **(c)** `timeout 60s cf observability tail --worker mstar-inspector-production`
-     → not run — the installed `cf observability` command has no `tail`
-     subcommand (exit `1`, `Unknown command: tail`). Its help/error output was
-     not Worker log output; no Worker lines arrived. Use
-     `wrangler tail --env production` for the supported live route.
+#### Investigate one attempt
+
+1. **Workflow instance history.** Open **Workers & Pages → Workflows → the
+   Workflow name above**, then open the instance whose id is the attempt UUID.
+   Read step state, retries, errors and output. This is the first stop for a
+   stuck or failed attempt and remains available for the configured 30-day
+   window.
+2. **Workers Logs projection.** Open **Workers & Pages → the Worker →
+   Observability → Overview** in Query Builder, or the account-level
+   **Workers & Pages → Observability → Queries** page. Filter
+   `$metadata.service` to the deployed Worker name and `attempt_id` to the
+   attempt UUID. Cloudflare orders retained logs by log emission/ingestion,
+   not by attempt-event chronology. In the **Events** tab, display the
+   mirrored `ts` field and sort by it for a projected event-time view; use the
+   **Invocations** tab to see related logs together. Add
+   `log_type = "review_attempt_event"` when only the compact D1-event mirror is
+   wanted. D1's `ORDER BY ts_ms, id` remains the canonical chronological
+   reconstruction.
+3. **Canonical D1 ledger.** Open **Workers & Pages → D1 SQL database → the
+   database above → Console**. Run the read-only query below, substituting the
+   attempt UUID and, for pre-admission facts, the delivery key:
+
+   ```sql
+   SELECT id, ts_ms, source, event, attempt_id, delivery_key,
+          workflow_instance, phase, stage, outcome, error_code,
+          duration_ms, data_json, content
+   FROM review_attempt_events
+   WHERE attempt_id = '<attempt-uuid>'
+      OR (attempt_id IS NULL AND delivery_key = '<delivery-key>')
+   ORDER BY ts_ms, id;
+   ```
+
+   To check prune pressure, inspect row count and oldest retained timestamp:
+
+   ```sql
+   SELECT COUNT(*) AS rows, MIN(ts_ms) AS oldest_ts_ms
+   FROM review_attempt_events;
+   ```
+
+   Settlement kind is canonical D1 data, not a Workers Logs mirror field.
+   Distinguish `ok`, `unknown` and `budget-exhausted` with:
+
+   ```sql
+   SELECT id, ts_ms, event, outcome,
+          json_extract(data_json, '$.kind') AS settlement_kind,
+          data_json
+   FROM review_attempt_events
+   WHERE attempt_id = '<attempt-uuid>'
+     AND event = 'workflow_settlement_finished'
+   ORDER BY ts_ms, id;
+   ```
+
+   Budget markers are also canonical D1 data. Ordinary `events`, `chunks`
+   and `backfill` markers are generated by the SQL insert path; only the
+   `handoff` cut arrives as an input event and is mirrored. The separate
+   `attempt_log_backfill_dropped` Worker warning is not a
+   `log_budget_exhausted` row. Because the mirror omits `data`, Workers Logs
+   cannot distinguish cut kinds. Query the canonical markers with:
+
+   ```sql
+   SELECT id, ts_ms, event,
+          json_extract(data_json, '$.cut') AS cut,
+          json_extract(data_json, '$.limit') AS limit_value,
+          json_extract(data_json, '$.events') AS events,
+          json_extract(data_json, '$.dropped_batches') AS dropped_batches,
+          json_extract(data_json, '$.dropped_bytes') AS dropped_bytes,
+          data_json
+   FROM review_attempt_events
+   WHERE attempt_id = '<attempt-uuid>'
+     AND event = 'log_budget_exhausted'
+   ORDER BY ts_ms, id;
+   ```
+
+4. **Queue health and dead letters.** Open **Workers & Pages → Queues → the
+   queue above**. Inspect backlog, oldest-message age, consumer concurrency,
+   lag, retries and dead-letter outcomes, then open the DLQ for its current
+   messages. The Dashboard exposes current queue state and metrics, not a
+   durable message history or native replay. A DLQ message without an active
+   consumer is deleted after four days.
+5. **Container application output.** Open **Workers & Pages → Observability →
+   Logs**, select the `containers` dataset and filter/search for the container
+   application or attempt UUID where that text is present. Container fields
+   are account-dependent; use dataset discovery or text search rather than
+   assuming a structured `attempt_id` column. This surface covers the
+   container application's own output. The paid runner's piped stderr is
+   forwarded through the existing sanitized Durable Object → Workers Logs
+   path and is queried in Workers Logs, not relied on as Container logs.
+
+#### Saved queries and native views
+
+Save reusable Query Builder queries at the account level from the **Queries**
+tab. These definitions use the structured fields emitted by the Worker; use
+the visual builder's field picker and preview before saving. Queue health is a
+native Queues Dashboard view, not a Workers Logs saved query. Query Builder's
+`$metadata.service` filter selects the deployed Worker; it does not imply that
+the SQL dataset used by Monitors has the same field spelling.
+
+Cloudflare log emission/ingestion order is not attempt-event chronology. For a
+projected event-time view, display the mirrored `ts` field and sort by it; for
+canonical reconstruction, use D1 `ORDER BY ts_ms, id`.
+
+| Saved query or view | Surface | Definition | Use |
+|---|---|---|---|
+| `review-attempt-timeline` | Workers Logs | `$metadata.service = "<worker>"` AND `attempt_id = "<attempt UUID>"`; Events tab, display and sort by mirrored `ts` | Projected event-time view; not canonical chronology |
+| `review-attempt-event-projection` | Workers Logs | Timeline filters AND `log_type = "review_attempt_event"` | Compact mirror only; full payload stays in D1 |
+| `review-runner-stderr` | Workers Logs | Worker filter AND `attempt_id = "<attempt UUID>"` AND `event = "runner_stderr"` | Sanitized forwarded runner stderr lines |
+| `review-step-failures` | Workers Logs | Worker filter AND `log_type = "review_attempt_event"` AND `event = "workflow_step_failed"` | Workflow step failure events; inspect the Workflow instance for retry/error detail |
+| `review-unresolved` | Workers Logs | Worker filter AND `event = "review_unresolved"` | Handled/unknown signal, not settlement kind; classify settlement with the D1 settlement-kind query above |
+| `review-sandbox-teardown-unproven` | Workers Logs | Worker filter AND `event = "sandbox_teardown_unproven"` | Unproven teardown warning, not a settlement result |
+| `review-settlement-activity` | Workers Logs | Worker filter AND `log_type = "review_attempt_event"` AND `event = "workflow_settlement_finished"` | Settlement event activity only; `data.kind` is unavailable in Workers Logs |
+| `review-budget-cut-activity` | Workers Logs | Worker filter AND `event = "log_budget_exhausted"` | Mirrored handoff-cut input activity only; not all markers and cut kind is unavailable |
+| `review-backfill-drop-warning` | Workers Logs | Worker filter AND `event = "attempt_log_backfill_dropped"` | Separate Worker warning for backfill rows dropped by the SQL path |
+| Settlement kind | D1 Console | `event = "workflow_settlement_finished"` with `json_extract(data_json, '$.kind')` | Canonical settlement kind lookup |
+| Budget markers | D1 Console | `event = "log_budget_exhausted"` with `json_extract(data_json, '$.cut')` | Canonical cut-kind lookup, including SQL-generated markers |
+| Queue health | Queues Dashboard | Queue → metrics and DLQ views described above | Backlog, lag, retries and current DLQ outcomes |
+| Container output | Observability Logs | Dataset `containers`; application filter or text search for the attempt UUID | Container application output, not the piped exec transport |
+
+#### Issues and Monitors
+
+**Issues** is enabled in both environment configurations. Open **Workers &
+Pages → the Worker → Issues** to review grouped uncaught exceptions, failed
+invocations, HTTP `5xx` responses and error-level logs. An Issues automation
+can notify a webhook, chat service or incident-management tool; an occurrence
+threshold of `1` reports the first occurrence, and a recurrence trigger can
+report an issue that returns after inactivity. Creating or changing an
+automation is a separate operator action.
+
+**Monitors** are for threshold-based log signals. Open **Alerts → Monitors →
+Create a Monitor**, choose **Threshold**, select the dataset, use `COUNT` as
+the metric, and add only fields confirmed by dataset discovery or the visual
+builder. The scope-field names below are placeholders, not assumed SQL column
+names: identify the actual Workers Logs service/script field and set it to the
+selected deployed Worker. An environment-specific Container Monitor must not
+be saved unless the selected application can be verified as the query scope
+through a discovered application field. Error-level and text-search filters
+are signal filters, not scope. If no application field exists, label any
+fallback explicitly as account-wide or use another scoped signal. Do not copy
+Query Builder's `$metadata.service` spelling into the SQL dataset without
+discovery. Preview the query before saving.
+
+Workers Logs monitors cannot detect settlement kind or budget cut kind because
+the mirror omits `data`; use the canonical D1 queries above for those
+classifications. `review_unresolved` is a handled/unknown signal, and neither
+it nor any other activity monitor establishes settlement kind.
+
+| Monitor | Dataset | Required scope filter | Signal filter | Example threshold |
+|---|---|---|---|---|
+| Settlement activity (not kind) | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `log_type = "review_attempt_event"`, `event = "workflow_settlement_finished"` | 15-minute window, value `> 0` |
+| Workflow step failures | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `log_type = "review_attempt_event"`, `event = "workflow_step_failed"` | 15-minute window, value `>= 1` |
+| Unresolved review warnings (handled/unknown) | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "review_unresolved"` | 15-minute window, value `>= 1` |
+| Unproven sandbox teardown | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "sandbox_teardown_unproven"` | 15-minute window, value `>= 1` |
+| Mirrored handoff-cut activity | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "log_budget_exhausted"` | 15-minute window, value `> 0`; excludes SQL-generated ordinary markers |
+| Backfill drop warning | Workers Logs | Discovered Worker service/script field = `"<worker>"` | `event = "attempt_log_backfill_dropped"` | 15-minute window, value `> 0` |
+| Repeated Container errors | `containers` | Verified discovered Container application field = `"<container-application>"`; otherwise do not save as environment-specific | Discovered error-level/error field, or validated text search; these are signal filters, not scope | 15-minute window, value `>= 3` |
+
+Use an execution interval supported by the selected dataset and no longer
+than the evaluation window. Head-based sampling can omit individual warnings,
+so a monitor proves that its matched retained logs crossed the threshold, not
+that every matching event was retained. Dataset and field availability depend
+on the account plan and permissions; do not invent a custom SQL schema.
+
+#### Limits and optional export
+
+- Native Workers/Containers logs expire after seven days. Older investigations
+  use D1 and Workflow history within their own windows.
+- D1's 30-day boundary is prune eligibility, not observed retention. Monitor
+  table size and oldest-row age.
+- Queues provides current DLQ messages and metrics, not message history or a
+  native replay operation.
+- Container observability is explicit for each Durable Object-managed
+  container entry. It is not a guarantee that piped `exec()` streams appear in
+  the `containers` dataset.
+- Logpush or OpenTelemetry export is optional only when a separately approved
+  requirement exceeds native retention. Logpush does not query or backfill
+  native logs, and Workers Trace Events Logpush requires Workers Paid. A Tail
+  Worker is not the default access path.
 
 ## Multi-App go-live
 

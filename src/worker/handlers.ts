@@ -19,6 +19,7 @@ import { appendAttemptEvents } from "../store/attempt-log-store";
 import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
 import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
 import type { Env } from "./env";
+import { writeWorkerLog } from "../observability/workers-log";
 
 /** Seven-field structured event log (along M0 gateway semantics). */
 export type WorkerEventLog = {
@@ -72,10 +73,10 @@ export type HandleOutcome =
   /** A retryable admission fault: answer non-2xx, send nothing. */
   | { kind: "retry"; reason: string };
 
-/** Default sink: structured JSON lines on stdout. No secrets are logged. */
+/** Default sink: structured objects on stdout. No secrets are logged. */
 export const defaultLog: HandlerLog = {
-  info: (fields, msg) => console.log(JSON.stringify({ ...fields, msg: msg ?? "" })),
-  warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
+  info: (fields, msg) => writeWorkerLog("info", fields, msg),
+  warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
 };
 
 /**

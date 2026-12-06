@@ -44,6 +44,7 @@ import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavai
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import { writeWorkerLog } from "../observability/workers-log";
 import { readAttemptEventClock } from "../pipeline/sandbox-observer";
 import {
   createDiagnosticQueue,
@@ -207,15 +208,15 @@ export const productionReviewerFactory: ReviewerFactory = async ({ db, env, appI
 };
 
 
-/** Structured JSON-lines log (warn for failures, one info summary line). */
+/** Structured log (warn for failures, one info summary line). */
 export type ReconcileLog = {
   warn: (fields: { event: string; detail: string }, msg?: string) => void;
   info: (fields: Record<string, unknown>, msg?: string) => void;
 };
 
 export const defaultReconcileLog: ReconcileLog = {
-  warn: (fields, msg) => console.warn(JSON.stringify({ ...fields, msg: msg ?? "" })),
-  info: (fields, msg) => console.log(JSON.stringify({ ...fields, msg: msg ?? "" })),
+  warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
+  info: (fields, msg) => writeWorkerLog("info", fields, msg),
 };
 
 export type LifecycleReconcileDeps = {
