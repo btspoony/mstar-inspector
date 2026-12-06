@@ -295,6 +295,30 @@ describe("enums closed by the emit-point inventory", () => {
     ).toBeNull();
   });
 
+  test("the reconcile close-out members are catalog outcomes", () => {
+    expect(
+      built({
+        source: "check",
+        event: "check_recovery_finished",
+        data: { check_id: "check-1", outcome: "deferred_recovery", desired: "in_progress" },
+      }).data.outcome,
+    ).toBe("deferred_recovery");
+    expect(
+      built({
+        source: "reconcile",
+        event: "reconcile_publication_finished",
+        data: { lane: "publication", outcome: "applied" },
+      }).data.outcome,
+    ).toBe("applied");
+    for (const [event, data] of [
+      ["check_recovery_finished", { check_id: "check-1", outcome: "deferred" }],
+      ["reconcile_publication_finished", { lane: "publication", outcome: "applied_elsewhere" }],
+      ["reconcile_publication_finished", { lane: "thread", outcome: "applied" }],
+    ] as const) {
+      expect(buildAttemptEvent({ source: "reconcile", event, data }, NOW)).toBeNull();
+    }
+  });
+
   test("workflow_review_degraded.phase is the degraded publication phase", () => {
     for (const phase of ["confirmed", "unknown", "settlement-owned", "failed"]) {
       const event = built({

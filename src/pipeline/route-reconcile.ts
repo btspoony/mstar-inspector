@@ -15,6 +15,7 @@ import {
   clearRefusalPendingStatement,
   clearRecheckDutyStatement,
   deadLetterSettlement,
+  deliveryKeyOf,
   landFailureEffect,
   recordLandedEffectStatement,
   revokeUnsettledLaunchStatement,
@@ -52,6 +53,7 @@ import {
   type SettlementEffect,
 } from "../store/review-route-store";
 import type { D1StatementLike } from "../store/types";
+import { appendAttemptEvents } from "../store/attempt-log-store";
 
 /** A handoff is retried only after this quiet period (a live delivery is still trying). */
 export const HANDOFF_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -180,7 +182,45 @@ export type ReviewRouteEnv = {
    * port serves both without casting at either call site.
    */
   log?: { info?(fields: ReviewRouteLogFields, msg: string): void };
+  /**
+   * The scheduled invocation's lifetime hook: a diagnostic write that outlives
+   * this pass still finishes. Never awaited on the lane.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
+
+let routeEventTail: Promise<unknown> = Promise.resolve();
+
+/**
+ * One cataloged reconciliation fact. `appendAttemptEvents` never throws, so a
+ * fault can never change what the pass settles; the write is fire-and-forget.
+ */
+function emitRouteEvent(
+  env: ReviewRouteEnv,
+  event: "reconcile_settlement_replayed" | "reconcile_lost_reply_settled" | "reconcile_claim_restored",
+  attemptId: string | null,
+  deliveryKey: string | null,
+  data: Record<string, unknown>,
+  errorCode: FailureCode | null = null,
+): void {
+  // The fact's time is fixed at submission, not when the writer reaches it.
+  const submittedAt = Date.now();
+  const write = appendAttemptEvents(env.DB, [
+    {
+      source: "reconcile",
+      event,
+      attempt_id: attemptId,
+      delivery_key: deliveryKey,
+      workflow_instance: attemptId,
+      ts_ms: submittedAt,
+      error_code: errorCode,
+      data,
+    },
+  ]).then(() => undefined, () => undefined);
+  routeEventTail = routeEventTail.then(() => write);
+  env.waitUntil?.(routeEventTail);
+  void routeEventTail.catch(() => undefined);
+}
 
 /**
  * The head the row is attributed to: the reviewed head first, the delivery's own
@@ -522,6 +562,14 @@ async function settleLostReplies(
     landed.add("failure-row");
     try {
       await landSettlementEffects(env, handoff, landed, detail, nowMs, { code: "review.paid.reply_lost" }, owned);
+      emitRouteEvent(
+        env,
+        "reconcile_lost_reply_settled",
+        handoff.attemptId,
+        handoff.deliveryKey,
+        { code: "review.paid.reply_lost" },
+        "review.paid.reply_lost",
+      );
       log?.info?.(
         { ...payloadIdentityFields(handoff.payload), attempt_id: handoff.attemptId, error_code: "review.paid.reply_lost" },
         owned
@@ -632,6 +680,10 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         null,
         true,
       );
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "incomplete",
+        landed: [...landed],
+      });
     } catch {
     }
   }
@@ -675,6 +727,10 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
         null,
         true,
       );
+      emitRouteEvent(env, "reconcile_settlement_replayed", handoff.attemptId, handoff.deliveryKey, {
+        lane: "unpublished",
+        landed: [...landed],
+      });
     } catch {
     }
   }
@@ -732,6 +788,7 @@ export async function reconcileReviewRoute(env: ReviewRouteEnv, nowMs = Date.now
   })) {
     try {
       if (!(await restoreCommentClaimForRecovery(env.DB, claim, nowMs))) continue;
+      emitRouteEvent(env, "reconcile_claim_restored", null, deliveryKeyOf(claim.payload), { queued_ms: nowMs });
       await queue.send(claim.payload);
     } catch {
     }

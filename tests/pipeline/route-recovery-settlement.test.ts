@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 
 import "../helpers/cloudflare-workers-mock";
 
-import type { WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
+import type { WorkflowStep, WorkflowStepConfig, WorkflowStepContext } from "cloudflare:workers";
 import { TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_PR_NUMBER, TEST_REPO, createSeededTestD1 } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { createArtifactStore } from "../../src/store/artifact-store";
@@ -254,20 +254,22 @@ function stepHost(options: { failOn?: string; dieOn?: string; inFlight?: boolean
       const config = (typeof configOrCallback === "function" ? {} : configOrCallback) as
         | WorkflowStepConfig
         | undefined;
-      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as () => Promise<
-        unknown
-      >;
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+        ctx: WorkflowStepContext,
+      ) => Promise<unknown>;
       runs.push(name);
       if (options.failOn === name) throw new Error(`${name} failed before it did any work`);
       if (options.dieOn === name) {
-        if (options.inFlight === true) void callback();
+        if (options.inFlight === true) {
+          void callback({ step: { name, count: 0 }, attempt: 0, config: {} } as WorkflowStepContext);
+        }
         throw new Error(`the host died during ${name}`);
       }
       const limit = config?.retries?.limit ?? 0;
       let lastError: unknown;
       for (let attempt = 0; attempt <= limit; attempt += 1) {
         try {
-          return await callback();
+          return await callback({ step: { name, count: attempt }, attempt, config: {} } as WorkflowStepContext);
         } catch (err) {
           lastError = err;
         }
@@ -1343,6 +1345,12 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(abandonmentCount(db, deliveryKeyOf(makePayload()))).toBe(1);
     expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const replayed = routeFactsOf(db, "reconcile_settlement_replayed");
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]!.attempt_id).toBe(FRESH);
+    expect(replayed[0]!.data).toMatchObject({ lane: "incomplete" });
+    expect(replayed[0]!.data.landed).toContain("failure-row");
   });
 
   test("a dead-lettered row stops competing with fresh work", async () => {
@@ -2107,6 +2115,10 @@ describe("a persisted launch that never staged a publication", () => {
     // note: Completed: a second pass writes nothing more.
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
     expect(failureRows(db)).toHaveLength(1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const unpublishedReplays = routeFactsOf(db, "reconcile_settlement_replayed");
+    expect(unpublishedReplays).toHaveLength(1);
+    expect(unpublishedReplays[0]!.data).toMatchObject({ lane: "unpublished" });
   });
 
   /** The reported shape: a persisted launch whose attempt froze a Check identity. */
@@ -3023,6 +3035,10 @@ describe("a launched attempt whose paid reply was lost", () => {
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT + 60_000);
     expect(failureRows(db)).toEqual(settled);
     expect(launchRow(db, attemptId)).toEqual({ state: "failed", result_outcome: "failed" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const lostReplies = routeFactsOf(db, "reconcile_lost_reply_settled");
+    expect(lostReplies).toHaveLength(1);
+    expect(lostReplies[0]!.data).toEqual({ code: "review.paid.reply_lost" });
   });
 
   test("the crash window's handoff is released, and stops being scheduled once its Check concludes", async () => {
@@ -4864,5 +4880,51 @@ describe("the publication-failure settlement under QC scrutiny", () => {
     expect(h.kvPuts.some((put) => put.value === "failed")).toBe(false);
     expect(settlement(db).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(settlement(db).settled_effects!)).toEqual(["failure-row"]);
+  });
+});
+
+/** Every durable route-reconcile fact this database holds, oldest first. */
+function routeFactsOf(
+  db: TestD1,
+  event: string,
+): Array<{ attempt_id: string | null; delivery_key: string | null; data: Record<string, unknown> }> {
+  const rows = db.raw
+    .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+    .all(event) as Array<{ attempt_id: string | null; delivery_key: string | null; data_json: string }>;
+  return rows.map((row) => ({
+    attempt_id: row.attempt_id,
+    delivery_key: row.delivery_key,
+    data: JSON.parse(row.data_json) as Record<string, unknown>,
+  }));
+}
+
+describe("route reconciliation facts are durable events", () => {
+  test("a restored comment claim is one reconcile_claim_restored fact, registered with the invocation", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload({ comment_id: 777 });
+    const at = 2_000_000;
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms, consumed_ms)
+         VALUES (?, ?, ?, ?, 777, 'consumed', ?, 1, 0, 0, 0)`,
+      )
+      .run(TEST_INSTALLATION_ID, TEST_OWNER, TEST_REPO, TEST_PR_NUMBER, JSON.stringify(payload));
+    const env = await h.makeEnv({ DB: db as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      at,
+    );
+    // The write is registered with the scheduled invocation, not awaited by the lane.
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+
+    const restored = routeFactsOf(db, "reconcile_claim_restored");
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.attempt_id).toBeNull();
+    expect(restored[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(restored[0]!.data).toEqual({ queued_ms: at });
   });
 });

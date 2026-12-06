@@ -463,6 +463,34 @@ export async function readKnownStopForCheck(db: D1Like, checkAttemptId: string):
 }
 
 /**
+ * The review attempt a Check row belongs to: `review_checks.id` → its frozen
+ * `(attempt_key, generation)` → `review_launches.attempt_id`. The Check row id
+ * is never an attempt id; `null` means no launch row carries that pair.
+ */
+export async function readReviewAttemptIdForCheck(db: D1Like, checkId: string): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `SELECT l.attempt_id AS attempt_id
+         FROM review_checks c
+         JOIN review_launches l
+           ON l.attempt_key = c.attempt_key AND l.attempt_generation = c.generation
+        WHERE c.id = ?`,
+    )
+    .bind(checkId)
+    .first<{ attempt_id: string }>();
+  return row?.attempt_id ?? null;
+}
+
+/** The review attempt a publication's payload recorded when it was admitted. */
+export async function readReviewAttemptIdForPublication(db: D1Like, publicationId: string): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT payload_json -> '$.admittedAttemptId' AS attempt_id FROM review_publications WHERE id = ?`)
+    .bind(publicationId)
+    .first<{ attempt_id: string | null }>();
+  return typeof row?.attempt_id === "string" && row.attempt_id !== "" ? row.attempt_id : null;
+}
+
+/**
  * Record the head this attempt's checkout actually resolved — the commit its
  * review runs on. Row state, never queue payload (same convention as the
  * observation above), and written by prepare BEFORE the paid step, so recovery

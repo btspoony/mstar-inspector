@@ -1057,9 +1057,12 @@ const saasApp = new Hono<{ Bindings: Env }>()
  */
 export const CHECK_RECOVERY_CRON = "* * * * *";
 
-async function runCheckReconcileStage(env: ScheduledEnv): Promise<void> {
+async function runCheckReconcileStage(
+  env: ScheduledEnv,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
   try {
-    await reconcileReviewChecks(env);
+    await reconcileReviewChecks(env, waitUntil === undefined ? {} : { waitUntil });
   } catch (error) {
     defaultSweepLog.warn(
       {
@@ -1180,7 +1183,8 @@ export default {
   async queue(batch: MessageBatch<ReviewJobPayload>, env: ReviewQueueEnv, ctx: ExecutionContext): Promise<void> {
     await runReviewQueueBatch(batch, env, ctx);
   },
-  async scheduled(controller: ScheduledController, env: ScheduledEnv, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: ScheduledEnv, ctx: ExecutionContext): Promise<void> {
+    const waitUntil = (promise: Promise<unknown>): void => ctx.waitUntil?.(promise);
     if (env.DB) {
       const maintenance = await getMaintenanceMode(env.DB);
       if (maintenanceClosed(maintenance)) {
@@ -1192,7 +1196,7 @@ export default {
       }
     }
     if (controller.cron === CHECK_RECOVERY_CRON) {
-      await runCheckReconcileStage(env);
+      await runCheckReconcileStage(env, waitUntil);
       return;
     }
     const db = env.DB;
@@ -1215,7 +1219,7 @@ export default {
       );
     }
     try {
-      await reconcileReviewLifecycle(env);
+      await reconcileReviewLifecycle(env, { waitUntil });
     } catch (error) {
       defaultSweepLog.warn(
         {
@@ -1232,6 +1236,7 @@ export default {
         REVIEW_QUEUE: env.REVIEW_QUEUE,
         IDEMPOTENCY_KV: routeKv,
         log: defaultSweepLog,
+        waitUntil,
       });
     } catch (error) {
       defaultSweepLog.warn(
