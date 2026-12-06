@@ -733,7 +733,7 @@ function countingDb(db: TestD1): { db: TestD1; statements: () => number } {
 }
 
 describe("the proof wait's per-pass cost (spec §7.9/§7.11.2)", () => {
-  test("an attempt with no journal row pays the same six statements as any wait", async () => {
+  test("an attempt with no journal row pays the same seven statements as any wait", async () => {
     const baseline = countingDb(seededDb());
     await run(baseline.db, { now: () => T0 + 120_000 });
     const selectorOnly = baseline.statements();
@@ -745,7 +745,8 @@ describe("the proof wait's per-pass cost (spec §7.9/§7.11.2)", () => {
 
     expect(summary.examined).toBe(1);
     expect(summary.deferred).toBe(1);
-    expect(dead.statements() - before - selectorOnly).toBe(6);
+    // The seventh prepared statement is the best-effort attempt-log insert.
+    expect(dead.statements() - before - selectorOnly).toBe(7);
     const row = await rawRow(dead.db, id);
     expect(row.next_attempt_ms).toBe(T0 + 120_000 + CHECK_BACKOFF_MS[0]!);
     expect(row.holder).toBeNull();
@@ -767,7 +768,7 @@ describe("the proof wait's per-pass cost (spec §7.9/§7.11.2)", () => {
     );
   });
 
-  test("a journal-present wait costs the probe, the pair gate, the claim, the defer and the bump", async () => {
+  test("a journal-present wait costs the probe, the pair gate, the claim, the defer, the bump and the diagnostic write", async () => {
     const baseline = countingDb(seededDb());
     await run(baseline.db, { now: () => T0 + 120_000 });
     const selectorOnly = baseline.statements();
@@ -779,7 +780,7 @@ describe("the proof wait's per-pass cost (spec §7.9/§7.11.2)", () => {
     const summary = await run(counted.db, { now: () => T0 + 120_000 });
 
     expect(summary.deferred).toBe(1);
-    expect(counted.statements() - before - selectorOnly).toBe(6);
+    expect(counted.statements() - before - selectorOnly).toBe(7);
     expect((await rawRow(counted.db, id)).holder).toBeNull();
   });
 

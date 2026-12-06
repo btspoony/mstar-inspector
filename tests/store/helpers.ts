@@ -207,6 +207,7 @@ function wrapStatement(
 
 function wrapDb(db: Database): TestD1 {
   const boundValueCounts: number[] = [];
+  let batchQueue: Promise<void> = Promise.resolve();
   const handle: TestD1 = {
     raw: db,
     boundValueCounts,
@@ -216,18 +217,25 @@ function wrapDb(db: Database): TestD1 {
       });
     },
     async batch(statements: D1StatementLike[]): Promise<D1BatchResult[]> {
-      db.run("BEGIN");
-      try {
-        const results: D1BatchResult[] = [];
-        for (const stmt of statements) {
-          results.push(await stmt.run());
+      const result = batchQueue.then(async () => {
+        db.run("BEGIN");
+        try {
+          const results: D1BatchResult[] = [];
+          for (const stmt of statements) {
+            results.push(await stmt.run());
+          }
+          db.run("COMMIT");
+          return results;
+        } catch (error) {
+          db.run("ROLLBACK");
+          throw error;
         }
-        db.run("COMMIT");
-        return results;
-      } catch (error) {
-        db.run("ROLLBACK");
-        throw error;
-      }
+      });
+      batchQueue = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result;
     },
   };
   return handle;
