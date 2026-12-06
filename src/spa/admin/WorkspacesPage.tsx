@@ -147,6 +147,7 @@ function OfficialWorkspaceCard({
               ariaLabelKey="admin.workspaces.officialSelectAria"
               placeholderKey="admin.workspaces.officialSelectPlaceholder"
               value={selection}
+              selectedLabel={draft?.name ?? currentName}
               onChange={setDraft}
             />
           </div>
