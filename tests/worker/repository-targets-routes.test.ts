@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test, type Mock } from "bun:test";
 import { Webhooks } from "@octokit/webhooks";
 import worker from "../../src/worker/index";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
@@ -10,6 +10,7 @@ import { testAppPem } from "../helpers/rsa-key";
 import type { Env } from "../../src/worker/env";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import { t } from "../../src/i18n";
+import { logFields } from "../helpers/log-capture";
 
 const SESSION_SECRET = ["test", "targets", "session", "secret", "32-bytes!"].join("-");
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -1444,7 +1445,9 @@ describe("POST /webhook/:workspaceId/:appId — claim enforcement", () => {
       repository: { id: repoId, name: "api", owner: { login: "acme" } },
     });
 
-  function captureWarn(): { warn: ReturnType<typeof mock<(msg: unknown) => void>>; stop: () => void } {
+  type WarnMock = Mock<(msg: unknown) => void>;
+
+  function captureWarn(): { warn: WarnMock; stop: () => void } {
     const warn = mock((_msg: unknown) => {});
     const origWarn = console.warn;
     console.warn = warn;
@@ -1526,14 +1529,8 @@ describe("POST /webhook/:workspaceId/:appId — claim enforcement", () => {
     return { db, botId };
   }
 
-  const warnEvents = (warn: ReturnType<typeof mock<(msg: unknown) => void>>): string[] =>
-    warn.mock.calls.map((call) => {
-      try {
-        return (JSON.parse(String(call[0])) as { event?: string }).event ?? "";
-      } catch {
-        return String(call[0]);
-      }
-    });
+  const warnEvents = (warn: WarnMock): string[] =>
+    warn.mock.calls.map((call) => String(logFields(call[0]).event ?? ""));
 
   test("a claimed repository's delivery is queued", async () => {
     const { db, botId } = await deliveryWorld(OTHER_WS, { claim: true });

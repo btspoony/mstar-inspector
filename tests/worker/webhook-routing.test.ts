@@ -38,6 +38,7 @@ import { readDeliveryEvents } from "../../src/store/attempt-log-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import { createConsumerHarness, loadConsumer } from "../helpers/consumer-harness";
 import { createSeededTestD1, SHA, TEST_APP_ID } from "../helpers/consumer-fixtures";
+import { logFields, logLine } from "../helpers/log-capture";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 const SESSION_SECRET = ["test", "webhook", "session", "secret", "32-by"].join("-");
@@ -834,7 +835,7 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(1);
     expect(rowsAtSend).toBe(1);
-    const logged = warn.mock.calls.map((call) => String(call[0])).join("\n");
+    const logged = warn.mock.calls.map((call) => logLine(call[0])).join("\n");
     expect(logged).toContain("check_attach_failed");
 
     const rows = db.raw
@@ -859,7 +860,7 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     const lines: string[] = [];
     const origLog = console.log;
     console.log = (msg: unknown) => {
-      lines.push(String(msg));
+      lines.push(logLine(msg));
     };
     let res: Response;
     try {
@@ -883,8 +884,12 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     const failures = db.raw.query("SELECT COUNT(*) AS n FROM review_failures").get() as { n: number };
     expect(failures.n).toBe(0);
 
-    expect(lines).toHaveLength(1);
-    const line = JSON.parse(lines[0]!) as Record<string, unknown>;
+    // One route-gate line; the supplemental attempt-event mirror may also log.
+    const gateLines = lines
+      .map((entry) => logFields(entry))
+      .filter((entry) => entry.event === "review_route_gate_closed");
+    expect(gateLines).toHaveLength(1);
+    const line = gateLines[0]!;
     expect(line.event).toBe("review_route_gate_closed");
     expect(line.review_route_workflow).toBe("off");
     expect(line.pr_number).toBe(42);
@@ -1054,9 +1059,10 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
 
     expect(res.status).toBe(413);
     expect(sent).toHaveLength(0);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("webhook_body_too_large"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string; reason: string; detail: string };
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "webhook_body_too_large");
+    expect(fields).toBeDefined();
     expect(fields).toMatchObject({
       event: "webhook_body_too_large",
       reason: "webhook_body_too_large",
@@ -1088,9 +1094,10 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
 
     expect(res.status).toBe(413);
     expect(sent).toHaveLength(0);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("webhook_body_too_large"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string; reason: string; detail: string };
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "webhook_body_too_large");
+    expect(fields).toBeDefined();
     expect(fields).toMatchObject({
       event: "webhook_body_too_large",
       reason: "webhook_body_too_large",
@@ -1130,9 +1137,10 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
 
     expect(res.status).toBe(413);
     expect(sent).toHaveLength(0);
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("webhook_body_too_large"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string; reason: string; detail: string };
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "webhook_body_too_large");
+    expect(fields).toBeDefined();
     expect(fields).toMatchObject({
       event: "webhook_body_too_large",
       reason: "webhook_body_too_large",
@@ -1509,17 +1517,16 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
-    const line = warn.mock.calls
-      .map((call) => String(call[0]))
-      .find((entry) => entry.includes("mention_unresolved"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string; reason: string; detail: string };
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "mention_unresolved");
+    expect(fields).toBeDefined();
     expect(fields).toMatchObject({
       event: "mention_unresolved",
       reason: "mention_unresolved",
     });
-    expect(fields.detail).toContain("workspace_id=default");
-    expect(fields.detail).toContain("app_id=app-x");
+    expect(fields!.detail).toContain("workspace_id=default");
+    expect(fields!.detail).toContain("app_id=app-x");
     const deliveries = db.raw
       .query("SELECT outcome FROM webhook_deliveries")
       .all() as Array<{ outcome: string }>;
@@ -1561,8 +1568,8 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     }
 
     expect(sent).toHaveLength(0);
-    const lines = warn.mock.calls.map((call) => String(call[0]));
-    expect(lines.some((entry) => entry.includes("mention_unresolved"))).toBe(false);
+    const lines = warn.mock.calls.map((call) => logFields(call[0]));
+    expect(lines.some((entry) => entry.event === "mention_unresolved")).toBe(false);
   });
 
   test("a mention on a [bot]-authored PR on an unsynced App stays silent (no mention_unresolved)", async () => {
@@ -1595,8 +1602,8 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
-    const lines = warn.mock.calls.map((call) => String(call[0]));
-    expect(lines.some((entry) => entry.includes("mention_unresolved"))).toBe(false);
+    const lines = warn.mock.calls.map((call) => logFields(call[0]));
+    expect(lines.some((entry) => entry.event === "mention_unresolved")).toBe(false);
   });
 
   test("a mention on a plain issue (no PR thread) stays silent (no mention_unresolved)", async () => {
@@ -1629,8 +1636,8 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
-    const lines = warn.mock.calls.map((call) => String(call[0]));
-    expect(lines.some((entry) => entry.includes("mention_unresolved"))).toBe(false);
+    const lines = warn.mock.calls.map((call) => logFields(call[0]));
+    expect(lines.some((entry) => entry.event === "mention_unresolved")).toBe(false);
   });
 
   test("a sibling App's mention does not trigger this App (GitHub-slug-keyed matching)", async () => {
@@ -1663,8 +1670,8 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
-    const lines = warn.mock.calls.map((call) => String(call[0]));
-    expect(lines.some((entry) => entry.includes("mention_unresolved"))).toBe(false);
+    const lines = warn.mock.calls.map((call) => logFields(call[0]));
+    expect(lines.some((entry) => entry.event === "mention_unresolved")).toBe(false);
   });
 
   test("idempotency: a second identical delivery is KV-skipped", async () => {
@@ -1954,7 +1961,7 @@ describe("installations upsert wiring", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(1);
-    const logged = warn.mock.calls.map((call) => String(call[0])).join("\n");
+    const logged = warn.mock.calls.map((call) => logLine(call[0])).join("\n");
     expect(logged).toContain("installation_upsert_failed");
     expect((db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get() as { n: number }).n).toBe(0);
   });
@@ -2285,7 +2292,7 @@ describe("installation event path", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("accepted");
     expect(sent).toHaveLength(0);
-    const logged = warn.mock.calls.map((call) => String(call[0])).join("\n");
+    const logged = warn.mock.calls.map((call) => logLine(call[0])).join("\n");
     expect(logged).toContain("installation_upsert_failed");
     expect((db.raw.query("SELECT COUNT(*) AS n FROM github_app_installations").get() as { n: number }).n).toBe(0);
   });
@@ -2339,10 +2346,11 @@ describe("per-App pause gate + last_webhook_at (spec 语义锁 B3 / L5)", () => 
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
     expect(appOps(db, appRow.id).last_webhook_at).not.toBeNull();
-    const line = info.mock.calls.map((call) => String(call[0])).find((s) => s.includes("review_paused"));
-    expect(line).toBeDefined();
-    const fields = JSON.parse(line!) as { event: string };
-    expect(fields.event).toBe("review_paused");
+    const fields = info.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "review_paused");
+    expect(fields).toBeDefined();
+    expect(fields!.event).toBe("review_paused");
   });
 
   test("review_global OFF → 2xx ignored, ZERO enqueue, delivery recorded `paused` (never `ok`)", async () => {
@@ -2466,7 +2474,7 @@ describe("per-App pause gate + last_webhook_at (spec 语义锁 B3 / L5)", () => 
       .all(appRow.id) as Array<{ pr_number: number; state: string }>;
     expect(ledger).toEqual([{ pr_number: 42, state: "open" }]);
     expect(appOps(db, appRow.id).last_webhook_at).not.toBeNull();
-    const logged = warn.mock.calls.map((call) => String(call[0])).join("\n");
+    const logged = warn.mock.calls.map((call) => logLine(call[0])).join("\n");
     expect(logged).toContain("review_global_read_failed");
   });
 
@@ -2737,9 +2745,11 @@ describe("target resolution (webhook → review_targets by repository)", () => {
     expect(deliveries(db, appRow.id)).toEqual([{ event_name: "pull_request", outcome: "ignored" }]);
     expect(ledgerCount(db, appRow.id)).toBe(0);
     expect(lastWebhookAt(db, appRow.id)).not.toBeNull();
-    const line = warn.mock.calls.map((call) => String(call[0])).find((s) => s.includes("no_target_for_repo"));
-    expect(line).toBeDefined();
-    expect(JSON.parse(line!).detail).toContain("installation_id=123");
+    const fields = warn.mock.calls
+      .map((call) => logFields(call[0]))
+      .find((entry) => entry.event === "no_target_for_repo");
+    expect(fields).toBeDefined();
+    expect(fields!.detail).toContain("installation_id=123");
   });
 
   test("a bot with NO target ignores the delivery the same way", async () => {
@@ -2762,7 +2772,7 @@ describe("target resolution (webhook → review_targets by repository)", () => {
     expect(sent).toHaveLength(0);
     expect(deliveries(db, appRow.id)).toEqual([{ event_name: "pull_request", outcome: "ignored" }]);
     expect(ledgerCount(db, appRow.id)).toBe(0);
-    expect(warn.mock.calls.map((call) => String(call[0])).join("\n")).toContain("no_target_for_repo");
+    expect(warn.mock.calls.map((call) => logLine(call[0])).join("\n")).toContain("no_target_for_repo");
   });
 
   test("a first delivery onto a historical (NULL repo_id) row CLAIMS the id", async () => {
@@ -2829,7 +2839,7 @@ describe("target resolution (webhook → review_targets by repository)", () => {
     expect(sent).toHaveLength(0);
     expect(deliveries(db, appRow.id)).toEqual([{ event_name: "pull_request", outcome: "paused" }]);
     expect(lastWebhookAt(db, appRow.id)).not.toBeNull();
-    expect(warn.mock.calls.map((call) => String(call[0])).join("\n")).not.toContain("review_global_read_failed");
+    expect(warn.mock.calls.map((call) => logLine(call[0])).join("\n")).not.toContain("review_global_read_failed");
     const bot = db.raw.query("SELECT review_enabled FROM github_apps WHERE id = ?").get(appRow.id) as {
       review_enabled: number;
     };
@@ -4089,9 +4099,9 @@ describe("POST /webhook/:workspaceId/:appId — check_run.rerequested", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
     expect(sent).toHaveLength(0);
-    const lines = warn.mock.calls.map((call) => String(call[0]));
-    expect(lines.some((entry) => entry.includes("check_rerun_lookup_failed"))).toBe(true);
-    expect(lines.some((entry) => entry.includes("check_rerun_no_attempt"))).toBe(false);
+    const lines = warn.mock.calls.map((call) => logFields(call[0]));
+    expect(lines.some((entry) => entry.event === "check_rerun_lookup_failed")).toBe(true);
+    expect(lines.some((entry) => entry.event === "check_rerun_no_attempt")).toBe(false);
     const delivery = db.raw
       .query("SELECT event_name, outcome FROM webhook_deliveries WHERE app_id = ?")
       .get(appRow.id) as { event_name: string; outcome: string };
