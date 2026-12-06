@@ -42,24 +42,46 @@ export type SandboxObserve = {
 const pending = new Map<string, AttemptEventInput[][]>();
 
 /**
- * The last event millisecond issued for each attempt. Every writer of an
- * attempt's facts draws from it (the observer's batches and the Workflow's
- * trace queue), so facts submitted in causal order carry strictly increasing
- * timestamps even while the wall clock is frozen or two writers land in the
- * same millisecond.
+ * The shared event clock of one attempt: the last issued millisecond and the
+ * number of owners still using it. Every writer of an attempt's facts draws
+ * from it (the observer's batches and the Workflow's trace queue), so facts
+ * submitted in causal order carry strictly increasing timestamps even while
+ * the wall clock is frozen or two writers land in the same millisecond.
  */
-const lastEventMs = new Map<string, number>();
+type AttemptEventClock = { last: number; owners: number };
+const eventClocks = new Map<string, AttemptEventClock>();
 
-/** The next strictly increasing event millisecond for this attempt. */
+/**
+ * The next strictly increasing event millisecond for this attempt. An attempt
+ * with no acquired owner (an observer used outside a Workflow) gets ONE
+ * implicit observer owner, so a later invocation release cannot delete a clock
+ * that is still stamping.
+ */
 export function nextAttemptEventMs(attemptId: string): number {
-  const next = Math.max(Date.now(), (lastEventMs.get(attemptId) ?? 0) + 1);
-  lastEventMs.set(attemptId, next);
-  return next;
+  const clock = eventClocks.get(attemptId) ?? { last: 0, owners: 1 };
+  clock.last = Math.max(Date.now(), clock.last + 1);
+  eventClocks.set(attemptId, clock);
+  return clock.last;
 }
 
-/** Forget the attempt's clock once its invocation is done. */
+/**
+ * One invocation takes ownership of the attempt's clock and raises it to the
+ * persisted floor. Overlapping invocations of the same attempt each hold an
+ * owner, so an older invocation's tail release cannot erase a live clock.
+ */
+export function acquireAttemptEventClock(attemptId: string, floorMs: number | null): void {
+  const clock = eventClocks.get(attemptId) ?? { last: 0, owners: 0 };
+  if (floorMs !== null && floorMs > clock.last) clock.last = floorMs;
+  clock.owners += 1;
+  eventClocks.set(attemptId, clock);
+}
+
+/** Drop one owner; the clock is deleted only when none remains. */
 export function releaseAttemptEventClock(attemptId: string): void {
-  lastEventMs.delete(attemptId);
+  const clock = eventClocks.get(attemptId);
+  if (clock === undefined) return;
+  clock.owners -= 1;
+  if (clock.owners <= 0) eventClocks.delete(attemptId);
 }
 
 /**
@@ -92,12 +114,6 @@ export async function readAttemptEventClock(
   } finally {
     clearTimeout(timer);
   }
-}
-
-/** Seed the in-memory clock from the persisted floor (a lower floor is ignored). */
-export function seedAttemptEventClock(attemptId: string, floorMs: number | null): void {
-  if (floorMs === null) return;
-  if (floorMs > (lastEventMs.get(attemptId) ?? 0)) lastEventMs.set(attemptId, floorMs);
 }
 
 /**

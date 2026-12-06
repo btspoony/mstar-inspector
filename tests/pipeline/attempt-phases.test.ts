@@ -26,7 +26,11 @@ import { REDACTED } from "../../src/pipeline/redact";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import { inlineWorkflowStep } from "../helpers/workflow-route";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
-import { nextAttemptEventMs, releaseAttemptEventClock } from "../../src/pipeline/sandbox-observer";
+import {
+  acquireAttemptEventClock,
+  nextAttemptEventMs,
+  releaseAttemptEventClock,
+} from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
@@ -6654,6 +6658,7 @@ describe("the Workflow's durable step trace", () => {
 
   test("a blocked trace write never blocks a step and keeps its submission timestamp", async () => {
     await withFrozenClock(async (clock) => {
+      const clockAttempt = "attempt-4b-clock-blocked";
       const { deps, db, pending } = await traceDeps();
       const submittedAt = clock.now;
       const eventStatements = new WeakSet<object>();
@@ -6673,8 +6678,6 @@ describe("the Workflow's durable step trace", () => {
         },
       };
       deps.env = { ...deps.env, DB: blocking as never };
-      // Start this attempt's logical clock at the frozen instant.
-      releaseAttemptEventClock(ATTEMPT_ID);
       const store = new Map<string, unknown>([
         [
           "prepare",
@@ -6687,7 +6690,8 @@ describe("the Workflow's durable step trace", () => {
         ],
       ]);
 
-      await runReviewAttemptWorkflow(deps, makeRef(makePayload()), stepStore(store), async () => {});
+      const ref = { ...makeRef(makePayload()), attemptId: clockAttempt };
+      await runReviewAttemptWorkflow(deps, ref, stepStore(store), async () => {});
 
       // The invocation returned while its trace write is still pending, and
       // `waitUntil` owns that lifetime.
@@ -6703,7 +6707,7 @@ describe("the Workflow's durable step trace", () => {
 
       const rows = db.raw
         .prepare("SELECT event, ts_ms FROM review_attempt_events WHERE attempt_id = ? ORDER BY id")
-        .all(ATTEMPT_ID) as Array<{ event: string; ts_ms: number }>;
+        .all(clockAttempt) as Array<{ event: string; ts_ms: number }>;
       expect(rows.map((row) => [row.event, row.ts_ms])).toEqual([
         ["workflow_step_started", submittedAt],
         ["workflow_step_completed", submittedAt + 1],
@@ -7014,7 +7018,7 @@ describe("the Workflow's durable step trace", () => {
 
   test("the logical clock is released only after the trace tail drains", async () => {
     await withFrozenClock(async (clock) => {
-      releaseAttemptEventClock(ATTEMPT_ID);
+      const clockAttempt = "attempt-4b-clock-tail";
       const { deps, db, pending } = await traceDeps();
       const eventStatements = new WeakSet<object>();
       const gate = Promise.withResolvers<void>();
@@ -7042,17 +7046,44 @@ describe("the Workflow's durable step trace", () => {
         ],
       ]);
 
-      await runReviewAttemptWorkflow(deps, makeRef(makePayload()), stepStore(store), async () => {});
+      const ref = { ...makeRef(makePayload()), attemptId: clockAttempt };
+      await runReviewAttemptWorkflow(deps, ref, stepStore(store), async () => {});
 
       // The trace tail is still pending: the clock has NOT been released, so a
       // fact submitted now still lands after the workflow's facts.
-      expect(nextAttemptEventMs(ATTEMPT_ID)).toBeGreaterThan(clock.now);
+      expect(nextAttemptEventMs(clockAttempt)).toBeGreaterThan(clock.now);
 
       gate.resolve();
       await Promise.allSettled(pending);
 
       // The release was chained on the drained tail and owned by the sink.
-      expect(nextAttemptEventMs(ATTEMPT_ID)).toBe(clock.now);
+      expect(nextAttemptEventMs(clockAttempt)).toBe(clock.now);
+    });
+  });
+
+  test("an older invocation's tail release cannot erase a newer overlapping clock", async () => {
+    await withFrozenClock(async (clock) => {
+      const clockAttempt = "attempt-4b-clock-overlap";
+
+      acquireAttemptEventClock(clockAttempt, null); // invocation A starts
+      const aFirst = nextAttemptEventMs(clockAttempt);
+      const aLast = nextAttemptEventMs(clockAttempt);
+      expect(aLast).toBe(aFirst + 1);
+
+      acquireAttemptEventClock(clockAttempt, null); // invocation B overlaps
+      const bFirst = nextAttemptEventMs(clockAttempt);
+      expect(bFirst).toBeGreaterThan(aLast);
+
+      // A's trace tail drains while B is still live.
+      releaseAttemptEventClock(clockAttempt);
+      const bNext = nextAttemptEventMs(clockAttempt);
+      expect(bNext).toBe(bFirst + 1);
+      expect(bNext).toBeGreaterThan(aLast);
+      expect(bNext).toBeGreaterThan(clock.now);
+
+      // B's tail drains: the last owner release deletes the clock.
+      releaseAttemptEventClock(clockAttempt);
+      expect(nextAttemptEventMs(clockAttempt)).toBe(clock.now);
     });
   });
 });

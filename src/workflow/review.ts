@@ -40,11 +40,11 @@ import {
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
 import {
+  acquireAttemptEventClock,
   drainSandboxDiagnostics,
   nextAttemptEventMs,
   readAttemptEventClock,
   releaseAttemptEventClock,
-  seedAttemptEventClock,
 } from "../pipeline/sandbox-observer";
 import { appendAttemptEvents, appendSettlementFinished } from "../store/attempt-log-store";
 import type { AttemptEventInput } from "../contracts/log-event";
@@ -641,9 +641,11 @@ export async function runReviewAttemptWorkflow(
   enqueueSuccessor: SuccessorQueue,
 ): Promise<void> {
   // A resumed invocation must not issue timestamps before facts already written
-  // for this attempt: seed the logical clock from the persisted floor. One
-  // bounded, best-effort read at workflow start (outside every domain step).
-  seedAttemptEventClock(
+  // for this attempt: acquire the shared clock (one owner) seeded from the
+  // persisted floor. One bounded, best-effort read at workflow start, outside
+  // every domain step. Overlapping invocations each hold their own owner, so a
+  // tail release decrements rather than erasing a live clock.
+  acquireAttemptEventClock(
     ref.attemptId,
     await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
   );
