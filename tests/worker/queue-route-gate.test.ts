@@ -143,6 +143,25 @@ describe("the fifteen-minute cron's attempt-log prune", () => {
     return { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
   }
 
+  /** Count every prune statement the invocation prepares; optionally make it throw. */
+  function pruneCounting(db: TestD1, onPrune?: () => never): { db: TestD1; calls: { count: number } } {
+    const calls = { count: 0 };
+    return {
+      calls,
+      db: {
+        raw: db.raw,
+        batch: db.batch.bind(db),
+        prepare(sql: string) {
+          if (sql.includes("DELETE FROM review_attempt_events")) {
+            calls.count += 1;
+            onPrune?.();
+          }
+          return db.prepare(sql);
+        },
+      } as unknown as TestD1,
+    };
+  }
+
   async function seedEvent(db: TestD1, deliveryKey: string, tsMs: number): Promise<void> {
     await appendAttemptEvents(db, [
       { source: "webhook", event: "webhook_enqueued", delivery_key: deliveryKey, data: {}, ts_ms: tsMs },
@@ -156,7 +175,13 @@ describe("the fifteen-minute cron's attempt-log prune", () => {
     await seedEvent(db, "expired", now - 31 * DAY_MS);
     await seedEvent(db, "fresh", now - 1 * DAY_MS);
 
-    await worker.scheduled({ cron: CRON } as never, { DB: db } as never, scheduledCtx());
+    const counted = pruneCounting(db);
+    await worker.scheduled({ cron: CRON } as never, { DB: counted.db } as never, scheduledCtx());
+    expect(counted.calls.count).toBe(1);
+
+    // The every-minute Check lane is not a retention pass.
+    await worker.scheduled({ cron: "* * * * *" } as never, { DB: counted.db } as never, scheduledCtx());
+    expect(counted.calls.count).toBe(1);
 
     const rows = db.raw
       .query("SELECT delivery_key FROM review_attempt_events ORDER BY delivery_key")
@@ -168,18 +193,14 @@ describe("the fifteen-minute cron's attempt-log prune", () => {
   test("a throwing prune warns and leaves the invocation alive", async () => {
     reset();
     const db = createMigratedTestD1();
-    const failing = {
-      raw: db.raw,
-      batch: db.batch.bind(db),
-      prepare(sql: string) {
-        if (sql.includes("DELETE FROM review_attempt_events")) throw new Error("prune unavailable");
-        return db.prepare(sql);
-      },
-    };
+    const counted = pruneCounting(db, () => {
+      throw new Error("prune unavailable");
+    });
 
     await expect(
-      worker.scheduled({ cron: CRON } as never, { DB: failing } as never, scheduledCtx()),
+      worker.scheduled({ cron: CRON } as never, { DB: counted.db } as never, scheduledCtx()),
     ).resolves.toBeUndefined();
+    expect(counted.calls.count).toBe(1);
     expect(warnLines.some((line) => line.includes("ops_attempt_log_prune_failed"))).toBe(true);
   });
 });

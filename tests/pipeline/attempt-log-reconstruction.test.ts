@@ -79,6 +79,7 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
     // refused, then loses its reply.
     const paidReached = Promise.withResolvers<void>();
     const paidRelease = Promise.withResolvers<void>();
+    const invoked: Array<{ method: "provision" | "run_command" | "run_marked"; command: string }> = [];
     const lifecycleScript: AdapterScript = {
       begin: async (identity) => ({
         kind: "ready",
@@ -96,11 +97,18 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
       createAppCommenter: () => commenter,
       startAttempt: h.overrides.startAttempt,
       getSandbox: async () => ({
-        provision: (marker: string, opts?: unknown) => h.fakeSandbox.provision(marker, opts),
-        runCommand: (command: string, opts?: unknown) => h.fakeSandbox.runCommand(command, opts),
+        provision: (marker: string, opts?: unknown) => {
+          invoked.push({ method: "provision", command: marker });
+          return h.fakeSandbox.provision(marker, opts);
+        },
+        runCommand: (command: string, opts?: unknown) => {
+          invoked.push({ method: "run_command", command });
+          return h.fakeSandbox.runCommand(command, opts);
+        },
         destroy: () => h.fakeSandbox.destroy(),
         destroyMarked: (marker: string) => h.fakeSandbox.destroyMarked(marker),
         runMarked: async (marker: string, command: string, opts?: unknown) => {
+          invoked.push({ method: "run_marked", command });
           if (!command.includes(RUNNER_PATH)) return h.fakeSandbox.runMarked(marker, command, opts);
           paidReached.resolve();
           await paidRelease.promise;
@@ -162,12 +170,12 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
     expect(paidLost).toBeLessThan(settlementPath);
     expect(settlementPath).toBeLessThan(settlementFinished);
 
-    // I9: the paid reply-lost is ONE command fact, never a second.
-    expect(
-      events.filter(
-        (event) => event.event === "sandbox_command_finished" && event.data.paid === true,
-      ),
-    ).toHaveLength(1);
+    // I9: every command the fixture invoked has exactly one durable fact, in
+    // invocation order, including the pre-run commands and the paid reply-lost.
+    const commandEvents = events.filter((event) => event.event === "sandbox_command_finished");
+    expect(commandEvents.map((event) => event.data.method)).toEqual(invoked.map((call) => call.method));
+    expect(commandEvents.map((event) => event.data.command)).toEqual(invoked.map((call) => call.command));
+    expect(commandEvents.filter((event) => event.data.paid === true)).toHaveLength(1);
     // Every envelope carries this attempt's identity, and no synthetic secret.
     for (const event of events) {
       expect(event.attempt_id === attemptId || event.delivery_key === firstKey).toBe(true);
@@ -215,15 +223,22 @@ describe("the PR #984 reply-lost sequence reconstructs from durable events alone
     });
     await drain(waits);
 
-    // ── The final fact still comes from the public read, bound to this attempt.
+    // ── The final fact still comes from the public read, bound to this attempt,
+    // and the concluded Check sorts AFTER the settlement in the SAME ordered read.
     events = await readAttemptEvents(db, attemptId);
-    const concluded = events.find(
+    const settledAt = events.findIndex((event) => event.event === "workflow_settlement_finished");
+    const concludedAt = events.findIndex(
       (event) => event.event === "check_recovery_finished" && event.data.outcome === "concluded",
     );
-    expect(concluded).toBeDefined();
-    expect(concluded!.attempt_id).toBe(attemptId);
-    expect(concluded!.data.check_id).toBe(check.id);
-    expect(concluded!.data.desired).toBe("failure");
+    expect(settledAt).toBeGreaterThanOrEqual(0);
+    expect(concludedAt).toBeGreaterThan(settledAt);
+    const concluded = events[concludedAt]!;
+    expect(concluded.attempt_id).toBe(attemptId);
+    expect(concluded.data.check_id).toBe(check.id);
+    expect(concluded.data.desired).toBe("failure");
+    for (const event of events) {
+      expect(event.attempt_id === attemptId || event.delivery_key === firstKey).toBe(true);
+    }
     expect(JSON.stringify(events)).not.toContain(SYNTHETIC_SECRET);
   }, 30_000);
 });
