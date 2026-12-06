@@ -4944,6 +4944,22 @@ describe("fingerprint choke point (S-1)", () => {
 
 
 describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
+  function trackCaught<T>(promise: Promise<T>, assign: (caught: Promise<T>) => void): Promise<T> {
+    return new Proxy(promise, {
+      get(target, property) {
+        if (property === "catch") {
+          return (...args: Parameters<Promise<T>["catch"]>) => {
+            const caught = target.catch(...args);
+            assign(caught as Promise<T>);
+            return caught;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+
   test("recheck round with an open prior row: recheck input rides the runner, closure renders the verified fix, resolution runs discovery then resolve", async () => {
     h.sandbox.diffStdout = VALID_DIFF;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
@@ -5655,6 +5671,10 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     seedCheckBudget(db, "review.check.terminalize_timeout_ms", "1000");
     const parked = Promise.withResolvers<void>();
     const handed: Array<Promise<unknown>> = [];
+    const terminalizeCaught: Promise<void>[] = [];
+    const terminalize = trackCaught(parked.promise.then(() => {}), (caught) => {
+      terminalizeCaught.push(caught);
+    });
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
       h.testLog,
@@ -5668,9 +5688,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
             headSha: SHA,
             lease: { holder: "h", epoch: 1, untilMs: 1 },
           })),
-          terminalize: mock(async () => {
-            await parked.promise;
-          }),
+          terminalize: mock(() => terminalize),
         },
       },
       {
@@ -5682,7 +5700,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(handed.length).toBeGreaterThan(0);
+    expect(terminalizeCaught.some((promise) => handed.includes(promise))).toBe(true);
     const overruns = h.logLines.filter((l) => l.level === "warn" && l.msg.includes("exceeded its budget"));
     expect(overruns).toHaveLength(1);
     expect(overruns[0]!.fields).toMatchObject({ attempt_id: "attempt-1" });
@@ -5739,6 +5757,10 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
       seedCheckBudget(db, "review.check.terminalize_timeout_ms", String(configured));
       seedCheckBudget(db, "review.check.update_timeout_ms", "500");
       const handed: Array<Promise<unknown>> = [];
+      const terminalizeCaught: Promise<void>[] = [];
+      const terminalize = trackCaught(Promise.withResolvers<void>().promise, (caught) => {
+        terminalizeCaught.push(caught);
+      });
       const consumer = createReviewConsumer(
         await h.makeEnv({ DB: db as never }),
         h.testLog,
@@ -5752,9 +5774,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
               headSha: SHA,
               lease: { holder: "h", epoch: 1, untilMs: 1 },
             })),
-            terminalize: mock(async () => {
-              await Promise.withResolvers<void>().promise;
-            }),
+            terminalize: mock(() => terminalize),
           },
         },
         { waitUntil: (promise) => { handed.push(promise); } },
@@ -5766,7 +5786,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
 
       expect(elapsed, `configured ${configured}ms`).toBeGreaterThanOrEqual(configured);
       expect(elapsed, `configured ${configured}ms`).toBeLessThan(configured + 600);
-      expect(handed.length).toBeGreaterThan(0);
+      expect(terminalizeCaught.some((promise) => handed.includes(promise))).toBe(true);
       const overruns = h.logLines.filter((l) => l.level === "warn" && l.msg.includes("exceeded its budget"));
       expect(overruns).toHaveLength(1);
       expect(reviewCount(db)).toBe(1);
