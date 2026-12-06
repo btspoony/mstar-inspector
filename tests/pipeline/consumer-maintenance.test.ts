@@ -12,6 +12,8 @@ import {
 } from "../helpers/consumer-harness";
 import { createSeededTestD1 } from "../helpers/consumer-fixtures";
 
+const flushLog = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
 function deferLog(lines: ConsumerLogFields[]): ConsumerLog {
   const record = (fields: ConsumerLogFields) => {
     if (fields.event === "maintenance_defer") lines.push(fields);
@@ -33,9 +35,10 @@ describe("the queue maintenance gate", () => {
   test("a closed window retries every delivery and processes none", async () => {
     const h = createConsumerHarness();
     const lines: ConsumerLogFields[] = [];
+    const db = await closedWindowDB();
     const { createReviewConsumer } = await loadConsumer();
     const consumer = createReviewConsumer(
-      await h.makeEnv({ DB: (await closedWindowDB()) as never }),
+      await h.makeEnv({ DB: db as never }),
       deferLog(lines),
       h.overrides,
     );
@@ -49,6 +52,18 @@ describe("the queue maintenance gate", () => {
     expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 300 }]);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ event: "maintenance_defer", queue: "review-queue", batch_size: 1 });
+    await flushLog();
+    const retry = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_guard_retry'")
+      .all() as Array<{ data_json: string }>;
+    expect(retry).toHaveLength(1);
+    expect(JSON.parse(retry[0]!.data_json)).toEqual({
+      delay_s: 300,
+      delivery_attempt: 1,
+      held_head_sha: null,
+      claim_restored: null,
+      reason: "maintenance",
+    });
   });
 
   test("a runtime without message.retry records the delivery loss and acks", async () => {
@@ -83,6 +98,16 @@ describe("the queue maintenance gate", () => {
     expect(String(rows[0]!.error)).toContain("maintenance_window");
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ event: "maintenance_defer", queue: "review-queue", batch_size: 1 });
+    await flushLog();
+    const settled = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_maintenance_settled'")
+      .all() as Array<{ data_json: string }>;
+    expect(settled).toHaveLength(1);
+    expect(JSON.parse(settled[0]!.data_json)).toEqual({
+      failure_id: null,
+      attempts: 1,
+      detail: "review.delivery.deferred",
+    });
   });
 
   test("a delivery on its last platform attempt is recorded and acked instead of retried", async () => {
@@ -129,6 +154,24 @@ describe("the queue maintenance gate", () => {
     expect(h.messageRetryCalls).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(0);
     expect(h.sandbox.calls).toHaveLength(0);
+    await flushLog();
+    const faults = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'side_store_fault'")
+      .all() as Array<{ data_json: string }>;
+    expect(faults).toHaveLength(1);
+    expect(JSON.parse(faults[0]!.data_json)).toEqual({
+      store: "review_failures",
+      op: "write",
+      detail: "failure store unavailable",
+    });
+    const thrown = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_delivery_thrown'")
+      .all() as Array<{ data_json: string }>;
+    expect(thrown).toHaveLength(1);
+    expect(JSON.parse(thrown[0]!.data_json)).toMatchObject({
+      handler: "maintenance",
+      detail: "failure store unavailable",
+    });
   });
 
   test("an unreadable window defers too — an unknowable fence is not open", async () => {

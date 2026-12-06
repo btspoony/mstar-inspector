@@ -1,4 +1,15 @@
-import { StrictMode, createElement, type ComponentType } from "react";
+import {
+  StrictMode,
+  Suspense,
+  lazy,
+  createElement,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type MouseEvent,
+} from "react";
 import { createRoot } from "react-dom/client";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
@@ -6,16 +17,39 @@ import "../styles/shadcn-theme.css";
 import { t, type Locale } from "../../i18n";
 import { otherLocale } from "../shell";
 import { readBoot } from "../boot";
-import { BotsPage } from "./BotsPage";
-import { DataUpgradePage } from "./DataUpgradePage";
-import { FlagsPage } from "./FlagsPage";
-import { RuntimePage } from "./RuntimePage";
-import { QuotaVersionsPage } from "./QuotaVersionsPage";
-import { SupportGrantsPage } from "./SupportGrantsPage";
-import { UsagePage } from "./UsagePage";
-import { UsersPage } from "./UsersPage";
-import { WorkspacesPage } from "./WorkspacesPage";
+import { bootstrapSpa } from "../bootstrap";
+import { PageSkeleton } from "../components/state/PageSkeleton";
 import { ADMIN_PAGES, type AdminPageId } from "./pages";
+
+// Every console screen is its own chunk: the shell paints first, then the
+// addressed screen's code arrives.
+const FlagsPage = lazy(() =>
+  import("./FlagsPage").then((module) => ({ default: module.FlagsPage })),
+);
+const RuntimePage = lazy(() =>
+  import("./RuntimePage").then((module) => ({ default: module.RuntimePage })),
+);
+const WorkspacesPage = lazy(() =>
+  import("./WorkspacesPage").then((module) => ({ default: module.WorkspacesPage })),
+);
+const BotsPage = lazy(() =>
+  import("./BotsPage").then((module) => ({ default: module.BotsPage })),
+);
+const UsagePage = lazy(() =>
+  import("./UsagePage").then((module) => ({ default: module.UsagePage })),
+);
+const QuotaVersionsPage = lazy(() =>
+  import("./QuotaVersionsPage").then((module) => ({ default: module.QuotaVersionsPage })),
+);
+const UsersPage = lazy(() =>
+  import("./UsersPage").then((module) => ({ default: module.UsersPage })),
+);
+const SupportGrantsPage = lazy(() =>
+  import("./SupportGrantsPage").then((module) => ({ default: module.SupportGrantsPage })),
+);
+const DataUpgradePage = lazy(() =>
+  import("./DataUpgradePage").then((module) => ({ default: module.DataUpgradePage })),
+);
 
 const SCREENS: Record<AdminPageId, ComponentType<{ locale: Locale }>> = {
   flags: FlagsPage,
@@ -29,11 +63,45 @@ const SCREENS: Record<AdminPageId, ComponentType<{ locale: Locale }>> = {
   "data-upgrades": DataUpgradePage,
 };
 
+function useAdminPathname(): string {
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+  useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  return pathname;
+}
+
+/**
+ * Console navigation keeps the document: push the console address, then fire
+ * the same synthetic `popstate` the dashboard router fires, so both routers
+ * observe one navigation contract. Modified and middle clicks stay native.
+ */
+export function adminNavigate(href: string, event: MouseEvent<HTMLAnchorElement>): void {
+  if (event.defaultPrevented) return;
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const url = new URL(href, window.location.origin);
+  if (url.origin !== window.location.origin || !url.pathname.startsWith("/_internal_admin")) return;
+  event.preventDefault();
+  if (url.pathname === window.location.pathname) return;
+  window.history.pushState(null, "", href);
+  window.dispatchEvent(new window.PopStateEvent("popstate"));
+}
+
 export function App() {
   const boot = readBoot();
   const locale = boot.locale;
-  const segment = window.location.pathname.split("/").filter(Boolean)[1];
-  const page = ADMIN_PAGES.find((entry) => entry.id === segment) ?? ADMIN_PAGES[0];
+  const pathname = useAdminPathname();
+  const segment = pathname.split("/").filter(Boolean)[1];
+  const page =
+    ADMIN_PAGES.find((entry) => entry.id === segment) ?? ADMIN_PAGES[0];
+  const announcedOn = useRef(page.id);
+  useLayoutEffect(() => {
+    if (announcedOn.current === page.id) return;
+    announcedOn.current = page.id;
+    document.getElementById("main")?.focus();
+  }, [page.id]);
 
   return (
     <div className="admin">
@@ -58,13 +126,20 @@ export function App() {
             key={entry.id}
             href={`/_internal_admin/${entry.id}`}
             aria-current={entry.id === page.id ? "page" : undefined}
+            onClick={(event) => adminNavigate(`/_internal_admin/${entry.id}`, event)}
           >
             {t(locale, entry.labelKey)}
           </a>
         ))}
       </nav>
-      <main className="admin-main rounded-(--radius-container) border border-(--border-default)">
-        {createElement(SCREENS[page.id], { locale })}
+      <main
+        id="main"
+        tabIndex={-1}
+        className="admin-main rounded-(--radius-container) border border-(--border-default) outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset"
+      >
+        <Suspense fallback={<PageSkeleton locale={locale} kind="table" />}>
+          {createElement(SCREENS[page.id], { locale })}
+        </Suspense>
       </main>
     </div>
   );
@@ -72,9 +147,11 @@ export function App() {
 
 const root = typeof document === "undefined" ? null : document.getElementById("root");
 if (root) {
-  createRoot(root).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+  void bootstrapSpa(root, readBoot().locale, "admin", (element) => {
+    createRoot(element).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  });
 }

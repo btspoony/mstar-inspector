@@ -79,6 +79,8 @@ type AttemptSeed = {
   settlingMs?: number | null;
   settledMs: number | null;
   settledEffects?: string[] | null;
+  /** Raw `settled_effects` text, for shapes the settlement writer never emits. */
+  settledEffectsJson?: string | null;
   check?: { key: string; generation: number; terminalMs: number | null; recoveryState?: string };
   omitCheckRow?: boolean;
 };
@@ -86,13 +88,15 @@ type AttemptSeed = {
 function seedAttempt(db: TestD1, seed: AttemptSeed): void {
   const payload: ReviewJobPayload = { ...PAYLOAD, head_sha: seed.headSha ?? PAYLOAD.head_sha };
   const settlementRecord =
-    seed.settledEffects === undefined
-      ? seed.settledMs === null
-        ? null
-        : JSON.stringify(["publication"])
-      : seed.settledEffects === null
-        ? null
-        : JSON.stringify(seed.settledEffects);
+    seed.settledEffectsJson !== undefined
+      ? seed.settledEffectsJson
+      : seed.settledEffects === undefined
+        ? seed.settledMs === null
+          ? null
+          : JSON.stringify(["publication"])
+        : seed.settledEffects === null
+          ? null
+          : JSON.stringify(seed.settledEffects);
   db.raw
     .prepare(
       `INSERT INTO review_attempt_handoffs
@@ -607,6 +611,39 @@ describe("GET /_internal_admin/api/runtime/duration-report", () => {
       unsettled: 0,
       "pre-prepare": 0,
     });
+  });
+
+  test("the settlement record is a top-level JSON array — every other shape is excluded, never a 500", async () => {
+    const cases: Array<{ label: string; json: string | null; measured: boolean }> = [
+      { label: "an empty array still records the settlement", json: "[]", measured: true },
+      { label: "an array of landed effects", json: '["publication"]', measured: true },
+      { label: "an array of arrays is still an array", json: '[["publication"]]', measured: true },
+      { label: "an object is not the record", json: '{"effects":["publication"]}', measured: false },
+      { label: "a scalar string is not the record", json: '"publication"', measured: false },
+      { label: "JSON null is not the record", json: "null", measured: false },
+      { label: "malformed text is not the record and does not fail the read", json: '{"effects":', measured: false },
+      { label: "NULL is no record", json: null, measured: false },
+    ];
+    for (const entry of cases) {
+      const db = fixture();
+      const t0 = Date.now() - 3_600_000;
+      seedAttempt(db, {
+        attemptId: "settlement-shape",
+        enqueuedMs: t0,
+        admittedMs: t0,
+        persistedMs: t0 + 20_000,
+        settledMs: t0 + 30_000,
+        settledEffectsJson: entry.json,
+      });
+      const res = await getReport(db);
+      expect(res.status, entry.label).toBe(200);
+      const body = (await res.json()) as {
+        sampleSize: number;
+        excluded: Record<string, number>;
+      };
+      expect(body.sampleSize, entry.label).toBe(entry.measured ? 1 : 0);
+      expect(body.excluded["no-settlement-record"], entry.label).toBe(entry.measured ? 0 : 1);
+    }
   });
 
   test("the completion record is the discharge, for either lane", async () => {

@@ -17,7 +17,7 @@
  * Manifest pages stay zero client runtime — pre-paint bootstrap snippet only;
  * no bundle, no build chain, no new dependencies.
  */
-import { t, type Locale } from "../i18n";
+import { t, type Locale } from "../i18n/server";
 import type { SsrTheme } from "./ssr-tokens.generated";
 import { ssrTokenValues } from "./ssr-tokens.generated";
 

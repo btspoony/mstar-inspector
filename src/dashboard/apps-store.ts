@@ -17,6 +17,7 @@ import {
 import { repoAdmissionSql } from "./targets-store";
 import { readBotSetupReadiness } from "./bot-setup-readiness";
 import { pendingUnknownPredicate } from "../store/inflight-store";
+import { runD1Batch } from "../store/d1-batch";
 import type { DeploymentMode } from "../worker/env";
 import type { WorkspaceRole } from "./workspace-store";
 
@@ -74,6 +75,17 @@ export type AppClientCredentialsOutcome =
  * LEFT JOIN breaks the read's type rather than binding `undefined`.
  */
 export type GithubAppTenantRow = GithubAppRow & { workspace_id: string };
+
+/**
+ * One row of a workspace's visible-App set (`WORKSPACE_APPS_SQL`): the App's
+ * columns, the workspace that OWNS it, and whether this workspace installed
+ * it. An install-only App answers `workspace_id` NULL — this workspace neither
+ * owns nor maps it — so the type keeps the nullability the SQL can produce.
+ */
+export type WorkspaceAppRow = Omit<GithubAppTenantRow, "workspace_id"> & {
+  workspace_id: string | null;
+  installed: number;
+};
 
 /**
  * A bot-scoped read (SCOPED_BOT_SQL / VISIBLE_BOT_SQL): the BOT's own columns
@@ -502,12 +514,6 @@ function toPendingUnknownSettlements(
   }));
 }
 
-function pullRequestWindowSql(repoPredicate: string, scope: LedgerScope): string {
-  return `SELECT owner, repo, pr_number FROM pull_requests
-  WHERE ${ledgerScopeSql("pull_requests", scope)}${repoPredicate}
-  ORDER BY ${PULL_REQUEST_LEDGER_ORDER} LIMIT ?`;
-}
-
 function pullRequestExistsSql(scope: LedgerScope): string {
   return `SELECT 1 AS found FROM pull_requests p
   WHERE ${ledgerScopeSql("p", scope)} AND p.owner = ? AND p.repo = ? AND p.pr_number = ? LIMIT 1`;
@@ -566,6 +572,7 @@ export type DeliveryFilters = {
   eventName: string | null;
   limit: number;
   offset: number;
+  includeFacets?: boolean;
 };
 
 /** One filtered page of deliveries plus the unpaged, matching total. */
@@ -1123,6 +1130,133 @@ function installStateSweep(db: AppsStoreD1, appId: string): AppsStoreStatement[]
 
 
 /**
+ * One verified delivery row. The outcome is checked here, in the builder, so a
+ * refusal leaves the whole bookkeeping batch unwritten.
+ */
+function deliveryInsertStatement(db: AppsStoreD1, input: RecordDeliveryInput): AppsStoreStatement {
+  if (!DELIVERY_OUTCOMES.includes(input.outcome)) {
+    throw new Error(
+      `apps-store: outcome ${JSON.stringify(input.outcome)} is not on the producer vocabulary (${DELIVERY_OUTCOMES.join(" | ")}) — zero rows written`,
+    );
+  }
+  const eventName = input.eventName === null ? null : truncateBounded(input.eventName, EVENT_NAME_MAX_LENGTH);
+  const repositoryFullName =
+    input.repositoryFullName === null
+      ? null
+      : truncateBounded(input.repositoryFullName, REPOSITORY_FULL_NAME_MAX_LENGTH);
+  const reason = input.reason === null ? null : truncateBounded(input.reason, DELIVERY_REASON_MAX_LENGTH);
+  return db
+    .prepare(
+      `INSERT INTO webhook_deliveries (id, app_id, event_name, outcome, status_code, repository_full_name, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      input.appId,
+      eventName,
+      input.outcome,
+      input.statusCode,
+      repositoryFullName,
+      reason,
+    );
+}
+
+function pullRequestUpsertStatement(db: AppsStoreD1, input: UpsertPullRequestInput): AppsStoreStatement {
+  if (typeof input.targetId !== "string" || input.targetId === "") {
+    throw new Error("upsertPullRequest: targetId is required — the ledger key is (target_id, owner, repo, pr_number)");
+  }
+  const seenAt = normalizeRfc3339(input.updatedAt) ?? null;
+  const headAt = input.headSha === undefined || input.headSha === null ? null : seenAt;
+  return db
+    .prepare(
+      `INSERT INTO pull_requests
+         (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, head_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
+       ON CONFLICT (target_id, owner, repo, pr_number) DO UPDATE SET
+         title = COALESCE(excluded.title, title),
+         state = CASE
+           WHEN pull_requests.state = 'merged' THEN 'merged'
+           WHEN excluded.last_seen_at >= pull_requests.last_seen_at THEN excluded.state
+           ELSE pull_requests.state
+         END,
+         head_sha = CASE
+           WHEN excluded.head_at IS NULL THEN COALESCE(head_sha, excluded.head_sha)
+           WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_sha
+           ELSE head_sha
+         END,
+         head_at = CASE
+           WHEN excluded.head_at IS NULL THEN head_at
+           WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_at
+           ELSE head_at
+         END,
+         last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      input.appId,
+      input.targetId,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      input.title ?? null,
+      input.state,
+      input.headSha ?? null,
+      headAt,
+      seenAt,
+    );
+}
+
+function touchLastWebhookStatement(db: AppsStoreD1, appId: string): AppsStoreStatement {
+  return db
+    .prepare(`UPDATE github_apps SET last_webhook_at = datetime('now') WHERE id = ?`)
+    .bind(appId);
+}
+
+/** The installation write plus, when authoritative, the install-state pair. */
+async function installationUpsertStatements(
+  db: AppsStoreD1,
+  input: UpsertInstallationInput,
+): Promise<AppsStoreStatement[]> {
+  const sql = input.authoritative ? UPSERT_INSTALLATION_SQL.authoritative : UPSERT_INSTALLATION_SQL.inferred;
+  const upsert = db
+    .prepare(sql)
+    .bind(crypto.randomUUID(), input.appId, input.installationId, input.accountLogin ?? null);
+  if (!input.authoritative) return [upsert];
+  const stamp = await readClock(db);
+  return [
+    upsert,
+    installStateFromInstallations(db, input.appId, input.installationId, stamp),
+    installChainForCreatedStates(db, input.appId, input.installationId, stamp),
+  ];
+}
+
+/**
+ * The webhook's four best-effort writes as ONE grouped database operation:
+ * delivery record, PR ledger row, `last_webhook_at` touch and installation
+ * upsert. `db.batch` is a transaction, so a fault leaves every part unwritten —
+ * the caller reports it per pending write and never lets it change the webhook
+ * response.
+ */
+export type WebhookBookkeepingInput = {
+  delivery: RecordDeliveryInput;
+  pullRequest: UpsertPullRequestInput | null;
+  installation: UpsertInstallationInput | null;
+};
+
+async function runWebhookBookkeeping(
+  db: AppsStoreD1,
+  input: WebhookBookkeepingInput,
+): Promise<void> {
+  const statements: AppsStoreStatement[] = [deliveryInsertStatement(db, input.delivery)];
+  if (input.pullRequest !== null) statements.push(pullRequestUpsertStatement(db, input.pullRequest));
+  statements.push(touchLastWebhookStatement(db, input.delivery.appId));
+  if (input.installation !== null) {
+    statements.push(...(await installationUpsertStatements(db, input.installation)));
+  }
+  await db.batch(statements);
+}
+
+/**
  * The two execution-facing App resolutions plus the operator list. FROZEN —
  * do not reword them; call sites and tests assert these exact strings.
  * `listApps` deliberately does NOT filter on `workspaces.deleted_at`: it is
@@ -1139,6 +1273,29 @@ const SCOPED_APP_SQL = `SELECT g.*, w.workspace_id FROM github_apps g INNER JOIN
 
 const SCOPED_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR EXISTS (SELECT 1 FROM review_targets t WHERE t.app_id = r.id AND t.workspace_id = ?2 AND t.deleted_at IS NULL)) LIMIT 1`;
 const VISIBLE_BOT_SQL = `SELECT r.* FROM review_bots r INNER JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL WHERE r.id = ?1 AND r.deleted_at IS NULL AND (r.workspace_id = ?2 OR r.scope = 'shared') LIMIT 1`;
+
+/**
+ * The Apps list's visible set for one workspace: an App mapped to it (owned)
+ * or installed in it (consumed). One row per App — the install-only arm is
+ * excluded whenever the App is ALSO mapped here — and the set starts from the
+ * tenant's own `app_workspaces` / `app_installations` rows, never from a
+ * whole-table `github_apps` scan. An install-only App answers `workspace_id`
+ * NULL: this workspace neither owns nor maps it.
+ */
+const WORKSPACE_APPS_SQL = `SELECT g.*, w.workspace_id,
+              EXISTS (SELECT 1 FROM app_installations ai
+                       WHERE ai.github_app_id = g.id AND ai.workspace_id = ?1) AS installed
+         FROM app_workspaces w
+         JOIN github_apps g ON g.id = w.app_id AND g.deleted_at IS NULL
+        WHERE w.workspace_id = ?1
+       UNION ALL
+       SELECT g.*, NULL AS workspace_id, 1 AS installed
+         FROM app_installations ai
+         JOIN github_apps g ON g.id = ai.github_app_id AND g.deleted_at IS NULL
+        WHERE ai.workspace_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM app_workspaces m
+                           WHERE m.app_id = ai.github_app_id AND m.workspace_id = ?1)
+        ORDER BY created_at DESC, id`;
 
 /**
  * The `installation` webhook's writes. `authoritative` is a created/confirmed
@@ -1166,29 +1323,6 @@ const UPSERT_INSTALLATION_SQL = {
       account_login = COALESCE(account_login, excluded.account_login),
       seen_at = strftime('%Y-%m-%d %H:%M:%f','now')`,
 } as const;
-
-/**
- * A row of `review_bots` (D1 column names, snake_case; the entity split,
- * migration 0115): the review configuration entity — model chains keyed beside
- * it, its sandbox image, its price multiplier and monthly quota. Bot
- * soft-delete is a product need (`deleted_at`), backfilled from the pre-split
- * row so the pair dies together.
- */
-export type ReviewBotRow = {
-  id: string;
-  workspace_id: string;
-  name: string;
-  description: string | null;
-  scope: BotScope;
-  shared_at: string | null;
-  sandbox_image_id: string;
-  multiplier: number;
-  monthly_rp: number | null;
-  archived_at: string | null;
-  deleted_at: string | null;
-  created_at: string;
-  updated_at: string;
-};
 
 /** F9: one shared App as the marketplace chooser renders it. */
 export type SharedAppCardRow = {
@@ -1304,23 +1438,14 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     return row !== null;
   }
 
-  async function deliverySummaries(
+  function deliverySummariesChunkStatements(
     appIds: string[],
-    workspaceId: string | null = null,
-  ): Promise<Record<string, DeliverySummary>> {
-    if (appIds.length === 0) return {};
-    if (appIds.length > DELIVERY_SUMMARY_CHUNK) {
-      const chunks: string[][] = [];
-      for (let at = 0; at < appIds.length; at += DELIVERY_SUMMARY_CHUNK) {
-        chunks.push(appIds.slice(at, at + DELIVERY_SUMMARY_CHUNK));
-      }
-      const parts = await Promise.all(chunks.map((chunk) => deliverySummaries(chunk, workspaceId)));
-      return Object.assign({}, ...parts);
-    }
+    workspaceId: string | null,
+  ): [AppsStoreStatement, AppsStoreStatement] {
     const placeholders = appIds.map(() => "?").join(", ");
     const scopeSql = workspaceId === null ? "" : `AND ${DELIVERY_WORKSPACE_REPO_SQL}`;
     const scopeBinds = workspaceId === null ? [] : [workspaceId];
-    const [latestRes, rejectedRes] = await Promise.all([
+    return [
       db
         .prepare(
           `WITH requested(app_id) AS (VALUES ${appIds.map(() => "(?)").join(", ")})
@@ -1333,8 +1458,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              FROM requested
            )`,
         )
-        .bind(...appIds, ...scopeBinds)
-        .all<WebhookDeliveryRow>(),
+        .bind(...appIds, ...scopeBinds),
       db
         .prepare(
           `SELECT app_id, COUNT(*) AS n FROM webhook_deliveries
@@ -1342,22 +1466,77 @@ export function createReviewBotsStore(db: AppsStoreD1) {
              AND created_at > datetime('now', '-24 hours') ${scopeSql}
            GROUP BY app_id`,
         )
-        .bind(...appIds, ...scopeBinds)
-        .all<{ app_id: string; n: number }>(),
-    ]);
-    const byApp: Record<string, DeliverySummary> = {};
-    for (const appId of appIds) {
-      byApp[appId] = { latest: null, rejected24h: 0 };
+        .bind(...appIds, ...scopeBinds),
+    ];
+  }
+
+  function deliverySummariesPairPlan(
+    ownedAppIds: string[],
+    consumedAppIds: string[],
+    workspaceId: string | null,
+  ): {
+    statements: AppsStoreStatement[];
+    decode: (results: readonly { results: unknown[] }[]) => Record<string, DeliverySummary>;
+  } {
+    const allIds = [...ownedAppIds, ...consumedAppIds];
+    if (allIds.length === 0) {
+      return { statements: [], decode: () => ({}) };
     }
-    for (const row of latestRes.results) {
-      const entry = byApp[row.app_id];
-      if (entry) entry.latest = row;
-    }
-    for (const row of rejectedRes.results) {
-      const entry = byApp[row.app_id];
-      if (entry) entry.rejected24h = row.n;
-    }
-    return byApp;
+    const chunkList = (ids: string[], ws: string | null) => {
+      const out: Array<{ ids: string[]; ws: string | null }> = [];
+      for (let at = 0; at < ids.length; at += DELIVERY_SUMMARY_CHUNK) {
+        out.push({ ids: ids.slice(at, at + DELIVERY_SUMMARY_CHUNK), ws });
+      }
+      return out;
+    };
+    const chunks = [...chunkList(ownedAppIds, null), ...chunkList(consumedAppIds, workspaceId)];
+    const statements = chunks.flatMap((c) => deliverySummariesChunkStatements(c.ids, c.ws));
+    return {
+      statements,
+      decode(results) {
+        const byApp: Record<string, DeliverySummary> = {};
+        for (const appId of allIds) {
+          byApp[appId] = { latest: null, rejected24h: 0 };
+        }
+        for (let i = 0; i < chunks.length; i += 1) {
+          const latestRows = results[i * 2]!.results as WebhookDeliveryRow[];
+          const rejectedRows = results[i * 2 + 1]!.results as Array<{ app_id: string; n: number }>;
+          for (const row of latestRows) {
+            const entry = byApp[row.app_id];
+            if (entry) entry.latest = row;
+          }
+          for (const row of rejectedRows) {
+            const entry = byApp[row.app_id];
+            if (entry) entry.rejected24h = row.n;
+          }
+        }
+        return byApp;
+      },
+    };
+  }
+
+  async function deliverySummariesPair(
+    ownedAppIds: string[],
+    consumedAppIds: string[],
+    workspaceId: string,
+  ): Promise<Record<string, DeliverySummary>> {
+    const plan = deliverySummariesPairPlan(ownedAppIds, consumedAppIds, workspaceId);
+    if (plan.statements.length === 0) return {};
+    const results = await runD1Batch(db, plan.statements);
+    return plan.decode(results);
+  }
+
+  async function deliverySummaries(
+    appIds: string[],
+    workspaceId: string | null = null,
+  ): Promise<Record<string, DeliverySummary>> {
+    const plan =
+      workspaceId === null
+        ? deliverySummariesPairPlan(appIds, [], null)
+        : deliverySummariesPairPlan([], appIds, workspaceId);
+    if (plan.statements.length === 0) return {};
+    const results = await runD1Batch(db, plan.statements);
+    return plan.decode(results);
   }
 
   async function liveReviewLocks(
@@ -1637,9 +1816,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       }));
     },
 
+    listSharedBotsStatement(workspaceId: string): AppsStoreStatement {
+      return db.prepare(SHARED_BOT_LIST_SQL).bind(workspaceId);
+    },
+
     async listSharedBots(workspaceId: string): Promise<SharedBotRow[]> {
       const res = await db.prepare(SHARED_BOT_LIST_SQL).bind(workspaceId).all<SharedBotRow>();
       return res.results;
+    },
+
+    listSharedAppsStatement(workspaceId: string): AppsStoreStatement {
+      return db.prepare(SHARED_APP_LIST_SQL).bind(workspaceId);
     },
 
     async listSharedApps(workspaceId: string): Promise<SharedAppCardRow[]> {
@@ -1718,6 +1905,20 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * mount whose App is gone: either way the caller cannot know whose
      * credentials it would be reading.
      */
+    mountedAppForBotStatement(botId: string, workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT g.*, w.workspace_id
+             FROM app_install_bots ib
+             JOIN github_apps g ON g.id = ib.github_app_id AND g.deleted_at IS NULL
+             JOIN app_workspaces w ON w.app_id = g.id
+             JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL
+            WHERE ib.bot_id = ?1 AND ib.workspace_id = ?2
+            GROUP BY g.id, w.workspace_id`,
+        )
+        .bind(botId, workspaceId);
+    },
+
     async getMountedAppIdForBot(botId: string, workspaceId: string): Promise<string | null> {
       const res = await db
         .prepare(
@@ -1728,6 +1929,18 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(botId, workspaceId)
         .all<{ github_app_id: string }>();
       return res.results.length === 1 ? res.results[0]!.github_app_id : null;
+    },
+
+    listWorkspaceAppsStatement(workspaceId: string): AppsStoreStatement {
+      return db.prepare(WORKSPACE_APPS_SQL).bind(workspaceId);
+    },
+
+    async listWorkspaceApps(workspaceId: string): Promise<WorkspaceAppRow[]> {
+      const res = await db
+        .prepare(WORKSPACE_APPS_SQL)
+        .bind(workspaceId)
+        .all<WorkspaceAppRow>();
+      return res.results;
     },
 
     async listApps(): Promise<GithubAppRow[]> {
@@ -1890,10 +2103,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async touchLastWebhook(id: string): Promise<void> {
-      await db
-        .prepare(`UPDATE github_apps SET last_webhook_at = datetime('now') WHERE id = ?`)
-        .bind(id)
-        .run();
+      await touchLastWebhookStatement(db, id).run();
     },
 
     async saveGithubMetadata(id: string, metadata: GithubAppMetadataInput): Promise<boolean> {
@@ -1928,20 +2138,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async upsertInstallation(input: UpsertInstallationInput): Promise<void> {
-      const sql = input.authoritative ? UPSERT_INSTALLATION_SQL.authoritative : UPSERT_INSTALLATION_SQL.inferred;
-      const upsert = db
-        .prepare(sql)
-        .bind(crypto.randomUUID(), input.appId, input.installationId, input.accountLogin ?? null);
-      if (!input.authoritative) {
-        await upsert.run();
+      const statements = await installationUpsertStatements(db, input);
+      if (statements.length === 1) {
+        await statements[0]!.run();
         return;
       }
-      const stamp = await readClock(db);
-      await db.batch([
-        upsert,
-        installStateFromInstallations(db, input.appId, input.installationId, stamp),
-        installChainForCreatedStates(db, input.appId, input.installationId, stamp),
-      ]);
+      await db.batch(statements);
     },
 
     async listInstallations(appId: string): Promise<AppInstallationRow[]> {
@@ -1977,10 +2179,19 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     async listInstallationsClaimedOrUnclaimed(
       appId: string,
       workspaceId: string,
-    ): Promise<AppInstallationRow[]> {
+    ): Promise<Array<AppInstallationRow & { bound_workspace_id: string | null }>> {
       const res = await db
         .prepare(
-          `SELECT i.installation_id, i.account_login, i.seen_at FROM github_app_installations i
+          `SELECT i.installation_id, i.account_login, i.seen_at,
+                  CASE
+                    WHEN i.bound_workspace_id = ?2 THEN ?2
+                    WHEN i.bound_workspace_id IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM workspaces w
+                                  WHERE w.id = i.bound_workspace_id AND w.deleted_at IS NULL)
+                    THEN i.bound_workspace_id
+                    ELSE NULL
+                  END AS bound_workspace_id
+             FROM github_app_installations i
             WHERE i.app_id = ?1 AND i.removed_at IS NULL
               AND (i.bound_workspace_id IS NULL
                    OR i.bound_workspace_id = ?2
@@ -1989,7 +2200,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             ORDER BY i.seen_at DESC, i.installation_id`,
         )
         .bind(appId, workspaceId)
-        .all<AppInstallationRow>();
+        .all<AppInstallationRow & { bound_workspace_id: string | null }>();
       return res.results;
     },
 
@@ -2126,6 +2337,35 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * OAuth-first claim whose webhook row does not exist yet (the second UNION
      * branch fabricates the bare identity; the walk mints through the App JWT).
      */
+    installationsWithClaimStatement(appId: string, workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at, i.removed_at,
+                  w.id AS bound_workspace_id, w.name AS bound_workspace_name
+             FROM github_app_installations i
+             LEFT JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
+            WHERE i.app_id = ?1
+              AND (w.id = ?2
+                   OR EXISTS (SELECT 1 FROM app_workspaces ow
+                                JOIN workspaces ows ON ows.id = ow.workspace_id AND ows.deleted_at IS NULL
+                               WHERE ow.app_id = i.app_id AND ow.workspace_id = ?2)
+                   OR (i.removed_at IS NULL
+                       AND EXISTS (SELECT 1 FROM installation_repo_claims c
+                                    JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+                                    WHERE c.app_id = i.app_id AND c.installation_id = i.installation_id
+                                      AND c.workspace_id = ?2)))
+            UNION
+            SELECT DISTINCT c.installation_id, NULL, NULL, NULL, NULL, NULL
+              FROM installation_repo_claims c
+              JOIN workspaces cw ON cw.id = c.workspace_id AND cw.deleted_at IS NULL
+             WHERE c.app_id = ?1 AND c.workspace_id = ?2
+               AND NOT EXISTS (SELECT 1 FROM github_app_installations i
+                                WHERE i.app_id = c.app_id AND i.installation_id = c.installation_id)
+            ORDER BY seen_at DESC, installation_id`,
+        )
+        .bind(appId, workspaceId);
+    },
+
     async listInstallationsWithClaim(
       appId: string,
       workspaceId: string,
@@ -2172,6 +2412,19 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           }
         >();
       return res.results;
+    },
+
+    boundInstallationForWorkspaceStatement(appId: string, workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.removed_at
+             FROM github_app_installations i
+             JOIN workspaces w ON w.id = i.bound_workspace_id AND w.deleted_at IS NULL
+            WHERE i.app_id = ?1 AND i.bound_workspace_id = ?2
+            ORDER BY i.removed_at IS NULL DESC, i.seen_at DESC, i.installation_id
+            LIMIT 1`,
+        )
+        .bind(appId, workspaceId);
     },
 
     async getBoundInstallationForWorkspace(
@@ -2275,6 +2528,10 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * row, so the installation-scoped read cannot report that conflict and this
      * one can.
      */
+    repoClaimsByAppStatement(appId: string): AppsStoreStatement {
+      return db.prepare(REPO_CLAIMS_FOR_APP_SQL).bind(appId);
+    },
+
     async listRepoClaimsByApp(appId: string): Promise<RepoClaimAppRow[]> {
       const res = await db.prepare(REPO_CLAIMS_FOR_APP_SQL).bind(appId).all<RepoClaimAppRow>();
       return res.results;
@@ -2343,6 +2600,23 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * another live workspace, and carrying no repository claim of its own — a
      * repo claim is a claim even though `bound_workspace_id` stays NULL.
      */
+    pendingInstallationsStatement(appId: string, workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
+             FROM github_app_installations i
+             JOIN github_apps g ON g.id = i.app_id
+            WHERE i.app_id = ?1 AND i.removed_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM workspaces bw
+                               WHERE bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL)
+              AND ${notRepoClaimedSql("i.app_id", "i.installation_id", "?2")}
+              AND ${APP_BINDABLE_SQL}
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        )
+        .bind(appId, workspaceId);
+    },
+
     async listPendingInstallations(
       appId: string,
       canBind: boolean,
@@ -2364,6 +2638,70 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .bind(appId, workspaceId)
         .all<AppInstallationRow & { claim_mode: ClaimMode }>();
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
+    },
+
+    installationSetupFactsStatements(
+      workspaceId: string,
+    ): [AppsStoreStatement, AppsStoreStatement, AppsStoreStatement] {
+      return [
+        db
+          .prepare(
+            `SELECT g.id, s.bot_selection_confirmed_at,
+                    ${installationConnectedSql("g.id", "?1")} AS connected
+               FROM github_apps g
+               LEFT JOIN app_installations s ON s.github_app_id = g.id AND s.workspace_id = ?1
+              WHERE g.deleted_at IS NULL
+                AND EXISTS (SELECT 1 FROM workspaces ws WHERE ws.id = ?1 AND ws.deleted_at IS NULL)
+                AND (s.github_app_id IS NOT NULL OR ${appClaimableSql("?1")})`,
+          )
+          .bind(workspaceId),
+        db
+          .prepare(
+            `SELECT github_app_id, bot_id FROM app_install_bots
+              WHERE workspace_id = ?1 ORDER BY github_app_id, position`,
+          )
+          .bind(workspaceId),
+        db
+          .prepare(
+            `SELECT i.app_id, i.installation_id, i.account_login, i.seen_at,
+                    CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
+               FROM github_app_installations i JOIN github_apps g ON g.id = i.app_id
+              WHERE i.removed_at IS NULL AND ${appClaimableSql("?1")}
+                AND NOT EXISTS (SELECT 1 FROM workspaces bw
+                                 WHERE bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL)
+                AND ${notRepoClaimedSql("i.app_id", "i.installation_id", "?1")}
+              ORDER BY i.seen_at DESC, i.installation_id`,
+          )
+          .bind(workspaceId),
+      ];
+    },
+
+    decodeInstallationSetupFacts(
+      results: readonly AppsStoreBatchResult[],
+    ): Map<string, AppInstallationSetupFacts> {
+      const [apps, mounts, candidates] = results;
+      const facts = new Map<string, AppInstallationSetupFacts>();
+      for (const row of apps!.results as Array<{
+        id: string;
+        connected: number;
+        bot_selection_confirmed_at: string | null;
+      }>) {
+        facts.set(row.id, {
+          connected: row.connected === 1,
+          botSelectionConfirmedAt: row.bot_selection_confirmed_at,
+          botIds: [],
+          candidates: [],
+        });
+      }
+      for (const row of mounts!.results as Array<{ github_app_id: string; bot_id: string }>) {
+        facts.get(row.github_app_id)?.botIds.push(row.bot_id);
+      }
+      for (const { app_id, ...row } of candidates!.results as Array<
+        AppInstallationRow & { app_id: string; claim_mode: ClaimMode }
+      >) {
+        facts.get(app_id)?.candidates.push(row);
+      }
+      return facts;
     },
 
     async readInstallationSetupFacts(workspaceId: string): Promise<Map<string, AppInstallationSetupFacts>> {
@@ -2462,6 +2800,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       if (state === "gone") return "not_owner";
       if (state === "archived") return "archived";
       return (written?.meta.changes ?? 0) > 0 || input.monthlyRp === null ? "ok" : "archived";
+    },
+
+    listBotQuotaOverridesStatement(botId: string): AppsStoreStatement {
+      return db
+        .prepare("SELECT workspace_id AS workspaceId, monthly_rp AS monthlyRp FROM bot_quota_overrides WHERE bot_id = ?1 ORDER BY workspace_id")
+        .bind(botId);
     },
 
     async listBotQuotaOverrides(botId: string): Promise<Array<{ workspaceId: string; monthlyRp: number }>> {
@@ -2580,6 +2924,105 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return "ok";
     },
 
+    listInstallChainBotsStatement(workspaceId: string, appId?: string): AppsStoreStatement {
+      const available = `(r.scope = 'shared' OR r.workspace_id = ?1)`;
+      const appFilter = appId === undefined ? "" : " AND ib.github_app_id = ?2";
+      return db
+        .prepare(
+          `SELECT ib.github_app_id AS app_id, ib.position, ib.bot_id, r.name, r.description,
+                  r.workspace_id AS bot_workspace_id, r.scope, ws.name AS provider_workspace,
+                  r.archived_at,
+                  CASE WHEN ${available} THEN r.multiplier ELSE 1 END AS multiplier,
+                  CASE WHEN ${available} AND r.archived_at IS NULL THEN r.sandbox_image_id END
+                    AS sandbox_image_id,
+                  CASE WHEN ${available} AND r.archived_at IS NULL
+                       THEN (SELECT bc.chain FROM bot_model_chains bc
+                              WHERE bc.bot_id = r.id AND bc.name = 'default') END AS default_chain,
+                  CASE WHEN ${available}
+                       THEN COALESCE((SELECT o.monthly_rp FROM bot_quota_overrides o
+                                       WHERE o.bot_id = r.id AND o.workspace_id = ?1), r.monthly_rp) END
+                    AS effective_monthly_rp
+             FROM app_install_bots ib
+             JOIN review_bots r ON r.id = ib.bot_id AND r.deleted_at IS NULL
+             JOIN workspaces ws ON ws.id = r.workspace_id AND ws.deleted_at IS NULL
+            WHERE ib.workspace_id = ?1${appFilter}
+            ORDER BY ib.github_app_id, ib.position`,
+        )
+        .bind(...(appId === undefined ? [workspaceId] : [workspaceId, appId]));
+    },
+
+    decodeInstallChainBots(
+      workspaceId: string,
+      results: readonly unknown[],
+    ): Map<
+      string,
+      Array<{
+        position: number;
+        botId: string;
+        name: string;
+        description: string | null;
+        providerWorkspace: string;
+        owned: boolean;
+        available: boolean;
+        multiplier: number;
+        effectiveMonthlyRp: number | null;
+        archived: boolean;
+        defaultChain: string | null;
+        runtime: string | null;
+      }>
+    > {
+      const byApp = new Map<
+        string,
+        Array<{
+          position: number;
+          botId: string;
+          name: string;
+          description: string | null;
+          providerWorkspace: string;
+          owned: boolean;
+          available: boolean;
+          multiplier: number;
+          effectiveMonthlyRp: number | null;
+          archived: boolean;
+          defaultChain: string | null;
+          runtime: string | null;
+        }>
+      >();
+      for (const row of results as Array<{
+        app_id: string;
+        position: number;
+        bot_id: string;
+        name: string;
+        description: string | null;
+        bot_workspace_id: string;
+        scope: BotScope;
+        provider_workspace: string;
+        multiplier: number;
+        archived_at: string | null;
+        sandbox_image_id: string | null;
+        default_chain: string | null;
+        effective_monthly_rp: number | null;
+      }>) {
+        const list = byApp.get(row.app_id) ?? [];
+        list.push({
+          position: row.position,
+          botId: row.bot_id,
+          name: row.name,
+          description: row.description,
+          providerWorkspace: row.provider_workspace,
+          owned: row.bot_workspace_id === workspaceId,
+          available: row.scope === "shared" || row.bot_workspace_id === workspaceId,
+          multiplier: row.multiplier,
+          effectiveMonthlyRp: row.effective_monthly_rp,
+          archived: row.archived_at !== null,
+          defaultChain: row.default_chain,
+          runtime: row.sandbox_image_id,
+        });
+        byApp.set(row.app_id, list);
+      }
+      return byApp;
+    },
+
     async listInstallChainBots(
       workspaceId: string,
     ): Promise<
@@ -2677,6 +3120,35 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       return byApp;
     },
 
+    listBoundInstallationsByWorkspaceStatement(workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT i.app_id, i.installation_id, i.account_login, i.seen_at
+             FROM github_app_installations i
+             JOIN github_apps g ON g.id = i.app_id AND g.deleted_at IS NULL
+             JOIN workspaces ws ON ws.id = i.bound_workspace_id AND ws.deleted_at IS NULL
+            WHERE i.bound_workspace_id = ?1 AND i.removed_at IS NULL
+            ORDER BY i.app_id, i.seen_at DESC, i.installation_id`,
+        )
+        .bind(workspaceId);
+    },
+
+    decodeBoundInstallationsByWorkspace(
+      results: readonly unknown[],
+    ): Map<string, AppInstallationRow[]> {
+      const byApp = new Map<string, AppInstallationRow[]>();
+      for (const row of results as Array<AppInstallationRow & { app_id: string }>) {
+        const list = byApp.get(row.app_id) ?? [];
+        list.push({
+          installation_id: row.installation_id,
+          account_login: row.account_login,
+          seen_at: row.seen_at,
+        });
+        byApp.set(row.app_id, list);
+      }
+      return byApp;
+    },
+
     async listBoundInstallationsByWorkspace(
       workspaceId: string,
     ): Promise<Map<string, AppInstallationRow[]>> {
@@ -2728,6 +3200,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
      * `bound_workspace_id`), while other workspaces and unclaimed installations
      * keep appearing.
      */
+    listWorkspacePendingInstallationsNamedStatement(workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT i.installation_id, i.account_login, i.seen_at, i.app_id,
+                  g.github_app_id AS app_github_app_id,
+                  COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS app_name,
+                  CASE WHEN g.client_secret_enc IS NULL THEN 'installation' ELSE 'repo' END AS claim_mode
+             FROM github_app_installations i
+             JOIN github_apps g ON g.id = i.app_id
+            WHERE i.removed_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM workspaces bw
+                               WHERE bw.id = i.bound_workspace_id AND bw.deleted_at IS NULL)
+              AND ${notRepoClaimedSql("i.app_id", "i.installation_id", "?1")}
+              AND ${APP_BINDABLE_SQL}
+            ORDER BY i.seen_at DESC, i.installation_id`,
+        )
+        .bind(workspaceId);
+    },
+
     async listWorkspacePendingInstallationsNamed(
       canBind: boolean,
       workspaceId: string,
@@ -2767,6 +3258,36 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           }
         >();
       return res.results.map((row) => ({ ...row, can_bind: canBind }));
+    },
+
+    platformAppStatement(): AppsStoreStatement {
+      return db.prepare(PLATFORM_APP_SQL);
+    },
+
+    botMountedAppsStatement(workspaceId: string, botId: string): AppsStoreStatement {
+      return db
+        .prepare(
+          `SELECT DISTINCT m.github_app_id AS id,
+                  g.github_app_id AS github_app_id,
+                  COALESCE(g.github_name, g.github_slug, CAST(g.github_app_id AS TEXT)) AS name
+             FROM app_install_bots m
+             LEFT JOIN github_apps g ON g.id = m.github_app_id AND g.deleted_at IS NULL
+            WHERE m.workspace_id = ?1 AND m.bot_id = ?2
+            ORDER BY m.github_app_id`,
+        )
+        .bind(workspaceId, botId);
+    },
+
+    botEffectiveOverrideStatement(botId: string, workspaceId: string): AppsStoreStatement {
+      return db
+        .prepare(`SELECT monthly_rp FROM bot_quota_overrides WHERE bot_id = ? AND workspace_id = ?`)
+        .bind(botId, workspaceId);
+    },
+
+    readDefaultChainSummaryStatement(botId: string): AppsStoreStatement {
+      return db
+        .prepare(`SELECT chain FROM bot_model_chains WHERE bot_id = ? AND name = 'default'`)
+        .bind(botId);
     },
 
     async readDefaultChainSummary(botId: string): Promise<string | null> {
@@ -2856,59 +3377,66 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async recordDelivery(input: RecordDeliveryInput): Promise<void> {
-      if (!DELIVERY_OUTCOMES.includes(input.outcome)) {
-        throw new Error(
-          `apps-store: outcome ${JSON.stringify(input.outcome)} is not on the producer vocabulary (${DELIVERY_OUTCOMES.join(" | ")}) — zero rows written`,
-        );
+      await deliveryInsertStatement(db, input).run();
+    },
+
+    /** The webhook's four bookkeeping writes as one grouped operation. */
+    async recordWebhookBookkeeping(input: WebhookBookkeepingInput): Promise<void> {
+      await runWebhookBookkeeping(db, input);
+    },
+
+    deliverySummaryStatements(
+      appId: string,
+      workspaceId: string | null = null,
+    ): [AppsStoreStatement, AppsStoreStatement] {
+      if (workspaceId === null) {
+        return deliverySummariesChunkStatements([appId], null);
       }
-      const eventName = input.eventName === null ? null : truncateBounded(input.eventName, EVENT_NAME_MAX_LENGTH);
-      const repositoryFullName =
-        input.repositoryFullName === null
-          ? null
-          : truncateBounded(input.repositoryFullName, REPOSITORY_FULL_NAME_MAX_LENGTH);
-      const reason = input.reason === null ? null : truncateBounded(input.reason, DELIVERY_REASON_MAX_LENGTH);
-      await db
-        .prepare(
-          `INSERT INTO webhook_deliveries (id, app_id, event_name, outcome, status_code, repository_full_name, reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-          crypto.randomUUID(),
-          input.appId,
-          eventName,
-          input.outcome,
-          input.statusCode,
-          repositoryFullName,
-          reason,
-        )
-        .run();
+      return [
+        db
+          .prepare(
+            `SELECT * FROM webhook_deliveries
+             WHERE app_id = ? AND ${DELIVERY_WORKSPACE_REPO_SQL}
+             ORDER BY ${DELIVERY_VERDICT_TIER_SQL}, created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .bind(appId, workspaceId),
+        db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM webhook_deliveries
+             WHERE app_id = ? AND outcome = 'rejected'
+               AND created_at > datetime('now', '-24 hours')
+               AND ${DELIVERY_WORKSPACE_REPO_SQL}`,
+          )
+          .bind(appId, workspaceId),
+      ];
+    },
+
+    decodeDeliverySummary(
+      latestResult: AppsStoreBatchResult,
+      rejectedResult: AppsStoreBatchResult,
+    ): DeliverySummary {
+      const latest = (latestResult.results[0] as WebhookDeliveryRow | undefined) ?? null;
+      const rejected = (rejectedResult.results[0] as { n: number } | undefined)?.n ?? 0;
+      return { latest, rejected24h: rejected };
     },
 
     async deliverySummary(appId: string, workspaceId: string | null = null): Promise<DeliverySummary> {
       if (workspaceId === null) return (await deliverySummaries([appId]))[appId]!;
       if (!(await hasNamedTarget(appId, workspaceId))) return { latest: null, rejected24h: 0 };
-      const latest = await db
-        .prepare(
-          `SELECT * FROM webhook_deliveries
-           WHERE app_id = ? AND ${DELIVERY_WORKSPACE_REPO_SQL}
-           ORDER BY ${DELIVERY_VERDICT_TIER_SQL}, created_at DESC, rowid DESC
-           LIMIT 1`,
-        )
-        .bind(appId, workspaceId)
-        .first<WebhookDeliveryRow>();
-      const rejected = await db
-        .prepare(
-          `SELECT COUNT(*) AS n FROM webhook_deliveries
-           WHERE app_id = ? AND outcome = 'rejected'
-             AND created_at > datetime('now', '-24 hours')
-             AND ${DELIVERY_WORKSPACE_REPO_SQL}`,
-        )
-        .bind(appId, workspaceId)
-        .first<{ n: number }>();
-      return { latest: latest ?? null, rejected24h: rejected?.n ?? 0 };
+      const [latestRes, rejectedRes] = await runD1Batch(
+        db,
+        this.deliverySummaryStatements(appId, workspaceId),
+      );
+      return this.decodeDeliverySummary(
+        { results: latestRes!.results, meta: { changes: 0, last_row_id: 0 } },
+        { results: rejectedRes!.results, meta: { changes: 0, last_row_id: 0 } },
+      );
     },
 
     deliverySummaries,
+    deliverySummariesPair,
+    deliverySummariesPairPlan,
 
     sweepTerminalPullRequests,
 
@@ -2917,14 +3445,15 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       filters: DeliveryFilters,
       workspaceId: string | null = null,
     ): Promise<DeliveryPage> {
-      if (workspaceId !== null && !(await hasNamedTarget(appId, workspaceId))) {
-        return { rows: [], total: 0, repos: [], types: [] };
-      }
+      const includeFacets = filters.includeFacets ?? true;
       const scopePredicates = ["app_id = ?"];
       const scopeBinds: string[] = [appId];
       if (workspaceId !== null) {
-        scopePredicates.push(DELIVERY_WORKSPACE_REPO_SQL);
-        scopeBinds.push(workspaceId);
+        scopePredicates.push(
+          `EXISTS (SELECT 1 FROM review_targets nt WHERE nt.app_id = ? AND nt.workspace_id = ? AND nt.deleted_at IS NULL AND nt.repo_owner IS NOT NULL AND nt.repo_name IS NOT NULL)`,
+          DELIVERY_WORKSPACE_REPO_SQL,
+        );
+        scopeBinds.push(appId, workspaceId, workspaceId);
       }
       const scopeWhere = scopePredicates.join(" AND ");
       const predicates = [...scopePredicates];
@@ -2942,87 +3471,48 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         binds.push(filters.eventName);
       }
       const where = predicates.join(" AND ");
-      const page = await db
-        .prepare(
-          `SELECT * FROM webhook_deliveries
-           WHERE ${where}
-           ORDER BY ${DELIVERY_VERDICT_TIER_SQL}, created_at DESC, rowid DESC
-           LIMIT ? OFFSET ?`,
-        )
-        .bind(...binds, filters.limit, filters.offset)
-        .all<WebhookDeliveryRow>();
-      const counted = await db
-        .prepare(`SELECT COUNT(*) AS n FROM webhook_deliveries WHERE ${where}`)
-        .bind(...binds)
-        .first<{ n: number }>();
-      const repos = await db
-        .prepare(
-          `SELECT DISTINCT repository_full_name AS name FROM webhook_deliveries
-           WHERE ${scopeWhere} AND repository_full_name IS NOT NULL
-           ORDER BY repository_full_name`,
-        )
-        .bind(...scopeBinds)
-        .all<{ name: string }>();
-      const types = await db
-        .prepare(
-          `SELECT DISTINCT event_name AS name FROM webhook_deliveries
-           WHERE ${scopeWhere} AND event_name IS NOT NULL
-           ORDER BY event_name`,
-        )
-        .bind(...scopeBinds)
-        .all<{ name: string }>();
+      const statements: AppsStoreStatement[] = [
+        db
+          .prepare(
+            `SELECT * FROM webhook_deliveries
+             WHERE ${where}
+             ORDER BY ${DELIVERY_VERDICT_TIER_SQL}, created_at DESC, rowid DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .bind(...binds, filters.limit, filters.offset),
+        db
+          .prepare(`SELECT COUNT(*) AS n FROM webhook_deliveries WHERE ${where}`)
+          .bind(...binds),
+      ];
+      if (includeFacets) {
+        statements.push(
+          db
+            .prepare(
+              `SELECT DISTINCT repository_full_name AS name FROM webhook_deliveries
+               WHERE ${scopeWhere} AND repository_full_name IS NOT NULL
+               ORDER BY repository_full_name`,
+            )
+            .bind(...scopeBinds),
+          db
+            .prepare(
+              `SELECT DISTINCT event_name AS name FROM webhook_deliveries
+               WHERE ${scopeWhere} AND event_name IS NOT NULL
+               ORDER BY event_name`,
+            )
+            .bind(...scopeBinds),
+        );
+      }
+      const results = await runD1Batch(db, statements);
       return {
-        rows: page.results,
-        total: counted?.n ?? 0,
-        repos: repos.results.map((row) => row.name),
-        types: types.results.map((row) => row.name),
+        rows: results[0]!.results as WebhookDeliveryRow[],
+        total: ((results[1]!.results[0] as { n: number } | undefined)?.n) ?? 0,
+        repos: includeFacets ? (results[2]!.results as Array<{ name: string }>).map((row) => row.name) : [],
+        types: includeFacets ? (results[3]!.results as Array<{ name: string }>).map((row) => row.name) : [],
       };
     },
 
     async upsertPullRequest(input: UpsertPullRequestInput): Promise<void> {
-      if (typeof input.targetId !== "string" || input.targetId === "") {
-        throw new Error("upsertPullRequest: targetId is required — the ledger key is (target_id, owner, repo, pr_number)");
-      }
-      const seenAt = normalizeRfc3339(input.updatedAt) ?? null;
-      const headAt = input.headSha === undefined || input.headSha === null ? null : seenAt;
-      await db
-        .prepare(
-          `INSERT INTO pull_requests
-             (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, head_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
-           ON CONFLICT (target_id, owner, repo, pr_number) DO UPDATE SET
-             title = COALESCE(excluded.title, title),
-             state = CASE
-               WHEN pull_requests.state = 'merged' THEN 'merged'
-               WHEN excluded.last_seen_at >= pull_requests.last_seen_at THEN excluded.state
-               ELSE pull_requests.state
-             END,
-             head_sha = CASE
-               WHEN excluded.head_at IS NULL THEN COALESCE(head_sha, excluded.head_sha)
-               WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_sha
-               ELSE head_sha
-             END,
-             head_at = CASE
-               WHEN excluded.head_at IS NULL THEN head_at
-               WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_at
-               ELSE head_at
-             END,
-             last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`,
-        )
-        .bind(
-          crypto.randomUUID(),
-          input.appId,
-          input.targetId,
-          input.owner,
-          input.repo,
-          input.prNumber,
-          input.title ?? null,
-          input.state,
-          input.headSha ?? null,
-          headAt,
-          seenAt,
-        )
-        .run();
+      await pullRequestUpsertStatement(db, input).run();
     },
 
     async selectPrHead(input: {
@@ -3047,45 +3537,50 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     ): Promise<{ rows: PullRequestRow[]; repos: string[] }> {
       const repoPredicate = filter === undefined ? "" : PULL_REQUEST_REPO_PREDICATE;
       const scopeBinds = ledgerScopeBinds(scope);
-      const window = pullRequestWindowSql(repoPredicate, scope);
       const windowBinds = [
         ...scopeBinds,
         ...(filter === undefined ? [] : [filter.owner, filter.repo]),
         PULL_REQUEST_LIST_LIMIT,
       ];
+      const failureHeadMatch =
+        scope.kind === "target"
+          ? "AND w.head_sha IS NOT NULL AND f.head_sha = w.head_sha"
+          : `AND f.head_sha = COALESCE(
+               (SELECT p2.head_sha FROM pull_requests p2
+                 WHERE p2.target_id = f.target_id AND p2.owner = f.owner AND p2.repo = f.repo AND p2.pr_number = f.pr_number),
+               ''
+             )`;
+      type PullRequestJoinedRow = PullRequestBaseRow & {
+        latest_review_json: string | null;
+        failure_count: number;
+      };
       const [results, locks] = await Promise.all([
         db.batch([
           db
             .prepare(
-              `SELECT owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at
-               FROM pull_requests WHERE ${ledgerScopeSql("pull_requests", scope)}${repoPredicate}
-               ORDER BY ${PULL_REQUEST_LEDGER_ORDER}
-               LIMIT ?`,
+              `WITH win AS (
+                 SELECT owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at
+                 FROM pull_requests WHERE ${ledgerScopeSql("pull_requests", scope)}${repoPredicate}
+                 ORDER BY ${PULL_REQUEST_LEDGER_ORDER}
+                 LIMIT ?
+               )
+               SELECT w.owner, w.repo, w.pr_number, w.title, w.state, w.head_sha, w.first_seen_at, w.last_seen_at,
+                      (SELECT json_object('verdict', r.verdict, 'reviewed_at', r.reviewed_at)
+                       FROM reviews r
+                       WHERE ${ledgerScopeSql("r", scope)}
+                         AND r.owner = w.owner AND r.repo = w.repo AND r.pr_number = w.pr_number
+                       ORDER BY r.reviewed_at DESC, r.rowid DESC
+                       LIMIT 1) AS latest_review_json,
+                      (SELECT COUNT(*)
+                       FROM review_failures f
+                       WHERE ${ledgerScopeSql("f", scope)}
+                         AND f.stage NOT IN (${sqlStageList(ATTRIBUTION_EXCLUDED_STAGES)})
+                         AND f.owner = w.owner AND f.repo = w.repo AND f.pr_number = w.pr_number
+                         AND f.head_sha <> ''
+                         ${failureHeadMatch}) AS failure_count
+               FROM win w`,
             )
-            .bind(...windowBinds),
-          db
-            .prepare(
-              `SELECT owner, repo, pr_number, verdict, reviewed_at FROM (
-                 SELECT owner, repo, pr_number, verdict, reviewed_at,
-                        ROW_NUMBER() OVER (PARTITION BY owner, repo, pr_number
-                          ORDER BY reviewed_at DESC, rowid DESC) AS rn
-                 FROM reviews r
-                 WHERE ${ledgerScopeSql("r", scope)}
-                   AND (owner, repo, pr_number) IN (${window})
-               ) WHERE rn = 1`,
-            )
-            .bind(...scopeBinds, ...windowBinds),
-          db
-            .prepare(
-              `SELECT f.owner, f.repo, f.pr_number, COUNT(*) AS n
-               FROM review_failures f
-               WHERE ${ledgerScopeSql("f", scope)}
-                 AND f.stage NOT IN (${sqlStageList(ATTRIBUTION_EXCLUDED_STAGES)})
-                 ${PULL_REQUEST_HEAD_FAILURE_SQL}
-                 AND (f.owner, f.repo, f.pr_number) IN (${window})
-               GROUP BY f.owner, f.repo, f.pr_number`,
-            )
-            .bind(...scopeBinds, ...windowBinds),
+            .bind(...windowBinds, ...scopeBinds, ...scopeBinds),
           db
             .prepare(
               `SELECT DISTINCT owner, repo FROM pull_requests
@@ -3096,14 +3591,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         ]),
         liveReviewLocks(scope.workspaceId),
       ]);
+      const rows = (results[0]!.results as PullRequestJoinedRow[]).map((row) => ({
+        number: row.pr_number,
+        owner: row.owner,
+        repo: row.repo,
+        title: row.title,
+        state: row.state,
+        head_sha: row.head_sha,
+        first_seen_at: row.first_seen_at,
+        last_seen_at: row.last_seen_at,
+        latest_review:
+          row.latest_review_json === null
+            ? null
+            : (JSON.parse(row.latest_review_json) as { verdict: string; reviewed_at: string }),
+        failure_count: Number(row.failure_count ?? 0),
+        reviewing: reviewingOf(locks, row.owner, row.repo, row.pr_number),
+      }));
       return {
-        rows: assemblePullRequests(
-          results[0]!.results as PullRequestBaseRow[],
-          results[1]!.results as PullRequestReviewRow[],
-          results[2]!.results as PullRequestFailureCountRow[],
-          locks,
-        ),
-        repos: (results[3]!.results as Array<{ owner: string; repo: string }>).map(
+        rows,
+        repos: (results[1]!.results as Array<{ owner: string; repo: string }>).map(
           (row) => `${row.owner}/${row.repo}`,
         ),
       };
@@ -3154,11 +3660,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       const results = await db.batch([
         db
           .prepare(
-            `SELECT COUNT(*) AS n FROM review_findings rf
+            `SELECT COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN json_extract(rf.original_json, '$.mergeClass') = ? THEN 1 ELSE 0 END), 0) AS must_fix
+             FROM review_findings rf
              WHERE ${ledgerScopeSql("rf", scope)}
                AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND rf.state = 'open'`,
           )
-          .bind(...scopeBinds, owner, repo, prNumber),
+          .bind(MUST_FIX_SEVERITY, ...scopeBinds, owner, repo, prNumber),
         db
           .prepare(
             `SELECT COUNT(*) AS n FROM reviews r
@@ -3174,20 +3682,81 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                AND f.owner = ? AND f.repo = ? AND f.pr_number = ?`,
           )
           .bind(...scopeBinds, owner, repo, prNumber),
-        db
-          .prepare(
-            `SELECT COUNT(*) AS n FROM review_findings rf
-             WHERE ${ledgerScopeSql("rf", scope)}
-               AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND rf.state = 'open'
-               AND json_extract(rf.original_json, '$.mergeClass') = ?`,
-          )
-          .bind(...scopeBinds, owner, repo, prNumber, MUST_FIX_SEVERITY),
       ]);
+      const findingsRow = results[0]!.results[0] as { total: number; must_fix: number } | undefined;
       return {
-        findings: countOf(results[0]!),
+        findings: Number(findingsRow?.total ?? 0),
         reviews: countOf(results[1]!),
         failures: countOf(results[2]!),
-        must_fix: countOf(results[3]!),
+        must_fix: Number(findingsRow?.must_fix ?? 0),
+      };
+    },
+
+    async getPullRequestDetail(
+      scope: LedgerScope,
+      owner: string,
+      repo: string,
+      prNumber: number,
+    ): Promise<{ head: PullRequestHeadRow; counts: PullRequestRecordCounts } | null> {
+      const scopeBinds = ledgerScopeBinds(scope);
+      const [results, locks] = await Promise.all([
+        db.batch([
+          db
+            .prepare(
+              `SELECT owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at
+               FROM pull_requests p WHERE ${ledgerScopeSql("p", scope)} AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`,
+            )
+            .bind(...scopeBinds, owner, repo, prNumber),
+          db
+            .prepare(
+              `SELECT verdict, model, provider, reviewed_at, head_sha FROM reviews r
+               WHERE ${ledgerScopeSql("r", scope)} AND r.owner = ? AND r.repo = ? AND r.pr_number = ?
+               ORDER BY reviewed_at DESC, rowid DESC LIMIT 1`,
+            )
+            .bind(...scopeBinds, owner, repo, prNumber),
+          db
+            .prepare(
+              `SELECT COUNT(*) AS total,
+                      COALESCE(SUM(CASE WHEN json_extract(rf.original_json, '$.mergeClass') = ? THEN 1 ELSE 0 END), 0) AS must_fix
+               FROM review_findings rf
+               WHERE ${ledgerScopeSql("rf", scope)}
+                 AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND rf.state = 'open'`,
+            )
+            .bind(MUST_FIX_SEVERITY, ...scopeBinds, owner, repo, prNumber),
+          db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM reviews r
+               WHERE ${ledgerScopeSql("r", scope)} AND r.owner = ? AND r.repo = ? AND r.pr_number = ?`,
+            )
+            .bind(...scopeBinds, owner, repo, prNumber),
+          db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM review_failures f
+               WHERE ${ledgerScopeSql("f", scope)}
+                 AND f.stage NOT IN (${sqlStageList(ATTRIBUTION_EXCLUDED_STAGES)})
+                 ${PULL_REQUEST_HEAD_FAILURE_SQL}
+                 AND f.owner = ? AND f.repo = ? AND f.pr_number = ?`,
+            )
+            .bind(...scopeBinds, owner, repo, prNumber),
+        ]),
+        liveReviewLocks(scope.workspaceId),
+      ]);
+      const row = results[0]!.results[0] as PullRequestBaseRow | undefined;
+      if (row === undefined) return null;
+      const findingsRow = results[2]!.results[0] as { total: number; must_fix: number } | undefined;
+      return {
+        head: {
+          ...row,
+          latest_review:
+            (results[1]!.results[0] as PullRequestHeadRow["latest_review"] | undefined) ?? null,
+          reviewing: reviewingOf(locks, owner, repo, prNumber),
+        },
+        counts: {
+          findings: Number(findingsRow?.total ?? 0),
+          reviews: countOf(results[3]!),
+          failures: countOf(results[4]!),
+          must_fix: Number(findingsRow?.must_fix ?? 0),
+        },
       };
     },
 
@@ -3537,7 +4106,7 @@ export function targetStateOf(result: { results: unknown[] } | undefined): Targe
   return row.live === 1 ? "live" : "archived";
 }
 
-const BOT_SCOPE_LIST_SQL = `
+const BOT_SCOPE_LIST_SELECT = `
   SELECT b.id, b.name, b.github_app_id, w.workspace_id, b.scope, b.shared_at, b.deleted_at,
          rb.scope AS bot_scope, rb.shared_at AS bot_shared_at,
          ws.name AS workspace_name,
@@ -3552,9 +4121,23 @@ const BOT_SCOPE_LIST_SQL = `
     FROM github_apps b
     LEFT JOIN review_bots rb ON rb.id = b.id
     LEFT JOIN app_workspaces w ON w.app_id = b.id
+    LEFT JOIN workspaces ws ON ws.id = w.workspace_id`;
+
+/** `instr` on the lowercased bot name, never `LIKE` (D1 pattern-complexity 500). */
+const botSearchSql = (ref: string) => `(${ref} = '' OR instr(lower(b.name), lower(${ref})) > 0)`;
+
+const BOT_SCOPE_LIST_SQL = `${BOT_SCOPE_LIST_SELECT}
+   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}
+   ORDER BY b.name, b.id
+   LIMIT ?2 OFFSET ?3`;
+
+const BOT_SCOPE_COUNT_SQL = `
+  SELECT COUNT(*) AS n
+    FROM github_apps b
+    LEFT JOIN review_bots rb ON rb.id = b.id
+    LEFT JOIN app_workspaces w ON w.app_id = b.id
     LEFT JOIN workspaces ws ON ws.id = w.workspace_id
-   WHERE b.deleted_at IS NULL
-   ORDER BY b.name, b.id`;
+   WHERE b.deleted_at IS NULL AND ${botSearchSql("?1")}`;
 
 const officialWorkspaceGuardSql = (botIdRef: string) => `EXISTS (
            SELECT 1 FROM app_workspaces w
@@ -3934,9 +4517,21 @@ export async function readBotOwnerWorkspace(
   return (await readBotWriteTarget(db, botId))?.workspaceId ?? null;
 }
 
-export async function listBotScopes(db: AppsStoreD1): Promise<BotScopeRow[]> {
-  const res = await db.prepare(BOT_SCOPE_LIST_SQL).all<BotScopeRow>();
-  return res.results;
+/** One Admin page of live bots, plus the matching total the pager counts against. */
+export async function listBotScopes(
+  db: AppsStoreD1,
+  query: { page: number; limit: number; q: string },
+): Promise<{ rows: BotScopeRow[]; total: number }> {
+  const [countResult, pageResult] = await db.batch([
+    db.prepare(BOT_SCOPE_COUNT_SQL).bind(query.q),
+    db
+      .prepare(BOT_SCOPE_LIST_SQL)
+      .bind(query.q, query.limit, (query.page - 1) * query.limit),
+  ]);
+  return {
+    rows: (pageResult?.results ?? []) as BotScopeRow[],
+    total: Number((countResult?.results[0] as { n?: number } | undefined)?.n ?? 0),
+  };
 }
 
 /**
@@ -3953,7 +4548,8 @@ export type PlatformApp = { id: string; githubAppId: number; slug: string | null
  */
 export type ResolvedDefaultApp = {
   plan: PlanLimits;
-  app: GithubAppRow | null;
+  /** The visible-App row the resolution picked; an install-only App carries `workspace_id` NULL. */
+  app: (Omit<GithubAppRow, "workspace_id"> & { workspace_id?: string | null }) | null;
   platform: { app: PlatformApp; visible: boolean } | null;
 };
 
@@ -4319,8 +4915,6 @@ type PullRequestBaseRow = {
   last_seen_at: string;
 };
 
-type PullRequestReviewRow = { owner: string; repo: string; pr_number: number; verdict: string; reviewed_at: string };
-type PullRequestFailureCountRow = { owner: string; repo: string; pr_number: number; n: number };
 export type PullRequestFindingRow = {
   finding_id: string;
   severity: string | null;
@@ -4448,31 +5042,3 @@ export type PullRequestPageRequest = {
 
 /** One record section's page: the rows plus the total the pager counts against. */
 export type PullRequestRecordPage<T> = { items: T[]; total: number };
-
-function assemblePullRequests(
-  rows: PullRequestBaseRow[],
-  reviews: PullRequestReviewRow[],
-  failures: PullRequestFailureCountRow[],
-  locks: Map<string, PullRequestLockRow> | null,
-): PullRequestRow[] {
-  const key = (owner: string, repo: string, pr: number): string => `${owner}\u0000${repo}\u0000${pr}`;
-  const reviewByKey = new Map(reviews.map((row) => [key(row.owner, row.repo, row.pr_number), row]));
-  const failureByKey = new Map(failures.map((row) => [key(row.owner, row.repo, row.pr_number), row.n]));
-  return rows.map((row) => {
-    const k = key(row.owner, row.repo, row.pr_number);
-    const review = reviewByKey.get(k);
-    return {
-      number: row.pr_number,
-      owner: row.owner,
-      repo: row.repo,
-      title: row.title,
-      state: row.state,
-      head_sha: row.head_sha,
-      first_seen_at: row.first_seen_at,
-      last_seen_at: row.last_seen_at,
-      latest_review: review ? { verdict: review.verdict, reviewed_at: review.reviewed_at } : null,
-      failure_count: failureByKey.get(k) ?? 0,
-      reviewing: reviewingOf(locks, row.owner, row.repo, row.pr_number),
-    };
-  });
-}

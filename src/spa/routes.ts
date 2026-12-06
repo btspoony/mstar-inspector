@@ -201,3 +201,9 @@ export function wantsHtml(acceptHeader: string | null): boolean {
 export function isSpaAssetPath(pathname: string): boolean {
   return pathname.startsWith("/app-assets/");
 }
+/**
+ * Hashed bundle files never change under their own URL. `vite.config.ts`
+ * writes the same rule into `dist/spa/_headers` for the edge, and spa-dispatch
+ * applies it when the Worker answers the request.
+ */
+export const APP_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable";

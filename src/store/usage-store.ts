@@ -35,15 +35,22 @@ export type ChargeUsageInput = {
  * month-to-date read behind the settings surface. `occurred_at` is an
  * ISO-8601 UTC string, so the string comparison is the time comparison.
  */
+export function countUsageEventsSinceStatement(
+  db: Pick<D1Like, "prepare">,
+  workspaceId: string,
+  sinceIso: string,
+) {
+  return db
+    .prepare(`SELECT COUNT(*) AS n FROM usage_events WHERE workspace_id = ? AND occurred_at >= ?`)
+    .bind(workspaceId, sinceIso);
+}
+
 export async function countUsageEventsSince(
   db: D1Like,
   workspaceId: string,
   sinceIso: string,
 ): Promise<number> {
-  const row = await db
-    .prepare(`SELECT COUNT(*) AS n FROM usage_events WHERE workspace_id = ? AND occurred_at >= ?`)
-    .bind(workspaceId, sinceIso)
-    .first<{ n: number }>();
+  const row = await countUsageEventsSinceStatement(db, workspaceId, sinceIso).first<{ n: number }>();
   return row?.n ?? 0;
 }
 

@@ -1,0 +1,550 @@
+# Review-pipeline log emit inventory
+
+Source: `src` and `packages/runner/src` at commit `4188b68530e093f9620babf1427ee47eccbd2b66` (read-only). Plan `v133-ai-dense-review-logging`, Task 1.
+
+One row per log call, classified as the parser sees it (a multi-line call is one emit point; its `event:` key may sit on a later line). `path:line` is the line of the call's opening paren.
+
+## Reconciliation
+
+Count command: `rg -c "\.(info|warn|error)\(|console\.(log|warn|error|info)\(" <file>`. Rows are the inventory rows written for that file. In scope: `src/pipeline/consumer.ts`, `src/workflow/`, `src/pipeline/review-attempt*.ts`, `checks.ts`, `comment.ts`, `review-threads.ts`, `route-reconcile.ts`, the three setting readers, the `src/worker` lanes (`handlers.ts`, `webhooks.ts`, `index.ts`, `check-reconcile.ts`, `lifecycle-reconcile.ts`, `sweep.ts`), `src/pipeline/sandbox.ts` and `packages/runner/src`. Out of scope: `src/dashboard/**`, `src/admin/**`, `src/spa/**`, `src/pipeline/smoke-entry.ts`, `*.test.ts`.
+
+| File | `rg` count | Rows | Difference |
+|---|---|---|---|
+| `src/pipeline/consumer.ts` | 50 | 50 | — |
+| `src/workflow/review.ts` | 3 | 3 | — |
+| `src/worker/handlers.ts` | 14 | 14 | — |
+| `src/worker/webhooks.ts` | 6 | 6 | — |
+| `src/worker/index.ts` | 13 | 13 | — |
+| `src/pipeline/review-attempt.ts` | 25 | 25 | — |
+| `src/pipeline/review-attempt-execution.ts` | 117 | 117 | — |
+| `src/pipeline/checks.ts` | 4 | 4 | — |
+| `src/pipeline/comment.ts` | 0 | 0 | — |
+| `src/pipeline/review-threads.ts` | absent at `4188b685` | — | file does not exist at this commit |
+| `src/pipeline/route-reconcile.ts` | 0 | 0 | — |
+| `src/pipeline/check-budgets-reader.ts` | 1 | 1 | — |
+| `src/pipeline/comment-claim-settings-reader.ts` | 1 | 1 | — |
+| `src/pipeline/concurrency-reader.ts` | 1 | 1 | — |
+| `src/worker/check-reconcile.ts` | 31 | 31 | — |
+| `src/worker/lifecycle-reconcile.ts` | 24 | 24 | — |
+| `src/worker/sweep.ts` | 19 | 19 | — |
+| `src/pipeline/sandbox.ts` | 2 | 2 | — |
+| `packages/runner/src/models-synthesis.ts` | 0 | 0 | — |
+| `packages/runner/src/recheck.ts` | 6 | 6 | — |
+| `packages/runner/src/report.ts` | 7 | 7 | — |
+| `packages/runner/src/runner.ts` | 26 | 26 | — |
+| `packages/runner/src/runtime-omp.ts` | 13 | 13 | — |
+| `packages/runner/src/seat-failover-probe.ts` | 0 | 0 | — |
+| `packages/runner/src/token-usage.ts` | 0 | 0 | — |
+| **Total** | **363** | **363** | — |
+
+Files with an `rg` count of 0 carry no emit point and get no rows: `src/pipeline/comment.ts`, `src/pipeline/route-reconcile.ts`, `packages/runner/src/models-synthesis.ts`, `packages/runner/src/seat-failover-probe.ts`, `packages/runner/src/token-usage.ts`. Two paths named by the brief are not zero-count scans: `src/pipeline/review-threads.ts` does not exist at this commit (marked absent in the table), and `src/workflow/` holds only `review.ts`. `src/worker/spa-dispatch.ts` (1 call) is SPA and out of scope.
+
+Two kinds of emit point are outside the 363 rows and are listed under § Landed emit points, added after the inventoried commit: (1) four catalog emit points Task 7 added with no log call — a Check pass that `concluded`, a row left `deferred_recovery`, a publication or line batch that was `sent`, a publication whose lifecycle was `applied`; (2) the six log calls without an inventoried row — five in `src/pipeline/route-reconcile.ts` and the attempt-log prune warning in `src/worker/index.ts` added by Task 8 — all three attempt-fact lines among them now matched by a durable event, added by the Task 7 follow-up at `dde0f78d`. The brief's count pattern (`\.(info|warn|error)\(`) does not match the optional-call form those five use (`log?.info?.(`), so the table above reports `0` for that file although the five calls were already there at `4188b685`; the difference is named here, not hidden in the count.
+
+## Mapping rules
+
+- **(a) durable event** — the fact this emit point carries is recorded by the catalog event named; the surface task emits that event at this point. Where this inventory needs a data key or enum member the catalog lacks, the key is named in the reason and added to the spec's § Event catalog. An (a) row at an early return is emitted at that return; it is never deferred to a closing event that cannot run.
+- **(b) `lane-ops`** — lane run diagnostics, or a webhook-face refusal before a delivery key exists.
+- **(b) `non-attempt`** — no in-scope emit point uses it; it covers the out-of-scope dashboard, admin, SPA, browser and smoke-entry logs.
+- **(b) `duplicated-detail`** — free text at a point whose fact the same point already records as a durable event, or a logger sink/relay that carries no fact of its own.
+- **(b) `runner-stderr-tail`** — a runner stderr line that is neither a milestone nor a deciding fact. The tail is best-effort and bounded: a line may be cut and is not guaranteed retained. A structured deciding line, or one of the three recognised plain-text seat lines, is collected into the evidence's `facts` and recorded as `runner_fact` by the sandbox observer; the other lines stay live-tail-only.
+- **Execution emit points landed by Task 6** — `src/pipeline/review-attempt-execution.ts` now emits catalog events through seven helpers (`emitCheckUpdate` 22 call sites, `emitStoreFault` 25, `emitPublicationRecorded` 27, `emitInputCapture` 22, `emitExecutionEvent` 13, `emitSettlementPath` 10, `emitReviewClassified` 9, counted at `6b3a80a6`). They cover branches that have no log call, so the landed emit points are a superset of the 117 rows inventoried for that file; the rows below classify the log calls at `4188b685`. Every helper writes through the invocation's ordered execution queue, stamped by the attempt's shared clock; a fact written before the attempt id exists keeps wall time and is correlated by `delivery_key`.
+- **Store warnings, outside the 363 rows** — `src/store/attempt-log-store.ts` is added by this plan after the inventoried commit. Its two live-tail warnings carry attempt-lifecycle facts and are durable first: `attempt_log_persist_failed` maps to (a) `side_store_fault` (`store` `attempt_log`, `op` `write`, redacted `detail` with counts and cause), and the warning is the supplemental fallback for when that durable write cannot succeed; `attempt_log_backfill_dropped` maps to (a) `log_budget_exhausted` (`cut` `backfill`, `limit` `512`, `events` the dropped count; the oldest excess row converted in place into the marker before the delete, keeping its `ts_ms` and `id`; a marker of its own, so it stays durable even after an event cut), and the warning is supplemental. `sandbox_output` has no `(a)` row here; its data-cut key list is `truncated_keys`, beside the stream's own boolean `truncated`.
+- **Workflow-boundary warnings, outside the 363 rows** — `src/workflow/review.ts` is changed by this plan after the inventoried commit and writes two live-tail warnings on the log's `error_cause` field (`ConsumerLogFields` is closed), each carrying three counts: `attempt_log_truncated batches=<n> events=<n> bytes=<n>` when whole diagnostic batches are dropped to keep a `prepare` / `review` step result under its bound — durable as (a) `log_budget_exhausted` with `cut` `handoff`, `limit` `DIAGNOSTIC_TOTAL_MAX_BYTES`, `events` the dropped-event count plus `dropped_batches` and `dropped_bytes`, written by the `attempt-log` step before the retained batches; and `attempt_log_fallback batches=<n> events=<n> bytes=<n>` when no wrapper fits and the valid outcome is returned unchanged so the diagnostics are persisted out of band instead; its counts are the actual out-of-band volume and it is emitted before the best-effort write, so it is the only record if that write is lost. The fallback warning is live-tail-only transport metadata by PM decision (R15, closed): it drops no attempt fact, because the batches it names are persisted out of band as their own durable events, and a failed out-of-band write is recorded by the existing durable `side_store_fault` (`store` `attempt_log`) path or its live-tail fallback. A catalog event that only said the fallback transport was used would duplicate the batch events without adding attempt evidence.
+
+## Rows
+
+### `src/pipeline/consumer.ts` — 50 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/consumer.ts:243` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/pipeline/consumer.ts:244` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/pipeline/consumer.ts:245` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/pipeline/consumer.ts:274` | (a) `check_update_finished` | held-check relabel warning; `action` `queued_relabel`, `outcome` `failed`, source `consumer` (the emitter is `emitConsumerEvent`, which stamps `consumer`; the catalog's `consumer` row is the pair), `detail` the failure. The one confirmed success, which has no log call, writes `outcome` `ok` once |
+| `src/pipeline/consumer.ts:278` | (a) `consumer_settings_degraded` | relay of the check budgets reader fallback; `setting` is `check_budgets` |
+| `src/pipeline/consumer.ts:316` | (a) `check_update_finished` | held-check relabel failure; `action` `queued_relabel`, `outcome` `failed`, source `consumer` (the emitter is `emitConsumerEvent`, which stamps `consumer`; the catalog's `consumer` row is the pair), `detail` the failure. The one confirmed success, which has no log call, writes `outcome` `ok` once |
+| `src/pipeline/consumer.ts:361` | (a) `side_store_fault` | comment-claim restoration failed. Not a drop: on the pre-retry call the handler goes on to drop, on the post-intent call it throws and the delivery stays unacked; `store` is `comment_claim`, `op` is `write` |
+| `src/pipeline/consumer.ts:371` | (a) `consumer_guard_retry` | a held delivery schedules its delayed retry |
+| `src/pipeline/consumer.ts:380` | (a) `consumer_drop_decided` | pre-settlement: the handler decides to drop this held delivery; `cause` is `retries_exhausted` or `claim_restore_failed`. The drop itself is `consumer_delivery_dropped`, emitted only once the benign-duplicate check, the owed-intent write, the claim restore and the ack have actually completed |
+| `src/pipeline/consumer.ts:396` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:410` | (a) `side_store_fault` | the owed-drop intent could not be recorded; the handler throws and the delivery stays unacked; `store` is `delivery_refusal`, `op` is `write` |
+| `src/pipeline/consumer.ts:426` | (a) `side_store_fault` | dropped-delivery claim update failed after the ack; `store` is `idempotency_kv`, `op` is `write` |
+| `src/pipeline/consumer.ts:453` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:705` | (a) `side_store_fault` | supersede KV read failed; the probe falls back to D1; `store` is `idempotency_kv`, `op` is `read` |
+| `src/pipeline/consumer.ts:748` | (a) `side_store_fault` | rerun-claim read failed; the remaining rows are checked; `store` is `idempotency_kv`, `op` is `read` |
+| `src/pipeline/consumer.ts:757` | (a) `side_store_fault` | the D1 supersede probe failed; the catch spans the `reviews` and `review_checks` queries and cannot say which, so the shared label is used; `store` is `supersede_probe`, `op` is `read` |
+| `src/pipeline/consumer.ts:1094` | (a) `side_store_fault` | paused-claim KV write failed; `store` is `idempotency_kv`, `op` is `write` |
+| `src/pipeline/consumer.ts:1158` | (a) `consumer_batch_halted` | the consumer settles a whole batch under one halt state, before the first delivery is settled; `halt` is the `HALT_SETTLEMENT` key |
+| `src/pipeline/consumer.ts:1176` | (a) `consumer_halt_settle_failed` | this delivery's halted-batch settlement threw; it stays unacked for redelivery |
+| `src/pipeline/consumer.ts:1238` | (b) `lane-ops` | batch-level maintenance diagnostic. Per delivery, two emit points this plan adds: `consumer_guard_retry` with `reason` `maintenance` at `message.retry`, and `consumer_maintenance_settled` after an exhausted or non-retryable delivery settled and was acked. A settlement that throws leaves the delivery unacked and is `side_store_fault` (`:1271`) or `consumer_delivery_thrown` with `handler` `maintenance`, emitted before the throw in `deferMaintenanceBatch` |
+| `src/pipeline/consumer.ts:1271` | (a) `side_store_fault` | the deferred delivery's failure row could not be inserted; the handler throws and the delivery stays unacked; `store` is `review_failures`, `op` is `write`. The throw itself is `consumer_delivery_thrown` with `handler` `maintenance` |
+| `src/pipeline/consumer.ts:1291` | (a) `side_store_fault` | maintenance-deferred paused-claim KV write failed; `store` is `idempotency_kv`, `op` is `write` |
+| `src/pipeline/consumer.ts:1455` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `routed`, `reason` `handoff_created`; written with the previous handoff's attempt id |
+| `src/pipeline/consumer.ts:1467` | (a) `consumer_delivery_probe` | a replay of a recorded attempt bypasses the comment claim; the delivery goes on to admission. `probe` is `comment_claim_replay`. Intermediate, never a final outcome |
+| `src/pipeline/consumer.ts:1487` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `ok`, `reason` `comment_claim_taken`; written with the `delivery_key` and a null attempt id |
+| `src/pipeline/consumer.ts:1495` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `paused`, `reason` `paused`; written with the `delivery_key` and a null attempt id |
+| `src/pipeline/consumer.ts:1509` | (a) `side_store_fault` | paused-claim KV write failed; `store` is `idempotency_kv`, `op` is `write` |
+| `src/pipeline/consumer.ts:1532` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:1558` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `superseded`, `reason` `superseded`; written with the `delivery_key` and a null attempt id |
+| `src/pipeline/consumer.ts:1571` | (a) `side_store_fault` | superseded-claim KV write failed; `store` is `idempotency_kv`, `op` is `write` |
+| `src/pipeline/consumer.ts:1587` | (a) `consumer_settings_degraded` | operator default review level fell back; `setting` is `default_review_level` |
+| `src/pipeline/consumer.ts:1600` | (a) `consumer_settings_degraded` | relay of the concurrency reader fallback (`readReviewConcurrency`); `setting` is `concurrency` |
+| `src/pipeline/consumer.ts:1626` | (a) `consumer_settings_degraded` | relay of the attempt-cap reader fallback; `setting` is `attempt_cap` |
+| `src/pipeline/consumer.ts:1664` | (a) `consumer_succession_probed` | a succession probe refused takeover; `evidence` carries it |
+| `src/pipeline/consumer.ts:1681` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `guard-held`, `reason` the admission refusal's reason; written with the `delivery_key` and a null attempt id |
+| `src/pipeline/consumer.ts:1699` | (a) `consumer_settings_degraded` | relay of the check budgets reader fallback; `setting` is `check_budgets` |
+| `src/pipeline/consumer.ts:1728` | (a) `consumer_delivery_probe` | the live PR head could not be read; the delivery goes on and may start an attempt. `probe` is `live_head_unreadable` |
+| `src/pipeline/consumer.ts:1742` | (a) `side_store_fault` | the D1 artifact store's idempotency lookup (`findByIdempotencyKey`, the `reviews` table) failed; the delivery continues on the checkout-keyed path; `store` is `reviews`, `op` is `read` |
+| `src/pipeline/consumer.ts:1752` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `ok`, `reason` `already_reviewed`; written with the `delivery_key` and a null attempt id |
+| `src/pipeline/consumer.ts:1762` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:1770` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `ok`, `reason` `publication_exists`; written with the `delivery_key` and a null attempt id |
+| `src/pipeline/consumer.ts:1780` | (a) `consumer_delivery_probe` | after admission: the delivery is keyed on one head, the live head is another, the live head is reviewed. `probe` is `live_head_chosen`, `keyed_head_sha` and `live_head_sha` carry both |
+| `src/pipeline/consumer.ts:1810` | (a) `consumer_delivery_finished` | the delivery ends at this return site: `kind` `routed`, `reason` `handoff_owned_elsewhere`; written with the owning handoff's attempt id |
+| `src/pipeline/consumer.ts:1823` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:1867` | (a) `consumer_workflow_create` | instance create unconfirmed; `outcome` is `ambiguous` |
+| `src/pipeline/consumer.ts:1892` | (a) `consumer_delivery_thrown` | the caught failure is rethrown, so the delivery ends by throw, not by a return; emitted before the throw with `error_code` and `detail` |
+| `src/pipeline/consumer.ts:1926` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:1941` | (a) `side_store_fault` | final failed-claim KV write failed; `store` is `idempotency_kv`, `op` is `write` |
+| `src/pipeline/consumer.ts:1952` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/consumer.ts:1963` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+
+### `src/workflow/review.ts` — 3 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/workflow/review.ts:283` | (a) `workflow_successor_recorded` | a moved head's successor; `outcome` is `none`. Submitted on the attempt's ordered trace queue with the shared clock's stamp |
+| `src/workflow/review.ts:299` | (a) `workflow_successor_recorded` | a moved head's successor; `outcome` is `enqueued`. Submitted on the attempt's ordered trace queue with the shared clock's stamp |
+| `src/workflow/review.ts:305` | (a) `workflow_successor_recorded` | a moved head's successor; `outcome` is `owed`. Submitted on the attempt's ordered trace queue with the shared clock's stamp |
+
+### `src/worker/handlers.ts` — 14 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/handlers.ts:65` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/handlers.ts:66` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/handlers.ts:121` | (a) `side_store_fault` | abandonment read fault; read without a claim, D1 fallback; `store` is `idempotency_kv`, `op` is `read` |
+| `src/worker/handlers.ts:151` | (a) `side_store_fault` | idempotency claim write fault; enqueued anyway, D1 fallback; `store` is `idempotency_kv`, `op` is `write` |
+| `src/worker/handlers.ts:166` | (a) `webhook_prepare_failed` | a before-enqueue step failed and the delivery goes on; `step` is its `onFailure` label. Its own event, because a later queue-send throw means `webhook_enqueued` never runs |
+| `src/worker/handlers.ts:307` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/worker/handlers.ts:313` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
+| `src/worker/handlers.ts:376` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
+| `src/worker/handlers.ts:383` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
+| `src/worker/handlers.ts:398` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
+| `src/worker/handlers.ts:438` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
+| `src/worker/handlers.ts:470` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/worker/handlers.ts:474` | (a) `webhook_delivery_refused` | the webhook face does not enqueue; `outcome` and `reason` carry this line |
+| `src/worker/handlers.ts:480` | (a) `webhook_enqueued` | the delivery is enqueued. The event itself is submitted right after `REVIEW_QUEUE.send` succeeds, before the idempotency claim, with the send-submission timestamp; this log line comes after that claim |
+
+### `src/worker/webhooks.ts` — 6 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/webhooks.ts:185` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/webhooks.ts:235` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/webhooks.ts:406` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/webhooks.ts:413` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/webhooks.ts:427` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/webhooks.ts:680` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+
+### `src/worker/index.ts` — 13 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/index.ts:254` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:258` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:441` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:672` | (a) `webhook_delivery_refused` | a classified job is refused by the route gate before enqueue; `outcome` `skipped`, `reason` the gate reason, `gate_degraded` `true` (warn branch), `delivery_outcome` the webhook face's own outcome for the delivery. One log line, two branches: `:672` when the gate read degraded, `:673` otherwise |
+| `src/worker/index.ts:673` | (a) `webhook_delivery_refused` | a classified job is refused by the route gate before enqueue; `outcome` `skipped`, `reason` the gate reason, `gate_degraded` `false` (info branch), `delivery_outcome` the webhook face's own outcome for the delivery; same line as `:672` |
+| `src/worker/index.ts:1050` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1125` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1153` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1172` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1185` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1194` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1205` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+| `src/worker/index.ts:1222` | (b) `lane-ops` | the lane's own run diagnostics or a webhook-face refusal before a delivery key exists |
+
+### `src/pipeline/review-attempt.ts` — 25 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/review-attempt.ts:1287` | (a) `runner_document_read` | post-runner applied-model document; `document` `applied_model`, `status` is the bounded read's own failure (`overflow` or `unreadable`), `detail` the bounded redacted read message. The applied model itself is recorded by a clean applied-model read, which has no log row: the same event with `status` `read` and `applied_provider` set. `runner_result` never carries it |
+| `src/pipeline/review-attempt.ts:1296` | (a) `runner_document_read` | post-runner applied-model document; `document` is `applied_model`, `status` and `detail` carry the outcome. The applied model itself is recorded by a clean applied-model read, which has no log row: the same event with `status` `read` and `applied_provider` set. `runner_result` never carries it |
+| `src/pipeline/review-attempt.ts:1301` | (a) `runner_document_read` | post-runner applied-model document; `document` is `applied_model`, `status` and `detail` carry the outcome. The applied model itself is recorded by a clean applied-model read, which has no log row: the same event with `status` `read` and `applied_provider` set. `runner_result` never carries it |
+| `src/pipeline/review-attempt.ts:1309` | (a) `runner_document_read` | post-runner applied-model document; `document` is `applied_model`, `status` and `detail` carry the outcome. The applied model itself is recorded by a clean applied-model read, which has no log row: the same event with `status` `read` and `applied_provider` set. `runner_result` never carries it |
+| `src/pipeline/review-attempt.ts:1317` | (a) `runner_document_read` | post-runner applied-model document; `document` is `applied_model`, `status` and `detail` carry the outcome. The applied model itself is recorded by a clean applied-model read, which has no log row: the same event with `status` `read` and `applied_provider` set. `runner_result` never carries it |
+| `src/pipeline/review-attempt.ts:1343` | (a) `runner_token_usage` | the token-usage document read threw; `status` `read_failed`, `detail` the bounded redacted error |
+| `src/pipeline/review-attempt.ts:1351` | (a) `runner_token_usage` | post-runner token-usage document; `status` is the bounded read's own failure (`overflow` or `unreadable`), `detail` the bounded redacted read message |
+| `src/pipeline/review-attempt.ts:1360` | (a) `runner_token_usage` | post-runner token-usage document; `status` and `detail` carry the outcome |
+| `src/pipeline/review-attempt.ts:1365` | (a) `runner_token_usage` | post-runner token-usage document; `status` and `detail` carry the outcome |
+| `src/pipeline/review-attempt.ts:1372` | (a) `runner_token_usage` | post-runner token-usage document; `status` and `detail` carry the outcome |
+| `src/pipeline/review-attempt.ts:1391` | (a) `runner_document_read` | post-runner report document; `document` `report`, `status` is the bounded read's own failure (`overflow`, `unreadable` or `absent`), `detail` the bounded redacted read message |
+| `src/pipeline/review-attempt.ts:1398` | (a) `runner_document_read` | post-runner report document; `document` is `report` |
+| `src/pipeline/review-attempt.ts:1405` | (a) `runner_document_read` | post-runner report document; `document` is `report` |
+| `src/pipeline/review-attempt.ts:1412` | (a) `runner_document_read` | post-runner report document; `document` is `report` |
+| `src/pipeline/review-attempt.ts:1419` | (a) `runner_document_read` | post-runner report document; `document` is `report` |
+| `src/pipeline/review-attempt.ts:1596` | (a) `workflow_credential_pool` | one provider pool accepted; `state` `accepted`, `provider`, `key_source`, `key_count` |
+| `src/pipeline/review-attempt.ts:1608` | (a) `workflow_credential_pool` | one provider pool skipped off the allowlist; `state` `dropped`, `provider` |
+| `src/pipeline/review-attempt.ts:1621` | (a) `workflow_credential_pool` | one custom provider pool is empty; `state` `empty`, `key_source` `custom` |
+| `src/pipeline/review-attempt.ts:1629` | (a) `workflow_credentials_assembled` | the whole credential payload, once after assembly; `config_source`, `app_key_count`, `custom_count`, `model_chain` |
+| `src/pipeline/review-attempt.ts:1864` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
+| `src/pipeline/review-attempt.ts:2169` | (a) `workflow_step_failed` | the paid step is not taken; `detail` carries the launch fault |
+| `src/pipeline/review-attempt.ts:2306` | (a) `workflow_step_failed` | the paid step is not taken; `detail` carries the launch fault |
+| `src/pipeline/review-attempt.ts:2381` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
+| `src/pipeline/review-attempt.ts:2411` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
+| `src/pipeline/review-attempt.ts:2489` | (a) `side_store_fault` | launch completion write failed; the result is not confirmed durable |
+
+### `src/pipeline/review-attempt-execution.ts` — 117 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/review-attempt-execution.ts:461` | (a) `check_update_finished` | check skip settlement; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:484` | (a) `check_update_finished` | check skip settlement; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:488` | (a) `check_update_finished` | check skip settlement; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:504` | (a) `side_store_fault` | `settleAttemptIfDischarged` write failed; the attempt stays unsettled in the duration report; `store` is `attempt_settlement`, `op` is `write` |
+| `src/pipeline/review-attempt-execution.ts:792` | (a) `workflow_input_capture` | report context capture; `input` is `report_context` |
+| `src/pipeline/review-attempt-execution.ts:804` | (a) `workflow_input_capture` | report context capture; `input` is `report_context` |
+| `src/pipeline/review-attempt-execution.ts:1675` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:1714` | (a) `side_store_fault` | the unbound-thread read failed; binding is left to a later round; `store` is `review_threads`, `op` is `read` |
+| `src/pipeline/review-attempt-execution.ts:1724` | (a) `side_store_fault` | the `review_threads` rotation-stamp UPDATE failed; a failed write, not a deferred binding; `store` is `review_threads`, `op` is `write` |
+| `src/pipeline/review-attempt-execution.ts:1733` | (a) `workflow_input_capture` | thread binding; `input` is `thread_binding`, `fallback` is `later_round` |
+| `src/pipeline/review-attempt-execution.ts:1744` | (a) `workflow_input_capture` | thread binding; `input` is `thread_binding`, `fallback` is `later_round` |
+| `src/pipeline/review-attempt-execution.ts:1751` | (a) `workflow_input_capture` | thread binding; `input` is `thread_binding`, `fallback` is `later_round` |
+| `src/pipeline/review-attempt-execution.ts:1986` | (a) `consumer_settings_degraded` | a runtime-setting reader fell back inside the review step; `setting` is `seat` (source `workflow`) |
+| `src/pipeline/review-attempt-execution.ts:2100` | (a) `check_update_finished` | check abandon; `action` is `abandon` |
+| `src/pipeline/review-attempt-execution.ts:2106` | (a) `check_update_finished` | check abandon; `action` is `abandon` |
+| `src/pipeline/review-attempt-execution.ts:2114` | (a) `check_update_finished` | check abandon; `action` is `abandon` |
+| `src/pipeline/review-attempt-execution.ts:2177` | (a) `check_update_finished` | late terminalize rejection, after the budget was already recorded at `:2193`; `action` `terminalize`, `outcome` `failed`, `detail` the late error. A new fact, not a copy |
+| `src/pipeline/review-attempt-execution.ts:2193` | (a) `check_update_finished` | check terminalize; `action` is `terminalize` |
+| `src/pipeline/review-attempt-execution.ts:2215` | (a) `check_update_finished` | check terminalize; `action` is `terminalize` |
+| `src/pipeline/review-attempt-execution.ts:2249` | (a) `check_update_finished` | check in-progress write; `action` is `in_progress` |
+| `src/pipeline/review-attempt-execution.ts:2318` | (a) `check_update_finished` | check begin; `action` is `begin` |
+| `src/pipeline/review-attempt-execution.ts:2363` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:2463` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:2471` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:2534` | (a) `workflow_review_classified` | the review step names why no paid review runs or the head moved |
+| `src/pipeline/review-attempt-execution.ts:2563` | (a) `check_update_finished` | check settlement claim; `action` is `settle` |
+| `src/pipeline/review-attempt-execution.ts:3086` | (a) `workflow_review_classified` | the claimed Check belongs to another head than the checkout: an intermediate decision, logged before `check.abandon` runs. `class` `check_superseded`, `claimed_head_sha`, `checked_out_head_sha`. The abandon result is `check_update_finished` `abandon`, emitted only after the call returns |
+| `src/pipeline/review-attempt-execution.ts:3096` | (a) `check_update_finished` | the supersede handoff failed and the review goes on with no Check; `action` `abandon`, `outcome` `failed`, `detail` the release failure |
+| `src/pipeline/review-attempt-execution.ts:3104` | (a) `workflow_review_classified` | the review step names why no paid review runs or the head moved |
+| `src/pipeline/review-attempt-execution.ts:3111` | (a) `workflow_review_classified` | the review step names why no paid review runs or the head moved |
+| `src/pipeline/review-attempt-execution.ts:3118` | (a) `workflow_review_classified` | the review step names why no paid review runs or the head moved |
+| `src/pipeline/review-attempt-execution.ts:3140` | (a) `check_update_finished` | check abandon; `action` is `abandon` |
+| `src/pipeline/review-attempt-execution.ts:3158` | (a) `check_update_finished` | check abandon; `action` is `abandon` |
+| `src/pipeline/review-attempt-execution.ts:3165` | (a) `check_update_finished` | check abandon; `action` is `abandon` |
+| `src/pipeline/review-attempt-execution.ts:3212` | (a) `workflow_usage_applied` | usage row applied or not; `applied` and `reason` carry this line |
+| `src/pipeline/review-attempt-execution.ts:3223` | (a) `workflow_usage_applied` | usage row applied or not; `applied` and `reason` carry this line |
+| `src/pipeline/review-attempt-execution.ts:3249` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:3258` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3263` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3275` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3283` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3296` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3305` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3312` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3317` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3325` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3357` | (a) `workflow_input_capture` | oversized-diff fallback declined, and the step throws; `input` `diff`, `fallback` `declined`, `step` and `reason` the capture's actual `captured.step` and `captured.reason`. The throw itself is `workflow_step_failed` |
+| `src/pipeline/review-attempt-execution.ts:3372` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3395` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3406` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3430` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3465` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3476` | (a) `consumer_settings_degraded` | a runtime-setting reader fell back inside the review step; `setting` is `recheck_assignment` (source `workflow`) |
+| `src/pipeline/review-attempt-execution.ts:3572` | (a) `workflow_review_classified` | the recheck assignment does not fit; the paid review still runs without it. `class` `recheck_no_fit`, `assignment_max_bytes`, `required_bytes` |
+| `src/pipeline/review-attempt-execution.ts:3654` | (a) `workflow_review_classified` | the review step names why no paid review runs |
+| `src/pipeline/review-attempt-execution.ts:3660` | (a) `workflow_review_classified` | the review step names why no paid review runs |
+| `src/pipeline/review-attempt-execution.ts:3669` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:3679` | (a) `workflow_input_capture` | a prepare-phase input falls back or is captured unreadable |
+| `src/pipeline/review-attempt-execution.ts:4201` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4236` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4264` | (a) `workflow_review_degraded` | the review result is degraded; `reason` `settlement_started`, `data.phase` `settlement-owned` while the envelope `phase` stays `collect`, `detail` carries this line |
+| `src/pipeline/review-attempt-execution.ts:4291` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4295` | (a) `workflow_review_degraded` | the review result is degraded; `reason` `schema_invalid`, `diagnostic` the validation text, `data.phase` the degraded publication's phase (`confirmed`, `unknown`, `settlement-owned` or `failed`) while the envelope `phase` stays `collect`, `detail` this line |
+| `src/pipeline/review-attempt-execution.ts:4310` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4322` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4500` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4507` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4578` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4585` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4622` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4655` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4657` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4667` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4670` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4696` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4699` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4712` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4728` | (a) `workflow_publication_recorded` | lifecycle apply threw after a confirmed publication; `surface` `overall`, `outcome` `apply_failed`, `detail` the redacted cause. `:4731` then records `apply_pending` |
+| `src/pipeline/review-attempt-execution.ts:4731` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4756` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4767` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4773` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4791` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4795` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4803` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4813` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4845` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4853` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4869` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4876` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4889` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4895` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4902` | (a) `workflow_publication_recorded` | an inline resolution attempt failed; `surface` `inline_resolve`, `outcome` `resolve_failed`, `detail` the error. The catch covers more than storage (parse, discovery, remote resolve), so it is not a store fault |
+| `src/pipeline/review-attempt-execution.ts:4910` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4925` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:4954` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:4960` | (a) `workflow_publication_recorded` | the publish step's result for one surface; `surface`, `outcome` and `detail` carry this line |
+| `src/pipeline/review-attempt-execution.ts:5056` | (a) `side_store_fault` | settle-once mark write failed; a replay will settle again; `store` is `attempt_settlement`, `op` is `write` |
+| `src/pipeline/review-attempt-execution.ts:5102` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unresolved`, `error_code` and `detail` from this line (sealed secrets unopenable) |
+| `src/pipeline/review-attempt-execution.ts:5124` | (a) `side_store_fault` | the catch spans the `attemptFailureStoryExists` read and the `recordAttemptObservation` write and cannot say which threw; the sealed set's unknown-outcome path, the attempt stays unknown; `store` is `attempt_observation`, `op` is `mixed` |
+| `src/pipeline/review-attempt-execution.ts:5206` | (a) `side_store_fault` | the catch spans the `attemptFailureStoryExists` read and the `recordAttemptObservation` write and cannot say which threw; the unknown-outcome observation may not be recorded; `store` is `attempt_observation`, `op` is `mixed` |
+| `src/pipeline/review-attempt-execution.ts:5217` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unobservable`, `error_code` and `detail` from this line |
+| `src/pipeline/review-attempt-execution.ts:5258` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:5293` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` `stop_unrecorded`, `reason` `no_handoff_or_already_recorded`: this branch runs after `establishStopAssociation` succeeded, and `recordKnownStop` returned false, which means no handoff row or a stop already recorded. The class asserts a missing association only for `no_check_pair` (`:5299`) |
+| `src/pipeline/review-attempt-execution.ts:5299` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` `stop_unrecorded`, `reason` `no_check_pair`: this attempt owns no Check row and has no frozen Check pair to attribute the stop to |
+| `src/pipeline/review-attempt-execution.ts:5305` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `budget_exhausted`, `budget_outcome` and `error_code` from this line. Later writes can still change the returned `kind`, which `workflow_settlement_finished` records at the return |
+| `src/pipeline/review-attempt-execution.ts:5341` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:5347` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unresolved`, `error_code` and `detail` from this line |
+| `src/pipeline/review-attempt-execution.ts:5374` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unresolved`, `error_code` and `detail` from this line |
+| `src/pipeline/review-attempt-execution.ts:5393` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `failed`, `error_code` and `detail` from this line. Later writes can still change the returned `kind` |
+| `src/pipeline/review-attempt-execution.ts:5435` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:5441` | (a) `workflow_settlement_path` | inside `settleAttemptFailure`, before the return; `class` is `unresolved`, `error_code` and `detail` from this line |
+| `src/pipeline/review-attempt-execution.ts:5494` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+| `src/pipeline/review-attempt-execution.ts:5573` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
+| `src/pipeline/review-attempt-execution.ts:5587` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
+| `src/pipeline/review-attempt-execution.ts:5599` | (a) `sandbox_teardown` | teardown left the container unproven; `result` is `unproven` |
+| `src/pipeline/review-attempt-execution.ts:5614` | (a) `side_store_fault` | a best-effort store read or write beside the delivery/attempt faulted; the fact decides later redelivery or recovery behaviour |
+
+### `src/pipeline/checks.ts` — 4 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/checks.ts:629` | (b) `duplicated-detail` | free text whose fact the same point records as `check_update_finished` |
+| `src/pipeline/checks.ts:633` | (b) `duplicated-detail` | free text whose fact the same point records as `check_update_finished` |
+| `src/pipeline/checks.ts:707` | (b) `duplicated-detail` | free text whose fact the same point records as `check_update_finished` |
+| `src/pipeline/checks.ts:712` | (b) `duplicated-detail` | free text whose fact the same point records as `check_update_finished` |
+
+### `src/pipeline/check-budgets-reader.ts` — 1 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/check-budgets-reader.ts:35` | (a) `consumer_settings_degraded` | check budgets reader fell back |
+
+### `src/pipeline/comment-claim-settings-reader.ts` — 1 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/comment-claim-settings-reader.ts:39` | (b) `lane-ops` | its only production caller is the scheduled sweep (`sweep.ts`); a lane-level settings degradation with no delivery or attempt identity |
+
+### `src/pipeline/concurrency-reader.ts` — 1 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/concurrency-reader.ts:41` | (a) `consumer_settings_degraded` | concurrency reader fell back |
+
+### `src/worker/check-reconcile.ts` — 31 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/check-reconcile.ts:90` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/check-reconcile.ts:91` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/check-reconcile.ts:282` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:289` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:293` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:326` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:338` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:342` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:404` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:424` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:434` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:532` | (a) `check_recovery_finished` | a terminal correction is reopened for its publication's confirmed outcome; `outcome` `correction_reopened`. No remote write has happened at this point |
+| `src/worker/check-reconcile.ts:601` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:640` | (a) `check_recovery_finished` | early return: the correction is parked and dropped on a generation mismatch; `outcome` is `correction_dropped` |
+| `src/worker/check-reconcile.ts:663` | (a) `check_recovery_finished` | early return: correction evidence unreadable, claim released; `outcome` is `correction_held` |
+| `src/worker/check-reconcile.ts:684` | (b) `duplicated-detail` | free text whose fact the helper's `:1275` row already records as `check_recovery_finished` `stop_unreadable` |
+| `src/worker/check-reconcile.ts:700` | (a) `check_recovery_finished` | early return: a dispatched correction is dropped and read back; `outcome` is `correction_dropped` |
+| `src/worker/check-reconcile.ts:715` | (a) `check_recovery_finished` | an owed correction is re-decided in place before anything is sent; `outcome` is `correction_replaced`, `owed_desired` the old value, `desired` the new. Emitted here, because the later returns (`:735-778`, `:793-799`) can end the pass without recording the replacement |
+| `src/worker/check-reconcile.ts:725` | (a) `check_recovery_finished` | proof is absent past the deadline; `outcome` `unconfirmed`, `detail` the deadline cause. Emitted at this point: the pass continues and later returns need not record it |
+| `src/worker/check-reconcile.ts:830` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:848` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:854` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:910` | (a) `check_recovery_finished` | the remote Check carries a conclusion this row must replace; `outcome` `correction_remote_replacement_planned`, `observed` the remote conclusion, `desired` the row's persisted frozen intent (`frozen.desired`), not a proof-derived value. A plan, not a completed update |
+| `src/worker/check-reconcile.ts:928` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:946` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:1034` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:1037` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:1059` | (a) `check_recovery_finished` | one Check row's recovery pass ends here; `outcome`, `desired` and `observed` carry this line |
+| `src/worker/check-reconcile.ts:1106` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:1142` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/check-reconcile.ts:1275` | (a) `check_recovery_finished` | the recorded stop evidence could not be read; `outcome` `stop_unreadable`, `detail` the read error. Emitted in the helper, so both callers get it |
+
+### `src/worker/lifecycle-reconcile.ts` — 24 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/lifecycle-reconcile.ts:210` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/lifecycle-reconcile.ts:211` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/lifecycle-reconcile.ts:286` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:293` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:336` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:351` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:355` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:384` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:406` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/lifecycle-reconcile.ts:527` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:534` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:544` | (a) `reconcile_publication_finished` | line-comment ID capture failed after a readback discovery; `lane` is `line`, `outcome` is `capture_failed`. Emitted here: the pass continues and its later discovery event does not carry the failure |
+| `src/worker/lifecycle-reconcile.ts:556` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:571` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:587` | (a) `reconcile_publication_finished` | line-comment ID capture failed after a send; `lane` is `line`, `outcome` is `capture_failed`. Emitted here: the pass continues and its later send event does not carry the failure |
+| `src/worker/lifecycle-reconcile.ts:595` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:618` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:700` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:719` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:787` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:793` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:802` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:814` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+| `src/worker/lifecycle-reconcile.ts:820` | (a) `reconcile_publication_finished` | the recovery pass ends with one publication or thread line; `lane`, `outcome` and `detail` carry this line |
+
+### `src/worker/sweep.ts` — 19 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/sweep.ts:191` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/sweep.ts:192` | (b) `duplicated-detail` | logger sink or relay: carries no fact of its own; the caller's row classifies |
+| `src/worker/sweep.ts:261` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:269` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:295` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:323` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:343` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:346` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:357` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:360` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:370` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:384` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:432` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:438` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:465` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:476` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:482` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:533` | (b) `lane-ops` | the lane's own run diagnostics |
+| `src/worker/sweep.ts:570` | (b) `lane-ops` | the lane's own run diagnostics |
+
+### `src/pipeline/sandbox.ts` — 2 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/sandbox.ts:255` | (b) `duplicated-detail` | free text whose fact the same point records as `sandbox_command_finished` |
+| `src/pipeline/sandbox.ts:740` | (a) `runner_milestone` | the streamed paid exec's line logger, conditional per caller: a `runner_progress` or `runner_heartbeat` line is `runner_milestone`; `runner_exec_lost` is `sandbox_command_finished` (`result` `reply_lost`); a cap or redaction-drop notice is collected into the evidence's `notices` and emitted by the observer as `sandbox_stream_notice`; a structured or recognised plain-text deciding line is collected into `facts` and emitted as `runner_fact`; any other stderr line is (b) `runner-stderr-tail`. The evidence also carries `stdout_kept_bytes` / `stderr_kept_bytes` (raw stream coverage behind `sandbox_output.bytes_kept`), and a drop on an unterminated line is collected into `notices` when the tail is assembled, so it reaches `sandbox_stream_notice` on the timeout and stream-failure paths too. One unconditional event does not cover this point |
+
+### `packages/runner/src/recheck.ts` — 6 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `packages/runner/src/recheck.ts:383` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `recheck_skipped`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/recheck.ts:392` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `recheck_skipped`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/recheck.ts:396` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `recheck_fitted`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/recheck.ts:421` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `recheck_seat_aborted`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/recheck.ts:434` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `recheck_seat_failed`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/recheck.ts:440` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `recheck_seat_failed`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+
+### `packages/runner/src/report.ts` — 7 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `packages/runner/src/report.ts:185` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_seat_aborted`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/report.ts:191` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_skipped`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/report.ts:227` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_seat_aborted`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/report.ts:233` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_seat_failed`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/report.ts:246` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_seat_aborted`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/report.ts:250` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_seat_failed`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/report.ts:265` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_seat_failed`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+
+### `packages/runner/src/runner.ts` — 26 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `packages/runner/src/runner.ts:553` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `credential_pool`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runner.ts:641` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:674` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:775` | (a) `runner_milestone` | default emitter of the runner heartbeat line |
+| `packages/runner/src/runner.ts:808` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `fatal`: the structured `runner_fatal` line (`kind` `uncaught_exception` or `unhandled_rejection`), converted to `fatal` before the closed-set check with `kind` kept in `line`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runner.ts:841` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:845` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:858` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:870` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:889` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `custom_provider_collision`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runner.ts:902` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:925` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:935` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:947` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:965` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:978` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:986` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:999` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:1004` | (a) `runner_result` | the review envelope written to stdout is the paid result. The stdout tail is bounded and may lose its prefix, so the observer records the parsed result as `runner_result` (`result_kind` `review_envelope`); not a milestone |
+| `packages/runner/src/runner.ts:1010` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:1017` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:1030` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:1036` | (a) `runner_result` | the budget-exhausted signal written to stdout is the paid result; `runner_result` with `result_kind` `budget_exhausted_signal`. The stdout tail alone may lose it |
+| `packages/runner/src/runner.ts:1044` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:1053` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runner.ts:1055` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+
+### `packages/runner/src/runtime-omp.ts` — 13 emit points
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `packages/runner/src/runtime-omp.ts:104` | (a) `runner_milestone` | a `review_stage` / `review_progress` milestone line |
+| `packages/runner/src/runtime-omp.ts:205` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `report_skipped`: a structured stderr JSON line carrying `event`. The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runtime-omp.ts:622` | (a) `runner_milestone` | a `review_stage` / `review_progress` milestone line |
+| `packages/runner/src/runtime-omp.ts:750` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runtime-omp.ts:1226` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runtime-omp.ts:1292` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runtime-omp.ts:1389` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+| `packages/runner/src/runtime-omp.ts:1637` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `seat_stopped`: plain text, recognised by its exact line prefix (`review seat <id> stopped by cap`, `review seat <id> lost beside`, `review failed: no usable seat output`). The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runtime-omp.ts:1640` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `seat_lost`: plain text, recognised by its exact line prefix (`review seat <id> stopped by cap`, `review seat <id> lost beside`, `review failed: no usable seat output`). The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runtime-omp.ts:1654` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `no_usable_seat`: plain text, recognised by its exact line prefix (`review seat <id> stopped by cap`, `review seat <id> lost beside`, `review failed: no usable seat output`). The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runtime-omp.ts:1666` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `seat_stopped`: plain text, recognised by its exact line prefix (`review seat <id> stopped by cap`, `review seat <id> lost beside`, `review failed: no usable seat output`). The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runtime-omp.ts:1669` | (a) `runner_fact` | a runner fact that decides the paid result, `fact` `seat_lost`: plain text, recognised by its exact line prefix (`review seat <id> stopped by cap`, `review seat <id> lost beside`, `review failed: no usable seat output`). The Durable Object collects it into the evidence's bounded `facts` list and the observer emits it; the stderr tail alone is not relied on |
+| `packages/runner/src/runtime-omp.ts:1738` | (b) `runner-stderr-tail` | runner stderr line that is neither a milestone nor a deciding fact. Best-effort bounded tail: it may be cut and is not guaranteed retained |
+
+
+## Landed emit points added after the inventoried commit
+
+Rows whose emit point did not match the brief's count pattern at `4188b685`, or was added by Task 7 at `473fb581`. Their `path:line` is the landed line, not a line of the inventoried commit.
+
+### `src/worker/check-reconcile.ts` — 2 emit points without a log call
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/check-reconcile.ts:1254` | (a) `check_recovery_finished` | the pass concluded the Check: the remote conclusion was recorded and the owed correction cleared; `outcome` `concluded`, with the current conclusion in `desired`, `observed`, `failure_status`, `conclusion_unproven` |
+| `src/worker/check-reconcile.ts:1325` | (a) `check_recovery_finished` | a row whose remote run stays unconfirmed is released to a later recovery pass; `outcome` `deferred_recovery`, `detail` the reason |
+
+### `src/worker/lifecycle-reconcile.ts` — 4 emit points without a log call
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/lifecycle-reconcile.ts:533` | (a) `reconcile_publication_finished` | the lifecycle journal was applied after a confirmed publication; `lane` `publication`, `outcome` `applied` |
+| `src/worker/lifecycle-reconcile.ts:646` | (a) `reconcile_publication_finished` | a line-comment batch was sent; `lane` `line`, `outcome` `sent` |
+| `src/worker/lifecycle-reconcile.ts:834` | (a) `reconcile_publication_finished` | a prepared review was posted and its proof recorded; `lane` `publication`, `outcome` `sent` |
+| `src/worker/lifecycle-reconcile.ts:948` | (a) `reconcile_publication_finished` | a prepared degraded publication was posted and its proof recorded; `lane` `publication`, `outcome` `sent` |
+
+### `src/pipeline/route-reconcile.ts` — 5 log calls the count pattern does not match (lines at `dde0f78d`)
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/pipeline/route-reconcile.ts:611` | (a) `reconcile_lost_reply_deferred` | free text at the point that emits it: a lost reply released past the hard-stop bound whose failure record could not be composed, so the settlement stays owed to the incomplete-settlement lane. Emitted just before this line, with the attempt id and the delivery key |
+| `src/pipeline/route-reconcile.ts:625` | (b) `duplicated-detail` | free text at the point that submits `reconcile_lost_reply_settled`: its settled branch's fact is that event, emitted once the bounded proof confirms a non-null `settled_ms`; its released branch states that the durable record already existed |
+| `src/pipeline/route-reconcile.ts:641` | (a) `reconcile_lost_reply_failed` | free text at the point that emits it: the lost-reply settlement faulted after the attempt became terminal, so the incomplete-settlement lane owes the rest. Emitted just before this line, with the attempt id, the delivery key and the redacted cause |
+| `src/pipeline/route-reconcile.ts:812` | (b) `lane-ops` | the lane's own run diagnostic: the late-observation selector failed, so the repair is inert for this pass; no delivery or attempt identity |
+| `src/pipeline/route-reconcile.ts:838` | (a) `side_store_fault` | the late-observation sync — writing a settled failure row for one attempt — faulted; `store` `attempt_observation`, `op` `write`, `detail` the redacted error. Emitted just before this line with the attempt id and the delivery key |
+
+### `src/worker/index.ts` — 1 emit point added by Task 8
+
+| Emit point | Mapping | Reason |
+|---|---|---|
+| `src/worker/index.ts:1276` | (b) `lane-ops` | the guarded fifteen-minute prune faulted: `ops_attempt_log_prune_failed`, a redacted live-tail warning, and the next pass retries. The lane's own run diagnostic; no delivery or attempt identity |

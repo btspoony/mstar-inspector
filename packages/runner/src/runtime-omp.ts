@@ -601,7 +601,7 @@ export function startsFirstTurn(progress: { status: string; requests?: number })
   return progress.status === "running" && (progress.requests ?? 0) >= 1;
 }
 
-/** The fields one seat-progress event may carry: counters and a tool NAME only. */
+/** The fields one seat-progress event may carry: counters, a tool NAME and the seat's model chain. */
 export type SeatProgressEvent = {
   event: "review_progress";
   seat: string;
@@ -609,17 +609,19 @@ export type SeatProgressEvent = {
   requests: number;
   tool_count: number;
   current_tool?: string;
+  model?: string[];
 };
 
 /**
  * A seat's progress reporter: one structured stderr line per meaningful
  * change, deduplicated by status / request count / tool count / current tool.
- * The line carries counters and the tool NAME — never prompts, tool arguments,
- * model output or provider error text.
+ * The line carries counters, the tool NAME and the already-resolved seat model
+ * chain — never prompts, tool arguments, model output or provider error text.
  */
 export function createSeatProgressReporter(
   seat: string,
   emit: (line: string) => void = (line) => console.error(line),
+  model?: string[],
 ): (progress: { status: string; requests?: number; toolCount?: number; currentTool?: string }) => void {
   let lastKey: string | undefined;
   return (progress) => {
@@ -636,6 +638,7 @@ export function createSeatProgressReporter(
       requests,
       tool_count: toolCount,
       ...(currentTool === undefined ? {} : { current_tool: currentTool.slice(0, 60) }),
+      ...(model === undefined ? {} : { model }),
     };
     emit(JSON.stringify(event));
   };
@@ -1529,7 +1532,7 @@ export const ompAgentRuntime: AgentRuntime = {
       const group = Promise.allSettled(
         seats.map(async ({ plan, index, id }) => {
           const watch = startSeatWatch(input.level);
-          const reportProgress = createSeatProgressReporter(id);
+          const reportProgress = createSeatProgressReporter(id, undefined, seatModels);
           const traceId = seatTraceId(index, id);
           let terminalStage = seatFailedStage(traceId, "seat did not settle");
           traceStage(seatStartStage(traceId));

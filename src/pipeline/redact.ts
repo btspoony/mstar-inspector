@@ -391,3 +391,65 @@ export function redactReviewOutputExact(output: ReviewOutput, values: readonly s
     })),
   };
 }
+
+/**
+ * Redact one COMPLETE structured line. JSON is decoded FIRST: an exact
+ * credential containing a quote or backslash is escaped by the writer's
+ * `JSON.stringify`, so matching the serialized text alone would miss it. Keys,
+ * string values, and scalar text are redacted (exact, then shape) and the
+ * value re-serialized. Traversal is depth/work bounded and any failure returns
+ * `null` (the caller drops that line and states the drop), so a diagnostic can
+ * never turn a completed exec into a lost reply. A key that collides after
+ * redaction gets a deterministic `#n` suffix.
+ *
+ * Lives here, not in `sandbox.ts`, because the Worker observer needs it without
+ * pulling the Durable Object (`cloudflare:workers`) into its module graph.
+ */
+const JSON_MAX_DEPTH = 32;
+const JSON_MAX_NODES = 4_096;
+
+export function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const budget = { nodes: JSON_MAX_NODES };
+  const redactValue = (value: unknown, depth: number): unknown => {
+    if (budget.nodes <= 0 || depth > JSON_MAX_DEPTH) throw new Error("diagnostic exceeds sanitizer bounds");
+    budget.nodes -= 1;
+    if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
+    if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      // A digit-only credential can be represented as a JSON number; redact the
+      // emitted scalar text, not the (already type-changed) value.
+      const text = value === null ? "null" : String(value);
+      const safe = redactSecrets(redactExactSecrets(text, redact));
+      return safe === text ? value : safe;
+    }
+    if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+    if (typeof value === "object") {
+      // Own-key-only dictionary, so an own `__proto__` field survives as data.
+      const out = Object.create(null) as Record<string, unknown>;
+      let index = 0;
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        const base = redactSecrets(redactExactSecrets(key, redact));
+        let safeKey = base;
+        let suffix = index;
+        while (Object.prototype.hasOwnProperty.call(out, safeKey)) {
+          safeKey = `${base}#${suffix}`;
+          suffix += 1;
+        }
+        out[safeKey] = redactValue(item, depth + 1);
+        index += 1;
+      }
+      return out;
+    }
+    return value;
+  };
+  try {
+    return JSON.stringify(redactValue(parsed, 0));
+  } catch {
+    return null;
+  }
+}

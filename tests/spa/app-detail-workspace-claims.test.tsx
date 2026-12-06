@@ -89,7 +89,6 @@ const installationsTab = (claims: WorkspaceRepoClaim[]) =>
       locale: "en",
       appId: "app-demo",
       payload: payload(claims),
-      groups: [],
       notice: null,
       search: { tab: "installations", window: "30", repo: "", pr: "" },
       onReload: async () => true,

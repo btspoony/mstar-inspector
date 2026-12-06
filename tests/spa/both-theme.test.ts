@@ -23,9 +23,12 @@ import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
 import { MembersList, WorkspacePanel } from "../../src/spa/pages/MembersPage";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
-import { SettingsView } from "../../src/spa/pages/SettingsPage";
+import {
+  SettingsView,
+  WorkspaceConcurrencyCard,
+  WorkspaceNameCard,
+} from "../../src/spa/pages/SettingsPage";
 import { SupportPage } from "../../src/spa/pages/SupportPage";
-import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
 import { WorkspaceSetupPage } from "../../src/spa/pages/WorkspaceSetupPage";
 import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
@@ -329,6 +332,7 @@ const ADMIN_GRANTS = [
   {
     id: "g1",
     workspace_id: "ws_0123456789abcdefghijkl",
+    workspace_name: "Acme",
     operator_login: "operator",
     reason: "incident 42",
     granted_by: "operator",
@@ -388,8 +392,18 @@ const adminApi = (url: string): unknown => {
       },
       maintenance: { enabled: true, reason: "data upgrade", since: "2026-11-16T07:59:00.000Z" },
     };
-  if (url.includes("/workspaces")) return { workspaces: ADMIN_WORKSPACES };
-  if (url.includes("/users")) return { users: ADMIN_USERS };
+  if (url.includes("/workspaces"))
+    return {
+      workspaces: ADMIN_WORKSPACES,
+      officialWorkspaceId: null,
+      officialWorkspaceName: null,
+      pagination: { page: 1, limit: 50, total: ADMIN_WORKSPACES.length, totalPages: 1 },
+    };
+  if (url.includes("/users"))
+    return {
+      users: ADMIN_USERS,
+      pagination: { page: 1, limit: 50, total: ADMIN_USERS.length, totalPages: 1 },
+    };
   if (url.includes("/support-grants")) return { grants: ADMIN_GRANTS };
   return { flags: ADMIN_FLAGS };
 };
@@ -533,15 +547,12 @@ const SURFACES: readonly Surface[] = [
     render: () =>
       withLocation("/dashboard/ws_acme/settings", () =>
         renderLight(
-          createElement(WorkspaceSettingsPage, {
-            boot: {
-              locale: "en",
-              login: "dana",
-              name: "Dana",
-              workspaceRef: "ws_acme",
-              memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
-            },
-          }),
+          createElement(
+            "div",
+            { className: "flex flex-col gap-6" },
+            createElement(WorkspaceNameCard, { locale: "en", storedName: "Acme" }),
+            createElement(WorkspaceConcurrencyCard, { locale: "en" }),
+          ),
         ),
       ),
   },

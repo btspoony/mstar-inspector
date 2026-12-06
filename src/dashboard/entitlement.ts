@@ -48,6 +48,9 @@ export const FREE_PLAN_ID = "free";
 /** The no-seat-cap plan id; its `included_members` is NULL by design. */
 export const UNLIMITED_PLAN_ID = "unlimited";
 
+/** Display name of the unlimited plan (also used in self-hosted boot). */
+export const UNLIMITED_PLAN_NAME = "Unlimited";
+
 /** The tier whose App cap is an operator setting rather than a catalogue column. */
 export const PRO_PLAN_ID = "pro";
 
@@ -62,7 +65,7 @@ export function isFreeTierPlan(planId: string | null | undefined): boolean {
 
 const UNLIMITED_LIMITS: PlanLimits = {
   id: UNLIMITED_PLAN_ID,
-  name: "Unlimited",
+  name: UNLIMITED_PLAN_NAME,
   includedMembers: null,
   sharedBotAllowed: true,
   appsPerWorkspace: null,
@@ -94,8 +97,44 @@ export async function resolveWorkspacePlan(
   db: WorkspaceStoreD1,
   workspaceId: string,
   mode: DeploymentMode,
+  options?: { includeAppCaps?: boolean },
 ): Promise<PlanLimits> {
-  return (await resolveWorkspacePlans(db, [workspaceId], mode)).get(workspaceId)!;
+  return (await resolveWorkspacePlans(db, [workspaceId], mode, options)).get(workspaceId)!;
+}
+
+/**
+ * Statement resolving a single workspace's plan (active subscription else
+ * seeded `free` row) in one query for inclusion inside a route `db.batch()`.
+ */
+export function workspacePlanStatement(
+  db: Pick<WorkspaceStoreD1, "prepare">,
+  workspaceId: string,
+) {
+  return db
+    .prepare(
+      `SELECT p.id AS id, p.name AS name, p.included_members AS includedMembers,
+              p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace
+         FROM plans p
+         LEFT JOIN workspace_subscriptions s
+           ON s.plan_id = p.id AND s.workspace_id = ?1 AND s.status = 'active'
+        WHERE s.workspace_id = ?1 OR p.id = ?2
+        ORDER BY (s.workspace_id IS NOT NULL) DESC
+        LIMIT 1`,
+    )
+    .bind(workspaceId, FREE_PLAN_ID);
+}
+
+/** Decode the row returned by {@link workspacePlanStatement} (with `includeAppCaps: false` semantics). */
+export function decodeWorkspacePlanRows(
+  rows: readonly unknown[],
+  mode: DeploymentMode,
+): PlanLimits {
+  if (mode === "self-hosted") return UNLIMITED_LIMITS;
+  const row = rows[0] as PlanLimitsRow | undefined;
+  if (row === undefined) {
+    throw new Error("plans is missing the seeded 'free' row; apply migration 0031_plans_usage.sql");
+  }
+  return withAppCap(planLimits(row), null);
 }
 
 /**
@@ -129,6 +168,7 @@ export async function resolveWorkspacePlans(
   db: WorkspaceStoreD1,
   workspaceIds: readonly string[],
   mode: DeploymentMode,
+  options?: { includeAppCaps?: boolean },
 ): Promise<Map<string, PlanLimits>> {
   const resolved = new Map<string, PlanLimits>();
   if (workspaceIds.length === 0) return resolved;
@@ -180,10 +220,12 @@ export async function resolveWorkspacePlans(
   // only when a pro row resolved. `checkEntitlement` compares against `0`
   // directly — no sentinel — so Free refuses at any live count.
   let proApps: number | null = null;
-  for (const limits of resolved.values()) {
-    if (limits.id !== PRO_PLAN_ID) continue;
-    proApps = (await getProAppLimit(db)).value;
-    break;
+  if (options?.includeAppCaps !== false) {
+    for (const limits of resolved.values()) {
+      if (limits.id !== PRO_PLAN_ID) continue;
+      proApps = (await getProAppLimit(db)).value;
+      break;
+    }
   }
   for (const [id, limits] of resolved) resolved.set(id, withAppCap(limits, proApps));
   return resolved;

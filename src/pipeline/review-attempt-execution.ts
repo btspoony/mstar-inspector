@@ -116,7 +116,7 @@ import {
 } from "../../packages/shared/src/recheck-wire";
 import { BODY_TRUNCATED_SUFFIX, boundDiscussion } from "./discussion-context";
 import { buildLineIntent, sha256Hex } from "./review-threads";
-import { type RetentionProof, type ReviewSandbox } from "./sandbox";
+import { type DestroyOutcome, type RetentionProof, type ReviewSandbox } from "./sandbox";
 import type { ShellCommand } from "./shell-command";
 import {
   BudgetExhaustedError,
@@ -181,6 +181,14 @@ import {
   FAILURE_SUMMARIES,
   type FailureCode,
 } from "../contracts/failure-codes";
+import {
+  type AttemptEventInput,
+  type AttemptEventName,
+  type AttemptEventOutcome,
+  type AttemptEventSource,
+} from "../contracts/log-event";
+import { appendAttemptEvents } from "../store/attempt-log-store";
+import { nextAttemptEventMs } from "./sandbox-observer";
 import {
   buildPreparedDegradedBody,
   buildPreparedReviewBody,
@@ -449,8 +457,13 @@ export async function settleSkippedRow(
   payload: ReviewJobPayload,
   attachedHeadSha: string | null | undefined,
   reason: string,
-  opts: { announceNoOp?: boolean; paused?: boolean } = {},
+  opts: { announceNoOp?: boolean; paused?: boolean; attemptId?: string } = {},
 ): Promise<void> {
+  // Pre-attempt callers hold no attempt id; the delivery key is the correlation
+  // identity the read path and the backfill can still resolve.
+  const deliveryKey = opts.attemptId === undefined ? deliveryKeyOf(payload) : undefined;
+  const emitOutcome = (outcome: AttemptEventOutcome, detail: string): void =>
+    emitCheckUpdate(deps, opts.attemptId ?? null, "settle", outcome, detail, deliveryKey);
   if (
     deps.checks?.settleSkipped === undefined ||
     attachedHeadSha === null ||
@@ -462,11 +475,20 @@ export async function settleSkippedRow(
         payloadIdentityFields(payload),
         `check skip settlement skipped — nothing to settle for this delivery (${reason})`,
       );
+      emitOutcome("skipped", `nothing to settle (${reason})`);
     }
     return;
   }
+  // A warning is the only failure fact: the returned boolean may also be false
+  // after it, and a second event would double-report the same decision.
+  let failed = false;
+  const failOnce = (detail: string): void => {
+    if (failed) return;
+    failed = true;
+    emitOutcome("failed", detail);
+  };
   try {
-    await deps.checks.settleSkipped({
+    const applied = await deps.checks.settleSkipped({
       scope: {
         appId: payload.botRef.appId,
         installationId: payload.installation_id,
@@ -481,14 +503,20 @@ export async function settleSkippedRow(
       attachDeliveryId: payload.attachDeliveryId,
       reason,
       ...(opts.paused === true ? { paused: true } : {}),
-      warn: (detail) => deps.log.warn(payloadIdentityFields(payload), detail),
+      warn: (detail) => {
+        deps.log.warn(payloadIdentityFields(payload), detail);
+        failOnce(detail);
+      },
     });
+    if (failed) return;
+    emitOutcome(applied ? "ok" : "skipped", applied ? reason : "settlement not applied");
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(
       { ...payloadIdentityFields(payload), event: "check_skip_settle_failed" },
       `check skip settlement failed (the row is left to the recovery lane): ${detail}`,
     );
+    failOnce(detail);
   }
 }
 
@@ -501,10 +529,12 @@ async function settleAttemptPublication(
   try {
     await settleAttemptIfDischarged(deps.env.DB, { attemptId, landed }, Date.now());
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(
       fields,
-      `attempt settlement mark failed — the attempt stays unsettled in the duration report: ${err instanceof Error ? err.message : String(err)}`,
+      `attempt settlement mark failed — the attempt stays unsettled in the duration report: ${detail}`,
     );
+    emitStoreFault(deps, attemptId, "attempt_settlement", "write", detail);
   }
 }
 
@@ -534,6 +564,212 @@ export type CheckHandle = { attemptId: string; reviewAttemptId?: string; scope: 
  * reported from the hand-off as a warn, never left as an unhandled rejection.
  */
 export type CheckBackgroundSink = { waitUntil(promise: Promise<unknown>): void };
+
+/**
+ * One invocation's ordered diagnostic writes. The queue belongs to the request,
+ * delivery or Workflow run that created it, so a slow store on one invocation
+ * can never hold another invocation's tail. The stored promise never rejects.
+ */
+export type DiagnosticQueue = { tail: Promise<unknown> };
+
+export function createDiagnosticQueue(): DiagnosticQueue {
+  return { tail: Promise.resolve() };
+}
+
+/** Submit a diagnostic write after this invocation's previous one. */
+export function enqueueDiagnostic(
+  queue: DiagnosticQueue,
+  write: () => Promise<unknown>,
+): Promise<unknown> {
+  // A rejected write is recovered by invoking the next write from the rejection
+  // handler, so one fault never stops the facts behind it.
+  const next = queue.tail.then(write, write);
+  queue.tail = next;
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return settled;
+}
+
+/**
+ * Every direct diagnostic write is submitted in fact order and never awaited:
+ * a slow or blocked store must not spend the review's deadline or delay
+ * settlement. `attempt_id` is always the REVIEW attempt id, never a Check
+ * handle's own id. Attempt-correlated facts are stamped by the attempt's shared
+ * logical clock, so they cannot sort before an observer or step fact that
+ * already advanced it beyond wall time.
+ */
+type ExecutionEventSink = {
+  env: { DB: D1Database };
+  background?: CheckBackgroundSink;
+  eventQueue?: DiagnosticQueue;
+};
+
+type ExecutionEventFields = {
+  source?: AttemptEventSource;
+  phase?: AttemptPhase | null;
+  stage?: FailureStage | null;
+  outcome?: AttemptEventOutcome | null;
+  error_code?: FailureCode | null;
+  duration_ms?: number | null;
+};
+
+function queueExecutionEvents(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  events: readonly AttemptEventInput[],
+  secrets?: readonly string[],
+): void {
+  if (events.length === 0) return;
+  // One stamp per batch, issued at submission by the attempt's shared clock.
+  // A pre-attempt fact has no clock to share and keeps wall time.
+  const submittedAt = attemptId === null ? Date.now() : nextAttemptEventMs(attemptId);
+  const stamped = events.map((event) => ({
+    ...event,
+    ...(event.ts_ms === undefined ? { ts_ms: submittedAt } : {}),
+    ...(secrets === undefined || event.secrets !== undefined ? {} : { secrets }),
+  }));
+  const queue = (sink.eventQueue ??= createDiagnosticQueue());
+  const settled = enqueueDiagnostic(queue, () => appendAttemptEvents(sink.env.DB, stamped));
+  sink.background?.waitUntil(settled);
+}
+
+function emitExecutionEvent(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  event: AttemptEventName,
+  data: Record<string, unknown>,
+  fields: ExecutionEventFields = {},
+  secrets?: readonly string[],
+): void {
+  queueExecutionEvents(sink, attemptId, [
+    {
+      ...fields,
+      source: fields.source ?? "workflow",
+      event,
+      attempt_id: attemptId,
+      workflow_instance: attemptId,
+      data,
+    },
+  ]);
+}
+
+function emitCheckUpdate(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  action: string,
+  outcome: AttemptEventOutcome,
+  detail: string,
+  deliveryKey?: string,
+  secrets?: readonly string[],
+): void {
+  queueExecutionEvents(sink, attemptId, [
+    {
+      source: "check",
+      event: "check_update_finished",
+      attempt_id: attemptId,
+      delivery_key: deliveryKey ?? null,
+      // The Workflow instance IS the attempt; a pre-attempt fact has neither.
+      workflow_instance: attemptId,
+      outcome,
+      data: { action, outcome, detail: redactSecrets(detail) },
+    },
+  ], secrets);
+}
+
+function emitStoreFault(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  store: string,
+  op: "read" | "write" | "mixed",
+  detail: string,
+  secrets?: readonly string[],
+): void {
+  emitExecutionEvent(sink, attemptId, "side_store_fault", {
+    store,
+    op,
+    detail: redactSecrets(detail),
+  }, {}, secrets);
+}
+
+function emitInputCapture(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  phase: AttemptPhase,
+  input: string,
+  fallback: string,
+  step: string | null,
+  reason: string | null,
+  detail: string,
+  secrets?: readonly string[],
+): void {
+  emitExecutionEvent(
+    sink,
+    attemptId,
+    "workflow_input_capture",
+    { input, fallback, step, reason, detail: redactSecrets(detail) },
+    { phase },
+    secrets,
+  );
+}
+
+function emitReviewClassified(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  phase: AttemptPhase | null,
+  data: Record<string, unknown>,
+  secrets?: readonly string[],
+): void {
+  emitExecutionEvent(sink, attemptId, "workflow_review_classified", data, { phase }, secrets);
+}
+
+function emitPublicationRecorded(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  surface: string,
+  outcome: string,
+  detail: string,
+  secrets?: readonly string[],
+): void {
+  emitExecutionEvent(
+    sink,
+    attemptId,
+    "workflow_publication_recorded",
+    { surface, outcome, detail: redactSecrets(detail) },
+    { phase: "publish" },
+    secrets,
+  );
+}
+
+function emitSettlementPath(
+  sink: ExecutionEventSink,
+  attemptId: string | null,
+  failure: { phase: AttemptPhase; stage: FailureStage },
+  className: string,
+  fields: {
+    error_code: FailureCode;
+    detail: string;
+    reason?: string;
+    budget_outcome?: unknown;
+  },
+  secrets?: readonly string[],
+): void {
+  emitExecutionEvent(
+    sink,
+    attemptId,
+    "workflow_settlement_path",
+    {
+      class: className,
+      reason: fields.reason ?? null,
+      error_code: fields.error_code,
+      budget_outcome: fields.budget_outcome ?? null,
+      detail: redactSecrets(fields.detail),
+    },
+    { phase: failure.phase, stage: failure.stage, error_code: fields.error_code },
+    secrets,
+  );
+}
 
 export type CheckLifecycleHooks = {
   begin(input: {
@@ -787,12 +1023,15 @@ async function capturePrContext(
   log: ConsumerLog,
   fields: ConsumerLogFields,
   runnerDeadlineMs: number,
+  onCapture?: (cause: ReportContextFailure, detail: string) => void,
 ): Promise<PrContext | undefined> {
   const warn = (cause: ReportContextFailure, issue?: number): void => {
+    const detail = `report context ${cause}${issue === undefined ? "" : ` (issue #${issue})`} — report sections degrade to none`;
     log.warn(
       { ...fields, report_context: cause, ...(issue === undefined ? {} : { report_context_issue: issue }) },
-      `report context ${cause}${issue === undefined ? "" : ` (issue #${issue})`} — report sections degrade to none`,
+      detail,
     );
+    onCapture?.(cause, detail);
   };
   const readBudget = (): number | null => {
     const left = Math.min(PR_CONTEXT_EXEC_TIMEOUT_MS, runnerDeadlineMs - Date.now());
@@ -801,10 +1040,9 @@ async function capturePrContext(
   const remainingMs = runnerDeadlineMs - Date.now();
   const captureBudgetMs = PR_CONTEXT_WORST_CASE_MS + POST_RUNNER_READ_BUDGET_MS;
   if (remainingMs < captureBudgetMs) {
-    log.warn(
-      { ...fields, report_context: "budget" },
-      `report context budget — ${remainingMs}ms left before the derived runner deadline, the capture costs up to ${PR_CONTEXT_WORST_CASE_MS}ms and the post-runner reads ${POST_RUNNER_READ_BUDGET_MS}ms — skipped, report sections degrade to none`,
-    );
+    const detail = `report context budget — ${remainingMs}ms left before the derived runner deadline, the capture costs up to ${PR_CONTEXT_WORST_CASE_MS}ms and the post-runner reads ${POST_RUNNER_READ_BUDGET_MS}ms — skipped, report sections degrade to none`;
+    log.warn({ ...fields, report_context: "budget" }, detail);
+    onCapture?.("budget", detail);
     return undefined;
   }
   const prTimeout = readBudget();
@@ -1553,6 +1791,8 @@ export type ProcessDeps = {
   runnerConfigs: Map<string, RunnerConfig>;
   checkSettlements: Map<string, CheckSettlement>;
   credentials: Map<string, string>;
+  /** This invocation's diagnostic write queue; never shared across invocations. */
+  eventQueue?: DiagnosticQueue;
 };
 
 /**
@@ -1667,12 +1907,14 @@ export async function kvDoneHit(
   key: string,
   fields: ConsumerLogFields,
   log: ConsumerLog,
+  onFault?: (detail: string) => void,
 ): Promise<boolean> {
   try {
     return (await kv.get(key)) === IDEM_DONE;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(fields, `idempotency KV read failed — falling back to D1: ${detail}`);
+    onFault?.(detail);
     return false;
   }
 }
@@ -1689,12 +1931,26 @@ export async function kvDoneHit(
  * writes no SQL.
  */
 export async function bindUnboundThreads(
-  deps: { DB: D1Database; commenter: ReviewCommenter; log: ConsumerLog; fields: ConsumerLogFields },
+  deps: {
+    DB: D1Database;
+    commenter: ReviewCommenter;
+    log: ConsumerLog;
+    fields: ConsumerLogFields;
+    attemptId?: string;
+    background?: CheckBackgroundSink;
+    eventQueue?: DiagnosticQueue;
+  },
   scope: Scope,
   targets: RecheckTarget[],
 ): Promise<{ bound: number; skipped: number }> {
   const result = { bound: 0, skipped: 0 };
   if (targets.length === 0 || deps.commenter.discoverThread === undefined) return result;
+  const sink = {
+    env: { DB: deps.DB },
+    background: deps.background,
+    eventQueue: deps.eventQueue,
+  };
+  const attemptId = deps.attemptId ?? null;
   const placeholders = targets.map(() => "?").join(",");
   let rows: Array<{ id: string; intent_json: string }>;
   try {
@@ -1712,6 +1968,7 @@ export async function bindUnboundThreads(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(deps.fields, `unbound thread read failed — binding left to a later round: ${detail}`);
+    emitStoreFault(sink, attemptId, "review_threads", "read", detail);
     return result;
   }
   const stampRotation = async (rowId: string): Promise<void> => {
@@ -1722,6 +1979,7 @@ export async function bindUnboundThreads(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(deps.fields, `bind rotation stamp failed for association ${rowId}: ${detail}`);
+      emitStoreFault(sink, attemptId, "review_threads", "write", detail);
     }
   };
   for (const row of rows) {
@@ -1730,7 +1988,18 @@ export async function bindUnboundThreads(
       intent = JSON.parse(row.intent_json) as LineIntent;
     } catch {
       result.skipped += 1;
-      deps.log.warn(deps.fields, `association ${row.id} intent_json unreadable — left unbound for a later round`);
+      const detail = `association ${row.id} intent_json unreadable — left unbound for a later round`;
+      deps.log.warn(deps.fields, detail);
+      emitInputCapture(
+        sink,
+        attemptId,
+        "prepare",
+        "thread_binding",
+        "later_round",
+        null,
+        null,
+        detail,
+      );
       await stampRotation(row.id);
       continue;
     }
@@ -1741,16 +2010,32 @@ export async function bindUnboundThreads(
         continue;
       }
       result.skipped += 1;
-      deps.log.warn(
-        deps.fields,
-        `thread discovery for association ${row.id} returned ${discovery.kind} — left unbound for a later round`,
+      const detail = `thread discovery for association ${row.id} returned ${discovery.kind} — left unbound for a later round`;
+      deps.log.warn(deps.fields, detail);
+      emitInputCapture(
+        sink,
+        attemptId,
+        "prepare",
+        "thread_binding",
+        "later_round",
+        null,
+        null,
+        detail,
       );
     } catch (err) {
       result.skipped += 1;
       const detail = err instanceof Error ? err.message : String(err);
-      deps.log.warn(
-        deps.fields,
-        `thread binding for association ${row.id} failed (left unbound for a later round): ${detail}`,
+      const message = `thread binding for association ${row.id} failed (left unbound for a later round): ${detail}`;
+      deps.log.warn(deps.fields, message);
+      emitInputCapture(
+        sink,
+        attemptId,
+        "prepare",
+        "thread_binding",
+        "later_round",
+        null,
+        null,
+        message,
       );
     }
     await stampRotation(row.id);
@@ -1980,12 +2265,19 @@ async function selectAttemptSeatsFrom(
   fields: ConsumerLogFields,
   level: ReviewLevel,
   observedChangedLines: number | null,
+  attemptId?: string,
 ): Promise<AttemptSeatSelection> {
   const settings = await getReviewSeatSettings(deps.env.DB);
   if (settings.degraded) {
     deps.log.warn(
       { ...fields, event: "review_seat_settings_degraded" },
       "seat settings read degraded — the documented defaults drive the seat count",
+    );
+    emitExecutionEvent(
+      deps,
+      attemptId ?? null,
+      "consumer_settings_degraded",
+      { setting: "seat", fallback: "defaults" },
     );
   }
   return selectAttemptSeats(level, observedChangedLines, settings);
@@ -2101,12 +2393,14 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
             { ...line, event: "check_abandon_released" },
             `check attempt released to the recovery lane (${reason})`,
           );
+          emitCheckUpdate(deps, attemptId, "abandon", "ok", reason);
           return true;
         }
         deps.log.warn(
           { ...line, event: "check_abandon_not_owned" },
           `check attempt not released — recovery already owns it, or its lease is no longer live (${reason})`,
         );
+        emitCheckUpdate(deps, attemptId, "abandon", "refused", reason);
         return false;
       },
       (err: unknown) => {
@@ -2115,6 +2409,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           { ...line, event: "check_abandon_failed" },
           `check attempt release failed (the hand-off itself faulted): ${detail}`,
         );
+        emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
         return false;
       },
     );
@@ -2182,6 +2477,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
             },
             `check terminalize hook failed after its budget (detached): ${detail}`,
           );
+          emitCheckUpdate(deps, attemptId, "terminalize", "failed", detail);
         }),
       );
       await withHookTimeout(
@@ -2201,6 +2497,13 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
               ? "check terminalize hook exceeded its budget (detached; no invocation context to finish it)"
               : "check terminalize hook exceeded its budget (left to the invocation context)",
           );
+          emitCheckUpdate(
+            deps,
+            attemptId,
+            "terminalize",
+            "failed",
+            `terminalize budget exceeded (${budgets.terminalizeMs}ms)`,
+          );
           giveUpRelease = abandonCheck(handle, `terminalize budget exceeded (${budgets.terminalizeMs}ms)`, {
             ...(outcome === "budget-exhausted" ? { outcome, budgetExhaustion } : {}),
             ...(failureDetail === undefined ? {} : { failureDetail }),
@@ -2209,7 +2512,10 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         },
       );
       if (giveUpRelease !== undefined && deps.background === undefined) await giveUpRelease;
-      if (!abandoned) await record("completed");
+      if (!abandoned) {
+        await record("completed");
+        emitCheckUpdate(deps, attemptId, "terminalize", "ok", String(outcome));
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(
@@ -2221,6 +2527,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         },
         `check terminalize hook failed (isolated): ${detail}`,
       );
+      emitCheckUpdate(deps, attemptId, "terminalize", "failed", detail);
       await record("hook-failed");
       const release = abandonCheck(handle, `terminalize hook threw: ${detail}`, {
         ...(outcome === "budget-exhausted" ? { outcome, budgetExhaustion } : {}),
@@ -2245,7 +2552,10 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   const promoteCheckInProgress = async (handle: CheckHandle): Promise<CheckPromotion["kind"]> => {
     if (deps.checks?.markInProgress === undefined) return "settled";
     const budgetMs = checkBudgets?.updateMs ?? CHECK_UPDATE_DEFAULT;
-    const warn = (detail: string) =>
+    // A warning already states the failure; the returned result must not add a
+    // second, contradictory event for the same decision.
+    let warned = false;
+    const warn = (detail: string) => {
       deps.log.warn(
         {
           ...roundLog(),
@@ -2254,6 +2564,10 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         },
         detail,
       );
+      if (warned) return;
+      warned = true;
+      emitCheckUpdate(deps, attemptId, "in_progress", "failed", detail);
+    };
     try {
       const waited = await boundedBestEffort(
         deps.checks
@@ -2269,7 +2583,24 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           }),
         budgetMs,
       );
-      if (waited === null) return "abandoned";
+      if (waited === null) {
+        if (!warned) {
+          // The detached operation is still live: its later warning or
+          // rejection must log, never emit a second event for this decision.
+          warned = true;
+          emitCheckUpdate(deps, attemptId, "in_progress", "failed", `promotion budget spent (${budgetMs}ms)`);
+        }
+        return "abandoned";
+      }
+      if (!warned) {
+        emitCheckUpdate(
+          deps,
+          attemptId,
+          "in_progress",
+          waited.value.kind === "abandoned" ? "failed" : waited.value.promoted ? "ok" : "skipped",
+          waited.value.kind === "abandoned" ? "promotion abandoned" : `promoted=${waited.value.promoted}`,
+        );
+      }
       return waited.value.kind;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -2319,11 +2650,15 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
         roundLog(),
         `check begin hook failed (isolated, no Check): ${detail}`,
       );
+      emitCheckUpdate(deps, attemptId, "begin", "failed", detail);
       return null;
     }
     // The review attempt id is what the settlement record is keyed by; the
     // Check row's own id never names it. Stamp it for the ownership guard.
-    if (handle !== null) handle = { ...handle, reviewAttemptId: attemptId };
+    if (handle !== null) {
+      handle = { ...handle, reviewAttemptId: attemptId };
+      emitCheckUpdate(deps, attemptId, "begin", "ok", `check ${handle.attemptId}`);
+    }
     settlement.handle = handle;
     if (handle !== null && (await promoteCheckInProgress(handle)) === "abandoned") {
       settlement.promotionAbandoned = handle.attemptId;
@@ -2361,6 +2696,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(roundLog(), `check settlement claim failed (isolated): ${detail}`);
+      emitCheckUpdate(deps, attemptId, "settle", "failed", detail);
       return null;
     }
   };
@@ -2464,6 +2800,13 @@ async function settlementFor(
       { ...settlement.fields, event: "check_settlement_not_adopted" },
       "check settlement not adopted on a resumed step — the attempt row froze no Check identity, so nothing is claimed",
     );
+    emitCheckUpdate(
+      deps,
+      ref.attemptId,
+      "settle",
+      "refused",
+      "the attempt row froze no Check identity",
+    );
     return undefined;
   }
   const handle = await settlement.begin(scope, ref.githubAppId, headSha, identity);
@@ -2472,6 +2815,7 @@ async function settlementFor(
       { ...settlement.fields, event: "check_settlement_not_adopted" },
       "check settlement not adopted on a resumed step — the obligation is recorded once its publication is durable",
     );
+    emitCheckUpdate(deps, ref.attemptId, "settle", "refused", "the settlement claim minted no handle");
     return undefined;
   }
   deps.checkSettlements.set(ref.attemptId, settlement);
@@ -2528,9 +2872,20 @@ async function settleMovedHead(
     });
   }
   await check.terminalize(null, "skipped", headSha);
-  await settleSkippedRow(deps, ref.payload, headSha, "the head moved between admission and the checkout", { announceNoOp: true }).catch(
+  await settleSkippedRow(deps, ref.payload, headSha, "the head moved between admission and the checkout", {
+    announceNoOp: true,
+    attemptId: ref.attemptId,
+  }).catch(
     () => {},
   );
+  emitReviewClassified(deps, ref.attemptId, "prepare", {
+    class: "moved_head",
+    assignment_max_bytes: null,
+    required_bytes: null,
+    claimed_head_sha: ref.payload.head_sha ?? null,
+    checked_out_head_sha: headSha,
+    detail: `frozen ${frozenKey} is not the observed ${observedKey}`,
+  });
   deps.log.warn(
     { ...attemptFields(ref.payload, ref.level, ref.attemptId, headSha), event: "review_moved_head" },
     `observed head ${observedKey} is not the frozen ${frozenKey} — settled as skipped; the delivery retries under a new attempt`,
@@ -2564,6 +2919,7 @@ async function noteOwedCheck(
     { ...attemptFields(ref.payload, ref.level, ref.attemptId, headSha), event: "check_settlement_owed" },
     "check settlement owed — the attempt row carries the obligation for the recovery lane",
   );
+  emitCheckUpdate(deps, ref.attemptId, "settle", "ok", "settlement owed to the recovery lane");
 }
 
 function attemptFields(
@@ -3087,6 +3443,13 @@ async function preparePhase(
       fields,
       `check attempt superseded: claimed ${supersededHandle.headSha.slice(0, 7)}, checked out ${headSha.slice(0, 7)}`,
     );
+    emitReviewClassified(deps, attemptId, "prepare", {
+      class: "check_superseded",
+      assignment_max_bytes: null,
+      required_bytes: null,
+      claimed_head_sha: supersededHandle.headSha,
+      checked_out_head_sha: headSha,
+    });
     supersededClaimReleased = await check.abandon(
       supersededHandle,
       "the checkout proved a newer commit than the claim",
@@ -3097,20 +3460,43 @@ async function preparePhase(
         fields,
         `check supersede handoff failed — continuing the review for ${headSha.slice(0, 7)} with no Check`,
       );
+      emitCheckUpdate(
+        deps,
+        attemptId,
+        "abandon",
+        "failed",
+        `supersede handoff failed for ${headSha.slice(0, 7)}`,
+      );
     }
   }
-  const done = await kvDoneHit(deps.env.IDEMPOTENCY_KV, kvClaimKey(payload, headSha), fields, deps.log);
+  const done = await kvDoneHit(deps.env.IDEMPOTENCY_KV, kvClaimKey(payload, headSha), fields, deps.log, (detail) =>
+    emitStoreFault(deps, attemptId, "idempotency_kv", "read", detail),
+  );
   if (done) {
     deps.log.info(fields, "KV idempotency hit — ack");
+    emitReviewClassified(deps, attemptId, "prepare", {
+      class: "already_reviewed",
+      assignment_max_bytes: null,
+      required_bytes: null,
+      claimed_head_sha: payload.head_sha,
+      checked_out_head_sha: headSha,
+    });
     await check?.terminalize(null, "skipped", headSha);
-    await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
+    await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head", { attemptId });
     return { kind: "settled", outcome: { kind: "ok" } };
   }
   const existing = await deps.store.findByIdempotencyKey(key);
   if (existing) {
     deps.log.info(fields, "idempotency hit — ack");
+    emitReviewClassified(deps, attemptId, "prepare", {
+      class: "already_reviewed",
+      assignment_max_bytes: null,
+      required_bytes: null,
+      claimed_head_sha: payload.head_sha,
+      checked_out_head_sha: headSha,
+    });
     await check?.terminalize(null, "skipped", headSha);
-    await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
+    await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head", { attemptId });
     return { kind: "settled", outcome: { kind: "ok" } };
   }
   const journalRow = await journalHandoffRow(deps.env.DB, lifecycleScope, headSha);
@@ -3119,6 +3505,13 @@ async function preparePhase(
       fields,
       `publication journal hit (phase ${journalRow.phase}, id ${journalRow.id}) — handing off to recovery, ack without a second paid review`,
     );
+    emitReviewClassified(deps, attemptId, "prepare", {
+      class: "publication_exists",
+      assignment_max_bytes: null,
+      required_bytes: null,
+      claimed_head_sha: payload.head_sha,
+      checked_out_head_sha: headSha,
+    });
     if (check.handle !== null) {
       const nowMs = Date.now();
       const handoffFields = {
@@ -3141,6 +3534,7 @@ async function preparePhase(
             { ...handoffFields, event: "check_abandon_not_owned" },
             "publication link refused by the check lease fence — the row keeps its owner and the deadline path concludes it (publication journal handoff)",
           );
+          emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
         }
         if (
           !(await deferCheckRecovery(
@@ -3159,6 +3553,7 @@ async function preparePhase(
             { ...handoffFields, event: "check_abandon_not_owned" },
             "claim release refused by the check lease fence — the row keeps its lease and the deadline path concludes it (publication journal handoff)",
           );
+          emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
         }
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
@@ -3166,9 +3561,12 @@ async function preparePhase(
           { ...handoffFields, event: "check_abandon_failed" },
           `publication journal handoff faulted (the Check row is left to the recovery lane): ${detail}`,
         );
+        emitCheckUpdate(deps, attemptId, "abandon", "failed", detail);
       }
     } else {
-      await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists");
+      await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists", {
+        attemptId,
+      });
     }
     return { kind: "settled", outcome: { kind: "ok" } };
   }
@@ -3213,6 +3611,10 @@ async function preparePhase(
         { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId },
         "usage already charged for this execution token — nothing appended",
       );
+      emitExecutionEvent(deps, attemptId, "workflow_usage_applied", {
+        applied: false,
+        reason: "already_charged",
+      });
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -3223,6 +3625,13 @@ async function preparePhase(
     deps.log.warn(
       { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId, usage_applied: applied },
       `usage_events row not written (review continues): ${detail}`,
+    );
+    emitExecutionEvent(
+      deps,
+      attemptId,
+      "workflow_usage_applied",
+      { applied, reason: "row_not_written" },
+      { outcome: applied === true ? "ok" : applied === false ? "failed" : "unknown" },
     );
     try {
       await deps.failureStore.record({
@@ -3247,6 +3656,7 @@ async function preparePhase(
     } catch (recordErr) {
       const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
       deps.log.warn(fields, `review_failures insert failed (usage failure, review continues): ${recordDetail}`);
+      emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
     }
   }
 
@@ -3255,12 +3665,34 @@ async function preparePhase(
   try {
     pendingApplyFailed = !(await applyPendingLifecycleJournals(deps.env.DB, lifecycleScope, captureMs));
     if (pendingApplyFailed) {
-      deps.log.warn(fields, "pending lifecycle journal apply failed — proceeding with context-unavailable coverage (no closure this round)");
+      const detail = "pending lifecycle journal apply failed — proceeding with context-unavailable coverage (no closure this round)";
+      deps.log.warn(fields, detail);
+      emitInputCapture(
+        deps,
+        attemptId,
+        "prepare",
+        "lifecycle_journal",
+        "context_unavailable",
+        null,
+        null,
+        detail,
+      );
     }
   } catch (err) {
     pendingApplyFailed = true;
     const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(fields, `pending lifecycle journal read failed — context-unavailable: ${detail}`);
+    const message = `pending lifecycle journal read failed — context-unavailable: ${detail}`;
+    deps.log.warn(fields, message);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "lifecycle_journal",
+      "context_unavailable",
+      null,
+      null,
+      message,
+    );
   }
 
   let targets: RecheckTarget[] = [];
@@ -3272,7 +3704,18 @@ async function preparePhase(
   } catch (err) {
     captureFailed = true;
     const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(fields, `lifecycle target capture failed — context-unavailable: ${detail}`);
+    const message = `lifecycle target capture failed — context-unavailable: ${detail}`;
+    deps.log.warn(fields, message);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "lifecycle_targets",
+      "context_unavailable",
+      null,
+      null,
+      message,
+    );
   }
 
   let incrementBase: string | null = null;
@@ -3280,9 +3723,17 @@ async function preparePhase(
     incrementBase = await deps.findIncrementBase(deps.env.DB, lifecycleScope);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(
-      { ...fields, increment_base: "lookup-failed" },
-      `increment base lookup failed — reviewing the full diff: ${detail}`,
+    const message = `increment base lookup failed — reviewing the full diff: ${detail}`;
+    deps.log.warn({ ...fields, increment_base: "lookup-failed" }, message);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "increment_base",
+      "full_diff",
+      null,
+      null,
+      message,
     );
   }
   let sinceSha: string | null = null;
@@ -3293,36 +3744,79 @@ async function preparePhase(
         { env: { GH_TOKEN: token }, timeout: EXEC_TIMEOUT_GIT_MS },
       );
       if (compare.exitCode !== 0) {
-        deps.log.info(
-          { ...fields, increment_status: `exit ${compare.exitCode}` },
-          "incremental base not an ancestor of this head — reviewing the full diff",
+        const message = "incremental base not an ancestor of this head — reviewing the full diff";
+        deps.log.info({ ...fields, increment_status: `exit ${compare.exitCode}` }, message);
+        emitInputCapture(
+          deps,
+          attemptId,
+          "prepare",
+          "increment_base",
+          "full_diff",
+          null,
+          null,
+          message,
         );
       } else {
         const gate = parseCompareGate(compare.stdout);
         // shortcut: any merge commit in the increment forces a full-diff round,
         // upgrade: revisit once merge-heavy PR branches make re-reviews common.
         if (gate === null) {
-          deps.log.info(
-            { ...fields, increment_status: "unusable" },
-            "compare answer unusable — reviewing the full diff",
+          const message = "compare answer unusable — reviewing the full diff";
+          deps.log.info({ ...fields, increment_status: "unusable" }, message);
+          emitInputCapture(
+            deps,
+            attemptId,
+            "prepare",
+            "increment_base",
+            "full_diff",
+            null,
+            null,
+            message,
           );
         } else if (gate.branchWork) {
           sinceSha = incrementBase;
         } else if (gate.status === "ahead") {
-          deps.log.info(
-            { ...fields, increment_status: "ahead-merge" },
-            "increment cannot be proven to be this branch's own work — reviewing the full PR diff",
+          const message = "increment cannot be proven to be this branch's own work — reviewing the full PR diff";
+          deps.log.info({ ...fields, increment_status: "ahead-merge" }, message);
+          emitInputCapture(
+            deps,
+            attemptId,
+            "prepare",
+            "increment_base",
+            "full_diff",
+            null,
+            null,
+            message,
           );
         } else {
-          deps.log.info(
-            { ...fields, increment_status: gate.status },
-            "incremental base not an ancestor of this head — reviewing the full diff",
+          const message = "incremental base not an ancestor of this head — reviewing the full diff";
+          deps.log.info({ ...fields, increment_status: gate.status }, message);
+          emitInputCapture(
+            deps,
+            attemptId,
+            "prepare",
+            "increment_base",
+            "full_diff",
+            null,
+            null,
+            message,
           );
         }
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      deps.log.info({ ...fields, increment_status: "unavailable" }, `compare status unavailable — full diff: ${detail}`);
+      const message = `compare status unavailable — full diff: ${detail}`;
+      deps.log.info({ ...fields, increment_status: "unavailable" }, message);
+      emitInputCapture(
+        deps,
+        attemptId,
+        "prepare",
+        "increment_base",
+        "full_diff",
+        null,
+        null,
+        message,
+      );
     }
   }
 
@@ -3360,6 +3854,16 @@ async function preparePhase(
           (captured.run === undefined ? ", no exec ran" : `, exit ${captured.run.exitCode}`) +
           (tail === "" ? ", stderr empty" : `, stderr tail: ${tail}`),
       );
+      emitInputCapture(
+        deps,
+        attemptId,
+        "prepare",
+        "diff",
+        "declined",
+        captured.step,
+        captured.reason,
+        `oversized diff fallback declined at ${captured.step} (${captured.reason})`,
+      );
       if (captured.reason === "budget") {
         throw new RoundBudgetSpent(
           `${gitStageFailureDetail("diff", diff, progress.secretValues)}; oversized fallback: ${captured.reason} at ${captured.step}`,
@@ -3372,6 +3876,16 @@ async function preparePhase(
     deps.log.info(
       { ...fields, diff_source: "oversized-local" },
       "oversized PR diff (github 406) — captured the merge-base..head diff from the clone",
+    );
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "diff",
+      "local_clone",
+      null,
+      null,
+      "the GitHub diff was too large — captured the merge-base..head diff from the clone",
     );
   }
   const diffRead = parseBoundedRead(diffStdout);
@@ -3392,10 +3906,19 @@ async function preparePhase(
         throw new Error(gitStageFailureDetail("increment diff", increment, progress.secretValues));
       }
       const tail = redactExactSecrets(redactSecrets(increment.stderr), progress.secretValues).trim().slice(-STDERR_TAIL_MAX);
-      deps.log.warn(
-        { ...fields, increment_capture: "too_large", increment_since: sinceSha },
+      const message =
         `increment diff capture too large (github 406) — reviewing the full diff instead, exit ${increment.exitCode}` +
-          (tail === "" ? ", stderr empty" : `, stderr tail: ${tail}`),
+        (tail === "" ? ", stderr empty" : `, stderr tail: ${tail}`);
+      deps.log.warn({ ...fields, increment_capture: "too_large", increment_since: sinceSha }, message);
+      emitInputCapture(
+        deps,
+        attemptId,
+        "prepare",
+        "increment_diff",
+        "full_diff",
+        null,
+        null,
+        message,
       );
       sinceSha = null;
     } else {
@@ -3403,9 +3926,18 @@ async function preparePhase(
       diffFileState = incrementRead.failure ?? (incrementRead.text === "" ? "empty" : "captured");
       if (incrementRead.failure === "unreadable") {
         captureFailed = true;
-        deps.log.warn(
-          { ...fields, increment_capture: "unreadable", increment_since: sinceSha },
-          `increment diff capture unreadable — context-unavailable (no evidence catalog; rows stay context-incomplete)`,
+        const message =
+          "increment diff capture unreadable — context-unavailable (no evidence catalog; rows stay context-incomplete)";
+        deps.log.warn({ ...fields, increment_capture: "unreadable", increment_since: sinceSha }, message);
+        emitInputCapture(
+          deps,
+          attemptId,
+          "prepare",
+          "increment_diff",
+          "context_unavailable",
+          null,
+          null,
+          message,
         );
       } else if (diffFileState === "empty") {
         captureFailed = true;
@@ -3425,9 +3957,32 @@ async function preparePhase(
   const catalogExcluded: ReadonlySet<string> = catalog.excludedTargets;
   const catalogBudgetExcluded: ReadonlySet<string> = catalog.catalogBudgetExcluded;
 
-  const bound = await bindUnboundThreads({ DB: deps.env.DB, commenter, log: deps.log, fields }, lifecycleScope, targets);
+  const bound = await bindUnboundThreads(
+    {
+      DB: deps.env.DB,
+      commenter,
+      log: deps.log,
+      fields,
+      attemptId,
+      background: deps.background,
+      eventQueue: deps.eventQueue,
+    },
+    lifecycleScope,
+    targets,
+  );
   if (bound.skipped > 0) {
-    deps.log.warn(fields, `${bound.skipped} association(s) left unbound for a later round`);
+    const detail = `${bound.skipped} association(s) left unbound for a later round`;
+    deps.log.warn(fields, detail);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "thread_binding",
+      "later_round",
+      null,
+      null,
+      detail,
+    );
   }
 
   let discussion = emptyDiscussion(captureMs);
@@ -3462,7 +4017,18 @@ async function preparePhase(
         threads: [],
       };
       const detail = err instanceof Error ? err.message : String(err);
-      deps.log.warn(fields, `discussion capture failed — context-unavailable: ${detail}`);
+      const message = `discussion capture failed — context-unavailable: ${detail}`;
+      deps.log.warn(fields, message);
+      emitInputCapture(
+        deps,
+        attemptId,
+        "prepare",
+        "discussion",
+        "context_unavailable",
+        null,
+        null,
+        message,
+      );
     }
   }
 
@@ -3481,6 +4047,10 @@ async function preparePhase(
         },
         "recheck assignment budget read degraded — using the documented default",
       );
+      emitExecutionEvent(deps, attemptId, "consumer_settings_degraded", {
+        setting: "recheck_assignment",
+        fallback: "default",
+      });
     }
     const documentMaxBytes = Math.min(
       RECHECK_INPUT_MAX_BYTES,
@@ -3579,6 +4149,13 @@ async function preparePhase(
         },
         `recheck ask cannot fit the assignment budget — the smallest document this round can ask (prose + one finding's fixed fields + discussion) needs ${requiredBytes} bytes, the budget is ${budget.maxBytes}; nothing was sent, so every row keeps its budget reason and its rotation clock (raise review.recheck.assignment_max_bytes to let the round run)`,
       );
+      emitReviewClassified(deps, attemptId, "prepare", {
+        class: "recheck_no_fit",
+        assignment_max_bytes: budget.maxBytes,
+        required_bytes: requiredBytes,
+        claimed_head_sha: null,
+        checked_out_head_sha: headSha,
+      });
     }
     const sentAssociations = new Set(included.flatMap((target) => target.associationIds));
     askedDiscussion = {
@@ -3655,20 +4232,42 @@ async function preparePhase(
         { ...fields, event: "review_no_increment", increment_since: sinceSha },
         `no increment to review — ${sinceSha.slice(0, 7)}..${headSha.slice(0, 7)} is empty and the last reviewed head already covers this content; acking without a new review`,
       );
+      emitReviewClassified(deps, attemptId, "prepare", {
+        class: "no_increment",
+        assignment_max_bytes: null,
+        required_bytes: null,
+        claimed_head_sha: sinceSha,
+        checked_out_head_sha: headSha,
+      });
       await check?.terminalize(null, "skipped", sinceSha);
     } else {
       deps.log.info(
         { ...fields, event: "review_no_diff" },
         `no diff to review — ${headSha.slice(0, 7)} adds no changes; acking without a new review`,
       );
+      emitReviewClassified(deps, attemptId, "prepare", {
+        class: "no_diff",
+        assignment_max_bytes: null,
+        required_bytes: null,
+        claimed_head_sha: null,
+        checked_out_head_sha: headSha,
+      });
       await check?.terminalize(null, "skipped");
     }
     return { kind: "settled", outcome: { kind: "ok" } };
   }
   if (sinceSha !== null && diffFileState === "empty") {
-    deps.log.warn(
-      { ...fields, increment_capture: "empty", increment_since: sinceSha },
-      `increment diff capture empty — context-unavailable (no evidence catalog; rows stay context-incomplete)`,
+    const detail = "increment diff capture empty — context-unavailable (no evidence catalog; rows stay context-incomplete)";
+    deps.log.warn({ ...fields, increment_capture: "empty", increment_since: sinceSha }, detail);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "increment_diff",
+      "context_unavailable",
+      null,
+      null,
+      detail,
     );
   }
 
@@ -3676,9 +4275,17 @@ async function preparePhase(
     diffRead.failure ?? (diffRead.text === "" && numstatLines.length > 0 ? "empty" : undefined);
   if (diffCaptureFailure !== undefined) {
     captureFailed = true;
-    deps.log.warn(
-      { ...fields, diff_capture: diffCaptureFailure },
-      `diff capture ${diffCaptureFailure} — context-unavailable (no evidence catalog; rows stay context-incomplete)`,
+    const detail = `diff capture ${diffCaptureFailure} — context-unavailable (no evidence catalog; rows stay context-incomplete)`;
+    deps.log.warn({ ...fields, diff_capture: diffCaptureFailure }, detail);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "diff",
+      "context_unavailable",
+      null,
+      null,
+      detail,
     );
   }
 
@@ -3695,6 +4302,17 @@ async function preparePhase(
     deps.log,
     fields,
     runnerDeadlineMs,
+    (cause, detail) =>
+      emitInputCapture(
+        deps,
+        attemptId,
+        "prepare",
+        "report_context",
+        "context_unavailable",
+        null,
+        null,
+        detail,
+      ),
   );
 
   const diffSize = parseNumstatSize(numstat.stdout, diffFileState === "empty");
@@ -3720,7 +4338,7 @@ async function preparePhase(
   }
   observed.runnerEffectiveBudgetMs = anchor.effectiveBudgetMs;
   const seatSelection = Object.hasOwn(REVIEW_SEATS, level)
-    ? await selectAttemptSeatsFrom(deps, fields, level, observedChangedLines)
+    ? await selectAttemptSeatsFrom(deps, fields, level, observedChangedLines, attemptId)
     : { seats: undefined, reason: "level" as const };
   fields = {
     ...fields,
@@ -3860,7 +4478,7 @@ export async function reviewAttempt(
   }
   const runner = requireRunnerConfig(deps, payload);
   const progress = beginProgress();
-  const sandbox = await reviewAttemptSandbox(deps, attemptId);
+  const sandbox = await reviewAttemptSandbox(deps, attemptId, { attemptId, progress });
   const token =
     deps.credentials.get(attemptId) ??
     (await mintSandboxReadToken({ payload, commenter: requireCommenter(deps, payload) }));
@@ -4023,7 +4641,6 @@ async function settleGateRefusal(
   deps: ProcessDeps,
   ref: AttemptRef,
   prepared: PreparedAttempt,
-  progress: ReviewAttemptProgress,
   refusal: Error,
 ): Promise<"settled" | "unknown"> {
   const deliveryKey = deliveryKeyOf(ref.payload);
@@ -4199,6 +4816,7 @@ async function collectPhase(
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `recheck round accounting failed (continuing to publish): ${detail}`);
+        emitStoreFault(deps, attemptId, "recheck_accounting", "mixed", detail, progress.secretValues);
       }
       return reconciled;
     }
@@ -4234,11 +4852,12 @@ async function collectPhase(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `review_failures insert failed (degrade continues): ${detail}`);
+      emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
     }
     const degradedRefusal = credentialEchoRefusal(gateSecrets, [redactedStdout, redactedError]);
     if (degradedRefusal !== null) {
       await accountRecheckRound([], true);
-      const outcome = await settleGateRefusal(deps, ref, prepared, progress, degradedRefusal);
+      const outcome = await settleGateRefusal(deps, ref, prepared, degradedRefusal);
       return { kind: "settled", outcome: { kind: outcome === "unknown" ? "unknown" : "ok" } };
     }
     refusePublicationPastDeadline(ref.deadlineMs);
@@ -4265,6 +4884,19 @@ async function collectPhase(
         fields,
         "review degraded: the attempt's settlement already started — no Check conclusion, no publication effect, no degraded claim; the settlement lane owns the outcome",
       );
+      emitExecutionEvent(
+        deps,
+        attemptId,
+        "workflow_review_degraded",
+        {
+          reason: "settlement_started",
+          diagnostic: null,
+          phase: "settlement-owned",
+          detail:
+            "the attempt's settlement already started — the settlement lane owns the outcome",
+        },
+        { phase: "collect" },
+      );
       return { kind: "settled", outcome: { kind: "degraded" } };
     }
     if (degradedOutcome.phase === "failed") {
@@ -4289,6 +4921,7 @@ async function collectPhase(
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(fields, `degraded row reclassify failed (the row keeps its pre-publish summary): ${detail}`);
+          emitStoreFault(deps, attemptId, "review_failures", "write", detail, progress.secretValues);
         }
       }
     }
@@ -4296,6 +4929,18 @@ async function collectPhase(
       fields,
       `review degraded: output failed schema validation (${diagnostic}) — degraded publication ${degradedOutcome.phase}` +
         `${degradedOutcome.phase === "failed" ? ` (${degradedOutcome.reason})` : ""}; acked, no retry/DLQ`,
+    );
+    emitExecutionEvent(
+      deps,
+      attemptId,
+      "workflow_review_degraded",
+      {
+        reason: "schema_invalid",
+        diagnostic,
+        phase: degradedOutcome.phase,
+        detail: `degraded publication ${degradedOutcome.phase}`,
+      },
+      { phase: "collect" },
     );
     if (payload.head_sha) {
       // BEST-EFFORT narrowing, not a fence: KV has no compare-and-set, so
@@ -4308,6 +4953,7 @@ async function collectPhase(
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `degraded-claim ownership read failed — skipping the KV claim: ${detail}`);
+        emitStoreFault(deps, attemptId, "attempt_settlement", "read", detail, progress.secretValues);
       }
       if (!recoveryOwned) {
         try {
@@ -4320,6 +4966,7 @@ async function collectPhase(
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(fields, `degraded-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+          emitStoreFault(deps, attemptId, "idempotency_kv", "write", detail, progress.secretValues);
         }
       }
     }
@@ -4347,7 +4994,7 @@ async function collectPhase(
   );
   const reconciled = await accountRecheckRound(output.findings, publishRefusal !== null);
   if (publishRefusal !== null) {
-    const outcome = await settleGateRefusal(deps, ref, prepared, progress, publishRefusal);
+    const outcome = await settleGateRefusal(deps, ref, prepared, publishRefusal);
     return { kind: "settled", outcome: { kind: outcome === "unknown" ? "unknown" : "ok" } };
   }
   const contextCoverage: Coverage = staleContext
@@ -4501,12 +5148,26 @@ async function collectPhase(
       fields,
       "the attempt's settlement already started — the collected result was not staged; the settlement lane owns the outcome",
     );
+    emitPublicationRecorded(
+      deps,
+      attemptId,
+      "overall",
+      "not_staged",
+      "the attempt's settlement already started — the collected result was not staged",
+    );
     return { kind: "settled", outcome: { kind: "ok" } };
   }
   if (staged.id !== publicationId) {
     deps.log.warn(
       fields,
       `publication journal conflict (existing row ${staged.id}, phase ${staged.phase}) — the immutable payload wins; not sending a second publication`,
+    );
+    emitPublicationRecorded(
+      deps,
+      attemptId,
+      "overall",
+      "journal_conflict",
+      `existing row ${staged.id} in phase ${staged.phase}`,
     );
     await check?.terminalize(null, "pre-publication-failure");
     return { kind: "settled", outcome: { kind: "ok" } };
@@ -4532,7 +5193,7 @@ export async function publishAttempt(
   const progress = beginProgress();
   const sent: { publicationId: string | null } = { publicationId: null };
   try {
-    return await publishPhase(deps, ref, publicationId, progress, sent);
+    return await publishPhase(deps, ref, publicationId, sent);
   } catch (err) {
     const failure = phaseFailureRecord(
       {
@@ -4570,6 +5231,7 @@ async function discoverLineBatch(
   commenter: ReviewCommenter,
   input: PostPreparedLineCommentsInput,
   fields: ConsumerLogFields,
+  attemptId: string | null = null,
 ): Promise<void> {
   try {
     const recovered = await commenter.recoverLineComments(input);
@@ -4579,12 +5241,26 @@ async function discoverLineBatch(
         fields,
         "line-comment batch stays discovery-only — its dispatch intent is recorded, so no second send is permitted",
       );
+      emitPublicationRecorded(
+        deps,
+        attemptId,
+        "line_comments",
+        "discovery_only",
+        "the line-comment batch stays discovery-only",
+      );
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(
       { ...fields, line_comments_fallback: true },
       `line-comment discovery failed (dispatch intent retained, no resend): ${detail}`,
+    );
+    emitPublicationRecorded(
+      deps,
+      attemptId,
+      "line_comments",
+      "line_fallback",
+      `line-comment discovery failed: ${detail}`,
     );
   }
 }
@@ -4593,7 +5269,6 @@ async function publishPhase(
   deps: ProcessDeps,
   ref: AttemptRef,
   publicationId: string,
-  progress: ReviewAttemptProgress,
   sentRecord: { publicationId: string | null },
 ): Promise<ProcessOutcome> {
   const { payload, attemptId, level } = ref;
@@ -4622,6 +5297,13 @@ async function publishPhase(
     deps.log.warn(
       fields,
       `publication is no longer dispatchable from this phase (read ${publication.phase}) — nothing sent, handing it to recovery/discovery`,
+    );
+    emitPublicationRecorded(
+      deps,
+      attemptId,
+      "overall",
+      "not_dispatchable",
+      `publication read ${publication.phase}`,
     );
     await check?.terminalize(stagedId, "publication-unknown");
     return { kind: "ok" };
@@ -4653,8 +5335,16 @@ async function publishPhase(
       } catch (releaseErr) {
         const detail = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
         deps.log.warn(fields, `unspent publication claim could not be returned: ${detail}`);
+        emitStoreFault(deps, attemptId, "publication_claim", "write", detail);
       }
       deps.log.warn(fields, `publication handed to the lane holding its action — ${err.message}`);
+      emitPublicationRecorded(
+        deps,
+        attemptId,
+        "overall",
+        "handed_to_recovery",
+        err.message,
+      );
       await check?.terminalize(stagedId, "publication-unknown");
       return { kind: "ok" };
     }
@@ -4665,9 +5355,11 @@ async function publishPhase(
       } catch (markErr) {
         const detail = markErr instanceof Error ? markErr.message : String(markErr);
         deps.log.warn(fields, `failed-phase mark could not be persisted: ${detail}`);
+        emitStoreFault(deps, attemptId, "publication_journal", "write", detail);
       }
       await check?.terminalize(null, "pre-publication-failure");
       deps.log.warn(fields, `prepared review definitively rejected before send — recorded failed: ${err.message}`);
+      emitPublicationRecorded(deps, attemptId, "overall", "rejected", err.message);
       await settleAttemptPublication(
         deps,
         attemptId,
@@ -4694,11 +5386,19 @@ async function publishPhase(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `publication proof write threw: ${detail}`);
+    emitStoreFault(deps, attemptId, "publication_proof", "write", detail);
   }
   if (!proofOk) {
     deps.log.warn(
       fields,
       "publication proof could not be persisted after the send — retaining staged/sending for read-only discovery; no local completion is claimed",
+    );
+    emitPublicationRecorded(
+      deps,
+      attemptId,
+      "overall",
+      "proof_unwritten",
+      "publication proof could not be persisted after the send",
     );
     await check?.terminalize(stagedId, "publication-unknown");
     return { kind: "ok" };
@@ -4710,6 +5410,7 @@ async function publishPhase(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `KV completion write failed: ${detail}`);
+    emitStoreFault(deps, attemptId, "completion_kv", "write", detail);
   }
 
   let applied = false;
@@ -4726,11 +5427,19 @@ async function publishPhase(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `lifecycle apply threw after a confirmed publication: ${detail}`);
+    emitPublicationRecorded(deps, attemptId, "overall", "apply_failed", detail);
   }
   if (!applied) {
     deps.log.warn(
       fields,
       "review published and confirmed but the lifecycle apply did not complete — publication stays confirmed for M8 recovery; acking to avoid a duplicate comment",
+    );
+    emitPublicationRecorded(
+      deps,
+      attemptId,
+      "overall",
+      "apply_pending",
+      "the lifecycle apply did not complete",
     );
     await check?.terminalize(stagedId, "publication-unknown");
     return { kind: "ok" };
@@ -4757,6 +5466,13 @@ async function publishPhase(
         { ...fields, line_comments_fallback: true },
         `line-comment dispatch intent could not be recorded (nothing sent, intents stay discoverable): ${detail}`,
       );
+      emitPublicationRecorded(
+        deps,
+        attemptId,
+        "line_comments",
+        "line_fallback",
+        `dispatch intent could not be recorded: ${detail}`,
+      );
     }
     if (lineLease === null) {
       let pending = false;
@@ -4768,13 +5484,27 @@ async function publishPhase(
           { ...fields, line_comments_fallback: true },
           `line-comment batch state unreadable (nothing sent, discovery owns it): ${detail}`,
         );
+        emitPublicationRecorded(
+          deps,
+          attemptId,
+          "line_comments",
+          "discovery_only",
+          `batch state unreadable: ${detail}`,
+        );
       }
       if (pending) {
         deps.log.info(
           fields,
           "line-comment batch already dispatched or owned by another lane — discovery only, never a second send",
         );
-        await discoverLineBatch(deps, commenter, lineInput, fields);
+        emitPublicationRecorded(
+          deps,
+          attemptId,
+          "line_comments",
+          "discovery_only",
+          "already dispatched or owned by another lane",
+        );
+        await discoverLineBatch(deps, commenter, lineInput, fields, attemptId);
       }
     } else {
       let outcome: "sent" | "refused" | "unknown" = "unknown";
@@ -4789,12 +5519,20 @@ async function publishPhase(
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(fields, `line-comment id capture failed (intents stay discoverable): ${detail}`);
+          emitStoreFault(deps, attemptId, "line_comment_ids", "write", detail);
         }
         outcome = "sent";
         if (!postedLine.captured || postedLine.ambiguous.length > 0) {
           deps.log.warn(
             { ...fields, line_comments_fallback: true },
             `line-comment capture incomplete (ambiguous: ${postedLine.ambiguous.join(", ") || "none"}) — never fabricated, discovery owns the rest`,
+          );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "line_comments",
+            "line_fallback",
+            `capture incomplete (ambiguous: ${postedLine.ambiguous.join(", ") || "none"})`,
           );
         }
       } catch (err) {
@@ -4803,6 +5541,13 @@ async function publishPhase(
         deps.log.warn(
           { ...fields, line_comments_fallback: true },
           `line comments failed — overall comment already published, continuing overall-only: ${detail}`,
+        );
+        emitPublicationRecorded(
+          deps,
+          attemptId,
+          "line_comments",
+          "line_fallback",
+          `line comments failed: ${detail}`,
         );
       } finally {
         if (outcome !== "unknown") {
@@ -4813,6 +5558,13 @@ async function publishPhase(
             deps.log.warn(
               { ...fields, line_comments_fallback: true },
               `line-comment dispatch release failed (the recorded intent stays for discovery): ${detail}`,
+            );
+            emitPublicationRecorded(
+              deps,
+              attemptId,
+              "line_comments",
+              "line_fallback",
+              `dispatch release failed: ${detail}`,
             );
           }
         }
@@ -4846,6 +5598,13 @@ async function publishPhase(
             fields,
             `inline resolution admission exhausted (${inlineResolveAttempts}/${INLINE_RESOLVE_MAX_ENTRIES} entries, ${inlineResolveBudgetMs}ms left) — association ${resolution.associationId} stays pending for scheduled recovery`,
           );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "inline_resolve",
+            "resolve_deferred",
+            `admission exhausted for ${resolution.associationId}`,
+          );
           continue;
         }
         const intentJson = intentById.get(resolution.associationId);
@@ -4853,6 +5612,13 @@ async function publishPhase(
           deps.log.warn(
             fields,
             `resolution for association ${resolution.associationId} enqueued but discovery is unavailable — left pending for recovery`,
+          );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "inline_resolve",
+            "resolve_deferred",
+            `discovery unavailable for ${resolution.associationId}`,
           );
           continue;
         }
@@ -4870,12 +5636,26 @@ async function publishPhase(
             fields,
             `thread discovery for association ${resolution.associationId} returned ${discovery.kind} — verified resolve stays queued (never claims a foreign or ambiguous thread)`,
           );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "inline_resolve",
+            "resolve_deferred",
+            `discovery ${discovery.kind} for ${resolution.associationId}`,
+          );
           continue;
         }
         if (Date.now() >= entryDeadline || inlineResolveBudgetMs <= 0) {
           deps.log.warn(
             fields,
             `inline resolve deadline passed before the mutation for association ${resolution.associationId} — left pending for scheduled recovery`,
+          );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "inline_resolve",
+            "resolve_deferred",
+            `deadline passed for ${resolution.associationId}`,
           );
           continue;
         }
@@ -4890,16 +5670,37 @@ async function publishPhase(
             fields,
             `resolved association ${resolution.associationId} (thread ${outcome.threadId}${outcome.adopted ? ", adopted" : ""}${outcome.lateChange ? ", LATE CHANGE recorded" : ""})`,
           );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "inline_resolve",
+            "resolve_done",
+            `resolved ${resolution.associationId}`,
+          );
         } else {
           const reason = outcome.kind === "needs-recheck" || outcome.kind === "retry" || outcome.kind === "abandoned" ? outcome.reason : "";
           deps.log.warn(
             fields,
             `resolve for association ${resolution.associationId} returned ${outcome.kind} (${reason}) — durable queue state owns the follow-up`,
           );
+          emitPublicationRecorded(
+            deps,
+            attemptId,
+            "inline_resolve",
+            "resolve_failed",
+            `${outcome.kind} for ${resolution.associationId}`,
+          );
         }
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `resolution attempt for ${resolution.associationId} failed (queued state intact): ${detail}`);
+        emitPublicationRecorded(
+          deps,
+          attemptId,
+          "inline_resolve",
+          "resolve_failed",
+          `resolution attempt for ${resolution.associationId} failed: ${detail}`,
+        );
       }
     }
   }
@@ -4910,6 +5711,13 @@ async function publishPhase(
       deps.log.warn(
         fields,
         "stale degraded comment cleanup skipped — an unconfirmed degraded publication still depends on its body as recovery evidence",
+      );
+      emitPublicationRecorded(
+        deps,
+        attemptId,
+        "degraded_cleanup",
+        "cleanup_skipped",
+        "an unconfirmed degraded publication still depends on its body",
       );
     } else {
       const deleteOutcome = await commenter.deleteDegradedComment({
@@ -4927,6 +5735,13 @@ async function publishPhase(
           `stale degraded comment cleanup (review stands): deleted=${deleteOutcome.deleted}, skipped=${deleteOutcome.skipped}${
             deleteOutcome.errors.length > 0 ? `, errors=[${deleteOutcome.errors.join("; ")}]` : ""
           }`,
+        );
+        emitPublicationRecorded(
+          deps,
+          attemptId,
+          "degraded_cleanup",
+          deleteOutcome.errors.length > 0 ? "cleanup_failed" : "cleanup_done",
+          `deleted=${deleteOutcome.deleted}, skipped=${deleteOutcome.skipped}, errors=${deleteOutcome.errors.length}`,
         );
       }
       const rateLimitKinds = [
@@ -4952,12 +5767,14 @@ async function publishPhase(
         } catch (recordErr) {
           const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
           deps.log.warn(fields, `review_failures insert failed (degraded cleanup continues): ${recordDetail}`);
+          emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
         }
       }
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `stale degraded comment delete failed (review stands): ${detail}`);
+    emitPublicationRecorded(deps, attemptId, "degraded_cleanup", "cleanup_failed", detail);
   }
 
   await check?.terminalize(stagedId, "publication-unknown");
@@ -5053,10 +5870,12 @@ export async function settleAttemptFailure(
     try {
       await settleAttemptIfDischarged(deps.env.DB, { attemptId, landed }, Date.now());
     } catch (markErr) {
+      const detail = markErr instanceof Error ? markErr.message : String(markErr);
       deps.log.warn(
         { ...payloadIdentityFields(payload), attempt_id: attemptId },
-        `settle-once mark write failed — a replay will settle again: ${markErr instanceof Error ? markErr.message : String(markErr)}`,
+        `settle-once mark write failed — a replay will settle again: ${detail}`,
       );
+      emitStoreFault(deps, attemptId, "attempt_settlement", "write", detail);
     }
   };
   /**
@@ -5111,6 +5930,11 @@ export async function settleAttemptFailure(
       },
       "review unresolved: the sealed credential set could not be opened — the failure detail is withheld; nothing was concluded, destroyed or reclaimed",
     );
+    emitSettlementPath(deps, attemptId, failure, "unresolved", {
+      error_code: code,
+      detail:
+        "the sealed credential set could not be opened — the failure detail is withheld; nothing was concluded, destroyed or reclaimed",
+    });
     try {
       if (!(await attemptFailureStoryExists(deps.env.DB, attemptId))) {
         await recordAttemptObservation(deps.env.DB, {
@@ -5125,6 +5949,7 @@ export async function settleAttemptFailure(
         { ...payloadIdentityFields(payload), attempt_id: attemptId, event: "review_unresolved", reason: "sealed-secrets-unopenable" },
         `the sealed set's observation could not be recorded (the attempt stays unknown): ${recordDetail}`,
       );
+      emitStoreFault(deps, attemptId, "attempt_observation", "mixed", recordDetail);
     }
     return { kind: "unknown" };
   }
@@ -5210,6 +6035,7 @@ export async function settleAttemptFailure(
         },
         `the unobservable outcome's cause could not be recorded (the attempt stays unknown): ${recordDetail}`,
       );
+      emitStoreFault(deps, attemptId, "attempt_observation", "mixed", recordDetail);
     }
   };
   if (outcomeUnobservable) {
@@ -5224,6 +6050,10 @@ export async function settleAttemptFailure(
       },
       `review unresolved: ${detail} — the launch row records no readable paid outcome (${launchJudgement.kind}), so nothing was concluded, destroyed or reclaimed`,
     );
+    emitSettlementPath(deps, attemptId, failure, "unobservable", {
+      error_code: code,
+      detail: `the launch row records no readable paid outcome (${launchJudgement.kind})`,
+    });
     return { kind: "unknown" };
   }
   let durableOutcome = false;
@@ -5259,6 +6089,7 @@ export async function settleAttemptFailure(
             { ...(fields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
             `check generation read failed (nothing is claimed over an unknown terminal state): ${detail}`,
           );
+          emitStoreFault(deps, attemptId, "review_checks", "read", detail);
           return;
         }
         if (latest !== null && latest.terminalMs !== null) return;
@@ -5294,12 +6125,22 @@ export async function settleAttemptFailure(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
           "known stop not recorded: no handoff row carries this attempt, or one is already recorded",
         );
+        emitSettlementPath(deps, attemptId, failure, "stop_unrecorded", {
+          error_code: code,
+          reason: "no_handoff_or_already_recorded",
+          detail: "no handoff row carries this attempt, or one is already recorded",
+        });
       }
     } else {
       deps.log.warn(
         { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId, attempt_id: attemptId },
         "known stop not recorded: this attempt owns no Check row and has no frozen Check pair to attribute it to",
       );
+      emitSettlementPath(deps, attemptId, failure, "stop_unrecorded", {
+        error_code: code,
+        reason: "no_check_pair",
+        detail: "this attempt owns no Check row and has no frozen Check pair to attribute it to",
+      });
     }
     const budgetDetail = `budget-exhausted: ${JSON.stringify(budgetOutcome)} — ${detail}`;
     deps.log.error(
@@ -5320,6 +6161,11 @@ export async function settleAttemptFailure(
       },
       `review failed: ${budgetDetail}`,
     );
+    emitSettlementPath(deps, attemptId, failure, "budget_exhausted", {
+      error_code: code,
+      budget_outcome: budgetOutcome,
+      detail: budgetDetail,
+    });
     try {
       await deps.failureStore.record({
         target_id: payload.targetId,
@@ -5342,6 +6188,7 @@ export async function settleAttemptFailure(
         fields ?? { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
         `review_failures insert failed (exhaustion path continues): ${recordDetail}`,
       );
+      emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
     }
     if (!durableOutcome) {
       deps.log.warn(
@@ -5361,6 +6208,10 @@ export async function settleAttemptFailure(
         },
         `review unresolved: ${budgetDetail} — no durable outcome was recorded, so nothing was destroyed or reclaimed`,
       );
+      emitSettlementPath(deps, attemptId, failure, "unresolved", {
+        error_code: code,
+        detail: "no durable outcome was recorded, so nothing was destroyed or reclaimed",
+      });
       return { kind: "unknown" };
     }
     if (paidStateObserved) await releaseLaunch();
@@ -5388,6 +6239,10 @@ export async function settleAttemptFailure(
       },
       `review unresolved: ${detail} — nothing was collected, destroyed or reclaimed`,
     );
+    emitSettlementPath(deps, attemptId, failure, "unresolved", {
+      error_code: code,
+      detail: "nothing was collected, destroyed or reclaimed",
+    });
     return { kind: "unknown" };
   }
   deps.log.error(
@@ -5407,6 +6262,10 @@ export async function settleAttemptFailure(
     },
     `review failed: ${detail}`,
   );
+  emitSettlementPath(deps, attemptId, failure, "failed", {
+    error_code: code,
+    detail,
+  });
 
   // The detail is already the sanitized, redacted text the row and the Check
   // share: the exact pass ran on the COMPLETE message before any bounding, so no
@@ -5436,6 +6295,7 @@ export async function settleAttemptFailure(
       fields ?? { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
       `review_failures insert failed: ${recordDetail}`,
     );
+    emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
   }
   if (!durableOutcome && sandboxMayExist) {
     deps.log.warn(
@@ -5455,6 +6315,10 @@ export async function settleAttemptFailure(
       },
       `review unresolved: ${detail} — no durable outcome was recorded, so nothing was destroyed or reclaimed`,
     );
+    emitSettlementPath(deps, attemptId, failure, "unresolved", {
+      error_code: code,
+      detail: "no durable outcome was recorded, so nothing was destroyed or reclaimed",
+    });
     return { kind: "unknown" };
   }
   if (paidStateObserved && durableOutcome) {
@@ -5495,6 +6359,7 @@ export async function settleAttemptFailure(
         fields ?? { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
         `failed-claim KV write failed — the mark records the missing stamp and a replay finishes it (the skip may still treat this commit as queued): ${kvDetail}`,
       );
+      emitStoreFault(deps, attemptId, "idempotency_kv", "write", kvDetail);
     }
   }
   const effects: SettlementEffect[] = [];
@@ -5536,6 +6401,8 @@ export async function cleanupAttempt(
   }
   let retention: RetentionProof | undefined;
   let containerMayExist = claimed;
+  let discarded: DestroyOutcome | null = null;
+  let inflightReleased = false;
   if (claimed) {
     retention = { kind: "no-paid-work" };
     containerMayExist = (await readAttemptActivation(deps.env.DB, attemptId))?.activated === true;
@@ -5581,7 +6448,7 @@ export async function cleanupAttempt(
   } else if (containerMayExist) {
     try {
       const sandbox = await reviewAttemptSandbox(deps, attemptId);
-      const discarded = await discardReviewAttempt(sandbox, attemptId, retention!);
+      discarded = await discardReviewAttempt(sandbox, attemptId, retention!);
       if (discarded === "unknown") {
         containerUnproven = true;
         deps.log.warn(
@@ -5609,14 +6476,27 @@ export async function cleanupAttempt(
   if (inflight !== null && !containerUnproven) {
     try {
       await releaseInflight(deps.env.DB, inflight.key, inflight.attemptId);
+      inflightReleased = true;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(
         { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
         `review admission release failed — the row expires by TTL (${inflight.ttlSeconds}s): ${detail}`,
       );
+      emitStoreFault(deps, attemptId, "inflight", "write", detail);
     }
   }
+  emitExecutionEvent(
+    deps,
+    attemptId,
+    "sandbox_teardown",
+    {
+      result: containerUnproven ? "unproven" : (discarded ?? "unknown"),
+      retention: retention === undefined ? "unknown" : retention.kind,
+      inflight_released: inflightReleased,
+    },
+    { source: "sandbox" },
+  );
   return {
     retention:
       retention === undefined ? "unknown" : retention.kind === "retained" ? "retained" : "no-paid-work",

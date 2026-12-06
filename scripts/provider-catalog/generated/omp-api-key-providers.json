@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.4.4",
-    "extracted": "2026-12-05",
+    "version": "19.4.5",
+    "extracted": "2026-12-06",
     "upstream": [
       "src/compat/rules.json — `providers.<id>` seed rows (model ids, api, baseUrl) and `auth.providers` (login kind, display name, env keys)",
       "src/compat/rules/providers/<id>.kdl — authored provider contract (discovery label, seed api/base-url, default model)",

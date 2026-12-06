@@ -1,3 +1,4 @@
+import { runD1Batch } from "../store/d1-batch";
 import { dayGrid, weekGrid } from "./insights-dates";
 import { clampWindow, weekBucketSql, type InsightsScope } from "./insights-store";
 
@@ -46,6 +47,7 @@ type TokenUsageStatement = {
 /** Narrow D1 face the read depends on (read-only, mirrors InsightsD1). */
 export type TokenUsageD1 = {
   prepare(query: string): TokenUsageStatement;
+  batch?(statements: TokenUsageStatement[]): Promise<Array<{ results?: unknown[] }>>;
 };
 
 const zeroTotals = (): TokenUsageTotals => ({
@@ -135,7 +137,7 @@ export async function readTokenUsage(
     new Date(nowMs).toISOString(),
   ];
 
-  const [aggregate, trendRows] = await Promise.all([
+  const [aggregateResult, trendResult] = await runD1Batch(db, [
     db
       .prepare(
         `SELECT ${TOTAL_COLUMNS}
@@ -144,8 +146,7 @@ export async function readTokenUsage(
          GROUP BY u.provider, u.model
          ORDER BY u.provider ASC, u.model ASC`,
       )
-      .bind(...windowBinds)
-      .all<TokenUsageBucketRow>(),
+      .bind(...windowBinds),
     db
       .prepare(
         `SELECT
@@ -163,9 +164,10 @@ export async function readTokenUsage(
          GROUP BY bucket_start
          ORDER BY bucket_start ASC`,
       )
-      .bind(...windowBinds)
-      .all<TokenUsageTrendPoint>(),
+      .bind(...windowBinds),
   ]);
+  const aggregate = { results: aggregateResult!.results as TokenUsageBucketRow[] };
+  const trendRows = { results: trendResult!.results as TokenUsageTrendPoint[] };
 
   // `total` and `attempts` come from the trend result set, so the displayed
   // arithmetic shares one snapshot; the provider/model aggregate only feeds

@@ -7,6 +7,7 @@ import { createSeededTestD1, TEST_OWNER, TEST_REPO } from "../helpers/consumer-f
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { acquireInflight } from "../../src/store/inflight-store";
 import {
+  deliveryKeyOf,
   guardDropDedupeKeyOf,
   listOwedSuccessors,
   markSuccessorDelivered,
@@ -15,6 +16,7 @@ import {
 } from "../../src/store/review-route-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import type { AttemptRef } from "../../src/pipeline/review-attempt-execution";
+import type { D1Like } from "../../src/store/types";
 import type { TestD1 } from "../store/helpers";
 const routeKv = { get: async () => null, put: async () => {}, delete: async () => {} };
 
@@ -62,6 +64,12 @@ describe("claim 8 — a dropped retry is owed, never ack-and-forget", () => {
     expect(started).toHaveLength(0);
     expect(h.messageAckCalls).toHaveLength(1);
     expect(failureRows(db)).toHaveLength(1);
+
+    const [decided] = await attemptEventsOf(db, "consumer_drop_decided");
+    expect(JSON.parse(decided!.data_json)).toMatchObject({
+      delivery_attempt: 6,
+      cause: "retries_exhausted",
+    });
 
     const owed = await listOwedSuccessors(db as never, 10);
     expect(owed).toHaveLength(1);
@@ -181,6 +189,7 @@ describe("claim 8 — a dropped retry is owed, never ack-and-forget", () => {
           run: () => reject.promise,
         };
       },
+      batch: (statements: Parameters<typeof db.batch>[0]) => db.batch(statements),
     };
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: failing as never }),
@@ -195,6 +204,12 @@ describe("claim 8 — a dropped retry is owed, never ack-and-forget", () => {
     expect(h.messageAckCalls).toHaveLength(0);
     expect(failureRows(db)).toHaveLength(0);
     expect(await listOwedSuccessors(db as never, 10)).toHaveLength(0);
+    const [fault] = await attemptEventsOf(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "delivery_refusal",
+      op: "write",
+      detail: "D1 unavailable",
+    });
   });
 
   test("a later drop of the same delivery re-arms its delivered row", async () => {
@@ -336,5 +351,261 @@ describe("claim 8 — an unknown paid state holds the PR and its capacity", () =
     expect(h.messageRetryCalls).toHaveLength(1);
     const rows = db.raw.query("SELECT attempt_id FROM review_inflight").all() as Array<{ attempt_id: string }>;
     expect(rows.map((row) => row.attempt_id)).toEqual(["paid-unknown"]);
+  });
+});
+
+async function attemptEventsOf(
+  db: TestD1,
+  event: string,
+): Promise<Array<{ attempt_id: string | null; delivery_key: string | null; outcome: string | null; data_json: string }>> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  return db.raw
+    .query("SELECT attempt_id, delivery_key, outcome, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+    .all(event) as Array<{ attempt_id: string | null; delivery_key: string | null; outcome: string | null; data_json: string }>;
+}
+
+/** A handle whose event-store writes fail: a log write must change no outcome. */
+function eventWriteFaultHandle(db: TestD1): D1Like {
+  const doomed = new WeakSet<object>();
+  return {
+    prepare(query) {
+      const statement = db.prepare(query);
+      if (query.includes("review_attempt_events")) doomed.add(statement as object);
+      return statement;
+    },
+    batch(statements) {
+      if (statements.some((statement) => doomed.has(statement as object))) {
+        return Promise.reject(new Error("attempt event store down (test injection)"));
+      }
+      return db.batch(statements);
+    },
+  };
+}
+
+const HELD_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+describe("claim 8 — the guard decisions are durable events", () => {
+  test("a guard-held delivery stores its admission decision and its delayed retry", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload({ head_sha: "1111111111111111111111111111111111111111" });
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 1;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(payload));
+
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    const [admission] = await attemptEventsOf(db, "consumer_admission_decided");
+    expect(admission!.attempt_id).toBeNull();
+    expect(admission!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(JSON.parse(admission!.data_json)).toMatchObject({
+      reason: "pr-held",
+      held_attempt_id: "holder-attempt",
+      held_expired: false,
+      guard_ttl_s: expect.any(Number),
+      deadline_ms: expect.any(Number),
+    });
+    const [retry] = await attemptEventsOf(db, "consumer_guard_retry");
+    expect(retry!.attempt_id).toBeNull();
+    expect(retry!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(JSON.parse(retry!.data_json)).toEqual({
+      delay_s: 60,
+      delivery_attempt: 1,
+      held_head_sha: HELD_SHA,
+      claim_restored: null,
+      reason: "guard_held",
+    });
+    const [finished] = await attemptEventsOf(db, "consumer_delivery_finished");
+    expect(JSON.parse(finished!.data_json)).toEqual({ kind: "guard-held", reason: "pr-held" });
+  });
+
+  test("a terminal guard drop stores the completed owed drop", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 6;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload({ head_sha: "1111111111111111111111111111111111111111" })));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    const [dropped] = await attemptEventsOf(db, "consumer_delivery_dropped");
+    expect(dropped!.attempt_id).toBeNull();
+    expect(JSON.parse(dropped!.data_json)).toEqual({
+      delivery_attempt: 6,
+      kind: "owed",
+      reason: "pr-held",
+    });
+  });
+
+  test("a benign duplicate stores its own drop kind", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 6;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload({ head_sha: HELD_SHA })));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    const dropped = await attemptEventsOf(db, "consumer_delivery_dropped");
+    expect(dropped).toHaveLength(1);
+    expect(JSON.parse(dropped[0]!.data_json)).toMatchObject({ kind: "benign_duplicate" });
+    expect(await listOwedSuccessors(db as never, 10)).toHaveLength(0);
+  });
+
+  test("a failed event write never changes a guard drop", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 6;
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: eventWriteFaultHandle(db) as never }),
+      h.testLog,
+      h.overrides,
+    );
+
+    await consumer(h.makeBatch(makePayload({ head_sha: "1111111111111111111111111111111111111111" })));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(failureRows(db)).toHaveLength(1);
+    expect(await listOwedSuccessors(db as never, 10)).toHaveLength(1);
+    expect(await attemptEventsOf(db, "consumer_delivery_dropped")).toHaveLength(0);
+  });
+});
+
+describe("claim 8 — the guard's fault paths are durable events", () => {
+  const DROP_SHA = "1111111111111111111111111111111111111111";
+
+  function rejectingHandle(db: TestD1, fragment: RegExp, message: string): D1Like {
+    return {
+      prepare(query) {
+        if (fragment.test(query)) throw new Error(message);
+        return db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+  }
+
+  test("a held-check relabel failure stores check_update_finished", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 1;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+      checks: {
+        markQueuedBehindInflight: async () => {
+          throw new Error("check client down");
+        },
+      } as never,
+    });
+
+    await consumer(h.makeBatch(makePayload({ head_sha: DROP_SHA })));
+
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    const [relabel] = await attemptEventsOf(db, "check_update_finished");
+    expect(relabel!.attempt_id).toBeNull();
+    expect(relabel!.outcome).toBe("failed");
+    expect(JSON.parse(relabel!.data_json)).toMatchObject({ action: "queued_relabel", outcome: "failed" });
+    expect(String((JSON.parse(relabel!.data_json) as { detail: string }).detail)).toContain("check client down");
+  });
+
+  test("a comment-claim restore failure stores side_store_fault comment_claim", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    const payload = makePayload({
+      head_sha: null,
+      action: "created",
+      triggered_by: "issue_comment",
+      comment_id: 9420,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, 1, 1)`,
+      )
+      .run(payload.installation_id, payload.owner, payload.repo, payload.pr_number, 9420, JSON.stringify(payload));
+    h.queueState.attempts = 1;
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: rejectingHandle(db, /consumed_ms = NULL/, "claim restore down") as never }),
+      h.testLog,
+      { ...h.overrides, startAttempt: async () => {} },
+    );
+
+    await expect(consumer(h.makeBatch(payload))).rejects.toThrow(/refusing to ack/);
+
+    const faults = (await attemptEventsOf(db, "side_store_fault")).map(
+      (row) => JSON.parse(row.data_json) as Record<string, unknown>,
+    );
+    expect(faults[0]).toEqual({
+      store: "comment_claim",
+      op: "write",
+      detail: "claim restore down",
+    });
+  });
+
+  test("a drop whose failure row cannot be written stores side_store_fault review_failures", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 6;
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: rejectingHandle(db, /INSERT INTO\s+review_failures/, "failure row down") as never }),
+      h.testLog,
+      { ...h.overrides, startAttempt: async () => {} },
+    );
+
+    await consumer(h.makeBatch(makePayload({ head_sha: DROP_SHA })));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(failureRows(db)).toHaveLength(0);
+    const [fault] = await attemptEventsOf(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "review_failures",
+      op: "write",
+      detail: "failure row down",
+    });
+  });
+
+  test("a dropped-claim KV failure stores side_store_fault idempotency_kv", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 6;
+    h.kvState.putError = new Error("kv down");
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await consumer(h.makeBatch(makePayload({ head_sha: DROP_SHA })));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    const [fault] = await attemptEventsOf(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "idempotency_kv",
+      op: "write",
+      detail: "kv down",
+    });
+  });
+});
+
+describe("claim 8 — a confirmed queued relabel is a durable success", () => {
+  test("one successful relabel stores one check_update_finished", async () => {
+    const db = await createSeededTestD1();
+    await seedLiveHolder(db, HELD_SHA);
+    h.queueState.attempts = 1;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+      checks: {
+        markQueuedBehindInflight: async () => true,
+      } as never,
+    });
+
+    await consumer(h.makeBatch(makePayload({ head_sha: "1111111111111111111111111111111111111111" })));
+
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 60 }]);
+    const relabels = await attemptEventsOf(db, "check_update_finished");
+    expect(relabels).toHaveLength(1);
+    expect(relabels[0]!.outcome).toBe("ok");
+    expect(JSON.parse(relabels[0]!.data_json)).toEqual({ action: "queued_relabel", outcome: "ok" });
   });
 });

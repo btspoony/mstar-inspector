@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import {
   FlowSection,
@@ -7,6 +7,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   ToggleGroup,
   ToggleGroupItem,
 } from "@design-system";
@@ -38,6 +39,7 @@ import {
 } from "./data";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
+import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import type { ChartSlot } from "@/components/charts/chartSlots";
 import type { FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
@@ -162,15 +164,14 @@ export function AppInsightsTab({
           </Select>
         ) : null}
       </div>
-      {state === "loading" && data === null ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {t(locale, "common.loading")}
-        </p>
-      ) : null}
-      {state === "loading" && data !== null ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {t(locale, "common.loading")}
-        </p>
+      {state === "loading" ? (
+        data === null ? (
+          <InsightsSkeleton locale={locale} />
+        ) : (
+          <span role="status" className="sr-only">
+            {t(locale, "common.loading")}
+          </span>
+        )
       ) : null}
       {state === "error" && data === null ? (
         <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
@@ -182,6 +183,24 @@ export function AppInsightsTab({
       ) : null}
       {data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
       <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
+    </div>
+  );
+}
+
+/**
+ * The tab's cold face: bars at the summary's two lines and the two chart
+ * heights, so the first frame already owns the space the content will fill.
+ */
+function InsightsSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
+  return (
+    <div data-slot="insights-skeleton" role="status" className="flex flex-col gap-4">
+      <span className="sr-only">{t(locale, "common.loading")}</span>
+      <div aria-hidden="true" className="flex flex-col gap-4">
+        <Skeleton className="h-4 w-40" />
+        <Skeleton className="h-4 w-64" />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+      </div>
     </div>
   );
 }
@@ -240,29 +259,62 @@ export function TokenUsageSection({
       : t(locale, data.window_days === 1 ? "insights.lastDay" : "insights.lastDays", {
           count: data.window_days,
         });
+  const pending = state === "loading";
 
   return (
     <FlowSection
       title={t(locale, "insights.tokenUsage.heading")}
       subtitle={windowLabel === null ? undefined : t(locale, "insights.window", { label: windowLabel })}
     >
-      {state === "loading" ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {t(locale, "common.loading")}
-        </p>
-      ) : state === "error" || data === null ? (
-        <p role="alert" className="text-sm text-muted-foreground">
-          {t(locale, "common.loadFailed")}
-        </p>
+      {data === null ? (
+        state === "error" ? (
+          <p role="alert" className="text-sm text-muted-foreground">
+            {t(locale, "common.loadFailed")}
+          </p>
+        ) : (
+          <TokenUsageSkeleton locale={locale} />
+        )
       ) : (
-        <div className="flex flex-col gap-4">
-          <TokenUsageCharts locale={locale} usage={data} />
-          <TokenUsageTable locale={locale} usage={data} />
-        </div>
+        <>
+          {pending ? (
+            <span role="status" className="sr-only">
+              {t(locale, "common.loading")}
+            </span>
+          ) : null}
+          {state === "error" ? (
+            <p role="alert" className="text-sm text-muted-foreground">
+              {t(locale, "common.loadFailed")}
+            </p>
+          ) : null}
+          <div className="flex flex-col gap-4" aria-busy={pending}>
+            <TokenUsageCharts locale={locale} usage={data} />
+            <TokenUsageTable locale={locale} usage={data} />
+          </div>
+        </>
       )}
     </FlowSection>
   );
 }
+
+/**
+ * The card's cold face — both chart heights plus the summary and table rows,
+ * so a window/filter switch never collapses the section to a text line.
+ */
+function TokenUsageSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
+  return (
+    <div data-slot="token-usage-skeleton" role="status" className="flex flex-col gap-4">
+      <span className="sr-only">{t(locale, "common.loading")}</span>
+      <div aria-hidden="true" className="flex flex-col gap-4">
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+        <Skeleton className="w-full rounded-md" style={{ height: CHART_FRAME_HEIGHT }} />
+        <Skeleton className="h-4 w-64" />
+        <Skeleton className="h-24 w-full rounded-md" />
+      </div>
+    </div>
+  );
+}
+
+const formatUsd = (value: number): string => `$${value.toFixed(4)}`;
 
 /**
  * The token and estimated-cost time series over the trend's zero-filled
@@ -278,33 +330,45 @@ export function TokenUsageCharts({
   locale: SpaBoot["locale"];
   usage: TokenUsagePayload;
 }) {
+  const tokenSeries = useMemo<StackedSeries[]>(
+    () => [
+      { key: "input", label: t(locale, "insights.tokenUsage.input"), slot: 1 },
+      { key: "cache_read", label: t(locale, "insights.tokenUsage.cacheRead"), slot: 2 },
+      { key: "cache_write", label: t(locale, "insights.tokenUsage.cacheWrite"), slot: 5 },
+      { key: "output", label: t(locale, "insights.tokenUsage.output"), slot: 3 },
+    ],
+    [locale],
+  );
+  const costSeries = useMemo<StackedSeries[]>(
+    () => [{ key: "cost", label: t(locale, "insights.tokenUsage.cost"), slot: 4 }],
+    [locale],
+  );
+  const tokenBuckets = useMemo(
+    () =>
+      usage.trend.buckets.map((point) => ({
+        bucket_start: point.bucket_start,
+        granularity: usage.trend.granularity,
+        values: {
+          input: point.input,
+          cache_read: point.cache_read,
+          cache_write: point.cache_write,
+          output: point.output,
+        },
+      })),
+    [usage],
+  );
+  const costBuckets = useMemo(
+    () =>
+      usage.trend.buckets.map((point) => ({
+        bucket_start: point.bucket_start,
+        granularity: usage.trend.granularity,
+        values: { cost: point.cost_usd },
+      })),
+    [usage],
+  );
+
   if (usage.buckets.length === 0) return null;
 
-  const tokenSeries: StackedSeries[] = [
-    { key: "input", label: t(locale, "insights.tokenUsage.input"), slot: 1 },
-    { key: "cache_read", label: t(locale, "insights.tokenUsage.cacheRead"), slot: 2 },
-    { key: "cache_write", label: t(locale, "insights.tokenUsage.cacheWrite"), slot: 5 },
-    { key: "output", label: t(locale, "insights.tokenUsage.output"), slot: 3 },
-  ];
-  const costSeries: StackedSeries[] = [
-    { key: "cost", label: t(locale, "insights.tokenUsage.cost"), slot: 4 },
-  ];
-  const usd = (value: number): string => `$${value.toFixed(4)}`;
-  const tokenBuckets = usage.trend.buckets.map((point) => ({
-    bucket_start: point.bucket_start,
-    granularity: usage.trend.granularity,
-    values: {
-      input: point.input,
-      cache_read: point.cache_read,
-      cache_write: point.cache_write,
-      output: point.output,
-    },
-  }));
-  const costBuckets = usage.trend.buckets.map((point) => ({
-    bucket_start: point.bucket_start,
-    granularity: usage.trend.granularity,
-    values: { cost: point.cost_usd },
-  }));
   const attempts = usage.attempts;
   const avgTokens = attempts === 0 ? 0 : Math.round(usage.total.total / attempts);
   const avgCost = attempts === 0 ? 0 : usage.total.cost_usd / attempts;
@@ -326,7 +390,7 @@ export function TokenUsageCharts({
           ariaLabel={t(locale, "insights.tokenUsage.costHeading")}
           buckets={costBuckets}
           series={costSeries}
-          formatValue={usd}
+          formatValue={formatUsd}
           axisWidth={64}
         />
       </div>
@@ -459,7 +523,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   });
   const repoLabel = data.repo ? ` · ${t(locale, "insights.repo", { repo: data.repo })}` : "";
   const empty = data.reviews_total === 0;
-  const trendPoints = insightsTrendPoints(data);
+  const trendPoints = useMemo(() => insightsTrendPoints(data), [data]);
   const trendTotals = trendPoints.reduce(
     (totals, row) => ({ reviews: totals.reviews + row.reviews, findings: totals.findings + row.findings }),
     { reviews: 0, findings: 0 },
@@ -473,6 +537,35 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     }),
   });
   const distribution = data.findings_distribution;
+  const distributionBuckets = useMemo(
+    () =>
+      distribution.map((bucket) => ({
+        bucket_start: bucket.bucket_start,
+        granularity: bucket.granularity,
+        values: bucket.by_severity,
+      })),
+    [distribution],
+  );
+  const distributionSeries = useMemo(
+    () => seriesWithFindings(SEVERITY_SERIES, distribution),
+    [distribution],
+  );
+  const trendChartPoints = useMemo(
+    () =>
+      trendPoints.map((row) => ({
+        week: row.bucket_start,
+        reviews: row.reviews,
+        findings: row.findings,
+      })),
+    [trendPoints],
+  );
+  const trendSeriesLabels = useMemo(
+    () => ({
+      reviews: t(locale, "insights.seriesReviews"),
+      findings: t(locale, "insights.seriesFindings"),
+    }),
+    [locale],
+  );
 
   if (empty) {
     return (
@@ -500,12 +593,8 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         ) : (
           <StackedBarChart
             ariaLabel={t(locale, "insights.findingsBySeverity")}
-            buckets={distribution.map((bucket) => ({
-              bucket_start: bucket.bucket_start,
-              granularity: bucket.granularity,
-              values: bucket.by_severity,
-            }))}
-            series={seriesWithFindings(SEVERITY_SERIES, distribution)}
+            buckets={distributionBuckets}
+            series={distributionSeries}
           />
         )}
       </FlowSection>
@@ -517,15 +606,8 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
             <p className="text-sm text-muted-foreground">{trendSummary}</p>
             <TrendChart
               ariaLabel={t(locale, "insights.trend")}
-              seriesLabels={{
-                reviews: t(locale, "insights.seriesReviews"),
-                findings: t(locale, "insights.seriesFindings"),
-              }}
-              points={trendPoints.map((row) => ({
-                week: row.bucket_start,
-                reviews: row.reviews,
-                findings: row.findings,
-              }))}
+              seriesLabels={trendSeriesLabels}
+              points={trendChartPoints}
             />
           </div>
         )}

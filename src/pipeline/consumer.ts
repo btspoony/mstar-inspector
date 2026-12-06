@@ -128,6 +128,8 @@ import { createArtifactStore } from "../store/artifact-store";
 import { createFailureStore, QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { type PublicationRow } from "../store/finding-lifecycle";
 import { rerunCheckRunIdOfAttemptKey } from "../store/review-checks";
+import { appendAttemptEvents } from "../store/attempt-log-store";
+import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
 import { type Scope } from "../../packages/shared/src/recheck-wire";
 import type { D1Like } from "../store/types";
 import { getSandbox, type ReviewSandbox } from "./sandbox";
@@ -183,6 +185,8 @@ import {
 } from "../review-budget";
 import {
   boundedBestEffort,
+  createDiagnosticQueue,
+  enqueueDiagnostic,
   findIncrementBase,
   journalHandoffRow,
   kvDoneHit,
@@ -245,6 +249,85 @@ export const defaultConsumerLog: ConsumerLog = {
   error: (fields, msg) => console.error(JSON.stringify({ ...fields, msg: msg ?? "" })),
 };
 
+/**
+ * One delivery invocation's diagnostic writes are submitted after the previous
+ * one, so each fact keeps the writer's timestamp/id order. Nothing awaits the
+ * chain: a slow or blocked store never spends the review's deadline or delays
+ * settlement. The queue belongs to the invocation's deps, never to the isolate.
+ */
+/** A delivery's facts are stamped strictly after the queue message that caused them. */
+type DeliveryDeps = ProcessDeps & { eventFloorMs?: number };
+
+function withQueueFloor(deps: ProcessDeps, queueTsMs: number | null): DeliveryDeps {
+  const eventQueue = (deps.eventQueue ??= createDiagnosticQueue());
+  const withQueue: DeliveryDeps = { ...deps, eventQueue };
+  return queueTsMs === null ? withQueue : { ...withQueue, eventFloorMs: queueTsMs + 1 };
+}
+
+function queueAttemptEvents(
+  deps: ProcessDeps,
+  events: readonly AttemptEventInput[],
+  opts?: { backfillDeliveryKey?: boolean },
+): void {
+  // The fact's time is fixed here, at submission, not when the queue reaches it;
+  // a queue-derived fact is never older than its message's enqueue instant.
+  const floorMs = (deps as DeliveryDeps).eventFloorMs ?? 0;
+  const submittedAt = Math.max(Date.now(), floorMs);
+  const stamped = events.map((event) =>
+    event.ts_ms === undefined ? { ...event, ts_ms: submittedAt } : event,
+  );
+  const queue = (deps.eventQueue ??= createDiagnosticQueue());
+  const settled = enqueueDiagnostic(queue, () => appendAttemptEvents(deps.env.DB, stamped, opts));
+  deps.background?.waitUntil(settled);
+}
+
+/**
+ * One cataloged consumer event. `appendAttemptEvents` never throws, so a fault
+ * can never change the delivery; the write is fire-and-forget by design.
+ */
+function emitConsumerEvent(
+  deps: ProcessDeps,
+  event: AttemptEventName,
+  deliveryKey: string,
+  data: Record<string, unknown>,
+  attemptId: string | null = null,
+  outcome: "ok" | "failed" | "unknown" | "skipped" | "refused" | null = null,
+  errorCode: FailureCode | null = null,
+): void {
+  queueAttemptEvents(deps, [
+    {
+      source: "consumer",
+      event,
+      attempt_id: attemptId,
+      delivery_key: deliveryKey,
+      outcome,
+      error_code: errorCode,
+      data,
+    },
+  ]);
+}
+
+/**
+ * A reader's fallback is a durable fact. The reader's `warn` callback is
+ * synchronous, so this write is fire-and-forget: a fault is swallowed by the
+ * store and can never change the read or the delivery.
+ */
+function emitSettingsDegraded(
+  deps: ProcessDeps,
+  payload: ReviewJobPayload,
+  setting: "check_budgets" | "concurrency" | "attempt_cap",
+  fallback: unknown,
+): void {
+  queueAttemptEvents(deps, [
+    {
+      source: "consumer",
+      event: "consumer_settings_degraded",
+      delivery_key: deliveryKeyOf(payload),
+      data: { setting, fallback },
+    },
+  ]);
+}
+
 
 
 const GUARD_RETRY_DELAYS_SECONDS: Record<ReviewLevel, readonly number[]> = {
@@ -270,12 +353,29 @@ async function markQueuedBehindInflightRow(
   const attachedHeadSha = payload.head_sha;
   if (attachedHeadSha === null || attachedHeadSha === undefined || attachedHeadSha === "") return;
   if (heldHeadSha === null || heldHeadSha === undefined || heldHeadSha === "") return;
-  const warn = (detail: string) =>
+  let warned = false;
+  const warn = (detail: string) => {
+    warned = true;
     deps.log.warn({ ...payloadIdentityFields(payload), event: "check_queued_relabel_failed" }, detail);
+    void emitConsumerEvent(
+      deps,
+      "check_update_finished",
+      deliveryKeyOf(payload),
+      { action: "queued_relabel", outcome: "failed", detail },
+      null,
+      "failed",
+    );
+  };
   try {
     const read = await boundedBestEffort(
       readCheckBudgets(deps.env.DB, {
-        warn: (readerFields, msg) => deps.log.warn({ ...payloadIdentityFields(payload), ...readerFields }, msg),
+        warn: (readerFields, msg) => {
+          deps.log.warn({ ...payloadIdentityFields(payload), ...readerFields }, msg);
+          emitSettingsDegraded(deps, payload, "check_budgets", {
+            update_ms: readerFields.update_ms,
+            terminalize_ms: readerFields.terminalize_ms,
+          });
+        },
       }),
       CHECK_UPDATE_DEFAULT,
     );
@@ -310,13 +410,19 @@ async function markQueuedBehindInflightRow(
       warn(
         `held check relabel skipped: the store write or the Check update exceeded ${budgets.updateMs}ms (the delayed retry is unaffected)`,
       );
+    } else if (relabeled.value === true && !warned) {
+      void emitConsumerEvent(
+        deps,
+        "check_update_finished",
+        deliveryKeyOf(payload),
+        { action: "queued_relabel", outcome: "ok" },
+        null,
+        "ok",
+      );
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    deps.log.warn(
-      { ...payloadIdentityFields(payload), event: "check_queued_relabel_failed" },
-      `held check relabel failed (the run stays as it was; the retry is unaffected): ${detail}`,
-    );
+    warn(`held check relabel failed (the run stays as it was; the retry is unaffected): ${detail}`);
   }
 }
 
@@ -329,6 +435,7 @@ async function handleGuardHeld(
   commentClaimConsumed: boolean,
 ): Promise<void> {
   const fields = { ...toBaseFields(message.body), ...admission };
+  const deliveryKey = deliveryKeyOf(message.body);
   const cause = admission.error_cause === undefined ? "" : `; cause ${admission.error_cause}`;
   const heldBecause = `held by ${admission.reason} (system_cap ${admission.system_cap}, workspace_cap ${admission.workspace_cap}${cause})`;
   const what = admission.reason === "pr-held" ? "review already in flight" : "review not admitted";
@@ -359,6 +466,11 @@ async function handleGuardHeld(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `comment claim restore failed: ${detail}`);
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        store: "comment_claim",
+        op: "write",
+        detail,
+      });
       return "failed";
     }
   };
@@ -372,17 +484,35 @@ async function handleGuardHeld(
         fields,
         `${what} — scheduling delayed retry in ${delaySeconds}s (attempt ${message.attempts}; ${heldBecause})`,
       );
+      queueAttemptEvents(deps, [
+        {
+          source: "consumer",
+          event: "consumer_guard_retry",
+          delivery_key: deliveryKey,
+          data: {
+            delay_s: delaySeconds,
+            delivery_attempt: message.attempts,
+            held_head_sha: heldHeadSha,
+            claim_restored: claim === "none" ? null : claim === "restored",
+            reason: "guard_held",
+          },
+        },
+      ]);
       message.retry({ delaySeconds });
       return;
     }
     restoreFailure = "comment claim restore failed";
   }
-  deps.log.warn(
-    fields,
+  const dropDetail =
     restoreFailure !== null
       ? `review dropped: ${restoreFailure} (attempt ${message.attempts}; ${heldBecause}) — acking, no DLQ`
-      : `${what} after ${delays.length} delayed retries (attempt ${message.attempts}; ${heldBecause}) — acking, no DLQ (guard-held is not an error; the next event for the PR re-reviews)`,
-  );
+      : `${what} after ${delays.length} delayed retries (attempt ${message.attempts}; ${heldBecause}) — acking, no DLQ (guard-held is not an error; the next event for the PR re-reviews)`;
+  deps.log.warn(fields, dropDetail);
+  void emitConsumerEvent(deps, "consumer_drop_decided", deliveryKey, {
+    delivery_attempt: message.attempts,
+    cause: restoreFailure !== null ? "claim_restore_failed" : "retries_exhausted",
+    detail: dropDetail,
+  });
   const payloadSha = message.body.head_sha;
   const heldSha = heldHeadSha ?? "";
   if (
@@ -391,12 +521,25 @@ async function handleGuardHeld(
     (payloadSha === null || payloadSha === "" || heldSha === "" || payloadSha === heldSha)
   ) {
     if (commentClaimConsumed) {
-      await clearCommentClaimPayload(deps.env.DB, message.body).catch((err: unknown) => {
+      await clearCommentClaimPayload(deps.env.DB, message.body).catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(fields, `benign duplicate: comment claim payload clear failed: ${detail}`);
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          store: "comment_claim",
+          op: "write",
+          detail,
+        });
       });
     }
     message.ack();
+    queueAttemptEvents(deps, [
+      {
+        source: "consumer",
+        event: "consumer_delivery_dropped",
+        delivery_key: deliveryKey,
+        data: { delivery_attempt: message.attempts, kind: "benign_duplicate", reason: admission.reason },
+      },
+    ]);
     return;
   }
   try {
@@ -408,6 +551,11 @@ async function handleGuardHeld(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `dropped delivery could not be recorded as owed — refusing to ack: ${detail}`);
+    void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+      store: "delivery_refusal",
+      op: "write",
+      detail,
+    });
     throw err;
   }
   if ((await restoreClaimForRetry(Date.now())) === "failed") {
@@ -416,6 +564,14 @@ async function handleGuardHeld(
     );
   }
   message.ack();
+  queueAttemptEvents(deps, [
+    {
+      source: "consumer",
+      event: "consumer_delivery_dropped",
+      delivery_key: deliveryKey,
+      data: { delivery_attempt: message.attempts, kind: "owed", reason: admission.reason },
+    },
+  ]);
   const headSha = payloadSha ?? "";
   if (headSha !== "") {
     const claimKey = kvClaimKey(message.body, headSha);
@@ -424,6 +580,11 @@ async function handleGuardHeld(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `dropped-claim KV update failed (the skip may still treat this commit as queued): ${detail}`);
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        store: "idempotency_kv",
+        op: "write",
+        detail,
+      });
     }
   }
   const identity = `${message.body.owner}/${message.body.repo}#${message.body.pr_number}`;
@@ -448,9 +609,14 @@ async function handleGuardHeld(
         headSha === "" ? "unresolved (comment trigger, no sha in payload)" : headSha
       }${heldNote}`,
     })
-    .catch((err: unknown) => {
+    .catch(async (err: unknown) => {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(fields, `review_failures insert failed (drop trace lost): ${detail}`);
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        store: "review_failures",
+        op: "write",
+        detail,
+      });
     });
 }
 
@@ -703,6 +869,11 @@ async function newerCommitHasJob(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `supersede KV read failed — probing D1 instead: ${detail}`);
+    void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+      store: "idempotency_kv",
+      op: "read",
+      detail,
+    });
   }
   try {
     const reviewed = await deps.env.DB.prepare(
@@ -749,12 +920,22 @@ async function newerCommitHasJob(
           fields,
           `supersede rerun-claim read failed — checking remaining rows: ${detail}`,
         );
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+          store: "idempotency_kv",
+          op: "read",
+          detail,
+        });
       }
     }
     return false;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     deps.log.warn(fields, `supersede D1 probe failed — reviewing normally: ${detail}`);
+    void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+      store: "supersede_probe",
+      op: "read",
+      detail,
+    });
     return false;
   }
 }
@@ -903,6 +1084,7 @@ export function createProcessDeps(
     attemptCapMs: overrides.attemptCapMs,
     log,
     background,
+    eventQueue: createDiagnosticQueue(),
   };
   deps.checks =
     overrides.checks ??
@@ -1092,6 +1274,11 @@ async function settleHaltedDelivery(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       log.warn(fields, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKeyOf(payload), {
+        store: "idempotency_kv",
+        op: "write",
+        detail,
+      });
     }
   }
   const identity = `${payload.owner}/${payload.repo}#${payload.pr_number}`;
@@ -1150,8 +1337,9 @@ export async function settleHaltedBatch(
   state: ReviewHaltState,
   log: ConsumerLog = defaultConsumerLog,
   overrides: ConsumerOverrides = {},
+  background?: CheckBackgroundSink,
 ): Promise<void> {
-  const deps = createProcessDeps(env, log, overrides);
+  const deps = createProcessDeps(env, log, overrides, background);
   const first = batch.messages[0];
   if (first === undefined) return;
   const halt = HALT_SETTLEMENT[state];
@@ -1164,18 +1352,38 @@ export async function settleHaltedBatch(
     },
     halt.line,
   );
+  void emitConsumerEvent(withQueueFloor(deps, queueStampOf(first.timestamp)), "consumer_batch_halted", deliveryKeyOf(first.body), {
+    halt: state,
+    error_code: null,
+    queue: batch.queue,
+    batch_size: batch.messages.length,
+  });
   let next = 0;
   const drain = async (): Promise<void> => {
     while (next < batch.messages.length) {
       const message = batch.messages[next];
       next += 1;
       if (message === undefined) continue;
+      const messageDeps = withQueueFloor(deps, queueStampOf(message.timestamp));
       try {
-        await settleHaltedDelivery(deps, message, halt, log);
+        await settleHaltedDelivery(messageDeps, message, halt, log);
       } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
         log.warn(
           { ...payloadIdentityFields(message.body), event: "review_halt_settle_failed" },
-          `halted-batch settlement failed for this delivery (it stays unacked for redelivery): ${err instanceof Error ? err.message : String(err)}`,
+          `halted-batch settlement failed for this delivery (it stays unacked for redelivery): ${detail}`,
+        );
+        void emitConsumerEvent(
+          messageDeps,
+          "consumer_halt_settle_failed",
+          deliveryKeyOf(message.body),
+          {
+            halt: state,
+            error_code: null,
+            detail,
+          },
+          null,
+          "failed",
         );
         throw err;
       }
@@ -1237,7 +1445,16 @@ export async function deferMaintenanceBatch(
   };
   deps.log.warn(deferral, "delivery deferred — the platform is in its maintenance window");
   for (const message of batch.messages) {
+    const deliveryKey = deliveryKeyOf(message.body);
+    const deliveryDeps = withQueueFloor(deps, queueStampOf(message.timestamp));
     if (typeof message.retry === "function" && message.attempts < QUEUE_MAX_ATTEMPTS) {
+      void emitConsumerEvent(deliveryDeps, "consumer_guard_retry", deliveryKey, {
+        delay_s: 300,
+        delivery_attempt: message.attempts,
+        held_head_sha: null,
+        claim_restored: null,
+        reason: "maintenance",
+      });
       message.retry({ delaySeconds: 300 });
       continue;
     }
@@ -1246,7 +1463,7 @@ export async function deferMaintenanceBatch(
     const identity = `${body.owner}/${body.repo}#${body.pr_number}`;
     const headSha = body.head_sha ?? "";
     const rowId = settled === null ? undefined : `${settled.cause}:${haltRowIdentity(body)}`;
-    await deps.failureStore
+    await deliveryDeps.failureStore
       .record({
         ...(rowId === undefined ? {} : { id: rowId }),
         target_id: body.targetId,
@@ -1266,38 +1483,74 @@ export async function deferMaintenanceBatch(
                 body.head_sha === null ? "unresolved (comment trigger, no sha in payload)" : body.head_sha
               }; the maintenance window's deferral spent its last redelivery (attempt ${message.attempts} of ${QUEUE_MAX_ATTEMPTS})`,
       })
-      .catch((err: unknown) => {
+      .catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(deferral, `review_failures insert failed (leaving deferred delivery unacked): ${detail}`);
+        deliveryDeps.log.warn(deferral, `review_failures insert failed (leaving deferred delivery unacked): ${detail}`);
+        void emitConsumerEvent(deliveryDeps, "side_store_fault", deliveryKey, {
+          store: "review_failures",
+          op: "write",
+          detail,
+        });
+        void emitConsumerEvent(
+          deliveryDeps,
+          "consumer_delivery_thrown",
+          deliveryKey,
+          { handler: "maintenance", error_code: null, detail },
+          null,
+          "failed",
+        );
         throw err;
       });
     if (settled !== null) {
-      if (body.head_sha) {
-        try {
-          await putAbandonClaim(
-            deps.env.IDEMPOTENCY_KV,
-            idemKey({
-              installation_id: body.installation_id,
-              owner: body.owner,
-              repo: body.repo,
-              pr_number: body.pr_number,
-              head_sha: body.head_sha,
-            }),
-            IDEM_PAUSED,
-            IDEMPOTENCY_SECONDS,
-          );
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          deps.log.warn(deferral, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+      try {
+        if (body.head_sha) {
+          try {
+            await putAbandonClaim(
+              deliveryDeps.env.IDEMPOTENCY_KV,
+              idemKey({
+                installation_id: body.installation_id,
+                owner: body.owner,
+                repo: body.repo,
+                pr_number: body.pr_number,
+                head_sha: body.head_sha,
+              }),
+              IDEM_PAUSED,
+              IDEMPOTENCY_SECONDS,
+            );
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            deliveryDeps.log.warn(deferral, `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`);
+            void emitConsumerEvent(deliveryDeps, "side_store_fault", deliveryKey, {
+              store: "idempotency_kv",
+              op: "write",
+              detail,
+            });
+          }
         }
+        await deliveryDeps.env.DB.prepare("UPDATE review_failures SET maintenance_replay_requested_at = ? WHERE id = ?")
+          .bind(new Date().toISOString(), rowId)
+          .run();
+        await settleSkippedRow(deliveryDeps, body, body.head_sha, settled.checkReason, { paused: true });
+        await closeCommentClaim(deliveryDeps.env.DB, body);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        void emitConsumerEvent(
+          deliveryDeps,
+          "consumer_delivery_thrown",
+          deliveryKey,
+          { handler: "maintenance", error_code: null, detail },
+          null,
+          "failed",
+        );
+        throw err;
       }
-      await deps.env.DB.prepare("UPDATE review_failures SET maintenance_replay_requested_at = ? WHERE id = ?")
-        .bind(new Date().toISOString(), rowId)
-        .run();
-      await settleSkippedRow(deps, body, body.head_sha, settled.checkReason, { paused: true });
-      await closeCommentClaim(deps.env.DB, body);
     }
     message.ack();
+    void emitConsumerEvent(deliveryDeps, "consumer_maintenance_settled", deliveryKey, {
+      failure_id: rowId ?? null,
+      attempts: message.attempts,
+      detail: settled === null ? "review.delivery.deferred" : settled.cause,
+    });
   }
 }
 
@@ -1341,11 +1594,12 @@ export function createReviewConsumer(
       // platform and may be absent in a hand-built test batch; normalization
       // keeps an absent stamp absent.
       const sentAtMs = queueStampOf(message.timestamp);
-      const outcome = await processMessage(message.body, deps, message.attempts, starter, sentAtMs);
+      const deliveryDeps = withQueueFloor(deps, sentAtMs);
+      const outcome = await processMessage(message.body, deliveryDeps, message.attempts, starter, sentAtMs);
       if (outcome.kind === "guard-held") {
         await handleGuardHeld(
           message,
-          deps,
+          deliveryDeps,
           outcome.admission,
           outcome.heldHeadSha,
           outcome.level,
@@ -1445,8 +1699,27 @@ async function processMessage(
   let checkClaimSha: string | null = null;
   let handedOff = false;
   let handoffRecorded = false;
+  // A thrown event names an attempt only once a handoff established the owner;
+  // before that the delivery key is the only correlation.
+  let attemptOwnerEstablished = false;
   let guardHeldOutcome = false;
   let checkBudgets: CheckBudgets | null = null;
+  // One final-outcome fact per return site, with that site's own reason. A
+  // throw leaves the delivery unsettled and writes no finished event.
+  const finish = (
+    outcome: ProcessOutcome,
+    reason: string,
+    eventAttemptId: string | null = null,
+  ): ProcessOutcome => {
+    void emitConsumerEvent(
+      deps,
+      "consumer_delivery_finished",
+      deliveryKey,
+      { kind: outcome.kind, reason },
+      eventAttemptId,
+    );
+    return outcome;
+  };
   try {
     baseFields = toBaseFields(payload);
     deliveryKey = deliveryKeyOf(payload);
@@ -1456,18 +1729,27 @@ async function processMessage(
         { ...payloadIdentityFields(payload), attempt_id: previousHandoff.attemptId },
         "review attempt already handed off to its Workflow instance — ack without a second instance",
       );
-      return { kind: "routed" };
+      return finish({ kind: "routed" }, "handoff_created", previousHandoff.attemptId);
     }
     if (previousHandoff !== null) {
       attemptId = previousHandoff.attemptId;
       sandboxId = attemptSandboxId(attemptId);
+      attemptOwnerEstablished = true;
     }
     if (payload.comment_id !== undefined) {
       if (payload.successor_of !== undefined || previousHandoff !== null) {
+        const detail =
+          "replay of a recorded attempt — the comment claim was consumed before the handoff row; the handoff is its at-most-once";
         deps.log.info(
           { ...payloadIdentityFields(payload), attempt_id: attemptId },
-          "replay of a recorded attempt — the comment claim was consumed before the handoff row; the handoff is its at-most-once",
+          detail,
         );
+        void emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
+          probe: "comment_claim_replay",
+          keyed_head_sha: null,
+          live_head_sha: null,
+          detail,
+        });
       } else {
         const claimed = await deps.env.DB.prepare(
           `UPDATE comment_trigger_claims SET state = 'consumed', consumed_ms = ?
@@ -1485,7 +1767,7 @@ async function processMessage(
           .run();
         if (claimed.meta.changes === 0) {
           deps.log.info(baseFields, "comment trigger already claimed — ack without running");
-          return { kind: "ok" };
+          return finish({ kind: "ok" }, "comment_claim_taken");
         }
         commentClaimConsumed = true;
       }
@@ -1510,10 +1792,15 @@ async function processMessage(
             { ...baseFields, event: "review_paused" },
             `paused-claim KV write failed (the skip may still treat this commit as queued): ${detail}`,
           );
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            store: "idempotency_kv",
+            op: "write",
+            detail,
+          });
         }
       }
       await settleSkippedRow(deps, payload, payload.head_sha, "review paused", { paused: true });
-      return { kind: "paused" };
+      return finish({ kind: "paused" }, "paused");
     }
     const { githubAppId, workspaceId, usageWorkspaceId } = resolution;
     let watermark: PrHeadAnswer | null | undefined;
@@ -1533,6 +1820,11 @@ async function processMessage(
         { ...payloadIdentityFields(payload), app_id: payload.botRef.appId },
         `PR head watermark read failed (${fallback}): ${detail}`,
       );
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        store: "pr_head_watermark",
+        op: "read",
+        detail,
+      });
     };
     const readWatermark = async (fallback: string): Promise<PrHeadAnswer | null> => {
       if (watermark === undefined) {
@@ -1572,9 +1864,14 @@ async function processMessage(
             { ...baseFields, event: "review_superseded" },
             `superseded-claim KV write failed (a redelivery may review this obsolete commit): ${detail}`,
           );
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            store: "idempotency_kv",
+            op: "write",
+            detail,
+          });
         }
         await settleSkippedRow(deps, payload, payloadHeadSha, "superseded by a newer commit");
-        return { kind: "superseded" };
+        return finish({ kind: "superseded" }, "superseded");
       }
     }
     const appLevel = resolution.reviewLevel;
@@ -1588,6 +1885,14 @@ async function processMessage(
           { ...baseFields, event: "review_level_degraded", level: fallback.value },
           "operator default review level read degraded — using the documented default",
         );
+        queueAttemptEvents(deps, [
+          {
+            source: "consumer",
+            event: "consumer_settings_degraded",
+            delivery_key: deliveryKey,
+            data: { setting: "default_review_level", fallback: fallback.value },
+          },
+        ]);
       }
     }
     const appCfg = await resolveAppConfig(payload, deps);
@@ -1597,7 +1902,10 @@ async function processMessage(
     assertAppConfigComplete(appCfg, customProviders, modelOverrides, payload.botRef.appId);
     const admissionFields = baseFields;
     const concurrency = await readReviewConcurrency(deps.env.DB, workspaceId, {
-      warn: (readerFields, msg) => deps.log.warn({ ...admissionFields, ...readerFields }, msg),
+      warn: (readerFields, msg) => {
+        deps.log.warn({ ...admissionFields, ...readerFields }, msg);
+        emitSettingsDegraded(deps, payload, "concurrency", readerFields.effective);
+      },
     });
     const lifecycleScope: Scope = {
       appId: payload.botRef.appId,
@@ -1622,8 +1930,10 @@ async function processMessage(
       const capMs =
         deps.attemptCapMs ??
         (await readReviewAttemptCapMs(deps.env.DB, {
-          warn: (readerFields, msg) =>
-            deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg),
+          warn: (readerFields, msg) => {
+            deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg);
+            emitSettingsDegraded(deps, payload, "attempt_cap", null);
+          },
         }));
       deadlineMs = (previousHandoff?.createdMs ?? roundStartedAt) + capMs;
     }
@@ -1648,12 +1958,21 @@ async function processMessage(
       (await priorAttemptProbeDue(deps.env.DB, admission, probeNowMs))
     ) {
       const priorAttemptId = admission.heldAttemptId;
+      const probeDue = admission.heldExpired ? "guard_expired" : "hard_stop";
       const evidence = await priorAttemptStopEvidence(
         deps.env.DB,
         deps.getSandbox,
         deps.env.SANDBOX,
         priorAttemptId,
       );
+      queueAttemptEvents(deps, [
+        {
+          source: "consumer",
+          event: "consumer_succession_probed",
+          delivery_key: deliveryKey,
+          data: { prior_attempt_id: priorAttemptId, evidence, probe_due: probeDue },
+        },
+      ]);
       if (evidence === "no-container" || evidence === "revoked") {
         admission = await acquireInflight(deps.env.DB, inflightKey, {
           ...admissionOpts,
@@ -1669,6 +1988,21 @@ async function processMessage(
         );
       }
     }
+    const heldRefusal = !admission.ok && admission.reason === "pr-held" ? admission : null;
+    queueAttemptEvents(deps, [
+      {
+        source: "consumer",
+        event: "consumer_admission_decided",
+        delivery_key: deliveryKey,
+        data: {
+          reason: admission.ok ? "ok" : admission.reason,
+          held_attempt_id: heldRefusal?.heldAttemptId ?? null,
+          held_expired: heldRefusal?.heldExpired ?? null,
+          guard_ttl_s: ttlSeconds,
+          deadline_ms: deadlineMs,
+        },
+      },
+    ]);
     if (!admission.ok) {
       const errorCause = admission.reason === "error" ? describeInflightError(admission.cause) : undefined;
       const refusal: AdmissionRefusalFields = {
@@ -1684,19 +2018,27 @@ async function processMessage(
         );
       }
       guardHeldOutcome = true;
-      return {
-        kind: "guard-held",
-        commentClaimConsumed,
-        admission: refusal,
-        heldHeadSha: admission.reason === "pr-held" ? admission.heldHeadSha : null,
-        level,
-      };
+      return finish(
+        {
+          kind: "guard-held",
+          commentClaimConsumed,
+          admission: refusal,
+          heldHeadSha: admission.reason === "pr-held" ? admission.heldHeadSha : null,
+          level,
+        },
+        admission.reason,
+      );
     }
     inflight = { key: inflightKey, attemptId, ttlSeconds };
     if (deps.checks !== undefined) {
       checkBudgets = await readCheckBudgets(deps.env.DB, {
-        warn: (readerFields, msg) =>
-          deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg),
+        warn: (readerFields, msg) => {
+          deps.log.warn({ ...(baseFields ?? payloadIdentityFields(payload)), ...readerFields }, msg);
+          emitSettingsDegraded(deps, payload, "check_budgets", {
+            update_ms: readerFields.update_ms,
+            terminalize_ms: readerFields.terminalize_ms,
+          });
+        },
       });
       const earlyHeadSha = payload.head_sha || (await readWatermark("fail-open: reviewing normally"))?.headSha || null;
       if (earlyHeadSha !== null) {
@@ -1725,10 +2067,14 @@ async function processMessage(
             }
             liveHeadSha = read?.headSha ?? null;
             if (!faulted && liveHeadSha === null) {
-              deps.log.warn(
-                earlyFields,
-                "PR head watermark unreadable — ack the keyed head now, do not re-review",
-              );
+              const detail = "PR head watermark unreadable — ack the keyed head now, do not re-review";
+              deps.log.warn(earlyFields, detail);
+              void emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
+                probe: "live_head_unreadable",
+                keyed_head_sha: earlyHeadSha,
+                live_head_sha: null,
+                detail,
+              });
             }
           }
           return liveHeadSha;
@@ -1739,10 +2085,16 @@ async function processMessage(
           try {
             earlyReviewed = (await deps.store.findByIdempotencyKey(earlyKey)) !== null;
           } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
             deps.log.warn(
               earlyFields,
-              `early idempotency read failed — continuing to the checkout-keyed path: ${err instanceof Error ? err.message : String(err)}`,
+              `early idempotency read failed — continuing to the checkout-keyed path: ${detail}`,
             );
+            void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+              store: "reviews",
+              op: "read",
+              detail,
+            });
           }
         }
         let movedHeadSha: string | null = null;
@@ -1751,7 +2103,7 @@ async function processMessage(
           if (live === null || live === earlyHeadSha) {
             deps.log.info(earlyFields, earlyDone ? "KV idempotency hit — ack" : "idempotency hit — ack");
             await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head");
-            return { kind: "ok" };
+            return finish({ kind: "ok" }, "already_reviewed");
           }
           movedHeadSha = live;
         }
@@ -1759,10 +2111,16 @@ async function processMessage(
         try {
           earlyJournal = await journalHandoffRow(deps.env.DB, lifecycleScope, earlyHeadSha);
         } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
           deps.log.warn(
             earlyFields,
-            `early publication journal read failed — continuing to the checkout-keyed path: ${err instanceof Error ? err.message : String(err)}`,
+            `early publication journal read failed — continuing to the checkout-keyed path: ${detail}`,
           );
+          void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+            store: "publication_journal",
+            op: "read",
+            detail,
+          });
         }
         if (earlyJournal !== null) {
           const live = await liveHead();
@@ -1772,15 +2130,22 @@ async function processMessage(
               `publication journal hit (phase ${earlyJournal.phase}, id ${earlyJournal.id}) — handing off to recovery, ack without a second paid review`,
             );
             await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists");
-            return { kind: "ok" };
+            return finish({ kind: "ok" }, "publication_exists");
           }
           movedHeadSha = live;
         }
         if (movedHeadSha !== null) {
+          const detail = `delivery keyed on ${earlyHeadSha.slice(0, 7)} but the PR head is ${movedHeadSha.slice(0, 7)} — reviewing the live head`;
           deps.log.info(
             earlyFields,
-            `delivery keyed on ${earlyHeadSha.slice(0, 7)} but the PR head is ${movedHeadSha.slice(0, 7)} — reviewing the live head`,
+            detail,
           );
+          void emitConsumerEvent(deps, "consumer_delivery_probe", deliveryKey, {
+            probe: "live_head_chosen",
+            keyed_head_sha: earlyHeadSha,
+            live_head_sha: movedHeadSha,
+            detail,
+          });
           await settleSkippedRow(deps, payload, earlyHeadSha, "superseded by a newer commit", { announceNoOp: true });
         }
         checkClaimSha = movedHeadSha ?? earlyHeadSha;
@@ -1815,18 +2180,44 @@ async function processMessage(
         },
         `another delivery owns this handoff (attempt ${handoff.attemptId}) — ack without a second instance`,
       );
-      return { kind: "routed" };
+      return finish({ kind: "routed" }, "handoff_owned_elsewhere", handoff.attemptId);
     }
+    // The one write that binds this delivery's pre-admission rows to the
+    // attempt (spec § Correlation): without the option they never join the
+    // attempt's budget or read.
+    queueAttemptEvents(
+      deps,
+      [
+        {
+          source: "consumer",
+          event: "consumer_handoff_created",
+          attempt_id: attemptId,
+          delivery_key: deliveryKey,
+          data: {
+            deadline_ms: handoff.deadlineMs ?? deadlineMs,
+            created_ms: handoff.createdMs,
+            enqueued_ms: handoff.enqueuedMs,
+          },
+        },
+      ],
+      { backfillDeliveryKey: true },
+    );
     if (commentClaimConsumed) {
-      await clearCommentClaimPayload(deps.env.DB, payload).catch((err: unknown) => {
+      await clearCommentClaimPayload(deps.env.DB, payload).catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(
           { ...(baseFields ?? payloadIdentityFields(payload)), attempt_id: attemptId },
           `comment claim payload clear failed — the row stays recoverable: ${detail}`,
         );
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          store: "comment_claim",
+          op: "write",
+          detail,
+        });
       });
     }
     handoffRecorded = true;
+    attemptOwnerEstablished = true;
     if (handoff.deadlineMs !== null && handoff.deadlineMs !== deadlineMs) {
       await extendInflightTtl(
         deps.env.DB,
@@ -1854,6 +2245,16 @@ async function processMessage(
     };
     try {
       const verdict = await startAttempt(deps, attemptRef);
+      queueAttemptEvents(deps, [
+        {
+          source: "consumer",
+          event: "consumer_workflow_create",
+          attempt_id: attemptId,
+          delivery_key: deliveryKey,
+          workflow_instance: attemptId,
+          data: { outcome: "created" },
+        },
+      ]);
       await markAttemptHandoff(deps.env.DB, deliveryKey, "created", Date.now());
       if (verdict !== "exists") {
         inflight = null;
@@ -1873,19 +2274,51 @@ async function processMessage(
           },
           `workflow instance creation was not confirmed — acked without a retry, the handoff stays for recovery (${err.message})`,
         );
-        return { kind: "routed" };
+        queueAttemptEvents(deps, [
+          {
+            source: "consumer",
+            event: "consumer_workflow_create",
+            attempt_id: attemptId,
+            delivery_key: deliveryKey,
+            data: { outcome: "ambiguous" },
+          },
+        ]);
+        return finish({ kind: "routed" }, "workflow_create_ambiguous", attemptId);
       }
       if (err instanceof WorkflowCreateFailedError) {
         await markAttemptHandoff(deps.env.DB, deliveryKey, "failed", Date.now());
+        queueAttemptEvents(deps, [
+          {
+            source: "consumer",
+            event: "consumer_workflow_create",
+            attempt_id: attemptId,
+            delivery_key: deliveryKey,
+            data: { outcome: "failed" },
+          },
+        ]);
         throw err;
       }
       inflight = null;
       handedOff = true;
       throw err;
     }
-    return { kind: "routed" };
+    return finish({ kind: "routed" }, "workflow_created", attemptId);
   } catch (err) {
-    if (handedOff) throw err;
+    if (handedOff) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const errorCode: FailureCode =
+        classifyGithubRateLimit(err) === null ? "review.internal.unclassified" : "review.github.rate_limited";
+      void emitConsumerEvent(
+        deps,
+        "consumer_delivery_thrown",
+        deliveryKey,
+        { handler: "process_message", error_code: errorCode, detail },
+        attemptOwnerEstablished ? attemptId : null,
+        "failed",
+        errorCode,
+      );
+      throw err;
+    }
     const detail = err instanceof Error ? err.message : String(err);
     const code: FailureCode =
       classifyGithubRateLimit(err) === null ? "review.internal.unclassified" : "review.github.rate_limited";
@@ -1927,6 +2360,11 @@ async function processMessage(
         { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
         `review_failures insert failed: ${recordDetail}`,
       );
+      void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+        store: "review_failures",
+        op: "write",
+        detail: recordDetail,
+      });
     }
     if (attempts >= QUEUE_MAX_ATTEMPTS && payload.head_sha) {
       try {
@@ -1942,17 +2380,36 @@ async function processMessage(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
           `failed-claim KV write failed (the skip may still treat this commit as queued): ${kvDetail}`,
         );
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          store: "idempotency_kv",
+          op: "write",
+          detail: kvDetail,
+        });
       }
     }
+    void emitConsumerEvent(
+      deps,
+      "consumer_delivery_thrown",
+      deliveryKey,
+      { handler: "process_message", error_code: code, detail },
+      attemptOwnerEstablished ? attemptId : null,
+      "failed",
+      code,
+    );
     throw err;
   } finally {
     if (commentClaimConsumed && !handoffRecorded && !guardHeldOutcome) {
-      await clearCommentClaimPayload(deps.env.DB, payload).catch((err: unknown) => {
+      await clearCommentClaimPayload(deps.env.DB, payload).catch(async (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
           `comment claim payload clear failed — the recovery pass may replay this delivery: ${detail}`,
         );
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          store: "comment_claim",
+          op: "write",
+          detail,
+        });
       });
     }
     if (inflight !== null) {
@@ -1964,6 +2421,11 @@ async function processMessage(
           { ...(baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
           `review admission release failed — the row expires by TTL (${inflight.ttlSeconds}s): ${detail}`,
         );
+        void emitConsumerEvent(deps, "side_store_fault", deliveryKey, {
+          store: "inflight",
+          op: "write",
+          detail,
+        });
       }
     }
   }

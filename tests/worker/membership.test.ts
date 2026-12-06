@@ -1012,7 +1012,7 @@ describe("workspace summary in the member payload", () => {
 });
 
 describe("the switcher resolves each plan once", () => {
-  const SUBSCRIPTION_READ = /FROM workspace_subscriptions/;
+  const SUBSCRIPTION_READ = /\bworkspace_subscriptions\b/;
   const FREE_PLAN_READ = /FROM plans WHERE id = \?/;
 
   function recording(db: TestD1): { observed: TestD1; statements: string[] } {

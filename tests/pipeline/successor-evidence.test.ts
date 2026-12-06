@@ -11,7 +11,10 @@ import { CHECK_NAME, attachCheckRunId, setCheckCreateState, setCheckDesired } fr
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withFrozenClock } from "../helpers/clock";
-import { VALID_OUTPUT, createSeededTestD1 } from "../helpers/consumer-fixtures";
+import { VALID_OUTPUT, createSeededTestD1, TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_REPO, TEST_PR_NUMBER } from "../helpers/consumer-fixtures";
+import { idemKey } from "../../src/contracts/idem";
+import { handleReviewJob } from "../../src/worker/handlers";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { createConsumerHarness, makePayload, type ConsumerHarness } from "../helpers/consumer-harness";
 import {
   CLAIM_AT,
@@ -27,8 +30,15 @@ import {
   type AdapterScript,
 } from "../worker/helpers/check-reconcile";
 import { readAttemptCheckProof } from "../../src/store/review-route-store";
+import { readAttemptEvents } from "../../src/store/attempt-log-store";
+import { deliveryKeyOf } from "../../src/store/review-route-store";
+import { REVIEW_LEVEL_KEY } from "../../src/dashboard/runtime-config-store";
 
-const { createReviewConsumer, priorAttemptStopEvidence } = await import("../../src/pipeline/consumer");
+const flushLog = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+const { createReviewConsumer, priorAttemptStopEvidence, WorkflowCreateAmbiguousError } = await import(
+  "../../src/pipeline/consumer",
+);
 const { attemptSandboxId, markAttemptRevoked, readAttemptActivation, reviewAttemptSandbox } = await import(
   "../../src/pipeline/review-attempt",
 );
@@ -638,6 +648,17 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
     const refusal = h.logLines.find((line) => line.fields.event === "review_succession_refused");
     expect(refusal?.fields.prior_attempt_id).toBe(prior.attemptId);
     expect(refusal?.fields.succession).toBe("running");
+    await flushLog();
+    const probe = db.raw
+      .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = 'consumer_succession_probed'")
+      .get() as { attempt_id: string | null; delivery_key: string; data_json: string };
+    expect(probe.attempt_id).toBeNull();
+    expect(probe.delivery_key).toBe(deliveryKeyOf(makePayload()));
+    expect(JSON.parse(probe.data_json)).toEqual({
+      prior_attempt_id: prior.attemptId,
+      evidence: "running",
+      probe_due: "hard_stop",
+    });
   });
 
   test("a thrown revoke keeps the PR and its row", async () => {
@@ -758,5 +779,595 @@ describe("§7.9 a paid unknown attempt is probed after its frozen deadline", () 
       expect(revokedAtOf(db, prior.attemptId)).not.toBeNull();
       expect(h.messageRetryCalls).toHaveLength(0);
     });
+  });
+});
+
+describe("attempt-correlated delivery events", () => {
+  test("a handoff binds the delivery's earlier events to the attempt and its final outcome follows it", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(payload)));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    const handoff = db.raw
+      .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+      .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+    expect(handoff).toBeDefined();
+    await flushLog();
+    const events = await readAttemptEvents(db, handoff!.attempt_id);
+    const eventsOf = (name: string) => events.filter((event) => event.event === name);
+
+    expect(eventsOf("consumer_handoff_created")).toHaveLength(1);
+    expect(eventsOf("consumer_handoff_created")[0]!.attempt_id).toBe(handoff!.attempt_id);
+    // Written before the handoff, bound to the attempt by its backfill.
+    expect(eventsOf("consumer_admission_decided")).toHaveLength(1);
+    expect(eventsOf("consumer_admission_decided")[0]!.attempt_id).toBe(handoff!.attempt_id);
+    expect(eventsOf("consumer_workflow_create")[0]!.data.outcome).toBe("created");
+    const finished = eventsOf("consumer_delivery_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]!.data.kind).toBe("routed");
+    expect(finished[0]!.data.reason).toBe("workflow_created");
+    expect(finished[0]!.attempt_id).toBe(handoff!.attempt_id);
+    expect(finished[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+  });
+
+  test("a degraded operator default stores one consumer_settings_degraded", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, ?, datetime('now'), 'tester')",
+      )
+      .run(REVIEW_LEVEL_KEY, "sideways");
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    await flushLog();
+    const rows = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_settings_degraded'")
+      .all() as Array<{ data_json: string }>;
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!.data_json)).toEqual({
+      setting: "default_review_level",
+      fallback: "default",
+    });
+  });
+});
+
+describe("consumer delivery outcomes and probes", () => {
+  type EventRow = { attempt_id: string | null; delivery_key: string | null; data_json: string };
+
+  async function eventRows(db: TestD1, event: string): Promise<EventRow[]> {
+    await flushLog();
+    return db.raw
+      .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+      .all(event) as EventRow[];
+  }
+
+  async function finishedOf(db: TestD1): Promise<Array<Record<string, unknown>>> {
+    return (await eventRows(db, "consumer_delivery_finished")).map(
+      (row) => JSON.parse(row.data_json) as Record<string, unknown>,
+    );
+  }
+
+  async function run(
+    h: ConsumerHarness,
+    db: TestD1 | D1Like,
+    payload: ReturnType<typeof makePayload>,
+    overrides: Record<string, unknown> = {},
+  ): Promise<void> {
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      { ...h.overrides, startAttempt: async () => {}, ...overrides } as never,
+    );
+    await withFrozenClock(() => consumer(h.makeBatch(payload)));
+  }
+
+  function rejectingHandle(db: TestD1, fragment: RegExp, message: string): D1Like {
+    return {
+      prepare(query: string) {
+        if (fragment.test(query)) throw new Error(message);
+        return db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+  }
+
+  test("an already-reviewed delivery ends with its own reason", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    h.kvState.getValue = "done";
+
+    await run(h, db, makePayload());
+
+    expect(await finishedOf(db)).toEqual([{ kind: "ok", reason: "already_reviewed" }]);
+  });
+
+  test("a paused delivery ends with its own reason", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    db.raw.prepare("UPDATE github_apps SET review_enabled = 0 WHERE id = ?").run(TEST_APP_ID);
+
+    await run(h, db, makePayload());
+
+    expect(await finishedOf(db)).toEqual([{ kind: "paused", reason: "paused" }]);
+  });
+
+  test("a second delivery of an already-created handoff ends with its own reason", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+
+    await run(h, db, payload);
+    await run(h, db, payload);
+
+    const finished = await eventRows(db, "consumer_delivery_finished");
+    expect(finished).toHaveLength(2);
+    expect(JSON.parse(finished[0]!.data_json)).toEqual({ kind: "routed", reason: "workflow_created" });
+    expect(JSON.parse(finished[1]!.data_json)).toEqual({ kind: "routed", reason: "handoff_created" });
+    expect(finished[1]!.attempt_id).toBe(finished[0]!.attempt_id);
+  });
+
+  test("a mention whose claim was already taken ends with its own reason", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload({
+      head_sha: null,
+      action: "created",
+      triggered_by: "issue_comment",
+      comment_id: 9411,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms, consumed_ms)
+         VALUES (?, ?, ?, ?, ?, 'consumed', ?, 0, 1, 1, 2)`,
+      )
+      .run(payload.installation_id, payload.owner, payload.repo, payload.pr_number, 9411, JSON.stringify(payload));
+
+    await run(h, db, payload);
+
+    expect(await finishedOf(db)).toEqual([{ kind: "ok", reason: "comment_claim_taken" }]);
+  });
+
+  test("an existing publication journal ends with its own reason", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms, recovery_state)
+         VALUES ('pub-handoff', ?, ?, ?, ?, ?, ?, 'review', 'prepared', '{}', 1000, 1000, 'pending')`,
+      )
+      .run(TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_REPO, TEST_PR_NUMBER, SHA);
+
+    await run(h, db, makePayload());
+
+    expect(await finishedOf(db)).toEqual([{ kind: "ok", reason: "publication_exists" }]);
+  });
+
+  test("a delivery overtaken by a reviewed head ends superseded", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const payload = makePayload({ head_at: "2026-01-01T00:00:00.000Z" });
+    h.kvState.entries.set(
+      idemKey({
+        installation_id: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        pr_number: payload.pr_number,
+        head_sha: newer,
+      }),
+      "1",
+    );
+
+    await run(h, db, payload, {
+      selectPrHead: async () => ({ headSha: newer, headAt: "2027-01-01T00:00:00.000Z" }),
+    });
+
+    expect(await finishedOf(db)).toEqual([{ kind: "superseded", reason: "superseded" }]);
+  });
+
+  test("an unconfirmed Workflow create ends ambiguous with its own reason", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async (_deps, ref) => {
+        throw new WorkflowCreateAmbiguousError(ref.attemptId, new Error("create reply lost"));
+      },
+    });
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    expect(await finishedOf(db)).toEqual([{ kind: "routed", reason: "workflow_create_ambiguous" }]);
+    const creates = (await eventRows(db, "consumer_workflow_create")).map(
+      (row) => JSON.parse(row.data_json) as Record<string, unknown>,
+    );
+    expect(creates).toEqual([{ outcome: "ambiguous" }]);
+  });
+
+  test("a delivery another attempt already owns ends without a second instance", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, deadline_ms, created_ms, updated_ms)
+         VALUES (?, 'owner-attempt', '{}', 'owed', ?, 1, 1)`,
+      )
+      .run(deliveryKeyOf(payload), Date.now() + 60_000);
+    let hidden = false;
+    const nullStatement = {
+      bind: () => nullStatement,
+      first: async () => null,
+      all: async () => ({ results: [] }),
+      run: async () => ({ results: [], meta: { changes: 0, last_row_id: 0 } }),
+    };
+    const handle = {
+      prepare(query: string) {
+        if (!hidden && /FROM review_attempt_handoffs/.test(query)) {
+          hidden = true;
+          return nullStatement as never;
+        }
+        return db.prepare(query);
+      },
+      batch: (statements: Parameters<typeof db.batch>[0]) => db.batch(statements),
+    };
+
+    await run(h, handle, payload, {});
+
+    const finished = await eventRows(db, "consumer_delivery_finished");
+    expect(JSON.parse(finished[0]!.data_json)).toEqual({ kind: "routed", reason: "handoff_owned_elsewhere" });
+    expect(finished[0]!.attempt_id).toBe("owner-attempt");
+  });
+
+  test("a throwing start stores consumer_delivery_thrown and no finished event", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {
+        throw new Error("workflow down");
+      },
+    });
+
+    await expect(withFrozenClock(() => consumer(h.makeBatch(makePayload())))).rejects.toThrow("workflow down");
+
+    expect(await eventRows(db, "consumer_delivery_finished")).toHaveLength(0);
+    const [thrown] = await eventRows(db, "consumer_delivery_thrown");
+    expect(JSON.parse(thrown!.data_json)).toMatchObject({
+      handler: "process_message",
+      error_code: "review.internal.unclassified",
+      detail: "workflow down",
+    });
+    expect(thrown!.attempt_id).not.toBeNull();
+  });
+
+  test("a comment replay stores its probe", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload({
+      head_sha: null,
+      action: "created",
+      triggered_by: "issue_comment",
+      comment_id: 9412,
+      successor_of: "attempt-successor",
+    });
+
+    await run(h, db, payload);
+
+    const [probe] = await eventRows(db, "consumer_delivery_probe");
+    expect(JSON.parse(probe!.data_json)).toMatchObject({ probe: "comment_claim_replay" });
+  });
+
+  test("an unreadable live head stores its probe", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    h.kvState.getValue = "done";
+
+    await run(h, db, makePayload());
+
+    const probe = (await eventRows(db, "consumer_delivery_probe")).map(
+      (row) => JSON.parse(row.data_json) as Record<string, unknown>,
+    );
+    expect(probe).toEqual([
+      {
+        probe: "live_head_unreadable",
+        keyed_head_sha: SHA,
+        live_head_sha: null,
+        detail: "PR head watermark unreadable — ack the keyed head now, do not re-review",
+      },
+    ]);
+  });
+
+  test("a moved live head stores its probe with both shas", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const moved = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    h.kvState.getValue = "done";
+
+    await run(h, db, makePayload(), {
+      selectPrHead: async () => ({ headSha: moved, headAt: "2027-01-01T00:00:00.000Z" }),
+    });
+
+    const [probe] = await eventRows(db, "consumer_delivery_probe");
+    expect(JSON.parse(probe!.data_json)).toMatchObject({
+      probe: "live_head_chosen",
+      keyed_head_sha: SHA,
+      live_head_sha: moved,
+    });
+  });
+
+  test("a PR head read fault stores side_store_fault pr_head_watermark", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+
+    await run(h, db, makePayload({ head_sha: null }), {
+      selectPrHead: async () => {
+        throw new Error("head store down");
+      },
+    });
+
+    const [fault] = await eventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "pr_head_watermark",
+      op: "read",
+      detail: "head store down",
+    });
+  });
+
+  test("a reviews read fault stores side_store_fault reviews", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+
+    await run(h, db, makePayload(), {
+      store: {
+        findByIdempotencyKey: async () => {
+          throw new Error("reviews down");
+        },
+      },
+    });
+
+    const [fault] = await eventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "reviews",
+      op: "read",
+      detail: "reviews down",
+    });
+  });
+
+  test("a publication journal read fault stores side_store_fault publication_journal", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+
+    await run(h, rejectingHandle(db, /FROM review_publications/, "journal down"), makePayload());
+
+    const [fault] = await eventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "publication_journal",
+      op: "read",
+      detail: "journal down",
+    });
+  });
+
+  test("a post-handoff claim clear fault stores side_store_fault comment_claim", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload({
+      head_sha: null,
+      action: "created",
+      triggered_by: "issue_comment",
+      comment_id: 9413,
+    });
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, 1, 1)`,
+      )
+      .run(payload.installation_id, payload.owner, payload.repo, payload.pr_number, 9413, JSON.stringify(payload));
+
+    await run(h, rejectingHandle(db, /SET payload_json = NULL/, "claim clear down"), payload);
+
+    const [fault] = await eventRows(db, "side_store_fault");
+    expect(JSON.parse(fault!.data_json)).toEqual({
+      store: "comment_claim",
+      op: "write",
+      detail: "claim clear down",
+    });
+    expect(await finishedOf(db)).toEqual([{ kind: "routed", reason: "workflow_created" }]);
+  });
+});
+
+describe("consumer delivery correlation and non-blocking logs", () => {
+  type EventRow = { attempt_id: string | null; delivery_key: string | null; data_json: string };
+
+  async function rows(db: TestD1, event: string): Promise<EventRow[]> {
+    await flushLog();
+    return db.raw
+      .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+      .all(event) as EventRow[];
+  }
+
+  test("a blocked event write never delays the succession re-acquire or the Workflow start", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    await seedPostDeadlinePrior(db, { deadlineMs: Date.now() - 60_000 });
+    const { getSandbox } = probeDouble(h, async () => ({ revoked: true, running: false }));
+    const started: string[] = [];
+    const eventStatements = new WeakSet<object>();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const handle: D1Like = {
+      prepare(query) {
+        const statement = db.prepare(query);
+        if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+        return statement;
+      },
+      async batch(statements) {
+        if (statements.some((statement) => eventStatements.has(statement as object))) await held;
+        return db.batch(statements);
+      },
+    };
+    const pending: Promise<unknown>[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: handle as never }),
+      h.testLog,
+      {
+        ...h.overrides,
+        getSandbox,
+        startAttempt: async (_deps, ref) => {
+          started.push(ref.attemptId);
+          return "created";
+        },
+      },
+      { waitUntil: (promise) => pending.push(promise) },
+    );
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    // The delivery settled while its diagnostics are still blocked.
+    expect(started).toHaveLength(1);
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(pending.length).toBeGreaterThan(0);
+    expect(db.raw.query("SELECT id FROM review_attempt_events").all()).toHaveLength(0);
+
+    // The invocation's registered lifetime is what completes the writes.
+    release();
+    await Promise.allSettled(pending);
+    expect(db.raw.query("SELECT id FROM review_attempt_events").all().length).toBeGreaterThan(0);
+  });
+
+  test("a blocked webhook write keeps the enqueue fact ahead of consumer facts", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const eventStatements = new WeakSet<object>();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const handle = {
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        if (query.includes("review_attempt_events")) eventStatements.add(statement as object);
+        return statement;
+      },
+      async batch(statements: Parameters<typeof db.batch>[0]) {
+        if (statements.some((statement) => eventStatements.has(statement as object))) await held;
+        return db.batch(statements);
+      },
+    };
+    const pending: Promise<unknown>[] = [];
+    const sent: ReviewJobPayload[] = [];
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    // Frozen clock: the webhook submission and the consumer message share one
+    // millisecond, so only the causal floor can keep the order.
+    await withFrozenClock(async (clock) => {
+      const outcome = await handleReviewJob(payload, {
+        env: {
+          IDEMPOTENCY_KV: { get: async () => null, put: async () => {}, delete: async () => {} } as never,
+          REVIEW_QUEUE: { send: async (message: ReviewJobPayload) => void sent.push(message) } as never,
+          DB: handle as never,
+        },
+        log: { info: () => {}, warn: () => {} },
+        waitUntil: (promise) => pending.push(promise),
+      });
+      expect(outcome.kind).toBe("enqueued");
+      expect(pending).toHaveLength(1);
+
+      // The consumer processes the sent message while the webhook write is blocked.
+      await consumer(h.makeBatch(sent[0]!));
+      const handoff = db.raw
+        .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+        .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+      expect(handoff).toBeDefined();
+
+      release();
+      await Promise.allSettled(pending);
+      const events = await readAttemptEvents(db, handoff!.attempt_id);
+      expect(events.filter((event) => event.event === "webhook_enqueued")).toHaveLength(1);
+      expect(events[0]!.event).toBe("webhook_enqueued");
+      expect(Date.parse(events[0]!.ts)).toBe(clock.now);
+      const admissionTs = Date.parse(
+        events.find((event) => event.event === "consumer_admission_decided")!.ts,
+      );
+      expect(admissionTs).toBeGreaterThan(clock.now);
+    });
+  });
+
+  test("a pre-handoff throw is delivery-key correlated and a recovered attempt reads it", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const failingStatement = {
+      bind: () => failingStatement,
+      first: async () => {
+        throw new Error("handoff read down");
+      },
+      all: async () => {
+        throw new Error("handoff read down");
+      },
+      run: async () => {
+        throw new Error("handoff read down");
+      },
+    };
+    const broken: D1Like = {
+      prepare(query) {
+        return /SELECT delivery_key, attempt_id, payload_json/.test(query)
+          ? (failingStatement as never)
+          : db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+    const failing = createReviewConsumer(await h.makeEnv({ DB: broken as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+
+    await expect(withFrozenClock(() => failing(h.makeBatch(payload)))).rejects.toThrow("handoff read down");
+
+    const [thrown] = await rows(db, "consumer_delivery_thrown");
+    expect(thrown!.attempt_id).toBeNull();
+    expect(thrown!.delivery_key).toBe(deliveryKeyOf(payload));
+
+    // Recovery: the same delivery handoff makes the earlier failure readable.
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
+      ...h.overrides,
+      startAttempt: async () => {},
+    });
+    await withFrozenClock(() => consumer(h.makeBatch(payload)));
+    const handoff = db.raw
+      .query("SELECT attempt_id FROM review_attempt_handoffs WHERE delivery_key = ?")
+      .get(deliveryKeyOf(payload)) as { attempt_id: string } | undefined;
+    expect(handoff).toBeDefined();
+    await flushLog();
+    const events = await readAttemptEvents(db, handoff!.attempt_id);
+    // The handoff's backfill binds the pre-handoff row to the recovered attempt.
+    const recovered = events.find((event) => event.event === "consumer_delivery_thrown");
+    expect(recovered).toBeDefined();
+    expect(recovered!.attempt_id).toBe(handoff!.attempt_id);
+    expect(recovered!.delivery_key).toBe(deliveryKeyOf(payload));
   });
 });

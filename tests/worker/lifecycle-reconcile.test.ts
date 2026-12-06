@@ -70,8 +70,28 @@ const SILENT_LOG = { warn: () => {}, info: () => {} };
 
 const NOOP_QUEUE = { send: async () => {} } as unknown as ScheduledEnv["REVIEW_QUEUE"];
 
+/**
+ * Real D1 batches are independent; the SQLite test double serialises them on
+ * one connection. Serialising the batches here keeps a concurrent diagnostic
+ * write from nesting inside a domain transaction.
+ */
+function serializedBatches(db: TestD1): D1Like {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    prepare: (query) => db.prepare(query),
+    batch: (statements) => {
+      const run = tail.then(() => db.batch(statements));
+      tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+  };
+}
+
 function asEnv(db: TestD1): ScheduledEnv {
-  return { DB: db as unknown as ScheduledEnv["DB"], REVIEW_QUEUE: NOOP_QUEUE };
+  return { DB: serializedBatches(db) as unknown as ScheduledEnv["DB"], REVIEW_QUEUE: NOOP_QUEUE };
 }
 
 async function reconcile(db: TestD1, deps: Omit<LifecycleReconcileDeps, "log"> = {}): Promise<
@@ -1196,6 +1216,11 @@ describe("line-batch discovery bound — an unmatchable batch stops starving new
     expect(batchColumns(db, "pub-stuck").line_unresolvable_ms).toBe(T0);
     expect(batchColumns(db, "pub-fresh").line_dispatch_ms).toBe(T0);
     expect(await listLineBatchRecovery(db, T0 + 1, 1)).toEqual([]);
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(
+      publicationFactsOf(db).filter((fact) => fact.lane === "line" && fact.outcome === "sent"),
+    ).toHaveLength(1);
   });
 
   test("a batch that succeeds on its second discovery attempt resolves and is not marked unresolvable", async () => {
@@ -3021,5 +3046,103 @@ describe("runtime lifecycle selection", () => {
     expect(reads).toBe(1);
     expect(pubRow(db, "runtime-0").phase).toBe("confirmed");
     db.raw.close();
+  });
+});
+
+/** Every durable publication fact this database holds, oldest first. */
+function publicationFactsOf(
+  db: TestD1,
+): Array<{ attempt_id: string | null; lane: unknown; outcome: unknown }> {
+  const rows = db.raw
+    .query("SELECT attempt_id, data_json FROM review_attempt_events WHERE event = 'reconcile_publication_finished' ORDER BY id")
+    .all() as Array<{ attempt_id: string | null; data_json: string }>;
+  return rows.map((row) => {
+    const data = JSON.parse(row.data_json) as { lane?: unknown; outcome?: unknown };
+    return { attempt_id: row.attempt_id, lane: data.lane, outcome: data.outcome };
+  });
+}
+
+describe("publication reconciliation facts are durable events", () => {
+  test("a confirmed publication's apply is one applied fact, registered with the invocation", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedConfirmedCrashed(db, "pub-1", reviewPayload(SCOPE));
+
+    const pending: Promise<unknown>[] = [];
+    await reconcile(db, {
+      now: () => T0 + 1_000,
+      waitUntil: (promise) => void pending.push(promise),
+      reviewer: async () => {
+        throw new Error("no GitHub expected for a local apply");
+      },
+    });
+    // The write is registered with the scheduled invocation, not awaited by the lane.
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+
+    expect(publicationFactsOf(db)).toEqual([
+      { attempt_id: DEFAULT_ADMITTED_ATTEMPT, lane: "publication", outcome: "applied" },
+    ]);
+  });
+
+  test("a stale prepared round is one superseded fact", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", reviewPayload(SCOPE, { round: 1 }), 120_000);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({ planReviewUpsert: async () => ({ action: "update", commentId: 9, round: 2 }) }),
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(publicationFactsOf(db).map((fact) => [fact.lane, fact.outcome])).toEqual([
+      ["publication", "superseded"],
+    ]);
+  });
+
+  test("a prepared send is one sent fact on the publication lane", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "pub-1", reviewPayload(SCOPE, { round: 2 }), 120_000);
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        planReviewUpsert: async () => ({ action: "update", commentId: 9, round: 2 }),
+        postPreparedReview: async () => ({ commentId: 555 }),
+      }),
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(publicationFactsOf(db).map((fact) => [fact.lane, fact.outcome])).toEqual([
+      ["publication", "sent"],
+    ]);
+  });
+
+  test("a discovered publication is one sent fact on the publication lane", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    const preparedBody = "<!-- mstar-inspector:review-degraded:v1 round=1 -->\n\na degraded body";
+    await seedPrepared(db, "pub-1", degradedPayload(SCOPE, { body: preparedBody }), 120_000);
+    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer(
+        {
+          listDiscussion: captureBackedDiscussion([
+            { commentId: 8001, body: "a human comment", own: false },
+            { commentId: 8002, body: preparedBody, own: true },
+          ]),
+        },
+        { botLogin: "acme-inspector[bot]" },
+      ),
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(publicationFactsOf(db).map((fact) => [fact.lane, fact.outcome])).toEqual([
+      ["publication", "sent"],
+    ]);
   });
 });

@@ -34,6 +34,7 @@ import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { IDEM_DONE, idemKey } from "../../src/contracts/idem";
 import { deliveryKeyOf, readAttemptHandoff, reserveAttemptHandoff } from "../../src/store/review-route-store";
+import { readDeliveryEvents } from "../../src/store/attempt-log-store";
 import { reconcileReviewRoute } from "../../src/pipeline/route-reconcile";
 import { createConsumerHarness, loadConsumer } from "../helpers/consumer-harness";
 import { createSeededTestD1, SHA, TEST_APP_ID } from "../helpers/consumer-fixtures";
@@ -202,8 +203,15 @@ function makeEnv(db: TestD1, overrides: Partial<RouteEnv> = {}): RouteEnv {
   };
 }
 
-async function postWebhook(path: string, body: string, headers: Record<string, string>, env: RouteEnv): Promise<Response> {
-  return worker.fetch(new Request(`https://worker.local${path}`, { method: "POST", headers, body }), env);
+async function postWebhook(
+  path: string,
+  body: string,
+  headers: Record<string, string>,
+  env: RouteEnv,
+  waited?: Promise<unknown>[],
+): Promise<Response> {
+  const ctx = waited === undefined ? undefined : ({ waitUntil: (promise: Promise<unknown>) => void waited.push(promise) } as never);
+  return worker.fetch(new Request(`https://worker.local${path}`, { method: "POST", headers, body }), env, ctx);
 }
 
 async function signatureFor(secret: string, body: string): Promise<string> {
@@ -846,6 +854,7 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     const { queue, sent } = makeQueue();
     const env = makeEnv(db, { REVIEW_QUEUE: queue as never });
     const body = JSON.stringify(PR_PAYLOAD);
+    const waited: Promise<unknown>[] = [];
 
     const lines: string[] = [];
     const origLog = console.log;
@@ -859,10 +868,12 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
         body,
         { "x-hub-signature-256": await signatureFor("secret-x", body), "x-github-event": "pull_request" },
         env,
+        waited,
       );
     } finally {
       console.log = origLog;
     }
+    await Promise.all(waited);
 
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("ignored");
@@ -880,6 +891,20 @@ describe("POST /webhook/:workspaceId/:appId (per-App routing)", () => {
     expect(line.owner).toBe("test-owner");
     expect(line.repo).toBe("test-repo");
     expect(line.installation_id).toBe(123);
+
+    const keys = db.raw
+      .query("SELECT DISTINCT delivery_key FROM review_attempt_events WHERE event = 'webhook_delivery_refused'")
+      .all() as Array<{ delivery_key: string }>;
+    expect(keys).toHaveLength(1);
+    const events = await readDeliveryEvents(db, keys[0]!.delivery_key);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.attempt_id).toBeNull();
+    expect(events[0]!.data).toMatchObject({
+      outcome: "skipped",
+      reason: "review.route.workflow off",
+      gate_degraded: false,
+      delivery_outcome: "refused",
+    });
   });
 
   test("wrong-App secret signature → 401, zero enqueue (sibling-App isolation, AC-B5-isolation)", async () => {

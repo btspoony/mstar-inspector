@@ -43,6 +43,13 @@ import { createSecretbox } from "../dashboard/secretbox";
 import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavailable, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
+import { appendAttemptEvents } from "../store/attempt-log-store";
+import { readAttemptEventClock } from "../pipeline/sandbox-observer";
+import {
+  createDiagnosticQueue,
+  enqueueDiagnostic,
+  type DiagnosticQueue,
+} from "../pipeline/review-attempt-execution";
 
 
 export type LifecycleReconcileSummary = {
@@ -215,7 +222,53 @@ export type LifecycleReconcileDeps = {
   now?: () => number;
   reviewer?: ReviewerFactory;
   log?: ReconcileLog;
+  /**
+   * The scheduled invocation's lifetime hook: a diagnostic write that outlives
+   * this pass still finishes. Never awaited on the lane.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
+
+/**
+ * One cataloged publication or thread-line fact. The attempt is the staged
+ * payload's own `admittedAttemptId` — never re-queried — and the write runs
+ * inside the invocation's tail, so fact order is write order. Fire-and-forget:
+ * a fault can never change what the pass settles.
+ */
+function emitPublicationEvent(
+  queue: DiagnosticQueue,
+  db: D1Like,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  payload: { admittedAttemptId?: string },
+  lane: "publication" | "line",
+  outcome: string,
+  detail?: string,
+): void {
+  const attemptId = payload.admittedAttemptId ?? null;
+  const submittedAt = Date.now();
+  const settled = enqueueDiagnostic(queue, async () => {
+    try {
+      // A known attempt shares the Workflow's logical clock: its persisted
+      // floor outranks a frozen or lagging wall clock. A null identity keeps
+      // submission time (there is no attempt clock to join).
+      const floor = attemptId === null ? null : await readAttemptEventClock(db, attemptId, null);
+      const tsMs = floor === null ? submittedAt : Math.max(submittedAt, floor + 1);
+      await appendAttemptEvents(db, [
+        {
+          source: "reconcile",
+          event: "reconcile_publication_finished",
+          attempt_id: attemptId,
+          workflow_instance: attemptId,
+          ts_ms: tsMs,
+          data: { lane, outcome, ...(detail === undefined ? {} : { detail }) },
+        },
+      ]);
+    } catch {
+      // The diagnostic never changes the pass.
+    }
+  });
+  waitUntil?.(settled);
+}
 
 
 type RunBudget = {
@@ -341,9 +394,10 @@ export async function reconcileReviewLifecycle(
     }
 
     budget.laneCap = budget.settings.lifecyclePublicationLaneMaxRequests;
-    await reconcilePublications(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+    const events = createDiagnosticQueue();
+    await reconcilePublications(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary, deps.waitUntil, events);
 
-    await reconcileLineBatches(db, now, budget, reviewerFactory, env, transport, reviewerCache, log, summary);
+    await reconcileLineBatches(db, now, budget, reviewerFactory, env, transport, reviewerCache, log, summary, deps.waitUntil, events);
 
     budget.laneCap = budget.settings.lifecycleMaxRequests;
     await reconcileResolutions(env, db, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
@@ -367,7 +421,6 @@ async function reviewerForPair(
   env: ScheduledEnv,
   scope: Scope,
   now: () => number,
-  budget: RunBudget,
   reviewerFactory: ReviewerFactory,
   transport: ReconcileTransport,
   reviewerCache: Map<string, Promise<ReviewerResolution>>,
@@ -430,23 +483,25 @@ async function reconcilePublications(
   reviewerCache: Map<string, Promise<ReviewerResolution>>,
   log: ReconcileLog,
   summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): Promise<void> {
   const rows = await listPublicationRecovery(db, now(), budget.settings.lifecycleSelectLimit, budget.settings.lifecycleMaxAttempts);
   for (const row of rows) {
     summary.examined += 1;
     if (row.phase === "failed" || row.phase === "applied" || row.phase === "superseded") continue;
     if (row.phase === "confirmed") {
-      await applyConfirmedPublication(db, now, budget, row, summary);
+      await applyConfirmedPublication(db, now, budget, row, summary, waitUntil, queue);
       continue;
     }
     const scope = row.payload.scope;
     if (!canSpend(budget, now(), 1, true)) continue;
-    const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+    const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     if (row.phase === "prepared") {
-      await sendPreparedPublication(db, now, budget, resolved, row, log, summary);
+      await sendPreparedPublication(db, now, budget, resolved, row, log, summary, waitUntil, queue);
     } else {
-      await discoverUncertainPublication(db, now, budget, resolved, row, summary);
+      await discoverUncertainPublication(db, now, budget, resolved, row, summary, waitUntil, queue);
     }
   }
 }
@@ -476,6 +531,8 @@ async function applyConfirmedPublication(
   budget: RunBudget,
   row: PublicationRow,
   summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): Promise<void> {
   const lease = await claimPublication(db, row.id, HOLDER, now(), row.phase);
   if (lease === null) return;
@@ -485,6 +542,7 @@ async function applyConfirmedPublication(
     const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
     if (applied) {
       summary.applied += 1;
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "applied");
       return;
     }
     await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "apply rejected (lease/proof/payload gate)", summary, false);
@@ -503,6 +561,8 @@ async function reconcileLineBatches(
   reviewerCache: Map<string, Promise<ReviewerResolution>>,
   log: ReconcileLog,
   summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): Promise<void> {
   const handled = new Set<string>();
   for (;;) {
@@ -517,7 +577,7 @@ async function reconcileLineBatches(
       if (lease === null) {
         const state = await readLineBatchState(db, row.id);
         if (!state.pending) continue;
-        const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+        const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
         if (resolved.kind === "unavailable") continue;
         let recovered: PostedLineComments;
         try {
@@ -528,13 +588,15 @@ async function reconcileLineBatches(
               { event: "ops_lifecycle_line_discovery_deferred", detail: `publication=${row.id}: request budget exhausted` },
               "line-comment discovery deferred — nothing was read and no attempt is spent",
             );
+            emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "discovery_deferred");
             continue;
           }
-          if (await noteLineDiscoveryFailure(db, row, "readback-scope", state.captures, now(), budget.settings.lifecycleMaxAttempts, log)) retired += 1;
+          if (await noteLineDiscoveryFailure(db, row, "readback-scope", state.captures, now(), budget.settings.lifecycleMaxAttempts, log, waitUntil, queue)) retired += 1;
           log.warn(
             { event: "ops_lifecycle_line_discovery_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
             "line-comment discovery failed — the dispatch intent keeps the batch discovery-only",
           );
+          emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "discovery_failed");
           continue;
         }
         let newlyCaptured = 0;
@@ -545,21 +607,23 @@ async function reconcileLineBatches(
             { event: "ops_lifecycle_line_capture_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
             "line-comment id capture failed — the intent stays, discovery owns the rest",
           );
+          emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "capture_failed", error instanceof Error ? error.message : String(error));
         }
         if (newlyCaptured > 0) {
           await resetLineDiscoveryFailures(db, row.id);
         } else if (recovered.failure !== "budget-refused") {
           const reason: LineDiscoveryFailure =
             recovered.captured || recovered.failure === undefined ? "capture-failed" : recovered.failure;
-          if (await noteLineDiscoveryFailure(db, row, reason, state.captures, now(), budget.settings.lifecycleMaxAttempts, log)) retired += 1;
+          if (await noteLineDiscoveryFailure(db, row, reason, state.captures, now(), budget.settings.lifecycleMaxAttempts, log, waitUntil, queue)) retired += 1;
         }
         log.info(
           { event: "ops_lifecycle_line_discovery", detail: `publication=${row.id} captured=${recovered.captured}` },
           "line-comment batch discovered without a second send",
         );
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "discovered");
         continue;
       }
-      const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+      const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
       if (resolved.kind === "unavailable") {
         await releaseLineDispatch(db, row.id, lease, now(), false);
         continue;
@@ -572,6 +636,7 @@ async function reconcileLineBatches(
           { event: "ops_lifecycle_line_unresolved", detail: `publication=${row.id}: ${admitted.reason}` },
           "line-comment batch not sent — its admitted attempt cannot be resolved",
         );
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "unresolved", admitted.reason);
         continue;
       }
       let outcome: "sent" | "refused" | "unknown" = "unknown";
@@ -588,14 +653,17 @@ async function reconcileLineBatches(
             { event: "ops_lifecycle_line_capture_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
             "line-comment id capture failed — the intent stays, discovery owns the rest",
           );
+          emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "capture_failed", error instanceof Error ? error.message : String(error));
         }
         outcome = "sent";
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "sent");
       } catch (error) {
         if (error instanceof PreparedSendRejected) outcome = "refused";
         log.warn(
           { event: "ops_lifecycle_line_send_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
           "line-comment batch send failed — an unresolved send stays discovery-only",
         );
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "send_failed", error instanceof Error ? error.message : String(error));
       } finally {
         if (outcome !== "unknown") await releaseLineDispatch(db, row.id, lease, now(), outcome === "sent");
       }
@@ -612,6 +680,8 @@ async function noteLineDiscoveryFailure(
   nowMs: number,
   maxAttempts: number,
   log: ReconcileLog,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): Promise<boolean> {
   const settled = await recordLineDiscoveryFailure(db, row.id, reason, observedCaptures, nowMs, maxAttempts);
   if (settled === null || !settled.unresolvable) return false;
@@ -622,6 +692,7 @@ async function noteLineDiscoveryFailure(
     },
     "line-comment batch left the recovery set — its remote batch cannot be read back",
   );
+  emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "unresolvable", reason);
   return true;
 }
 
@@ -672,6 +743,8 @@ async function sendPreparedPublication(
   row: PublicationRow,
   log: ReconcileLog,
   summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (resolved.paused) return;
@@ -701,6 +774,7 @@ async function sendPreparedPublication(
         { event: "ops_lifecycle_publication_superseded", detail: `publication=${row.id} round=${row.payload.round}` },
         "stale prepared publication superseded — never sent over a newer round",
       );
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "superseded");
     }
     return;
   }
@@ -720,6 +794,7 @@ async function sendPreparedPublication(
         { event: "ops_lifecycle_degraded_target_busy", detail: `publication=${row.id} comment=${degradedTarget.commentId}` },
         "degraded target is held by its cleanup or unresolved — no send",
       );
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "target_busy");
       return;
     }
   }
@@ -771,6 +846,7 @@ async function sendPreparedPublication(
       await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the confirmation", summary, true);
       return;
     }
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "sent");
     const at = now();
     const tail = await settlementTailStatements(db, row, at);
     const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
@@ -788,12 +864,14 @@ async function sendPreparedPublication(
           { event: "ops_lifecycle_publication_claim_restore_missed", detail: `publication=${row.id}` },
           "action contended by another lane and the claim had already moved — row left to its current owner",
         );
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "claim_moved");
         return;
       }
       log.info(
         { event: "ops_lifecycle_publication_authority_busy", detail: `publication=${row.id}: ${error.message}` },
         "publication action held by another lane — no send, claim returned, row stays due",
       );
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "authority_busy");
       return;
     }
     if (error instanceof PreparedSendRejected) {
@@ -803,6 +881,7 @@ async function sendPreparedPublication(
           { event: "ops_lifecycle_publication_failed", detail: `publication=${row.id}: ${error.message}` },
           "prepared publication definitively rejected before send — recorded failed, never re-sent",
         );
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "failed");
       }
       summary.errors += 1;
       return;
@@ -815,12 +894,14 @@ async function sendPreparedPublication(
           { event: "ops_lifecycle_publication_claim_restore_missed", detail: `publication=${row.id}` },
           "budget refusal hit a claim that had already moved — row left to its current owner",
         );
+        emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "claim_moved");
         return;
       }
       log.warn(
         { event: "ops_lifecycle_publication_budget_refused", detail: `publication=${row.id}` },
         "publication send refused before dispatch — claim released, row stays due, no attempt spent",
       );
+      emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "budget_refused");
       return;
     }
     await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, error instanceof Error ? error.message : String(error), summary, true);
@@ -838,6 +919,8 @@ async function discoverUncertainPublication(
   resolved: Extract<ReviewerResolution, { kind: "ok" }>,
   row: PublicationRow,
   summary: LifecycleReconcileSummary,
+  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
+  queue: DiagnosticQueue,
 ): Promise<void> {
   const scope = row.payload.scope;
   if (!canSpend(budget, now(), DISCOVERY_REQUESTS, true)) return;
@@ -878,6 +961,7 @@ async function discoverUncertainPublication(
       await settleFailedPublicationAttempt(db, now, budget.settings.lifecycleMaxAttempts, row, lease, "proof persistence rejected the discovered publication", summary, true);
       return;
     }
+    emitPublicationEvent(queue, db, waitUntil, row.payload, "publication", "sent");
     const at = now();
     const tail = await settlementTailStatements(db, row, at);
     const applied = await applyPublishedLifecycle(db, row.id, lease, at, now, () => tail);
@@ -931,7 +1015,7 @@ async function reconcileResolutions(
   for (const { associationId, scope } of rows) {
     if (!canSpend(budget, now(), budget.settings.lifecycleThreadOperationRequests, false)) return;
     summary.examined += 1;
-    const resolved = await reviewerForPair(db, env, scope, now, budget, reviewerFactory, transport, reviewerCache, log, summary);
+    const resolved = await reviewerForPair(db, env, scope, now, reviewerFactory, transport, reviewerCache, log, summary);
     if (resolved.kind === "unavailable") continue;
     const work = await getResolutionRecoveryRow(db, associationId);
     if (work === null) continue;

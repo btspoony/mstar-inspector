@@ -1,8 +1,26 @@
-import { en, type Dictionary } from "./en";
-import { zhCN } from "./zh-CN";
+import type { Dictionary, WorkspaceDictionary } from "./en";
+import { fallbackDictionaries } from "./fallback";
 import type { Locale } from "./resolve";
 
-export const dictionaries: Record<Locale, Dictionary> = { en, zh_CN: zhCN };
+/**
+ * The copy registered for each rendered surface. The workspace entry registers
+ * only its active locale (no admin keys); the admin entry registers the active
+ * locale plus the admin surface. `initLocaleMessages` fills this before the
+ * first render, so every component keeps calling the synchronous `t()`.
+ *
+ * The registry starts from the synchronous fallback so a caller that runs
+ * before initialization (unit tests, scripts) still gets real copy. The
+ * browser build stubs the fallback to nothing — its entry always awaits the
+ * active-locale chunk first.
+ */
+export type LocaleMessages = WorkspaceDictionary | Dictionary;
+
+export const dictionaries: Partial<Record<Locale, LocaleMessages>> = { ...fallbackDictionaries };
+
+/** Register one locale's copy. Only the pre-render bootstrap calls this. */
+export function registerLocaleMessages(locale: Locale, messages: LocaleMessages): void {
+  dictionaries[locale] = messages;
+}
 
 type DictionaryKeyImpl<T> = {
   [K in keyof T & string]: T[K] extends string ? K : `${K}.${DictionaryKeyImpl<T[K]>}`;
@@ -10,7 +28,7 @@ type DictionaryKeyImpl<T> = {
 
 export type DictionaryKey = DictionaryKeyImpl<Dictionary>;
 
-function lookup(dict: Dictionary, key: DictionaryKey): string {
+function lookup(dict: LocaleMessages, key: DictionaryKey): string {
   let node: unknown = dict;
   for (const part of key.split(".")) {
     if (typeof node !== "object" || node === null) return key;
@@ -24,7 +42,10 @@ export function t(
   key: DictionaryKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = lookup(dictionaries[locale], key);
+  // A caller before initialization still resolves through the synchronous
+  // fallback seeded into the registry; the key is the last resort.
+  const messages = dictionaries[locale];
+  const template = messages === undefined ? key : lookup(messages, key);
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>
     params[name] !== undefined ? String(params[name]) : match,
@@ -38,10 +59,18 @@ export function t(
  * English `message` face instead of rendering the raw key.
  */
 export function isDictionaryKey(key: string): key is DictionaryKey {
-  let node: unknown = en;
-  for (const part of key.split(".")) {
-    if (typeof node !== "object" || node === null) return false;
-    node = (node as Record<string, unknown>)[part];
+  const parts = key.split(".");
+  for (const messages of Object.values(dictionaries)) {
+    if (messages === undefined) continue;
+    let node: unknown = messages;
+    for (const part of parts) {
+      if (typeof node !== "object" || node === null) {
+        node = undefined;
+        break;
+      }
+      node = (node as Record<string, unknown>)[part];
+    }
+    if (typeof node === "string") return true;
   }
-  return typeof node === "string";
+  return false;
 }

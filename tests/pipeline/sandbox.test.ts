@@ -1,6 +1,8 @@
 
 import { describe, expect, jest, mock, spyOn, test, type Mock } from "bun:test";
 import { withFrozenClock } from "../helpers/clock";
+import { createMigratedTestD1 } from "../store/helpers";
+import { appendAttemptEvents, readAttemptEvents } from "../../src/store/attempt-log-store";
 import type { ExecOutput } from "@cloudflare/workers-types";
 
 type FakeContainer = {
@@ -162,8 +164,10 @@ const {
   MAX_EXEC_STDIN_BYTES,
   shellCommand,
   ContainerNotRunningError,
+  boundResultSummary,
 } = await import("../../src/pipeline/sandbox");
-import type { ReviewSandbox } from "../../src/pipeline/sandbox";
+const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 const MARKER = "mstar.review-attempt/v1:abc\n";
@@ -1521,7 +1525,9 @@ describe("SandboxV1 paid exec observer", () => {
       { attemptId: "att-8", redact: [] },
     );
     if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
-    expect(read.stderr).toBe("partial-tail\n");
+    // The fragment never had a terminator, so none is invented for it.
+    expect(read.stderr).toBe("partial-tail");
+    expect(read.evidence?.stderr_tail).toBe("partial-tail");
   });
 
   test("a stalled credential write cannot hold the paid exec past its deadline", async () => {
@@ -2232,7 +2238,635 @@ describe("SandboxV1 paid exec observer", () => {
       { deadlineEpochMs: Date.now() + 60_000 },
       { attemptId: "att-27", redact: [] },
     );
-    expect(read).toEqual({ kind: "deadline-spent", remainingMs: 0 });
+    expect(read).toMatchObject({ kind: "deadline-spent", remainingMs: 0 });
+    if (read.kind !== "deadline-spent") throw new Error(`expected deadline-spent, got ${read.kind}`);
+    // The evidence is additive: the classification is unchanged, the captured
+    // stderr tail rides beside it.
+    expect(read.evidence?.stderr_tail).toContain("mstar-deadline-refused");
+  });
+
+  test("a ran paid exec returns evidence with byte counts, a redacted stderr tail and milestones", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "unshaped-credential-9f3a2b";
+    const envelope = JSON.stringify({
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+      tally: {
+        verdict: "ship it",
+        scorePct: 91,
+        tally: { mustFix: 1, shouldFix: 0, nit: 2 },
+        chatHeader: "x",
+      },
+    });
+    const stdoutLine = `${envelope}\n`;
+    const stderrText = `token ${secret}\n{"event":"review_stage","stage":"seats"}\n{"event":"runner_heartbeat"}\n`;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [encoder.encode(stdoutLine)],
+        streamOf([encoder.encode(stderrText)]),
+        Promise.resolve(0),
+      ),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev1", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence).not.toBeNull();
+      expect(evidence.stdout_bytes).toBe(encoder.encode(stdoutLine).byteLength);
+      expect(evidence.stderr_bytes).toBe(encoder.encode(stderrText).byteLength);
+      expect(evidence.stdout_kept_bytes).toBe(evidence.stdout_bytes);
+      expect(evidence.stderr_kept_bytes).toBe(evidence.stderr_bytes);
+      expect(evidence.stdout_tail).toContain('"mstar.review/v1"');
+      expect(evidence.stderr_tail).toContain("[REDACTED]");
+      expect(evidence.stderr_tail).not.toContain(secret);
+      expect(evidence.milestones.map((milestone) => milestone.runner_event)).toEqual([
+        "review_stage",
+        "runner_heartbeat",
+      ]);
+      expect(evidence.notices).toEqual([]);
+      expect(evidence.facts).toEqual([]);
+      expect(evidence.result).toMatchObject({
+        result_kind: "review_envelope",
+        schema: "mstar.review/v1",
+        verdict: "ship it",
+        score_pct: 91,
+        findings: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
+        applied_model: null,
+        exit_code: 0,
+      });
+      expect(evidence.result?.omitted).toContain("applied_model");
+      // The capture is additive: one marker read and one paid exec, never a second exec.
+      expect(execCalls).toHaveLength(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a reply lost in the drain keeps the evidence it had already collected", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const never = Promise.withResolvers<number>().promise;
+    const stdoutChunk = encoder.encode('{"schema":"mstar.review/v1"}\n');
+    const stderrChunk = encoder.encode("phase one ok\n");
+    installPaidExec(container, () => streamedProcess([stdoutChunk], streamOf([stderrChunk]), never));
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const started = Date.now();
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        // The drain waits KILL_GRACE_MS past the deadline; the marker read and
+        // the pre-exec guard need the same margin.
+        { deadlineEpochMs: started + 7_000 },
+        { attemptId: "att-ev2", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      expect(read.cause).toMatch(/the host timer expired while the exec output was being drained/);
+      const evidence = read.evidence!;
+      expect(evidence).not.toBeNull();
+      expect(evidence.stdout_bytes).toBe(stdoutChunk.byteLength);
+      expect(evidence.stderr_bytes).toBe(stderrChunk.byteLength);
+      expect(evidence.stdout_kept_bytes).toBe(stdoutChunk.byteLength);
+      expect(evidence.stderr_kept_bytes).toBe(stderrChunk.byteLength);
+      expect(evidence.stdout_tail).toBe('{"schema":"mstar.review/v1"}\n');
+      expect(evidence.stderr_tail).toBe("phase one ok\n");
+      expect(evidence.result).toBeNull();
+    } finally {
+      log.mockRestore();
+    }
+  }, 20_000);
+
+  test("a stdout line that cannot be proven clean is absent from the tail", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "unshaped-credential-9f3a2b";
+    // An unterminated structured line cannot be proven clean; the envelope is
+    // never returned for it, so the tail must not carry it.
+    const broken = `{"message":"token ${secret}"`;
+    const stdoutText = `${broken}\nclean line\n`;
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(stdoutText)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev3", redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.stdout_bytes).toBe(encoder.encode(stdoutText).byteLength);
+      expect(evidence.stdout_tail).toBe("clean line\n");
+      expect(evidence.stdout_tail).not.toContain(secret);
+      expect(evidence.result).toBeNull();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an unterminated one-byte stdout keeps its exact bytes and no injected newline", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode("x")], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev4", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.stdout_bytes).toBe(1);
+      expect(evidence.stdout_kept_bytes).toBe(1);
+      expect(evidence.stdout_tail).toBe("x");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("redaction expansion and shrink do not distort the kept-byte metadata", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const shortSecret = "abc";
+    const longSecret = `prefix-${"z".repeat(80)}`;
+    const stdoutText = `token ${shortSecret} and ${longSecret}\n`;
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(stdoutText)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev5", redact: [shortSecret, longSecret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      // `[REDACTED]` is longer than the short secret and shorter than the long
+      // one; neither may change what the stream actually delivered.
+      expect(evidence.stdout_tail).toBe("token [REDACTED] and [REDACTED]\n");
+      expect(evidence.stdout_bytes).toBe(encoder.encode(stdoutText).byteLength);
+      expect(evidence.stdout_kept_bytes).toBe(evidence.stdout_bytes);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an oversized pending stderr fragment on a failed stream persists its notice", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const oversized = encoder.encode("x".repeat(70_000));
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!pulled) {
+          pulled = true;
+          controller.enqueue(oversized);
+          return;
+        }
+        controller.error(new Error("reply socket closed"));
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev6", redact: [] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.notices.some((notice) => notice.notice === "stderr_oversized")).toBe(true);
+      expect(evidence.stderr_kept_bytes).toBe(0);
+      expect(evidence.stderr_tail).toBe("[runner_stderr_oversized]");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an incomplete pending stderr fragment on a failed stream persists its notice", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const secret = "unshaped-credential-9f3a2b";
+    let pulled = false;
+    const stderr = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!pulled) {
+          pulled = true;
+          controller.enqueue(encoder.encode(`{"message":"token ${secret}"`));
+          return;
+        }
+        controller.error(new Error("reply socket closed"));
+      },
+    });
+    installPaidExec(container, () => streamedProcess([], stderr, Promise.resolve(0)));
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev7", redact: [secret] },
+      );
+      if (read.kind !== "reply-lost") throw new Error(`expected reply-lost, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.notices.some((notice) => notice.notice === "stderr_incomplete")).toBe(true);
+      expect(JSON.stringify(evidence)).not.toContain(secret);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("the notice overflow marker counts the evicted and the rejected entry", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const lines = Array.from({ length: 33 }, (_, index) => `{"incomplete":${index}`).join("\n");
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(`${lines}\n`)]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev8", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const notices = read.evidence!.notices;
+      expect(notices).toHaveLength(32);
+      expect(notices[31]).toEqual({ notice: "truncated", detail: "2 dropped" });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("ordinary coverage is encoded shallowly and a long-seat summary stays within its bound", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const coverage = {
+      seatsTotal: 31,
+      seatsCompleted: 1,
+      stoppedReason: "cap" as const,
+      unreviewed: Array.from({ length: 30 }, (_, index) => ({
+        seat: `seat-${index}-${"s".repeat(300)}`,
+        scope: [`src/file-${index}.ts`],
+        reason: "cap",
+      })),
+    };
+    const envelope = JSON.stringify({
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+      coverage,
+    });
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(`${envelope}\n`)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev9", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const summary = read.evidence!.result!;
+      expect(summary).not.toBeNull();
+      expect(encoder.encode(JSON.stringify(summary)).byteLength).toBeLessThanOrEqual(4_096);
+      expect(summary.omission_complete).toBe(false);
+      const named = summary.omitted.filter((entry) => /^u:[0-9a-f]{12}$/.test(entry));
+      expect(named.length).toBeLessThanOrEqual(16);
+      expect(named.length).toBeGreaterThan(0);
+      expect(summary.omitted.some((entry) => /^u:\+\d+:[0-9a-f]{12}$/.test(entry))).toBe(true);
+      expect(summary.omitted).toContain("applied_model");
+      // No raw (or truncated raw) seat name survives — identities are digests.
+      for (const entry of summary.omitted) expect(entry.length).toBeLessThanOrEqual(40);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a valid ordinary coverage keeps seat, reason and the shallow scope on the summary", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const envelope = JSON.stringify({
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+      coverage: {
+        seatsTotal: 3,
+        seatsCompleted: 1,
+        stoppedReason: "cap",
+        unreviewed: [
+          { seat: "seat-alpha", scope: ["src/a.ts", "src/b.ts"], reason: "cap" },
+          { seat: "seat-beta", scope: ["src/c.ts"], reason: "cap" },
+        ],
+      },
+    });
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(`${envelope}\n`)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-ev10", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const summary = read.evidence!.result!;
+      expect(summary.coverage).toEqual({
+        seatsTotal: 3,
+        seatsCompleted: 1,
+        stoppedReason: "cap",
+        unreviewed: [
+          { seat: "seat-alpha", scope: '["src/a.ts","src/b.ts"]', reason: "cap" },
+          { seat: "seat-beta", scope: '["src/c.ts"]', reason: "cap" },
+        ],
+      });
+      expect(summary.omitted).toEqual(["applied_model", "score_pct"]);
+      expect(summary.omission_complete).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a combined stdout tail cuts by original bytes and never invents a newline", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stdoutText = `${"z".repeat(16_000)}\n${"y".repeat(1_000)}`;
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(stdoutText)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-tail-stdout", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.stdout_bytes).toBe(17_001);
+      expect(evidence.stdout_kept_bytes).toBe(16_384);
+      expect(encoder.encode(evidence.stdout_tail!).byteLength).toBe(16_384);
+      expect(evidence.stdout_tail!.endsWith("y".repeat(1_000))).toBe(true);
+      expect(evidence.stdout_tail!.includes("\n")).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a combined stderr tail cuts by original bytes and keeps the final fragment unterminated", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const stderrText = `${"z".repeat(65_000)}\n${"y".repeat(1_000)}`;
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode(stderrText)]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-tail-stderr", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.stderr_bytes).toBe(66_001);
+      expect(evidence.stderr_kept_bytes).toBe(65_536);
+      expect(evidence.stderr_tail!.endsWith("y".repeat(1_000))).toBe(true);
+      expect(evidence.stderr_tail!.endsWith("\n")).toBe(false);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("an unterminated final stderr line keeps no newline", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    installPaidExec(container, () =>
+      streamedProcess([], streamOf([encoder.encode("warn")]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId: "att-stderr-tail", redact: [] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      expect(evidence.stderr_tail).toBe("warn");
+      expect(evidence.stderr_bytes).toBe(4);
+      expect(evidence.stderr_kept_bytes).toBe(4);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("a scope secret with quotes and backslashes cannot survive JSON encoding", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const attemptId = "att-scope-redaction";
+    const secret = 'tok"en\\escaped-9f3a2b';
+    const envelope = JSON.stringify({
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+      coverage: {
+        seatsTotal: 2,
+        seatsCompleted: 1,
+        stoppedReason: "cap",
+        unreviewed: [{ seat: "seat-a", scope: [`src/${secret}.ts`, "src/b.ts"], reason: "cap" }],
+      },
+    });
+    installPaidExec(container, () =>
+      streamedProcess([encoder.encode(`${envelope}\n`)], streamOf([]), Promise.resolve(0)),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId, redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const db = createMigratedTestD1();
+      const observed = observeSandbox(
+        {
+          provision: async () => ({ kind: "provisioned" }),
+          runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+          runMarked: async () => read,
+          destroyMarked: async () => "destroyed",
+          destroy: async () => {},
+        },
+        {
+          attemptId,
+          progress: {
+            failureStage: "sandbox",
+            secretValues: [secret],
+            runnerStartedAt: undefined,
+            runnerReturned: true,
+          },
+        },
+      );
+      await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [secret] });
+      for (const batch of drainSandboxDiagnostics(attemptId)) await appendAttemptEvents(db, batch);
+      const events = await readAttemptEvents(db, attemptId);
+      const summary = events.find((event) => event.event === "runner_result")!;
+      const coverage = summary.data.coverage as { unreviewed: Array<{ scope: string }> };
+      const storedScope = coverage.unreviewed[0]!.scope;
+      expect(storedScope).not.toContain(secret);
+      const decoded = JSON.parse(storedScope) as string[];
+      expect(decoded.join("\n")).not.toContain(secret);
+      expect(JSON.stringify(decoded)).toContain("[REDACTED]");
+      expect(JSON.stringify(events)).not.toContain(secret);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("redaction-expanded streams over their caps credit zero raw bytes and persist truncation", async () => {
+    reset();
+    const { sandbox, container } = makeDo(true);
+    markerBytes = MARKER;
+    const attemptId = "att-expansion";
+    const secret = "abc";
+    const stdoutText = `${secret.repeat(3_000)}\n`;
+    const stderrText = `${secret.repeat(10_000)}\n`;
+    installPaidExec(container, () =>
+      streamedProcess(
+        [encoder.encode(stdoutText)],
+        streamOf([encoder.encode(stderrText)]),
+        Promise.resolve(0),
+      ),
+    );
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const read = await sandbox.runMarked(
+        MARKER,
+        shellCommand("bun runner.ts"),
+        { deadlineEpochMs: Date.now() + 60_000 },
+        { attemptId, redact: [secret] },
+      );
+      if (read.kind !== "ran") throw new Error(`expected ran, got ${read.kind}`);
+      const evidence = read.evidence!;
+      // Redaction expanded each line past its cap; the retained suffix cannot be
+      // mapped back to original bytes, so nothing is credited.
+      expect(evidence.stdout_bytes).toBe(9_001);
+      expect(evidence.stdout_kept_bytes).toBe(0);
+      expect(evidence.stderr_bytes).toBe(30_001);
+      expect(evidence.stderr_kept_bytes).toBe(0);
+
+      const db = createMigratedTestD1();
+      const observed = observeSandbox(
+        {
+          provision: async () => ({ kind: "provisioned" }),
+          runCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+          runMarked: async () => read,
+          destroyMarked: async () => "destroyed",
+          destroy: async () => {},
+        },
+        {
+          attemptId,
+          progress: {
+            failureStage: "sandbox",
+            secretValues: [secret],
+            runnerStartedAt: undefined,
+            runnerReturned: true,
+          },
+        },
+      );
+      await observed.runMarked(MARKER, shellCommand("bun runner.ts"), {}, { attemptId, redact: [secret] });
+      for (const batch of drainSandboxDiagnostics(attemptId)) await appendAttemptEvents(db, batch);
+      const events = await readAttemptEvents(db, attemptId);
+      const outputs = events.filter((event) => event.event === "sandbox_output");
+      const stdout = outputs.find((event) => event.data.stream === "stdout")!;
+      const stderr = outputs.find((event) => event.data.stream === "stderr")!;
+      expect(stdout.data).toMatchObject({ bytes_total: 9_001, bytes_kept: 0, truncated: true });
+      expect(stderr.data).toMatchObject({ bytes_total: 30_001, bytes_kept: 0, truncated: true });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("the overflow record is reserved so the summary always fits", async () => {
+    const base = (entries: number): ResultSummary => ({
+      result_kind: "review_envelope",
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      score_pct: 90,
+      findings: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
+      coverage: {
+        seatsTotal: entries + 1,
+        seatsCompleted: 1,
+        stoppedReason: "cap",
+        unreviewed: Array.from({ length: entries }, (_, index) => ({
+          seat: `seat-${index}`,
+          // Long scopes leave the trimming loop a shallow slack margin.
+          scope: `["src/${"p".repeat(200)}-${index}.ts"]`,
+          reason: "cap",
+        })),
+      },
+      budget: null,
+      applied_model: null,
+      bytes: 1,
+      sha256: "a".repeat(64),
+      exit_code: 0,
+      omitted: ["applied_model"],
+      omission_complete: true,
+    });
+
+    let sawOverflow = false;
+    for (const entries of [20, 24, 28, 32, 36, 40]) {
+      const bounded = await boundResultSummary(base(entries));
+      const bytes = encoder.encode(JSON.stringify(bounded)).byteLength;
+      expect(bytes).toBeLessThanOrEqual(4_096);
+      if (bounded.omission_complete === false) {
+        sawOverflow = true;
+        expect(bounded.omitted.some((entry) => /^u:\+\d+:[0-9a-f]{12}$/.test(entry))).toBe(true);
+      }
+    }
+    expect(sawOverflow).toBe(true);
   });
 
   test("all cleanup steps share one absolute bound on a stream failure", async () => {

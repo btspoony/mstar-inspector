@@ -12,12 +12,14 @@ import {
   OFFICIAL_WORKSPACE_KEY,
   RECHECK_ASSIGNMENT_KEY,
   REVIEW_LEVEL_KEY,
+  REVIEW_ROUTE_WORKFLOW_KEY,
   RUNTIME_SETTING_DOMAINS,
   SYSTEM_CONCURRENCY_KEY,
   UnknownWorkspaceError,
   getMaintenanceMode,
   isRuntimeSettingKey,
   readOfficialWorkspaceId,
+  reviewRunState,
   setMaintenanceMode,
   setOfficialWorkspace,
 } from "../../src/dashboard/runtime-config-store";
@@ -645,5 +647,62 @@ describe("key domain registry (contract § 7.2.5)", () => {
     ]) {
       expect(isRuntimeSettingKey(key), JSON.stringify(key) ?? String(key)).toBe(false);
     }
+  });
+});
+
+describe("reviewRunState's lazy maintenance read", () => {
+  function seedSetting(db: TestD1, key: string, value: string): void {
+    db.raw
+      .prepare(`INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(key, value, NOW);
+  }
+
+  function seedFlag(db: TestD1, key: string, enabled: 0 | 1): void {
+    db.raw
+      .prepare(`INSERT INTO server_flags (key, enabled, updated_at, updated_by) VALUES (?, ?, ?, 'fixture')`)
+      .run(key, enabled, NOW);
+  }
+
+  /** Counts statements that bind the maintenance flag — the window read's own shape. */
+  function spyOnWindowReads(db: TestD1): { db: TestD1; reads: () => number } {
+    let reads = 0;
+    const spy = {
+      ...db,
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        return new Proxy(statement, {
+          get(target, property, receiver) {
+            if (property === "bind") {
+              return (...values: unknown[]) => {
+                if (values[0] === MAINTENANCE_ENABLED_KEY) reads += 1;
+                return target.bind(...values);
+              };
+            }
+            return Reflect.get(target, property, receiver);
+          },
+        });
+      },
+    } as unknown as TestD1;
+    return { db: spy, reads: () => reads };
+  }
+
+  test("a paused platform answers paused-platform without reading the window", async () => {
+    const db = createMigratedTestD1();
+    seedSetting(db, REVIEW_ROUTE_WORKFLOW_KEY, "on");
+    seedFlag(db, "review_global", 0);
+    const spy = spyOnWindowReads(db);
+
+    expect(await reviewRunState(spy.db)).toMatchObject({ state: "paused-platform" });
+    expect(spy.reads()).toBe(0);
+  });
+
+  test("a running platform still reads the window it must overlay", async () => {
+    const db = createMigratedTestD1();
+    seedSetting(db, REVIEW_ROUTE_WORKFLOW_KEY, "on");
+    seedSetting(db, MAINTENANCE_ENABLED_KEY, "1");
+    const spy = spyOnWindowReads(db);
+
+    expect(await reviewRunState(spy.db)).toMatchObject({ state: "paused-maintenance" });
+    expect(spy.reads()).toBe(1);
   });
 });

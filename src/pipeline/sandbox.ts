@@ -1,9 +1,17 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Container, DurableObjectState, ExecProcess } from "@cloudflare/workers-types";
-import { redactExactSecrets, redactSecrets } from "./redact";
+import { redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import { shellCommand, type ShellCommand } from "./shell-command";
+import {
+  FACT_MAX_ENTRIES,
+  MILESTONE_MAX_ENTRIES,
+  NOTICE_MAX_ENTRIES,
+  RESULT_SUMMARY_MAX_BYTES,
+  STDOUT_TAIL_BYTES,
+} from "../contracts/log-event";
+import { parseBudgetExhaustedSignal, parseReviewOutput } from "../review/schema";
 
 /** The Worker binding shape (pinned; `PipelineEnv.SANDBOX`). */
 export type SandboxBinding = unknown;
@@ -51,7 +59,7 @@ type CommandOpts = {
   stdin?: string;
 };
 
-type ExecDeadlineSpent = { kind: "deadline-spent"; remainingMs: number };
+type ExecDeadlineSpent = { kind: "deadline-spent"; remainingMs: number } & ExecStreamed;
 /**
  * The process was opened and its reply never arrived inside the host timer. The
  * command may have run (and may have written a result), so this is NEVER a
@@ -60,7 +68,7 @@ type ExecDeadlineSpent = { kind: "deadline-spent"; remainingMs: number };
  * `cause` is bounded evidence and NEVER a second discriminant: callers classify
  * on `kind` alone.
  */
-type ExecReplyLost = { kind: "reply-lost"; cause?: string };
+type ExecReplyLost = { kind: "reply-lost"; cause?: string } & ExecStreamed;
 
 /**
  * What `provision` observed inside the DO's exclusive gate. `provisioned` means
@@ -88,13 +96,13 @@ export type ProvisionOutcome =
  * never treated as "nothing ran".
  */
 export type MarkedRun =
-  | { kind: "ran"; stdout: string; stderr: string; exitCode: number }
-  | { kind: "reply-lost"; cause?: string }
+  | ({ kind: "ran"; stdout: string; stderr: string; exitCode: number } & ExecStreamed)
+  | ({ kind: "reply-lost"; cause?: string } & ExecStreamed)
   | { kind: "not-running" }
   | { kind: "marker-mismatch" }
   | { kind: "marker-unreadable" }
   | { kind: "retired" }
-  | { kind: "deadline-spent"; remainingMs: number };
+  | ({ kind: "deadline-spent"; remainingMs: number } & ExecStreamed);
 
 /**
  * The terminal state of a destruction attempt. `destroyed` and `stopped` both
@@ -121,6 +129,61 @@ export type ExecObserve = {
   /** Exact secret values removed before any line reaches a log (SEC-01). */
   redact: readonly string[];
 };
+
+/**
+ * The paid result as the Durable Object saw it while it still held the whole
+ * stdout: the last line is the producer's document, the rest is identity. The
+ * applied model is `null` here — it is written to a side document a later
+ * command reads, so it cannot be known when this exec answers.
+ */
+export type ResultSummary = {
+  result_kind: "review_envelope" | "budget_exhausted_signal";
+  schema: string;
+  verdict: string | null;
+  score_pct: number | null;
+  findings: Record<string, number> | null;
+  /**
+   * Seat coverage in a SHALLOW, writer-survivable shape: `scope` is the
+   * producer's scope list JSON-encoded into one string, because the event
+   * writer drops an array at this nesting depth.
+   */
+  coverage: {
+    seatsTotal: number;
+    seatsCompleted: number;
+    stoppedReason: "cap" | "failed" | null;
+    unreviewed: Array<{ seat: string; scope: string; reason: string }>;
+  } | null;
+  budget: { seatsDispatched: number; seatsStopped: number } | null;
+  applied_model: null;
+  bytes: number;
+  sha256: string;
+  exit_code: number;
+  omitted: string[];
+  /** `false` when the omission list carries an overflow record for unnamed cuts. */
+  omission_complete: boolean;
+};
+
+/**
+ * What the paid exec saw, assembled where the uncut streams are. The Worker
+ * observer never derives these from the bounded tails. `*_kept_bytes` is the
+ * ORIGINAL stream bytes the retained tail represents (never the redacted
+ * text's length), so redaction can neither inflate nor deflate the metadata.
+ */
+export type ExecStreamEvidence = {
+  stdout_bytes: number;
+  stderr_bytes: number;
+  stdout_kept_bytes: number;
+  stderr_kept_bytes: number;
+  stdout_tail: string | null;
+  stderr_tail: string | null;
+  milestones: Array<{ ts_ms: number; runner_event: string; line: string }>;
+  notices: Array<{ notice: string; detail: string }>;
+  facts: Array<{ fact: string; line: string }>;
+  result: ResultSummary | null;
+};
+
+/** Evidence rides only the paid exec; a buffered command never carries it. */
+type ExecStreamed = { evidence?: ExecStreamEvidence | null };
 
 /** The last N bytes of redacted stderr kept for the caller's own evidence. */
 const STDERR_RETAIN_MAX_BYTES = 64 * 1024;
@@ -192,62 +255,176 @@ function runnerLineEvent(line: string): RunnerLineEvent | null {
 }
 
 /**
- * Redact one COMPLETE structured stderr line. JSON is decoded FIRST: an exact
- * credential containing a quote or backslash is escaped by the writer's
- * `JSON.stringify`, so matching the serialized text alone would miss it. Keys,
- * string values, and scalar TEXT are redacted (exact, then shape) and the
- * value re-serialized. Traversal is depth/work bounded and any failure returns
- * `null` (the caller drops that line and emits a marker), so a diagnostic can
- * never turn a completed exec into a lost reply. A key that collides after
- * redaction gets a deterministic `#n` suffix.
+ * Structured stderr lines whose `event` is a deciding runner fact (the closed
+ * `runner_fact.fact` set in `src/contracts/log-event.ts`); `runner_fatal` is
+ * converted to `fatal` before the check, so it is handled beside this set.
  */
-const JSON_MAX_DEPTH = 32;
-const JSON_MAX_NODES = 4_096;
+const RUNNER_FACT_EVENTS: Record<string, true> = Object.freeze({
+  recheck_skipped: true,
+  recheck_fitted: true,
+  recheck_seat_aborted: true,
+  recheck_seat_failed: true,
+  report_skipped: true,
+  report_seat_aborted: true,
+  report_seat_failed: true,
+  credential_pool: true,
+  custom_provider_collision: true,
+});
 
-function redactCompleteJsonLine(line: string, redact: readonly string[]): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
+/** The three plain-text seat lines the runner writes without JSON. */
+const SEAT_ID_MAX_CHARS = 64;
+
+function plainRunnerFact(line: string): { fact: string; line: string } | null {
+  if (line.startsWith("review failed: no usable seat output")) {
+    return { fact: "no_usable_seat", line: line.slice(0, STDERR_LOG_MAX_CHARS) };
   }
-  const budget = { nodes: JSON_MAX_NODES };
-  const redactValue = (value: unknown, depth: number): unknown => {
-    if (budget.nodes <= 0 || depth > JSON_MAX_DEPTH) throw new Error("diagnostic exceeds sanitizer bounds");
-    budget.nodes -= 1;
-    if (typeof value === "string") return redactSecrets(redactExactSecrets(value, redact));
-    if (typeof value === "number" || typeof value === "boolean" || value === null) {
-      // A digit-only credential can be represented as a JSON number; redact the
-      // emitted scalar text, not the (already type-changed) value.
-      const text = value === null ? "null" : String(value);
-      const safe = redactSecrets(redactExactSecrets(text, redact));
-      return safe === text ? value : safe;
-    }
-    if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
-    if (typeof value === "object") {
-      // Own-key-only dictionary, so an own `__proto__` field survives as data.
-      const out = Object.create(null) as Record<string, unknown>;
-      let index = 0;
-      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-        const base = redactSecrets(redactExactSecrets(key, redact));
-        let safeKey = base;
-        let suffix = index;
-        while (Object.prototype.hasOwnProperty.call(out, safeKey)) {
-          safeKey = `${base}#${suffix}`;
-          suffix += 1;
-        }
-        out[safeKey] = redactValue(item, depth + 1);
-        index += 1;
+  if (!line.startsWith("review seat ")) return null;
+  const rest = line.slice("review seat ".length);
+  const capAt = rest.indexOf(" stopped by cap");
+  const lostAt = rest.indexOf(" lost beside");
+  const at = capAt >= 0 ? capAt : lostAt;
+  if (at < 0) return null;
+  const seat = rest.slice(0, at).slice(0, SEAT_ID_MAX_CHARS);
+  const bounded = `review seat ${seat}${rest.slice(at)}`.slice(0, STDERR_LOG_MAX_CHARS);
+  return { fact: capAt >= 0 ? "seat_stopped" : "seat_lost", line: bounded };
+}
+
+/** Lowercase hex SHA-256 of the UTF-8 input (workerd + bun compatible). */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", utf8Encoder.encode(text));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** At most this many dropped seats are named individually; the rest are one counted digest. */
+const OMITTED_SEAT_MAX_ENTRIES = 16;
+/** Hex characters of a seat's SHA-256 digest kept as its stable omission id. */
+const OMITTED_HASH_CHARS = 12;
+/** Space always reserved for the `u:+<count>:<digest>` overflow record. */
+const OMITTED_OVERFLOW_RESERVE_BYTES = 48;
+
+/**
+ * Cut the summary to `RESULT_SUMMARY_MAX_BYTES`, naming every cut: an
+ * unreviewed seat is named by `u:<sha256-prefix>` (bounded, unambiguous), the
+ * `coverage` and `findings` labels are always kept when those fields go, and
+ * once the named seats hit their cap the remaining drops collapse into ONE
+ * explicit `u:+<count>:<digest>` record with `omission_complete = false`.
+ *
+ * The overflow record's space is RESERVED while content is trimmed, so
+ * appending it can never push the serialized summary back over the bound; the
+ * omission truth is never trimmed (its metadata is bounded).
+ *
+ * Exported for the boundary regression.
+ */
+export async function boundResultSummary(summary: ResultSummary): Promise<ResultSummary> {
+  const fits = (): boolean =>
+    utf8Encoder.encode(JSON.stringify(summary)).byteLength + OMITTED_OVERFLOW_RESERVE_BYTES <=
+    RESULT_SUMMARY_MAX_BYTES;
+  const unnamedSeats: string[] = [];
+  let namedSeats = 0;
+  while (!fits()) {
+    const coverage = summary.coverage;
+    if (coverage !== null && coverage.unreviewed.length > 0) {
+      const dropped = coverage.unreviewed[coverage.unreviewed.length - 1]!;
+      summary.coverage = { ...coverage, unreviewed: coverage.unreviewed.slice(0, -1) };
+      if (namedSeats < OMITTED_SEAT_MAX_ENTRIES) {
+        const digest = (await sha256Hex(dropped.seat)).slice(0, OMITTED_HASH_CHARS);
+        summary.omitted.push(`u:${digest}`);
+        namedSeats += 1;
+      } else {
+        unnamedSeats.push(dropped.seat);
       }
-      return out;
+      continue;
     }
-    return value;
-  };
-  try {
-    return JSON.stringify(redactValue(parsed, 0));
-  } catch {
-    return null;
+    if (coverage !== null) {
+      summary.coverage = null;
+      summary.omitted.push("coverage");
+      continue;
+    }
+    if (summary.findings !== null) {
+      summary.findings = null;
+      summary.omitted.push("findings");
+      continue;
+    }
+    break;
   }
+  if (unnamedSeats.length > 0) {
+    const digest = (await sha256Hex(unnamedSeats.join("\u0000"))).slice(0, OMITTED_HASH_CHARS);
+    summary.omitted.push(`u:+${unnamedSeats.length}:${digest}`);
+    summary.omission_complete = false;
+  }
+  return summary;
+}
+
+/**
+ * Parse the paid result from the whole stdout the exec produced. The last
+ * non-blank line is the producer's document: the `mstar.review/v1` envelope or
+ * the budget-exhausted signal. `null` when neither parses — then no
+ * `runner_result` fact exists.
+ */
+async function summarizeResult(
+  stdout: string,
+  exitCode: number,
+  secrets: readonly string[],
+): Promise<ResultSummary | null> {
+  const lines = stdout.trimEnd().split("\n");
+  const last = (lines[lines.length - 1] ?? "").trim();
+  if (last === "") return null;
+  const redactText = (value: string): string => redactSecrets(redactExactSecrets(value, secrets));
+  const identity = {
+    applied_model: null,
+    bytes: utf8Encoder.encode(stdout).byteLength,
+    sha256: await sha256Hex(stdout),
+    exit_code: exitCode,
+    omission_complete: true,
+  } as const;
+  const envelope = parseReviewOutput(last);
+  if (envelope.ok) {
+    const counts: Record<string, number> = { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 };
+    for (const finding of envelope.output.findings) counts[finding.mergeClass] = (counts[finding.mergeClass] ?? 0) + 1;
+    const omitted: string[] = ["applied_model"];
+    const scorePct = envelope.output.tally?.scorePct ?? null;
+    if (scorePct === null) omitted.push("score_pct");
+    return boundResultSummary({
+      result_kind: "review_envelope",
+      schema: envelope.output.schema,
+      verdict: envelope.output.verdict,
+      score_pct: scorePct,
+      findings: counts,
+      coverage:
+        envelope.coverage === null
+          ? null
+          : {
+              seatsTotal: envelope.coverage.seatsTotal,
+              seatsCompleted: envelope.coverage.seatsCompleted,
+              stoppedReason: envelope.coverage.stoppedReason,
+              unreviewed: envelope.coverage.unreviewed.map((entry) => ({
+                seat: redactText(entry.seat),
+                // Redact the raw scope values BEFORE encoding: JSON escaping
+                // would otherwise hide an exact secret from the writer.
+                scope: JSON.stringify(entry.scope.map(redactText)),
+                reason: redactText(entry.reason),
+              })),
+            },
+      budget: null,
+      ...identity,
+      omitted,
+    });
+  }
+  const signal = parseBudgetExhaustedSignal(last);
+  if (signal.ok) {
+    return boundResultSummary({
+      result_kind: "budget_exhausted_signal",
+      schema: signal.signal.schema,
+      verdict: null,
+      score_pct: null,
+      findings: null,
+      coverage: null,
+      budget: { seatsDispatched: signal.signal.seatsDispatched, seatsStopped: signal.signal.seatsStopped },
+      ...identity,
+      omitted: ["applied_model", "score_pct"],
+    });
+  }
+  return null;
 }
 
 /** Terminal event for a paid exec whose dispatch never produced a process. */
@@ -434,7 +611,7 @@ export class SandboxV1 extends DurableObject {
         const current = await this.readMarker(container, deadlineEpochMs);
         if (current.kind === "unreadable") return { kind: "unavailable" };
         if (current.kind !== "bytes" || current.text !== marker) {
-          const written = await this.writeMarker(container, marker, markerOpts, deadlineEpochMs);
+          const written = await this.writeMarker(container, markerOpts, deadlineEpochMs);
           if (!written) return { kind: "unavailable" };
         }
         const confirmed = await this.readMarker(container, deadlineEpochMs);
@@ -525,6 +702,7 @@ export class SandboxV1 extends DurableObject {
         return {
           kind: "reply-lost",
           cause: execCause(err, openedAtMs, execSensitiveValues(command, opts)),
+          ...(observe === undefined ? {} : { evidence: null }),
         };
       }
     });
@@ -578,7 +756,6 @@ export class SandboxV1 extends DurableObject {
 
   private async writeMarker(
     container: Container,
-    marker: string,
     opts: { env: Record<string, string> },
     deadlineEpochMs: number,
   ): Promise<boolean> {
@@ -623,7 +800,11 @@ export class SandboxV1 extends DurableObject {
     const stdinPayload = prepared === undefined ? this.assertBounds(command, opts) : prepared.stdin;
     const deadlineMs = opts?.deadlineEpochMs;
     if (deadlineMs !== undefined && deadlineMs - Date.now() <= KILL_GRACE_MS) {
-      return { kind: "deadline-spent", remainingMs: deadlineMs - Date.now() };
+      return {
+        kind: "deadline-spent",
+        remainingMs: deadlineMs - Date.now(),
+        ...(observe === undefined ? {} : { evidence: null }),
+      };
     }
     const argv =
       deadlineMs === undefined
@@ -668,14 +849,18 @@ export class SandboxV1 extends DurableObject {
     if (opened === AWAIT_EXPIRED) {
       const cause = constantCause("the host timer expired before the exec dispatch answered", openedAtMs);
       if (observe !== undefined) emitExecLost(observe, cause);
-      return { kind: "reply-lost", cause };
+      return { kind: "reply-lost", cause, ...(observe === undefined ? {} : { evidence: null }) };
     }
     const process = opened;
     if (observe !== undefined) {
       try {
         return await this.execStreaming(process, openedAtMs, deadlineMs, stdinPayload, observe, describeError);
       } catch (err) {
-        return { kind: "reply-lost", cause: describeError(err) };
+        // A stream failure thrown out of the drain still carries what the
+        // evidence assembly attached before rethrowing, so the caller
+        // classifies the same reply lost AND records the bytes seen up to it.
+        const failed = err as Error & { evidence?: ExecStreamEvidence | null };
+        return { kind: "reply-lost", cause: describeError(err), evidence: failed.evidence ?? null };
       }
     }
     const drained = process.output();
@@ -739,7 +924,9 @@ export class SandboxV1 extends DurableObject {
     const log = (fields: Record<string, unknown>): void => {
       console.log(JSON.stringify({ attempt: observe.attemptId, ...fields }));
     };
-    const retained: string[] = [];
+    /** One retained piece of a stream: redacted text plus the original bytes it covers. */
+    type TailSegment = { text: string; rawBytes: number; clean: boolean };
+    const retained: TailSegment[] = [];
     let retainedStart = 0;
     let retainedBytes = 0;
     let stderrSeen = 0;
@@ -764,27 +951,183 @@ export class SandboxV1 extends DurableObject {
       if (escaped !== "" && escaped !== value) exactValues.push(escaped);
     }
 
+    // The paid exec's evidence is maintained as bytes arrive (never awaited
+    // inside the readers): byte counts, the redacted stdout tail, milestones,
+    // forwarding/redaction notices and the deciding runner facts.
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutPending = "";
+    const stdoutSegments: TailSegment[] = [];
+    let stdoutTailStart = 0;
+    let stdoutTailBytes = 0;
+    const milestones: ExecStreamEvidence["milestones"] = [];
+    const notices: ExecStreamEvidence["notices"] = [];
+    let noticesDropped = 0;
+    const facts: ExecStreamEvidence["facts"] = [];
+    let factsDropped = 0;
+
+    const redactLine = (line: string): string | null => {
+      if (looksStructured(line)) return redactCompleteJsonLine(line, exactValues);
+      if (hasJsonEscapes(line)) return null;
+      return redactSecrets(redactExactSecrets(line, exactValues));
+    };
+    const pushNotice = (notice: string, detail: string): void => {
+      if (notices.length < NOTICE_MAX_ENTRIES) {
+        notices.push({ notice, detail });
+        return;
+      }
+      const last = notices[NOTICE_MAX_ENTRIES - 1]!;
+      if (last.notice === "truncated") {
+        noticesDropped += 1;
+        last.detail = `${noticesDropped} dropped`;
+        return;
+      }
+      // The evicted retained entry AND the rejected one are both unrepresented.
+      noticesDropped += 2;
+      notices[NOTICE_MAX_ENTRIES - 1] = { notice: "truncated", detail: `${noticesDropped} dropped` };
+    };
+    const pushFact = (fact: string, line: string): void => {
+      if (facts.length < FACT_MAX_ENTRIES) {
+        facts.push({ fact, line });
+        return;
+      }
+      const last = facts[FACT_MAX_ENTRIES - 1]!;
+      if (last.fact === "truncated") {
+        factsDropped += 1;
+        last.line = `${factsDropped} dropped`;
+        return;
+      }
+      factsDropped += 2;
+      facts[FACT_MAX_ENTRIES - 1] = { fact: "truncated", line: `${factsDropped} dropped` };
+    };
+
     const tailByBytes = (text: string, maxBytes: number): string => {
       const bytes = utf8Encoder.encode(text);
       if (bytes.byteLength <= maxBytes) return text;
       return utf8.decode(bytes.slice(bytes.byteLength - maxBytes)).replace(/^\uFFFD+/, "");
     };
-    const retain = (line: string): void => {
-      // Reserve one byte for the newline this line contributes.
-      const bounded = tailByBytes(line, STDERR_RETAIN_MAX_BYTES - 2);
-      retained.push(bounded);
-      retainedBytes += utf8Encoder.encode(bounded).byteLength + 1;
-      while (retainedBytes > STDERR_RETAIN_MAX_BYTES && retainedStart < retained.length) {
-        const evicted = retained[retainedStart]!;
-        retainedBytes -= utf8Encoder.encode(evicted).byteLength + 1;
-        // Release the reference immediately; compaction can wait.
-        retained[retainedStart] = "";
-        retainedStart += 1;
+    /**
+     * The last `limit` bytes of the joined segments, with the ORIGINAL bytes
+     * those stored bytes represent. A segment whose redaction changed its text
+     * (`clean: false`) cannot be mapped back byte-for-byte, so a partial cut of
+     * one credits nothing; a clean segment credits exactly what survived.
+     */
+    const tailBySegments = (
+      segments: ReadonlyArray<TailSegment>,
+      limit: number,
+      total: number,
+    ): { text: string | null; rawBytes: number } => {
+      const parts: string[] = [];
+      let remaining = limit;
+      let raw = 0;
+      for (let index = segments.length - 1; index >= 0 && remaining > 0; index -= 1) {
+        const segment = segments[index]!;
+        const bytes = utf8Encoder.encode(segment.text).byteLength;
+        if (bytes <= remaining) {
+          parts.unshift(segment.text);
+          // A fully retained segment represents its whole original content,
+          // whatever redaction did to the text.
+          raw += segment.rawBytes;
+          remaining -= bytes;
+          continue;
+        }
+        parts.unshift(tailByBytes(segment.text, remaining));
+        raw += segment.clean ? Math.min(segment.rawBytes, remaining) : 0;
+        remaining = 0;
       }
+      const text = parts.join("");
+      return text === "" ? { text: null, rawBytes: 0 } : { text, rawBytes: Math.min(raw, total) };
+    };
+    /**
+     * Keep the retained segments within `limit` by trimming the OLDEST
+     * segment's head. A clean segment maps byte-for-byte, so its original-byte
+     * credit shrinks by exactly the removed text; a redaction-changed segment
+     * cannot be mapped and is dropped whole.
+     */
+    const enforceRetainedBound = (
+      segments: TailSegment[],
+      start: number,
+      total: number,
+      limit: number,
+    ): { start: number; total: number } => {
+      while (total > limit && start < segments.length) {
+        const first = segments[start]!;
+        const bytes = utf8Encoder.encode(first.text).byteLength;
+        const excess = total - limit;
+        if (bytes <= excess || !first.clean) {
+          total -= bytes;
+          segments[start] = { text: "", rawBytes: 0, clean: true };
+          start += 1;
+          continue;
+        }
+        const text = tailByBytes(first.text, bytes - excess);
+        const removed = bytes - utf8Encoder.encode(text).byteLength;
+        segments[start] = { text, rawBytes: Math.max(0, first.rawBytes - removed), clean: true };
+        total -= removed;
+      }
+      return { start, total };
+    };
+    const retain = (text: string, rawBytes: number, clean: boolean): void => {
+      const bounded = tailByBytes(text, STDERR_RETAIN_MAX_BYTES);
+      const cut = bounded !== text;
+      retained.push({
+        text: bounded,
+        // A redaction-changed segment that had to be cut cannot be mapped to an
+        // original suffix at all: credit nothing. A clean one keeps its suffix.
+        rawBytes: cut ? (clean ? Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength) : 0) : rawBytes,
+        clean: clean && !cut,
+      });
+      retainedBytes += utf8Encoder.encode(bounded).byteLength;
+      const boundedState = enforceRetainedBound(retained, retainedStart, retainedBytes, STDERR_RETAIN_MAX_BYTES);
+      retainedStart = boundedState.start;
+      retainedBytes = boundedState.total;
       if (retainedStart > 512) {
         retained.splice(0, retainedStart);
         retainedStart = 0;
       }
+    };
+    const retainStdout = (text: string, rawBytes: number, clean: boolean): void => {
+      const bounded = tailByBytes(text, STDOUT_TAIL_BYTES);
+      const cut = bounded !== text;
+      stdoutSegments.push({
+        text: bounded,
+        rawBytes: cut ? (clean ? Math.min(rawBytes, utf8Encoder.encode(bounded).byteLength) : 0) : rawBytes,
+        clean: clean && !cut,
+      });
+      stdoutTailBytes += utf8Encoder.encode(bounded).byteLength;
+      const boundedState = enforceRetainedBound(stdoutSegments, stdoutTailStart, stdoutTailBytes, STDOUT_TAIL_BYTES);
+      stdoutTailStart = boundedState.start;
+      stdoutTailBytes = boundedState.total;
+      if (stdoutTailStart > 512) {
+        stdoutSegments.splice(0, stdoutTailStart);
+        stdoutTailStart = 0;
+      }
+    };
+    const consumeStdout = (text: string): void => {
+      stdoutPending += text;
+      let index = stdoutPending.indexOf("\n");
+      while (index >= 0) {
+        const line = stdoutPending.slice(0, index);
+        stdoutPending = stdoutPending.slice(index + 1);
+        const safe = redactLine(line);
+        if (safe !== null) retainStdout(`${safe}\n`, utf8Encoder.encode(line).byteLength + 1, safe === line);
+        index = stdoutPending.indexOf("\n");
+      }
+    };
+    const stdoutTail = (): { text: string | null; rawBytes: number } => {
+      const segments = stdoutSegments.slice(stdoutTailStart);
+      if (stdoutPending !== "") {
+        const safe = redactLine(stdoutPending);
+        // An unterminated fragment keeps its exact bytes: no newline is invented.
+        if (safe !== null) {
+          segments.push({
+            text: safe,
+            rawBytes: utf8Encoder.encode(stdoutPending).byteLength,
+            clean: safe === stdoutPending,
+          });
+        }
+      }
+      return tailBySegments(segments, STDOUT_TAIL_BYTES, stdoutBytes);
     };
     const pendingEvidence = (): string => {
       if (stderrPending === "") return "";
@@ -793,6 +1136,7 @@ export class SandboxV1 extends DurableObject {
         if (!oversizedReported) {
           oversizedReported = true;
           log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+          pushNotice("stderr_oversized", `max_bytes=${STDERR_PENDING_MAX_BYTES}`);
         }
         return PENDING_TRUNCATED_MARKER;
       }
@@ -803,22 +1147,79 @@ export class SandboxV1 extends DurableObject {
         if (safe !== null) return safe;
         if (!incompletePendingReported) {
           incompletePendingReported = true;
-          log({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(stderrPending).byteLength });
+          const bytes = utf8Encoder.encode(stderrPending).byteLength;
+          log({ event: "runner_stderr_incomplete", bytes });
+          pushNotice("stderr_incomplete", `bytes=${bytes}`);
         }
         return "";
       }
       return redactSecrets(redactExactSecrets(stderrPending, exactValues));
     };
+    /** Original bytes the pending fragment contributes to the persisted tail. */
+    const pendingRawBytes = (): number => {
+      if (stderrPending === "" || pendingOversized) return 0;
+      if (looksStructured(stderrPending)) {
+        return redactCompleteJsonLine(stderrPending, exactValues) === null
+          ? 0
+          : utf8Encoder.encode(stderrPending).byteLength;
+      }
+      if (hasJsonEscapes(stderrPending)) return 0;
+      return utf8Encoder.encode(stderrPending).byteLength;
+    };
+    const stderrTail = (): { text: string | null; rawBytes: number } => {
+      const segments = retained.slice(retainedStart);
+      if (stderrPending !== "") {
+        const pending = pendingEvidence();
+        if (pending !== "") {
+          segments.push({
+            text: pending,
+            rawBytes: pendingRawBytes(),
+            clean: pending === stderrPending,
+          });
+        }
+      }
+      return tailBySegments(segments, STDERR_RETAIN_MAX_BYTES, stderrBytes);
+    };
     const recentStderr = (): string =>
-      (
-        retained
-          .slice(retainedStart)
-          .map((line) => `${line}\n`)
-          .join("") + pendingEvidence()
-      ).slice(-EXEC_LOST_EVIDENCE_MAX_CHARS);
-    const lost = (cause: string): ExecReplyLost => {
+      (retained
+        .slice(retainedStart)
+        .map((segment) => segment.text)
+        .join("") + pendingEvidence()).slice(-EXEC_LOST_EVIDENCE_MAX_CHARS);
+    const buildEvidence = async (
+      exitCode: number | null,
+      rawStdout?: string,
+    ): Promise<ExecStreamEvidence | null> => {
+      try {
+        const stdout = stdoutTail();
+        const stderr = stderrTail();
+        return {
+          stdout_bytes: stdoutBytes,
+          stderr_bytes: stderrBytes,
+          stdout_kept_bytes: stdout.rawBytes,
+          stderr_kept_bytes: stderr.rawBytes,
+          stdout_tail: stdout.text,
+          stderr_tail: stderr.text,
+          milestones,
+          notices,
+          facts,
+          result:
+            exitCode === null
+              ? null
+              : await summarizeResult(rawStdout ?? mergeStdout(), exitCode, exactValues),
+        };
+      } catch {
+        // Evidence assembly is a diagnostic: a failure is `null`, never a
+        // changed outcome.
+        return null;
+      }
+    };
+    const lost = async (cause: string): Promise<ExecReplyLost> => {
       log({ event: "runner_exec_lost", cause, recent_stderr: recentStderr() });
-      return { kind: "reply-lost", cause: constantCause(cause, openedAtMs) };
+      return {
+        kind: "reply-lost",
+        cause: constantCause(cause, openedAtMs),
+        evidence: await buildEvidence(null),
+      };
     };
 
     const forwardNotice = (fields: Record<string, unknown>): void => {
@@ -827,6 +1228,7 @@ export class SandboxV1 extends DurableObject {
       if (stderrSeen > STDERR_LOG_MAX_LINES) {
         capped = true;
         log({ event: "runner_stderr_capped", max_lines: STDERR_LOG_MAX_LINES });
+        pushNotice("stderr_capped", `max_lines=${STDERR_LOG_MAX_LINES}`);
         return;
       }
       log(fields);
@@ -839,6 +1241,7 @@ export class SandboxV1 extends DurableObject {
         if (!progressCapped) {
           progressCapped = true;
           log({ event: "runner_progress_capped", max_lines: PROGRESS_LOG_MAX_LINES });
+          pushNotice("progress_capped", `max_lines=${PROGRESS_LOG_MAX_LINES}`);
         }
         return;
       }
@@ -850,6 +1253,7 @@ export class SandboxV1 extends DurableObject {
         if (!heartbeatCapped) {
           heartbeatCapped = true;
           log({ event: "runner_heartbeat_capped", max_lines: HEARTBEAT_LOG_MAX_LINES });
+          pushNotice("heartbeat_capped", `max_lines=${HEARTBEAT_LOG_MAX_LINES}`);
         }
         return;
       }
@@ -857,7 +1261,7 @@ export class SandboxV1 extends DurableObject {
       log({ event: "runner_heartbeat", line: safe.slice(0, STDERR_LOG_MAX_CHARS) });
     };
 
-    const onStderrLine = (raw: string, oversized: boolean): void => {
+    const onStderrLine = (raw: string, oversized: boolean, terminated: boolean): void => {
       if (raw.includes(EXEC_DEADLINE_REFUSED_SENTINEL)) refused = true;
       if (oversized) {
         // The head was trimmed before any redaction could prove the remainder
@@ -865,6 +1269,7 @@ export class SandboxV1 extends DurableObject {
         if (!oversizedReported) {
           oversizedReported = true;
           log({ event: "runner_stderr_oversized", max_bytes: STDERR_PENDING_MAX_BYTES });
+          pushNotice("stderr_oversized", `max_bytes=${STDERR_PENDING_MAX_BYTES}`);
         }
         return;
       }
@@ -872,15 +1277,25 @@ export class SandboxV1 extends DurableObject {
         const safe = looksStructured(raw) ? redactCompleteJsonLine(raw, exactValues) : null;
         if (safe === null) {
           forwardNotice({ event: "runner_stderr_incomplete", bytes: utf8Encoder.encode(raw).byteLength });
+          pushNotice("stderr_incomplete", `bytes=${utf8Encoder.encode(raw).byteLength}`);
           return;
         }
-        retain(safe);
+        // Only a line the stream actually terminated contributes a newline.
+        retain(terminated ? `${safe}\n` : safe, utf8Encoder.encode(raw).byteLength + (terminated ? 1 : 0), safe === raw);
+        recordStructuredFact(raw, safe);
         const progressEvent = runnerLineEvent(raw);
-        if (progressEvent === "runner_heartbeat") {
-          forwardHeartbeat(safe);
-          return;
-        }
         if (progressEvent !== null) {
+          if (milestones.length < MILESTONE_MAX_ENTRIES) {
+            milestones.push({
+              ts_ms: Date.now(),
+              runner_event: progressEvent,
+              line: safe.slice(0, STDERR_LOG_MAX_CHARS),
+            });
+          }
+          if (progressEvent === "runner_heartbeat") {
+            forwardHeartbeat(safe);
+            return;
+          }
           forwardProgress(safe);
           return;
         }
@@ -888,8 +1303,26 @@ export class SandboxV1 extends DurableObject {
         return;
       }
       const safe = redactSecrets(redactExactSecrets(raw, exactValues));
-      retain(safe);
+      retain(terminated ? `${safe}\n` : safe, utf8Encoder.encode(raw).byteLength + (terminated ? 1 : 0), safe === raw);
+      const plainFact = plainRunnerFact(safe);
+      if (plainFact !== null) pushFact(plainFact.fact, plainFact.line);
       forwardStderr(safe);
+    };
+    const recordStructuredFact = (raw: string, safe: string): void => {
+      let parsed: { event?: unknown; kind?: unknown };
+      try {
+        parsed = JSON.parse(raw) as { event?: unknown; kind?: unknown };
+      } catch {
+        return;
+      }
+      if (parsed.event === "runner_fatal") {
+        const kind = parsed.kind === "unhandled_rejection" ? "unhandled_rejection" : "uncaught_exception";
+        pushFact("fatal", `${kind}: ${safe}`.slice(0, STDERR_LOG_MAX_CHARS));
+        return;
+      }
+      if (typeof parsed.event === "string" && Object.hasOwn(RUNNER_FACT_EVENTS, parsed.event)) {
+        pushFact(parsed.event, safe.slice(0, STDERR_LOG_MAX_CHARS));
+      }
     };
 
     // Split complete lines FIRST, then apply the logical-line byte ceiling
@@ -903,7 +1336,7 @@ export class SandboxV1 extends DurableObject {
         stderrPending = stderrPending.slice(index + 1);
         const oversized = pendingOversized || utf8Encoder.encode(line).byteLength > STDERR_PENDING_MAX_BYTES;
         pendingOversized = false;
-        onStderrLine(line, oversized);
+        onStderrLine(line, oversized, true);
         index = stderrPending.indexOf("\n");
       }
       if (utf8Encoder.encode(stderrPending).byteLength > STDERR_PENDING_MAX_BYTES) {
@@ -913,14 +1346,32 @@ export class SandboxV1 extends DurableObject {
     };
 
     const stdoutChunks: Uint8Array[] = [];
+    const mergeStdout = (): string => {
+      const total = stdoutChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of stdoutChunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return utf8.decode(merged);
+    };
     const stdoutReader = process.stdout?.getReader() ?? null;
     const stderrReader = process.stderr?.getReader() ?? null;
     const stdoutDone = (async (): Promise<void> => {
       if (stdoutReader === null) return;
+      const decoder = new TextDecoder();
       for (;;) {
         const { done, value } = await stdoutReader.read();
-        if (done) return;
-        if (value !== undefined) stdoutChunks.push(value);
+        if (done) {
+          consumeStdout(decoder.decode());
+          return;
+        }
+        if (value !== undefined) {
+          stdoutBytes += value.byteLength;
+          stdoutChunks.push(value);
+          consumeStdout(decoder.decode(value, { stream: true }));
+        }
       }
     })();
     const stderrDone = (async (): Promise<void> => {
@@ -932,13 +1383,14 @@ export class SandboxV1 extends DurableObject {
           consume(decoder.decode());
           break;
         }
+        if (value !== undefined) stderrBytes += value.byteLength;
         consume(decoder.decode(value, { stream: true }));
       }
       if (stderrPending !== "") {
         const oversized = pendingOversized;
         const line = stderrPending;
         stderrPending = "";
-        onStderrLine(line, oversized);
+        onStderrLine(line, oversized, false);
       }
     })();
 
@@ -1012,6 +1464,12 @@ export class SandboxV1 extends DurableObject {
       await releaseStdin(true, cleanupDeadline);
       await cancelReaders(cleanupDeadline);
       log({ event: "runner_exec_lost", cause: describeError(err), recent_stderr: recentStderr() });
+      // The throw keeps its classification; the evidence rides the error so
+      // `execCommand` returns it beside the same reply-lost answer. A frozen
+      // error object cannot carry it — that may not change the error thrown.
+      try {
+        (err as Error & { evidence?: ExecStreamEvidence | null }).evidence = await buildEvidence(null);
+      } catch {}
       throw err;
     }
     await releaseStdin(false);
@@ -1021,21 +1479,19 @@ export class SandboxV1 extends DurableObject {
         cause: "exec stdin closed before the payload was delivered",
         recent_stderr: recentStderr(),
       });
+      const carrier = stdinFailure as Error & { evidence?: ExecStreamEvidence | null };
+      try {
+        carrier.evidence = await buildEvidence(null);
+      } catch {}
       throw stdinFailure;
     }
     if (exitCode === 125 && refused) {
-      return { kind: "deadline-spent", remainingMs: 0 };
+      return { kind: "deadline-spent", remainingMs: 0, evidence: await buildEvidence(exitCode) };
     }
-    const total = stdoutChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of stdoutChunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+    const stdout = mergeStdout();
     const stderrText = retained
       .slice(retainedStart)
-      .map((line) => `${line}\n`)
+      .map((segment) => segment.text)
       .join("");
     const stdinNote = stdinFailure === undefined ? "" : `exec stdin: ${stdinFailure.message}`;
     const combined =
@@ -1045,9 +1501,10 @@ export class SandboxV1 extends DurableObject {
           ? stdinNote
           : `${stderrText.trimEnd()}\n${stdinNote}`;
     return {
-      stdout: utf8.decode(merged),
+      stdout,
       stderr: combined === "" ? "" : tailByBytes(combined, STDERR_RETAIN_MAX_BYTES),
       exitCode,
+      evidence: await buildEvidence(exitCode, stdout),
     };
   }
 

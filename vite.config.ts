@@ -1,15 +1,43 @@
 import path from "node:path";
+import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { APP_ASSET_CACHE_CONTROL } from "./src/spa/routes.ts";
 
 const spaRoot = fileURLToPath(new URL("./src/spa", import.meta.url));
 /** The module's single public entry; the alias resolves to this file, not the directory. */
 const designSystemPath = fileURLToPath(new URL("./src/design-system/index.ts", import.meta.url));
+/**
+ * `src/i18n/t.ts` seeds its synchronous fallback (unit tests, scripts) from
+ * `./fallback`. The browser entry awaits its active-locale chunk before the
+ * first render, so the client build swaps in an empty module: the fallback's
+ * dictionaries never enter the initial JS graph.
+ */
+const i18nFallbackStubPath = fileURLToPath(new URL("./src/i18n/fallback.stub.ts", import.meta.url));
+
+/**
+ * The hashed bundle is served straight from the Workers assets edge
+ * (route-scoped run_worker_first), so its immutable policy ships with the
+ * static output instead of a Worker response.
+ */
+function appAssetHeaders(): Plugin {
+  return {
+    name: "mstar-app-assets-headers",
+    apply: "build",
+    writeBundle(options) {
+      if (!options.dir) return;
+      writeFileSync(
+        path.join(options.dir, "_headers"),
+        `/app-assets/*\n  Cache-Control: ${APP_ASSET_CACHE_CONTROL}\n`,
+      );
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), appAssetHeaders()],
   resolve: {
     alias: [
       // Single door into the design system: the module's own index.ts. A
@@ -20,6 +48,7 @@ export default defineConfig({
       // fails, which is what the boundary test asserts statically.
       { find: /^@design-system$/, replacement: designSystemPath },
       { find: /^@\//, replacement: `${spaRoot}/` },
+      { find: /^\.\/fallback$/, replacement: i18nFallbackStubPath },
     ],
   },
   root: "src/spa",

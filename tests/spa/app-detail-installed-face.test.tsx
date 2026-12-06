@@ -216,7 +216,6 @@ function renderFace(
       locale: "en",
       appId: "app-demo",
       payload,
-      groups: [],
       notice: null,
       search: SEARCH,
       from,

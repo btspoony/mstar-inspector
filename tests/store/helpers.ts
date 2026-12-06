@@ -245,6 +245,75 @@ function wrapDb(db: Database): TestD1 {
 export type TestD1 = D1Like & { raw: Database; readonly boundValueCounts?: readonly number[] };
 
 /**
+ * A `TestD1` that also answers `withSession`, which the production routes
+ * probe: every opened session reports ONE fixed bookmark and records its
+ * constraint, so a route's primary-vs-replica choice and its `X-D1-Bookmark`
+ * propagation are observable while statements run on the same database.
+ */
+export type SessionSpyD1 = TestD1 & {
+  withSession(constraintOrBookmark?: string): {
+    prepare(query: string): D1StatementLike;
+    batch(statements: D1StatementLike[]): Promise<D1BatchResult[]>;
+    getBookmark(): string | null;
+  };
+};
+
+/** Options for {@link withSessionSpy}, which needs no seam by default. */
+export type SessionSpyOptions = {
+  /**
+   * Answer one query from the session instead of the database — a replica that
+   * has not caught up with the primary binding the route also reads.
+   */
+  sessionPrepare?: (query: string) => D1StatementLike | null;
+};
+
+/** Wrap `db` with a `withSession` that records each constraint it is opened with. */
+export function withSessionSpy(
+  db: TestD1,
+  bookmark: string | null = "bm-session-1",
+  options: SessionSpyOptions = {},
+): { db: SessionSpyD1; constraints: string[] } {
+  const constraints: string[] = [];
+  const session = {
+    prepare: (query: string): D1StatementLike =>
+      options.sessionPrepare?.(query) ?? db.prepare(query),
+    batch: (statements: D1StatementLike[]): Promise<D1BatchResult[]> => db.batch(statements),
+    getBookmark: (): string | null => bookmark,
+  };
+  const handle: SessionSpyD1 = {
+    raw: db.raw,
+    boundValueCounts: db.boundValueCounts,
+    prepare: (query) => db.prepare(query),
+    batch: (statements) => db.batch(statements),
+    withSession: (constraintOrBookmark = "first-unconstrained") => {
+      constraints.push(constraintOrBookmark);
+      return session;
+    },
+  };
+  return { db: handle, constraints };
+}
+
+/**
+ * The runtime-settings answer of a replica that has not yet seen the operator
+ * close the window: no maintenance rows, so the window reads as off.
+ */
+export function staleMaintenanceStatement(): D1StatementLike {
+  const statement: D1StatementLike = {
+    bind: () => statement,
+    async first<T>() {
+      return null as T | null;
+    },
+    async all<T>() {
+      return { results: [] as T[] };
+    },
+    async run<T>() {
+      return { results: [] as T[], meta: { changes: 0, last_row_id: 0 } };
+    },
+  };
+  return statement;
+}
+
+/**
  * Create a fresh in-memory D1-like database with the earliest
  * review-store schema (0001 + 0002) applied. Each call returns an
  * independent database (tests must not share state). The underlying

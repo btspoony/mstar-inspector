@@ -200,7 +200,38 @@ GROUP BY reason`;
 const GITHUB_RATE_LIMITED_SQL = `SELECT COUNT(*) AS count
 FROM review_failures
 WHERE created_at > datetime('now', '-24 hours')
-  AND error LIKE ?`;
+  AND substr(error, 1, length(?1)) = ?1`;
+
+/** The trailing-24h admission-drop counts, ready for a caller's batch. */
+export function admissionDropsStatement(db: D1Like): D1StatementLike {
+  return db.prepare(ADMISSION_DROP_SQL);
+}
+
+/**
+ * The trailing-24h GitHub rate-limit count, ready for a caller's batch. It
+ * matches the prefix with `substr`, never `LIKE`: a wildcard pattern over a
+ * long stored `error` makes D1 refuse the query as too complex, and that would
+ * take the caller's whole read down.
+ */
+export function githubRateLimitedStatement(db: D1Like): D1StatementLike {
+  return db.prepare(GITHUB_RATE_LIMITED_SQL).bind(GITHUB_RATE_LIMIT_PREFIX);
+}
+
+/** One count per admission-refusal reason; an absent reason is 0. */
+export function parseAdmissionDrops(
+  rows: ReadonlyArray<{ reason: AdmissionDropReason; drops: number }>,
+): AdmissionDropCounts {
+  const counts = Object.fromEntries(
+    ADMISSION_DROP_REASONS.map((reason) => [reason, 0]),
+  ) as AdmissionDropCounts;
+  for (const row of rows) counts[row.reason] = row.drops;
+  return counts;
+}
+
+/** The rate-limit row a read answered, or 0 when it answered none. */
+export function parseGithubRateLimited(row: { count: number } | null | undefined): number {
+  return row?.count ?? 0;
+}
 
 /** `review_failures.stage` is a producer vocabulary — reject anything off it before writing. */
 export function assertFailureStage(stage: string): void {
@@ -319,22 +350,16 @@ export function createFailureStore(db: D1Like): FailureStoreWithCounts {
     },
 
     async countAdmissionDrops24h(): Promise<AdmissionDropCounts> {
-      const { results } = await db
-        .prepare(ADMISSION_DROP_SQL)
-        .all<{ reason: AdmissionDropReason; drops: number }>();
-      const counts = Object.fromEntries(
-        ADMISSION_DROP_REASONS.map((reason) => [reason, 0]),
-      ) as AdmissionDropCounts;
-      for (const row of results) counts[row.reason] = row.drops;
-      return counts;
+      const { results } = await admissionDropsStatement(db).all<{
+        reason: AdmissionDropReason;
+        drops: number;
+      }>();
+      return parseAdmissionDrops(results);
     },
 
     async countGithubRateLimited24h(): Promise<number> {
-      const row = await db
-        .prepare(GITHUB_RATE_LIMITED_SQL)
-        .bind(`${GITHUB_RATE_LIMIT_PREFIX}%`)
-        .first<{ count: number }>();
-      return row?.count ?? 0;
+      const row = await githubRateLimitedStatement(db).first<{ count: number }>();
+      return parseGithubRateLimited(row);
     },
   };
 }

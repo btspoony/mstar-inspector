@@ -10,6 +10,7 @@ import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
 import { matchSpaRoute } from "./routes";
+import { clearQueryCache } from "./query-cache";
 import { buildNavbarModel, buildSidebarModel, buildWorkspaceSwitcherModel } from "./shell";
 import { useLiveMemberships, WorkspaceMembershipsProvider } from "./workspace-memberships";
 
@@ -102,7 +103,9 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             ) : null}
             {boot.login ? (
               <Button asChild variant="ghost" size="sm">
-                <a href="/dashboard/logout">{navbar.logoutLabel}</a>
+                <a href="/dashboard/logout" onClick={() => clearQueryCache()}>
+                  {navbar.logoutLabel}
+                </a>
               </Button>
             ) : null}
           </div>

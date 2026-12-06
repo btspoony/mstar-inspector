@@ -60,7 +60,7 @@ type SectionProps = { scope: ReadScope; windowDays: string; repo?: string };
 
 async function mount(
   props: SectionProps,
-  respond: (url: string) => Response,
+  respond: (url: string) => Response | Promise<Response>,
 ): Promise<{
   container: DomHTMLElement;
   calls: string[];
@@ -301,6 +301,44 @@ describe("TokenUsageSection", () => {
     }
   });
 
+  test("a window switch keeps the settled charts mounted while the new window loads", async () => {
+    const held = Promise.withResolvers<void>();
+    const page = await mount(
+      { scope: { kind: "target", targetId: "t-1" }, windowDays: "30" },
+      (url) => (url.includes("window=7") ? held.promise.then(() => json(USAGE)) : json(USAGE)),
+    );
+    try {
+      expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
+      await page.rerender({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" });
+      // The new read is still in flight: the settled charts and table remain
+      // mounted instead of collapsing into a loading paragraph.
+      expect(page.container.querySelector('[data-slot="token-usage-skeleton"]')).toBeNull();
+      expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
+      expect(providerRows(page.container)).toHaveLength(2);
+      held.resolve();
+      await page.rerender({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" });
+      expect(providerRows(page.container)).toHaveLength(2);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("a cold read owns the chart height with a skeleton, not a bare loading line", async () => {
+    const held = Promise.withResolvers<void>();
+    const page = await mount(
+      { scope: { kind: "target", targetId: "t-1" }, windowDays: "30" },
+      () => held.promise.then(() => json(USAGE)),
+    );
+    try {
+      const skeleton = page.container.querySelector('[data-slot="token-usage-skeleton"]');
+      expect(skeleton).not.toBeNull();
+      expect(skeleton?.textContent).toContain(t("en", "common.loading"));
+      expect(page.container.querySelector('svg[role="img"]')).toBeNull();
+    } finally {
+      await page.close();
+    }
+  });
+
   test("a drifted payload is a failed read, not a half-rendered table", async () => {
     const page = await mount(
       { scope: { kind: "target", targetId: "t-1" }, windowDays: "30" },
@@ -363,25 +401,43 @@ describe("AppInsightsTab repo filter scope (QC1-001)", () => {
   async function mountTab(
     scope: ReadScope,
     search: AppDetailSearch,
-  ): Promise<{ container: DomHTMLElement; calls: string[]; close: () => Promise<void> }> {
+    respond?: (url: string) => Response | Promise<Response>,
+  ): Promise<{
+    container: DomHTMLElement;
+    calls: string[];
+    rerender: (nextScope: ReadScope, nextSearch: AppDetailSearch) => Promise<void>;
+    close: () => Promise<void>;
+  }> {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/apps/1");
     const realFetch = globalThis.fetch;
     const calls: string[] = [];
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input);
       calls.push(url);
+      if (respond) return respond(url);
       return url.includes("token-usage") ? json(USAGE) : json(SUMMARY);
     }) as unknown as typeof fetch;
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
-    await act(async () =>
-      root.render(createElement(AppInsightsTab, { locale: "en", scope, search, onSearch: () => {} })),
-    );
-    await act(async () => {});
+    const render = async (nextScope: ReadScope, nextSearch: AppDetailSearch) => {
+      await act(async () =>
+        root.render(
+          createElement(AppInsightsTab, {
+            locale: "en",
+            scope: nextScope,
+            search: nextSearch,
+            onSearch: () => {},
+          }),
+        ),
+      );
+      await act(async () => {});
+    };
+    await render(scope, search);
     return {
       container,
       calls,
+      rerender: render,
       close: async () => {
         await act(async () => root.unmount());
         globalThis.fetch = realFetch;
@@ -421,6 +477,39 @@ describe("AppInsightsTab repo filter scope (QC1-001)", () => {
       expect(
         page.container.querySelector(`[aria-label="${t("en", "insights.filterRepo")}"]`),
       ).not.toBeNull();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("a window switch keeps the settled content and chart height while the new window loads", async () => {
+    const held = Promise.withResolvers<void>();
+    const page = await mountTab(
+      { kind: "target", targetId: "t-1" },
+      { tab: "settings", window: "30", repo: "", pr: "" },
+      (url) =>
+        url.includes("window=7")
+          ? held.promise.then(() => json(url.includes("token-usage") ? USAGE : SUMMARY))
+          : json(url.includes("token-usage") ? USAGE : SUMMARY),
+    );
+    try {
+      expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
+      expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
+      await page.rerender(
+        { kind: "target", targetId: "t-1" },
+        { tab: "settings", window: "7", repo: "", pr: "" },
+      );
+      // In flight: the summary face and both charts stay mounted; no skeleton
+      // replaces settled content.
+      expect(page.container.querySelector('[data-slot="insights-skeleton"]')).toBeNull();
+      expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
+      expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
+      held.resolve();
+      await page.rerender(
+        { kind: "target", targetId: "t-1" },
+        { tab: "settings", window: "7", repo: "", pr: "" },
+      );
+      expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
     } finally {
       await page.close();
     }

@@ -1,6 +1,6 @@
 import { RECONCILE_LIMITS } from "../contracts/reconcile-settings";
 import { Hono } from "hono";
-import { isPlatformOperator, workspaceBoot } from "../dashboard/index";
+import { invalidateInstallationReposCacheFor, isPlatformOperator } from "../dashboard/index";
 import {
   listBotScopes,
   readBotOwnerWorkspace,
@@ -38,21 +38,24 @@ import {
   SWEEP_LIMITS,
   SYSTEM_CONCURRENCY_MAX,
   UnknownWorkspaceError,
-  getCheckBudgets,
-  getCommentClaimSettings,
-  getLostReplySettleMs,
   getMaintenanceMode,
-  getProAppLimit,
-  getRecheckAssignmentMaxBytes,
-  getReviewAttemptCapSetting,
-  getSweepSettings,
-  getReviewSeatSettings,
-  getReconcileSettings,
-  setReconcileSettings,
-  getSystemConcurrency,
   isConcurrencyValue,
-  readDefaultReviewLevel,
-  readOfficialWorkspaceId,
+  parseCheckBudgets,
+  parseCommentClaimSettings,
+  parseDefaultReviewLevel,
+  parseLostReplySettle,
+  parseMaintenanceSettings,
+  parseProAppLimit,
+  parseRecheckAssignmentMaxBytes,
+  parseReconcileSettings,
+  parseReviewAttemptCapSetting,
+  parseReviewRouteWorkflowGate,
+  parseReviewSeatSettings,
+  parseRuntimeSettingsRows,
+  parseSweepSettings,
+  parseSystemConcurrency,
+  resolveReviewRunState,
+  runtimeSettingsStatement,
   setCheckBudgets,
   setCommentClaimSettings,
   setDefaultReviewLevel,
@@ -61,24 +64,41 @@ import {
   setOfficialWorkspace,
   setProAppLimit,
   setRecheckAssignmentMaxBytes,
+  setReconcileSettings,
   setReviewAttemptCap,
   setReviewSeatSettings,
   setSweepSettings,
   setSystemConcurrency,
-  reviewRunState,
   type CheckBudgetValues,
   type CommentClaimValues,
+  type ReviewPlatformRead,
+  type RuntimeSettings,
 } from "../dashboard/runtime-config-store";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
-import { resolveLocale, t } from "../i18n";
+import { resolveLocale, t } from "../i18n/server";
 import { injectSpaBoot } from "../spa/boot";
 import { localizeDocument } from "../worker/document-locale";
 import { ADMIN_PAGES } from "../spa/admin/pages";
 import { RESERVED_WORKSPACE_SLUGS } from "../spa/routes";
-import { createFailureStore } from "../store/failure-store";
+import {
+  admissionDropsStatement,
+  githubRateLimitedStatement,
+  parseAdmissionDrops,
+  parseGithubRateLimited,
+  type AdmissionDropCounts,
+  type AdmissionDropReason,
+} from "../store/failure-store";
 import type { DashboardD1 } from "../dashboard/users";
 import type { Env } from "../worker/env";
-import { isServerFlagKey, listFlags } from "./flags";
+import { flagEnabledStatement, isServerFlagKey, listFlags, parseFlagEnabledRow } from "./flags";
+import {
+  parseSoleWorkspaceAccessRows,
+  soleWorkspaceAccessStatement,
+  workspaceMembershipOptionsStatement,
+  type WorkspaceAccess,
+  type WorkspaceAccessRow,
+  type WorkspaceMembershipOption,
+} from "../dashboard/workspace-store";
 import {
   DURATION_REPORT_CAP_MAX_MS,
   DURATION_REPORT_CAP_MIN_MS,
@@ -91,6 +111,7 @@ import {
   resetDataUpgrade,
   stepDataUpgrade,
   verifyDataUpgrade,
+  type PreflightRecheck,
 } from "./data-upgrades";
 import { operatorLogin, type AdminContext } from "./gate";
 import { createRepoLookup } from "./installation-repositories";
@@ -98,8 +119,9 @@ import { redactSecrets } from "../pipeline/redact";
 import { requestMaintenanceReplay, type MaintenanceReplayOutcome } from "./maintenance-replay";
 import { createSupportGrant, revokeSupportGrant } from "./support-grants";
 import { listUsers } from "./users";
-import { readReviewUsage, reviewUsageMonth } from "../dashboard/review-usage-store";
-import { WORKSPACE_SLUG_PATTERN, listWorkspaces, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
+import { adminPaginationOf, parseAdminListQuery } from "./list-page";
+import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
+import { WORKSPACE_SLUG_PATTERN, listWorkspaces, readOfficialWorkspace, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
 import {
   createQuotaVersion,
   listPlans,
@@ -110,6 +132,13 @@ import {
   previewQuotaImpact,
 } from "./quota-versions";
 import { quotaMonth } from "../store/quota-store";
+import {
+  appendD1BookmarkCookie,
+  readD1Bookmark,
+  sessionForPrimary,
+  sessionForRead,
+  type D1SessionResult,
+} from "../store/d1-session";
 
 type AdminRoute = {
   method: "get" | "post" | "patch" | "delete";
@@ -128,7 +157,7 @@ async function readFlags(c: AdminContext): Promise<Response> {
 async function setFlag(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let key: unknown;
   let enabled: unknown;
@@ -200,23 +229,94 @@ const PAUSED_APPS_SQL = `
     FROM github_apps
    WHERE deleted_at IS NULL AND review_enabled = 0`;
 
-async function readPausedApps(db: DashboardD1): Promise<number | null> {
-  try {
-    const row = await db.prepare(PAUSED_APPS_SQL).first<{ n: number }>();
-    return row?.n ?? 0;
-  } catch {
-    return null;
-  }
+/**
+ * The Apps link from the membership rows already read in the snapshot batch:
+ * the operator's managed workspace, else the resolved workspace, else the first
+ * membership. Empty memberships answer no link — an operator who belongs to no
+ * workspace has no Apps page to open.
+ */
+function appsHrefOf(
+  access: WorkspaceAccess | null,
+  memberships: readonly WorkspaceMembershipOption[],
+): string | null {
+  if (memberships.length === 0) return null;
+  const managed = memberships.find((row) => row.role === "owner" || row.role === "admin");
+  const ref = managed?.id ?? access?.id ?? memberships[0]!.id;
+  return `/dashboard/${ref}/apps`;
 }
 
-async function readAppsHref(env: Env, login: string): Promise<string | null> {
+type RuntimeSnapshot = {
+  settings: RuntimeSettings | null;
+  officialWorkspaceId: string | null;
+  pausedApps: number | null;
+  admissionDrops: AdmissionDropCounts | null;
+  /** `null` = the count could not be read; never a measured zero. */
+  githubRateLimited24h: number | null;
+  platform: ReviewPlatformRead;
+  appsHref: string | null;
+};
+
+/**
+ * The snapshot's non-auth D1 reads in ONE batch: every setting row once (with
+ * the designation its own value resolves to), the paused-App count, both
+ * failure gauges, the uncached `review_global` flag, and the membership rows
+ * the Apps link is derived from. A failed batch leaves every reading unread —
+ * the derived answer degrades honestly instead of throwing — so the card can
+ * still say which read could not be asked.
+ */
+async function readRuntimeSnapshot(db: DashboardD1, login: string): Promise<RuntimeSnapshot> {
   try {
-    const boot = await workspaceBoot(env, login);
-    const managed = boot.memberships.find((row) => row.role === "owner" || row.role === "admin");
-    const ref = managed?.id ?? boot.workspaceRef ?? boot.memberships[0]?.id;
-    return ref === undefined ? null : `/dashboard/${ref}/apps`;
-  } catch {
-    return null;
+    const [settings, pausedApps, drops, rateLimited, platformFlag, access, memberships] = await db.batch([
+      runtimeSettingsStatement(db),
+      db.prepare(PAUSED_APPS_SQL),
+      admissionDropsStatement(db),
+      githubRateLimitedStatement(db),
+      flagEnabledStatement(db, "review_global"),
+      soleWorkspaceAccessStatement(db, login),
+      workspaceMembershipOptionsStatement(db, login),
+    ]);
+    const snapshot = parseRuntimeSettingsRows(
+      (settings?.results ?? []) as Array<{
+        key: string;
+        value: unknown;
+        official_workspace_id?: string | null;
+      }>,
+    );
+    return {
+      settings: snapshot.settings,
+      officialWorkspaceId: snapshot.officialWorkspaceId,
+      pausedApps: (pausedApps?.results[0] as { n: number } | undefined)?.n ?? 0,
+      admissionDrops: parseAdmissionDrops(
+        (drops?.results ?? []) as Array<{ reason: AdmissionDropReason; drops: number }>,
+      ),
+      githubRateLimited24h: parseGithubRateLimited(
+        rateLimited?.results[0] as { count: number } | undefined,
+      ),
+      platform: {
+        enabled: parseFlagEnabledRow(platformFlag?.results[0] as { enabled: number } | undefined),
+        unreadable: false,
+      },
+      appsHref: appsHrefOf(
+        parseSoleWorkspaceAccessRows((access?.results ?? []) as WorkspaceAccessRow[]),
+        (memberships?.results ?? []) as WorkspaceMembershipOption[],
+      ),
+    };
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "runtime_read_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return {
+      settings: null,
+      officialWorkspaceId: null,
+      pausedApps: null,
+      admissionDrops: null,
+      githubRateLimited24h: null,
+      platform: { enabled: false, unreadable: true },
+      appsHref: null,
+    };
   }
 }
 
@@ -225,53 +325,34 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const failures = createFailureStore(db);
-  const maintenance = await getMaintenanceMode(db);
-  const [
-    system,
-    budgets,
-    claim,
-    sweep,
-    reconcile,
-    level,
-    recheck,
-    attemptCap,
-    seats,
-    reviews,
-    lostReplySettle,
-    officialWorkspaceId,
-    admissionDrops24h,
-    githubRateLimited24h,
-    queue,
-    pausedApps,
-    appsHref,
-    proLimit,
-  ] = await Promise.all([
-    getSystemConcurrency(db),
-    getCheckBudgets(db),
-    getCommentClaimSettings(db),
-    getSweepSettings(db),
-    getReconcileSettings(db),
-    readDefaultReviewLevel(db),
-    getRecheckAssignmentMaxBytes(db),
-    getReviewAttemptCapSetting(db),
-    getReviewSeatSettings(db),
-    reviewRunState(db, maintenance),
-    getLostReplySettleMs(db),
-    readOfficialWorkspaceId(db),
-    failures.countAdmissionDrops24h(),
-    failures.countGithubRateLimited24h(),
+  const [snapshot, queue] = await Promise.all([
+    readRuntimeSnapshot(db, login),
     readQueueBacklog(c.env.REVIEW_QUEUE),
-    readPausedApps(db),
-    readAppsHref(c.env, login),
-    getProAppLimit(db),
   ]);
+  const settings = snapshot.settings;
+  const system = parseSystemConcurrency(settings);
+  const proLimit = parseProAppLimit(settings);
+  const budgets = parseCheckBudgets(settings);
+  const claim = parseCommentClaimSettings(settings);
+  const sweep = parseSweepSettings(settings);
+  const reconcile = parseReconcileSettings(settings);
+  const level = parseDefaultReviewLevel(settings);
+  const recheck = parseRecheckAssignmentMaxBytes(settings);
+  const attemptCap = parseReviewAttemptCapSetting(settings);
+  const seats = parseReviewSeatSettings(settings);
+  const lostReplySettle = parseLostReplySettle(settings);
+  const maintenance = parseMaintenanceSettings(settings);
+  const reviews = resolveReviewRunState(
+    parseReviewRouteWorkflowGate(settings),
+    snapshot.platform,
+    maintenance,
+  );
   return c.json({
     concurrency: system.concurrency,
     min: CONCURRENCY_MIN,
     max: SYSTEM_CONCURRENCY_MAX,
     degraded: system.degraded,
-    officialWorkspaceId,
+    officialWorkspaceId: snapshot.officialWorkspaceId,
     proAppLimit: {
       value: proLimit.value,
       min: PRO_APP_LIMIT_MIN,
@@ -336,15 +417,15 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       max: LOST_REPLY_SETTLE_MAX_MS,
       degraded: lostReplySettle.degraded,
     },
-    admissionDrops24h,
-    githubRateLimited24h,
+    admissionDrops24h: snapshot.admissionDrops,
+    githubRateLimited24h: snapshot.githubRateLimited24h,
     queue,
     reviewsRunning: {
       answer: reviews.state,
       platform: reviews.platform,
       unreadableSource: reviews.unreadableSource ?? null,
-      pausedApps,
-      appsHref,
+      pausedApps: snapshot.pausedApps,
+      appsHref: snapshot.appsHref,
     },
     maintenance,
   });
@@ -369,7 +450,8 @@ async function readDurationReport(c: AdminContext): Promise<Response> {
     }
     capMs = parsed;
   }
-  return c.json(await readReviewDurationReport(db, { nowMs: Date.now(), capMs }));
+  const readDb = sessionForRead(db, readD1Bookmark(c));
+  return c.json(await readReviewDurationReport(readDb, { nowMs: Date.now(), capMs }));
 }
 
 function commentClaimBody(value: unknown): CommentClaimValues | null {
@@ -408,7 +490,7 @@ function maintenanceBody(value: unknown): { enabled: boolean; reason?: string | 
 async function setRuntime(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let concurrency: unknown;
   let rawBudgets: unknown;
@@ -652,7 +734,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
 async function assignOfficialWorkspace(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let value: unknown;
   try {
@@ -689,7 +771,7 @@ function assignScopeSwitch(kind: "app" | "bot") {
   return async function assignScope(c: AdminContext): Promise<Response> {
     const login = await operatorLogin(c);
     if (!login) return c.notFound();
-    const db = c.env.DB;
+    const db = adminMutationDb(c);
     if (!db) return c.notFound();
     let scope: unknown;
     let confirm: unknown;
@@ -735,6 +817,10 @@ function assignScopeSwitch(kind: "app" | "bot") {
     if (outcome.outcome === "confirm_required") {
       return c.json({ error: "unsharing requires confirm: true" }, 400);
     }
+    // The same base-binding generation the dashboard switch advances: the
+    // operator mount opens its own primary session, and a session-keyed
+    // invalidation would miss the entry the picker serves.
+    if (kind === "app") invalidateInstallationReposCacheFor(c.env.DB ?? null, botId);
     return c.json({ botId, scope: outcome.scope, sharedAt: outcome.sharedAt });
   };
 }
@@ -747,9 +833,11 @@ async function readBots(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const rows = await listBotScopes(db);
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const page = await listBotScopes(db, parsed.query);
   return c.json({
-    bots: rows.map((row) => ({
+    bots: page.rows.map((row) => ({
       botId: row.id,
       name: row.name,
       githubAppId: row.github_app_id,
@@ -764,6 +852,7 @@ async function readBots(c: AdminContext): Promise<Response> {
       liveTargetCount: row.live_target_count,
       deletedAt: row.deleted_at,
     })),
+    pagination: adminPaginationOf(parsed.query, page.total),
   });
 }
 
@@ -772,7 +861,18 @@ async function readWorkspaces(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  return c.json({ workspaces: await listWorkspaces(db, new Date().toISOString()) });
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const [page, official] = await Promise.all([
+    listWorkspaces(db, new Date().toISOString(), parsed.query),
+    readOfficialWorkspace(db),
+  ]);
+  return c.json({
+    workspaces: page.rows,
+    officialWorkspaceId: official?.id ?? null,
+    officialWorkspaceName: official?.name ?? null,
+    pagination: adminPaginationOf(parsed.query, page.total),
+  });
 }
 
 async function readUsage(c: AdminContext): Promise<Response> {
@@ -780,8 +880,15 @@ async function readUsage(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
   const window = reviewUsageMonth(new Date());
-  return c.json({ month: window.month, workspaces: await readReviewUsage(db, window, null) });
+  const page = await readReviewUsagePage(db, window, parsed.query);
+  return c.json({
+    month: window.month,
+    workspaces: page.rows,
+    pagination: adminPaginationOf(parsed.query, page.total),
+  });
 }
 
 async function readUsers(c: AdminContext): Promise<Response> {
@@ -789,16 +896,19 @@ async function readUsers(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  const users = await listUsers(db, new Date().toISOString());
+  const parsed = parseAdminListQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const page = await listUsers(db, new Date().toISOString(), parsed.query);
   return c.json({
-    users: users.map((user) => ({ ...user, isOperator: isPlatformOperator(c.env, user.login) })),
+    users: page.rows.map((user) => ({ ...user, isOperator: isPlatformOperator(c.env, user.login) })),
+    pagination: adminPaginationOf(parsed.query, page.total),
   });
 }
 
 async function assignPlan(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let planId: unknown;
   try {
@@ -832,7 +942,7 @@ async function assignPlan(c: AdminContext): Promise<Response> {
 async function setSlug(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let slug: unknown;
   try {
@@ -880,7 +990,7 @@ async function readQuotaVersions(c: AdminContext): Promise<Response> {
 async function previewQuotaVersion(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let parsed: unknown = {};
   try {
@@ -899,7 +1009,7 @@ async function previewQuotaVersion(c: AdminContext): Promise<Response> {
 async function publishQuotaVersion(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let parsed: unknown = {};
   try {
@@ -968,7 +1078,7 @@ type GrantBody = {
 async function createGrant(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   let parsed: unknown = {};
   try {
@@ -1012,7 +1122,7 @@ async function createGrant(c: AdminContext): Promise<Response> {
 async function revokeGrant(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   const id = c.req.param("id");
   if (!id) return c.notFound();
@@ -1032,13 +1142,20 @@ async function readDataUpgrades(c: AdminContext): Promise<Response> {
   if (!login) return c.notFound();
   const db = c.env.DB;
   if (!db) return c.notFound();
-  return c.json({ upgrades: await listDataUpgrades(db) });
+  const rawRecheck = c.req.query("recheck");
+  const recheck: PreflightRecheck | undefined =
+    rawRecheck === undefined
+      ? undefined
+      : rawRecheck === "all"
+        ? "all"
+        : new Set(rawRecheck.split(",").map((id) => id.trim()).filter((id) => id.length > 0));
+  return c.json({ upgrades: await listDataUpgrades(db, recheck) });
 }
 
 async function dataUpgradeAction(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   const id = c.req.param("id");
   const action = c.req.param("action");
@@ -1074,7 +1191,7 @@ async function dataUpgradeAction(c: AdminContext): Promise<Response> {
 async function replayMaintenanceDeferred(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
-  const db = c.env.DB;
+  const db = adminMutationDb(c);
   if (!db) return c.notFound();
   const failureId = c.req.param("failureId");
   if (failureId === undefined) return c.notFound();
@@ -1142,6 +1259,23 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
 
 /** The admin sub-app. Exported as a mountable Hono instance for `src/worker/index.ts`. */
 export const adminApp = new Hono<{ Bindings: Env }>();
+
+const ADMIN_MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+type AdminPrimaryDb = NonNullable<Env["DB"]> | D1SessionResult<NonNullable<Env["DB"]>>;
+const adminPrimarySessions = new WeakMap<Request, D1SessionResult<NonNullable<Env["DB"]>>>();
+
+function adminMutationDb(c: AdminContext): AdminPrimaryDb | undefined {
+  return adminPrimarySessions.get(c.req.raw) ?? c.env.DB;
+}
+
+adminApp.use("*", async (c, next) => {
+  if (!ADMIN_MUTATION_METHODS.has(c.req.method) || !c.env.DB) return next();
+  const session = sessionForPrimary(c.env.DB);
+  adminPrimarySessions.set(c.req.raw, session);
+  await next();
+  appendD1BookmarkCookie(c, session);
+});
+
 for (const route of ADMIN_ROUTES) {
   if (route.method === "get") adminApp.get(route.path, route.handler);
   else if (route.method === "post") adminApp.post(route.path, route.handler);

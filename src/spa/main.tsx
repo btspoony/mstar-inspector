@@ -4,6 +4,7 @@ import "./styles/fonts.css";
 import "./styles/tokens.css";
 import "./styles/shadcn-theme.css";
 import { readBoot } from "./boot";
+import { bootstrapSpa } from "./bootstrap";
 import { takeFlash } from "./flash";
 import { Layout } from "./Layout";
 import { DashboardPage } from "./pages";
@@ -29,10 +30,17 @@ function App() {
   );
 }
 
-const root = document.getElementById("root");
-if (!root) throw new Error("SPA root #root is missing");
-createRoot(root).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
+// The active locale's copy must be registered before the first render: `t()`
+// stays synchronous for every component because this await runs first.
+void bootstrapSpa(
+  document.getElementById("root"),
+  readBoot().locale,
+  "workspace",
+  (root) => {
+    createRoot(root).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  },
 );

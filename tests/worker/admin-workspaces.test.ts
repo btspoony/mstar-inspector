@@ -6,6 +6,7 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { MemberCapError, resolveWorkspacePlan } from "../../src/dashboard/entitlement";
 import { createInvite } from "../../src/dashboard/invite-store";
 import { setWorkspaceSlug } from "../../src/admin/workspaces";
+import { officialWorkspaceIdStatement } from "../../src/dashboard/runtime-config-store";
 import type { DashboardD1 } from "../../src/dashboard/users";
 
 const SESSION_SECRET = ["test", "workspace", "plan", "secret", "32-bytes"].join("-");
@@ -722,5 +723,158 @@ describe("PATCH /_internal_admin/api/official-workspace", () => {
       scope: string;
     };
     expect(app.scope).toBe("shared");
+  });
+});
+
+
+type WorkspacesBody = {
+  workspaces: Array<Record<string, unknown>>;
+  officialWorkspaceId: string | null;
+  officialWorkspaceName: string | null;
+  pagination: { page: number; limit: number; total: number; totalPages: number };
+};
+
+async function pageOf(db: TestD1, path = "/api/workspaces"): Promise<WorkspacesBody> {
+  const res = await api(db, { method: "GET", path });
+  expect(res.status).toBe(200);
+  return (await res.json()) as WorkspacesBody;
+}
+
+function capturingDb(db: TestD1): { db: TestD1; sqls: string[] } {
+  const sqls: string[] = [];
+  return {
+    db: {
+      ...db,
+      prepare(query: string) {
+        sqls.push(query);
+        return db.prepare(query);
+      },
+    },
+    sqls,
+  };
+}
+
+describe("GET /_internal_admin/api/workspaces paging", () => {
+  function pagedFixture(): TestD1 {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-guild", name: "Guild Hall", slug: "guild-hall", createdAt: "2026-10-04T00:00:00.000Z" });
+    insertWorkspace(db, { id: "ws-beta", name: "Beta", createdAt: "2026-10-03T00:00:00.000Z" });
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: "2026-10-02T00:00:00.000Z" });
+    return db;
+  }
+
+  test("defaults to page 1 / limit 50 and answers the paging envelope beside officialWorkspaceId", async () => {
+    const db = pagedFixture();
+    const body = await pageOf(db);
+    expect(body.pagination).toEqual({ page: 1, limit: 50, total: 4, totalPages: 1 });
+    expect(body.workspaces.map((row) => row.id)).toEqual(["default", "ws-guild", "ws-beta", "ws-alpha"]);
+    expect(body.officialWorkspaceId).toBeNull();
+    expect(body.officialWorkspaceName).toBeNull();
+  });
+
+  test("names the designation from the server even when it is not on the page", async () => {
+    const db = pagedFixture();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'ws-alpha', ?, ?)`,
+      )
+      .run(STAMP, OPERATOR);
+
+    const body = await pageOf(db, "/api/workspaces?page=1&limit=2");
+    expect(body.workspaces.map((row) => row.id)).toEqual(["default", "ws-guild"]);
+    expect(body.officialWorkspaceId).toBe("ws-alpha");
+    expect(body.officialWorkspaceName).toBe("Alpha");
+  });
+
+  test("the designation read reuses the exported statement, name projection included", async () => {
+    const db = pagedFixture();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.official_workspace_id', 'ws-alpha', ?, ?)`,
+      )
+      .run(STAMP, OPERATOR);
+
+    const capture = capturingDb(db);
+    const body = await pageOf(capture.db);
+    expect(body.officialWorkspaceName).toBe("Alpha");
+
+    const shared = capturingDb(db);
+    officialWorkspaceIdStatement(shared.db);
+    const designationSql = shared.sqls[0]!;
+    expect(designationSql).toContain("w.name AS name");
+    // One statement — the exported one — answers the designation here: a
+    // second copy of the join/filter would show up twice in the same read.
+    expect(capture.sqls.filter((sql) => sql === designationSql)).toHaveLength(1);
+  });
+
+  test("a page slices the rows while the total stays the unfiltered count", async () => {
+    const db = pagedFixture();
+    const first = await pageOf(db, "/api/workspaces?page=1&limit=2");
+    const second = await pageOf(db, "/api/workspaces?page=2&limit=2");
+    expect(first.workspaces.map((row) => row.id)).toEqual(["default", "ws-guild"]);
+    expect(second.workspaces.map((row) => row.id)).toEqual(["ws-beta", "ws-alpha"]);
+    expect(first.pagination).toEqual({ page: 1, limit: 2, total: 4, totalPages: 2 });
+    expect(second.pagination).toEqual({ page: 2, limit: 2, total: 4, totalPages: 2 });
+  });
+
+  test("q filters case-insensitively on name, slug, id and owner, and the total follows", async () => {
+    const db = pagedFixture();
+    const aliceId = insertUser(db, "alice");
+    insertMember(db, "ws-guild", aliceId, "owner");
+
+    const byName = await pageOf(db, "/api/workspaces?q=GUILD%20hall");
+    expect(byName.workspaces.map((row) => row.id)).toEqual(["ws-guild"]);
+    expect(byName.pagination).toEqual({ page: 1, limit: 50, total: 1, totalPages: 1 });
+
+    const bySlug = await pageOf(db, "/api/workspaces?q=guild-hall");
+    expect(bySlug.workspaces.map((row) => row.id)).toEqual(["ws-guild"]);
+
+    const byId = await pageOf(db, "/api/workspaces?q=WS-BETA");
+    expect(byId.workspaces.map((row) => row.id)).toEqual(["ws-beta"]);
+
+    const byOwner = await pageOf(db, "/api/workspaces?q=ALICE");
+    expect(byOwner.workspaces.map((row) => row.id)).toEqual(["ws-guild"]);
+  });
+
+  test("a page beyond the last one is empty and still reports the total", async () => {
+    const db = pagedFixture();
+    const body = await pageOf(db, "/api/workspaces?page=9&limit=2");
+    expect(body.workspaces).toEqual([]);
+    expect(body.pagination).toEqual({ page: 9, limit: 2, total: 4, totalPages: 2 });
+  });
+
+  test("a limit above the ceiling is clamped instead of refused", async () => {
+    const db = pagedFixture();
+    const body = await pageOf(db, "/api/workspaces?limit=1000");
+    expect(body.pagination.limit).toBe(200);
+  });
+
+  test("invalid page, limit and an oversized q are 400 with the offending field named", async () => {
+    const db = pagedFixture();
+    for (const path of ["/api/workspaces?page=0", "/api/workspaces?page=abc", "/api/workspaces?page="]) {
+      const res = await api(db, { method: "GET", path });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "page must be a positive integer" });
+    }
+    for (const path of ["/api/workspaces?limit=0", "/api/workspaces?limit=1.5"]) {
+      const res = await api(db, { method: "GET", path });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "limit must be a positive integer" });
+    }
+    const res = await api(db, { method: "GET", path: `/api/workspaces?q=${"x".repeat(201)}` });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "q must be 200 characters or fewer" });
+  });
+
+  test("search filters with instr(lower(...)) and never LIKE", async () => {
+    const db = pagedFixture();
+    const captured = capturingDb(db);
+    const body = await pageOf(captured.db, "/api/workspaces?q=guild");
+    expect(body.workspaces.map((row) => row.id)).toEqual(["ws-guild"]);
+    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
+    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
   });
 });

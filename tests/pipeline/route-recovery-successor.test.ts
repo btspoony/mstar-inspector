@@ -17,7 +17,7 @@ import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
 import { claimAttempt } from "../../src/store/review-checks";
-import { claimReviewAttempt } from "../../src/pipeline/review-attempt";
+import { MovedHeadError, claimReviewAttempt } from "../../src/pipeline/review-attempt";
 import {
   deliveryKeyOf,
   listOwedSuccessors,
@@ -30,6 +30,7 @@ import type { Scope } from "../../packages/shared/src/recheck-wire";
 import type { Lease } from "../../src/store/finding-lifecycle";
 import type { AttemptRef, CheckHandle, ProcessDeps } from "../../src/pipeline/review-attempt-execution";
 import type { TestD1 } from "../store/helpers";
+import type { D1Like } from "../../src/store/types";
 const routeKv = { get: async () => null, put: async () => {}, delete: async () => {} };
 
 const { runReviewAttemptWorkflow } = await import("../../src/workflow/review");
@@ -47,9 +48,27 @@ const LEASE: Lease = { holder: `consumer:${ATTEMPT_ID}`, epoch: 1, untilMs: Date
 const HANDLE: CheckHandle = { attemptId: ATTEMPT_ID, scope: SCOPE, githubAppId: 424242, headSha: SHA, lease: LEASE };
 
 let h = createConsumerHarness();
+let pendingWrites: Promise<unknown>[] = [];
 beforeEach(() => {
   h = createConsumerHarness();
+  pendingWrites = [];
 });
+
+/** D1 has one writer; serialize batches so overlapping callers behave as in production. */
+function singleWriter(db: TestD1): D1Like {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    prepare: (query) => db.prepare(query),
+    batch: (statements) => {
+      const run = tail.then(() => db.batch(statements));
+      tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+  };
+}
 
 function makeRef(payload: ReviewJobPayload): AttemptRef {
   return {
@@ -81,7 +100,7 @@ function makeRef(payload: ReviewJobPayload): AttemptRef {
 
 async function makeDeps(db: TestD1): Promise<ProcessDeps> {
   return {
-    env: await h.makeEnv({ DB: db as never }),
+    env: await h.makeEnv({ DB: singleWriter(db) as never }),
     store: createArtifactStore(db as never),
     targets: createTargetsStore(db as never),
     failureStore: createFailureStore(db as never),
@@ -106,6 +125,7 @@ async function makeDeps(db: TestD1): Promise<ProcessDeps> {
     ]),
     checkSettlements: new Map(),
     credentials: new Map(),
+    background: { waitUntil: (promise: Promise<unknown>) => pendingWrites.push(promise) },
   } as ProcessDeps;
 }
 
@@ -129,7 +149,7 @@ async function seedOwnedCheck(db: TestD1): Promise<{ handle: CheckHandle }> {
 
 async function runMovedHead(
   db: TestD1,
-  options: { dieOn?: string; onTerminalize?: () => void } = {},
+  options: { dieOn?: string; onTerminalize?: () => void; enqueueThrows?: boolean } = {},
 ): Promise<{ successors: ReviewJobPayload[] }> {
   const payload = makePayload();
   registerGitOpsCommands(h.sandbox, payload);
@@ -154,8 +174,10 @@ async function runMovedHead(
     },
   } as unknown as typeof inline;
   await runReviewAttemptWorkflow(deps, makeRef(payload), step, async (successor) => {
+    if (options.enqueueThrows === true) throw new Error("review queue unavailable");
     successors.push(successor);
   });
+  await Promise.allSettled(pendingWrites);
   return { successors };
 }
 
@@ -283,5 +305,57 @@ describe("claim 4 — the dedupe key fences sends and names its owner", () => {
 
     expect(successorIntentOf(base, head)!.payload.head_at).toBeUndefined();
     expect(successorIntentOf(base, SHA)!.payload.head_at).toBe(base.head_at);
+  });
+});
+
+describe("the successor's durable outcome", () => {
+  function successorEvents(db: TestD1): Array<Record<string, unknown>> {
+    const rows = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'workflow_successor_recorded' ORDER BY id")
+      .all() as Array<{ data_json: string }>;
+    return rows.map((row) => JSON.parse(row.data_json) as Record<string, unknown>);
+  }
+
+  test("an enqueued successor records the actual outcome and head", async () => {
+    const db = await createSeededTestD1();
+    await runMovedHead(db);
+    await Promise.allSettled(pendingWrites);
+
+    expect(successorEvents(db)).toEqual([{ outcome: "enqueued", head_sha: SHA }]);
+  });
+
+  test("a refused enqueue records the owed outcome and leaves the outbox owed", async () => {
+    const db = await createSeededTestD1();
+    const { successors } = await runMovedHead(db, { enqueueThrows: true });
+    await Promise.allSettled(pendingWrites);
+
+    expect(successors).toHaveLength(0);
+    expect(successorEvents(db)).toEqual([{ outcome: "owed", head_sha: SHA }]);
+    expect(outboxRows(db)[0]!.state).toBe("owed");
+  });
+
+  test("a moved head that never observed a head records none", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const deps = await makeDeps(db);
+    const inline = inlineWorkflowStep();
+    const inlineDo = inline.do.bind(inline) as (...args: unknown[]) => Promise<unknown>;
+    const step = {
+      ...inline,
+      do: async (...args: unknown[]) => {
+        if (String(args[0]) === "prepare") {
+          throw new MovedHeadError(ATTEMPT_ID, "rival-head-key", "observed-key");
+        }
+        return inlineDo(...args);
+      },
+    } as unknown as typeof inline;
+
+    await runReviewAttemptWorkflow(deps, makeRef(payload), step, async () => {});
+    await Promise.allSettled(pendingWrites);
+
+    expect(successorEvents(db)).toEqual([{ outcome: "none", head_sha: null }]);
+    expect(outboxRows(db)).toHaveLength(0);
   });
 });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useDeferredValue, useState } from "react";
 import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { StatusBadge } from "@design-system";
@@ -7,11 +7,16 @@ import { PageHeader } from "../components/PageHeader";
 import { EmptyState } from "../components/state/EmptyState";
 import { readUsers, useLoaded, type UserRow } from "./api";
 import { ConsolePath, Screen } from "./screen";
+import { Pagination } from "./Pagination";
 import { TableSearch } from "./TableSearch";
 
 export function UsersPage({ locale }: { locale: Locale }) {
-  const { state, reload } = useLoaded(readUsers);
+  const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
+  const query = deferredSearch.trim();
+  const read = useCallback(() => readUsers({ page, q: query }), [page, query]);
+  const { state, reload } = useLoaded(read);
 
   const columns: DataTableColumn<UserRow>[] = [
     { header: t(locale, "admin.users.githubColumn"), cell: (row) => <code className="text-sm">{row.login}</code> },
@@ -51,42 +56,46 @@ export function UsersPage({ locale }: { locale: Locale }) {
         actions={<ConsolePath page="users" />}
       />
       <Screen state={state} failed={t(locale, "admin.users.loadFailed")} onRetry={reload} locale={locale}>
-        {(users) => {
-          const query = search.trim().toLowerCase();
-          const filtered = query
-            ? users.filter((row) => row.login.toLowerCase().includes(query))
-            : users;
-          return (
-            <div className="flex flex-col gap-4">
-              <TableSearch
-                locale={locale}
-                value={search}
-                onChange={setSearch}
-                shown={filtered.length}
-                total={users.length}
-                placeholderKey="admin.search.placeholder"
-              />
-              <DataTable
-                columns={columns}
-                rows={filtered}
-                rowKey={(row) => row.login}
-                empty={
-                  query && users.length > 0 ? (
-                    <EmptyState
-                      title={t(locale, "admin.search.emptyTitle")}
-                      description={t(locale, "admin.search.emptyDescription")}
-                    />
-                  ) : (
-                    <EmptyState
-                      title={t(locale, "admin.users.emptyTitle")}
-                      description={t(locale, "admin.users.emptyDescription")}
-                    />
-                  )
-                }
-              />
-            </div>
-          );
-        }}
+        {(data) => (
+          <div className="flex flex-col gap-4">
+            <TableSearch
+              locale={locale}
+              value={search}
+              onChange={(value) => {
+                setSearch(value);
+                setPage(1);
+              }}
+              shown={data.users.length}
+              total={data.pagination.total}
+              placeholderKey="admin.search.placeholder"
+              pending={deferredSearch !== search || data.pagination.page !== page}
+            />
+            <DataTable
+              columns={columns}
+              rows={data.users}
+              rowKey={(row) => row.login}
+              empty={
+                query !== "" ? (
+                  <EmptyState
+                    title={t(locale, "admin.search.emptyTitle")}
+                    description={t(locale, "admin.search.emptyDescription")}
+                  />
+                ) : (
+                  <EmptyState
+                    title={t(locale, "admin.users.emptyTitle")}
+                    description={t(locale, "admin.users.emptyDescription")}
+                  />
+                )
+              }
+            />
+            <Pagination
+              locale={locale}
+              pagination={data.pagination}
+              pending={data.pagination.page !== page}
+              onPage={setPage}
+            />
+          </div>
+        )}
       </Screen>
     </section>
   );

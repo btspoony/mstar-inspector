@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { Fetcher } from "@cloudflare/workers-types";
+import { stripJsonComments } from "../../scripts/check-image-inputs";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import {
@@ -8,7 +10,10 @@ import {
   createSessionValue,
 } from "../../src/dashboard/session";
 import { LOCALE_COOKIE } from "../../src/i18n";
-import { SPA_BOOT_MARKER } from "../../src/spa/boot";
+import { SPA_BOOT_MARKER, type SpaBoot } from "../../src/spa/boot";
+import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
+import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { seedSupportGrant } from "../helpers/support-grants";
 import { SPA_INDEX_HTML, htmlGetRequest } from "../helpers/spa";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
@@ -217,12 +222,33 @@ describe("SPA dispatch", () => {
     expect(calls).toEqual([]);
   });
 
-  test("GET /app-assets/* is served from ASSETS", async () => {
+  test("GET /app-assets/* is served from ASSETS as immutable", async () => {
     const { env, calls } = makeEnv();
     const res = await worker.fetch(new Request("https://worker.local/app-assets/app.js"), env);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("js");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     expect(calls).toEqual([{ method: "GET", pathname: "/app-assets/app.js" }]);
+  });
+
+  test("wrangler runs the Worker first only on the SPA and legacy faces", () => {
+    const config = JSON.parse(
+      stripJsonComments(
+        readFileSync(new URL("../../wrangler.jsonc", import.meta.url), "utf8"),
+      ),
+    ) as { assets: Record<string, unknown>; env: { production: { assets: Record<string, unknown> } } };
+    for (const assets of [config.assets, config.env.production.assets]) {
+      expect(assets.run_worker_first).toEqual([
+        "/dashboard*",
+        "/_internal_admin*",
+        "/webhook/*",
+        "/healthz",
+        "/setup/*",
+        "/index.html",
+        "/admin.html",
+      ]);
+      expect(assets.not_found_handling).toBeUndefined();
+    }
   });
 
   test("GET /index.html injects window.__BOOT__", async () => {
@@ -524,5 +550,215 @@ describe("the retired settings-tab addresses redirect once", () => {
       expect(res.status, path).toBe(200);
       expect(calls, path).toEqual([{ method: "GET", pathname: "/index.html" }]);
     }
+  });
+});
+
+describe("SPA boot D1 wave budget and inlined supportGrants", () => {
+  type WaveEvent = { kind: "batch" | "standalone"; sqls: string[] };
+
+  function observeD1(db: TestD1): { observed: TestD1; waves: WaveEvent[]; allSqls: string[] } {
+    const waves: WaveEvent[] = [];
+    const allSqls: string[] = [];
+    const preparedSql = new WeakMap<object, string>();
+    const wrapStmt = (inner: D1StatementLike, sql: string): D1StatementLike => {
+      const wrapped: D1StatementLike = {
+        bind(...values: unknown[]) {
+          return wrapStmt(inner.bind(...values), sql);
+        },
+        async first<T = Record<string, unknown>>() {
+          waves.push({ kind: "standalone", sqls: [sql] });
+          return inner.first<T>();
+        },
+        async all<T = Record<string, unknown>>() {
+          waves.push({ kind: "standalone", sqls: [sql] });
+          return inner.all<T>();
+        },
+        async run<T = Record<string, unknown>>() {
+          waves.push({ kind: "standalone", sqls: [sql] });
+          return inner.run<T>();
+        },
+      };
+      preparedSql.set(wrapped, sql);
+      return wrapped;
+    };
+    const observed = {
+      raw: db.raw,
+      boundValueCounts: db.boundValueCounts,
+      prepare(query: string) {
+        allSqls.push(query);
+        return wrapStmt(db.prepare(query), query);
+      },
+      async batch(statements: D1StatementLike[]): Promise<D1BatchResult[]> {
+        waves.push({
+          kind: "batch",
+          sqls: statements.map((s) => preparedSql.get(s) ?? "<unknown>"),
+        });
+        return db.batch(
+          statements.map((stmt) => ({
+            bind: stmt.bind.bind(stmt),
+            first: stmt.first.bind(stmt),
+            all: stmt.all.bind(stmt),
+            run: async <T = Record<string, unknown>>() => {
+              const before = waves.length;
+              const result = await stmt.run<T>();
+              if (waves.length > before) waves.pop();
+              return result;
+            },
+          })),
+        );
+      },
+    } as TestD1;
+    return { observed, waves, allSqls };
+  }
+
+  function bootOf(html: string): SpaBoot {
+    const json = /window\.__BOOT__=(\{.*?\});<\/script>/s.exec(html)?.[1];
+    if (json === undefined) throw new Error("no __BOOT__ in response");
+    return JSON.parse(json) as SpaBoot;
+  }
+
+  function seedSaasProFixture() {
+    const db = createMigratedTestD1();
+    const now = new Date().toISOString();
+    const userId = "user-dana";
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at, invited_by) VALUES (?, 'dana', 'member', ?, NULL)")
+      .run(userId, now);
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES ('ws-acme', 'acme', 'Acme', ?, ?, NULL)")
+      .run(userId, now);
+    db.raw
+      .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ('ws-acme', ?, 'owner', ?)")
+      .run(userId, now);
+    db.raw
+      .prepare("INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws-acme', 'pro', 'active', ?, ?)")
+      .run(now, now);
+    db.raw
+      .prepare("INSERT INTO users (id, github_login, role, created_at, invited_by) VALUES ('user-op', 'support-bot', 'member', ?, NULL)")
+      .run(now);
+    return db;
+  }
+
+  test("member SPA shell completes in <= 2 D1 waves with zero getProAppLimit / countFreeMembershipsForLogin queries and inlined supportGrants", async () => {
+    const db = seedSaasProFixture();
+    const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+    await seedSupportGrant(db, {
+      workspaceId: "ws-acme",
+      operatorLogin: "support-bot",
+      reason: "incident 42",
+      grantedBy: "deployer",
+      now: new Date().toISOString(),
+      expiresAt,
+    });
+
+    const { observed, waves, allSqls } = observeD1(db);
+    const { env } = makeEnv({
+      DB: observed as unknown as Env["DB"],
+      DEPLOYMENT_MODE: "saas",
+      PLATFORM_OPERATORS: "support-bot",
+      GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+      GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
+    });
+    const session = await createSessionValue("dana", "Dana", SESSION_SECRET);
+    const res = await worker.fetch(
+      htmlGetRequest("/dashboard/acme/apps", { Cookie: `${SESSION_COOKIE}=${session}` }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    expect(waves.length).toBeLessThanOrEqual(2);
+
+    // Zero redundant countFreeMembershipsForLogin or getProAppLimit reads:
+    expect(allSqls.filter((sql) => sql.includes("COUNT(*)") && sql.includes("workspace_subscriptions"))).toHaveLength(0);
+    expect(allSqls.filter((sql) => sql.includes("review_runtime_settings WHERE key = ?1"))).toHaveLength(0);
+
+    const boot = bootOf(await res.text());
+    expect(boot.login).toBe("dana");
+    expect(boot.name).toBe("Dana");
+    expect(boot.deploymentMode).toBe("saas");
+    expect(boot.workspaceRef).toBe("acme");
+    expect(boot.canCreateApp).toBe(true);
+    expect(boot.canCreateWorkspace).toBe(true);
+    expect(boot.createWorkspaceBlockedReason).toBeNull();
+    expect(boot.memberships).toEqual([
+      {
+        id: "ws-acme",
+        slug: "acme",
+        name: "Acme",
+        role: "owner",
+        plan: "Pro",
+        planId: "pro",
+      },
+    ]);
+    expect(boot.supportGrants).toEqual([
+      {
+        operator_login: "support-bot",
+        reason: "incident 42",
+        expires_at: expiresAt,
+      },
+    ]);
+
+    // /api/support/grants endpoint continues to function identically.
+    const apiRes = await worker.fetch(
+      new Request("https://worker.local/dashboard/acme/api/support/grants", {
+        headers: { Cookie: `${SESSION_COOKIE}=${session}`, Accept: "application/json" },
+      }),
+      env,
+    );
+    expect(apiRes.status).toBe(200);
+    expect(await apiRes.json()).toEqual({
+      grants: [
+        {
+          operator_login: "support-bot",
+          reason: "incident 42",
+          expires_at: expiresAt,
+        },
+      ],
+    });
+  });
+
+  test("member SPA shell inlines empty supportGrants array when no grant is active and omits for supportOnly operator", async () => {
+    const db = seedSaasProFixture();
+    const { observed: memberObserved, waves: memberWaves } = observeD1(db);
+    const { env: memberEnv } = makeEnv({
+      DB: memberObserved as unknown as Env["DB"],
+      DEPLOYMENT_MODE: "saas",
+      PLATFORM_OPERATORS: "support-bot",
+    });
+    const danaSession = await createSessionValue("dana", null, SESSION_SECRET);
+    const memberRes = await worker.fetch(
+      htmlGetRequest("/dashboard/acme/apps", { Cookie: `${SESSION_COOKIE}=${danaSession}` }),
+      memberEnv,
+    );
+    expect(memberRes.status).toBe(200);
+    expect(memberWaves.length).toBeLessThanOrEqual(2);
+    const memberBoot = bootOf(await memberRes.text());
+    expect(memberBoot.supportGrants).toEqual([]);
+
+    // Now seed a support grant and boot as the non-member operator: supportGrants must NOT be inlined.
+    await seedSupportGrant(db, {
+      workspaceId: "ws-acme",
+      operatorLogin: "support-bot",
+      reason: "incident 42",
+      grantedBy: "deployer",
+      now: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    const { observed: opObserved, waves: opWaves } = observeD1(db);
+    const { env: opEnv } = makeEnv({
+      DB: opObserved as unknown as Env["DB"],
+      DEPLOYMENT_MODE: "saas",
+      PLATFORM_OPERATORS: "support-bot",
+    });
+    const opSession = await createSessionValue("support-bot", null, SESSION_SECRET);
+    const opRes = await worker.fetch(
+      htmlGetRequest("/dashboard/acme/apps", { Cookie: `${SESSION_COOKIE}=${opSession}` }),
+      opEnv,
+    );
+    expect(opRes.status).toBe(200);
+    expect(opWaves.length).toBeLessThanOrEqual(2);
+    const opBoot = bootOf(await opRes.text());
+    expect(opBoot.supportOnly).toBe(true);
+    expect(opBoot.supportGrants).toBeUndefined();
   });
 });

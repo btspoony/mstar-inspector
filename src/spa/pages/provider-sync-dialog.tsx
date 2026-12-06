@@ -3,7 +3,7 @@ import { Button, Dialog, DialogClose, DialogContent, DialogDescription, DialogFo
 import { t } from "../../i18n";
 import type { SpaBoot } from "../boot";
 import { postForm } from "../api";
-import { settingsErrorMessage, settingsOpOutcome } from "./SettingsPage";
+import { settingsErrorMessage, settingsOpOutcome } from "./settings-helpers";
 import { NoticeRegion, type OpNotice } from "./PageNotice";
 
 type Preview = { current: number; fetched: number; kept: number; added: number; dropped: number };

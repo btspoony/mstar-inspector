@@ -25,9 +25,9 @@ import {
 import {
   REVIEW_DEPTH_INHERIT,
   reviewDepthOptions,
-  settingsOpOutcome,
   type ReviewDepthChoice,
 } from "./SettingsPage";
+import { settingsOpOutcome } from "./settings-helpers";
 import type { OpNotice } from "./PageNotice";
 /**
  * The four policy answers as the server states them — `effective` and

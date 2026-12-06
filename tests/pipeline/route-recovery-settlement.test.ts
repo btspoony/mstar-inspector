@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 
 import "../helpers/cloudflare-workers-mock";
 
-import type { WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
+import type { WorkflowStep, WorkflowStepConfig, WorkflowStepContext } from "cloudflare:workers";
 import { TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_PR_NUMBER, TEST_REPO, createSeededTestD1 } from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { createArtifactStore } from "../../src/store/artifact-store";
@@ -18,6 +18,7 @@ import {
   listUnpublishedLaunchSettlements,
   markAttemptSettled,
   readAttemptHandoff,
+  readReviewAttemptIdForPublication,
   recordAttemptObservation,
   recordReviewedHead,
   reserveAttemptHandoff,
@@ -254,20 +255,22 @@ function stepHost(options: { failOn?: string; dieOn?: string; inFlight?: boolean
       const config = (typeof configOrCallback === "function" ? {} : configOrCallback) as
         | WorkflowStepConfig
         | undefined;
-      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as () => Promise<
-        unknown
-      >;
+      const callback = (typeof configOrCallback === "function" ? configOrCallback : maybeCallback) as (
+        ctx: WorkflowStepContext,
+      ) => Promise<unknown>;
       runs.push(name);
       if (options.failOn === name) throw new Error(`${name} failed before it did any work`);
       if (options.dieOn === name) {
-        if (options.inFlight === true) void callback();
+        if (options.inFlight === true) {
+          void callback({ step: { name, count: 0 }, attempt: 0, config: {} } as WorkflowStepContext);
+        }
         throw new Error(`the host died during ${name}`);
       }
       const limit = config?.retries?.limit ?? 0;
       let lastError: unknown;
       for (let attempt = 0; attempt <= limit; attempt += 1) {
         try {
-          return await callback();
+          return await callback({ step: { name, count: attempt }, attempt, config: {} } as WorkflowStepContext);
         } catch (err) {
           lastError = err;
         }
@@ -1343,6 +1346,12 @@ describe("the bounded incomplete-settlement lane", () => {
     expect(abandonmentCount(db, deliveryKeyOf(makePayload()))).toBe(1);
     expect(settlementRow(db, FRESH).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(settlementRow(db, FRESH).settled_effects!)).toEqual(["claim-stamp", "failure-row"]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const replayed = routeFactsOf(db, "reconcile_settlement_replayed");
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]!.attempt_id).toBe(FRESH);
+    expect(replayed[0]!.data).toMatchObject({ lane: "incomplete" });
+    expect(replayed[0]!.data.landed).toContain("failure-row");
   });
 
   test("a dead-lettered row stops competing with fresh work", async () => {
@@ -2107,6 +2116,10 @@ describe("a persisted launch that never staged a publication", () => {
     // note: Completed: a second pass writes nothing more.
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, WINDOW_CLOSED_AT + 60_000);
     expect(failureRows(db)).toHaveLength(1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const unpublishedReplays = routeFactsOf(db, "reconcile_settlement_replayed");
+    expect(unpublishedReplays).toHaveLength(1);
+    expect(unpublishedReplays[0]!.data).toMatchObject({ lane: "unpublished" });
   });
 
   /** The reported shape: a persisted launch whose attempt froze a Check identity. */
@@ -3023,6 +3036,13 @@ describe("a launched attempt whose paid reply was lost", () => {
     await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT + 60_000);
     expect(failureRows(db)).toEqual(settled);
     expect(launchRow(db, attemptId)).toEqual({ state: "failed", result_outcome: "failed" });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    // The Check still owes its remote proof: the attempt's effects landed, but
+    // the settlement mark did not, so no fact may claim it settled.
+    expect(
+      db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId),
+    ).toEqual({ settled_ms: null });
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
   });
 
   test("the crash window's handoff is released, and stops being scheduled once its Check concludes", async () => {
@@ -4567,6 +4587,432 @@ describe("a launched attempt whose paid reply was lost", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.comment_id).toBe(9511);
   });
+
+
+  test("a refused failure row leaves no lost-reply-settled fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-refused";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    let armed = false;
+    let fired = false;
+    const racingDb: D1Like = {
+      prepare(sql: string) {
+        const statement = db.prepare(sql);
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?3")) armed = true;
+        return statement;
+      },
+      async batch(statements: D1StatementLike[]) {
+        if (armed && !fired) {
+          fired = true;
+          armed = false;
+          // A concurrent lane terminalizes the launch, so the guarded record refuses.
+          db.raw
+            .prepare(
+              `UPDATE review_launches SET state = 'failed', failed_at_ms = 900, result_outcome = 'failed'
+                WHERE attempt_id = ?`,
+            )
+            .run(attemptId);
+        }
+        return db.batch(statements);
+      },
+      raw: db.raw,
+    } as D1Like;
+    const env = await h.makeEnv({ DB: racingDb as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(fired).toBe(true);
+    expect(failureRows(db)).toHaveLength(0);
+    expect(
+      (db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId) as {
+        settled_ms: number | null;
+      }).settled_ms,
+    ).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+  test("a claim stamp another owner recorded leaves no lost-reply-settled fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-foreign-stamp";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    // Another owner holds this delivery's abandonment; this pass's stamp cannot land.
+    db.raw
+      .prepare(
+        `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
+         VALUES (?, 'another-owner', 0)`,
+      )
+      .run(deliveryKeyOf(payload));
+    const env = await h.makeEnv({ DB: db as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(failureRows(db)).toHaveLength(1);
+    const handoff = db.raw
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { settled_ms: number | null };
+    expect(handoff.settled_ms).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+
+
+  test("a lost reply with no Check obligation settles once and states it once", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-no-check";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const env = await h.makeEnv({ DB: db as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    // The proof is a registered background task, never a lane wait.
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+
+    expect(
+      db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId),
+    ).toEqual({ settled_ms: expect.any(Number) });
+    const lostReplies = routeFactsOf(db, "reconcile_lost_reply_settled");
+    expect(lostReplies).toHaveLength(1);
+    expect(lostReplies[0]!.data).toEqual({ code: "review.paid.reply_lost" });
+  });
+
+  test("an outstanding Check settles only on the later completion, and that settlement is the replay's", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-open-check";
+    const check = await openCheck(db, payload, LAUNCHED_AT);
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT, check });
+    noteContainerId(db, attemptId);
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    const settledMs = (): unknown =>
+      (db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId) as {
+        settled_ms: number | null;
+      }).settled_ms;
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // Outstanding Check: the effects landed, the mark did not.
+    expect(settledMs()).toBeNull();
+    expect(
+      (db.raw.prepare("SELECT terminal_ms FROM review_checks WHERE id = ?").get(check.id) as {
+        terminal_ms: number | null;
+      }).terminal_ms,
+    ).toBeNull();
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+
+    // The Check lane concludes it; the attempt's own settlement is then owed.
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, recovery_state = 'done', desired = 'failure', observed = 'failure'
+          WHERE id = ?`,
+      )
+      .run(SETTLES_AT, check.id);
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT + HANDOFF_RECOVERY_AFTER_MS + 1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(settledMs()).toEqual(expect.any(Number));
+    // The lost-reply lane already released the row; the completion is the
+    // incomplete-settlement lane's replay fact.
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_settlement_replayed")).toHaveLength(1);
+  });
+
+  test("a refused mark leaves no lost-reply-settled fact even when the dead letter runs", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-refused-mark";
+    const check = await openCheck(db, payload, LAUNCHED_AT);
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT, check });
+    noteContainerId(db, attemptId);
+    // A locally abandoned Check: the mark cannot discharge, the dead letter can.
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, recovery_state = 'local-error', desired = 'failure', observed = 'failure'
+          WHERE id = ?`,
+      )
+      .run(SETTLES_AT - 1_000, check.id);
+    const env = await h.makeEnv({ DB: db as never });
+
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: { send: async () => {} } as never }, SETTLES_AT);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    const handoff = db.raw
+      .prepare("SELECT settled_ms, settlement_dead_letter FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(attemptId) as { settled_ms: number | null; settlement_dead_letter: string | null };
+    expect(handoff).toEqual({ settled_ms: null, settlement_dead_letter: "check-local-abandoned" });
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+
+
+  /**
+   * The attempt's own handoff reads, in order: the lane's observation read,
+   * then the settlement proof. `onRead` sees each and may delay or throw.
+   */
+  function handoffReadControl(
+    db: TestD1,
+    attemptId: string,
+    onRead?: (read: number) => Promise<void>,
+  ): TestD1 {
+    let reads = 0;
+    const prepare = db.prepare.bind(db);
+    return {
+      prepare(sql: string) {
+        const statement = prepare(sql);
+        if (!sql.includes("FROM review_attempt_handoffs WHERE attempt_id = ?")) return statement;
+        const bind = statement.bind.bind(statement);
+        statement.bind = (...values: unknown[]) => {
+          const bound = bind(...values);
+          if (!values.includes(attemptId)) return bound;
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            reads += 1;
+            await onRead?.(reads);
+            return first();
+          };
+          return bound;
+        };
+        return statement;
+      },
+      batch: (statements) => db.batch(statements),
+      raw: db.raw,
+    } as TestD1;
+  }
+
+  test("a slow settlement proof never delays the lane or its replay facts", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-slow-proof";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    // A second, incomplete settlement proves the replay fact is not blocked.
+    const replayPayload = makePayload({ head_sha: null });
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(replayPayload),
+      attemptId: "attempt-replay-slow-proof",
+      payload: replayPayload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: SETTLES_AT + 600_000,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = 1_000 WHERE attempt_id = ?")
+      .run("attempt-replay-slow-proof");
+
+    const gate = Promise.withResolvers<void>();
+    const proofStarted = Promise.withResolvers<void>();
+    let postMark = 0;
+    const slow = handoffReadControl(db, attemptId, async () => {
+      const settled = (db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(attemptId) as { settled_ms: number | null }).settled_ms;
+      if (settled === null) return;
+      // The first read after the mark is the dead letter's plan; the next is the proof.
+      postMark += 1;
+      if (postMark !== 2) return;
+      proofStarted.resolve();
+      await gate.promise;
+    });
+    const env = await h.makeEnv({ DB: slow as never });
+    const pending: Promise<unknown>[] = [];
+    let returned = false;
+    const lane = reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    ).then(() => {
+      returned = true;
+    });
+
+    await proofStarted.promise;
+    // A short grace: the lane must be done while its proof read is still held.
+    const grace = Promise.withResolvers<void>();
+    setTimeout(() => grace.resolve(), 100);
+    await grace.promise;
+
+    expect(returned).toBe(true);
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_settlement_replayed")).toHaveLength(1);
+
+    gate.resolve();
+    await lane;
+    await Promise.all(pending);
+
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(1);
+  });
+
+  test("a throwing settlement proof suppresses only the lost-reply fact", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-throwing-proof";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const replayPayload = makePayload({ head_sha: null });
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(replayPayload),
+      attemptId: "attempt-replay-throwing-proof",
+      payload: replayPayload,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: SETTLES_AT + 600_000,
+    });
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET settling_ms = 1_000 WHERE attempt_id = ?")
+      .run("attempt-replay-throwing-proof");
+
+    let postMark = 0;
+    const throwing = handoffReadControl(db, attemptId, async () => {
+      const settled = (db.raw
+        .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+        .get(attemptId) as { settled_ms: number | null }).settled_ms;
+      if (settled === null) return;
+      postMark += 1;
+      if (postMark === 2) throw new Error("handoff read down");
+    });
+    const env = await h.makeEnv({ DB: throwing as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    await Promise.all(pending);
+
+    // The settlement itself completed; only its diagnostic fact is suppressed.
+    expect(
+      (db.raw.prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?").get(attemptId) as {
+        settled_ms: number | null;
+      }).settled_ms,
+    ).toEqual(expect.any(Number));
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+    // The incomplete lane's fact is not suppressed by the lost-reply proof.
+    const replayed = routeFactsOf(db, "reconcile_settlement_replayed");
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]!.data).toMatchObject({ lane: "incomplete" });
+  });
+
+  test("a lost reply whose record cannot be composed is one deferred fact, never a settled one", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-deferred";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const unreadable = handoffReadControl(db, attemptId, async (read) => {
+      if (read === 1) throw new Error("handoff read down");
+    });
+    const env = await h.makeEnv({ DB: unreadable as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    await Promise.all(pending);
+
+    const deferred = routeFactsOf(db, "reconcile_lost_reply_deferred");
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]!.attempt_id).toBe(attemptId);
+    expect(deferred[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(deferred[0]!.data).toEqual({ code: "review.paid.reply_lost" });
+    expect(routeFactsOf(db, "reconcile_lost_reply_failed")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+  test("a settlement that faults after terminal is one failed fact, never a settled one", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-lost-reply-failed";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+    noteContainerId(db, attemptId);
+    const unreadable = handoffReadControl(db, attemptId, async (read) => {
+      if (read === 2) throw new Error("settlement read down");
+    });
+    const env = await h.makeEnv({ DB: unreadable as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT,
+    );
+    await Promise.all(pending);
+
+    const failed = routeFactsOf(db, "reconcile_lost_reply_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.attempt_id).toBe(attemptId);
+    expect(failed[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(failed[0]!.data).toEqual({ code: "review.paid.reply_lost", detail: "settlement read down" });
+    expect(routeFactsOf(db, "reconcile_lost_reply_deferred")).toHaveLength(0);
+    expect(routeFactsOf(db, "reconcile_lost_reply_settled")).toHaveLength(0);
+  });
+
+  test("a faulted late-observation sync is one side_store_fault for that attempt", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    const attemptId = "attempt-late-observation-fault";
+    await seedLaunched(db, payload, { attemptId, launchedAtMs: LAUNCHED_AT });
+
+    const env = await h.makeEnv({ DB: db as never });
+    const queue = { send: async () => {} };
+    await reconcileReviewRoute({ ...env, REVIEW_QUEUE: queue as never }, SETTLES_AT);
+    expect(failureRows(db)).toHaveLength(1);
+    await recordAttemptObservation(db as never, {
+      attemptId,
+      observation: {
+        code: "review.paid.reply_lost",
+        message: "the attempt container could not be read (reply-lost) — Error: never synced (after 10ms)",
+        cause: "Error: never synced (after 10ms)",
+      },
+      nowMs: SETTLES_AT,
+    });
+
+    const failing: D1Like = {
+      prepare: (sql: string) => {
+        if (sql.startsWith("UPDATE review_failures SET error_code")) {
+          throw new Error("late-observation sync unavailable");
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+    } as unknown as D1Like;
+    const faultyEnv = await h.makeEnv({ DB: failing as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...faultyEnv, REVIEW_QUEUE: queue as never, waitUntil: (promise) => void pending.push(promise) },
+      SETTLES_AT + 60_000,
+    );
+    await Promise.all(pending);
+
+    const faults = routeFactsOf(db, "side_store_fault");
+    expect(faults).toHaveLength(1);
+    expect(faults[0]!.attempt_id).toBe(attemptId);
+    expect(faults[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(faults[0]!.data).toEqual({
+      store: "attempt_observation",
+      op: "write",
+      detail: "late-observation sync unavailable",
+    });
+    // The row stays selected for the next pass.
+    expect(String(failureRows(db)[0]!.error)).not.toContain("never synced");
+  });
+
 });
 
 // note: ---------------------------------------------------------------------------
@@ -4864,5 +5310,93 @@ describe("the publication-failure settlement under QC scrutiny", () => {
     expect(h.kvPuts.some((put) => put.value === "failed")).toBe(false);
     expect(settlement(db).settled_ms).toEqual(expect.any(Number));
     expect(JSON.parse(settlement(db).settled_effects!)).toEqual(["failure-row"]);
+  });
+});
+
+/** Every durable route-reconcile fact this database holds, oldest first. */
+function routeFactsOf(
+  db: TestD1,
+  event: string,
+): Array<{ attempt_id: string | null; delivery_key: string | null; data: Record<string, unknown> }> {
+  const rows = db.raw
+    .query("SELECT attempt_id, delivery_key, data_json FROM review_attempt_events WHERE event = ? ORDER BY id")
+    .all(event) as Array<{ attempt_id: string | null; delivery_key: string | null; data_json: string }>;
+  return rows.map((row) => ({
+    attempt_id: row.attempt_id,
+    delivery_key: row.delivery_key,
+    data: JSON.parse(row.data_json) as Record<string, unknown>,
+  }));
+}
+
+describe("route reconciliation facts are durable events", () => {
+  test("a restored comment claim is one reconcile_claim_restored fact, registered with the invocation", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload({ comment_id: 777 });
+    const at = 2_000_000;
+    db.raw
+      .prepare(
+        `INSERT INTO comment_trigger_claims
+           (installation_id, owner, repo, pr_number, comment_id, state, payload_json, attempts, created_ms, queued_ms, consumed_ms)
+         VALUES (?, ?, ?, ?, 777, 'consumed', ?, 1, 0, 0, 0)`,
+      )
+      .run(TEST_INSTALLATION_ID, TEST_OWNER, TEST_REPO, TEST_PR_NUMBER, JSON.stringify(payload));
+    const env = await h.makeEnv({ DB: db as never });
+    const pending: Promise<unknown>[] = [];
+
+    await reconcileReviewRoute(
+      { ...env, REVIEW_QUEUE: { send: async () => {} } as never, waitUntil: (promise) => void pending.push(promise) },
+      at,
+    );
+    // The write is registered with the scheduled invocation, not awaited by the lane.
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+
+    const restored = routeFactsOf(db, "reconcile_claim_restored");
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.attempt_id).toBeNull();
+    expect(restored[0]!.delivery_key).toBe(deliveryKeyOf(payload));
+    expect(restored[0]!.data).toEqual({ queued_ms: at });
+  });
+});
+
+describe("the publication attempt reader", () => {
+  function seedPayload(db: TestD1, id: string, payload: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, attempts, recovery_state, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'review', 'prepared', ?, 0, 'pending', 0, 0)`,
+      )
+      .run(
+        id,
+        TEST_APP_ID,
+        TEST_INSTALLATION_ID,
+        TEST_OWNER,
+        TEST_REPO,
+        TEST_PR_NUMBER,
+        id.padEnd(40, "0").slice(0, 40),
+        payload,
+      );
+  }
+
+  test("a real admitted id is the scalar, never the quoted JSON text", async () => {
+    const db = await createSeededTestD1();
+    seedPayload(db, "pub-scalar", JSON.stringify({ admittedAttemptId: "attempt-real" }));
+    expect(await readReviewAttemptIdForPublication(db as never, "pub-scalar")).toBe("attempt-real");
+  });
+
+  test("absent, null, empty and non-string values are not an attempt id", async () => {
+    const db = await createSeededTestD1();
+    seedPayload(db, "pub-absent", JSON.stringify({}));
+    seedPayload(db, "pub-null", JSON.stringify({ admittedAttemptId: null }));
+    seedPayload(db, "pub-empty", JSON.stringify({ admittedAttemptId: "" }));
+    seedPayload(db, "pub-number", JSON.stringify({ admittedAttemptId: 42 }));
+    seedPayload(db, "pub-object", JSON.stringify({ admittedAttemptId: { id: "attempt-object" } }));
+    seedPayload(db, "pub-array", JSON.stringify({ admittedAttemptId: ["attempt-array"] }));
+    for (const id of ["pub-absent", "pub-null", "pub-empty", "pub-number", "pub-object", "pub-array"]) {
+      expect(await readReviewAttemptIdForPublication(db as never, id)).toBeNull();
+    }
+    expect(await readReviewAttemptIdForPublication(db as never, "pub-missing")).toBeNull();
   });
 });

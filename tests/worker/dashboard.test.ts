@@ -3001,6 +3001,14 @@ function createDashboardTestD1(
           results: T[];
           meta: { changes: number; last_row_id: number };
         }> {
+          // A SELECT answers ROWS inside a batch (D1 puts rows on `results`),
+          // not a write count — the middleware's batched reads rely on this.
+          if (stmt.columnNames.length > 0) {
+            return {
+              results: stmt.all(...(bound as [])) as T[],
+              meta: { changes: 0, last_row_id: 0 },
+            };
+          }
           const info = stmt.run(...(bound as []));
           return {
             results: [] as T[],

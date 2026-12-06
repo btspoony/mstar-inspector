@@ -1,13 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
 import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
-import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
 
 const boot: SpaBoot = {
@@ -22,6 +20,25 @@ const boot: SpaBoot = {
 const PATH = "/dashboard/ws_acme/settings";
 
 type Call = { url: string; method: string; body: string };
+
+type FixtureWindow = ReturnType<typeof installDom>["win"];
+
+/** Activate the configuration face the page mounts on first visit. */
+async function openConfiguration(win: FixtureWindow, scope: ParentNode): Promise<void> {
+  const tab = [...scope.querySelectorAll('[role="tab"]')].find(
+    (node) =>
+      node.textContent === t("en", "workspace.tabConfiguration") ||
+      node.textContent === t("zh_CN", "workspace.tabConfiguration"),
+  );
+  if (tab === undefined) return;
+  const pointer = (type: string) => new win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const mouse = (type: string) => new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  const events = [pointer("pointerdown"), mouse("mousedown"), pointer("pointerup"), mouse("mouseup"), mouse("click")] as unknown as Event[];
+  await act(async () => {
+    for (const event of events) tab.dispatchEvent(event);
+  });
+  await act(async () => {});
+}
 
 describe("workspace name card", () => {
   test("submit renames the workspace and relabels the switcher without touching the path", async () => {
@@ -74,6 +91,8 @@ describe("workspace name card", () => {
           }),
         ),
       );
+
+      await openConfiguration(win, win.document as unknown as ParentNode);
 
       expect(container.querySelector('[data-slot="dropdown-menu-trigger"]')?.textContent).toContain("Acme");
 
@@ -151,6 +170,8 @@ describe("workspace name card", () => {
         ),
       );
 
+      await openConfiguration(win, win.document as unknown as ParentNode);
+
       const input = win.document.querySelector("#workspace-name") as unknown as HTMLInputElement;
       const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
       await act(async () => {
@@ -177,15 +198,31 @@ describe("workspace name card", () => {
     }
   });
 
-  test("zh-CN renders the card in Chinese", () => {
-    const html = withLocation(PATH, () =>
-      renderToStaticMarkup(
-        createElement(WorkspaceSettingsPage, { boot: { ...boot, locale: "zh_CN" } }),
-      ),
-    );
-    expect(html).toContain(t("zh_CN", "workspace.nameHeading"));
-    expect(html).toContain(t("zh_CN", "workspace.nameSave"));
-    expect(html).toContain("Acme");
+  test("zh-CN renders the card in Chinese", async () => {
+    const { win, cleanup } = installDom(`http://localhost${PATH}`);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ grants: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, locale: "zh_CN" } })),
+      );
+      await openConfiguration(win, win.document as unknown as ParentNode);
+      const text = container.textContent ?? "";
+      expect(text).toContain(t("zh_CN", "workspace.nameHeading"));
+      expect(text).toContain(t("zh_CN", "workspace.nameSave"));
+      expect((win.document.querySelector("#workspace-name") as HTMLInputElement | null)?.value).toBe("Acme");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 
   test("the concurrency card reads the stored cap and submits it", async () => {
@@ -227,6 +264,8 @@ describe("workspace name card", () => {
           }),
         ),
       );
+      await openConfiguration(win, win.document as unknown as ParentNode);
+
       const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
       expect(input.value).toBe("8");
       expect(container.textContent).toContain(t("en", "workspace.concurrencyRange", { min: 1, max: 32 }));
@@ -288,6 +327,7 @@ describe("workspace name card", () => {
       win.document.body.appendChild(container);
       const root = createRoot(container as unknown as Element);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, win.document as unknown as ParentNode);
 
       const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
       expect(input.value).toBe("6");
@@ -336,6 +376,7 @@ describe("workspace name card", () => {
       win.document.body.appendChild(container);
       const root = createRoot(container as unknown as Element);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, win.document as unknown as ParentNode);
 
       const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
       const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
@@ -398,6 +439,7 @@ describe("workspace name card", () => {
       win.document.body.appendChild(container);
       const root = createRoot(container as unknown as Element);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot: twoWorkspaces })));
+      await openConfiguration(win, win.document as unknown as ParentNode);
 
       const input = win.document.querySelector("#workspace-concurrency") as unknown as HTMLInputElement;
       expect(input.value).toBe("8");
@@ -466,6 +508,7 @@ describe("workspace name card", () => {
       win.document.body.appendChild(container);
       const root = createRoot(container as unknown as Element);
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
+      await openConfiguration(win, win.document as unknown as ParentNode);
 
       expect(container.textContent).toContain(
         t("en", "workspace.concurrencyUnreadable", { min: 1, max: 32 }),
@@ -517,32 +560,55 @@ describe("workspace name card", () => {
     }
   });
 
-  test("an admin gets the concurrency card but no name form; a plain member gets the refusal copy", () => {
-    const asAdmin = withLocation(PATH, () =>
-      renderToStaticMarkup(
-        createElement(WorkspaceSettingsPage, {
-          boot: {
-            ...boot,
-            memberships: boot.memberships?.map((m) => ({ ...m, role: "admin" as const })),
-          },
-        }),
-      ),
-    );
-    expect(asAdmin).toContain(t("en", "workspace.concurrencyHeading"));
-    expect(asAdmin).not.toContain('id="workspace-name"');
+  test("an admin gets the concurrency card but no name form; a plain member gets the refusal copy", async () => {
+    const mountAs = async (role: "admin" | "member") => {
+      const { win, cleanup } = installDom(`http://localhost${PATH}`);
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ concurrency: 8, min: 1, max: 32, degraded: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as unknown as typeof fetch;
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () =>
+        root.render(
+          createElement(WorkspaceSettingsPage, {
+            boot: {
+              ...boot,
+              memberships: boot.memberships?.map((m) => ({ ...m, role })),
+            },
+          }),
+        ),
+      );
+      await openConfiguration(win, win.document as unknown as ParentNode);
+      return {
+        text: () => container.textContent ?? "",
+        html: () => container.innerHTML,
+        async close() {
+          await act(async () => root.unmount());
+          globalThis.fetch = realFetch;
+          cleanup();
+        },
+      };
+    };
 
-    const asMember = withLocation(PATH, () =>
-      renderToStaticMarkup(
-        createElement(WorkspaceSettingsPage, {
-          boot: {
-            ...boot,
-            memberships: boot.memberships?.map((m) => ({ ...m, role: "member" as const })),
-          },
-        }),
-      ),
-    );
-    expect(asMember).toContain(t("en", "workspace.settingsOwnerOnly"));
-    expect(asMember).not.toContain('id="workspace-name"');
-    expect(asMember).not.toContain('id="workspace-concurrency"');
+    const admin = await mountAs("admin");
+    try {
+      expect(admin.text()).toContain(t("en", "workspace.concurrencyHeading"));
+      expect(admin.html()).not.toContain('id="workspace-name"');
+    } finally {
+      await admin.close();
+    }
+
+    const member = await mountAs("member");
+    try {
+      expect(member.text()).toContain(t("en", "workspace.settingsOwnerOnly"));
+      expect(member.html()).not.toContain('id="workspace-name"');
+      expect(member.html()).not.toContain('id="workspace-concurrency"');
+    } finally {
+      await member.close();
+    }
   });
 });
