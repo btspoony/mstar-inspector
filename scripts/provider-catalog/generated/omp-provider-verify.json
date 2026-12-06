@@ -1,7 +1,7 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.4.5",
+    "version": "19.4.6",
     "extracted": "2026-12-06",
     "upstream": [
       "src/compat/rules/auth/*.kdl — every `login \"api-key\"` block carrying a `validate \"models-endpoint\"` entry",
