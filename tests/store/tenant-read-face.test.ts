@@ -148,6 +148,12 @@ function projection(sql: string): string {
   return start < 0 ? sql : sql.slice(start);
 }
 
+// A workspace equality is a row filter only outside the select list; a projected
+// `CASE WHEN workspace_id = ?` scopes nothing.
+const WORKSPACE_COMPARISON =
+  /\bworkspace_id\b\s*(?:=|<>|!=|is\b|in\b)|(?:=|<>|!=)\s*(?:\w+\.)?workspace_id\b/gi;
+const TENANT_COLUMN = /\b(?:workspace_id|github_slug|name)\b/i;
+
 function isAnnotated(lines: string[], prepareLine: number): boolean {
   for (let k = prepareLine - 1; k >= 0 && lines[k]!.trim().startsWith("//"); k--) {
     if (lines[k]!.includes(TENANT_BYPASS)) return true;
@@ -167,6 +173,12 @@ function directReadFiles(): string[] {
 // remaining references in any of them. The bot table is read by the store
 // alone — the allowlist is the proof, not a leftover.
 const MAINTENANCE_SITES: Record<string, number> = {
+  // `readBotMultiplier` prices a review from a bot the caller may not own: a
+  // SHARED bot's stored factor is intentionally readable across tenants. The
+  // projection is that factor plus one boolean ownership comparison — no name,
+  // no slug, no selected workspace column — so the read can price a foreign bot
+  // but cannot describe it.
+  "store/quota-store.ts": 1,
   // The split-integrity report's two maintenance counts over `review_bots`
   // liveness (Apps without a live Bot, chain rows whose Bot is gone); both
   // project COUNT(*) only.
@@ -193,17 +205,11 @@ const TENANT_DIRECT_SITES: Record<string, number> = {
   // only while that workspace exists. The workspace equality is on the
   // statement, so the pin proves the scope rather than assuming it.
   "dashboard/bot-setup-readiness.ts": 1,
-  // `readBotMultiplier` is the ONE bot row the metering path and the enqueue
-  // ceiling price a review from: the stored factor plus the ownership flag that
-  // decides whether THIS workspace pays it. The owner-vs-consumer rule needs
-  // both columns, so the projection compares the row's workspace with the
-  // caller's own — the workspace equality is the point of the read, which makes
-  // it tenant-scoped rather than a maintenance bypass.
-  "store/quota-store.ts": 1,
   // The relay's chain: `review_bots` joined through the install's own
   // (app, workspace) key. One statement carries the bot id, scope, ceiling and
-  // stored factor, so no per-bot ceiling fallback read remains; the workspace
-  // equality on the install is what scopes every row.
+  // stored factor, so no per-bot ceiling fallback read remains; the install
+  // predicate is what bounds every row, and the bot's workspace rides along only
+  // to price an own bot differently from a shared one.
   "worker/select-review-bot.ts": 1,
 };
 
@@ -230,14 +236,17 @@ describe("tenant read face allowlist", () => {
     expect(counts).toEqual({ ...MAINTENANCE_SITES, ...TENANT_DIRECT_SITES });
   });
 
-  test("a tenant direct read carries the workspace predicate", () => {
+  test("a tenant direct read filters rows by the workspace, not a projected value", () => {
     for (const rel of Object.keys(TENANT_DIRECT_SITES)) {
       for (const site of readSites(readFileSync(join(SRC_DIR, rel), "utf8"))) {
-        expect({ file: rel, line: site.line + 1, scoped: /\bworkspace_id\b/i.test(site.sql) }).toEqual({
+        // An UPDATE has no select list; a SELECT's list is everything before its FROM.
+        const list = /^select\b/.test(site.sql) ? projection(site.sql) : "";
+        const predicates = site.sql.slice(list.length);
+        expect({
           file: rel,
           line: site.line + 1,
-          scoped: true,
-        });
+          scoped: predicates.replace(WORKSPACE_COMPARISON, "") !== predicates,
+        }).toEqual({ file: rel, line: site.line + 1, scoped: true });
       }
     }
   });
@@ -257,10 +266,11 @@ describe("tenant read face allowlist", () => {
   });
 
   test("a maintenance read selects no identity or ownership column", () => {
-    const TENANT_FACING = /\b(?:github_slug|name|workspace_id)\b/i;
     for (const rel of Object.keys(MAINTENANCE_SITES)) {
       for (const site of readSites(readFileSync(join(SRC_DIR, rel), "utf8"))) {
-        expect({ file: rel, line: site.line + 1, tenantFacing: TENANT_FACING.test(projection(site.sql)) }).toEqual({
+        // The ownership comparison itself is allowed; selecting the column is the leak.
+        const selected = projection(site.sql).replace(WORKSPACE_COMPARISON, "?");
+        expect({ file: rel, line: site.line + 1, tenantFacing: TENANT_COLUMN.test(selected) }).toEqual({
           file: rel,
           line: site.line + 1,
           tenantFacing: false,
@@ -275,5 +285,14 @@ describe("tenant read face allowlist", () => {
     expect(projection(sql)).not.toContain("review_bots");
     const joined = "select t.id from review_targets t join review_bots b on b.id = t.app_id and b.name = t.name";
     expect(projection(joined)).not.toContain("b.name");
+  });
+
+  test("a projected workspace comparison scopes nothing, and a selected column is a leak", () => {
+    const priced =
+      "select multiplier as multiplier, case when workspace_id = ?2 then 1 else 0 end as owned from review_bots where id = ?1";
+    const predicates = priced.slice(projection(priced).length);
+    expect(predicates.replace(WORKSPACE_COMPARISON, "")).toBe(predicates);
+    expect(TENANT_COLUMN.test(projection(priced).replace(WORKSPACE_COMPARISON, "?"))).toBe(false);
+    expect(TENANT_COLUMN.test(projection("select workspace_id as w from review_bots"))).toBe(true);
   });
 });

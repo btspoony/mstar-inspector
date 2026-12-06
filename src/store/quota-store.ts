@@ -197,10 +197,12 @@ export async function readBotMultiplier(
   workspaceId: string,
 ): Promise<number | null> {
   const row = await db
-    // Tenant-scoped by construction: the row is addressed by the bot id the
-    // caller supplied and the price is decided by comparing its workspace with
-    // the caller's own — no identity is selected, and no other tenant's row can
-    // be scoped or read.
+    // shortcut: tenant-bypass — a SHARED bot's price is readable from any
+    // workspace that names it (the id came from the caller's own chain); the
+    // projection is that factor plus one boolean ownership comparison, never a
+    // row filter and never an identity column.
+    // upgrade: when a caller can supply a bot id it did not resolve from its
+    // own chain.
     .prepare(
       `SELECT multiplier AS multiplier, CASE WHEN workspace_id = ?2 THEN 1 ELSE 0 END AS owned
          FROM review_bots WHERE id = ?1 AND deleted_at IS NULL`,
