@@ -328,6 +328,34 @@ describe("FEFO allocation", () => {
     expect(times[0]!.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
 
+  test("a commit-time expiry correction that reorders the lots still writes the ledger in FEFO order", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-a", micros: 60, expiresAt: LATER, sequence: 1 });
+    seedLot(database, { id: "lot-b", micros: 60, expiresAt: EARLIER, sequence: 2 });
+    seedUsage(database, "review-1", 1, "exec-1");
+
+    const prepared = await creditDebitStatements(database, debitInput({ amountMicros: 120 }));
+    expect(prepared.allocatedMicros).toBe(120);
+    // The plan was built as [lot-b, lot-a]; lot-a is now the earliest lot. The
+    // rows must be emitted in the lots' CURRENT FEFO order, or the trigger
+    // refuses lot-b while lot-a still holds a balance.
+    database.raw
+      .prepare("UPDATE billing_credit_lots SET expires_at = '2999-01-05T00:00:00.000Z' WHERE id = 'lot-a'")
+      .run();
+
+    await database.batch(prepared.statements);
+
+    const order = await database.raw
+      .query(
+        `SELECT lot_id FROM billing_credit_entries
+          WHERE execution_token = 'exec-1' AND kind = 'consume' ORDER BY rowid`,
+      )
+      .all() as Array<{ lot_id: string }>;
+    expect(order.map((row) => row.lot_id)).toEqual(["lot-a", "lot-b"]);
+    expect(remaining(database, "lot-a")).toBe(0);
+    expect(remaining(database, "lot-b")).toBe(0);
+  });
+
   test("a debit refreshes the projection in the same batch", async () => {
     const database = db();
     seedLot(database, { id: "lot-1", micros: 100, expiresAt: NEVER, sequence: 1 });

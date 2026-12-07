@@ -344,6 +344,12 @@ export async function creditDebitStatements(
       // deterministic id is derived in SQL and each row inserts only while its
       // entry is absent — never `OR IGNORE`, which would also swallow a
       // trigger's CHECK refusal and leave a ledger row with no balance move.
+      //
+      // The triggers fire in the order rows are emitted, and the FEFO check
+      // refuses a lot while any earlier lot still has a remainder — so the
+      // emitted order must BE the FEFO order. That order is stated here from
+      // the lots' own keys rather than left to the JSON array's position,
+      // which SQLite does not promise to preserve.
       const plan = JSON.stringify(
         allocations.map((allocation) => ({ lot: allocation.lotId, amount: -allocation.take })),
       );
@@ -355,9 +361,12 @@ export async function creditDebitStatements(
                     ?4 AS execution_token, ?5 AS catalog_version_id, ${BILLING_SQL_NOW} AS at
            ),
            alloc AS (
-             SELECT json_extract(value, '$.lot') AS lot_id,
-                    json_extract(value, '$.amount') AS amount_micros
-               FROM json_each(?6)
+             SELECT json_extract(j.value, '$.lot') AS lot_id,
+                    json_extract(j.value, '$.amount') AS amount_micros,
+                    l.expires_at AS lot_expires_at,
+                    l.sequence AS lot_sequence
+               FROM json_each(?6) AS j
+               LEFT JOIN billing_credit_lots l ON l.id = json_extract(j.value, '$.lot')
            )
            INSERT INTO billing_credit_entries (
              id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
@@ -369,7 +378,8 @@ export async function creditDebitStatements(
              FROM alloc a, src s
             WHERE NOT EXISTS (
               SELECT 1 FROM billing_credit_entries e
-               WHERE e.id = 'consume:' || s.execution_token || ':' || a.lot_id)`,
+               WHERE e.id = 'consume:' || s.execution_token || ':' || a.lot_id)
+            ORDER BY (a.lot_expires_at IS NULL), a.lot_expires_at, a.lot_sequence, a.lot_id`,
           input.workspaceId,
           input.reviewId,
           input.seq,
