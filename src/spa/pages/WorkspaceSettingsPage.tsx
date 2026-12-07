@@ -9,6 +9,7 @@ import { workspaceRefOf } from "../routes";
 import { workspaceMembershipForRef } from "../shell";
 import { useLiveMemberships } from "../workspace-memberships";
 import { ReviewUsageCard } from "./ReviewUsageCard";
+import { WorkspaceBillingCard } from "./WorkspaceBillingCard";
 import { WorkspaceCheckMinScoreCard, WorkspaceConcurrencyCard, WorkspaceNameCard } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 
@@ -43,6 +44,14 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
             locale={boot.locale}
             deploymentMode={boot.deploymentMode}
           />
+          {boot.deploymentMode === "self-hosted" ? null : (
+            <WorkspaceBillingCard
+              key={`billing-${ref ?? ""}`}
+              locale={boot.locale}
+              deploymentMode={boot.deploymentMode}
+              canManage={canManage}
+            />
+          )}
         </TabsContent>
         <TabsContent value="configuration" forceMount>
           {isActivated("configuration") ? (

@@ -1,5 +1,12 @@
 import { FREE_SLOT_REFUSAL, WORKSPACE_CREATION_CLOSED_REFUSAL } from "../../dashboard/entitlement";
 import {
+  BILLING_ENTRY_KINDS,
+  BILLING_LOT_SOURCES,
+  BILLING_PAYMENT_STATUSES,
+  BILLING_SUBSCRIPTION_STATUSES,
+  CREDIT_MICROS_PER_CREDIT,
+} from "../../contracts/billing";
+import {
   isRpAmount,
   isServedChainProduct,
   isStoredBotMultiplier,
@@ -3318,4 +3325,176 @@ export function createWorkspaceRefusalKey(status: number, body: string): Diction
   if (body === FREE_SLOT_REFUSAL) return "nav.newWorkspaceBlockedFreeSlot";
   if (body === WORKSPACE_CREATION_CLOSED_REFUSAL) return "nav.newWorkspaceBlockedFlag";
   return null;
+}
+
+/**
+ * The tenant billing read (`GET /api/billing`) in Credits only.
+ *
+ * Every amount is an integer number of micro-Credits (1 Credit = 1_000_000).
+ * A negative, fractional or unsafe amount is not a value this surface can
+ * print, so it refuses the whole read instead of rounding into a lie. RP is an
+ * internal metering fact: a payload that carries one is contract drift, and the
+ * read is refused rather than rendered under a unit the tenant never buys.
+ */
+export type BillingPlanRef = { id: string; name: string };
+export type BillingSubscriptionState = {
+  status: (typeof BILLING_SUBSCRIPTION_STATUSES)[number];
+  paymentStatus: (typeof BILLING_PAYMENT_STATUSES)[number];
+  currentPeriodStart: string | null;
+  currentPeriodEnd: string | null;
+  cancelAtPeriodEnd: boolean;
+  graceUntil: string | null;
+};
+export type BillingCreditBalance = {
+  balanceMicros: number;
+  reservedMicros: number;
+  includedRemainingMicros: number;
+};
+export type BillingLotRow = {
+  id: string;
+  source: (typeof BILLING_LOT_SOURCES)[number];
+  grantedMicros: number;
+  remainingMicros: number;
+  expiresAt: string | null;
+  createdAt: string;
+};
+export type BillingLedgerRow = {
+  id: string;
+  kind: (typeof BILLING_ENTRY_KINDS)[number];
+  amountMicros: number;
+  createdAt: string;
+};
+export type BillingRead = {
+  plan: BillingPlanRef;
+  subscription: BillingSubscriptionState;
+  credits: BillingCreditBalance;
+  lots: BillingLotRow[];
+  ledger: BillingLedgerRow[];
+};
+function isOneOf<T extends string>(domain: readonly T[], value: unknown): value is T {
+  return typeof value === "string" && (domain as readonly string[]).includes(value);
+}
+/** A non-negative integer micro-Credit amount: `isSafeInteger` also refuses fractions. */
+function isCreditMicros(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/**
+ * The same domain for a signed ledger amount: a spend is negative by design,
+ * but a fractional or unsafe integer is still not a storable fact.
+ */
+function isSignedCreditMicros(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+/**
+ * True when any key in the payload spells RP, in camelCase or snake_case.
+ * Matched per word segment so `currentPeriodStart` is not mistaken for one.
+ */
+function hasRpKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasRpKey);
+  if (!isRecord(value)) return false;
+  return Object.entries(value).some(([key, entry]) => {
+    const segments = key
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .split(/[^A-Za-z0-9]+/)
+      .map((segment) => segment.toLowerCase());
+    return segments.includes("rp") || hasRpKey(entry);
+  });
+}
+function parseBillingLot(value: unknown): BillingLotRow | null {
+  if (!isRecord(value)) return null;
+  const { id, source, grantedMicros, remainingMicros, expiresAt, createdAt } = value;
+  if (typeof id !== "string" || !isOneOf(BILLING_LOT_SOURCES, source)) return null;
+  if (!isCreditMicros(grantedMicros) || !isCreditMicros(remainingMicros)) return null;
+  if (!isNullableString(expiresAt) || typeof createdAt !== "string") return null;
+  return { id, source, grantedMicros, remainingMicros, expiresAt, createdAt };
+}
+function parseBillingLedgerRow(value: unknown): BillingLedgerRow | null {
+  if (!isRecord(value)) return null;
+  const { id, kind, amountMicros, createdAt } = value;
+  if (typeof id !== "string" || !isOneOf(BILLING_ENTRY_KINDS, kind)) return null;
+  if (!isSignedCreditMicros(amountMicros) || typeof createdAt !== "string") return null;
+  return { id, kind, amountMicros, createdAt };
+}
+export function parseBillingRead(data: unknown): BillingRead | null {
+  if (!isRecord(data) || hasRpKey(data)) return null;
+  const plan = data.plan;
+  if (!isRecord(plan) || typeof plan.id !== "string" || typeof plan.name !== "string") return null;
+  const subscription = data.subscription;
+  if (!isRecord(subscription)) return null;
+  const { status, paymentStatus, currentPeriodStart, currentPeriodEnd, cancelAtPeriodEnd, graceUntil } =
+    subscription;
+  if (!isOneOf(BILLING_SUBSCRIPTION_STATUSES, status)) return null;
+  if (!isOneOf(BILLING_PAYMENT_STATUSES, paymentStatus)) return null;
+  if (typeof cancelAtPeriodEnd !== "boolean") return null;
+  if (
+    !isNullableString(currentPeriodStart) ||
+    !isNullableString(currentPeriodEnd) ||
+    !isNullableString(graceUntil)
+  ) {
+    return null;
+  }
+  const credits = data.credits;
+  if (!isRecord(credits)) return null;
+  const { balanceMicros, reservedMicros, includedRemainingMicros } = credits;
+  if (
+    !isCreditMicros(balanceMicros) ||
+    !isCreditMicros(reservedMicros) ||
+    !isCreditMicros(includedRemainingMicros)
+  ) {
+    return null;
+  }
+  if (!Array.isArray(data.lots) || !Array.isArray(data.ledger)) return null;
+  const lots: BillingLotRow[] = [];
+  for (const entry of data.lots) {
+    const lot = parseBillingLot(entry);
+    if (lot === null) return null;
+    lots.push(lot);
+  }
+  const ledger: BillingLedgerRow[] = [];
+  for (const entry of data.ledger) {
+    const row = parseBillingLedgerRow(entry);
+    if (row === null) return null;
+    ledger.push(row);
+  }
+  return {
+    plan: { id: plan.id, name: plan.name },
+    subscription: {
+      status,
+      paymentStatus,
+      currentPeriodStart,
+      currentPeriodEnd,
+      cancelAtPeriodEnd,
+      graceUntil,
+    },
+    credits: { balanceMicros, reservedMicros, includedRemainingMicros },
+    lots,
+    ledger,
+  };
+}
+/**
+ * The gateway URL a subscription command answered with.
+ *
+ * The card navigates to this value, so the scheme is checked at the trust
+ * boundary: anything but http(s) is a refusal, never an assignment.
+ */
+export function parseSubscriptionActionUrl(body: string): string | null {
+  try {
+    const data: unknown = JSON.parse(body);
+    if (!isRecord(data) || typeof data.url !== "string") return null;
+    return /^https?:\/\//.test(data.url) ? data.url : null;
+  } catch {
+    return null;
+  }
+}
+/**
+ * Micro-Credits as the tenant's Credits string. `formatCredits` divides an
+ * amount by its units-per-Credit, so micro-Credits pass 1_000_000 — the same
+ * helper the RP-era cards use, one unit domain over.
+ */
+export function formatCreditMicros(micros: number): string {
+  return formatCredits(micros, CREDIT_MICROS_PER_CREDIT);
+}
+/** A ledger amount with its sign made explicit, so a spend never reads as a grant. */
+export function formatSignedCreditMicros(micros: number): string {
+  return `${micros < 0 ? "-" : "+"}${formatCreditMicros(Math.abs(micros))}`;
 }

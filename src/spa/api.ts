@@ -26,6 +26,13 @@ const MUTATION_INVALIDATIONS: ReadonlyArray<{ match: RegExp; prefixes: readonly 
     match: /\/api\/settings\//,
     prefixes: ["/api/settings/"],
   },
+  {
+    // A command's answer is the gateway link, not the new subscription state:
+    // the state moves on the provider's canonical event, so the next billing
+    // read must go back to the server instead of replaying a warm snapshot.
+    match: /\/api\/billing\/subscription(?:\/|$|\?)/,
+    prefixes: ["/api/billing"],
+  },
 ];
 
 const CLEARS_CACHE = /\/api\/workspace\/delete(?:\/|$|\?)/;
