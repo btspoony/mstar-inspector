@@ -58,7 +58,7 @@ import {
 } from "../store/finding-lifecycle";
 import type { PublicationObservation, PublicationObservationEvidence } from "../pipeline/publication-observation";
 import { createSecretbox } from "../dashboard/secretbox";
-import { createReviewCommenter, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
+import { createReviewCommenter, dispatchFactOfSendFailure, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
@@ -1236,33 +1236,6 @@ async function absenceCertificateOf(
     },
     evidenceDigest: digest,
   };
-}
-
-/** The dispatch fact a send attempt durably proved (§3.2). Only a response the
- *  Worker RECEIVED (any status, a 502 included) proves a completed exchange:
- *  quiescent, but still no statement about whether the comment exists. Every
- *  other failure is `possibly-sent`. An error NAME is not an explicit
- *  per-request termination proof, so no failed send is classified `timeout`
- *  (that state is reserved for a future transport-level proof bound to the
- *  request); guessing here would re-open blind resends. */
-function dispatchFactOfSendFailure(error: unknown): { state: PublicationDispatchState; evidence: string } {
-  const message = error instanceof Error ? error.message : String(error);
-  let status: number | null = null;
-  let current: unknown = error;
-  for (let depth = 0; depth < 4 && status === null; depth += 1) {
-    if (typeof current !== "object" || current === null) break;
-    for (const holder of [current, "response" in current ? current.response : undefined]) {
-      if (typeof holder !== "object" || holder === null || !("status" in holder)) continue;
-      const value = (holder as { status?: unknown }).status;
-      if (typeof value === "number") {
-        status = value;
-        break;
-      }
-    }
-    current = "cause" in current ? current.cause : undefined;
-  }
-  if (status !== null) return { state: "completed", evidence: `HTTP ${status}: ${message}` };
-  return { state: "possibly-sent", evidence: `no completed exchange observed: ${message}` };
 }
 
 /**
