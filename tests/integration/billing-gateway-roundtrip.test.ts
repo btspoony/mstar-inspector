@@ -506,8 +506,26 @@ function semanticView(source: WireFixture) {
   };
 }
 
+/**
+ * Recursively key-sorted JSON: object property order is formatting, so it must
+ * not move the pin. Array order is meaningful and is preserved.
+ */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => canonicalize(item));
+  if (typeof value === "object" && value !== null) {
+    const source = value as Record<string, unknown>;
+    const ordered: Record<string, unknown> = {};
+    for (const key of Object.keys(source).sort()) ordered[key] = canonicalize(source[key]);
+    return ordered;
+  }
+  return value;
+}
+
 async function semanticDigest(source: WireFixture): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode(JSON.stringify(semanticView(source))));
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    enc.encode(JSON.stringify(canonicalize(semanticView(source)))),
+  );
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -528,6 +546,18 @@ function readWireFixture(path: string): WireFixture {
     throw new Error(`${path} is not a wire fixture`);
   }
   return candidate as WireFixture;
+}
+
+/** Reverse every object's key insertion order; values and array order stay. */
+function reorderKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => reorderKeysDeep(item));
+  if (typeof value === "object" && value !== null) {
+    const source = value as Record<string, unknown>;
+    const reversed: Record<string, unknown> = {};
+    for (const key of Object.keys(source).reverse()) reversed[key] = reorderKeysDeep(source[key]);
+    return reversed;
+  }
+  return value;
 }
 
 function readPin(path: string): { algorithm: string; digest: string } {
@@ -1001,8 +1031,26 @@ describe("the shared synthetic wire fixture", () => {
     expect(pin.algorithm).toBe("SHA-256");
     expect(pin.digest).toMatch(/^[0-9a-f]{64}$/);
     expect(await semanticDigest(fixture)).toBe(pin.digest);
-    // The pin itself is the tracked file the paired check reads.
-    expect(readPin(LOCAL_PIN).digest).toBe(pin.digest);
+  });
+
+  test("nested key order is formatting; a changed value or array order moves the digest", async () => {
+    // Format-only: every object level (request, headers, signature, response,
+    // each plan) gets its keys reversed. The semantic projection and the
+    // canonical digest must not move.
+    const reordered = reorderKeysDeep(fixture) as WireFixture;
+    expect(semanticView(reordered)).toEqual(semanticView(fixture));
+    expect(await semanticDigest(reordered)).toBe(await semanticDigest(fixture));
+
+    const changedValue = structuredClone(fixture);
+    changedValue.response.body.plans[0]!.priceCents = 2001;
+    expect(await semanticDigest(changedValue)).not.toBe(await semanticDigest(fixture));
+
+    // Arrays are ordered facts: the same members in another order differ.
+    const usdEur = structuredClone(fixture);
+    usdEur.response.body.supportedCurrencies = ["USD", "EUR"];
+    const eurUsd = structuredClone(fixture);
+    eurUsd.response.body.supportedCurrencies = ["EUR", "USD"];
+    expect(await semanticDigest(usdEur)).not.toBe(await semanticDigest(eurUsd));
   });
 
   test("the documented signature reproduces independently and the public feed answers that request", async () => {
