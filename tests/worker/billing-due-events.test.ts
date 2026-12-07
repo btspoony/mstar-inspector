@@ -89,6 +89,7 @@ async function deliverRenewal(
   index: number,
   periodStart: string,
   now: Date,
+  planId = "pro",
 ): Promise<void> {
   await deliver(
     db,
@@ -99,13 +100,35 @@ async function deliverRenewal(
       effectiveAt: periodStart,
       payload: {
         subscriptionRef: "sub-1",
-        planId: "pro",
+        planId,
         periodStart,
         periodEnd: new Date(Date.parse(periodStart) + 30 * DAY_MS).toISOString(),
       },
     },
     now,
   );
+}
+
+/** A tenant on Pro at `startedAt`, before any deferral. */
+async function tenantOnPro(startedAt: string): Promise<TestD1> {
+  const db = createMigratedTestD1();
+  await deliver(
+    db,
+    {
+      sourceEventId: "evt-start",
+      sequence: 1,
+      type: "subscription.started",
+      effectiveAt: startedAt,
+      payload: {
+        subscriptionRef: "sub-1",
+        planId: "pro",
+        periodStart: startedAt,
+        periodEnd: new Date(Date.parse(startedAt) + 30 * DAY_MS).toISOString(),
+      },
+    },
+    new Date(startedAt),
+  );
+  return db;
 }
 
 /** A DB whose only failing statement is the deferred-billing scan. */
@@ -235,6 +258,44 @@ describe("scheduled due-event reconciliation", () => {
     await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
     expect(processedDeferred(db)).toBe(105);
     expect(pendingDeferred(db)).toBe(0);
+  });
+
+  test("rows that keep failing yield the next tick to a valid renewal behind them", async () => {
+    const now = new Date();
+    const startedAt = new Date(now.getTime() - 10 * DAY_MS).toISOString();
+    const db = await tenantOnPro(startedAt);
+    const deliveredAt = new Date(now.getTime() - 5 * DAY_MS);
+
+    // One hundred renewals whose plan the catalog cannot price. Each is a
+    // legitimate deferred row — it is delivered before its period begins — that
+    // throws when the scan tries to apply it.
+    for (let index = 0; index < 100; index++) {
+      const periodStart = new Date(now.getTime() - 4 * DAY_MS + index * 60_000).toISOString();
+      await deliverRenewal(db, index, periodStart, deliveredAt, "ghost-plan");
+    }
+    // The valid renewal is due LAST: its period started a day ago, well after
+    // every failing row. Under a due-time-only order it would never be reached.
+    const validStart = new Date(now.getTime() - DAY_MS).toISOString();
+    await deliverRenewal(db, 100, validStart, new Date(now.getTime() - 2 * DAY_MS));
+    expect(pendingDeferred(db)).toBe(101);
+
+    // Tick 1 fills the cap with the failing rows; the valid renewal is untouched.
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+    expect(subscription(db)?.current_period_start).toBe(startedAt);
+    expect(
+      db.raw
+        .query("SELECT COUNT(*) AS n FROM billing_deferred_events WHERE last_attempt_at IS NOT NULL")
+        .get(),
+    ).toEqual({ n: 100 });
+
+    // Tick 2 must reach the valid renewal: the attempted rows sort behind it.
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+    expect(subscription(db)?.current_period_start).toBe(validStart);
+    expect(
+      db.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:sub-1:${validStart}`),
+    ).not.toBeNull();
   });
 
   test("a billing failure is logged and the sibling cron lanes still run", async () => {

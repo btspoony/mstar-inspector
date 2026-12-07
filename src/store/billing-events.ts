@@ -970,6 +970,20 @@ function deferStatement(db: D1Like, event: BillingEventEnvelope, dueAt: string):
  */
 export const BILLING_DUE_ROW_CAP = 100;
 
+/**
+ * The due scan's order: never-attempted rows first, then least-recently
+ * attempted, then oldest due. `last_attempt_at IS NOT NULL` is the explicit
+ * NULLS-FIRST spelling (SQLite has no portable `NULLS FIRST` in an index, and a
+ * plain ASC would sort NULLs first here but not survive a future index hint).
+ *
+ * Without this order a cap-sized batch of rows whose application keeps failing
+ * would occupy every tick forever, starving a valid renewal that became due
+ * behind them. Recording the attempt moves a failing row behind untouched work,
+ * so the next tick makes progress on something else.
+ */
+const DUE_ORDER_SQL = `ORDER BY d.last_attempt_at IS NOT NULL, d.last_attempt_at, d.due_at,
+                d.source, d.source_event_id`;
+
 export type ApplyDueBillingEventsResult = {
   /** Deferred events the scan examined. */
   examined: number;
@@ -1047,7 +1061,7 @@ export async function applyDueBillingEvents(
          FROM billing_deferred_events d
          JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
         WHERE d.applied_at IS NULL AND d.superseded_at IS NULL AND d.due_at <= ?1
-        ORDER BY d.due_at, d.source, d.source_event_id
+        ${DUE_ORDER_SQL}
         LIMIT ?2`,
     )
     .bind(nowIso, limit)
@@ -1065,6 +1079,18 @@ export async function applyDueBillingEvents(
   let superseded = 0;
   let stillDeferred = 0;
   for (const row of due.results) {
+    // Stamp the attempt BEFORE any effect is written. A row that throws below
+    // keeps this stamp (its own write already committed), so the next scan
+    // orders it behind rows that have not been tried yet.
+    await stmt(
+      db,
+      `UPDATE billing_deferred_events SET last_attempt_at = ?3
+        WHERE source = ?1 AND source_event_id = ?2 AND applied_at IS NULL AND superseded_at IS NULL`,
+      row.source,
+      row.source_event_id,
+      nowIso,
+    ).run();
+
     // Only a period transition is deferred, so its identity is available; a row
     // that somehow lacks one is compared by its empty identity, which no later
     // event can match.
