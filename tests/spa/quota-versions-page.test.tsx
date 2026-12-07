@@ -108,6 +108,9 @@ const rateValue = (surface: Surface): string | null => {
 const rateError = (surface: Surface): string | null =>
   surface.container.querySelector("#quota-byok-rate-error")?.textContent ?? null;
 
+const previewRequests = (surface: Surface): Sent[] =>
+  surface.sent.filter((request) => request.url.endsWith("/quota-versions/preview"));
+
 // The preview answers with the rate it was asked about. A fixed echo would let a
 // console that dropped or converted the rate publish numbers computed for
 // another rate, which the server then refuses — the mock must expose that.
@@ -300,13 +303,13 @@ describe("console quota versions page", () => {
     ] as const) {
       await surface.type("#quota-byok-rate", typed);
       expect(rateError(surface)).toBeNull();
+      const before = previewRequests(surface).length;
       await surface.click(previewButton(surface));
-      // The newest preview request, not the first one sent: each iteration must
-      // read the request it just sent.
-      const preview = surface.sent
-        .filter((request) => request.url.endsWith("/quota-versions/preview"))
-        .at(-1);
-      expect(preview?.body).toMatchObject({ byokRateBps: bps });
+      // This press must have sent its own request: a reused answer would make
+      // the loop pass without ever previewing the rate it just typed.
+      const previews = previewRequests(surface);
+      expect(previews.length).toBe(before + 1);
+      expect(previews.at(-1)?.body).toMatchObject({ byokRateBps: bps });
     }
     await surface.close();
   });
