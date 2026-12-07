@@ -1114,18 +1114,21 @@ export async function applyDueBillingEvents(
     }
 
     const event = parsed.event;
-    // An unrecovered `past_due` recorded after this deferral is still in force
-    // when its period begins, so the applied renewal must keep that payment
-    // state and its pinned grace instead of declaring the tenant current.
+    // An unrecovered `past_due` is still in force when the period begins, so
+    // the applied renewal must keep that payment state and its pinned grace
+    // instead of declaring the tenant current. The LATEST payment-state event
+    // for this subscription decides, whether it arrived before or after the
+    // deferral was scheduled: a tenant who went past due first and was renewed
+    // ahead of time is still past due.
     const latestPayment = await db
       .prepare(
         `SELECT type FROM billing_events
-          WHERE workspace_id = ?1 AND outcome = 'applied' AND sequence > ?2
+          WHERE workspace_id = ?1 AND outcome = 'applied'
             AND type IN ('subscription.past_due', 'subscription.recovered')
-            AND json_extract(payload, '$.subscriptionRef') = ?3
+            AND json_extract(payload, '$.subscriptionRef') = ?2
           ORDER BY sequence DESC LIMIT 1`,
       )
-      .bind(event.workspaceId, event.sequence, row.subscription_ref ?? "")
+      .bind(event.workspaceId, row.subscription_ref ?? "")
       .first<{ type: string }>();
     let carryPayment: { status: "past_due"; graceUntil: string | null } | undefined;
     if (latestPayment?.type === "subscription.past_due") {

@@ -836,6 +836,72 @@ describe("a future renewal is deferred, not dropped", () => {
     );
   });
 
+  test("a past_due recorded BEFORE the deferral is still carried into the new period", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    // The tenant goes past due first, then a renewal is announced early.
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 2 }));
+    const grace = facts.subscription()?.grace_until;
+    expect(facts.subscription()).toMatchObject({ payment_status: "past_due", grace_until: grace });
+
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-early",
+          type: "subscription.renewed",
+          sequence: 3,
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+      ),
+    ).toEqual({ kind: "deferred", sequence: 3, dueAt: PERIOD_END });
+
+    expect(await applyDueBillingEvents(database, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 1,
+      superseded: 0,
+      stillDeferred: 0,
+    });
+
+    // The payment problem was never resolved, so the new period starts past due
+    // with the SAME pinned grace deadline.
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "past_due",
+      grace_until: grace,
+    });
+    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+      INCLUDED_MICROS,
+    );
+  });
+
+  test("a past_due recovered before the deferral starts the new period current", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 2 }));
+    await applyOn(database, lifecycle("subscription.recovered", { sourceEventId: "evt-rec", sequence: 3 }));
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 4,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    await applyDueBillingEvents(database, new Date(PERIOD_END));
+    expect(facts.subscription()).toMatchObject({
+      current_period_start: PERIOD_END,
+      payment_status: "current",
+      grace_until: null,
+    });
+  });
+
   test("an unrecovered past_due survives the deferred renewal", async () => {
     const database = db();
     const facts = factsOf(database);
