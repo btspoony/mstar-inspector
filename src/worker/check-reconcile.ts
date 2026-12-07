@@ -649,25 +649,51 @@ async function reconcileRecoveryDebt(
             }
             // The durable correction-owed state IS the Check row's own
             // correction columns. A terminal row (whose proof may contradict
-            // it) or a row whose correction is still pending hands to the
-            // existing terminal path; the debt closes only once no correction
-            // remains. A crash anywhere in this hand-off replays through the
-            // same branch because the row already records what is owed.
-            if (resumed.terminalMs !== null || resumed.correctionDesired !== null) {
+            // it) goes through the existing proof-based terminal path, whose
+            // tri-state separates "decided" from "could not decide"; a row
+            // whose correction is already pending resumes that correction. The
+            // debt closes only after a definite decision and no pending
+            // correction — a crash anywhere replays through this branch.
+            let undetermined = false;
+            if (resumed.terminalMs !== null) {
+              const outcome = await reopenTerminalCheck(
+                env, db, now, budget, transport, credentials, cache, resumed, log, summary,
+                updateBudgetMs, checkEventContext(db, undefined),
+              );
+              undetermined = outcome === "undetermined";
+            } else if (resumed.correctionDesired !== null) {
               await reconcileCheckAttempt(
                 env, db, now, budget, transport, credentials, cache, resumed, log, summary,
-                updateBudgetMs, false, checkEventContext(db, undefined),
+                updateBudgetMs, true, checkEventContext(db, undefined),
               );
-              const after = await getCheckAttempt(db, resumed.identity.attemptId);
-              if (after !== null && after.correctionDesired !== null) {
-                await markCheckRecoveryOwedAttempt(db, debt.id, {
-                  createState: "known",
-                  alert: `check recovery owed: recorded Check ${resumed.identity.attemptId} still owes a correction after the resume — the debt stays due and the same row is retried`,
-                  nextAttemptMs: now() + backoffFor(debt.attempts + 1),
-                  nowMs: now(),
-                });
-                continue;
-              }
+            }
+            if (undetermined) {
+              await markCheckRecoveryOwedAttempt(db, debt.id, {
+                createState: "known",
+                alert: `check recovery owed: recorded Check ${resumed.identity.attemptId} could not decide its late correction (proof/gate/App read unavailable) — the debt stays due and the same row is retried`,
+                nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                nowMs: now(),
+              });
+              continue;
+            }
+            const after = await getCheckAttempt(db, resumed.identity.attemptId);
+            if (
+              after !== null &&
+              (after.correctionDesired !== null ||
+                (resumed.terminalMs !== null && after.terminalMs === null))
+            ) {
+              // Still a pending correction, or the resume did not conclude:
+              // never clear the obligation on a half state.
+              await markCheckRecoveryOwedAttempt(db, debt.id, {
+                createState: "known",
+                alert:
+                  after.correctionDesired !== null
+                    ? `check recovery owed: recorded Check ${resumed.identity.attemptId} still owes a correction after the resume — the debt stays due and the same row is retried`
+                    : `check recovery owed: recorded Check ${resumed.identity.attemptId} was reopened but its conclusion is not durable yet — the debt stays due and the same row is retried`,
+                nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+                nowMs: now(),
+              });
+              continue;
             }
             if (await resolveCheckRecoveryOwed(db, debt.id, resumed.identity.attemptId, nowMs)) out.resolved += 1;
             continue;
@@ -1105,6 +1131,8 @@ async function reenableProbe(
   }
 }
 
+type TerminalCorrectionOutcome = "decided" | "reopened" | "undetermined";
+
 async function reopenTerminalCheck(
   env: ScheduledEnv,
   db: D1Like,
@@ -1118,19 +1146,29 @@ async function reopenTerminalCheck(
   summary: CheckReconcileSummary,
   updateBudgetMs: number | undefined,
   events: CheckEventContext,
-): Promise<void> {
+): Promise<TerminalCorrectionOutcome> {
   const attemptId = row.identity.attemptId;
   const scope = row.identity.scope;
   const publicationId = row.publicationId;
-  if (publicationId === null) return;
+  // No publication: the terminal conclusion is the whole answer, decided.
+  if (publicationId === null) return "decided";
   const proofRead = await readProof(db, row.identity, publicationId);
-  if (proofRead.kind !== "read") return;
-  if ((await pairUnusableReason(db, scope)) !== null) return;
+  // A read fault is NOT "nothing to correct"; the caller must keep the debt.
+  if (proofRead.kind === "unreadable") return "undetermined";
+  // No proof yet / a proof for another row: nothing can contradict the row.
+  if (proofRead.kind !== "read") return "decided";
+  let unusable: CheckCredentialReason | null;
+  try {
+    unusable = await pairUnusableReason(db, scope);
+  } catch {
+    return "undetermined";
+  }
+  if (unusable !== null) return "decided";
   const [gateRead, reviewRead] = await Promise.all([
     readRecoveryGate(db, scope),
     readRecoveryReview(db, row.identity, publicationId),
   ]);
-  if (gateRead.kind !== "read" || reviewRead.kind !== "read") return;
+  if (gateRead.kind !== "read" || reviewRead.kind !== "read") return "undetermined";
   const owed = decideConclusion({
     proof: proofRead.proof,
     outcome: "expired",
@@ -1138,7 +1176,17 @@ async function reopenTerminalCheck(
     review: reviewRead.value,
     executor: await readCheckExecutor(db, scope, row.executorBotId),
   });
-  if (!(await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now()))) return;
+  if (!(await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now()))) {
+    // The CAS can refuse because the row no longer carries the unconfirmed
+    // failure this correction targets: if it already concludes what the proof
+    // decides, there is nothing to correct (decided); anything else is a
+    // state we could not judge.
+    const current = await getCheckAttempt(db, attemptId).catch(() => null);
+    if (current !== null && current.terminalMs !== null && current.desired === owed.desired) {
+      return "decided";
+    }
+    return "undetermined";
+  }
   log.info(
     { event: "ops_check_terminal_correction_reopened", attempt_id: attemptId, publication_id: publicationId },
     "terminal Check reopened for its own publication's confirmed outcome — one revision",
@@ -1150,11 +1198,12 @@ async function reopenTerminalCheck(
     conclusion_unproven: null,
   });
   const reopened = await getCheckAttempt(db, attemptId);
-  if (reopened === null) return;
+  if (reopened === null) return "undetermined";
   await reconcileCheckAttempt(
     env, db, now, budget, transport, credentials, credentialCache, reopened, log, summary, updateBudgetMs,
     true, events,
   );
+  return "reopened";
 }
 
 async function reconcileCheckAttempt(

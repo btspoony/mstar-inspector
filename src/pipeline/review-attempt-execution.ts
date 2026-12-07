@@ -1031,11 +1031,11 @@ async function settlePublicationHandoff(input: {
         );
       }
     } catch (err) {
-      debtBlocked = true;
       const detail = err instanceof Error ? err.message : String(err);
-      deps.log.warn(
-        fields,
-        `owed Check ${debtId} could not be read (${detail}) — no re-arm can be authorised; the debt stays open`,
+      // Without the row we cannot tell "no debt" from "another target": the
+      // handoff must NOT complete silently. A throw keeps the step retryable.
+      throw new Error(
+        `owed Check ${debtId} could not be read before re-arm (${detail}) — no recovery was authorised and the delivery is retried`,
       );
     }
   }
