@@ -13,6 +13,7 @@ import {
   type PublicationTargetRead,
   type PublicationTargetReader,
 } from "../../src/pipeline/publication-observation";
+import { RecoveryBudgetRefused } from "../../src/contracts/recovery-budget";
 
 const PUBLICATION_ID = "b6d7bc7f-2134-4e28-bfea-fcd66e94991a";
 const OTHER_PUBLICATION_ID = "0f8b8f5e-6b31-4c6a-9f0a-0d4a1b2c3d4e";
@@ -337,6 +338,28 @@ describe("observePublication", () => {
     expect(result.kind).toBe("unavailable");
     if (result.kind !== "unavailable") throw new Error("expected unavailable");
     expect(result.reason).toBe("page-error");
+  });
+
+  test("a run-budget refusal after the first page is an admission outcome, not a page error", async () => {
+    const id = await identity();
+    let pages = 0;
+    const result = await observePublication(id, {
+      fetchPage: async ({ page }) => {
+        pages += 1;
+        if (page === 2) throw new RecoveryBudgetRefused("run budget exhausted before dispatch");
+        return { comments: [], nextPage: 2, lastPage: 2 };
+      },
+      readHeadSha: async () => HEAD,
+    });
+
+    expect(pages).toBe(2);
+    expect(result.kind).toBe("unavailable");
+    if (result.kind !== "unavailable") throw new Error("expected unavailable");
+    // The caller refunds the claim on exactly this reason; a plain page-error
+    // would be settled as a failed business attempt (§8.1).
+    expect(result.reason).toBe("budget-refused");
+    expect(result.evidence.pagesRead).toBe(1);
+    expect(result.evidence.declaredPages).toBe(2);
   });
 
   test("a page cap is incomplete, never absent", async () => {

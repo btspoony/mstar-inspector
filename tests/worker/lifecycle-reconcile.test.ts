@@ -4216,3 +4216,295 @@ describe("an update whose target still shows the verified previous round (L2)", 
   });
 
 });
+
+/**
+ * Final QC (Track C): recovery budget refusals, the two independent attempt
+ * lanes, selection fairness for a paused App, and the legacy proof→apply lane.
+ */
+describe("final QC — recovery budgets, lane counts and selection fairness", () => {
+  function pubState(db: TestD1, id: string) {
+    return db.raw
+      .prepare(
+        `SELECT phase, recovery_state, recovery_action, action_reason, attempts, trigger_attempts,
+                next_attempt_ms, lease_until_ms, last_error
+           FROM review_publications WHERE id = ?`,
+      )
+      .get(id) as {
+      phase: string;
+      recovery_state: string;
+      recovery_action: string;
+      action_reason: string | null;
+      attempts: number;
+      trigger_attempts: number;
+      next_attempt_ms: number | null;
+      lease_until_ms: number | null;
+      last_error: string | null;
+    };
+  }
+
+  test("QC3-01 a two-page scan refused mid-walk returns the attempt and finishes next pass", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "scan-multi", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering', dispatch_state = 'possibly-sent'
+          WHERE id = 'scan-multi'`,
+      )
+      .run();
+    // The lane's minimum funds the credential probe and one page's walk, but
+    // not the second page's stability re-pass: the refusal lands AFTER the claim.
+    const laneKey = "platform.reconcile.lifecycle.publication_lane_max_requests";
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run(laneKey, String(RECONCILE_LIMITS.lifecyclePublicationLaneMaxRequests.min));
+
+    let pagesFetched = 0;
+    let headsRead = 0;
+    let refusedPasses = 0;
+    // Mirrors the production observer's two-page walk (walk + stability pass +
+    // head read) over the run transport, including its refusal classification.
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async ({ transport }) => {
+      await meterRequests(transport!, RECONCILE_REQUEST_ESTIMATES.credentials);
+      return okResolution({
+        observePublication: async () => {
+          const read = async (label: string): Promise<boolean> => {
+            try {
+              await transport!.fetchImpl(`https://api.github.com/repos/acme/widgets/issues/42/comments?${label}`);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          for (const page of [1, 2, 1, 2]) {
+            if (!(await read(`page=${page}`))) {
+              refusedPasses += 1;
+              return {
+                kind: "unavailable" as const,
+                reason: "budget-refused" as const,
+                evidence: observationEvidence({
+                  coverage: "unavailable",
+                  finalPageStable: false,
+                  pagesRead: pagesFetched,
+                  declaredPages: 2,
+                }),
+              };
+            }
+            pagesFetched += 1;
+          }
+          if (!(await read("head"))) {
+            refusedPasses += 1;
+            return {
+              kind: "unavailable" as const,
+              reason: "budget-refused" as const,
+              evidence: observationEvidence({
+                coverage: "unavailable",
+                finalPageStable: false,
+                pagesRead: pagesFetched,
+                declaredPages: 2,
+              }),
+            };
+          }
+          headsRead += 1;
+          return {
+            kind: "absent" as const,
+            evidence: observationEvidence({ declaredPages: 2, observedAtMs: T0 }),
+          };
+        },
+      });
+    };
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
+    try {
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(refusedPasses).toBe(1);
+    const afterFirst = pubState(db, "scan-multi");
+    expect(afterFirst).toMatchObject({
+      attempts: 0, recovery_state: "pending", recovery_action: "idle", lease_until_ms: null,
+    });
+    expect(pagesFetched).toBe(3);
+    expect(headsRead).toBe(0);
+
+    // Next pass, raised headroom: the same scan completes and normal lane
+    // accounting resumes (one attempt, a deferred unproven absence).
+    db.raw.prepare("UPDATE review_runtime_settings SET value = ? WHERE key = ?")
+      .run(String(RECONCILE_DEFAULTS.lifecyclePublicationLaneMaxRequests), laneKey);
+    await reconcile(db, { now: () => T0 + 1_000, reviewer });
+    expect(pagesFetched).toBe(7);
+    expect(headsRead).toBe(1);
+    expect(pubState(db, "scan-multi")).toMatchObject({ attempts: 1, recovery_state: "pending" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    db.raw.close();
+  });
+
+  test("QC3-01 a scan wider than the whole round cap is parked with its reason, not retried", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "scan-wide", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering'
+          WHERE id = 'scan-wide'`,
+      )
+      .run();
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "incomplete",
+          reason: "budget-spent",
+          evidence: observationEvidence({
+            coverage: "incomplete",
+            finalPageStable: false,
+            pagesRead: 3,
+            declaredPages: 100,
+          }),
+        }),
+      }),
+    });
+    const row = pubState(db, "scan-wide");
+    expect(row.recovery_state).toBe("local-error");
+    expect(row.last_error).toContain("round cap");
+    db.raw.close();
+  });
+
+  test("QC3-02 the user lane settles on its own count and survives automatic exhaustion", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "user-lane", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering', attempts = 5,
+                trigger_action_armed = 1, trigger_attempts = 0, trigger_max_attempts = 2
+          WHERE id = 'user-lane'`,
+      )
+      .run();
+
+    let observations = 0;
+    const failing: NonNullable<LifecycleReconcileDeps["reviewer"]> = async () =>
+      okResolution({
+        observePublication: async () => {
+          observations += 1;
+          throw new Error("provider read failed");
+        },
+      });
+    await reconcile(db, { now: () => T0, reviewer: failing });
+    const afterFirst = pubState(db, "user-lane");
+    expect(afterFirst).toMatchObject({ recovery_state: "pending", attempts: 6, trigger_attempts: 1 });
+    expect(afterFirst.action_reason).not.toBe("attempt-budget");
+
+    await reconcile(db, {
+      now: () => T0 + 61_000,
+      reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+    });
+    expect(observations).toBe(1);
+    expect(pubState(db, "user-lane")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    db.raw.close();
+  });
+
+  test("QC3-02 a crash after the final automatic claim is parked, never a fake pending", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "auto-crash", reviewPayload(SCOPE), 120_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'discovering', attempts = 1, lease_until_ms = ?
+          WHERE id = 'auto-crash'`,
+      )
+      .run(T0 - 1);
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.lifecycle.max_attempts", "1");
+
+    let reviewerCalls = 0;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: async () => {
+        reviewerCalls += 1;
+        throw new Error("no work is admissible for an exhausted row");
+      },
+    });
+    expect(reviewerCalls).toBe(0);
+    expect(summary.examined).toBe(1);
+    expect(pubState(db, "auto-crash")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked", action_reason: "attempt-budget",
+    });
+    db.raw.close();
+  });
+
+  test("QC3-03 a paused ready row cannot hold the only slot from a healthy App", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    seedApp(db, APP_B, { githubAppId: 1002, installationId: SCOPE_B.installationId });
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')")
+      .run("platform.reconcile.lifecycle.select_limit", "1");
+    await seedPrepared(db, "paused", degradedPayload(SCOPE), 500_000);
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET phase = 'unknown', recovery_action = 'ready-to-send'
+          WHERE id = 'paused'`,
+      )
+      .run();
+    await seedPrepared(db, "healthy", reviewPayload(SCOPE_B), 120_000);
+
+    let posts = 0;
+    const reviewer: NonNullable<LifecycleReconcileDeps["reviewer"]> = async ({ appId }) =>
+      okResolution(
+        {
+          planReviewUpsert: async () => ({ action: "create", round: 1 }),
+          postPreparedReview: async () => {
+            posts += 1;
+            return { commentId: 777 };
+          },
+        },
+        { paused: appId === APP },
+      );
+
+    await reconcile(db, { now: () => T0, reviewer });
+    expect(pubState(db, "paused")).toMatchObject({
+      attempts: 0, recovery_state: "pending", recovery_action: "idle", next_attempt_ms: T0 + 60_000,
+    });
+    expect(posts).toBe(0);
+
+    await reconcile(db, { now: () => T0 + 30_000, reviewer });
+    expect(posts).toBe(1);
+    expect(pubState(db, "healthy").phase).toBe("applied");
+    expect(pubState(db, "paused").attempts).toBe(0);
+    db.raw.close();
+  });
+
+  test("QC3-07 a legacy confirmed+proof local-error row applies with no GitHub or model call", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedConfirmedCrashed(db, "legacy-proof", reviewPayload(SCOPE));
+    // Exactly the shape migration 0142 leaves for a pre-action row whose local
+    // apply ran out after its remote publication was already proven.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET attempts = 5, recovery_state = 'local-error', recovery_action = 'blocked',
+                action_reason = 'legacy-exhausted', publication_evidence = 'published'
+          WHERE id = 'legacy-proof'`,
+      )
+      .run();
+
+    const summary = await reconcile(db, {
+      now: () => T0 + 1_000,
+      reviewer: async () => {
+        throw new Error("a proven local apply needs no GitHub");
+      },
+    });
+    expect(summary.applied).toBe(1);
+    expect(pubState(db, "legacy-proof")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    db.raw.close();
+  });
+});

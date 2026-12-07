@@ -7,6 +7,7 @@ import {
 } from "./comment";
 import { DEGRADED_MARKER_PREFIX, REVIEW_MARKER_PREFIX } from "./review-markers";
 import { sameAppBotLogin } from "./review-threads";
+import { isBudgetRefusal } from "../contracts/recovery-budget";
 
 /**
  * Exact publication observation (recovery architecture §2.2/§3): prove that
@@ -117,6 +118,8 @@ export type PublicationObservationEvidence = {
   app: { githubAppId: number; appLogin: string };
   coverage: "complete" | "incomplete" | "unavailable";
   pagesRead: number;
+  /** Declared last page when the provider announced one; null = unknown. */
+  declaredPages?: number | null;
   commentsRead: number;
   finalPageStable: boolean;
   headSha: string | null;
@@ -156,6 +159,7 @@ export type PublicationObservation =
         | "app-identity-unavailable"
         | "payload-digest-mismatch"
         | "page-error"
+        | "budget-refused"
         | "unreadable-comment"
         | "target-inaccessible"
         | "target-read-error";
@@ -170,6 +174,12 @@ const BOT_LOGIN_RE = /^\S+\[bot\]$/;
 export async function publicationBodySha256(body: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** A refused read: the run's own request allowance rejected it BEFORE dispatch,
+ *  so it is an admission outcome, not a provider error (§8.1). */
+function refusalReasonOf(error: unknown): "page-error" | "budget-refused" {
+  return isBudgetRefusal(error) ? "budget-refused" : "page-error";
 }
 
 function usableCommentId(value: unknown): number | null {
@@ -348,11 +358,12 @@ export async function observePublication(
     try {
       page = await options.fetchPage({ scope, page: pageNumber, perPage });
       requests += 1;
-    } catch {
+    } catch (error) {
       evidence.pagesRead = requests;
       evidence.commentsRead = comments.length;
+      evidence.declaredPages = declaredLast;
       evidence.coverage = "unavailable";
-      return { kind: "unavailable", reason: "page-error", evidence };
+      return { kind: "unavailable", reason: refusalReasonOf(error), evidence };
     }
     const declared = page.lastPage ?? null;
     if (declared !== null) {
@@ -381,6 +392,7 @@ export async function observePublication(
 
   evidence.pagesRead = requests;
   evidence.commentsRead = comments.length;
+  evidence.declaredPages = declaredLast;
   const enumeratedAll = nextPage === null && stop === null;
   evidence.coverage = enumeratedAll ? "complete" : "incomplete";
 
@@ -404,10 +416,11 @@ export async function observePublication(
       try {
         page = await options.fetchPage({ scope, page: passPage, perPage });
         requests += 1;
-      } catch {
+      } catch (error) {
         evidence.pagesRead = requests;
+        evidence.declaredPages = declaredLast;
         evidence.coverage = "unavailable";
-        return { kind: "unavailable", reason: "page-error", evidence };
+        return { kind: "unavailable", reason: refusalReasonOf(error), evidence };
       }
       const ids = page.comments.map(fingerprint);
       const expected = pageFingerprints[passIndex];
@@ -482,9 +495,13 @@ export async function observePublication(
         let read: PublicationTargetRead;
         try {
           read = await options.readTargetComment({ scope, commentId: targetId });
-        } catch {
+        } catch (error) {
           evidence.coverage = "unavailable";
-          return { kind: "unavailable", reason: "target-read-error", evidence };
+          return {
+            kind: "unavailable",
+            reason: isBudgetRefusal(error) ? "budget-refused" : "target-read-error",
+            evidence,
+          };
         }
         if (read.kind === "unavailable") {
           evidence.coverage = "unavailable";
@@ -535,9 +552,9 @@ export async function observePublication(
       let head: string | null;
       try {
         head = await options.readHeadSha();
-      } catch {
+      } catch (error) {
         evidence.coverage = "unavailable";
-        return { kind: "unavailable", reason: "page-error", evidence };
+        return { kind: "unavailable", reason: refusalReasonOf(error), evidence };
       }
       evidence.headSha = head;
       if (head === null) drift = "head-unverified";
