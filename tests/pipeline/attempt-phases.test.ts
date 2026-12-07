@@ -717,16 +717,22 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
         );
     }
     expect(
-      await recordPublicationProof(db as never, publicationId, proofLease, {
+      await recordPublicationProof(
+        db as never,
         publicationId,
-        scope: SCOPE,
-        headSha: SHA,
-        kind: "review",
-        round: staged.payload.round,
-        commentId: 9001,
-        bodySha256: staged.payload.bodySha256,
-        confirmedMs: confirmedAt,
-      }),
+        proofLease,
+        {
+          publicationId,
+          scope: SCOPE,
+          headSha: SHA,
+          kind: "review",
+          round: staged.payload.round,
+          commentId: 9001,
+          bodySha256: staged.payload.bodySha256,
+          confirmedMs: confirmedAt,
+        },
+        { atMs: confirmedAt },
+      ),
     ).toBe(true);
     expect(await applyPublishedLifecycle(db as never, publicationId, proofLease, confirmedAt)).toBe(true);
 

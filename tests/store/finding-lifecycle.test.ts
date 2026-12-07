@@ -192,7 +192,7 @@ async function stageClaimProve(db: TestD1, id: string, pay: PublicationPayload, 
   await stagePublication(db, { id, payload: pay, nowMs });
   const lease = await claimPublication(db, id, "consumer", nowMs + 1, "prepared");
   if (lease === null) throw new Error("test setup: claim failed");
-  const recorded = await recordPublicationProof(db, id, lease, proof(id, pay, nowMs + 2));
+  const recorded = await recordPublicationProof(db, id, lease, proof(id, pay, nowMs + 2), { atMs: nowMs + 2 });
   if (!recorded) throw new Error("test setup: proof recording failed");
   return lease;
 }
@@ -507,7 +507,7 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     expect(await releaseUnspentPublicationClaim(db, "pub-1", { ...lease, epoch: lease.epoch + 5 }, 3000)).toBe(false);
     expect(publicationRow(db, "pub-1").phase).toBe("sending");
 
-    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), 3000))).toBe(true);
+    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), 3000), { atMs: 3000 })).toBe(true);
     expect(await releaseUnspentPublicationClaim(db, "pub-1", lease, 4000)).toBe(false);
     expect(publicationRow(db, "pub-1").phase).toBe("confirmed");
   });
@@ -526,7 +526,7 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     expect(publicationRow(db, "pub-1").phase).toBe("sending");
     expect(publicationRow(db, "pub-1").proof_json).toBeNull();
 
-    expect(await recordPublicationProof(db, "pub-1", lease, p)).toBe(true);
+    expect(await recordPublicationProof(db, "pub-1", lease, p, { atMs: 3000 })).toBe(true);
     expect(publicationRow(db, "pub-1").phase).toBe("confirmed");
     expect(publicationRow(db, "pub-1").confirmed_ms).toBe(3000);
   });
@@ -540,9 +540,27 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     // row, but this holder's right is gone. A candidate recorded before the
     // window closed must not persist proof after it.
     const late = lease.untilMs + 1;
-    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), late))).toBe(false);
+    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), late), { atMs: late })).toBe(false);
     expect(publicationRow(db, "pub-1").phase).toBe("sending");
     expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+  });
+
+  test("the liveness clock is read when the write runs, not when the proof was built", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease =
+      (await claimPublication(db, "pub-1", "consumer", 2000, "prepared")) ?? (() => { throw new Error("setup"); })();
+
+    // `confirmedMs` says the proof is old and would have been inside the
+    // window; that value is EVIDENCE, never the liveness authority.
+    const insideWindow = proof("pub-1", payload(), lease.untilMs - 1);
+    let clock = lease.untilMs + 1; // the write queues across the expiry
+    expect(await recordPublicationProof(db, "pub-1", lease, insideWindow, { atMs: () => clock })).toBe(false);
+    expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+
+    clock = lease.untilMs - 1;
+    expect(await recordPublicationProof(db, "pub-1", lease, insideWindow, { atMs: () => clock })).toBe(true);
+    expect(publicationRow(db, "pub-1").phase).toBe("confirmed");
   });
 
   test("readPublicationProof reads by exact scope/SHA, preferring review and the requested id", async () => {
@@ -645,7 +663,7 @@ describe("applyPublishedLifecycle (spec §7.2 state machine + §7.7 step 9)", ()
     const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
     expect(reviews.n).toBe(0);
 
-    await recordPublicationProof(db, "pub-1", lease, proof("pub-1", pay, 2500));
+    await recordPublicationProof(db, "pub-1", lease, proof("pub-1", pay, 2500), { atMs: 2500 });
 
     expect(await applyPublishedLifecycle(db, "pub-1", { holder: "other", epoch: lease.epoch, untilMs: lease.untilMs }, 3000)).toBe(false);
     expect(await applyPublishedLifecycle(db, "pub-1", { holder: "consumer", epoch: lease.epoch + 1, untilMs: lease.untilMs }, 3000)).toBe(false);
@@ -1504,16 +1522,22 @@ describe("definitive pre-send failure is a durable phase (spec §7.7, P67-QC-010
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1_000 });
     const lease = await claimPublication(db, "pub-1", "holder", 2_000, "prepared");
     if (lease === null) throw new Error("setup: claim failed");
-    const confirmed = await recordPublicationProof(db, "pub-1", lease, {
-      publicationId: "pub-1",
-      scope: SCOPE,
-      headSha: SHA,
-      kind: "review",
-      round: 1,
-      commentId: 5,
-      bodySha256: payload().bodySha256,
-      confirmedMs: 3_000,
-    });
+    const confirmed = await recordPublicationProof(
+      db,
+      "pub-1",
+      lease,
+      {
+        publicationId: "pub-1",
+        scope: SCOPE,
+        headSha: SHA,
+        kind: "review",
+        round: 1,
+        commentId: 5,
+        bodySha256: payload().bodySha256,
+        confirmedMs: 3_000,
+      },
+      { atMs: 3_000 },
+    );
     expect(confirmed).toBe(true);
     const stale = { holder: "holder", epoch: lease.epoch, untilMs: 0 };
     expect(await markPublicationFailed(db, "pub-1", stale, "late", 4_000)).toBe(false);
@@ -2391,7 +2415,7 @@ describe("publication evidence and recovery action fences (recovery architecture
 
     await stagePublication(db, { id: "pub-2", payload: payload({ headSha: SHA2 }), nowMs: 1000 });
     const adoptedLease = (await claimPublicationRecovery(db, { publicationId: "pub-2", holder: "recovery", nowMs: 2000 }))!.lease;
-    expect(await recordPublicationProof(db, "pub-2", adoptedLease, proof("pub-2", payload({ headSha: SHA2 }), 3000))).toBe(true);
+    expect(await recordPublicationProof(db, "pub-2", adoptedLease, proof("pub-2", payload({ headSha: SHA2 }), 3000), { atMs: 3000 })).toBe(true);
     expect(await recordPublicationActionOutcome(db, "pub-2", adoptedLease, "adopted", "exact remote publication", 3500)).toBe(true);
     expect(publicationRow(db, "pub-2")).toMatchObject({
       phase: "confirmed", recovery_action: "applying", action_success: "adopted",
@@ -2417,7 +2441,7 @@ describe("publication evidence and recovery action fences (recovery architecture
     });
 
     // Crash right after proof: no action-outcome call happens.
-    expect(await recordPublicationProof(db, "pub-1", claim.lease, proof("pub-1", payload(), 4600))).toBe(true);
+    expect(await recordPublicationProof(db, "pub-1", claim.lease, proof("pub-1", payload(), 4600), { atMs: 4600 })).toBe(true);
     expect(publicationRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_action: "discovering" });
 
     // The apply lane claims the confirmed row after the recovery lease lapses.

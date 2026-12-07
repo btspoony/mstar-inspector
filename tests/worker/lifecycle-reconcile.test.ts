@@ -255,7 +255,7 @@ async function seedConfirmedCrashed(db: TestD1, id: string, pay: PublicationPayl
   await stagePublication(db, { id, payload: pay, nowMs });
   const lease = await claimPublication(db, id, "consumer", nowMs + 1, "prepared");
   if (lease === null) throw new Error("test setup: claim failed");
-  const recorded = await recordPublicationProof(db, id, lease, proofOf(id, pay, nowMs + 2));
+  const recorded = await recordPublicationProof(db, id, lease, proofOf(id, pay, nowMs + 2), { atMs: nowMs + 2 });
   if (!recorded) throw new Error("test setup: proof recording failed");
   db.raw.prepare(`UPDATE review_publications SET lease_until_ms = ? WHERE id = ?`).run(nowMs - 1, id);
 }
@@ -2920,7 +2920,7 @@ describe("uncertain-publication exact discovery (recovery §5.3/§6)", () => {
                   // this pass's selection and this claim.
                   const lease = await claimPublication(db, "pub-1", "other-lane", T0, "sending");
                   if (lease !== null) {
-                    await recordPublicationProof(db, "pub-1", lease, proofOf("pub-1", degradedPayload(SCOPE), T0));
+                    await recordPublicationProof(db, "pub-1", lease, proofOf("pub-1", degradedPayload(SCOPE), T0), { atMs: T0 });
                   }
                   db.raw
                     .prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`)
@@ -2959,6 +2959,63 @@ describe("uncertain-publication exact discovery (recovery §5.3/§6)", () => {
     expect(summary.applied).toBe(1);
     expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
     expect(pubRow(db, "pub-1").last_error).toBeNull();
+  });
+
+  test("first adoption whose apply fails at the attempt cap still converges", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    // A REVIEW payload: its apply writes artifact + lifecycle chunks through
+    // `db.batch`, which is where the failure is injected below.
+    await seedPrepared(db, "pub-1", reviewPayload(SCOPE), 120_000);
+    db.raw.prepare(`UPDATE review_publications SET phase = 'sending', attempts = 1 WHERE id = 'pub-1'`).run();
+    // One discovery attempt left: the claim spends it, proof lands, apply fails.
+    db.raw
+      .prepare(`UPDATE review_publications SET attempts = ? WHERE id = 'pub-1'`)
+      .run(RECONCILE_DEFAULTS.lifecycleMaxAttempts - 1);
+
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    const failingApply: D1Like = {
+      prepare: (query) => inner.prepare(query),
+      batch: async () => {
+        throw new Error("local apply write failed");
+      },
+    };
+
+    const failed = await reconcileReviewLifecycle(
+      { ...env, DB: failingApply as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        now: () => T0,
+        reviewer: observing({ kind: "found", commentId: 8002, evidence: observationEvidence() }),
+      },
+    );
+
+    // Proof is durable, so the failure is an APPLY failure: the row must stay
+    // proven and due, never become a discovery local-error.
+    expect(failed.applied).toBe(0);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_state: "pending" });
+    expect(pubRow(db, "pub-1").last_error).toContain("local apply write failed");
+    const proven = db.raw
+      .query(`SELECT proof_json FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { proof_json: string | null };
+    expect(proven.proof_json).not.toBeNull();
+
+    // The very next pass past the backoff applies it with no observation.
+    const converged = await reconcile(db, {
+      now: () => T0 + 2_000_000,
+      reviewer: okReviewer({
+        observePublication: async () => {
+          throw new Error("a proven row needs no observation");
+        },
+      }),
+    });
+    expect(converged.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const row = db.raw
+      .query(`SELECT recovery_action FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { recovery_action: string };
+    expect(row.recovery_action).toBe("adopted");
   });
 
   test("a failed local apply of a proven row defers instead of parking local-error", async () => {
@@ -3442,6 +3499,7 @@ describe("publication reconciliation facts are durable events", () => {
 
     expect(publicationFactsOf(db).map((fact) => [fact.lane, fact.outcome])).toEqual([
       ["publication", "discovered"],
+      ["publication", "applied"],
     ]);
   });
 });
