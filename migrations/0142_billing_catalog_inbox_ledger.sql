@@ -147,7 +147,7 @@ CREATE INDEX billing_deferred_events_due
   ON billing_deferred_events(due_at) WHERE applied_at IS NULL;
 
 -- One grant is one spendable lot. `id` is the deterministic grant identity
--- (free:<workspace>:<YYYY-MM>, subscription:<ref>:<period>, comp:<grantId>) so
+-- (free:<workspace>:<YYYY-MM>, subscription:<workspace>:<ref>:<period>, comp:<grantId>) so
 -- a replayed grant insert cannot mint a second lot. FEFO reads order by an
 -- earliest non-NULL `expires_at`, then the stable `sequence`, with
 -- non-expiring lots last; `expires_at IS NULL` therefore means "never

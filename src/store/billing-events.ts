@@ -104,6 +104,16 @@ async function nextSequence(db: D1Like, workspaceId: string): Promise<number> {
   return row?.n ?? 1;
 }
 
+/**
+ * The grant identity of one subscription period. The workspace is part of it:
+ * a provider reference is tenant-scoped here, so a reference accepted for one
+ * workspace can neither mint nor (by colliding on the primary key) suppress
+ * another workspace's included allowance.
+ */
+function subscriptionLotId(workspaceId: string, subscriptionRef: string, periodStart: string): string {
+  return `subscription:${workspaceId}:${subscriptionRef}:${periodStart}`;
+}
+
 /** The live workspace's subscription row, or null for the seeded Free tier. */
 async function readSubscription(db: D1Like, workspaceId: string): Promise<SubscriptionRow | null> {
   return db
@@ -331,20 +341,37 @@ function expireAllSubscriptionStatements(
   ];
 }
 
-/** The inbox row: append-only evidence of what this application decided. */
+/**
+ * The inbox row: append-only evidence of what this application decided.
+ *
+ * `ordered` is the write-time ordering fence: the row lands only while the
+ * workspace has no event at or past this sequence. A concurrent writer that
+ * committed a later sequence first therefore makes this row a no-op instead of
+ * letting a lower sequence overwrite the newer state; {@link inboxGuardStatement}
+ * then aborts the batch. `ignoreConflict` is for the `ignored_stale` receipt,
+ * which carries no effects and may lose its slot to another stale record.
+ */
 function inboxStatement(
   db: D1Like,
   event: BillingEventEnvelope,
   payloadHash: string,
   outcome: "applied" | "ignored_stale" | "deferred",
   nowIso: string,
+  options: { ordered?: boolean; ignoreConflict?: boolean } = {},
 ): D1StatementLike {
+  const where = options.ordered
+    ? ` WHERE NOT EXISTS (
+          SELECT 1 FROM billing_events
+           WHERE workspace_id = ?3 AND sequence >= ?4)`
+    : "";
+  const conflict = options.ignoreConflict ? " ON CONFLICT DO NOTHING" : "";
   return stmt(
     db,
     `INSERT INTO billing_events (
        source, source_event_id, workspace_id, sequence, type, occurred_at,
        effective_at, payload, payload_hash, outcome, received_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+     )
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11${where}${conflict}`,
     event.source,
     event.sourceEventId,
     event.workspaceId,
@@ -356,6 +383,91 @@ function inboxStatement(
     payloadHash,
     outcome,
     nowIso,
+  );
+}
+
+/**
+ * The batch guard for the ordered inbox insert: a sentinel row whose NULL
+ * sequence cannot commit, selected only when this application's inbox row is
+ * absent — the ordering fence turned the insert into a no-op. The whole batch
+ * rolls back, so no effect can commit without its receipt.
+ */
+function inboxGuardStatement(db: D1Like, event: BillingEventEnvelope): D1StatementLike {
+  return stmt(
+    db,
+    `INSERT INTO billing_events (
+       source, source_event_id, workspace_id, sequence, type, occurred_at,
+       effective_at, payload, payload_hash, outcome, received_at
+     )
+     SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 'applied', ?9
+      WHERE NOT EXISTS (
+        SELECT 1 FROM billing_events WHERE source = ?1 AND source_event_id = ?2)`,
+    event.source,
+    event.sourceEventId,
+    event.workspaceId,
+    event.type,
+    event.occurredAt,
+    event.effectiveAt,
+    JSON.stringify(event.payload),
+    "",
+    "",
+  );
+}
+
+/**
+ * The only acknowledged duplicate is the exact persisted replay: the identity
+ * is stored and its payload hash matches. A lost slot — a concurrent writer
+ * owning this sequence, or the same identity with a different payload — is a
+ * recoverable `conflict`, never a vacuous success. Returns null when the batch
+ * failure was not an inbox race, so the caller rethrows it.
+ */
+async function classifyInboxRace(
+  db: D1Like,
+  event: BillingEventEnvelope,
+  payloadHash: string,
+): Promise<BillingEventOutcome | null> {
+  const existing = await db
+    .prepare(`SELECT payload_hash FROM billing_events WHERE source = ?1 AND source_event_id = ?2`)
+    .bind(event.source, event.sourceEventId)
+    .first<{ payload_hash: string }>();
+  if (existing !== null) {
+    return existing.payload_hash === payloadHash ? { kind: "duplicate" } : { kind: "conflict" };
+  }
+  const order = await db
+    .prepare(`SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM billing_events WHERE workspace_id = ?1`)
+    .bind(event.workspaceId)
+    .first<{ max_seq: number }>();
+  if (event.sequence <= (order?.max_seq ?? 0)) return { kind: "conflict" };
+  return null;
+}
+
+/**
+ * A batch guard for a derived-fact decision: the sentinel row's NULL amount
+ * cannot commit, and it is selected exactly when `conditionSql` holds at the
+ * write clock. An empty result inserts nothing. `binds` fill `?1..?n` of the
+ * condition; the sentinel's own values follow.
+ */
+function ledgerFence(
+  db: D1Like,
+  input: {
+    id: string;
+    workspaceId: string;
+    nowIso: string;
+    conditionSql: string;
+    binds: readonly unknown[];
+  },
+): D1StatementLike {
+  const idIndex = input.binds.length + 1;
+  const nowIndex = input.binds.length + 3;
+  return stmt(
+    db,
+    `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+     SELECT ?${idIndex}, ?${idIndex + 1}, NULL, 'revoke', NULL, ?${nowIndex}
+      WHERE ${input.conditionSql}`,
+    ...input.binds,
+    input.id,
+    input.workspaceId,
+    input.nowIso,
   );
 }
 
@@ -546,15 +658,18 @@ async function subscriptionTransitionStatements(
       // schedules it and applies it once the period actually begins.
       if (startMs > now.getTime()) return "deferred";
 
-      const lotId = `subscription:${subscriptionRef}:${periodStart}`;
+      const lotId = subscriptionLotId(event.workspaceId, subscriptionRef, periodStart);
       const grantApplied =
         (await db
-          .prepare(`SELECT 1 AS present FROM billing_credit_lots WHERE id = ?1`)
-          .bind(lotId)
+          .prepare(`SELECT 1 AS present FROM billing_credit_lots WHERE id = ?1 AND workspace_id = ?2`)
+          .bind(lotId, event.workspaceId)
           .first<{ present: number }>()) !== null;
 
       // Same subscription, same period, and its grant already exists: nothing
-      // about the sale changed, so only the period end and the write clock move.
+      // about the sale changed, so the one supported correction — the period
+      // end — moves both the period fact and its included lot's expiry in this
+      // same batch. A terminal status and the refund/cancellation/payment/grace
+      // facts survive.
       if (
         subscription !== null &&
         subscription.subscription_ref === subscriptionRef &&
@@ -563,6 +678,17 @@ async function subscriptionTransitionStatements(
       ) {
         statements.push(
           stmt(db, SUBSCRIPTION_REANNOUNCE_SQL, event.workspaceId, periodEnd, nowIso, subscriptionRef, periodStart),
+          // The paid period and its allowance have ONE canonical end: a later
+          // end keeps unspent included Credits usable, an earlier one stops
+          // them at the displayed end. Only the lot's own deadline moves.
+          stmt(
+            db,
+            `UPDATE billing_credit_lots SET expires_at = ?2
+              WHERE id = ?1 AND workspace_id = ?3 AND source = 'subscription'`,
+            lotId,
+            periodEnd,
+            event.workspaceId,
+          ),
         );
         break;
       }
@@ -709,6 +835,9 @@ async function subscriptionTransitionStatements(
       // revocation, and no refusal of a legitimate out-of-order delivery.
       const deltaCents = cumulativeAmountCents - refundedBefore;
       if (kind === "partial" && deltaCents <= 0) return "ignored_stale";
+      // A full refund that claims less than what is already recorded describes
+      // a superseded cumulative, not a state this event can reach.
+      if (kind === "full" && cumulativeAmountCents < refundedBefore) return "ignored_stale";
 
       if (kind === "full") {
         statements.push(
@@ -725,6 +854,20 @@ async function subscriptionTransitionStatements(
         );
         statements.push(
           ...expireAllSubscriptionStatements(db, event.workspaceId, nowIso, { onlyRef: activeRef }),
+          // The receipt is evidence of a terminal state: if the guarded status
+          // update matched nothing (a newer cumulative already won), the whole
+          // batch stays unapplied instead of recording a refund that did not
+          // close the subscription.
+          ledgerFence(db, {
+            id: `refund-fence:${refundId}`,
+            workspaceId: event.workspaceId,
+            nowIso,
+            conditionSql: `NOT EXISTS (
+                SELECT 1 FROM workspace_subscriptions
+                 WHERE workspace_id = ?1 AND status = 'refunded'
+                   AND refunded_cents >= ?2 AND subscription_ref = ?3)`,
+            binds: [event.workspaceId, cumulativeAmountCents, activeRef],
+          }),
         );
         break;
       }
@@ -739,7 +882,8 @@ async function subscriptionTransitionStatements(
       }
       const lots = await unusedSubscriptionLots(db, event.workspaceId, activeRef);
       const unusedMicros = lots.reduce((total, lot) => total + lot.remaining_micros, 0);
-      let toRevoke = proportionalRevoke(unusedMicros, deltaCents, remainingValueCents);
+      const expectedRevoke = proportionalRevoke(unusedMicros, deltaCents, remainingValueCents);
+      let toRevoke = expectedRevoke;
       for (const lot of lots) {
         if (toRevoke <= 0) break;
         const take = Math.min(lot.remaining_micros, toRevoke);
@@ -785,6 +929,21 @@ async function subscriptionTransitionStatements(
           nowIso,
           activeRef,
         ),
+        // The cumulative and its revocation are ONE write-time fact. If a
+        // review debit moved a chosen lot after the allocation read, the
+        // guarded pair matched nothing; this fence then aborts the batch, so
+        // the refund stays retryable instead of advancing the cumulative with
+        // no Credits revoked. `instr` keeps a refundId with wildcard
+        // characters from widening the recount.
+        ledgerFence(db, {
+          id: `refund-fence:${refundId}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: `(SELECT refunded_cents FROM workspace_subscriptions WHERE workspace_id = ?1) <> ?2
+            OR ?3 <> (SELECT COALESCE(-SUM(amount_micros), 0) FROM billing_credit_entries
+                       WHERE workspace_id = ?1 AND kind = 'revoke' AND instr(id, ?4) = 1)`,
+          binds: [event.workspaceId, cumulativeAmountCents, expectedRevoke, `revoke:${refundId}:`],
+        }),
       );
       break;
     }
@@ -909,12 +1068,21 @@ export async function applyBillingEvent(
     // Recorded once as stale when its slot is free; a replayed slot is already
     // evidence of another event, so this application writes nothing at all.
     if (!order?.occupied) {
-      await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
+      await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso, {
+        ignoreConflict: true,
+      }).run();
     }
     return { kind: "ignored_stale", sequence: event.sequence };
   }
 
-  const statements: D1StatementLike[] = [inboxStatement(db, event, parsed.payloadHash, "applied", nowIso)];
+  // The ordering decision is fenced at the write: the receipt lands only while
+  // no event at or past this sequence exists, and the guard aborts the batch
+  // when a concurrent writer took that ordering. Nothing below can then commit
+  // an effect without its receipt.
+  const statements: D1StatementLike[] = [
+    inboxStatement(db, event, parsed.payloadHash, "applied", nowIso, { ordered: true }),
+    inboxGuardStatement(db, event),
+  ];
   let transition: D1StatementLike[] | "deferred" | "ignored_stale";
   try {
     transition = await subscriptionTransitionStatements(db, event, input, now, nowIso);
@@ -927,13 +1095,21 @@ export async function applyBillingEvent(
     const dueAt = event.type === "subscription.started" || event.type === "subscription.renewed"
       ? event.payload.periodStart
       : nowIso;
-    statements[0] = inboxStatement(db, event, parsed.payloadHash, "deferred", nowIso);
+    statements[0] = inboxStatement(db, event, parsed.payloadHash, "deferred", nowIso, { ordered: true });
     statements.push(deferStatement(db, event, dueAt));
-    await db.batch(statements);
+    try {
+      await db.batch(statements);
+    } catch (err) {
+      const raced = await classifyInboxRace(db, event, parsed.payloadHash);
+      if (raced !== null) return raced;
+      throw err;
+    }
     return { kind: "deferred", sequence: event.sequence, dueAt };
   }
   if (transition === "ignored_stale") {
-    await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
+    await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso, {
+      ignoreConflict: true,
+    }).run();
     return { kind: "ignored_stale", sequence: event.sequence };
   }
 
@@ -943,11 +1119,11 @@ export async function applyBillingEvent(
   try {
     await db.batch(statements);
   } catch (err) {
-    // A concurrent identical transport identity lost the insert race: same
-    // event, no second application.
-    if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
-      return { kind: "duplicate" };
-    }
+    // Only the exact persisted identity with the same payload hash is a
+    // duplicate. A lost ordering or slot is a recoverable conflict, so the
+    // sender retries instead of being told a dropped event succeeded.
+    const raced = await classifyInboxRace(db, event, parsed.payloadHash);
+    if (raced !== null) return raced;
     throw err;
   }
 
@@ -1025,12 +1201,17 @@ export type ApplyDueBillingEventsResult = {
 /**
  * Whether the tenant's entitlement has moved past a deferral's period.
  *
- * A deferral promises a period that has not begun yet, so only a later applied
- * event that actually changes the tenant's entitlement can cancel it: a
- * cancellation, expiry or refund of the SAME subscription, a period transition
- * that replaces it or moves it forward, an operator override, or retirement.
- * A later comp grant and a later `past_due`/`recovered` are payment bookkeeping,
- * not a different entitlement, so they do NOT supersede a paid renewal.
+ * A deferral promises a period that has not begun yet, so only a later event
+ * that actually changed the tenant's entitlement can cancel it: a cancellation,
+ * expiry or refund of the SAME subscription, a period transition that replaces
+ * it or moves it forward, an operator override, or retirement. A later comp
+ * grant and a later `past_due`/`recovered` are payment bookkeeping, not a
+ * different entitlement, so they do NOT supersede a paid renewal.
+ *
+ * "Actually changed" includes a later event that was itself deferred and has
+ * since been applied: its inbox outcome stays `deferred` by design, so the
+ * deferral row's `applied_at` is the evidence that this decision took effect.
+ * Otherwise an older deferral could overwrite the newer one it lands behind.
  *
  * `?3` is the deferred event's `subscriptionRef` and `?4` its `periodStart`.
  */
@@ -1038,8 +1219,15 @@ const SUPERSEDED_SQL = `
   EXISTS (
     SELECT 1 FROM billing_events later
      WHERE later.workspace_id = ?1
-       AND later.outcome = 'applied'
        AND later.sequence > ?2
+       AND (
+         later.outcome = 'applied'
+         OR EXISTS (
+           SELECT 1 FROM billing_deferred_events later_d
+            WHERE later_d.source = later.source
+              AND later_d.source_event_id = later.source_event_id
+              AND later_d.applied_at IS NOT NULL)
+       )
        AND (
          later.type = 'operator.plan_override'
          OR (later.type = 'subscription.expired' AND later.source = 'system')
@@ -1063,6 +1251,39 @@ const SUPERSEDED_SQL = `
          )
        ))
   OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = ?1 AND w.deleted_at IS NULL)`;
+
+/** Whether this deferral is still open (neither applied nor superseded). */
+const ACTIONABLE_DEFERRAL_SQL = `NOT EXISTS (
+    SELECT 1 FROM billing_deferred_events d
+     WHERE d.source = ?5 AND d.source_event_id = ?6
+       AND d.applied_at IS NULL AND d.superseded_at IS NULL)`;
+
+/**
+ * The activation batch's own fence: `SUPERSEDED_SQL`, the live-deferral check
+ * and the retirement check evaluated INSIDE the write transaction. A decision
+ * committed between the scan's read and this batch therefore aborts it whole,
+ * instead of being overwritten by an activation prepared from stale reads.
+ */
+function deferredFenceStatement(
+  db: D1Like,
+  row: { source: string; source_event_id: string; workspace_id: string; sequence: number; due_at: string; subscription_ref: string | null },
+  nowIso: string,
+): D1StatementLike {
+  return ledgerFence(db, {
+    id: `deferred-fence:${row.source}:${row.source_event_id}`,
+    workspaceId: row.workspace_id,
+    nowIso,
+    conditionSql: `(${SUPERSEDED_SQL}) OR ${ACTIONABLE_DEFERRAL_SQL}`,
+    binds: [
+      row.workspace_id,
+      row.sequence,
+      row.subscription_ref ?? "",
+      row.due_at,
+      row.source,
+      row.source_event_id,
+    ],
+  });
+}
 
 /**
  * Apply the deferred events whose period has started.
@@ -1235,34 +1456,77 @@ export async function applyDueBillingEvents(
       continue;
     }
 
-    const statements: D1StatementLike[] = [];
+    // A transition that no longer belongs to the live period wrote nothing;
+    // the deferral is moot, so it is closed as superseded — never as applied,
+    // because `applied_at` is the evidence a later deferral is judged by.
     if (transition === "ignored_stale") {
-      // Nothing to write: the transition belongs to a period that has moved on.
-    } else {
-      statements.push(...transition);
+      const marked = await stmt(
+        db,
+        `UPDATE billing_deferred_events SET superseded_at = ?3
+          WHERE source = ?1 AND source_event_id = ?2 AND applied_at IS NULL AND superseded_at IS NULL`,
+        row.source,
+        row.source_event_id,
+        nowIso,
+      ).run();
+      if ((marked.meta.changes ?? 0) > 0) superseded += 1;
+      continue;
     }
-    statements.push(billingProjectionStatement(db, event.workspaceId, nowIso));
-    statements.push(
+
+    // The fence is the FIRST statement, so a decision, a retirement or another
+    // scan that landed after the relevance read aborts this batch before any
+    // effect is written.
+    const statements: D1StatementLike[] = [
+      deferredFenceStatement(db, row, nowIso),
+      ...transition,
+      billingProjectionStatement(db, event.workspaceId, nowIso),
       stmt(
         db,
         `UPDATE billing_deferred_events SET applied_at = ?3
-          WHERE source = ?1 AND source_event_id = ?2 AND applied_at IS NULL`,
+          WHERE source = ?1 AND source_event_id = ?2
+            AND applied_at IS NULL AND superseded_at IS NULL`,
         event.source,
         event.sourceEventId,
         nowIso,
       ),
-    );
+    ];
 
     try {
       await db.batch(statements);
     } catch (err) {
+      // A concurrent scan that already resolved this row owns the outcome.
+      const state = await db
+        .prepare(
+          `SELECT applied_at, superseded_at FROM billing_deferred_events
+            WHERE source = ?1 AND source_event_id = ?2`,
+        )
+        .bind(row.source, row.source_event_id)
+        .first<{ applied_at: string | null; superseded_at: string | null }>();
+      if (state?.applied_at != null || state?.superseded_at != null) continue;
+      // The fence fired because the tenant moved on inside this batch's window:
+      // close the deferral as superseded instead of retrying a moot decision.
+      const moved = await db
+        .prepare(`SELECT CASE WHEN ${SUPERSEDED_SQL} THEN 1 ELSE 0 END AS moved`)
+        .bind(row.workspace_id, row.sequence, row.subscription_ref ?? "", row.due_at)
+        .first<{ moved: number }>();
+      if ((moved?.moved ?? 0) === 1) {
+        const marked = await stmt(
+          db,
+          `UPDATE billing_deferred_events SET superseded_at = ?3
+            WHERE source = ?1 AND source_event_id = ?2 AND applied_at IS NULL AND superseded_at IS NULL`,
+          row.source,
+          row.source_event_id,
+          nowIso,
+        ).run();
+        if ((marked.meta.changes ?? 0) > 0) superseded += 1;
+        continue;
+      }
       if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
         // A concurrent scan applied it first; that run owns the effect.
         continue;
       }
       throw err;
     }
-    if (transition !== "ignored_stale") applied += 1;
+    applied += 1;
   }
 
   return { examined: rows.length, applied, superseded, stillDeferred };
@@ -1272,6 +1536,11 @@ export async function applyDueBillingEvents(
  * The single operator plan writer. It validates the catalogue and the live
  * tenant first, then applies one audited `operator.plan_override` event, so no
  * direct `workspace_subscriptions` update exists outside event application.
+ *
+ * Success means the override actually applied (or is the exact replay of an
+ * applied one). A minted sequence that lost a race to a concurrent writer is a
+ * recoverable conflict: the sequence is re-minted and the write retried, never
+ * reported as an applied override.
  */
 export async function applyOperatorPlanOverride(
   db: D1Like,
@@ -1298,25 +1567,38 @@ export async function applyOperatorPlanOverride(
   const at = normalizeRfc3339(input.now);
   if (at === undefined) throw new Error(`operator override needs an RFC3339 instant, got '${input.now}'`);
 
-  const event: BillingEventEnvelope = {
-    version: 1,
-    source: "operator",
-    sourceEventId: `operator:${crypto.randomUUID()}`,
-    workspaceId: input.workspaceId,
-    sequence: await nextSequence(db, input.workspaceId),
-    type: "operator.plan_override",
-    occurredAt: at,
-    effectiveAt: at,
-    payload: {
-      planId: input.planId,
-      reason: input.reason ?? `operator plan assignment by ${input.actorLogin}`,
-      expiresAt: null,
-    },
-  };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const event: BillingEventEnvelope = {
+      version: 1,
+      source: "operator",
+      sourceEventId: `operator:${crypto.randomUUID()}`,
+      workspaceId: input.workspaceId,
+      sequence: await nextSequence(db, input.workspaceId),
+      type: "operator.plan_override",
+      occurredAt: at,
+      effectiveAt: at,
+      payload: {
+        planId: input.planId,
+        reason: input.reason ?? `operator plan assignment by ${input.actorLogin}`,
+        expiresAt: null,
+      },
+    };
 
-  const outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
-  if (outcome.kind === "refused") throw new Error(outcome.reason);
-  return { kind: "ok", planId: input.planId };
+    const outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
+    if (outcome.kind === "applied" || outcome.kind === "duplicate") {
+      return { kind: "ok", planId: input.planId };
+    }
+    if (outcome.kind === "conflict" || outcome.kind === "ignored_stale") {
+      // The sequence this writer minted was beaten by a concurrent event.
+      continue;
+    }
+    if (outcome.kind === "refused") throw new Error(outcome.reason);
+    if (outcome.kind === "rejected") {
+      throw new Error(`operator plan override is not canonical: ${outcome.code}/${outcome.field}`);
+    }
+    throw new Error(`operator plan override was ${outcome.kind}`);
+  }
+  throw new Error("operator plan override could not be ordered after two attempts");
 }
 
 /**

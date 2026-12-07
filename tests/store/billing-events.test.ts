@@ -9,6 +9,8 @@ import {
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
 import { setWorkspacePlan } from "../../src/admin/workspaces";
+import { creditDebitStatements, readCreditBalance } from "../../src/store/billing-credits";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   readWorkspaceBillingProjection,
   rebuildWorkspaceBillingProjection,
@@ -109,7 +111,7 @@ function refund(
 }
 
 function applyOn(
-  db: TestD1,
+  db: D1Like,
   event: Record<string, unknown>,
   options: { actorLogin?: string; now?: Date } = {},
 ): Promise<BillingEventOutcome> {
@@ -232,7 +234,7 @@ describe("the canonical inbox is idempotent and ordered", () => {
 
     expect(facts.subscription()?.subscription_ref).toBe("sub-new");
     expect(facts.subscription()?.current_period_end).toBe(NEXT_END);
-    expect(facts.lots().map((lot) => lot.id)).toEqual([`subscription:sub-new:${AT}`]);
+    expect(facts.lots().map((lot) => lot.id)).toEqual([`subscription:${WORKSPACE}:sub-new:${AT}`]);
     expect(facts.inbox().map((row) => row.outcome)).toEqual(["ignored_stale", "applied"]);
 
     // The first application recorded it, so a replay is a duplicate no-op and
@@ -262,11 +264,11 @@ describe("the subscription state machine derives grants and revocations", () => 
     expect(renewed).toEqual({ kind: "applied", sequence: 2, type: "subscription.renewed" });
 
     expect(facts.lots()).toEqual([
-      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
-      { id: `subscription:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
     ]);
     expect(facts.entries().filter((entry) => entry.kind === "expire").map((entry) => entry.lot_id)).toEqual([
-      `subscription:sub-1:${AT}`,
+      `subscription:${WORKSPACE}:sub-1:${AT}`,
     ]);
     expect(facts.subscription()?.current_period_start).toBe(PERIOD_END);
   });
@@ -385,11 +387,11 @@ describe("refunds select only subscription lots", () => {
     expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
     expect(facts.lots()).toEqual([
       { id: "comp:manual", source: "comp", remaining_micros: 50_000_000 },
-      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
       { id: "topup:manual", source: "top_up", remaining_micros: 30_000_000 },
     ]);
     expect(facts.entries().filter((entry) => entry.kind === "expire").map((entry) => entry.lot_id)).toEqual([
-      `subscription:sub-1:${AT}`,
+      `subscription:${WORKSPACE}:sub-1:${AT}`,
     ]);
   });
 
@@ -694,8 +696,8 @@ describe("only an accepted period transition mints or expires Credits", () => {
     // The prior lot ended exactly at the new period start, so it is closed; the
     // new period's lot is live.
     expect(facts.lots()).toEqual([
-      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
-      { id: `subscription:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
       { id: "subscription:sub-1:old", source: "subscription", remaining_micros: 0 },
     ]);
     const closed = await liveBalance(database);
@@ -807,7 +809,7 @@ describe("a future renewal is deferred, not dropped", () => {
       current_period_start: PERIOD_END,
       current_period_end: NEXT_END,
     });
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
     const afterApply = await liveBalance(database);
@@ -831,7 +833,7 @@ describe("a future renewal is deferred, not dropped", () => {
     expect(await liveBalance(database)).toEqual(afterApply);
     expect(facts.lots()).toEqual(
       facts.lots().map((lot) =>
-        lot.id === `subscription:sub-1:${PERIOD_END}` ? { ...lot, remaining_micros: INCLUDED_MICROS } : lot,
+        lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}` ? { ...lot, remaining_micros: INCLUDED_MICROS } : lot,
       ),
     );
   });
@@ -872,7 +874,7 @@ describe("a future renewal is deferred, not dropped", () => {
       payment_status: "past_due",
       grace_until: grace,
     });
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
   });
@@ -933,7 +935,7 @@ describe("a future renewal is deferred, not dropped", () => {
       payment_status: "past_due",
       grace_until: grace,
     });
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
   });
@@ -1125,8 +1127,8 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
     // The comp lot AND the new period's grant both exist.
     expect(facts.lots()).toEqual([
       { id: `comp:${grantId}`, source: "comp", remaining_micros: 5_000_000 },
-      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
-      { id: `subscription:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
     ]);
     const balance = await liveBalance(database);
     expect(balance.balanceMicros).toBe(INCLUDED_MICROS + 5_000_000);
@@ -1156,7 +1158,7 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
       stillDeferred: 0,
     });
     expect(facts.subscription()?.current_period_start).toBe(PERIOD_END);
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
   });
@@ -1188,13 +1190,13 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
       superseded: 0,
       stillDeferred: 0,
     });
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
     expect(facts.subscription()?.current_period_start).toBe(PERIOD_END);
     // The prior period's lot ends at the new start, so it closes with it; the
     // new period's grant is what remains spendable.
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-1:${AT}`)?.remaining_micros).toBe(0);
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${AT}`)?.remaining_micros).toBe(0);
     const balance = await liveBalance(database);
     expect(balance.includedRemainingMicros).toBe(INCLUDED_MICROS);
   });
@@ -1222,7 +1224,7 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
       superseded: 1,
       stillDeferred: 0,
     });
-    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
   });
 
   test("a later replacement subscription supersedes the deferral", async () => {
@@ -1258,7 +1260,7 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
     // The replaced subscription's future period never activates.
     expect(facts.subscription()).toEqual(subscriptionBefore);
     expect(facts.subscription()?.subscription_ref).toBe("sub-2");
-    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
   });
 
   test("a later period of the SAME subscription supersedes the earlier deferral", async () => {
@@ -1294,7 +1296,7 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
       superseded: 1,
       stillDeferred: 0,
     });
-    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
     expect(facts.subscription()?.current_period_start).toBe(NEXT_END);
   });
 
@@ -1367,7 +1369,7 @@ describe("the supersession predicate is scoped to real entitlement changes", () 
 
     // Nothing was activated for the retired tenant.
     expect(facts.subscription()?.current_period_start).toBe(AT);
-    expect(facts.lots().some((lot) => lot.id === `subscription:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
   });
 });
 
@@ -1421,7 +1423,7 @@ describe("lifecycle events only touch the subscription they name", () => {
     // The successor keeps its period, its status and its allowance.
     expect(facts.subscription()).toEqual(before.subscription);
     expect(facts.lots()).toEqual(before.lots);
-    expect(facts.lots().find((lot) => lot.id === `subscription:sub-b:${PERIOD_END}`)?.remaining_micros).toBe(
+    expect(facts.lots().find((lot) => lot.id === `subscription:${WORKSPACE}:sub-b:${PERIOD_END}`)?.remaining_micros).toBe(
       INCLUDED_MICROS,
     );
     expect(facts.inbox().filter((row) => row.outcome === "ignored_stale")).toHaveLength(4);
@@ -1563,12 +1565,12 @@ describe("same-period events preserve the period's provider state", () => {
     });
     // The replaced subscription's lot expires; the new one starts whole.
     expect(facts.lots()).toEqual([
-      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
-      { id: `subscription:sub-2:${AT}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:${WORKSPACE}:sub-2:${AT}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
     ]);
     expect(
       facts.entries().filter((entry) => entry.kind === "expire").map((entry) => entry.lot_id),
-    ).toEqual([`subscription:sub-1:${AT}`]);
+    ).toEqual([`subscription:${WORKSPACE}:sub-1:${AT}`]);
   });
 
   test("a same-reference re-announcement of that period is still idempotent", async () => {
@@ -1679,7 +1681,7 @@ describe("an operator override opens a fresh operator period", () => {
     // comp lots stay spendable, and every ledger row is still there.
     expect(facts.lots()).toEqual([
       { id: "comp:keep", source: "comp", remaining_micros: 4_000_000 },
-      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
       { id: "topup:keep", source: "top_up", remaining_micros: 3_000_000 },
     ]);
     // The grant entry is still there and only one expiry was appended: the
@@ -1689,8 +1691,8 @@ describe("an operator override opens a fresh operator period", () => {
     );
     expect(facts.entries().filter((entry) => entry.kind === "expire")).toEqual([
       {
-        id: `expire:subscription:sub-1:${AT}`,
-        lot_id: `subscription:sub-1:${AT}`,
+        id: `expire:subscription:${WORKSPACE}:sub-1:${AT}`,
+        lot_id: `subscription:${WORKSPACE}:sub-1:${AT}`,
         kind: "expire",
         amount_micros: -INCLUDED_MICROS,
       },
@@ -1926,5 +1928,314 @@ describe("operator writers are explicit and audited", () => {
 
     expect(outcome).toEqual({ kind: "rejected", code: "source", field: "source" });
     expect(factsOf(database).count("SELECT COUNT(*) AS n FROM billing_events")).toBe(0);
+  });
+});
+
+/**
+ * A D1 face whose FIRST batch first runs `before` — the competing writer that
+ * lands between the caller's preparation reads and its atomic write.
+ */
+function raceBeforeBatch(database: TestD1, before: () => unknown): D1Like {
+  let fired = false;
+  return {
+    prepare: (query: string): D1StatementLike => database.prepare(query),
+    async batch(statements: D1StatementLike[]) {
+      if (!fired) {
+        fired = true;
+        await before();
+      }
+      return database.batch(statements);
+    },
+  };
+}
+
+/** A real FEFO consumption, written through the production composer. */
+async function consume(database: TestD1, micros: number): Promise<void> {
+  database.raw
+    .prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp)
+       VALUES ('review-race', 1, 'exec-race', ?, ?, 10)`,
+    )
+    .run(WORKSPACE, AT);
+  const prepared = await creditDebitStatements(database, {
+    workspaceId: WORKSPACE,
+    executionToken: "exec-race",
+    reviewId: "review-race",
+    seq: 1,
+    amountMicros: micros,
+    now: AT,
+  });
+  await database.batch(prepared.statements);
+}
+
+describe("financial effects are decided at the write clock", () => {
+  test("a review debit between the refund allocation and its batch aborts the whole refund", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2000 WHERE id = 'pro'").run();
+    await applyOn(database, started());
+
+    const racing = raceBeforeBatch(database, () => consume(database, 10));
+    const partial = refund({ kind: "partial", amountCents: 1000, cumulativeAmountCents: 1000 });
+
+    await expect(applyOn(racing, partial)).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+
+    // No partial application: no receipt, no cumulative, no revocation.
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-1"]);
+    expect(facts.subscription()?.refunded_cents).toBe(0);
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([]);
+
+    // The retry allocates against the balance that is actually there.
+    expect(await applyOn(database, partial)).toEqual({
+      kind: "applied",
+      sequence: 3,
+      type: "subscription.refunded",
+    });
+    const lot = facts
+      .lots()
+      .find((candidate) => candidate.id === `subscription:${WORKSPACE}:sub-1:${AT}`);
+    expect(facts.subscription()?.refunded_cents).toBe(1000);
+    expect(lot?.remaining_micros).toBe(499_999_995);
+    expect(facts.entries().filter((entry) => entry.kind === "revoke")).toEqual([
+      {
+        id: `revoke:ref-1:subscription:${WORKSPACE}:sub-1:${AT}`,
+        lot_id: `subscription:${WORKSPACE}:sub-1:${AT}`,
+        kind: "revoke",
+        amount_micros: -499_999_995,
+      },
+    ]);
+  });
+});
+
+describe("inbox ordering and duplicate classification are decided at the write", () => {
+  test("an older state change that loses the ordering race is a conflict, not an overwrite", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+
+    // The older decision prepared against max(sequence)=1, then a newer
+    // past_due commits first. The older `recovered` must not clear it.
+    const racing = raceBeforeBatch(database, () =>
+      applyOn(database, lifecycle("subscription.past_due", { sourceEventId: "evt-pd", sequence: 3 })),
+    );
+    expect(
+      await applyOn(
+        racing,
+        lifecycle("subscription.recovered", { sourceEventId: "evt-rec", sequence: 2 }),
+      ),
+    ).toEqual({ kind: "conflict" });
+
+    expect(facts.subscription()?.payment_status).toBe("past_due");
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-1", "evt-pd"]);
+
+    // Retried, it is now plainly stale: recorded once, still no effect.
+    expect(
+      await applyOn(database, lifecycle("subscription.recovered", { sourceEventId: "evt-rec", sequence: 2 })),
+    ).toEqual({ kind: "ignored_stale", sequence: 2 });
+    expect(facts.subscription()?.payment_status).toBe("past_due");
+    expect(facts.inbox().map((row) => row.outcome)).toEqual(["applied", "ignored_stale", "applied"]);
+  });
+
+  test("a same-slot local/inbound collision is a recoverable conflict that re-mints the sequence", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+
+    // The operator mints sequence 2, then an inbound event takes slot 2 first.
+    const racing = raceBeforeBatch(database, () =>
+      applyOn(database, lifecycle("subscription.canceled", { sourceEventId: "evt-cancel", sequence: 2 })),
+    );
+    expect(
+      await applyOperatorPlanOverride(racing, {
+        workspaceId: WORKSPACE,
+        planId: "pro",
+        actorLogin: "Support-Bot",
+        now: AT,
+      }),
+    ).toEqual({ kind: "ok", planId: "pro" });
+
+    // Both events are stored exactly once; the override re-ordered to 3 and
+    // the inbound event was never acknowledged as a duplicate.
+    expect(facts.inbox()).toEqual([
+      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
+      { source_event_id: "evt-cancel", sequence: 2, outcome: "applied" },
+      { source_event_id: expect.stringMatching(/^operator:/) as unknown as string, sequence: 3, outcome: "applied" },
+    ]);
+    expect(facts.subscription()).toMatchObject({ plan_id: "pro", cancel_at_period_end: 0 });
+  });
+});
+
+describe("deferred activation never overwrites a newer decision", () => {
+  test("a newer deferral that applied first supersedes the older one it outranks", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+
+    // The older renewal (sequence 2) is due LAST; the replacement (sequence 3)
+    // is due first and therefore applies first.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-a",
+          type: "subscription.renewed",
+          sequence: 2,
+          periodStart: NEXT_END,
+          periodEnd: "2027-03-05T00:00:00.000Z",
+        }),
+      ),
+    ).toEqual({ kind: "deferred", sequence: 2, dueAt: NEXT_END });
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-b",
+          sequence: 3,
+          subscriptionRef: "sub-2",
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+      ),
+    ).toEqual({ kind: "deferred", sequence: 3, dueAt: PERIOD_END });
+
+    expect(await applyDueBillingEvents(database, new Date(NEXT_END))).toEqual({
+      examined: 2,
+      applied: 1,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+
+    // The younger decision stands and the older period never activates.
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-2",
+      current_period_start: PERIOD_END,
+    });
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${NEXT_END}`)).toBe(false);
+    const older = database.raw
+      .query<{ applied_at: string | null; superseded_at: string | null }, [string]>(
+        `SELECT applied_at, superseded_at FROM billing_deferred_events WHERE source_event_id = ?`,
+      )
+      .get("evt-a");
+    expect(older).toEqual({ applied_at: null, superseded_at: NEXT_END });
+  });
+
+  test("a decision committed after the scan's read makes the activation batch inert", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    const racing = raceBeforeBatch(database, () =>
+      applyOn(
+        database,
+        started({
+          sourceEventId: "evt-swap",
+          sequence: 3,
+          subscriptionRef: "sub-2",
+          periodStart: AT,
+          periodEnd: PERIOD_END,
+        }),
+      ),
+    );
+    expect(await applyDueBillingEvents(racing, new Date(PERIOD_END))).toEqual({
+      examined: 1,
+      applied: 0,
+      superseded: 1,
+      stillDeferred: 0,
+    });
+
+    // The later replacement was not overwritten by the older deferral.
+    expect(facts.subscription()).toMatchObject({ subscription_ref: "sub-2" });
+    expect(facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${PERIOD_END}`)).toBe(false);
+    expect(
+      database.raw
+        .query<{ applied_at: string | null; superseded_at: string | null }, []>(
+          "SELECT applied_at, superseded_at FROM billing_deferred_events",
+        )
+        .get(),
+    ).toEqual({ applied_at: null, superseded_at: PERIOD_END });
+  });
+});
+
+describe("subscription grant identity is tenant-scoped", () => {
+  test("two tenants naming the same reference each get their own included lot", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at)
+         VALUES ('ws-2', 'ws-2', 'Second', NULL, ?, NULL)`,
+      )
+      .run(AT);
+    await applyOn(database, started());
+
+    expect(
+      await applyBillingEvent(
+        database,
+        { event: { ...started(), workspaceId: "ws-2", sourceEventId: "evt-ws2" } },
+        NOW,
+      ),
+    ).toEqual({ kind: "applied", sequence: 1, type: "subscription.started" });
+
+    // Each workspace owns its own grant; neither one's accepted reference mints
+    // into, or suppresses, the other's allowance.
+    const lots = database.raw
+      .query<{ id: string; workspace_id: string; remaining_micros: number }, []>(
+        "SELECT id, workspace_id, remaining_micros FROM billing_credit_lots ORDER BY workspace_id",
+      )
+      .all();
+    expect(lots).toEqual([
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, workspace_id: WORKSPACE, remaining_micros: INCLUDED_MICROS },
+      { id: `subscription:ws-2:sub-1:${AT}`, workspace_id: "ws-2", remaining_micros: INCLUDED_MICROS },
+    ]);
+    const entries = database.raw
+      .query<{ workspace_id: string; lot_id: string | null }, []>(
+        "SELECT workspace_id, lot_id FROM billing_credit_entries WHERE kind = 'grant' ORDER BY workspace_id",
+      )
+      .all();
+    expect(entries).toEqual([
+      { workspace_id: WORKSPACE, lot_id: `subscription:${WORKSPACE}:sub-1:${AT}` },
+      { workspace_id: "ws-2", lot_id: `subscription:ws-2:sub-1:${AT}` },
+    ]);
+  });
+});
+
+describe("a period-end correction moves the included lot with it", () => {
+  test("an accepted extension keeps the allowance spendable, a shortening stops it", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const lotId = `subscription:${WORKSPACE}:sub-1:${AT}`;
+    const afterOriginalEnd = new Date("2027-01-10T00:00:00.000Z");
+    expect((await readCreditBalance(database, WORKSPACE, afterOriginalEnd)).availableMicros).toBe(0);
+
+    // A same-period re-announcement with a later end extends both facts.
+    expect(await applyOn(database, started({ sourceEventId: "evt-extend", sequence: 2, periodEnd: NEXT_END }))).toEqual({
+      kind: "applied",
+      sequence: 2,
+      type: "subscription.started",
+    });
+    expect(facts.subscription()?.current_period_end).toBe(NEXT_END);
+    expect(
+      database.raw
+        .query<{ expires_at: string }, [string]>("SELECT expires_at FROM billing_credit_lots WHERE id = ?")
+        .get(lotId),
+    ).toEqual({ expires_at: NEXT_END });
+    expect((await readCreditBalance(database, WORKSPACE, afterOriginalEnd)).availableMicros).toBe(INCLUDED_MICROS);
+
+    // A later shortening correction stops it at the corrected end.
+    await applyOn(database, started({ sourceEventId: "evt-shorten", sequence: 3, periodEnd: PERIOD_END }));
+    expect(facts.subscription()?.current_period_end).toBe(PERIOD_END);
+    expect((await readCreditBalance(database, WORKSPACE, afterOriginalEnd)).availableMicros).toBe(0);
   });
 });

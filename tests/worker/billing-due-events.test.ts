@@ -257,7 +257,7 @@ describe("scheduled due-event reconciliation", () => {
     expect(
       db.raw
         .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = ?")
-        .get(`subscription:sub-1:${periodStart}`),
+        .get(`subscription:${WORKSPACE}:sub-1:${periodStart}`),
     ).not.toBeNull();
   });
 
@@ -364,7 +364,7 @@ describe("scheduled due-event reconciliation", () => {
     expect(
       db.raw
         .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = ?")
-        .get(`subscription:sub-1:${validStart}`),
+        .get(`subscription:${WORKSPACE}:sub-1:${validStart}`),
     ).not.toBeNull();
   });
 
