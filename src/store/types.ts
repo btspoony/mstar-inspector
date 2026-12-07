@@ -84,6 +84,9 @@ export type ReviewPublicationRow = {
   dispatch_state: string;
   dispatch_evidence_json: string | null;
   trigger_attempts: number;
+  trigger_max_attempts: number | null;
+  trigger_action_armed: number;
+  trigger_current_id: string | null;
   trigger_last_started_ms: number | null;
   trigger_next_ms: number | null;
   created_ms: number;

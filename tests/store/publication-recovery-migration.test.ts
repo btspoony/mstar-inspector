@@ -140,7 +140,8 @@ describe("0142 publication recovery action migration", () => {
       db.raw
         .prepare(
           `SELECT publication_evidence, recovery_action, action_generation, action_success,
-                  dispatch_state, trigger_attempts, trigger_last_started_ms, trigger_next_ms
+                  dispatch_state, trigger_attempts, trigger_max_attempts, trigger_action_armed,
+                  trigger_current_id, trigger_last_started_ms, trigger_next_ms
              FROM review_publications WHERE id = 'pub-new'`,
         )
         .get(),
@@ -151,6 +152,9 @@ describe("0142 publication recovery action migration", () => {
       action_success: null,
       dispatch_state: "unknown",
       trigger_attempts: 0,
+      trigger_max_attempts: null,
+      trigger_action_armed: 0,
+      trigger_current_id: null,
       trigger_last_started_ms: null,
       trigger_next_ms: null,
     });

@@ -64,6 +64,16 @@ ALTER TABLE review_publications
   ADD COLUMN trigger_attempts INTEGER NOT NULL DEFAULT 0;
 
 ALTER TABLE review_publications
+  ADD COLUMN trigger_max_attempts INTEGER NULL;
+
+ALTER TABLE review_publications
+  ADD COLUMN trigger_action_armed INTEGER NOT NULL DEFAULT 0
+  CHECK (trigger_action_armed IN (0,1));
+
+ALTER TABLE review_publications
+  ADD COLUMN trigger_current_id TEXT NULL;
+
+ALTER TABLE review_publications
   ADD COLUMN trigger_last_started_ms INTEGER NULL;
 
 ALTER TABLE review_publications
