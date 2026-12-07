@@ -19,6 +19,13 @@ import { claimDegradedTarget, hasUnprovenDegradedPublication, releaseDegradedTar
 import type { D1Like } from "../store/types";
 import { listDiscussionWithOctokit, type ListDiscussionInput } from "./discussion-context";
 import {
+  observePublication as observeExactPublication,
+  octokitPublicationPageFetcher,
+  octokitPublicationTargetReader,
+  type PublicationObservation,
+  type PublicationOctokit,
+} from "./publication-observation";
+import {
   buildLineBatchMarker,
   buildLineCommentBody,
   createReviewThreads,
@@ -873,6 +880,23 @@ export type PostPreparedDegradedInput = CommenterTargetInput & {
   journalClaim?: Lease;
 };
 
+/**
+ * Exact-publication observation request (recovery architecture §5 step 3):
+ * the whole identity comes from the durable payload, so the caller can never
+ * substitute a fresh body or a different target.
+ */
+export type ObservePublicationInput = CommenterTargetInput & {
+  githubAppId: number;
+  publicationId: string;
+  headSha: string;
+  kind: "review" | "degraded";
+  round: number;
+  targetCommentId: number | null;
+  body: string;
+  bodySha256: string;
+  deadlineMs?: number;
+};
+
 export type ReviewCommenter = {
   getInstallationToken(input: TokenInput): Promise<InstallationTokenGrant>;
   planReviewUpsert(input: CommenterTargetInput): Promise<UpsertPlan>;
@@ -883,6 +907,7 @@ export type ReviewCommenter = {
   deleteDegradedComment(input: PostDegradedInput): Promise<DegradedDeleteOutcome>;
   postLineComments(input: PostPreparedLineCommentsInput): Promise<PostedLineComments>;
   listDiscussion(input: ListDiscussionInput): Promise<Discussion>;
+  observePublication?(input: ObservePublicationInput): Promise<PublicationObservation>;
   discoverThread?(input: { scope: Scope; intent: LineIntent; reviewId: number | null }): Promise<DiscoveryResult>;
   resolveFindingThread?(input: {
     scope: Scope;
@@ -926,11 +951,13 @@ export type PostOctokit = {
   rest: {
     issues: {
       listComments: (parameters: Record<string, unknown>) => Promise<{ data: ReviewComment[] }>;
+      getComment?: (parameters: Record<string, unknown>) => Promise<{ data: unknown }>;
       updateComment: (parameters: Record<string, unknown>) => Promise<unknown>;
       createComment: (parameters: Record<string, unknown>) => Promise<unknown>;
       deleteComment?: (parameters: Record<string, unknown>) => Promise<unknown>;
     };
     pulls?: {
+      get?: (parameters: Record<string, unknown>) => Promise<{ data?: { head?: { sha?: unknown } } }>;
       createReview?: (parameters: Record<string, unknown>) => Promise<unknown>;
       listReviews?: (parameters: Record<string, unknown>) => Promise<unknown>;
       listCommentsForReview?: (
@@ -2167,6 +2194,55 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
     async listDiscussion(input) {
       const octokit = await getOctokit({ installationId: input.installationId, repo: input.repo });
       return listDiscussionWithOctokit(octokit as unknown as GraphqlOctokit, input);
+    },
+    /**
+     * Exact observation over the same purpose-scoped client (recovery §5.3).
+     * The PR head is re-read from the provider for the stability check; an
+     * unreadable head yields `null`, which the classifier treats as
+     * `head-unverified` — never as agreement.
+     */
+    async observePublication(input) {
+      const octokit = await getOctokit({ installationId: input.installationId, repo: input.repo });
+      const surface = octokit as unknown as PublicationOctokit;
+      const pulls = octokit.rest?.pulls;
+      return observeExactPublication(
+        {
+          publicationId: input.publicationId,
+          githubAppId: input.githubAppId,
+          appLogin: `${(await getAppIdentity())?.slug ?? ""}[bot]`,
+          owner: input.owner,
+          repo: input.repo,
+          prNumber: input.prNumber,
+          headSha: input.headSha,
+          kind: input.kind,
+          round: input.round,
+          targetCommentId: input.targetCommentId,
+          body: input.body,
+          bodySha256: input.bodySha256,
+        },
+        {
+          fetchPage: octokitPublicationPageFetcher(surface),
+          readHeadSha: async () => {
+            if (pulls?.get === undefined) return null;
+            try {
+              const { data } = await pulls.get({
+                owner: input.owner,
+                repo: input.repo,
+                pull_number: input.prNumber,
+              });
+              const sha = data?.head?.sha;
+              return typeof sha === "string" ? sha : null;
+            } catch {
+              return null;
+            }
+          },
+          readTargetComment: octokitPublicationTargetReader(surface),
+          // The observer's budget must be read on the run's own clock, not
+          // the wall clock, or a frozen/lagging invocation expires instantly.
+          nowMs: clock,
+          ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
+        },
+      );
     },
   };
 }
