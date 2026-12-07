@@ -32,6 +32,7 @@ import {
   readPublishedReview,
   readTerminalDispatch,
   recordCheckObservation,
+  repairCheckPublicationLink,
   reenableChecksForApps,
   releaseCheckClaim,
   releaseExpiredCheckClaim,
@@ -467,44 +468,23 @@ function emptySummary(): CheckReconcileSummary {
  * too, so the mint happens at most once per obligation.
  */
 /**
- * The exact target of a debt recorded before it was knowable: the PR watermark
- * names the head and the publication journal at that head names the row. A
- * missing head or journal is `null` — the lane keeps the debt due and never
- * creates a Check on a guessed commit.
+ * The exact target of a debt whose head WAS known when it settled: the
+ * publication journal at that exact head names the row. There is no watermark
+ * fallback — a later PR head may belong to another commit and must never be
+ * used to guess this trigger's target.
  */
 async function resolveOwedCheckTarget(
   db: D1Like,
   scope: Scope,
-  preferredHeadSha: string | null,
-): Promise<{ publicationId: string; headSha: string } | null> {
-  if (preferredHeadSha !== null) {
-    const journalAtHead = await findPublicationJournal(db, {
-      scope,
-      headSha: preferredHeadSha,
-      phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
-      order: "newest",
-    });
-    return journalAtHead === null
-      ? null
-      : { publicationId: journalAtHead.id, headSha: preferredHeadSha };
-  }
-  const watermark = await db
-    .prepare(
-      `SELECT head_sha FROM pull_requests
-        WHERE app_id = ? AND owner = ? AND repo = ? AND pr_number = ?
-          AND head_sha IS NOT NULL AND head_sha <> ''
-        LIMIT 1`,
-    )
-    .bind(scope.appId, scope.owner, scope.repo, scope.prNumber)
-    .first<{ head_sha: string }>();
-  if (watermark === null) return null;
+  headSha: string,
+): Promise<{ publicationId: string } | null> {
   const journal = await findPublicationJournal(db, {
     scope,
-    headSha: watermark.head_sha,
+    headSha,
     phases: [...PUBLICATION_HANDOFF_PHASES, "applied"],
     order: "newest",
   });
-  return journal === null ? null : { publicationId: journal.id, headSha: watermark.head_sha };
+  return journal === null ? null : { publicationId: journal.id };
 }
 
 async function reconcileRecoveryDebt(
@@ -530,12 +510,24 @@ async function reconcileRecoveryDebt(
       const nowMs = now();
       const retryAt = (): number => now() + backoffFor(debt.attempts + 1);
 
-      // §7.2: a debt recorded before its head/publication was knowable advances
-      // only from durable facts — the PR watermark names the head, and the exact
-      // publication journal at that head names the target.
+      // §7.2: a debt advances only from the identity that was knowable when
+      // its trigger settled. A head unknown THEN is never inferred from a later
+      // watermark (it may be another commit): only a reliable re-delivery of
+      // this exact trigger can upgrade it.
       let publicationId = debt.publicationId;
-      let headSha = debt.headSha;
-      if (publicationId === null || headSha === null) {
+      const headSha = debt.headSha;
+      if (headSha === null) {
+        await markCheckRecoveryOwedAttempt(db, debt.id, {
+          createState: "not-sent",
+          alert:
+            `check recovery owed: trigger ${debt.triggerId} settled before its head was knowable — ` +
+            "no later watermark is used to guess the target; only a reliable re-delivery of this trigger can create the Check (operator action required)",
+          nextAttemptMs: now() + backoffFor(debt.attempts + 1),
+          nowMs: now(),
+        });
+        continue;
+      }
+      if (publicationId === null) {
         const exact = await resolveOwedCheckTarget(db, {
           appId: debt.appId,
           installationId: debt.installationId,
@@ -547,15 +539,14 @@ async function reconcileRecoveryDebt(
           await markCheckRecoveryOwedAttempt(db, debt.id, {
             createState: "not-sent",
             alert:
-              `check recovery owed: the PR head or its publication is still unresolved for ` +
-              `${debt.owner}/${debt.repo}#${debt.prNumber} (trigger ${debt.triggerId}) — no Check is created on a guessed commit`,
+              `check recovery owed: the exact publication at ${headSha.slice(0, 7)} is not journaled yet ` +
+              `for ${debt.owner}/${debt.repo}#${debt.prNumber} (trigger ${debt.triggerId}) — no Check is created on a guessed target`,
             nextAttemptMs: now() + backoffFor(debt.attempts + 1),
             nowMs: now(),
           });
           continue;
         }
         publicationId = exact.publicationId;
-        headSha = exact.headSha;
         await upgradeCheckRecoveryOwedTarget(db, debt.id, { publicationId, headSha, nowMs: now() });
       }
 
@@ -631,12 +622,22 @@ async function reconcileRecoveryDebt(
           if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
           continue;
         } else if (own.terminalMs !== null) {
-          // Ended without the exact publication link: it cannot answer this
-          // trigger's publication, but the visible run must not be replaced by
-          // a second one. Keep the debt open for a safe link.
+          // A terminal row has no lease, but a provable repair exists when its
+          // head matches the settlement-time head and it has no publication:
+          // fill that exact link, never an existing one.
+          if (
+            own.publicationId === null &&
+            own.identity.headSha === headSha &&
+            (await repairCheckPublicationLink(db, own.identity.attemptId, publicationId, headSha, nowMs))
+          ) {
+            if (await resolveCheckRecoveryOwed(db, debt.id, own.identity.attemptId, nowMs)) out.resolved += 1;
+            continue;
+          }
+          // Not provable: the visible run must not be replaced by a second one,
+          // and the debt must not be cleared silently.
           await markCheckRecoveryOwedAttempt(db, debt.id, {
             createState: "known",
-            alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without the exact publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays open for a safe link`,
+            alert: `check recovery owed: recorded Check ${own.identity.attemptId} ended without a provable publication link (publication ${own.publicationId ?? "none"}, head ${own.identity.headSha.slice(0, 7)}) — the debt stays visible; operator action required to repair or replace it`,
             nextAttemptMs: now() + backoffFor(debt.attempts + 1),
             nowMs: now(),
           });

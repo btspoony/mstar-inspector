@@ -6270,9 +6270,11 @@ async function recordUnresolvedHeadDebt(
     cause: "head-unresolved",
     createState: "not-sent",
     checkAttemptId: null,
+    // Fixed wording only: the failure message is runner/store-derived and may
+    // carry credentials. The class/stage are closed enums and safe to persist.
     alert:
       `trigger ${triggerId} on app ${scope.appId} ${scope.owner}/${scope.repo}#${scope.prNumber}: ` +
-      `the review resolved no head (${failure.class}/${failure.stage}: ${failure.message.slice(0, 200)}); ` +
+      `the review resolved no head (${failure.class}/${failure.stage}); ` +
       "no Check exists yet and the recovery lane creates it once the PR head and its publication are knowable",
     nowMs,
     nextAttemptMs: nowMs + CHECK_BACKOFF_MS[0]!,
