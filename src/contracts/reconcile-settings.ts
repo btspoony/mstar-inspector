@@ -120,11 +120,15 @@ export function checkOwedLaneReserve(values: ReconcileValues): { requests: numbe
 }
 
 /**
- * True when the round is too small to fund both a cold Check row and one due
- * debt, so the lanes must take turns rather than one starving the other.
+ * True when the round cannot FUND both lanes, so one of them would starve:
+ * either the request allowance left to ordinary work cannot pay for one cold
+ * row, or the debt's time share is the whole run (ordinary work has no window
+ * at all). Lanes then take turns instead of one starving the other.
  */
 export function checkLanesMustRotate(values: ReconcileValues): boolean {
-  return values.checkMaxRequests < CHECK_ROW_MIN_REQUESTS + checkOwedLaneReserve(values).requests;
+  const reserve = checkOwedLaneReserve(values);
+  if (reserve.ms >= values.checkRunBudgetMs) return true;
+  return values.checkMaxRequests - reserve.requests < CHECK_ROW_MIN_REQUESTS;
 }
 
 export function invalidReconcileRelations(values: ReconcileValues): ReconcileField[] {

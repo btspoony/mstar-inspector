@@ -1,4 +1,9 @@
-import { RECONCILE_DEFAULTS, RECONCILE_LIMITS, checkOwedLaneReserve } from "../../src/contracts/reconcile-settings";
+import {
+  RECONCILE_DEFAULTS,
+  RECONCILE_LIMITS,
+  checkLanesMustRotate,
+  checkOwedLaneReserve,
+} from "../../src/contracts/reconcile-settings";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { bumpCheckOwed, clearConcludedCheckOwed } from "../../src/pipeline/review-attempt";
@@ -7229,6 +7234,12 @@ describe("owed Check reconciliation (§7.2)", () => {
       ...RECONCILE_DEFAULTS, checkMaxRequests: 6, checkRowMaxRequests: 6,
       checkPerRequestMs: 500, checkRunBudgetMs: 3_000,
     })).toEqual({ requests: 5, ms: 2_500 });
+    expect(checkLanesMustRotate({ ...RECONCILE_DEFAULTS, checkMaxRequests: 6 })).toBe(true);
+    // A full time share (no ordinary window at all) must rotate too.
+    expect(checkLanesMustRotate({
+      ...RECONCILE_DEFAULTS, checkMaxRequests: 100, checkPerRequestMs: 1_000, checkRunBudgetMs: 3_000,
+    })).toBe(true);
+    expect(checkLanesMustRotate({ ...RECONCILE_DEFAULTS, checkMaxRequests: 12 })).toBe(false);
 
     const credentials = scriptedCredentials(db, agreeingScript(db));
     const summaries: CheckReconcileSummary[] = [];
@@ -7279,4 +7290,93 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(debtRow(db).resolved_ms).not.toBeNull();
     expect(linkedCheck(db)).toHaveLength(1);
   });
+  test("QC3-04 a full time share puts owed first, before any ordinary prologue", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "100"],
+      ["platform.reconcile.check.per_request_ms", "1000"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    // The debt's time share is the WHOLE run: any ordinary prologue step before
+    // it (cleanup, batch SELECT) would spend the debt's only window. Simulate
+    // that step taking the full round.
+    let clock = T0;
+    let prologueQueries = 0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("SELECT * FROM review_checks") && sql.includes("terminal_ms IS NOT NULL")) {
+          prologueQueries += 1;
+          clock += 3_000;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // Owed ran before the ordinary prologue, so its debt was admitted.
+    expect(prologueQueries).toBe(1);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(linkedCheck(db)).toHaveLength(1);
+  });
+
+  test("QC3-04 a re-enable that overruns the ordinary window still leaves the debt its share", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    await claim(db);
+    const bad = await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B });
+    await suspendCheckRecovery(
+      db,
+      { appId: SCOPE_B.appId, installationId: SCOPE_B.installationId },
+      checkSuspensionReason("decrypt-failed", "credential decrypt failed"),
+      T0,
+    );
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let probeAdvanced = false;
+    // The ordinary prologue's batch SELECT alone would cross the debt window.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("SELECT * FROM review_checks") && sql.includes("terminal_ms IS NOT NULL")) clock += 3_000;
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+    const credentials: CheckCredentialFactory = async (input) => {
+      if (!probeAdvanced && input.scope.appId === SCOPE_B.appId) {
+        probeAdvanced = true;
+        // The re-enable probe's own work overruns the ordinary window.
+        clock += 2_000;
+      }
+      return scriptedCredentials(db, agreeingScript(db))(input);
+    };
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials },
+    );
+    expect(probeAdvanced).toBe(true);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    // The suspended row is still a Check, not a completed one.
+    expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(bad.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
+      .not.toBe("done");
+  });
+
 });

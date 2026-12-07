@@ -926,14 +926,19 @@ export async function reconcileReviewChecks(
     // immediately instead of eating the debt's time.
     const ordinaryUntil = (): number => budget.deadline - budget.reservedMs;
 
+    // With a reserved debt window, EVERY ordinary step — not only a request —
+    // must yield once the window opens: a local query or a slow re-enable probe
+    // otherwise eats the debt's time.
+    const ordinaryOpen = (): boolean => budget.reservedMs <= 0 || now() < ordinaryUntil();
     const runOrdinary = async (): Promise<void> => {
+      if (!ordinaryOpen()) return;
       await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
+      if (!ordinaryOpen()) return;
       await clearConcludedCheckOwed(db).catch(() => {});
+      if (!ordinaryOpen()) return;
       const rows = await listCheckReconcileBatch(db, now(), budget.settings.checkMaxAttempts, budget.settings.checkSelectLimit);
       for (const row of rows) {
-        // Only a reserved debt window cuts the ordinary phase short; with no
-        // reserve (or a rotating pass) the whole round is ordinary work.
-        if (budget.reservedMs > 0 && now() >= ordinaryUntil()) break;
+        if (!ordinaryOpen()) break;
         summary.examined += 1;
         budget.rowSpent = 0;
         budget.refused = false;
@@ -975,11 +980,14 @@ export async function reconcileReviewChecks(
 
     const dueDebt = (await listCheckRecoveryOwed(db, now(), 1)).length > 0;
     if (dueDebt && checkLanesMustRotate(settings.values)) {
-      // The legal-minimum round cannot fund a cold row AND a debt: serve one
-      // lane per pass and alternate, so neither a persistent backlog nor a
-      // steady ordinary stream can starve the other.
+      // The round cannot fund a cold row AND a debt: serve one lane per pass
+      // and alternate, so neither a persistent backlog nor a steady ordinary
+      // stream can starve the other. When the debt's time share is the whole
+      // run, ordinary work has no window at all: owed must go first instead of
+      // spending the prologue (cleanup, queries, re-enable) ahead of it.
+      const owedOwnsTheClock = checkOwedLaneReserve(settings.values).ms >= settings.values.checkRunBudgetMs;
       const last = await readCheckLaneRotation(db);
-      const first: CheckLane = last === "ordinary" ? "owed" : "ordinary";
+      const first: CheckLane = owedOwnsTheClock ? "owed" : last === "ordinary" ? "owed" : "ordinary";
       if (first === "owed") {
         await runOwed();
         await runOrdinary();
