@@ -210,16 +210,22 @@ async function owedCorrectionFixture(
   const proofLease = await claimPublication(db as never, journalId, "proof-lane", confirmedAt, "sending");
   if (proofLease === null) throw new Error("fixture: the proof claim was refused");
   expect(
-    await recordPublicationProof(db as never, journalId, proofLease, {
-      publicationId: journalId,
-      scope: SCOPE,
-      headSha: SHA,
-      kind: "review",
-      round: 3,
-      commentId: 9001,
-      bodySha256: "a".repeat(64),
-      confirmedMs: confirmedAt,
-    }),
+    await recordPublicationProof(
+      db as never,
+      journalId,
+      proofLease,
+      {
+        publicationId: journalId,
+        scope: SCOPE,
+        headSha: SHA,
+        kind: "review",
+        round: 3,
+        commentId: 9001,
+        bodySha256: "a".repeat(64),
+        confirmedMs: confirmedAt,
+      },
+      { atMs: confirmedAt },
+    ),
   ).toBe(true);
   return { attemptId, journalId, confirmedAt };
 }
@@ -1438,7 +1444,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: confirmedAt,
-      }),
+      }, { atMs: confirmedAt }),
     ).toBe(true);
 
     clock = confirmedAt + 1_000;
@@ -1529,7 +1535,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: confirmedAt,
-      }),
+      }, { atMs: confirmedAt }),
     ).toBe(true);
 
     clock = confirmedAt + 1_000;
@@ -2154,7 +2160,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: clock + 90_000,
-      }),
+      }, { atMs: clock + 90_000 }),
     ).toBe(true);
     expect(await reopenTerminalCorrection(db, attemptId, "publication-other", "success", clock + 120_000)).toBe(false);
     expect(await reopenTerminalCorrection(db, attemptId, journalId, "success", clock + 120_000)).toBe(true);
@@ -2447,7 +2453,7 @@ describe("expired attempt → terminal conclusion from persisted proof (spec §7
         commentId: 9001,
         bodySha256: "a".repeat(64),
         confirmedMs: confirmedAt,
-      }),
+      }, { atMs: confirmedAt }),
     ).toBe(true);
     const pushed: CheckConclusion[] = [];
     const fetchStub2 = stubFetch();
