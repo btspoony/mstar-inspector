@@ -8183,7 +8183,8 @@ describe("the review-attempt log · classifications and publish paths", () => {
       expect(publicationState(db).recovery_state).toBe("local-error");
     });
 
-    test("a re-arm store fault with a live handle records the exact Check on the debt", async () => {
+    test("a re-arm store fault with a live handle fails the Check and records the exact id", async () => {
+      const abandoned: string[] = [];
       const { db, rows } = await runTrigger(
         {},
         seedPublication,
@@ -8199,7 +8200,10 @@ describe("the review-attempt log · classifications and publish paths", () => {
           deps.checks = {
             begin: async () => HANDLE,
             terminalize: async () => {},
-            abandonTerminalize: async () => true,
+            abandonTerminalize: async (input: { reason: string }) => {
+              abandoned.push(input.reason);
+              return true;
+            },
           };
         },
       );
@@ -8210,6 +8214,8 @@ describe("the review-attempt log · classifications and publish paths", () => {
         )
         .get() as { cause: string; create_state: string; check_attempt_id: string | null };
       expect(debt).toEqual({ cause: "store-fault", create_state: "known", check_attempt_id: ATTEMPT_ID });
+      expect(abandoned).toHaveLength(1);
+      expect(abandoned[0]).toContain("could not be armed");
       expect(family(rows, "workflow_review_classified")).toContainEqual(
         expect.objectContaining({ class: "trigger_refused" }),
       );
@@ -8229,7 +8235,16 @@ describe("the review-attempt log · classifications and publish paths", () => {
       );
       expect(auditRow(db)).toBeNull();
       expect(publicationState(db).recovery_state).toBe("done");
-      expect(db.raw.prepare("SELECT COUNT(*) AS c FROM check_recovery_owed").get()).toEqual({ c: 0 });
+      // Applied is an answer for the publication, not for this trigger: with no
+      // Check of its own the request still owes one, durably.
+      expect(
+        db.raw
+          .prepare(
+            `SELECT cause, resolved_ms FROM check_recovery_owed
+              WHERE publication_id = 'pub-trigger' AND trigger_id = 'comment:9001'`,
+          )
+          .get(),
+      ).toEqual({ cause: "create-failed", resolved_ms: null });
       expect(family(rows, "workflow_review_classified")).toEqual([
         expect.objectContaining({ class: "publication_exists" }),
       ]);

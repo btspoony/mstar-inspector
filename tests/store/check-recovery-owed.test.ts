@@ -6,7 +6,6 @@ import {
   readCheckRecoveryOwed,
   recordCheckRecoveryOwed,
   resolveCheckRecoveryOwed,
-  resolveCheckRecoveryOwedForPublication,
 } from "../../src/store/check-recovery-owed";
 
 const APP = "11111111-2222-3333-4444-555555555555";
@@ -102,11 +101,4 @@ describe("0143 check_recovery_owed", () => {
     });
   });
 
-  test("an applied publication clears every obligation it owns", async () => {
-    const db = seeded();
-    await recordCheckRecoveryOwed(db, owedInput());
-    await recordCheckRecoveryOwed(db, owedInput({ triggerId: "comment:9002" }));
-    expect(await resolveCheckRecoveryOwedForPublication(db, "pub-1", T0 + 5_000)).toBe(2);
-    expect(await listCheckRecoveryOwed(db, T0 + 10_000_000, 10)).toEqual([]);
-  });
 });

@@ -191,7 +191,7 @@ import {
 import { getReconcileSettings } from "../dashboard/runtime-config-store";
 import {
   recordCheckRecoveryOwed,
-  resolveCheckRecoveryOwedForPublication,
+  resolveCheckRecoveryOwed,
   type CheckRecoveryOwedCause,
   type CheckRecoveryOwedCreateState,
 } from "../store/check-recovery-owed";
@@ -1032,10 +1032,6 @@ async function settlePublicationHandoff(input: {
       );
     }
   }
-  if (publication.phase === "applied") {
-    await resolveCheckRecoveryOwedForPublication(deps.env.DB, publication.id, nowMs).catch(() => 0);
-  }
-
   const refused = trigger?.kind === "refused" ? trigger : null;
   const handoffReason =
     publication.phase === "applied"
@@ -1048,8 +1044,10 @@ async function settlePublicationHandoff(input: {
             ? "publication retrigger armed"
             : "publication journal handoff";
   const nextAttemptMs = trigger?.kind === "deferred" ? trigger.nextMs : nowMs + CHECK_BACKOFF_MS[0]!;
+  // An applied publication is one answer for the publication, not for this
+  // trigger: without a Check of its own the request still owes one.
   const cause: CheckRecoveryOwedCause | null =
-    !explicit || publication.phase === "applied"
+    !explicit
       ? null
       : triggerFault !== null
         ? "store-fault"
@@ -1086,12 +1084,13 @@ async function settlePublicationHandoff(input: {
         );
         emitCheckUpdate(deps, attemptId, "abandon", "failed", "publication link refused by the check lease fence");
       }
-      if (refused !== null) {
-        // A refused retrigger is a visible outcome, never a silent ACK. The
-        // row keeps its publication link, so late proof can still correct it.
+      if (refused !== null || triggerFault !== null) {
+        // A refused retrigger or a failed re-arm is a visible failure, never a
+        // deferral into a recovery nothing armed. The row keeps its
+        // publication link, so late proof can still correct it.
         await check.abandon(check.handle, handoffReason, {
           outcome: "local-error",
-          failureDetail: handoffReason,
+          failureDetail: triggerFault === null ? handoffReason : `${handoffReason} (${triggerFault})`,
         });
       } else if (
         !(await deferCheckRecovery(
@@ -1107,6 +1106,15 @@ async function settlePublicationHandoff(input: {
           "claim release refused by the check lease fence — the row keeps its lease and the deadline path concludes it",
         );
         emitCheckUpdate(deps, attemptId, "abandon", "failed", "claim release refused by the check lease fence");
+      } else if (!linkRefused) {
+        // The Check is now precisely linked to this trigger's publication and
+        // the recovery lane owns it, so this trigger's obligation is discharged.
+        await resolveCheckRecoveryOwed(
+          deps.env.DB,
+          `${publication.id}:${triggerId}`,
+          check.handle.attemptId,
+          nowMs,
+        ).catch(() => false);
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
