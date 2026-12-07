@@ -253,52 +253,6 @@ async function unusedSubscriptionLots(
 }
 
 /**
- * Expire every unused subscription lot of `workspaceId` whose period already
- * closed at or before `cutoff`, appending one `expire` entry per lot and
- * zeroing it. Deterministic and replay-safe: the partial unique index allows
- * one expiry entry per lot. `onlyRef` pins it to one subscription; `guard` is an
- * extra statement-local predicate the retirement batch adds.
- */
-function expireClosedPeriodStatements(
-  db: D1Like,
-  workspaceId: string,
-  cutoff: string,
-  nowIso: string,
-  options: { onlyRef?: string; guard?: string } = {},
-): D1StatementLike[] {
-  const { onlyRef, guard } = options;
-  const refFilter = onlyRef === undefined ? "" : ` AND source_ref = ?4`;
-  const refBinds = onlyRef === undefined ? [] : [onlyRef];
-  const guarded = guard === undefined ? "" : ` AND ${guard}`;
-  return [
-    stmt(
-      db,
-      `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
-       SELECT 'expire:' || id, workspace_id, id, 'expire', -remaining_micros, ?3
-         FROM billing_credit_lots
-        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
-          AND expires_at IS NOT NULL AND expires_at <= ?2${refFilter}${guarded}
-          AND NOT EXISTS (
-            SELECT 1 FROM billing_credit_entries e
-             WHERE e.lot_id = billing_credit_lots.id AND e.kind = 'expire')`,
-      workspaceId,
-      cutoff,
-      nowIso,
-      ...refBinds,
-    ),
-    stmt(
-      db,
-      `UPDATE billing_credit_lots SET remaining_micros = 0
-        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
-          AND expires_at IS NOT NULL AND expires_at <= ?2${refFilter}${guarded}`,
-      workspaceId,
-      cutoff,
-      ...refBinds,
-    ),
-  ];
-}
-
-/**
  * Expire every unused subscription lot, regardless of its expiry instant, with
  * the same optional single-subscription pin and statement-local guard.
  */
@@ -421,14 +375,27 @@ function grantEntryStatement(
 }
 
 /**
- * The event-driven period write.
+ * A re-announcement of the period already in force: same subscription
+ * reference AND same period start. Nothing about the sale changed, so only the
+ * period end (identical in practice) and the write clock move. A terminal
+ * status survives — a full refund is not undone by a duplicate delivery — and so
+ * do the refund, cancellation, payment and grace facts.
+ */
+const SUBSCRIPTION_REANNOUNCE_SQL = `
+  UPDATE workspace_subscriptions
+     SET current_period_end = ?2, updated_at = ?3
+   WHERE workspace_id = ?1 AND subscription_ref = ?4 AND current_period_start = ?5`;
+
+/**
+ * A new sale: no stored period, a later period, or a DIFFERENT subscription
+ * reference. Any of those replaces the provider state, because identity,
+ * snapshot, period bounds and refund/cancellation/payment/grace all belong to
+ * the subscription being replaced.
  *
- * A NEW period (no stored start, or a start after the stored one) replaces the
- * provider state, so it starts current: the previous period's refund,
- * cancellation, payment state and grace all belong to a period that ended. The
- * SAME period is an idempotent re-announcement and keeps all of it: a renewal
- * replay must not clear a refund or a cancellation, and two different source
- * sequences can legitimately describe one period.
+ * `current_period_start <= excluded.current_period_start` keeps a late delivery
+ * for an older period from moving the tenant backwards; an equal-start
+ * different-reference replacement is still allowed, which is exactly how a
+ * subscription swapped at the same instant is recorded.
  */
 const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
   INSERT INTO workspace_subscriptions (
@@ -438,40 +405,19 @@ const SUBSCRIPTION_PERIOD_UPSERT_SQL = `
   ) VALUES (?1, ?2, 'active', ?3, ?3, ?4, ?5, ?6, ?7, 0, 'current', NULL, 0)
   ON CONFLICT (workspace_id) DO UPDATE SET
     updated_at = excluded.updated_at,
-    plan_id = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                   THEN workspace_subscriptions.plan_id ELSE excluded.plan_id END,
-    status = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                  THEN workspace_subscriptions.status ELSE 'active' END,
-    subscription_ref = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                            THEN workspace_subscriptions.subscription_ref ELSE excluded.subscription_ref END,
-    catalog_version_id = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                              THEN workspace_subscriptions.catalog_version_id ELSE excluded.catalog_version_id END,
+    plan_id = excluded.plan_id,
+    status = 'active',
+    subscription_ref = excluded.subscription_ref,
+    catalog_version_id = excluded.catalog_version_id,
     current_period_start = excluded.current_period_start,
     current_period_end = excluded.current_period_end,
-    cancel_at_period_end = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                                THEN workspace_subscriptions.cancel_at_period_end ELSE 0 END,
-    payment_status = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                          THEN workspace_subscriptions.payment_status ELSE 'current' END,
-    grace_until = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                       THEN workspace_subscriptions.grace_until ELSE NULL END,
-    refunded_cents = CASE WHEN workspace_subscriptions.current_period_start = excluded.current_period_start
-                          THEN workspace_subscriptions.refunded_cents ELSE 0 END
+    cancel_at_period_end = 0,
+    payment_status = 'current',
+    grace_until = NULL,
+    refunded_cents = 0
   WHERE workspace_subscriptions.current_period_start IS NULL
      OR workspace_subscriptions.current_period_start <= excluded.current_period_start`;
 
-/**
- * The operator override starts a NEW entitlement period on the new plan.
- *
- * The provider period is cleared rather than invented: an override is not a
- * purchase, so there is no paid period start, no provider subscription
- * reference, no pinned snapshot price and no cumulative refund to carry. That
- * reset is what makes a refunded or past-due workspace stop reporting a
- * provider state the operator has just replaced. Lots are NOT touched: already
- * granted Credits stay spendable and their ledger history is evidence.
- *
- * `created_at` is kept as the tenant's original binding instant; only
- * `updated_at` moves.
- */
 const OPERATOR_PLAN_UPSERT_SQL = `
   INSERT INTO workspace_subscriptions (
     workspace_id, plan_id, status, created_at, updated_at, subscription_ref,
@@ -576,6 +522,16 @@ export async function applyBillingEvent(
         };
       }
       const { subscriptionRef, planId, periodStart, periodEnd } = event.payload;
+      const reannouncement =
+        subscription !== null &&
+        subscription.subscription_ref === subscriptionRef &&
+        subscription.current_period_start === periodStart;
+      if (reannouncement) {
+        statements.push(
+          stmt(db, SUBSCRIPTION_REANNOUNCE_SQL, event.workspaceId, periodEnd, nowIso, subscriptionRef, periodStart),
+        );
+        break;
+      }
       statements.push(
         stmt(
           db,
@@ -589,11 +545,10 @@ export async function applyBillingEvent(
           periodEnd,
         ),
       );
-      // A renewed period closes the previous one: its unused allowance expires
-      // here rather than lingering into a period it was never sold for. Only
-      // this subscription's own lots are eligible; a top-up or comp lot is not
-      // a period allowance.
-      statements.push(...expireClosedPeriodStatements(db, event.workspaceId, periodStart, nowIso));
+      // New sale: whatever allowance the replaced subscription still held is
+      // closed with it, so no lot outlives the subscription that granted it.
+      // Top-up and comp lots are not a period allowance and are never selected.
+      statements.push(...expireAllSubscriptionStatements(db, event.workspaceId, nowIso));
       const granted = includedGrantMicros(snapshot);
       if (granted !== null) {
         const lotId = `subscription:${subscriptionRef}:${periodStart}`;
@@ -682,10 +637,14 @@ export async function applyBillingEvent(
     }
 
     case "subscription.refunded": {
-      const { subscriptionRef, refundId, kind, cumulativeAmountCents } = event.payload;
-      // A refund naming a subscription this tenant has replaced is stale: its
-      // money belonged to that subscription's period, not to its successor's.
-      if (subscriptionRef !== activeRef) return stale();
+      const { subscriptionRef, periodStart, refundId, kind, cumulativeAmountCents } = event.payload;
+      // A refund must name the period in force on the subscription in force.
+      // Anything else — a replaced subscription, or the previous period of the
+      // same subscription after a renewal — describes money that no longer
+      // belongs to the live period, so it changes nothing.
+      if (subscriptionRef !== activeRef || periodStart !== subscription?.current_period_start) {
+        return stale();
+      }
       if (activeRef === null) {
         return { kind: "refused", reason: "refund targets no canonical subscription" };
       }

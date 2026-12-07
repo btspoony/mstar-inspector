@@ -221,6 +221,7 @@ describe("parseBillingEvent — payload validation", () => {
         type: "subscription.refunded",
         payload: {
           subscriptionRef: "sub-1",
+          periodStart: "2026-12-05T00:00:00.000Z",
           refundId: "refund-1",
           kind: "partial",
           amountCents: 500,
@@ -258,6 +259,7 @@ describe("parseBillingEvent — safe integer money", () => {
         type: "subscription.refunded",
         payload: {
           subscriptionRef: "sub-1",
+          periodStart: "2026-12-05T00:00:00.000Z",
           refundId: "refund-1",
           kind: "full",
           amountCents: 0.5,

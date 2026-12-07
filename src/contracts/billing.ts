@@ -98,12 +98,14 @@ export type BillingEventPayloads = {
   "subscription.recovered": { subscriptionRef: string };
   "subscription.expired": { subscriptionRef: string };
   /**
-   * `subscriptionRef` names the subscription being refunded, so a refund for a
-   * subscription the tenant has since replaced can be recognised as stale
-   * instead of being applied to its successor.
+   * `subscriptionRef` + `periodStart` name the exact paid period being
+   * refunded, so a refund that arrives for a subscription or a period the
+   * tenant has since moved past is recognised as stale instead of being
+   * applied to what replaced it.
    */
   "subscription.refunded": {
     subscriptionRef: string;
+    periodStart: string;
     refundId: string;
     kind: "full" | "partial";
     amountCents: number;
@@ -300,6 +302,7 @@ const PAYLOAD_KEYS: Record<BillingEventType, PayloadKeys> = {
   "subscription.refunded": {
     required: Object.freeze([
       "subscriptionRef",
+      "periodStart",
       "refundId",
       "kind",
       "amountCents",
@@ -405,6 +408,8 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
     }
     case "subscription.refunded": {
       if (!isId(raw.subscriptionRef)) return payloadFail("payload", "subscriptionRef");
+      const periodStart = utcTime(raw.periodStart);
+      if (periodStart === null) return payloadFail("payload", "periodStart");
       if (!isId(raw.refundId)) return payloadFail("payload", "refundId");
       if (raw.kind !== "full" && raw.kind !== "partial") {
         return payloadFail("payload", "kind");
@@ -417,6 +422,7 @@ function parsePayload(type: BillingEventType, raw: Record<string, unknown>): Pay
         ok: true,
         payload: {
           subscriptionRef: raw.subscriptionRef,
+          periodStart,
           refundId: raw.refundId,
           kind: raw.kind,
           amountCents: raw.amountCents,

@@ -76,6 +76,7 @@ function refund(
     sourceEventId?: string;
     sequence?: number;
     subscriptionRef?: string;
+    periodStart?: string;
     kind?: "full" | "partial";
     amountCents?: number;
     cumulativeAmountCents?: number;
@@ -92,6 +93,7 @@ function refund(
     effectiveAt: AT,
     payload: {
       subscriptionRef: overrides.subscriptionRef ?? "sub-1",
+      periodStart: overrides.periodStart ?? AT,
       refundId: overrides.sourceEventId ?? "ref-1",
       kind: overrides.kind ?? "full",
       amountCents: overrides.amountCents ?? 2000,
@@ -410,6 +412,46 @@ describe("refunds select only subscription lots", () => {
     expect(remaining).toBe(INCLUDED_MICROS - 333_333_334);
   });
 
+  test("a previous period's refund arriving after the renewal changes nothing", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    pricePaidPeriod(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-renew",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+    const before = { subscription: facts.subscription(), lots: facts.lots(), entries: facts.entries() };
+
+    // Same subscription, but the period that has already been closed: the money
+    // belonged to a period the tenant has moved past.
+    expect(
+      await applyOn(
+        database,
+        refund({ subscriptionRef: "sub-1", periodStart: AT, sourceEventId: "refund-old", sequence: 3 }),
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 3 });
+
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(facts.subscription()).toMatchObject({ current_period_start: PERIOD_END, refunded_cents: 0 });
+    expect(facts.lots()).toEqual(before.lots);
+    expect(facts.entries()).toEqual(before.entries);
+
+    // The live period's own refund still applies.
+    expect(
+      await applyOn(
+        database,
+        refund({ subscriptionRef: "sub-1", periodStart: PERIOD_END, sourceEventId: "refund-new", sequence: 4 }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 4, type: "subscription.refunded" });
+  });
+
   test("a partial refund with no pinned period price is refused and writes nothing", async () => {
     const database = db();
     const facts = factsOf(database);
@@ -585,7 +627,15 @@ describe("lifecycle events only touch the subscription they name", () => {
 
     // The successor's own refund still applies.
     expect(
-      await applyOn(database, refund({ subscriptionRef: "sub-b", sourceEventId: "refund-b", sequence: 5 })),
+      await applyOn(
+        database,
+        refund({
+          subscriptionRef: "sub-b",
+          periodStart: PERIOD_END,
+          sourceEventId: "refund-b",
+          sequence: 5,
+        }),
+      ),
     ).toEqual({ kind: "applied", sequence: 5, type: "subscription.refunded" });
     expect(facts.subscription()).toMatchObject({ subscription_ref: "sub-b", status: "refunded" });
   });
@@ -667,6 +717,55 @@ describe("same-period events preserve the period's provider state", () => {
     // Terminal stays terminal: a same-period replay is not a new sale.
     expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
     expect(facts.lots()[0]?.remaining_micros).toBe(0);
+  });
+
+  test("the same period start with a different reference is a replacement, not a replay", async () => {
+    const { database, facts } = await paidPeriod();
+    // Make the live period's allowance partly spent, so the replacement's own
+    // grant is distinguishable from the old remainder.
+    database.raw
+      .prepare("UPDATE billing_credit_lots SET remaining_micros = 400000000 WHERE source = 'subscription'")
+      .run();
+    await applyOn(database, refund({ kind: "partial", amountCents: 500, cumulativeAmountCents: 500 }));
+    await applyOn(database, lifecycle("subscription.canceled", { sourceEventId: "evt-cancel", sequence: 3 }));
+
+    expect(
+      await applyOn(
+        database,
+        started({ sourceEventId: "evt-swap", sequence: 4, type: "subscription.started", subscriptionRef: "sub-2" }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 4, type: "subscription.started" });
+
+    // Identity and snapshot move to the new subscription, and the provider
+    // state of the replaced one is gone — it was never this sale's state.
+    expect(facts.subscription()).toMatchObject({
+      subscription_ref: "sub-2",
+      current_period_start: AT,
+      cancel_at_period_end: 0,
+      payment_status: "current",
+      grace_until: null,
+      refunded_cents: 0,
+      status: "active",
+    });
+    // The replaced subscription's lot expires; the new one starts whole.
+    expect(facts.lots()).toEqual([
+      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:sub-2:${AT}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+    ]);
+    expect(
+      facts.entries().filter((entry) => entry.kind === "expire").map((entry) => entry.lot_id),
+    ).toEqual([`subscription:sub-1:${AT}`]);
+  });
+
+  test("a same-reference re-announcement of that period is still idempotent", async () => {
+    const { database, facts } = await paidPeriod();
+    await applyOn(database, refund());
+    expect(facts.subscription()?.status).toBe("refunded");
+
+    expect(
+      await applyOn(database, started({ sourceEventId: "evt-repeat", sequence: 5, type: "subscription.renewed" })),
+    ).toEqual({ kind: "applied", sequence: 5, type: "subscription.renewed" });
+    expect(facts.subscription()).toMatchObject({ subscription_ref: "sub-1", status: "refunded" });
   });
 
   test("a genuinely later period does start current", async () => {
