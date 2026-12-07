@@ -213,12 +213,25 @@ export function WorkspaceBillingCard({
         <div className="flex flex-col gap-4">
           {/* The command outcome survives a read fault: the notice states what
               the server accepted, which this failed read neither changed nor
-              disproved. Retrying re-reads only — never resends that command. */}
+              disproved. Retrying re-reads only — never resends that command —
+              and it drops the previous read so the stale subscription cannot
+              re-enable a paid command before the new answer lands. */}
           <NoticeRegion notice={notice} />
-          <ErrorState locale={locale} onRetry={() => setAttempt((previous) => previous + 1)} />
+          <ErrorState
+            locale={locale}
+            onRetry={() => {
+              setRead(null);
+              setAttempt((previous) => previous + 1);
+            }}
+          />
         </div>
       ) : read === null || subscription === null ? (
-        <LoadingNotice locale={locale} />
+        <div className="flex flex-col gap-4">
+          {/* A retry is in flight: the acceptance notice stays readable while
+              no command is offered, because the previous read is gone. */}
+          <NoticeRegion notice={notice} />
+          <LoadingNotice locale={locale} />
+        </div>
       ) : (
         <div className="flex flex-col gap-4">
           {subscription.paymentStatus === "past_due" ? (

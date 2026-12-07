@@ -12,7 +12,6 @@ import { Hono } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
 import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
 import { writeWorkerLog } from "../observability/workers-log";
-import { redactSecrets } from "../pipeline/redact";
 import { billingGatewayConfig, verifyBillingRequest } from "./billing-gateway";
 
 /** Body cap for one canonical event; larger deliveries are refused unread. */
@@ -66,31 +65,46 @@ function bodyOf(outcome: BillingEventOutcome): Record<string, unknown> {
   }
 }
 
+/** The sources the signed intake can prove; anything else is not logged. */
+const INTAKE_SOURCES: Record<string, true> = { gateway: true, operator: true, system: true };
+
+/** 128 bits of SHA-256 over the delivery identity: stable, non-reversible. */
+async function deliveryCorrelation(source: string, sourceEventId: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${source}\u0000${sourceEventId}`),
+  );
+  return [...new Uint8Array(digest).slice(0, 16)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 /**
- * The sanitized diagnostic for one refused delivery: a closed failure class,
- * the delivery's identity for correlation, and a redacted bounded reason. The
- * request body, the signature and any payload field never reach this line, and
- * the HTTP answer stays generic.
+ * The sanitized diagnostic for one refused delivery. Only a closed failure
+ * class, the verified source label and an opaque correlation reach the log:
+ * never the request body, a payload field, a secret, exception text or the
+ * sender's own event id — the canonical contract accepts any nonblank string
+ * there, so it can itself carry private metadata. The HTTP answer stays generic.
  */
-function intakeFailure(
+async function intakeFailure(
   failureClass: "storage_fault" | "store_refused",
   event: unknown,
-  detail?: string,
-): void {
+): Promise<void> {
   const fields: Record<string, unknown> = {
     event: "ops_billing_event_intake_failed",
     failure_class: failureClass,
   };
   if (typeof event === "object" && event !== null) {
     const envelope = event as Record<string, unknown>;
-    if (typeof envelope.source === "string" && envelope.source !== "") {
-      fields.source = envelope.source.slice(0, 32);
-    }
-    if (typeof envelope.sourceEventId === "string" && envelope.sourceEventId !== "") {
-      fields.source_event_id = redactSecrets(envelope.sourceEventId).slice(0, 120);
+    const source = envelope.source;
+    const sourceEventId = envelope.sourceEventId;
+    if (typeof source === "string" && INTAKE_SOURCES[source] === true) {
+      fields.source = source;
+      if (typeof sourceEventId === "string" && sourceEventId !== "") {
+        fields.correlation = await deliveryCorrelation(source, sourceEventId);
+      }
     }
   }
-  if (detail !== undefined) fields.detail = redactSecrets(detail).slice(0, 240);
   writeWorkerLog("warn", fields, "billing event intake refused the delivery");
 }
 
@@ -162,16 +176,17 @@ billingApp.post("/api/billing/events", async (c) => {
     // the caller a choice of internal source. `system` and `operator` have
     // their own writers and their own authority.
     outcome = await applyBillingEvent(db, { event, allowedSource: "gateway" });
-  } catch (err) {
-    // A storage fault is retryable by the sender; no internal detail escapes.
-    intakeFailure("storage_fault", event, err instanceof Error ? err.message : String(err));
+  } catch {
+    // A storage fault is retryable by the sender; no internal detail escapes —
+    // not even the driver's message, which is unclassified sender-visible text.
+    await intakeFailure("storage_fault", event);
     return c.json({ error: "billing_unavailable" }, 500);
   }
   if (outcome.kind === "refused") {
     // The store named a configuration or tenant fault. Its reason can name the
-    // workspace, so only the class and the delivery identity are logged; the
+    // workspace, so only the class and the opaque correlation are logged; the
     // HTTP answer stays the generic refusal.
-    intakeFailure("store_refused", event);
+    await intakeFailure("store_refused", event);
   }
   return c.json(bodyOf(outcome), statusOf(outcome));
 });

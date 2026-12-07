@@ -231,6 +231,43 @@ describe("workspace billing card", () => {
     }
   });
 
+  test("a pending retry leaves no command available against the stale read", async () => {
+    let reads = 0;
+    let settleRetry: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      settleRetry = resolve;
+    });
+    const card = await mountCard({
+      respond: (call) => {
+        if (call.method === "POST") return json({ commandId: "cmd" });
+        reads += 1;
+        if (reads === 1) return json(BILLING);
+        if (reads === 2) return json({ error: "boom" }, 500);
+        return pending as unknown as Response;
+      },
+      deploymentMode: "saas",
+    });
+    try {
+      await card.click(t("en", "workspace.billingCancel"));
+      expect(card.text()).toContain(t("en", "workspace.billingCommandSent"));
+      await card.click(t("en", "common.retry"));
+
+      // While the GET is in flight the acceptance notice stays, and neither
+      // command is reachable — the old uncanceled read is not trusted.
+      expect(card.text()).toContain(t("en", "workspace.billingCommandSent"));
+      expect(card.button(t("en", "workspace.billingCancel"))).toBeUndefined();
+      expect(card.button(t("en", "workspace.billingManage"))).toBeUndefined();
+
+      await act(async () => settleRetry(json(BILLING)));
+      await act(async () => {});
+      expect(card.text()).toContain(t("en", "workspace.billingStatusActive"));
+      // One POST for the whole retry: no second financial command.
+      expect(card.calls.filter((call) => call.method === "POST")).toHaveLength(1);
+    } finally {
+      await card.close();
+    }
+  });
+
   test("an empty workspace reads as zero Credits with explicit empty lists", async () => {
     const card = await mountCard({
       respond: () =>

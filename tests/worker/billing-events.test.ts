@@ -289,10 +289,25 @@ describe("replay, conflict and stale semantics match the store", () => {
     const lines: Array<Record<string, unknown>> = [];
     const original = console.warn;
     console.warn = (record: unknown) => void lines.push(record as Record<string, unknown>);
+    // Unstructured markers that must never reach the log: one in the tenant
+    // fields, one in the caller-controlled event id, one in a payload value.
+    const email = "billing-owner@example.invalid";
     try {
-      const response = await signedPost(JSON.stringify(event({ workspaceId: "no-such-workspace" })), {
-        env: saasEnv(db()),
-      });
+      const response = await signedPost(
+        JSON.stringify(
+          event({
+            workspaceId: "no-such-workspace",
+            sourceEventId: `evt-1-${email}-secret-shape-marker`,
+            payload: {
+              subscriptionRef: `sub-1-${email}`,
+              planId: "pro",
+              periodStart: AT,
+              periodEnd: PERIOD_END,
+            },
+          }),
+        ),
+        { env: saasEnv(db()) },
+      );
       expect(response.status).toBe(500);
       expect(await response.json()).toEqual({ outcome: "refused" });
     } finally {
@@ -303,20 +318,28 @@ describe("replay, conflict and stale semantics match the store", () => {
     expect(intake).toHaveLength(1);
     const [line] = intake;
     expect(line!.failure_class).toBe("store_refused");
+    // Only the verified source label and an opaque correlation survive.
     expect(line!.source).toBe("gateway");
-    expect(line!.source_event_id).toBe("evt-1");
-    // The refusal's own reason names the tenant; the log carries the class.
-    expect("detail" in line!).toBe(false);
-    expect(JSON.stringify(line)).not.toContain("no-such-workspace");
+    expect(Object.keys(line!).sort()).toEqual(
+      ["correlation", "event", "failure_class", "msg", "source"].sort(),
+    );
+    expect(line!.correlation).toMatch(/^[0-9a-f]{32}$/);
+    const rendered = JSON.stringify(line);
+    expect(rendered).not.toContain("no-such-workspace");
+    expect(rendered).not.toContain(email);
+    expect(rendered).not.toContain("secret-shape-marker");
+    expect(rendered).not.toContain("sub-1");
+    expect(rendered).not.toContain("evt-1");
   });
 
   test("a storage fault logs the class and no internal detail", async () => {
+    const marker = "D1_ERROR: tenant=ws_secret_holder no such table: billing_events";
     const broken = {
       prepare: () => {
-        throw new Error("D1_ERROR: no such table: billing_events");
+        throw new Error(marker);
       },
       batch: async () => {
-        throw new Error("D1_ERROR: no such table: billing_events");
+        throw new Error(marker);
       },
     } as unknown as TestD1;
     const lines: Array<Record<string, unknown>> = [];
@@ -330,9 +353,15 @@ describe("replay, conflict and stale semantics match the store", () => {
     }
     expect(response!.status).toBe(500);
     expect(await response!.json()).toEqual({ error: "billing_unavailable" });
-    const [line] = lines.filter((entry) => entry.event === "ops_billing_event_intake_failed");
+    const intake = lines.filter((entry) => entry.event === "ops_billing_event_intake_failed");
+    expect(intake).toHaveLength(1);
+    const [line] = intake;
     expect(line!.failure_class).toBe("storage_fault");
-    expect(line!.detail).toBe("D1_ERROR: no such table: billing_events");
+    expect(line!.correlation).toMatch(/^[0-9a-f]{32}$/);
+    const rendered = JSON.stringify(line);
+    expect(rendered).not.toContain("D1_ERROR");
+    expect(rendered).not.toContain("ws_secret_holder");
+    expect(rendered).not.toContain("billing_events");
   });
 });
 
