@@ -131,7 +131,10 @@ describe("workspace billing card", () => {
       const text = card.text();
       expect(text).toContain(t("en", "workspace.billingHeading"));
       expect(text).toContain("Pro");
+      expect(text).toContain(t("en", "workspace.billingCreditsAvailable"));
       expect(text).toContain(t("en", "workspace.billingCreditsBalance"));
+      // Gross 12.50 minus the 0.50 reserved for a running review.
+      expect(text).toContain("12.00 Credits");
       expect(text).toContain("12.50 Credits");
       expect(text).toContain(t("en", "workspace.billingCreditsIncluded"));
       expect(text).toContain("10.00 Credits");

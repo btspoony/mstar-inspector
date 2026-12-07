@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
+import { createWorkspace } from "../../src/dashboard/workspace-store";
 import { readCreditBalance } from "../../src/store/billing-credits";
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
 import {
@@ -99,6 +100,44 @@ function holdOf(database: TestD1, executionToken: string): Record<string, unknow
 }
 
 describe("authorizeReviewExecution — pinned, fail-closed preflight", () => {
+  test("a normally created Free workspace's active Free row authorizes and replays", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO users (id, github_login, role, created_at) VALUES ('u-created', 'octocat', 'member', ?)`,
+      )
+      .run(AT);
+    // The production writer always persists an active Free subscription row.
+    expect(
+      await createWorkspace(
+        database,
+        {
+          id: "ws-created",
+          name: "Created",
+          userId: "u-created",
+          githubLogin: "octocat",
+          createdAt: AT,
+        },
+        "saas",
+      ),
+    ).toBe(true);
+    expect(
+      database.raw
+        .query(`SELECT plan_id, status FROM workspace_subscriptions WHERE workspace_id = 'ws-created'`)
+        .get(),
+    ).toEqual({ plan_id: "free", status: "active" });
+
+    const input = authInput({ workspaceId: "ws-created" });
+    const first = await authorizeReviewExecution(database, input);
+    expect(first.kind).toBe("authorized");
+    // The active Free row is the Free tier, not a paid takeover.
+    expect(await authorizeReviewExecution(database, input)).toEqual(first);
+    expect(holdOf(database, "exec-1")).toMatchObject({
+      workspace_id: "ws-created",
+      status: "active",
+    });
+  });
+
   test("a shared review reserves its RP price converted to Credits", async () => {
     const database = db();
     const result = await authorizeReviewExecution(database, authInput());
@@ -413,6 +452,24 @@ describe("authorizeReviewExecution — pinned terms and identities", () => {
     expect(database.raw.query("SELECT id FROM billing_credit_lots").all()).toEqual([
       { id: "free:default:2026-12" },
     ]);
+  });
+
+  test("a paid takeover refuses a Free replay", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(database, authInput());
+    if (first.kind !== "authorized") throw new Error(`expected an authorization, got ${first.kind}`);
+
+    database.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?, 'pro', 'active', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    expect(await authorizeReviewExecution(database, authInput())).toEqual({
+      kind: "refused",
+      refusal: "billing-period-unconfigured",
+    });
   });
 
   test("a replay after a refund refuses even though a comp lot would cover it", async () => {

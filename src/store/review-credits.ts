@@ -32,9 +32,10 @@ import {
   isStoredQuotaBase,
   isStoredRpPerCredit,
 } from "../contracts/rp-limits";
-import { FREE_PLAN_ID, resolveWorkspacePlan, UNLIMITED_PLAN_ID } from "../dashboard/entitlement";
+import { FREE_PLAN_ID, isFreeTierPlan, resolveWorkspacePlan, UNLIMITED_PLAN_ID } from "../dashboard/entitlement";
 import type { DeploymentMode } from "../worker/env";
 import { ensureBillingCatalogSnapshot } from "./billing-catalog";
+import { creditEntitlementRefusal, readActiveSubscription } from "./billing-entitlement";
 import { ensureFreeCreditGrant } from "./billing-credits";
 import { billingProjectionStatement } from "./billing-projection";
 import { quotaMonth, resolveWorkspaceQuotaProfile, rpFor, type QuotaProfile } from "./quota-store";
@@ -76,15 +77,6 @@ export type AuthorizeReviewExecutionInput = {
   now?: Date;
 };
 
-type SubscriptionRow = {
-  status: string;
-  payment_status: string;
-  grace_until: string | null;
-  current_period_start: string | null;
-  catalog_version_id: string | null;
-  subscription_ref: string | null;
-};
-
 type HoldRow = {
   execution_token: string;
   workspace_id: string;
@@ -103,17 +95,6 @@ type HoldRow = {
 
 /** The frozen commercial terms a Credit price is converted with. */
 type CatalogTerms = { rpPerCredit: number; byokRateBps: number };
-
-/**
- * A past-due period keeps its access until the pinned grace deadline; anything
- * else with an `active` row is entitled. No grace deadline on a past-due row is
- * a configuration fault, and refusing is the only safe reading of it.
- */
-function entitled(subscription: SubscriptionRow | null, at: string): boolean {
-  if (subscription === null) return true;
-  if (subscription.payment_status !== "past_due") return true;
-  return subscription.grace_until !== null && subscription.grace_until > at;
-}
 
 function microsOf(value: bigint): number | null {
   return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
@@ -153,18 +134,6 @@ function creditPriceMicros(
   if (!isStoredQuotaBase(base)) return null;
   const numerator = BigInt(base) * micros * BigInt(terms.byokRateBps);
   return microsOf(roundHalfUp(numerator, 10_000n * BigInt(terms.rpPerCredit)));
-}
-
-async function readActiveSubscription(db: D1Like, workspaceId: string): Promise<SubscriptionRow | null> {
-  return db
-    .prepare(
-      `SELECT status, payment_status, grace_until, current_period_start,
-              catalog_version_id, subscription_ref
-         FROM workspace_subscriptions
-        WHERE workspace_id = ?1 AND status = 'active'`,
-    )
-    .bind(workspaceId)
-    .first<SubscriptionRow>();
 }
 
 /** The frozen conversion terms of one catalog snapshot, or `null` when absent. */
@@ -239,11 +208,19 @@ function holdStatement(
                AND s.payment_status = 'past_due'
                AND (s.grace_until IS NULL OR s.grace_until <= ?12))
           AND (
+            ?10 IS NOT NULL
+            OR NOT EXISTS (
+              SELECT 1 FROM workspace_subscriptions s
+               WHERE s.workspace_id = ?2 AND s.status = 'active' AND s.plan_id <> ?14))
+          AND (
             ?10 IS NULL
             OR EXISTS (
               SELECT 1 FROM workspace_subscriptions s
                WHERE s.workspace_id = ?2 AND s.status = 'active'
+                 AND s.plan_id <> ?14
                  AND s.current_period_start = ?10
+                 AND s.current_period_end IS NOT NULL
+                 AND s.current_period_end > ?12
                  AND s.catalog_version_id = ?4
                  AND s.subscription_ref IS ?11))`,
     )
@@ -261,17 +238,18 @@ function holdStatement(
       pins.subscriptionRef,
       pins.at,
       pins.expiresAt,
+      FREE_PLAN_ID,
     );
 }
 
 /**
  * Reserve this execution's Credit price, or refuse before the sandbox exists.
  *
- * Refusals: `not-entitled` (a past-due period past its grace deadline),
- * `billing-period-unconfigured` (a paid period that cannot pin its snapshot, or
- * one that was revoked before the hold landed), `price-out-of-domain` (stored
- * terms that price no representable amount), and `insufficient-credits` (the
- * guarded insert admitted nothing).
+ * Refusals: `not-entitled` (a past-due period past its grace deadline, or a
+ * paid period whose recorded end has passed), `billing-period-unconfigured` (a
+ * paid period that cannot pin its snapshot, or one that was revoked before the
+ * hold landed), `price-out-of-domain` (stored terms that price no representable
+ * amount), and `insufficient-credits` (the guarded insert admitted nothing).
  *
  * A configuration fault that cannot even derive a snapshot throws instead of
  * being reported as a policy refusal; the caller maps it to a refused review.
@@ -307,9 +285,7 @@ export async function authorizeReviewExecution(
   }
 
   const subscription = await readActiveSubscription(db, input.workspaceId);
-  if (!entitled(subscription, at)) return { kind: "refused", refusal: "not-entitled" };
-
-  const paid = plan.id !== FREE_PLAN_ID;
+  const paid = !isFreeTierPlan(plan.id);
   if (
     paid &&
     (subscription === null ||
@@ -332,6 +308,15 @@ export async function authorizeReviewExecution(
     catalogVersionId =
       lot.catalogVersionId ?? (await ensureBillingCatalogSnapshot(db, FREE_PLAN_ID, at, now)).id;
   }
+  // The ONE Free-vs-paid rule: an active Free row and the no-row fallback both
+  // admit a Free review, and a paid review needs its own live period.
+  const entitlementRefusal = creditEntitlementRefusal(
+    subscription,
+    { periodStart, subscriptionRef, catalogVersionId },
+    at,
+  );
+  if (entitlementRefusal !== null) return { kind: "refused", refusal: entitlementRefusal };
+
   const terms = await readCatalogTerms(db, catalogVersionId);
   if (terms === null) return { kind: "refused", refusal: "billing-period-unconfigured" };
 
@@ -362,19 +347,15 @@ export async function authorizeReviewExecution(
 
   const hold = await readHold(db, input.executionToken);
   if (hold === null) {
-    // Name WHY the guarded insert admitted nothing: a revoked period is not a
-    // balance problem, and the caller maps the two to different failures.
+    // Name WHY the guarded insert admitted nothing: a revoked or expired period
+    // is not a balance problem, and the caller maps the two differently.
     const current = await readActiveSubscription(db, input.workspaceId);
-    if (!entitled(current, at)) return { kind: "refused", refusal: "not-entitled" };
-    if (
-      paid &&
-      (current === null ||
-        current.current_period_start !== periodStart ||
-        current.catalog_version_id !== catalogVersionId ||
-        current.subscription_ref !== subscriptionRef)
-    ) {
-      return { kind: "refused", refusal: "billing-period-unconfigured" };
-    }
+    const refusal = creditEntitlementRefusal(
+      current,
+      { periodStart, subscriptionRef, catalogVersionId },
+      at,
+    );
+    if (refusal !== null) return { kind: "refused", refusal };
     return { kind: "refused", refusal: "insufficient-credits" };
   }
   // A concurrent twin's row is the reservation that stands — guarded exactly
@@ -428,11 +409,10 @@ function settledAuthorization(
 
 /**
  * Whether the reservation's tier still holds, from ONE current read of the
- * workspace's active subscription: a past-due period past its grace refuses
- * (`not-entitled`), and a paid reservation whose period, catalog or
- * subscription is no longer active — a refund, an expiry, an override —
- * refuses even though the workspace's remaining lots would cover the amount.
- * A Free reservation only requires that no paid subscription took over.
+ * workspace's active subscription, through the SAME rule the preflight and
+ * final settlement apply. A Free reservation is taken over only by an active
+ * paid row; a paid reservation needs its pinned period, still live and —
+ * when past due — still inside its grace deadline.
  */
 async function currentEntitlementRefusal(
   db: D1Like,
@@ -441,19 +421,15 @@ async function currentEntitlementRefusal(
   at: string,
 ): Promise<CreditAuthorizationRefusal | null> {
   const subscription = await readActiveSubscription(db, workspaceId);
-  if (subscription !== null && !entitled(subscription, at)) return "not-entitled";
-  if (hold.period_start === null) {
-    return subscription === null ? null : "billing-period-unconfigured";
-  }
-  if (
-    subscription === null ||
-    subscription.current_period_start !== hold.period_start ||
-    subscription.catalog_version_id !== hold.catalog_version_id ||
-    subscription.subscription_ref !== hold.subscription_ref
-  ) {
-    return "billing-period-unconfigured";
-  }
-  return null;
+  return creditEntitlementRefusal(
+    subscription,
+    {
+      periodStart: hold.period_start,
+      subscriptionRef: hold.subscription_ref,
+      catalogVersionId: hold.catalog_version_id,
+    },
+    at,
+  );
 }
 
 /**

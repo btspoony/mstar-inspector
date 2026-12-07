@@ -141,7 +141,11 @@ export async function ensureFreeCreditGrant(
          id, workspace_id, source, granted_micros, remaining_micros, expires_at,
          sequence, catalog_version_id, source_ref, created_at
        )
-       SELECT ?1, ?2, 'free', ?3, ?3, ?4,
+       SELECT ?1, ?2, 'free', ?3,
+              CASE WHEN (SELECT COALESCE(SUM(remaining_micros), 0) FROM billing_credit_lots
+                          WHERE workspace_id = ?2) <= ?9 - ?3
+                   THEN ?3 ELSE NULL END,
+              ?4,
               (SELECT COALESCE(MAX(sequence), 0) + 1 FROM billing_credit_lots WHERE workspace_id = ?2),
               ?5, ?6, ?7
         WHERE NOT EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = ?1)
@@ -156,6 +160,7 @@ export async function ensureFreeCreditGrant(
       month.month,
       at,
       FREE_PLAN_ID,
+      Number.MAX_SAFE_INTEGER,
     ),
     grantEntryStatement(db, lotId, workspaceId, at),
     billingProjectionStatement(db, workspaceId, at),

@@ -359,7 +359,15 @@ function inboxStatement(
   );
 }
 
-/** The one grant insert: a deterministic id makes a replay mint no second lot. */
+/**
+ * The one grant insert: a deterministic id makes a replay mint no second lot.
+ *
+ * `remaining_micros` is NULL when the grant would push the workspace's summed
+ * lot remainder past the safe-integer domain, so the column's NOT NULL aborts
+ * the whole batch instead of committing a balance no public reader can
+ * represent exactly. The sum is evaluated inside the write transaction, so two
+ * individually valid grants cannot race past the bound.
+ */
 function grantLotStatement(
   db: D1Like,
   input: {
@@ -379,7 +387,11 @@ function grantLotStatement(
        id, workspace_id, source, granted_micros, remaining_micros, expires_at,
        sequence, catalog_version_id, source_ref, created_at
      )
-     SELECT ?1, ?2, ?3, ?4, ?4, ?5,
+     SELECT ?1, ?2, ?3, ?4,
+            CASE WHEN (SELECT COALESCE(SUM(remaining_micros), 0) FROM billing_credit_lots
+                        WHERE workspace_id = ?2) <= ?9 - ?4
+                 THEN ?4 ELSE NULL END,
+            ?5,
             (SELECT COALESCE(MAX(sequence), 0) + 1 FROM billing_credit_lots WHERE workspace_id = ?2),
             ?6, ?7, ?8
       WHERE NOT EXISTS (SELECT 1 FROM billing_credit_lots WHERE id = ?1)`,
@@ -391,6 +403,7 @@ function grantLotStatement(
     input.catalogVersionId,
     input.sourceRef,
     input.nowIso,
+    Number.MAX_SAFE_INTEGER,
   );
 }
 
@@ -1364,7 +1377,23 @@ export async function applyOperatorCreditGrant(
     },
   };
 
-  const outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
+  let outcome: BillingEventOutcome;
+  try {
+    outcome = await applyBillingEvent(db, { event, actorLogin: input.actorLogin }, new Date(at));
+  } catch (err) {
+    // The grant insert's aggregate guard aborts the batch through this NOT NULL
+    // when the workspace total would leave the safe-integer domain.
+    if (
+      err instanceof Error &&
+      /NOT NULL constraint failed: billing_credit_lots\.remaining_micros/.test(err.message)
+    ) {
+      return {
+        status: "refused",
+        reason: "the grant would push the workspace Credit balance outside the safe-integer domain",
+      };
+    }
+    throw err;
+  }
   if (outcome.kind === "applied") return { status: "applied", grantId };
   if (outcome.kind === "rejected") return { status: "rejected", reason: `${outcome.code}/${outcome.field}` };
   if (outcome.kind === "refused") return { status: "refused", reason: outcome.reason };

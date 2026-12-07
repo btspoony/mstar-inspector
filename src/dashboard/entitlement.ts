@@ -74,15 +74,29 @@ const UNLIMITED_LIMITS: PlanLimits = {
 const PLAN_QUERY_CHUNK = 100;
 
 /**
- * A resolved row with its LIVE App cap: `free` owns none, `pro` follows the
- * operator's setting, and every other plan keeps its catalogue column (NULL =
- * unlimited). Applied once over the whole map, so the seeded-`free` fallback
- * and a real subscription row cannot diverge.
+ * The App cap admission actually enforces for one plan: `free` owns none,
+ * `pro` follows the live operator setting, and every other plan keeps its
+ * catalogue column (NULL = genuinely uncapped). The one spelling both plan
+ * resolution and the sale-facing catalog read use, so a sold capability can
+ * never claim a different limit than the guard that admits Apps.
+ */
+export function effectiveAppCap(
+  planId: string,
+  catalogCap: number | null,
+  proApps: number | null,
+): number | null {
+  if (planId === FREE_PLAN_ID) return 0;
+  if (planId === PRO_PLAN_ID && proApps !== null) return proApps;
+  return catalogCap;
+}
+
+/**
+ * A resolved row with its LIVE App cap. Applied once over the whole map, so the
+ * seeded-`free` fallback and a real subscription row cannot diverge.
  */
 function withAppCap(limits: PlanLimits, proApps: number | null): PlanLimits {
-  if (limits.id === FREE_PLAN_ID) return { ...limits, appsPerWorkspace: 0 };
-  if (limits.id === PRO_PLAN_ID && proApps !== null) return { ...limits, appsPerWorkspace: proApps };
-  return limits;
+  const appsPerWorkspace = effectiveAppCap(limits.id, limits.appsPerWorkspace, proApps);
+  return appsPerWorkspace === limits.appsPerWorkspace ? limits : { ...limits, appsPerWorkspace };
 }
 
 /**

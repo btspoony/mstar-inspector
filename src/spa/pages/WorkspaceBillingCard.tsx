@@ -249,8 +249,16 @@ export function WorkspaceBillingCard({
               </dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
+              <dt className="text-muted-foreground">{t(locale, "workspace.billingCreditsAvailable")}</dt>
+              <dd className="font-medium tabular-nums">
+                {formatCreditMicros(
+                  Math.max(0, read.credits.balanceMicros - read.credits.reservedMicros),
+                )}
+              </dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-3">
               <dt className="text-muted-foreground">{t(locale, "workspace.billingCreditsBalance")}</dt>
-              <dd className="font-medium tabular-nums">{formatCreditMicros(read.credits.balanceMicros)}</dd>
+              <dd className="tabular-nums">{formatCreditMicros(read.credits.balanceMicros)}</dd>
             </div>
             <div className="flex items-baseline justify-between gap-3">
               <dt className="text-muted-foreground">{t(locale, "workspace.billingCreditsIncluded")}</dt>

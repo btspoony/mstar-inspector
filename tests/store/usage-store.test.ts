@@ -919,6 +919,48 @@ describe("chargeUsage — the SaaS Credit debit rides the same batch", () => {
     expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
   });
 
+  test("a refund committed after preflight refuses settlement even though comp Credits remain", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    db.raw
+      .prepare(`UPDATE workspace_subscriptions SET status = 'refunded' WHERE workspace_id = 'default'`)
+      .run();
+
+    const outcome = await chargeUsage(db, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: false, refused: "billing-period-unconfigured" });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+    // The comp lot would have covered the charge, so only entitlement refuses.
+    expect(db.raw.query("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'lot-comp'").get())
+      .toEqual({ remaining_micros: 500_000 });
+  });
+
+  test("an expired paid period refuses settlement before the runner", async () => {
+    const db = creditDb();
+    const authorization = await authorize(db, "token-credit");
+    db.raw
+      .prepare(
+        `UPDATE workspace_subscriptions SET current_period_end = '2026-10-01T00:00:00.000Z'
+          WHERE workspace_id = 'default'`,
+      )
+      .run();
+
+    const outcome = await chargeUsage(db, {
+      ...USAGE,
+      executionToken: "token-credit",
+      creditAuthorization: authorization,
+    });
+
+    expect(outcome).toEqual({ charged: false, refused: "not-entitled" });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+    expect(db.raw.query(ENTRY_COUNT).get()).toEqual({ n: 0 });
+  });
+
   test("a FEFO lot that never settles aborts usage and ledger together", async () => {
     const db = creditDb();
     const authorization = await authorize(db, "token-credit");

@@ -226,6 +226,31 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     expect(JSON.stringify(body)).not.toContain("unlimited");
   });
 
+  test("Pro's App capability is the live operator limit, not the frozen catalogue column", async () => {
+    const db = fixture();
+    seed(db, "UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'");
+    const readCap = async (): Promise<{ free?: number | null; pro?: number | null }> => {
+      const body = (await (await call(db, "/ws-acme/api/billing/catalog", { login: "frank" })).json()) as {
+        plans: Array<{ id: string; appsPerWorkspace: number | null }>;
+      };
+      return Object.fromEntries(body.plans.map((plan) => [plan.id, plan.appsPerWorkspace]));
+    };
+
+    // No operator setting: the same default App admission enforces.
+    expect(await readCap()).toEqual({ free: 0, pro: 5 });
+    // The frozen snapshot keeps its catalogue column…
+    expect(
+      db.raw.query("SELECT apps_per_workspace AS apps FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
+    ).toEqual({ apps: 10 });
+    // …while the sold capability follows the live guard.
+    seed(
+      db,
+      "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES ('platform.pro_app_limit', '7', ?, NULL)",
+      TS,
+    );
+    expect(await readCap()).toEqual({ free: 0, pro: 7 });
+  });
+
   test("an unpriced plan is omitted and never frozen, and prices once configured", async () => {
     const db = fixture();
     // Pro ships with no configured price (migrations/0031_plans_usage.sql).

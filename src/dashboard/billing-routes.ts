@@ -20,8 +20,9 @@ import { readD1Bookmark, sessionForRead } from "../store/d1-session";
 import type { D1Like } from "../store/types";
 import { billingGatewayConfig, createBillingGatewayClient } from "../worker/billing-gateway";
 import { deploymentModeOf } from "../worker/env";
-import { resolveWorkspacePlan } from "./entitlement";
+import { effectiveAppCap, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
 import { canManageRole, requireMember, tenantNotFound, type DashboardContext } from "./index";
+import { getProAppLimit } from "./runtime-config-store";
 
 /** How many lot summaries and ledger entries one read returns. */
 const LOT_SUMMARY_LIMIT = 25;
@@ -133,6 +134,11 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
 
   const now = new Date();
   const quotes = await quoteBillingCatalog(member.db, now.toISOString(), now);
+  // Pro's App capability is the live operator setting admission enforces; the
+  // frozen catalogue column is deliberately not what this plan sells today.
+  const proApps = quotes.some((quote) => quote.planId === PRO_PLAN_ID)
+    ? (await getProAppLimit(member.db)).value
+    : null;
   return c.json({
     plans: quotes.map(({ planId, name, catalogVersion }) => ({
       id: planId,
@@ -141,7 +147,7 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
       includedCreditMicros: catalogVersion.includedCreditMicros,
       creditsUnlimited: catalogVersion.creditsUnlimited,
       includedMembers: catalogVersion.includedMembers,
-      appsPerWorkspace: catalogVersion.appsPerWorkspace,
+      appsPerWorkspace: effectiveAppCap(planId, catalogVersion.appsPerWorkspace, proApps),
       sharedBotAllowed: catalogVersion.sharedBotAllowed,
     })),
   });

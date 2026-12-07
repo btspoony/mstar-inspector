@@ -1,6 +1,7 @@
 
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { isRpPrice, isStoredBotMultiplier, isStoredQuotaBase, RP_CEILING_MAX } from "../contracts/rp-limits";
+import { creditEntitlementRefusal, readActiveSubscription } from "./billing-entitlement";
 import { creditDebitStatements } from "./billing-credits";
 import { BILLING_SQL_NOW } from "./billing-projection";
 import type { D1BatchResult, D1Like, D1StatementLike } from "./types";
@@ -178,8 +179,14 @@ function priceOf(baseExpr: string, multiplierParam: string): string {
  * outside the RP domain. `insufficient-credits`: the reserved amount no longer
  * fits the spendable lots. `billing-period-unconfigured`: a paid period that
  * cannot pin its commercial terms — the preflight's own refusal.
+ * `not-entitled`: the subscription is past due past its grace, or its paid
+ * period already ended, even though leftover lots could cover the amount.
  */
-export type ChargeRefusal = "price-out-of-domain" | "insufficient-credits" | "billing-period-unconfigured";
+export type ChargeRefusal =
+  | "price-out-of-domain"
+  | "insufficient-credits"
+  | "billing-period-unconfigured"
+  | "not-entitled";
 
 /**
  * How many times a SaaS settlement may re-prepare its FEFO allocation when a
@@ -458,6 +465,19 @@ async function prepareCreditSettlement(
   if (state?.holdStatus !== "active") {
     throw new Error(`chargeUsage: execution '${input.executionToken}' has no active Credit hold`);
   }
+  // The reservation's tier must still hold NOW: a refund, revocation or expired
+  // paid period committed after authorization refuses even when leftover comp
+  // Credits or a zero debit would settle the amount.
+  const entitlementRefusal = creditEntitlementRefusal(
+    await readActiveSubscription(db, input.workspaceId),
+    {
+      periodStart: credit.periodStart,
+      subscriptionRef: credit.subscriptionRef,
+      catalogVersionId: credit.catalogVersionId,
+    },
+    input.occurredAt,
+  );
+  if (entitlementRefusal !== null) return { kind: "refused", refusal: entitlementRefusal };
   const seq = Number(state.nextSeq);
   if (!Number.isSafeInteger(seq) || seq <= 0) {
     throw new Error(`chargeUsage: cannot mint the ledger seq for '${input.reviewId}'`);

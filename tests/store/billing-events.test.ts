@@ -1798,6 +1798,40 @@ describe("operator writers are explicit and audited", () => {
     ]);
   });
 
+  test("a comp grant that would overflow the workspace aggregate is refused", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    // An existing lot near the representable limit plus one valid grant is
+    // enough for an aggregate no public reader can carry exactly.
+    const nearLimit = Number.MAX_SAFE_INTEGER - 100;
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('lot-near-limit', 'default', 'comp', ?, ?, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(nearLimit, nearLimit, AT);
+
+    const outcome = await applyOperatorCreditGrant(database, {
+      workspaceId: WORKSPACE,
+      amountMicros: 200,
+      expiresAt: null,
+      reason: "would overflow",
+      actorLogin: "Support-Bot",
+      now: AT,
+    });
+
+    expect(outcome).toEqual({
+      status: "refused",
+      reason: "the grant would push the workspace Credit balance outside the safe-integer domain",
+    });
+    // The whole event batch rolled back: no lot, inbox or audit row.
+    expect(facts.lots()).toEqual([{ id: "lot-near-limit", source: "comp", remaining_micros: nearLimit }]);
+    expect(facts.inbox()).toEqual([]);
+    expect(facts.audit()).toEqual([]);
+  });
+
   test("a comp grant refuses a non-positive or unsafe amount", async () => {
     const database = db();
     for (const amountMicros of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
