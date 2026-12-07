@@ -1138,7 +1138,9 @@ async function reopenTerminalCheck(
   } catch {
     return "undetermined";
   }
-  if (unusable !== null) return "decided";
+  // Proof was read but no conclusion was decided: an App that cannot act right
+  // now is NOT "nothing to correct". Keep the obligation until the App can.
+  if (unusable !== null) return "undetermined";
   const [gateRead, reviewRead] = await Promise.all([
     readRecoveryGate(db, scope),
     readRecoveryReview(db, row.identity, publicationId),
