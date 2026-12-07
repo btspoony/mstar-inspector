@@ -444,6 +444,23 @@ export function buildPublicationMarker(input: { publicationId: string; headSha: 
   return `<!-- mstar-inspector:publication:v1 id=${input.publicationId} sha=${input.headSha} kind=${input.kind} -->`;
 }
 
+const PUBLICATION_MARKER_RE = /<!-- mstar-inspector:publication:v1 id=(\S+) sha=(\S+) kind=(review|degraded) -->/;
+
+export const PUBLICATION_MARKER_PREFIX = "<!-- mstar-inspector:publication:v1";
+
+export type PublicationMarker = { publicationId: string; headSha: string; kind: "review" | "degraded" };
+
+/**
+ * Parse the trusted publication identity marker. Recovery compares these
+ * claims against the staged row; the marker alone never proves App ownership,
+ * so callers must pair it with exact App provenance and body equality.
+ */
+export function parsePublicationMarker(body: string | null | undefined): PublicationMarker | null {
+  const match = PUBLICATION_MARKER_RE.exec(body ?? "");
+  if (match === null) return null;
+  return { publicationId: match[1]!, headSha: match[2]!, kind: match[3] as "review" | "degraded" };
+}
+
 /**
  * Assemble the prepared REVIEW publication body (spec §7.7): the round
  * marker line, the marker-stripped review body (model text can never forge an
