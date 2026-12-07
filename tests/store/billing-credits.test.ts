@@ -9,6 +9,7 @@ import {
   type CreditDebitInput,
 } from "../../src/store/billing-credits";
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 
 // Fixed instants: migration 0121 seeds a quota version from the database clock,
 // so the fixture removes it and the profile in force is 0063's seed (free
@@ -106,7 +107,13 @@ function seedCatalog(database: TestD1): void {
 
 function seedHold(
   database: TestD1,
-  input: { executionToken: string; amountMicros: number; expiresAt: string; status?: string },
+  input: {
+    executionToken: string;
+    amountMicros: number;
+    expiresAt: string;
+    status?: string;
+    workspaceId?: string;
+  },
 ): void {
   seedCatalog(database);
   const status = input.status ?? "active";
@@ -119,7 +126,7 @@ function seedHold(
     )
     .run(
       input.executionToken,
-      WORKSPACE,
+      input.workspaceId ?? WORKSPACE,
       input.amountMicros,
       status,
       AT,
@@ -145,6 +152,13 @@ async function runDebit(database: TestD1, input: CreditDebitInput) {
   const prepared = await creditDebitStatements(database, input);
   if (prepared.statements.length > 0) await database.batch(prepared.statements);
   return prepared;
+}
+
+function holdStatus(database: TestD1, token: string): string {
+  const row = database.raw
+    .query("SELECT status AS s FROM billing_credit_holds WHERE execution_token = ?")
+    .get(token) as { s: string };
+  return row.s;
 }
 
 function remaining(database: TestD1, lotId: string): number {
@@ -292,6 +306,37 @@ describe("FEFO allocation", () => {
     await expect(database.batch(prepared.statements)).rejects.toThrow();
     expect(remaining(database, "lot-1")).toBe(30);
     expect(count(database, "SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(0);
+  });
+
+  test("one multi-row debit writes every entry with the same statement timestamp", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-first", micros: 60, expiresAt: EARLIER, sequence: 1 });
+    seedLot(database, { id: "lot-second", micros: 60, expiresAt: LATER, sequence: 2 });
+    seedUsage(database, "review-1", 1, "exec-1");
+
+    await runDebit(database, debitInput({ amountMicros: 100 }));
+
+    const times = await database.raw
+      .query(
+        `SELECT created_at FROM billing_credit_entries
+          WHERE execution_token = 'exec-1' AND kind = 'consume' ORDER BY lot_id`,
+      )
+      .all() as Array<{ created_at: string }>;
+    expect(times.length).toBe(2);
+    expect(times[0]!.created_at).toBe(times[1]!.created_at);
+    expect(times[0]!.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  });
+
+  test("a debit refreshes the projection in the same batch", async () => {
+    const database = db();
+    seedLot(database, { id: "lot-1", micros: 100, expiresAt: NEVER, sequence: 1 });
+    seedUsage(database, "review-1", 1, "exec-1");
+
+    await runDebit(database, debitInput({ amountMicros: 40 }));
+
+    const projection = await readWorkspaceBillingProjection(database, WORKSPACE);
+    expect(projection?.balanceMicros).toBe(60);
+    expect(projection?.updatedAt).toBe(AT);
   });
 
   test("two prepared batches for one token debit exactly once", async () => {
@@ -454,5 +499,57 @@ describe("balance, reservations, expiry and holds", () => {
     expect(projection?.updatedAt).toBe(AT);
 
     expect(await releaseExpiredCreditHolds(database, NOW)).toBe(0);
+  });
+
+  test("limit-1 hold release pins the token it selected, not one that went stale by update time", async () => {
+    const database = db();
+    database.raw
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at)
+         VALUES ('ws-2', 'ws-2', 'Second', NULL, ?, NULL)`,
+      )
+      .run(AT);
+    seedHold(database, {
+      executionToken: "hold-a",
+      amountMicros: 10,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      workspaceId: WORKSPACE,
+    });
+    seedHold(database, {
+      executionToken: "hold-b",
+      amountMicros: 10,
+      expiresAt: "2026-12-02T00:00:00.000Z",
+      workspaceId: "ws-2",
+    });
+
+    // Between the selection read and the UPDATE, another worker releases `hold-a`
+    // and a NEW stale hold appears in a different workspace with an earlier
+    // expiry. A re-selecting UPDATE would release that one instead.
+    let interleaved = false;
+    const interleavedDb: D1Like = {
+      prepare(query: string): D1StatementLike {
+        if (!interleaved && query.includes("UPDATE billing_credit_holds")) {
+          interleaved = true;
+          database.raw
+            .prepare("UPDATE billing_credit_holds SET status = 'released', resolved_at = ? WHERE execution_token = 'hold-a'")
+            .run(AT);
+          seedHold(database, {
+            executionToken: "hold-c",
+            amountMicros: 10,
+            expiresAt: "2026-11-01T00:00:00.000Z",
+            workspaceId: "ws-2",
+          });
+        }
+        return database.prepare(query);
+      },
+      batch(statements: D1StatementLike[]) {
+        return database.batch(statements);
+      },
+    };
+
+    expect(await releaseExpiredCreditHolds(interleavedDb, NOW, 1)).toBe(0);
+    expect(holdStatus(database, "hold-c")).toBe("active");
+    expect((await readWorkspaceBillingProjection(database, WORKSPACE))?.updatedAt).toBe(AT);
+    expect(await readWorkspaceBillingProjection(database, "ws-2")).toBeNull();
   });
 });

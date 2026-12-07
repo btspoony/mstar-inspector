@@ -226,9 +226,10 @@ export type CreditDebitInput = {
  * The statements one consumption needs, composed but not executed, so a caller
  * can place them in the same `db.batch()` as its `usage_events` insert.
  *
- * `shortfallMicros` is what FEFO could not cover from the current read; the
- * final statement aborts the whole batch when the entries actually inserted do
- * not add up to the requested amount.
+ * `allocatedMicros`/`shortfallMicros` come from the preparation read and are
+ * advisory (Task 8's refusal decision); the committed truth is the single
+ * multi-row INSERT plus the trailing total-allocation guard, which aborts the
+ * batch when the rows it actually inserted do not add up to the request.
  */
 export type PreparedCreditDebit = {
   statements: D1StatementLike[];
@@ -306,10 +307,13 @@ export async function creditDebitStatements(
     statements.push(
       stmt(
         db,
-        `INSERT OR IGNORE INTO billing_credit_entries (
+        `INSERT INTO billing_credit_entries (
            id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
            execution_token, catalog_version_id, created_at
-         ) VALUES (?1, ?2, NULL, 'consume', 0, ?3, ?4, ?5, ?6, ${SQL_NOW})`,
+         )
+         SELECT ?1, ?2, NULL, 'consume', 0, ?3, ?4, ?5, ?6, ${SQL_NOW}
+          WHERE NOT EXISTS (
+            SELECT 1 FROM billing_credit_entries e WHERE e.id = ?1)`,
         `consume:${input.executionToken}`,
         input.workspaceId,
         input.reviewId,
@@ -319,34 +323,61 @@ export async function creditDebitStatements(
       ),
     );
   } else {
+    const allocations: Array<{ lotId: string; take: number }> = [];
     let remaining = amount;
     for (const lot of await fefoLots(db, input.workspaceId, at)) {
       if (remaining === 0) break;
       const take = Math.min(lot.remaining_micros, remaining);
+      allocations.push({ lotId: lot.id, take });
+      allocated += take;
+      remaining -= take;
+    }
+
+    if (allocations.length > 0) {
+      // ONE statement for the whole debit, so every row shares the statement's
+      // single `now`: the trigger compares expiry per row and a split would let
+      // two halves disagree about the instant they were written at. The
+      // deterministic id is derived in SQL and each row inserts only while its
+      // entry is absent — never `OR IGNORE`, which would also swallow a
+      // trigger's CHECK refusal and leave a ledger row with no balance move.
+      // The common columns ride a one-row CTE, so each lot costs two binds; a
+      // debit wider than ~47 lots would exceed D1's per-statement parameter
+      // ceiling (shortcut: one statement, 2 binds per lot; upgrade if a single
+      // debit can span more lots than that).
+      const binds: unknown[] = [
+        input.workspaceId,
+        input.reviewId,
+        input.seq,
+        input.executionToken,
+        input.catalogVersionId ?? null,
+      ];
+      const lotRows = allocations.map((allocation, index) => {
+        const lotParam = 6 + index * 2;
+        binds.push(allocation.lotId, -allocation.take);
+        return `SELECT ?${lotParam}, ?${lotParam + 1}`;
+      });
       statements.push(
         stmt(
           db,
-          `INSERT OR IGNORE INTO billing_credit_entries (
+          `WITH src AS (
+             SELECT ?1 AS workspace_id, ?2 AS review_id, ?3 AS seq,
+                    ?4 AS execution_token, ?5 AS catalog_version_id, ${SQL_NOW} AS at
+           ),
+           alloc(lot_id, amount_micros) AS (${lotRows.join(" UNION ALL ")})
+           INSERT INTO billing_credit_entries (
              id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
              execution_token, catalog_version_id, created_at
            )
-           SELECT ?1, ?2, ?3, 'consume', ?4, ?5, ?6, ?7, ?8, ${SQL_NOW}
-            WHERE EXISTS (
-              SELECT 1 FROM billing_credit_lots
-               WHERE id = ?3 AND workspace_id = ?2 AND remaining_micros = ?9)`,
-          `consume:${input.executionToken}:${lot.id}`,
-          input.workspaceId,
-          lot.id,
-          -take,
-          input.reviewId,
-          input.seq,
-          input.executionToken,
-          input.catalogVersionId ?? null,
-          lot.remaining_micros,
+           SELECT 'consume:' || s.execution_token || ':' || a.lot_id, s.workspace_id,
+                  a.lot_id, 'consume', a.amount_micros, s.review_id, s.seq,
+                  s.execution_token, s.catalog_version_id, s.at
+             FROM alloc a, src s
+            WHERE NOT EXISTS (
+              SELECT 1 FROM billing_credit_entries e
+               WHERE e.id = 'consume:' || s.execution_token || ':' || a.lot_id)`,
+          ...binds,
         ),
       );
-      allocated += take;
-      remaining -= take;
     }
   }
 
@@ -372,6 +403,9 @@ export async function creditDebitStatements(
       input.executionToken,
       amount,
     ),
+    // The read model catches up in the same batch, so a spend is visible to the
+    // next display read without waiting for an unrelated event.
+    billingProjectionStatement(db, input.workspaceId, at),
   );
 
   return { statements, allocatedMicros: allocated, shortfallMicros: amount - allocated };
@@ -472,7 +506,7 @@ export async function expireCreditLots(
 export async function releaseExpiredCreditHolds(
   db: D1Like,
   now: Date = new Date(),
-  limit = 100,
+  limit = 50,
 ): Promise<number> {
   const at = now.toISOString();
   const rows = await db
@@ -486,17 +520,21 @@ export async function releaseExpiredCreditHolds(
     .all<{ execution_token: string; workspace_id: string }>();
   if (rows.results.length === 0) return 0;
 
+  // The selected tokens are pinned by value: re-running the selection inside
+  // the UPDATE could release a hold that became stale in between — one the
+  // caller never chose, in a workspace whose projection this batch does not
+  // refresh. `limit` stays small because one parameter per token plus `now`
+  // must fit D1's per-statement ceiling.
+  const tokens = rows.results.map((row) => row.execution_token);
+  const placeholders = tokens.map(() => "?").join(", ");
   const statements: D1StatementLike[] = [
     db
       .prepare(
         `UPDATE billing_credit_holds SET status = 'released', resolved_at = ?1
-          WHERE status = 'active' AND expires_at <= ?1 AND execution_token IN (
-            SELECT execution_token FROM billing_credit_holds
-             WHERE status = 'active' AND expires_at <= ?1
-             ORDER BY expires_at, execution_token
-             LIMIT ?2)`,
+          WHERE status = 'active' AND expires_at <= ?1
+            AND execution_token IN (${placeholders})`,
       )
-      .bind(at, limit),
+      .bind(at, ...tokens),
   ];
   for (const workspaceId of new Set(rows.results.map((row) => row.workspace_id))) {
     statements.push(billingProjectionStatement(db, workspaceId, at));
