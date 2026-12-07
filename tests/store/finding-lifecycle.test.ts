@@ -2411,6 +2411,31 @@ describe("publication evidence and recovery action fences (recovery architecture
     ).toBe(false);
   });
 
+  test("a recovery claim fenced on a stale action generation resumes nothing", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const first = (await claimPublicationRecovery(db, { publicationId: "pub-1", holder: "recovery-a", nowMs: 2000 }))!;
+    const freeAt = first.lease.untilMs + 1;
+
+    // The selector's generation is the fence: a stale selector never resumes.
+    expect(
+      await claimPublicationRecovery(db, {
+        publicationId: "pub-1",
+        holder: "recovery-stale",
+        nowMs: freeAt,
+        expectedActionEpoch: first.action.generation - 1,
+      }),
+    ).toBeNull();
+    expect(
+      await claimPublicationRecovery(db, {
+        publicationId: "pub-1",
+        holder: "recovery-current",
+        nowMs: freeAt,
+        expectedActionEpoch: first.action.generation,
+      }),
+    ).not.toBeNull();
+  });
+
   test("recovery claim is one fenced row write: contention blocks, expiry re-claims a new generation", async () => {
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });

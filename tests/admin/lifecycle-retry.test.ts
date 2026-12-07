@@ -153,6 +153,17 @@ describe("POST /_internal_admin/api/lifecycle/retry", () => {
     ).toBe("blocked");
   });
 
+  test("an association retry is refused until it has an operator audit", async () => {
+    const db = await fixture();
+    const res = await post(db, {
+      scope: SCOPE,
+      associationId: "a-1",
+      reason: "replay the resolution",
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "retry_audit_unavailable" });
+  });
+
   test("an unauthenticated operator sees the indistinguishable 404", async () => {
     const db = await fixture();
     const res = await post(db, validBody, false);

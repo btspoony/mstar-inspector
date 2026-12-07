@@ -1781,7 +1781,10 @@ export async function listResolutionRecovery(
  * resurrectable — that would waive the ownership/HEAD/conversation gates.
  *
  * A publication retry is an AUDITED reactivation: it is refused without an
- * operator actor and reason, and only a parked (`blocked`) or never-started
+ * operator actor and reason. (The association branch below carries no operator
+ * audit yet, so the operator console refuses it with `retry_audit_unavailable`
+ * instead of performing an unaudited reset.) Only a parked (`blocked`) or
+ * never-started
  * (`idle`) action moves — back to `discovering`, under a new action
  * generation, with the trigger budget released so the restored row is
  * selectable and claimable again. Terminal phases, a suspended pair and a

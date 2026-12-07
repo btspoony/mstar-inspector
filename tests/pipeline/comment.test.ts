@@ -1723,15 +1723,19 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
 
   test("send: a changed target (newer round / replaced body) is a definitive rejection — never overwritten", async () => {
     const newer = mockOctok([{ id: 7, body: "<!-- mstar-inspector:review:v1 round=9 -->\nnewer", user: { type: "Bot" } }]);
-    await expect(postPreparedReviewWithOctokit(newer.octokit, sendInput)).rejects.toThrow(/expected previous version/);
+    // The unified candidate classification reports a newer round as the
+    // conflict it is (the observer draws the same line before certification).
+    await expect(postPreparedReviewWithOctokit(newer.octokit, sendInput)).rejects.toThrow(/newer round/);
     const human = mockOctok([{ id: 7, body: "<!-- mstar-inspector:review:v1 round=2 -->", user: { type: "User" } }]);
     await expect(postPreparedReviewWithOctokit(human.octokit, sendInput)).rejects.toThrow(/expected previous version/);
   });
 
   test("send: a bot marker appearing after a create plan is adopted only on an exact-body match, else rejected", async () => {
     const foreign = mockOctok([{ id: 9, body: "<!-- mstar-inspector:review:v1 round=5 -->\nsomeone else", user: { type: "Bot" } }]);
+    // Round 5 is newer than this publication's round 3: the creation is
+    // refused as that conflict, never as an adoptable marker.
     await expect(postPreparedReviewWithOctokit(foreign.octokit, { ...sendInput, targetCommentId: null })).rejects.toThrow(
-      /refusing to create a second publication/,
+      /newer round/,
     );
     const replay = mockOctok([
       { id: 9, body: preparedBody, user: { type: "Bot", login: "acme-inspector[bot]" } },
@@ -2157,6 +2161,71 @@ describe("certified recovery dispatch (QC2-01/QC2-02: one certified operation)",
     expect(calls.create).toBeUndefined();
   });
 
+  test("a certified update refuses a foreign App at the target and accepts this App's login", async () => {
+    // Same bot login, DIFFERENT App id: the id wins (the observer's rule).
+    const foreign = certifiedOctok({
+      comments: [{ ...previousRound, performed_via_github_app: { id: 2002 } }],
+    });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(foreign.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toBeInstanceOf(PublicationDispatchDrift);
+    expect(foreign.calls.update).toBeUndefined();
+
+    // No stated App id, but this App's own login: still this App's comment.
+    const ours = certifiedOctok({ comments: [previousRound] });
+    await expect(
+      postPreparedReviewWithOctokit(ours.octokit, { ...sendInput, authorizedDispatch: updateCertificate }),
+    ).resolves.toEqual({ commentId: 7 });
+    expect(ours.calls.update).toMatchObject({ comment_id: 7 });
+  });
+
+  test("a non-Bot conflict (copied publication marker / newer round) drifts a certified update", async () => {
+    const copied = certifiedOctok({
+      comments: [
+        previousRound,
+        {
+          id: 31,
+          body: `${previousRound.body}\n${buildPublicationMarker({ publicationId, headSha: sha, kind: "review" })}`,
+          user: { type: "User", login: "someone" },
+        },
+      ],
+    });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(copied.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toBeInstanceOf(PublicationDispatchDrift);
+    expect(copied.calls.update).toBeUndefined();
+
+    const humanNewer = certifiedOctok({
+      comments: [previousRound, { id: 32, body: "<!-- mstar-inspector:review:v1 round=9 -->\nround 9", user: { type: "User" } }],
+    });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(humanNewer.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toBeInstanceOf(PublicationDispatchDrift);
+    expect(humanNewer.calls.update).toBeUndefined();
+  });
+
+  test("the exact-body adoption at the target is gated by uniqueness and conflicts too", async () => {
+    const exactTarget = { id: 7, body, user: { type: "Bot", login: "acme-inspector[bot]" } };
+    // A duplicate exact copy elsewhere: neither may be claimed.
+    const duplicate = certifiedOctok({
+      comments: [exactTarget, { id: 41, body, user: { type: "Bot", login: "acme-inspector[bot]" } }],
+    });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(duplicate.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toMatchObject({ name: "PublicationDispatchDrift" });
+    expect(duplicate.calls.update).toBeUndefined();
+
+    // A newer round elsewhere: the certified state moved, nothing is claimed.
+    const newer = certifiedOctok({
+      comments: [exactTarget, { id: 42, body: "<!-- mstar-inspector:review:v1 round=9 -->\nround 9", user: { type: "Bot" } }],
+    });
+    expect(
+      await refusal(postPreparedReviewWithOctokit(newer.octokit, { ...sendInput, authorizedDispatch: updateCertificate })),
+    ).toMatchObject({ name: "PublicationDispatchDrift" });
+    expect(newer.calls.update).toBeUndefined();
+    expect(newer.calls.create).toBeUndefined();
+  });
+
   test("the dispatch fence re-checks the live certificate, not only the lease", async () => {
     const claim = { holder: "recovery", epoch: 3, untilMs: 10_000 };
     const guardRow = {
@@ -2405,7 +2474,7 @@ describe("prepared degraded publication wiring (mock octokit, spec §7.7)", () =
 
   test("a changed target (non-degraded body / wrong round) is a definitive rejection", async () => {
     const newer = mockOctok([{ id: 7, body: "<!-- mstar-inspector:review-degraded:v1 round=9 -->\nnewer", user: { type: "Bot" } }]);
-    await expect(postPreparedDegradedWithOctokit(newer.octokit, sendInput)).rejects.toThrow(/expected previous version/);
+    await expect(postPreparedDegradedWithOctokit(newer.octokit, sendInput)).rejects.toThrow(/newer round/);
   });
 });
 
