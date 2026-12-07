@@ -190,6 +190,7 @@ import {
   enqueueDiagnostic,
   findIncrementBase,
   journalHandoffRow,
+  isExplicitTrigger,
   kvDoneHit,
   payloadIdentityFields,
   settleSkippedRow,
@@ -2126,14 +2127,20 @@ async function processMessage(
         if (earlyJournal !== null) {
           const live = await liveHead();
           if (live === null || live === earlyHeadSha) {
-            deps.log.info(
-              earlyFields,
-              `publication journal hit (phase ${earlyJournal.phase}, id ${earlyJournal.id}) — handing off to recovery, ack without a second paid review`,
-            );
-            await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists");
-            return finish({ kind: "ok" }, "publication_exists");
+            // §7.1: an explicit mention continues to the checkout-keyed handoff
+            // so its re-arm uses the authoritative head and a real Check; the
+            // same publication still blocks a second paid review there.
+            if (!isExplicitTrigger(payload)) {
+              deps.log.info(
+                earlyFields,
+                `publication journal hit (phase ${earlyJournal.phase}, id ${earlyJournal.id}) — handing off to recovery, ack without a second paid review`,
+              );
+              await settleSkippedRow(deps, payload, payload.head_sha, "a publication for this head already exists");
+              return finish({ kind: "ok" }, "publication_exists");
+            }
+          } else {
+            movedHeadSha = live;
           }
-          movedHeadSha = live;
         }
         if (movedHeadSha !== null) {
           const detail = `delivery keyed on ${earlyHeadSha.slice(0, 7)} but the PR head is ${movedHeadSha.slice(0, 7)} — reviewing the live head`;
