@@ -65,6 +65,34 @@ function started(
   };
 }
 
+/** A live workspace row for a second tenant. */
+function seedWorkspace(database: TestD1, workspaceId: string): void {
+  database.raw
+    .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
+    .run(workspaceId, workspaceId, workspaceId, AT);
+}
+
+/** A quota profile publishing a Pro ceiling of 20 000 RP at `rpPerCredit`. */
+function seedQuotaProfile(
+  database: TestD1,
+  id: string,
+  version: number,
+  effectiveFrom: string,
+  rpPerCredit: number,
+): void {
+  database.raw
+    .prepare(
+      `INSERT INTO quota_profiles (
+         id, version, effective_from, base_quick, base_standard, base_deep,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by
+       ) VALUES (?, ?, ?, 1, 2, 6, ?, 500, NULL, ?, 'test')`,
+    )
+    .run(id, version, effectiveFrom, rpPerCredit, AT);
+  database.raw
+    .prepare("INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES (?, 'pro', 20000)")
+    .run(id);
+}
+
 function lifecycle(
   type: "subscription.canceled" | "subscription.past_due" | "subscription.recovered" | "subscription.expired",
   overrides: { sourceEventId?: string; sequence?: number; effectiveAt?: string } = {},
@@ -3072,12 +3100,6 @@ describe("a future first period does not block the near-current catalogue", () =
     return start;
   }
 
-  function seedWorkspace(database: TestD1, workspaceId: string): void {
-    database.raw
-      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
-      .run(workspaceId, workspaceId, workspaceId, AT);
-  }
-
   test("a quote fixed before another tenant's future bootstrap still resolves", async () => {
     const database = db();
     const start = await bootstrap(database);
@@ -3175,5 +3197,174 @@ describe("a retired workspace has no financial admission", () => {
     expect(outcome.kind).toBe("refused");
     expect(facts.subscription()).toEqual(before.subscription);
     expect(facts.inbox()).toEqual(before.inbox);
+  });
+});
+
+describe("a same-key catalog race keeps the grant aligned with the stored terms", () => {
+  test("a concurrent winner aborts the delivery and the retry uses its stored row", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    const boundary = PERIOD_END;
+    await applyOn(database, started());
+    // This delivery will plan P1 while the boundary is still governed by it.
+    seedQuotaProfile(
+      database,
+      "quota-p1",
+      101,
+      new Date(Date.parse(boundary) - 2_000).toISOString(),
+      15,
+    );
+    const renewal = started({
+      sourceEventId: "evt-renew",
+      type: "subscription.renewed",
+      sequence: 2,
+      periodStart: boundary,
+      periodEnd: NEXT_END,
+    });
+    const at = new Date(Date.parse(boundary) + 60_000);
+
+    let injected = false;
+    const racing = new Proxy(database, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1StatementLike[]) => {
+            if (!injected) {
+              injected = true;
+              // P2 is published after this delivery planned under P1, and a
+              // different tenant materializes the same key under P2 first.
+              seedQuotaProfile(
+                database,
+                "quota-p2",
+                102,
+                new Date(Date.parse(boundary) - 1_000).toISOString(),
+                10,
+              );
+              seedWorkspace(database, "ws-b");
+              expect(
+                await applyOn(
+                  database,
+                  started({
+                    workspaceId: "ws-b",
+                    sourceEventId: "evt-b",
+                    periodStart: boundary,
+                    periodEnd: NEXT_END,
+                  }),
+                  { now: at },
+                ),
+              ).toEqual({ kind: "applied", sequence: 1, type: "subscription.started" });
+            }
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as TestD1;
+
+    // The silent insert conflict aborts the batch instead of granting P1 under
+    // the P2 row, so the delivery writes nothing.
+    await expect(applyOn(racing, renewal, { now: at })).rejects.toThrow();
+    expect(facts.inbox()).toEqual([{ source_event_id: "evt-1", sequence: 1, outcome: "applied" }]);
+    expect(facts.subscription()).toMatchObject({ current_period_start: AT });
+
+    // The retry reads the stored winner and grants exactly its allowance.
+    expect(await applyOn(database, renewal, { now: at })).toEqual({
+      kind: "applied",
+      sequence: 2,
+      type: "subscription.renewed",
+    });
+
+    const stored = database.raw
+      .query("SELECT rp_per_credit, included_credit_micros FROM billing_catalog_versions WHERE id = ?")
+      .get(`pro:${boundary}`) as { rp_per_credit: number; included_credit_micros: number };
+    expect(stored).toEqual({ rp_per_credit: 10, included_credit_micros: 2_000_000_000 });
+    expect(
+      database.raw
+        .query("SELECT catalog_version_id FROM workspace_subscriptions WHERE workspace_id = ?")
+        .get(WORKSPACE),
+    ).toEqual({ catalog_version_id: `pro:${boundary}` });
+    expect(
+      database.raw
+        .query("SELECT remaining_micros, catalog_version_id FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:${WORKSPACE}:sub-1:${boundary}`),
+    ).toEqual({ remaining_micros: stored.included_credit_micros, catalog_version_id: `pro:${boundary}` });
+    expect(
+      database.raw
+        .query("SELECT amount_micros FROM billing_credit_entries WHERE id = ?")
+        .get(`grant:subscription:${WORKSPACE}:sub-1:${boundary}`),
+    ).toEqual({ amount_micros: stored.included_credit_micros });
+    // The losing P1 allowance never reaches any tenant.
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_entries WHERE amount_micros = ?").get(1_333_333_333),
+    ).toEqual({ n: 0 });
+  });
+});
+
+describe("bootstrap authority keeps each quota segment's real terms", () => {
+  test("a late start inside the covered interval keeps its own terms and an older one is refused", async () => {
+    const database = db();
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
+    const futureStart = new Date(NOW.getTime() + 4 * 60_000).toISOString();
+    const p1From = new Date(NOW.getTime() - 3 * 60_000).toISOString();
+    const p2From = new Date(NOW.getTime() - 60_000).toISOString();
+    seedQuotaProfile(database, "quota-p1", 101, p1From, 15);
+    seedQuotaProfile(database, "quota-p2", 102, p2From, 10);
+
+    // A future first sale publishes the bounded authority across the allowance.
+    expect(
+      await applyOn(database, started({ periodStart: futureStart, periodEnd: PERIOD_END })),
+    ).toMatchObject({ kind: "deferred", dueAt: futureStart });
+
+    // A near-current quote at an instant inside the earlier segment keeps P1.
+    const earlier = new Date(NOW.getTime() - 2 * 60_000).toISOString();
+    const near = await quoteBillingPlan(database, "pro", earlier, NOW);
+    expect(near?.rpPerCredit).toBe(15);
+
+    // A start stamped in that interval but delivered twelve minutes late
+    // resolves its own segment instead of the bootstrap-time P2 terms.
+    seedWorkspace(database, "ws-late");
+    expect(
+      await applyOn(
+        database,
+        started({
+          workspaceId: "ws-late",
+          sourceEventId: "evt-late",
+          periodStart: earlier,
+          periodEnd: PERIOD_END,
+        }),
+        { now: new Date(NOW.getTime() + 10 * 60_000) },
+      ),
+    ).toEqual({ kind: "applied", sequence: 1, type: "subscription.started" });
+    expect(
+      database.raw
+        .query("SELECT remaining_micros, catalog_version_id FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:ws-late:sub-1:${earlier}`),
+    ).toEqual({ remaining_micros: 1_333_333_333, catalog_version_id: `pro:${p1From}` });
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_credit_lots WHERE workspace_id = 'ws-late' AND remaining_micros = ?")
+        .get(2_000_000_000),
+    ).toEqual({ n: 0 });
+
+    // A start before the authority floor has no coverage and is refused.
+    seedWorkspace(database, "ws-before");
+    const before = new Date(NOW.getTime() - 6 * 60_000).toISOString();
+    expect(
+      (
+        await applyOn(
+          database,
+          started({
+            workspaceId: "ws-before",
+            sourceEventId: "evt-before",
+            periodStart: before,
+            periodEnd: PERIOD_END,
+          }),
+          { now: new Date(NOW.getTime() + 10 * 60_000) },
+        )
+      ).kind,
+    ).toBe("refused");
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE workspace_id = 'ws-before'").get(),
+    ).toEqual({ n: 0 });
   });
 });

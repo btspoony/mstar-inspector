@@ -297,6 +297,56 @@ async function readSnapshot(
     .first<CatalogRow>();
 }
 
+/**
+ * The batch guard for a planned snapshot: it aborts the whole batch when the
+ * stored row for this `(plan, effective_from)` differs from the terms the
+ * caller derived its effects from. A silent `ON CONFLICT DO NOTHING` would
+ * otherwise let a tenant grant one allowance while its period references the
+ * row another writer materialized under different terms.
+ *
+ * The sentinel row's NULL id cannot commit; an empty result inserts nothing.
+ */
+function snapshotFenceStatement(
+  db: D1Like,
+  planId: string,
+  instant: string,
+  terms: CatalogTerms,
+  nowIso: string,
+): D1StatementLike {
+  return db
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, included_members, shared_bot_allowed,
+         credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+       )
+       SELECT NULL, ?1, ?2, 0, 0, 0, 1, 0, ?3
+        WHERE EXISTS (
+          SELECT 1 FROM billing_catalog_versions
+           WHERE plan_id = ?1 AND effective_from = ?2
+             AND (price_cents IS NOT ?4
+               OR included_members IS NOT ?5
+               OR apps_per_workspace IS NOT ?6
+               OR shared_bot_allowed IS NOT ?7
+               OR included_credit_micros IS NOT ?8
+               OR credits_unlimited IS NOT ?9
+               OR rp_per_credit IS NOT ?10
+               OR byok_rate_bps IS NOT ?11))`,
+    )
+    .bind(
+      planId,
+      instant,
+      nowIso,
+      terms.priceCents,
+      terms.includedMembers,
+      terms.appsPerWorkspace,
+      terms.sharedBotAllowed ? 1 : 0,
+      terms.includedCreditMicros,
+      terms.creditsUnlimited ? 1 : 0,
+      terms.rpPerCredit,
+      terms.byokRateBps,
+    );
+}
+
 function frozenPlanTerms(row: CatalogRow): PlanTerms {
   return {
     priceCents: row.price_cents,
@@ -307,21 +357,25 @@ function frozenPlanTerms(row: CatalogRow): PlanTerms {
 }
 
 /**
- * One snapshot resolution WITHOUT writing: the version a caller must use and
- * the immutable-insert statements that make it exist.
+ * One snapshot resolution WITHOUT writing: the version a caller must use, the
+ * immutable-insert statements that make it exist, and a batch guard that aborts
+ * when a concurrent writer already stored different terms under the same key.
  *
- * The event path runs these statements inside its own receipt/liveness batch,
- * so a delivery that loses to retirement leaves no global catalog version and
- * no frozen `plans` row. Quote paths run them immediately via
- * {@link ensureBillingCatalogSnapshot}.
+ * The event path runs these statements and the guard inside its own
+ * receipt/liveness batch, so a delivery that loses to retirement leaves no
+ * global catalog version and no frozen `plans` row, and a delivery whose
+ * planned terms lost a same-key race aborts instead of granting under one
+ * allowance while referencing another. Quote paths run the statements
+ * immediately via {@link ensureBillingCatalogSnapshot} and re-read the row.
  *
  * - No snapshot exists yet: `at` may create the initial one from `plans` and
  *   the quota profile, but only within {@link INITIAL_SNAPSHOT_CLOCK_SKEW_MS}
  *   of `now`. Anything older is a backfill and fails closed.
- * - A future first period also freezes the CURRENT authority first, dated to
- *   the start of that same allowance: a quote timestamp or a first period that
- *   began seconds before this bootstrap is still admissible, while anything
- *   older remains history and fails closed.
+ * - A future first period also freezes the CURRENT authority over that same
+ *   allowance, one row per quota segment actually in force inside it. A quote
+ *   timestamp or a first period that began seconds before this bootstrap is
+ *   therefore admissible under its own real terms, while a period before the
+ *   allowance still has no authority and fails closed.
  * - A snapshot exists and `at` is now, or earlier within
  *   INITIAL_SNAPSHOT_CLOCK_SKEW_MS (5 minutes): it is the CURRENT period — a
  *   renewal whose `periodStart` was minted seconds ago still lands here. The
@@ -342,7 +396,11 @@ export async function planBillingCatalogSnapshot(
   planId: string,
   at: string,
   now: Date = new Date(),
-): Promise<{ version: BillingCatalogVersion; statements: D1StatementLike[] }> {
+): Promise<{
+  version: BillingCatalogVersion;
+  statements: D1StatementLike[];
+  conflictFence: D1StatementLike | null;
+}> {
   const instant = normalizeRfc3339(at);
   if (instant === undefined) {
     throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
@@ -362,25 +420,44 @@ export async function planBillingCatalogSnapshot(
       // A first snapshot pinned to a FUTURE period would leave the plan with
       // no snapshot covering the admissible near-current interval, so an
       // in-flight quote or first start that fixed an instant seconds earlier
-      // would fail. Freeze the current authority across that whole allowance;
-      // the future period keeps its own row under the quota terms in force at
-      // its start. Both derive from the same not-yet-frozen plans row.
+      // would fail. Freeze the current authority across that whole allowance,
+      // one row per quota segment actually in force: a start inside the
+      // interval keeps its own effective terms instead of borrowing the
+      // bootstrap's. The future period then gets its own row under the quota
+      // terms in force at its start. All rows share the same plan terms from
+      // the not-yet-frozen plans row.
       const authorityFrom = new Date(
         now.getTime() - INITIAL_SNAPSHOT_CLOCK_SKEW_MS,
       ).toISOString();
-      statements.push(
-        snapshotInsertStatement(
-          db,
-          planId,
-          authorityFrom,
-          { ...planTerms, ...(await deriveQuotaTerms(db, planId, nowIso)) },
-          nowIso,
-        ),
-      );
+      const boundaries = await db
+        .prepare(
+          `SELECT effective_from FROM quota_profiles
+            WHERE effective_from > ?1 AND effective_from <= ?2
+            ORDER BY effective_from`,
+        )
+        .bind(authorityFrom, nowIso)
+        .all<{ effective_from: string }>();
+      for (const authorityInstant of [authorityFrom, ...boundaries.results.map((row) => row.effective_from)]) {
+        let quota: QuotaTerms;
+        try {
+          quota = await deriveQuotaTerms(db, planId, authorityInstant);
+        } catch {
+          // The older profile publishes no ceiling for this plan, so there is
+          // no authority for that segment and a resolution in it fails closed.
+          continue;
+        }
+        statements.push(
+          snapshotInsertStatement(db, planId, authorityInstant, { ...planTerms, ...quota }, nowIso),
+        );
+      }
     }
     const terms = { ...planTerms, ...(await deriveQuotaTerms(db, planId, instant)) };
     statements.push(snapshotInsertStatement(db, planId, instant, terms, nowIso));
-    return { version: plannedVersion(planId, instant, terms, nowIso), statements };
+    return {
+      version: plannedVersion(planId, instant, terms, nowIso),
+      statements,
+      conflictFence: snapshotFenceStatement(db, planId, instant, terms, nowIso),
+    };
   }
 
   const covering = await coveringSnapshot(db, planId, instant);
@@ -395,7 +472,7 @@ export async function planBillingCatalogSnapshot(
         `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
       );
     }
-    return { version: catalogVersion(covering), statements: [] };
+    return { version: catalogVersion(covering), statements: [], conflictFence: null };
   }
 
   // A snapshot exists, so none older than the authority can be priced.
@@ -407,12 +484,13 @@ export async function planBillingCatalogSnapshot(
 
   const quota = await deriveQuotaTerms(db, planId, instant);
   if (sameQuotaTerms(covering, quota)) {
-    return { version: catalogVersion(covering), statements: [] };
+    return { version: catalogVersion(covering), statements: [], conflictFence: null };
   }
   const terms = { ...frozenPlanTerms(covering), ...quota };
   return {
     version: plannedVersion(planId, instant, terms, nowIso),
     statements: [snapshotInsertStatement(db, planId, instant, terms, nowIso)],
+    conflictFence: snapshotFenceStatement(db, planId, instant, terms, nowIso),
   };
 }
 
