@@ -2711,6 +2711,88 @@ describe("publication evidence and recovery action fences (recovery architecture
     });
   });
 
+  test("an interleaved coalesced audit for the same trigger blocks arming", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'local-error', recovery_action = 'blocked', attempts = 2
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    // The interleaving happens after this trigger's audit pre-read and before
+    // its armed update: a concurrent loser saves `coalesced` under the same key.
+    const interleaved = armCompetitorBeforeBatch(db, async () => {
+      db.raw
+        .prepare(
+          `INSERT INTO review_publication_trigger_actions
+             (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+              prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+           VALUES (?, 'pub-1', 'trigger-x', 'loser', 'unconfirmable', 'local-error', 'blocked',
+                   'ambiguous evidence', 0, 'coalesced', 'contended', NULL, 4000)`,
+        )
+        .run("pub-1:trigger-x");
+    });
+    const result = await rearmPublicationFromTrigger(interleaved, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "trigger-x", actor: "retry",
+      nowMs: 5000, maxAttempts: 3, cooldownMs: 0,
+    });
+
+    // The update refuses on the existing audit; the trigger replays coalesced
+    // and the row never arms.
+    expect(result).toEqual({ kind: "coalesced", action: "blocked", generation: 0 });
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      recovery_state: "local-error", recovery_action: "blocked",
+      action_generation: 0, trigger_action_armed: 0,
+    });
+    expect(triggerAudit(db, "pub-1")).toHaveLength(1);
+  });
+
+  test("a proof landing during the park batch re-decides to apply-owned, not refused", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET recovery_state = 'pending', recovery_action = 'discovering',
+                trigger_action_armed = 1, trigger_attempts = 2, trigger_max_attempts = 2, attempts = 5
+          WHERE id = 'pub-1'`,
+      )
+      .run();
+
+    const proofRace = {
+      prepare: (query: string) => db.prepare(query),
+      async batch(statements: D1StatementLike[]) {
+        db.raw
+          .prepare(
+            `UPDATE review_publications
+                SET phase = 'confirmed', proof_json = '{"publicationId":"pub-1"}',
+                    recovery_state = 'pending', updated_ms = 2500
+              WHERE id = 'pub-1'`,
+          )
+          .run();
+        return db.batch(statements);
+      },
+    };
+    const result = await rearmPublicationFromTrigger(proofRace, {
+      publicationId: "pub-1", scope: SCOPE, triggerId: "t-proof-race", actor: "user",
+      nowMs: 3000, maxAttempts: 2, cooldownMs: 0,
+    });
+
+    expect(result.kind).toBe("coalesced");
+    expect(publicationRow(db, "pub-1")).toMatchObject({
+      phase: "confirmed", recovery_state: "pending", trigger_action_armed: 0,
+    });
+    const audit = triggerAudit(db, "pub-1").find((row) => row.trigger_id === "t-proof-race");
+    expect(audit).toMatchObject({ outcome: "coalesced", reason: "apply-owned" });
+
+    const applyLease = (await claimPublication(db, "pub-1", "apply", 4000, "confirmed"))!;
+    expect(await applyPublishedLifecycle(db, "pub-1", applyLease, 4001)).toBe(true);
+    expect(publicationRow(db, "pub-1").phase).toBe("applied");
+  });
+
   test("an interrupted park+audit transaction leaves the row un-parked and unaudited", async () => {
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });

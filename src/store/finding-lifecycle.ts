@@ -1632,12 +1632,62 @@ export async function rearmPublicationFromTrigger(
       return await replayAudit();
     }
     // The last armed claim crashed before proof: park the cycle and record the
-    // refusal in ONE transaction, so a partial park can never strand the row.
-    await db.batch([
-      parkExhaustedTriggerStatement(db, input.publicationId, input.nowMs),
-      auditStatement("refused", "trigger-budget", row.action_generation),
-    ]);
-    return await replayAudit();
+    // refusal in ONE transaction. The audit SELECT is conditioned on the park's
+    // committed result, so a proof landing concurrently cannot produce a false
+    // refusal; a zero-row park re-decides below.
+    const parkAudit = db
+      .prepare(
+        `INSERT INTO review_publication_trigger_actions
+           (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+            prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, action_generation, 'refused', 'trigger-budget', NULL, ?
+           FROM review_publications
+          WHERE id = ? AND recovery_state = 'local-error' AND recovery_action = 'blocked'
+            AND action_reason = 'trigger-budget' AND trigger_action_armed = 0
+            AND proof_json IS NULL AND updated_ms = ?
+         ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+      )
+      .bind(
+        auditId, input.publicationId, input.triggerId, input.actor,
+        publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
+        input.nowMs, input.publicationId, input.nowMs,
+      );
+    await db.batch([parkExhaustedTriggerStatement(db, input.publicationId, input.nowMs), parkAudit]);
+    const stored = await readAudit();
+    if (stored !== null) return replayTriggerOutcome(stored);
+
+    // The park wrote nothing: proof or another writer intervened. Record the
+    // result actually observed now, never an unconditional refusal.
+    const current = await db
+      .prepare(`SELECT recovery_state, recovery_action, action_reason, action_generation, proof_json FROM review_publications WHERE id = ?`)
+      .bind(input.publicationId)
+      .first<{
+        recovery_state: string;
+        recovery_action: string;
+        action_reason: string | null;
+        action_generation: number;
+        proof_json: string | null;
+      }>();
+    if (current === null) return { kind: "refused", reason: "unknown-publication" };
+    if (current.proof_json !== null) {
+      const clearArmed = db
+        .prepare(
+          `UPDATE review_publications
+              SET trigger_action_armed = 0, updated_ms = ?
+            WHERE id = ? AND trigger_action_armed = 1 AND recovery_state = 'pending'`,
+        )
+        .bind(input.nowMs, input.publicationId);
+      await db.batch([clearArmed, auditStatement("coalesced", "apply-owned", current.action_generation)]);
+      return await replayAudit();
+    }
+    if (
+      current.recovery_state === "local-error" &&
+      current.recovery_action === "blocked" &&
+      current.action_reason === "trigger-budget"
+    ) {
+      return await audit("refused", "trigger-budget", current.action_generation);
+    }
+    return await audit("coalesced", "contended", current.action_generation);
   }
   // Cooldown is reported before "active work" so a trigger inside an admitted
   // cycle learns when the same publication can be retried, not just that it
@@ -1678,6 +1728,10 @@ export async function rearmPublicationFromTrigger(
           AND recovery_state IN ('local-error','pending')
           AND recovery_action IN ('blocked','idle')
           AND action_generation = ? AND trigger_attempts < ?
+          AND NOT EXISTS (
+            SELECT 1 FROM review_publication_trigger_actions AS existing
+             WHERE existing.publication_id = ? AND existing.trigger_id = ?
+          )
         RETURNING action_generation`,
     )
     .bind(
@@ -1685,6 +1739,7 @@ export async function rearmPublicationFromTrigger(
       input.nowMs, input.nowMs + cooldownMs, input.nowMs,
       input.publicationId, scope.appId, scope.installationId, scope.owner, scope.repo, scope.prNumber,
       input.nowMs, row.action_generation, input.maxAttempts,
+      input.publicationId, input.triggerId,
     );
   const insertAudit = db
     .prepare(
@@ -1717,13 +1772,30 @@ export async function rearmPublicationFromTrigger(
   const stored = await readAudit();
   if (stored !== null) return replayTriggerOutcome(stored);
   const written = (updated?.results[0] ?? undefined) as { action_generation?: number } | undefined;
-  if (written?.action_generation === undefined) {
-    // The update lost to a concurrent trigger/claim. Record this trigger's
-    // failed decision under its OWN unique key (no owner dependency), so a
-    // redelivery replays `coalesced` instead of trying — and later arming.
-    return await audit("coalesced", "contended", row.action_generation);
+  if (written?.action_generation !== undefined) {
+    // The update committed. The batched guarded insert must have written the
+    // armed audit; make that invariant explicit rather than ever reporting
+    // `coalesced` for an action that actually started.
+    await db
+      .prepare(
+        `INSERT INTO review_publication_trigger_actions
+           (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state,
+            prior_action, prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'armed', 'admitted', NULL, ?)
+         ON CONFLICT(publication_id, trigger_id) DO NOTHING`,
+      )
+      .bind(
+        auditId, input.publicationId, input.triggerId, input.actor,
+        publicationEvidenceOf(row), row.recovery_state, row.recovery_action, row.action_reason,
+        written.action_generation, input.nowMs,
+      )
+      .run();
+    return await replayAudit();
   }
-  return { kind: "armed", generation: written.action_generation };
+  // The update lost to a concurrent trigger/claim. Record this trigger's
+  // failed decision under its OWN unique key (no owner dependency), so a
+  // redelivery replays `coalesced` instead of trying — and later arming.
+  return await audit("coalesced", "contended", row.action_generation);
 }
 
 
