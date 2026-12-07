@@ -7313,4 +7313,144 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(row.next_attempt_ms).toBe(before.next_attempt_ms);
     expect(debtRow(db).resolved_ms).not.toBeNull();
   });
+  test("QC3-04 a reopened correction past the window starts no further read", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db, { headSha: "b".repeat(40) });
+    const proof = proofFor(attempt.identity);
+    seedPublication(db, attempt.identity.scope, attempt.identity.headSha, proof);
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET terminal_ms = ?, recovery_state = 'remote-unconfirmed',
+                desired = 'failure', observed = 'failure', publication_id = ?
+          WHERE id = ?`,
+      )
+      .run(T0 - 1_000, proof.publicationId, attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let checkReads = 0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("SET terminal_ms = NULL")) clock = T0 + 600;
+        const statement = db.prepare(sql);
+        if (sql.trim() === "SELECT * FROM review_checks WHERE id = ?") {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === attempt.identity.attemptId) checkReads += 1;
+            return bind(...args);
+          };
+        }
+        return statement;
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The reopen CAS is the last step: its re-read never starts.
+    expect((await rawRow(db, attempt.identity.attemptId)).terminal_ms).toBeNull();
+    expect(checkReads).toBe(0);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+
+  test("QC3-04 dropping a moved correction past the window does not also release", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db);
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET correction_generation = generation, correction_desired = 'success',
+                correction_dispatched_ms = ?
+          WHERE id = ?`,
+      )
+      .run(T0 - 1_000, attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("correction_desired = NULL")) clock = T0 + 600;
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The drop landed (recoverable), the extra release did not: the claim is
+    // left to expire instead of being written again.
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.correction_desired).toBeNull();
+    expect(row.holder).toBe("check-reconcile");
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+
+  test("QC3-04 an undetermined replacement past the window does not release", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db);
+    db.raw
+      .prepare(
+        `UPDATE review_checks
+            SET correction_generation = generation, correction_desired = 'success',
+                correction_dispatched_ms = NULL
+          WHERE id = ?`,
+      )
+      .run(attempt.identity.attemptId);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("correction_desired = ?")) {
+          // The CAS loses AND the window opens: the outcome stays undetermined.
+          clock = T0 + 600;
+          const stub = {
+            bind: () => stub,
+            run: async () => ({ meta: { changes: 0 }, results: [] }),
+          };
+          return stub as never;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.correction_desired).toBe("success");
+    expect(row.holder).toBe("check-reconcile");
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
 });

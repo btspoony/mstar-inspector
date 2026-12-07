@@ -1152,8 +1152,11 @@ async function reopenTerminalCheck(
     executor: await readCheckExecutor(db, scope, row.executorBotId),
   });
   if (outOfOrdinaryTime(budget, now())) return;
-  if (!(await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now()))) return;
+  const reopenedNow = await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now());
+  // Either result may need another read to act on; past the window this pass
+  // leaves it undetermined (the lease expires, the terminal row stays).
   if (outOfOrdinaryTime(budget, now())) return;
+  if (!reopenedNow) return;
   log.info(
     { event: "ops_check_terminal_correction_reopened", attempt_id: attemptId, publication_id: publicationId },
     "terminal Check reopened for its own publication's confirmed outcome — one revision",
@@ -1375,6 +1378,9 @@ async function reconcileCheckAttempt(
   if (!correction && owedDesired !== null && conclusion.desired !== owedDesired) {
     if (current.correctionDispatchedMs !== null) {
       await dropCheckCorrection(db, attemptId, lease, now());
+      // The row is already recoverable (`pending`, due). A release would be a
+      // new write; past the window the lease is simply left to expire.
+      if (outOfOrdinaryTime(budget, now())) return;
       await releaseCheckClaim(db, attemptId, lease, now());
       log.info(
         {
@@ -1396,7 +1402,11 @@ async function reconcileCheckAttempt(
       return;
     }
     if (outOfOrdinaryTime(budget, now())) return;
-    if (!(await replaceCheckCorrection(db, attemptId, lease, conclusion, now()))) {
+    const replaced = await replaceCheckCorrection(db, attemptId, lease, conclusion, now());
+    // A failed CAS would normally be judged by another read; past the window the
+    // outcome stays undetermined and nothing else is written.
+    if (outOfOrdinaryTime(budget, now())) return;
+    if (!replaced) {
       await releaseCheckClaim(db, attemptId, lease, now());
       return;
     }
