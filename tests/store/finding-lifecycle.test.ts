@@ -531,6 +531,20 @@ describe("claimPublication / recordPublicationProof (spec §7.7 step 8)", () => 
     expect(publicationRow(db, "pub-1").confirmed_ms).toBe(3000);
   });
 
+  test("proof recording refuses once the lease window has closed, writing zero rows", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    const lease =
+      (await claimPublication(db, "pub-1", "consumer", 2000, "prepared")) ?? (() => { throw new Error("setup"); })();
+    // The confirmation clock is past the 120s window: no new claimant took the
+    // row, but this holder's right is gone. A candidate recorded before the
+    // window closed must not persist proof after it.
+    const late = lease.untilMs + 1;
+    expect(await recordPublicationProof(db, "pub-1", lease, proof("pub-1", payload(), late))).toBe(false);
+    expect(publicationRow(db, "pub-1").phase).toBe("sending");
+    expect(publicationRow(db, "pub-1").proof_json).toBeNull();
+  });
+
   test("readPublicationProof reads by exact scope/SHA, preferring review and the requested id", async () => {
     const db = createSeededTestD1();
     await stageClaimProve(db, "pub-rev", payload({ kind: "review" }), 1000);

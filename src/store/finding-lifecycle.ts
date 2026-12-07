@@ -721,9 +721,15 @@ export async function releasePublicationLease(
 /**
  * Persist the confirmed publication proof under the live lease (spec §7.7
  * step 8: "Immediately persist proof before KV done"). Fails closed on any
- * lease/identity mismatch (wrong holder, wrong epoch, terminal or foreign
- * scope/SHA, proof pointing at another publication). Confirmation moves the
- * row to `confirmed` with recovery `pending` — the apply is now due.
+ * lease/identity mismatch (wrong holder, wrong epoch, an EXPIRED lease, a
+ * terminal or foreign scope/SHA, proof pointing at another publication).
+ * Confirmation moves the row to `confirmed` with recovery `pending` — the
+ * apply is now due.
+ *
+ * The liveness predicate is `proof.confirmedMs`, the caller's own confirmation
+ * clock: a candidate recorded just before the window closed must not still
+ * persist proof after it (the next claimant owns a new epoch and must
+ * re-observe).
  */
 export async function recordPublicationProof(db: D1Like, id: string, lease: Lease, proof: PublicationProof): Promise<boolean> {
   if (proof.publicationId !== id) return false;
@@ -735,13 +741,14 @@ export async function recordPublicationProof(db: D1Like, id: string, lease: Leas
        WHERE id = ? AND holder = ? AND lease_epoch = ?
          AND phase IN ('prepared','sending','unknown','confirmed')
          AND app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
-         AND head_sha = ?`,
+         AND head_sha = ?
+         AND lease_until_ms IS NOT NULL AND lease_until_ms > ?`,
     )
     .bind(
       JSON.stringify(proof), proof.confirmedMs, proof.confirmedMs,
       id, lease.holder, lease.epoch,
       proof.scope.appId, proof.scope.installationId, proof.scope.owner, proof.scope.repo, proof.scope.prNumber,
-      proof.headSha,
+      proof.headSha, proof.confirmedMs,
     )
     .run();
   return result.meta.changes > 0;

@@ -2897,6 +2897,150 @@ describe("uncertain-publication exact discovery (recovery §5.3/§6)", () => {
     expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
   });
 
+  test("a row proven while this pass was planning is applied locally, not observed again", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedUncertain(db);
+
+    // Interleave: after the observer has been selected but before this pass
+    // claims, another lane proves the row. The claim-then-read fence must see
+    // the proof and apply, instead of observing over a proven publication.
+    let observed = 0;
+    const interleaved: D1Like = {
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        if (query.includes("recovery_action = 'discovering'") && query.includes("RETURNING holder")) {
+          const bound = statement.bind.bind(statement);
+          return {
+            bind: (...binds: unknown[]) => {
+              const outer = bound(...binds);
+              return {
+                run: async () => {
+                  // Another lane proves the row and releases its claim between
+                  // this pass's selection and this claim.
+                  const lease = await claimPublication(db, "pub-1", "other-lane", T0, "sending");
+                  if (lease !== null) {
+                    await recordPublicationProof(db, "pub-1", lease, proofOf("pub-1", degradedPayload(SCOPE), T0));
+                  }
+                  db.raw
+                    .prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`)
+                    .run();
+                  return outer.run();
+                },
+                first: () => outer.first(),
+                all: () => outer.all(),
+              };
+            },
+            first: () => statement.first(),
+            all: () => statement.all(),
+            run: () => statement.run(),
+          } as never;
+        }
+        return statement;
+      },
+      batch: (statements) => db.batch(statements),
+    };
+
+    const summary = await reconcileReviewLifecycle(
+      { ...asEnv(db), DB: interleaved as unknown as ScheduledEnv["DB"] },
+      {
+        log: SILENT_LOG,
+        now: () => T0,
+        reviewer: okReviewer({
+          observePublication: async () => {
+            observed += 1;
+            throw new Error("a proven row is never observed again");
+          },
+        }),
+      },
+    );
+
+    expect(observed).toBe(0);
+    expect(summary.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    expect(pubRow(db, "pub-1").last_error).toBeNull();
+  });
+
+  test("a failed local apply of a proven row defers instead of parking local-error", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedConfirmedCrashed(db, "pub-1", reviewPayload(SCOPE));
+    // The discovery attempt cap is already spent: an apply failure must still
+    // be retried, never converted into a discovery exhaustion.
+    db.raw
+      .prepare(`UPDATE review_publications SET attempts = ? WHERE id = 'pub-1'`)
+      .run(RECONCILE_DEFAULTS.lifecycleMaxAttempts);
+
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    const failingDb: D1Like = {
+      prepare: (query) => inner.prepare(query),
+      batch: async () => {
+        throw new Error("local write failed");
+      },
+    };
+
+    const failed = await reconcileReviewLifecycle(
+      { ...env, DB: failingDb as unknown as ScheduledEnv["DB"] },
+      { log: SILENT_LOG, now: () => T0 + 1_000, reviewer: okReviewer() },
+    );
+
+    expect(failed.applied).toBe(0);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_state: "pending" });
+    expect(pubRow(db, "pub-1").last_error).toContain("local write failed");
+    expect(pubRow(db, "pub-1").lease_until_ms).toBeNull();
+
+    const recovered = await reconcile(db, { now: () => T0 + 2_000_000, reviewer: okReviewer() });
+    expect(recovered.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+  });
+
+  test("a partial-chunk apply failure keeps the row confirmed and the next pass converges", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedConfirmedCrashed(db, "pub-1", reviewPayload(SCOPE));
+    // A failed APPLY must never be capped away by discovery attempts either.
+    db.raw
+      .prepare(`UPDATE review_publications SET attempts = ? WHERE id = 'pub-1'`)
+      .run(RECONCILE_DEFAULTS.lifecycleMaxAttempts);
+
+    // The artifact chunk lands, then the throw leaves the lifecycle half
+    // unwritten: a genuinely partial apply with its proof intact.
+    const env = asEnv(db);
+    const inner = env.DB as unknown as D1Like;
+    let chunks = 0;
+    const partialDb: D1Like = {
+      prepare: (query) => inner.prepare(query),
+      batch: async (statements) => {
+        chunks += 1;
+        const written = await inner.batch(statements);
+        if (chunks === 1) throw new Error("lifecycle chunk failed after the artifact half");
+        return written;
+      },
+    };
+
+    const failed = await reconcileReviewLifecycle(
+      { ...env, DB: partialDb as unknown as ScheduledEnv["DB"] },
+      { log: SILENT_LOG, now: () => T0 + 1_000, reviewer: okReviewer() },
+    );
+
+    expect(failed.applied).toBe(0);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "confirmed", recovery_state: "pending" });
+    expect(pubRow(db, "pub-1").last_error).not.toBeNull();
+    const artifact = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    expect(artifact.n).toBe(1);
+
+    // The retry stays due behind a bounded backoff — never parked — and the
+    // selector still surfaces the proven row past the discovery cap.
+    const converged = await reconcile(db, { now: () => T0 + 2_000_000, reviewer: okReviewer() });
+    expect(converged.applied).toBe(1);
+    expect(pubRow(db, "pub-1")).toMatchObject({ phase: "applied", recovery_state: "done" });
+    const reviews = db.raw.query("SELECT COUNT(*) AS n FROM reviews").get() as { n: number };
+    const findings = db.raw.query("SELECT COUNT(*) AS n FROM review_findings").get() as { n: number };
+    expect(reviews.n).toBe(1);
+    expect(findings.n).toBe(1);
+  });
+
   test("observation is issued under the claimed action with the stored payload identity", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
