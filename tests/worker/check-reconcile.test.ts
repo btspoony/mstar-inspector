@@ -6412,7 +6412,11 @@ describe("owed Check reconciliation (§7.2)", () => {
       .run(APP, SHA, T0 - 1_000, T0 - 1_000);
   }
 
-  function seedDebt(db: TestD1, triggerId = "comment:9001"): void {
+  function seedDebt(
+    db: TestD1,
+    triggerId = "comment:9001",
+    fields: { cause?: string; checkAttemptId?: string | null } = {},
+  ): void {
     db.raw
       .prepare(
         `INSERT INTO check_recovery_owed
@@ -6420,9 +6424,35 @@ describe("owed Check reconciliation (§7.2)", () => {
             head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
             attempts, next_attempt_ms, created_ms, updated_ms)
          VALUES (?, 'pub-owed', ?, ?, 123, 'acme', 'widgets', 42, ?, 'issue_comment', 'opened',
-                 'no-adapter', 'not-sent', NULL, 'no Check could be created', 0, ?, ?, ?)`,
+                 ?, ?, ?, 'no Check could be created', 0, ?, ?, ?)`,
       )
-      .run(`pub-owed:${triggerId}`, triggerId, APP, SHA, T0 - 1_000, T0 - 1_000, T0 - 1_000);
+      .run(
+        `pub-owed:${triggerId}`,
+        triggerId,
+        APP,
+        SHA,
+        fields.cause ?? "no-adapter",
+        fields.checkAttemptId === undefined || fields.checkAttemptId === null ? "not-sent" : "known",
+        fields.checkAttemptId ?? null,
+        T0 - 1_000,
+        T0 - 1_000,
+        T0 - 1_000,
+      );
+  }
+
+  function checkRowsForHead(db: TestD1) {
+    return db.raw
+      .query(
+        `SELECT id, attempt_key, generation, terminal_ms, publication_id
+           FROM review_checks WHERE head_sha = ? ORDER BY generation`,
+      )
+      .all(SHA) as Array<{
+      id: string;
+      attempt_key: string;
+      generation: number;
+      terminal_ms: number | null;
+      publication_id: string | null;
+    }>;
   }
 
   function debtRow(db: TestD1, triggerId = "comment:9001") {
@@ -6439,6 +6469,15 @@ describe("owed Check reconciliation (§7.2)", () => {
       alert: string;
       resolved_ms: number | null;
     };
+  }
+
+  function maybeCreate(db: TestD1) {
+    return scriptedCredentials(db, {
+      begin: async (identity) => ({
+        kind: "ready" as const,
+        remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+      }),
+    });
   }
 
   function linkedCheck(db: TestD1) {
@@ -6470,39 +6509,84 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(linkedCheck(db)).toHaveLength(1);
   });
 
-  test("a linked Check for another head does not discharge the debt", async () => {
+  test("another trigger's linked Check at the same head does not discharge this debt", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
-    const other = "b".repeat(40);
-    const { attempt, lease } = await claim(db, { headSha: other, nowMs: T0, executionDeadlineMs: T0 + CHECK_LEASE_MS });
+    // A check of the SAME scope/head but a DIFFERENT trigger key (another mention).
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "octocat",
+      action: "review",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
     await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
     linkPublication(db, attempt.identity.attemptId, "pub-owed");
     seedDebt(db);
-    await run(db, { now: () => T0, credentials: scriptedCredentials(db, {}) });
-    const debt = debtRow(db);
-    expect(debt.resolved_ms).toBeNull();
-    expect(debt.attempts).toBe(1);
-    expect(debt.alert).toContain("not 0123456");
-    // The broken link is cleared, so a later pass mints a fresh generation.
-    expect(db.raw.query("SELECT check_attempt_id FROM check_recovery_owed WHERE trigger_id = 'comment:9001'").get()).toEqual({
-      check_attempt_id: null,
-    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(2);
+    const foreign = rows.find((row) => row.id === attempt.identity.attemptId)!;
+    const own = rows.find((row) => row.id !== attempt.identity.attemptId)!;
+    expect(foreign.publication_id).toBe("pub-owed");
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect(debtRow(db).check_attempt_id).toBe(own.id);
+    expect(debtRow(db).check_attempt_id).not.toBe(attempt.identity.attemptId);
   });
 
-  test("a persisted store-fault re-arm is executed by M7 instead of assumed done", async () => {
+  test("a terminal old association clears and mints a new generation in the same pass", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
-    seedDebt(db);
-    db.raw.prepare("UPDATE check_recovery_owed SET cause = 'store-fault' WHERE trigger_id = 'comment:9001'").run();
-    await run(db, { now: () => T0, credentials: scriptedCredentials(db, {}) });
-    const audit = db.raw
-      .query("SELECT outcome, reason FROM review_publication_trigger_actions WHERE publication_id = 'pub-owed'")
-      .all();
-    expect(audit).toEqual([{ outcome: "armed", reason: "admitted" }]);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db, "comment:9001", { checkAttemptId: attempt.identity.attemptId });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.id).toBe(attempt.identity.attemptId);
+    expect(rows[0]!.terminal_ms).toBe(T0 + 2);
+    expect(rows[1]!.generation).toBeGreaterThan(rows[0]!.generation);
+    expect(rows[1]!.terminal_ms).toBeNull();
+    expect(rows[1]!.publication_id).toBe("pub-owed");
     const debt = debtRow(db);
-    expect(debt.resolved_ms).toBeNull();
-    expect(debt.cause).toBe("coalesced");
-    expect(debt.attempts).toBe(1);
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(rows[1]!.id);
+  });
+
+  test("a store-fault re-arm is executed even when a terminal Check is linked", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    const { attempt, lease } = await claim(db, {
+      triggeredBy: "issue_comment",
+      action: "opened",
+      nowMs: T0,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+    await attachCheckRunId(db, attempt.identity.attemptId, lease, 4242, T0 + 1);
+    db.raw.prepare("UPDATE review_checks SET terminal_ms = ? WHERE id = ?").run(T0 + 2, attempt.identity.attemptId);
+    linkPublication(db, attempt.identity.attemptId, "pub-owed");
+    seedDebt(db, "comment:9001", {
+      cause: "store-fault",
+      checkAttemptId: attempt.identity.attemptId,
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    // The trigger action retry ran first and is persisted by the re-arm audit...
+    expect(
+      db.raw
+        .query("SELECT outcome, reason FROM review_publication_trigger_actions WHERE publication_id = 'pub-owed'")
+        .all(),
+    ).toEqual([{ outcome: "armed", reason: "admitted" }]);
+    // ...and the Check side still produced a fresh generation in this pass.
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]!.terminal_ms).toBeNull();
+    expect(debtRow(db).resolved_ms).not.toBeNull();
   });
 
   test("an unavailable credential keeps the debt due and never creates a second Check", async () => {

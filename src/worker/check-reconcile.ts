@@ -487,48 +487,9 @@ async function reconcileRecoveryDebt(
     try {
       const nowMs = now();
       const retryAt = (): number => now() + backoffFor(debt.attempts + 1);
-      const linked = await findCheckLinkedToPublication(db, debt.publicationId);
-      if (linked !== null) {
-        // The obligation is discharged only by THIS publication's recoverable
-        // Check at THIS head. A terminal or other-head row is a broken link.
-        if (linked.headSha === debt.headSha && linked.terminalMs === null) {
-          if (await resolveCheckRecoveryOwed(db, debt.id, linked.id, nowMs)) out.resolved += 1;
-          continue;
-        }
-        await releaseCheckRecoveryOwedAttempt(db, debt.id, {
-          alert:
-            linked.terminalMs !== null
-              ? `check recovery owed: linked Check ${linked.id} is terminal — a fresh generation is owed`
-              : `check recovery owed: linked Check ${linked.id} is for ${linked.headSha.slice(0, 7)}, not ${debt.headSha.slice(0, 7)} — a fresh generation is owed`,
-          nextAttemptMs: retryAt(),
-          nowMs,
-        });
-        continue;
-      }
-      if (debt.checkAttemptId !== null) {
-        const attempt = await getCheckAttempt(db, debt.checkAttemptId);
-        if (
-          attempt !== null &&
-          attempt.identity.headSha === debt.headSha &&
-          attempt.terminalMs === null
-        ) {
-          // A recoverable Check exists for this obligation; the ordinary lane
-          // owns its conclusion. Minting again would be a second live Check.
-          if (await resolveCheckRecoveryOwed(db, debt.id, debt.checkAttemptId, nowMs)) out.resolved += 1;
-          continue;
-        }
-        await releaseCheckRecoveryOwedAttempt(db, debt.id, {
-          alert: `check recovery owed: recorded Check ${debt.checkAttemptId} is ${
-            attempt === null ? "gone" : attempt.terminalMs !== null ? "terminal" : "at another head"
-          } — a fresh generation is owed`,
-          nextAttemptMs: retryAt(),
-          nowMs,
-        });
-        continue;
-      }
-      // A failed trigger re-arm is EXECUTED here, never assumed completed. The
-      // owed row names the exact publication/trigger and the re-arm's own audit
-      // makes the retry idempotent (a delivered trigger replays its outcome).
+      // A failed trigger re-arm is EXECUTED first: an active or terminal Check
+      // must never let M7 skip the action the user actually requested. The
+      // re-arm's own audit makes the retry idempotent.
       if (debt.cause === "store-fault") {
         const triggerBudget = publicationTriggerBudgetOf(budget.settings);
         try {
@@ -558,7 +519,6 @@ async function reconcileRecoveryDebt(
             nextAttemptMs: retried.kind === "deferred" ? retried.nextMs : retryAt(),
             nowMs: now(),
           });
-          continue;
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           await recordCheckRecoveryOwedRetry(db, debt.id, {
@@ -567,9 +527,42 @@ async function reconcileRecoveryDebt(
             nextAttemptMs: retryAt(),
             nowMs: now(),
           });
+        }
+        // Fall through: this pass still owes the user a Check even when the
+        // retry merely coalesced with an existing action.
+      }
+
+      // Discharge is proven by THIS debt's own Check, never by "some Check is
+      // linked to the publication": another trigger's Check is not an answer.
+      const linked = await findCheckLinkedToPublication(db, debt.publicationId);
+      if (debt.checkAttemptId !== null) {
+        const own =
+          linked !== null &&
+          linked.id === debt.checkAttemptId &&
+          linked.headSha === debt.headSha &&
+          linked.terminalMs === null;
+        if (own) {
+          if (await resolveCheckRecoveryOwed(db, debt.id, debt.checkAttemptId, nowMs)) out.resolved += 1;
           continue;
         }
+        // The recorded association is stale (terminal, displaced by a newer
+        // generation, or gone). Clear it and mint/adopt a fresh generation in
+        // THIS pass — a terminal old link must never loop forever.
+        await releaseCheckRecoveryOwedAttempt(db, debt.id, {
+          alert: `check recovery owed: recorded Check ${debt.checkAttemptId} is ${
+            linked === null
+              ? "no longer linked"
+              : linked.id !== debt.checkAttemptId
+                ? `superseded by ${linked.id}`
+                : linked.terminalMs !== null
+                  ? "terminal"
+                  : "for another head"
+          } — a fresh generation is owed`,
+          nextAttemptMs: nowMs,
+          nowMs,
+        });
       }
+
       if (!canSpend(budget, now(), CREDENTIAL_REQUESTS + 2, true)) return out;
       const scope: Scope = {
         appId: debt.appId,
