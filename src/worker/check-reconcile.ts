@@ -424,6 +424,19 @@ function canSpend(budget: RunBudget, nowMs: number, cost: number, rowScoped: boo
   return true;
 }
 
+/**
+ * True when an ordinary lane must hand the round over: the debt's reserved
+ * window has opened. `reservedMs` is 0 for owed and for rotating passes, so
+ * this never cuts a pass that owns the whole round.
+ *
+ * shortcut: one non-interruptible local DB statement can still overrun the
+ * window; every step BOUNDARY yields, a single statement cannot be preempted.
+ * Upgrade if a slow statement must be hard-bounded (needs a statement deadline).
+ */
+function outOfOrdinaryTime(budget: RunBudget, nowMs: number): boolean {
+  return budget.reservedMs > 0 && nowMs >= budget.deadline - budget.reservedMs;
+}
+
 function reserve(budget: RunBudget, cost: number): void {
   budget.spent += cost;
   if (budget.rowActive) budget.rowSpent += cost;
@@ -843,7 +856,7 @@ export async function reconcileReviewChecks(
     // With a reserved debt window, EVERY ordinary step — not only a request —
     // must yield once the window opens: a local query or a slow re-enable probe
     // otherwise eats the debt's time.
-    const ordinaryOpen = (): boolean => budget.reservedMs <= 0 || now() < ordinaryUntil();
+    const ordinaryOpen = (): boolean => !outOfOrdinaryTime(budget, now());
     const runOrdinary = async (): Promise<void> => {
       if (!ordinaryOpen()) return;
       await reenableHealthyAppChecks(env, db, now, budget, credentials, transport, log, checkBudgets.updateMs);
@@ -897,17 +910,32 @@ export async function reconcileReviewChecks(
       // The round cannot fund a cold row AND a debt: serve one lane per pass
       // and alternate, so neither a persistent backlog nor a steady ordinary
       // stream can starve the other. When the debt's time share is the whole
-      // run, ordinary work has no window at all: owed must go first instead of
-      // spending the prologue (cleanup, queries, re-enable) ahead of it.
+      // run, the SAME rotation applies with the whole round given to the first
+      // lane: a cursor of `owed` gives ordinary the entire pass (so a persistent
+      // backlog cannot lock ordinary out), anything else gives owed the pass.
       const owedOwnsTheClock = checkOwedLaneReserve(settings.values).ms >= settings.values.checkRunBudgetMs;
       const last = await readCheckLaneRotation(db);
-      const first: CheckLane = owedOwnsTheClock ? "owed" : last === "ordinary" ? "owed" : "ordinary";
-      if (first === "owed") {
-        await runOwed();
+      const first: CheckLane = owedOwnsTheClock
+        ? last === "owed" ? "ordinary" : "owed"
+        : last === "ordinary" ? "owed" : "ordinary";
+      if (first === "ordinary") {
+        budget.reservedRequests = 0;
+        budget.reservedMs = 0;
         await runOrdinary();
+        await runOwed();
       } else {
-        await runOrdinary();
+        // With the debt owning the clock the whole pass belongs to owed: its
+        // floor is the entire round, and ordinary gets no window afterwards.
+        if (owedOwnsTheClock) {
+          budget.reservedRequests = settings.values.checkMaxRequests;
+          budget.reservedMs = settings.values.checkRunBudgetMs;
+        }
         await runOwed();
+        if (owedOwnsTheClock) {
+          budget.reservedRequests = settings.values.checkMaxRequests;
+          budget.reservedMs = settings.values.checkRunBudgetMs;
+        }
+        await runOrdinary();
       }
       await writeCheckLaneRotation(db, first);
     } else {
@@ -945,7 +973,7 @@ async function reenableHealthyAppChecks(
   log: CheckReconcileLog,
   updateBudgetMs: number | undefined,
 ): Promise<void> {
-  if (budget.reservedMs > 0 && now() >= budget.deadline - budget.reservedMs) return;
+  if (outOfOrdinaryTime(budget, now())) return;
   const { results: suspended } = await db
     // shortcut: tenant-bypass — bounded reconciliation scan selecting ids only;
     // no tenant-facing field. Upgrade: tenant-filter it once check
@@ -977,6 +1005,7 @@ async function reenableHealthyAppChecks(
 
   const candidates: { appId: string; installationId: number; currentFingerprint: string | null }[] = [];
   for (const pair of suspended) {
+    if (outOfOrdinaryTime(budget, now())) return;
     const routing = await checkRoutingRow(db, pair.app_id, pair.installation_id);
     const currentFingerprint = routing === null ? null : await sha256Hex(routing.private_key_enc);
     candidates.push({
@@ -1000,6 +1029,7 @@ async function reenableHealthyAppChecks(
 
   const confirmed: { appId: string; installationId: number }[] = [];
   for (const pair of resumable) {
+    if (outOfOrdinaryTime(budget, now())) break;
     const probe = await reenableProbe(db, env, pair, now, budget, transport, credentials, updateBudgetMs);
     if (probe.kind === "resume") confirmed.push(pair);
     else if (probe.kind === "resuspend") {
@@ -1155,6 +1185,7 @@ async function reconcileCheckAttempt(
   const attemptId = row.identity.attemptId;
   const scope = row.identity.scope;
 
+  if (outOfOrdinaryTime(budget, now())) return;
   if (row.terminalMs !== null) {
     await reopenTerminalCheck(env, db, now, budget, transport, credentials, credentialCache, row, log, summary, updateBudgetMs, events);
     return;
@@ -1210,8 +1241,11 @@ async function reconcileCheckAttempt(
     }
   }
 
+  if (outOfOrdinaryTime(budget, now())) return;
   const resolved = await credentialsForPair(db, env, scope, now, budget, transport, credentials, credentialCache, log, summary, updateBudgetMs);
   if (resolved.kind !== "ok") return;
+  // Do not claim a row whose work would land inside the debt's window.
+  if (outOfOrdinaryTime(budget, now())) return;
 
   const claimed = await claimCheckRecovery(db, attemptId, HOLDER, now(), budget.settings.checkMaxAttempts);
   if (claimed === null) return;

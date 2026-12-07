@@ -6999,8 +6999,9 @@ describe("owed Check reconciliation (§7.2)", () => {
       { ...asEnv(db), DB: dbProxy },
       { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
     );
-    // Owed ran before the ordinary prologue, so its debt was admitted.
-    expect(prologueQueries).toBe(1);
+    // Owed owned the whole pass: its debt was admitted and NO ordinary
+    // prologue (that would have spent the only window) ever ran.
+    expect(prologueQueries).toBe(0);
     expect(debtRow(db).resolved_ms).not.toBeNull();
     expect(linkedCheck(db)).toHaveLength(1);
   });
@@ -7055,4 +7056,104 @@ describe("owed Check reconciliation (§7.2)", () => {
       .not.toBe("done");
   });
 
+  test("QC3-04 a full time share still rotates whole passes between owed and ordinary", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    // Four creatable debts, staggered one pass apart, keep owed due every pass.
+    for (let index = 0; index < 4; index += 1) {
+      const triggerId = `comment:91${String(index + 1).padStart(2, "0")}`;
+      seedDebt(db, triggerId);
+      db.raw
+        .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = ?")
+        .run(T0 - 1_000 + index * 60_000, triggerId);
+    }
+    await claim(db);
+    await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "100"],
+      ["platform.reconcile.check.per_request_ms", "1000"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    // The debt's time share is the WHOLE run: each pass belongs to one lane,
+    // and the durable cursor must give ordinary a full pass every other time.
+    expect(checkLanesMustRotate({
+      ...RECONCILE_DEFAULTS, checkMaxRequests: 100, checkPerRequestMs: 1_000, checkRunBudgetMs: 3_000,
+    })).toBe(true);
+    const credentials = scriptedCredentials(db, agreeingScript(db));
+    const summaries: CheckReconcileSummary[] = [];
+    for (const at of [T0, T0 + 60_000, T0 + 120_000, T0 + 180_000]) {
+      summaries.push(await run(db, { now: () => at, credentials }));
+    }
+    const completed = summaries.reduce((total, summary) => total + summary.completed, 0);
+    const resolvedDebts = (db.raw
+      .prepare("SELECT COUNT(*) AS n FROM check_recovery_owed WHERE resolved_ms IS NOT NULL")
+      .get() as { n: number }).n;
+    expect(completed).toBeGreaterThanOrEqual(1);
+    expect(resolvedDebts).toBeGreaterThanOrEqual(2);
+    // Pass 1 owed, pass 2 ordinary, pass 3 owed, pass 4 ordinary.
+    expect(
+      (db.raw.prepare("SELECT last_lane FROM check_lane_rotation WHERE id = 1").get() as { last_lane: string }).last_lane,
+    ).toBe("ordinary");
+  });
+
+  test("QC3-04 the re-enable candidate loop stops at the debt window", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const thirdApp = "dddddddd-1111-2222-3333-444444444444";
+    seedApp(db, thirdApp, 1003, { installationId: 789 });
+    const second = await claim(db, { scope: SCOPE_B, githubAppId: NUMERIC_APP_B });
+    const third = await claim(db, { scope: { ...SCOPE_B, appId: thirdApp, installationId: 789 }, githubAppId: 1003 });
+    for (const pair of [
+      { appId: SCOPE_B.appId, installationId: SCOPE_B.installationId },
+      { appId: thirdApp, installationId: 789 },
+    ]) {
+      await suspendCheckRecovery(db, pair, checkSuspensionReason("decrypt-failed", "credential decrypt failed"), T0);
+    }
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let routingReads = 0;
+    // The candidate loop's per-pair routing read is LOCAL work: the debt window
+    // is the only thing that can stop it, and it must.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        if (sql.includes("FROM github_app_installations")) {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === SCOPE_B.appId || args[0] === thirdApp) {
+              routingReads += 1;
+              clock += 2_000;
+            }
+            return bind(...args);
+          };
+        }
+        return statement;
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    // The first pair's routing read crossed the window; the second was never
+    // read and the debt still got its reserved share.
+    expect(routingReads).toBe(1);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+    expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(second.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
+      .toBe("suspended");
+    expect((db.raw.prepare("SELECT recovery_state FROM review_checks WHERE id = ?").get(third.attempt.identity.attemptId) as { recovery_state: string }).recovery_state)
+      .toBe("suspended");
+  });
 });
