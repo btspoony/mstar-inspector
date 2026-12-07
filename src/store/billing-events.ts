@@ -971,18 +971,32 @@ function deferStatement(db: D1Like, event: BillingEventEnvelope, dueAt: string):
 export const BILLING_DUE_ROW_CAP = 100;
 
 /**
- * The due scan's order: never-attempted rows first, then least-recently
- * attempted, then oldest due. `last_attempt_at IS NOT NULL` is the explicit
- * NULLS-FIRST spelling (SQLite has no portable `NULLS FIRST` in an index, and a
- * plain ASC would sort NULLs first here but not survive a future index hint).
+ * One bucket's rows. The scan reads TWO bounded sets and merges them, because
+ * a single order cannot serve both needs: newest work must not starve retries,
+ * and retries must not starve newer work.
  *
- * Without this order a cap-sized batch of rows whose application keeps failing
- * would occupy every tick forever, starving a valid renewal that became due
- * behind them. Recording the attempt moves a failing row behind untouched work,
- * so the next tick makes progress on something else.
+ * - `attempted` = retries: rows already tried, least recently attempted first.
+ * - `!attempted` = fresh work: rows never tried, oldest due first.
+ *
+ * Each bucket carries its own `LIMIT ?2`, so one bucket can fill the whole batch
+ * when the other is empty (a quiet tick that just has a big backlog).
  */
-const DUE_ORDER_SQL = `ORDER BY d.last_attempt_at IS NOT NULL, d.last_attempt_at, d.due_at,
-                d.source, d.source_event_id`;
+const dueBucketSql = (condition: string) => `
+      SELECT d.source, d.source_event_id, d.workspace_id, d.due_at, e.payload, e.sequence,
+              json_extract(e.payload, '$.subscriptionRef') AS subscription_ref
+         FROM billing_deferred_events d
+         JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
+        WHERE d.applied_at IS NULL AND d.superseded_at IS NULL AND d.due_at <= ?1
+          AND d.last_attempt_at ${condition}`;
+
+/**
+ * Retries take at most half the batch: the other half stays reserved for work
+ * that has never been tried, so a steady drip of new due events still gets
+ * served every tick. When a bucket cannot fill its share the other one takes
+ * the remainder, so a tick is only ever under-filled when there is nothing
+ * left to take.
+ */
+const retryRowCap = (limit: number): number => Math.ceil(limit / 2);
 
 export type ApplyDueBillingEventsResult = {
   /** Deferred events the scan examined. */
@@ -1054,31 +1068,38 @@ export async function applyDueBillingEvents(
   limit: number = BILLING_DUE_ROW_CAP,
 ): Promise<ApplyDueBillingEventsResult> {
   const nowIso = now.toISOString();
-  const due = await db
-    .prepare(
-      `SELECT d.source, d.source_event_id, d.workspace_id, d.due_at, e.payload, e.sequence,
-              json_extract(e.payload, '$.subscriptionRef') AS subscription_ref
-         FROM billing_deferred_events d
-         JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
-        WHERE d.applied_at IS NULL AND d.superseded_at IS NULL AND d.due_at <= ?1
-        ${DUE_ORDER_SQL}
-        LIMIT ?2`,
-    )
-    .bind(nowIso, limit)
-    .all<{
-      source: string;
-      source_event_id: string;
-      workspace_id: string;
-      due_at: string;
-      payload: string;
-      sequence: number;
-      subscription_ref: string | null;
-    }>();
+  type DueRow = {
+    source: string;
+    source_event_id: string;
+    workspace_id: string;
+    due_at: string;
+    payload: string;
+    sequence: number;
+    subscription_ref: string | null;
+  };
+  const bucket = async (condition: string, order: string): Promise<DueRow[]> =>
+    (
+      await db
+        .prepare(`${dueBucketSql(condition)} ORDER BY ${order} LIMIT ?2`)
+        .bind(nowIso, limit)
+        .all<DueRow>()
+    ).results;
+  const retries = await bucket(
+    "IS NOT NULL",
+    "d.last_attempt_at, d.due_at, d.source, d.source_event_id",
+  );
+  const fresh = await bucket("IS NULL", "d.due_at, d.source, d.source_event_id");
+  const retryShare = retries.slice(0, retryRowCap(limit));
+  const rows = retryShare.concat(fresh.slice(0, limit - retryShare.length));
+  if (rows.length < limit) {
+    // One bucket was short: the other one fills the batch.
+    rows.push(...retries.slice(retryShare.length, retryShare.length + (limit - rows.length)));
+  }
 
   let applied = 0;
   let superseded = 0;
   let stillDeferred = 0;
-  for (const row of due.results) {
+  for (const row of rows) {
     // Stamp the attempt BEFORE any effect is written. A row that throws below
     // keeps this stamp (its own write already committed), so the next scan
     // orders it behind rows that have not been tried yet.
@@ -1231,7 +1252,7 @@ export async function applyDueBillingEvents(
     if (transition !== "ignored_stale") applied += 1;
   }
 
-  return { examined: due.results.length, applied, superseded, stillDeferred };
+  return { examined: rows.length, applied, superseded, stillDeferred };
 }
 
 /**

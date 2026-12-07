@@ -131,6 +131,76 @@ async function tenantOnPro(startedAt: string): Promise<TestD1> {
   return db;
 }
 
+
+/**
+ * One tenant with a `subscription.started` whose period began at `periodStart`.
+ * Delivered at `deliveredAt` (before that instant), so the inbox defers it: the
+ * row is real due work that has not been attempted yet.
+ */
+async function seedDeferredStarted(
+  db: TestD1,
+  workspaceId: string,
+  planId: string,
+  periodStart: string,
+  deliveredAt: Date,
+): Promise<void> {
+  db.raw
+    .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?, ?, ?, ?)")
+    .run(workspaceId, workspaceId, workspaceId, deliveredAt.toISOString());
+  const outcome = await applyBillingEvent(
+    db,
+    {
+      event: {
+        version: 1,
+        source: "gateway",
+        sourceEventId: `evt-${workspaceId}`,
+        workspaceId,
+        sequence: 1,
+        type: "subscription.started",
+        occurredAt: periodStart,
+        effectiveAt: periodStart,
+        payload: {
+          subscriptionRef: "sub-1",
+          planId,
+          periodStart,
+          periodEnd: new Date(Date.parse(periodStart) + 30 * DAY_MS).toISOString(),
+        },
+      },
+    },
+    deliveredAt,
+  );
+  if (outcome.kind !== "deferred") {
+    throw new Error(`fixture ${workspaceId} was not deferred: ${JSON.stringify(outcome)}`);
+  }
+}
+
+/** The workspaces whose subscription period starts at exactly `periodStart`. */
+function appliedAt(db: TestD1, periodStart: string): number {
+  return (
+    db.raw
+      .query("SELECT COUNT(*) AS n FROM workspace_subscriptions WHERE current_period_start = ?")
+      .get(periodStart) as { n: number }
+  ).n;
+}
+
+/**
+ * Make plan `late-pro` priceable: the plan row the catalog derives terms from,
+ * plus its quota ceiling in every profile. Before this the catalog throws, so a
+ * deferred row on that plan is a failed attempt that a later tick can repair.
+ */
+function enableLatePro(db: TestD1): void {
+  db.raw
+    .prepare(
+      "INSERT INTO plans (id, name, monthly_price_cents, included_members, created_at) VALUES ('late-pro', 'Late Pro', NULL, 5, ?)",
+    )
+    .run(new Date().toISOString());
+  for (const profileId of ["quota-v1", "quota-v2-large-base"]) {
+    db.raw
+      .prepare("INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES (?, 'late-pro', 20000)")
+      .run(profileId);
+  }
+}
+
 /** A DB whose only failing statement is the deferred-billing scan. */
 function withBillingFault(db: TestD1): TestD1 {
   return new Proxy(db, {
@@ -320,5 +390,67 @@ describe("scheduled due-event reconciliation", () => {
     // billing fault did not abort the invocation.
     expect(infoEvents).toContain("ops_lifecycle_reconcile");
     expect(pendingDeferred(db)).toBe(1);
+  });
+});
+
+describe("due selection keeps retries and fresh work in the same batch", () => {
+  test("50 repairable retries and 100 new due rows are both served in one tick", async () => {
+    const now = new Date();
+    const deliveredAt = new Date(now.getTime() - 3_600_000);
+    const db = createMigratedTestD1();
+
+    // The retry rows fail on the first tick: their plan is not priceable yet.
+    const retryStart = new Date(now.getTime() - 240_000).toISOString();
+    for (let index = 0; index < 50; index++) {
+      await seedDeferredStarted(db, `ws-retry-${index}`, "late-pro", retryStart, deliveredAt);
+    }
+    // A full batch of brand-new due work arrives at the same time. Its period
+    // starts close to the write clock, so the catalog can price it.
+    const freshStart = new Date(now.getTime() - 60_000).toISOString();
+    for (let index = 0; index < 100; index++) {
+      await seedDeferredStarted(db, `ws-fresh-${index}`, "pro", freshStart, deliveredAt);
+    }
+
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+    // One batch contained BOTH kinds: 50 retries were attempted (and failed)
+    // while the fresh half was applied.
+    expect(
+      db.raw
+        .query("SELECT COUNT(*) AS n FROM billing_deferred_events WHERE last_attempt_at IS NOT NULL")
+        .get(),
+    ).toEqual({ n: 100 });
+    expect(appliedAt(db, freshStart)).toBe(50);
+    expect(appliedAt(db, retryStart)).toBe(0);
+
+    // The configuration fault is fixed; the next tick must retry them.
+    enableLatePro(db);
+    await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+    expect(appliedAt(db, retryStart)).toBe(50);
+    expect(appliedAt(db, freshStart)).toBe(100);
+  });
+
+  test("a repaired retry is served within a bounded number of ticks while 100 new rows arrive each tick", async () => {
+    const now = new Date();
+    const deliveredAt = new Date(now.getTime() - 3_600_000);
+    const db = createMigratedTestD1();
+    const retryStart = new Date(now.getTime() - 240_000).toISOString();
+    for (let index = 0; index < 50; index++) {
+      await seedDeferredStarted(db, `ws-retry-${index}`, "late-pro", retryStart, deliveredAt);
+    }
+
+    const tick = async (index: number): Promise<void> => {
+      const freshStart = new Date(now.getTime() - 60_000 + index * 1000).toISOString();
+      for (let row = 0; row < 100; row++) {
+        await seedDeferredStarted(db, `ws-fresh-${index}-${row}`, "pro", freshStart, deliveredAt);
+      }
+      await worker.scheduled(NOOP_CONTROLLER, envFor(db, "saas"), NOOP_CTX);
+    };
+
+    await tick(0);
+    expect(appliedAt(db, retryStart)).toBe(0);
+    enableLatePro(db);
+    // Exactly one further tick, even though 100 more rows arrived for it.
+    await tick(1);
+    expect(appliedAt(db, retryStart)).toBe(50);
   });
 });
