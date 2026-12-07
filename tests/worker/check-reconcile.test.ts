@@ -7213,4 +7213,61 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(row.holder).toBe(before.holder);
     expect(row.next_attempt_ms).toBe(before.next_attempt_ms);
   });
+  test("QC3-04 the first read after a claim yields instead of reading on", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db, { headSha: "b".repeat(40) });
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    let clock = T0;
+    let ownershipReads = 0;
+    let checkReads = 0;
+    let proofReads = 0;
+    // The FIRST read after the claim crosses the debt window: nothing after it
+    // may run, and the claim is left to expire (no deferral, no extension).
+    const dbProxy = {
+      prepare: (sql: string) => {
+        const statement = db.prepare(sql);
+        if (sql.includes("AND holder = ?") && sql.includes("AND lease_until_ms > ?")) {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === attempt.identity.attemptId && ownershipReads === 0) {
+              ownershipReads += 1;
+              clock = T0 + 600;
+            }
+            return bind(...args);
+          };
+        }
+        if (sql.trim() === "SELECT * FROM review_checks WHERE id = ?") {
+          const bind = statement.bind.bind(statement);
+          statement.bind = (...args: unknown[]) => {
+            if (args[0] === attempt.identity.attemptId) checkReads += 1;
+            return bind(...args);
+          };
+        }
+        if (sql.includes("SELECT proof_json FROM review_publications")) proofReads += 1;
+        return statement;
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    expect(ownershipReads).toBe(1);
+    expect(checkReads).toBe(0);
+    expect(proofReads).toBe(0);
+    // The claim is not deferred or extended; it simply expires.
+    const row = await rawRow(db, attempt.identity.attemptId);
+    expect(row.next_attempt_ms).toBeNull();
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
 });
