@@ -23,6 +23,7 @@ import {
   readRuntime,
   saveSweepSettings,
   setAttemptCap,
+  setBillingPastDueGrace,
   saveReconcileSettings,
   setCheckBudgets,
   setCommentClaimSettings,
@@ -35,6 +36,7 @@ import {
   useLoaded,
   type AdmissionDropCounts,
   type AttemptCapConfig,
+  type BillingPastDueGraceConfig,
   type CheckBudgetConfig,
   type CommentClaimConfig,
   type DurationPercentiles,
@@ -399,6 +401,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [seatSeatsDraft, setSeatSeatsDraft] = useState<string | null>(null);
   const [lostReplyDraft, setLostReplyDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
+  const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
   const [attemptCapConfirming, setAttemptCapConfirming] = useState(false);
   const [attemptCapSaveUnknown, setAttemptCapSaveUnknown] = useState(false);
@@ -416,6 +419,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const seatSettingsSignal = useSaveSignal();
   const lostReplySignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
+  const billingGraceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
   const maintenanceSignal = useSaveSignal();
   const [notice, setNotice] = useState<{
@@ -431,6 +435,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "seatSettings"
       | "lostReplySettle"
       | "proAppLimit"
+      | "billingPastDueGraceHours"
       | "attemptCap"
       | "maintenance";
   } | null>(null);
@@ -772,6 +777,45 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveBillingGrace(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: BillingPastDueGraceConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, billingGraceDraft)) return;
+    const hours = Number((billingGraceDraft ?? String(stored.hours)).trim());
+    setBusy(true);
+    setNotice(null);
+    billingGraceSignal.start();
+    try {
+      const saved = await setBillingPastDueGrace(hours);
+      update((data) => ({
+        ...data,
+        billingPastDueGraceHours: { ...stored, hours: saved, degraded: false },
+      }));
+      setBillingGraceDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.billingGraceSaved"),
+        source: "billingPastDueGraceHours",
+      });
+      billingGraceSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.billingGraceFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "billingPastDueGraceHours",
+      });
+      billingGraceSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function confirmAttemptCap(echo: number | null): Promise<boolean> {
     const fresh = await readRuntime().catch(() => null);
     if (!fresh?.attemptCap) return false;
@@ -897,6 +941,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const attemptCap = data.attemptCap;
           const lostReplySettle = data.lostReplySettle;
           const proAppLimit = data.proAppLimit;
+          const billingGrace = data.billingPastDueGraceHours;
           const routeWorkflow = data.routeWorkflow;
           const drops = data.admissionDrops24h;
           const queue = data.queue;
@@ -1122,6 +1167,71 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 {proAppLimit.degraded ? null : (
                   <p className="mt-2 text-xs text-muted-foreground" data-pro-app-limit="current">
                     {t(locale, "admin.runtime.proAppLimitCurrent", { value: proAppLimit.value })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {billingGrace === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.billingGraceTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.billingGraceDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-billing-grace="range">
+                  {t(locale, "admin.runtime.billingGraceRange", {
+                    min: billingGrace.min,
+                    max: billingGrace.max,
+                  })}
+                </p>
+                {notice?.source === "billingPastDueGraceHours" ? (
+                  <CardOutcome notice={notice} status={billingGraceSignal.status} />
+                ) : null}
+                {billingGrace.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.billingGraceUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveBillingGrace(event, billingGrace)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="billing-grace-hours">
+                      {t(locale, "admin.runtime.billingGraceLabel")}
+                    </label>
+                    <Input
+                      id="billing-grace-hours"
+                      type="number"
+                      min={billingGrace.min}
+                      max={billingGrace.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      value={billingGraceDraft ?? (billingGrace.degraded ? "" : String(billingGrace.hours))}
+                      onChange={(event) => setBillingGraceDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={billingGraceSignal.status === "idle" ? undefined : billingGraceSignal.status}
+                  >
+                    {t(locale, "admin.runtime.billingGraceSave")}
+                  </Button>
+                  <SaveInFlight show={billingGraceSignal.status === "loading"} locale={locale} />
+                  {billingGrace.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {billingGrace.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-billing-grace="current">
+                    {t(locale, "admin.runtime.billingGraceCurrent", { hours: billingGrace.hours })}
                   </p>
                 )}
               </CardContent>

@@ -1,0 +1,15 @@
+-- 0147_billing_deferred_catalog_version.sql — the price an accepted deferral
+-- was acknowledged under.
+--
+-- Admission resolves the catalog snapshot for a future period before it
+-- schedules the deferral, but that id was previously discarded. Activation
+-- therefore re-resolved the period: a quota publication after acknowledgement
+-- could change the terms, and the answer depended on whether activation landed
+-- inside the five-minute first-snapshot window. The deferral now carries the
+-- snapshot id admission selected, and activation uses it verbatim, so an
+-- accepted delivery keeps the terms it was accepted under. The original hashed
+-- payload is never rewritten.
+--
+-- Nullable: deferrals recorded before this migration fall back to the existing
+-- resolution path.
+ALTER TABLE billing_deferred_events ADD COLUMN catalog_version_id TEXT REFERENCES billing_catalog_versions(id);

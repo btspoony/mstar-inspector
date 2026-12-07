@@ -245,6 +245,7 @@ describe("the price calculation fails closed", () => {
     effectiveFrom: NOW,
     base: { quick: 50, default: 100, deep: 300 },
     rpPerCredit: 1000,
+    byokRateBps: 500,
   };
 
   test("a max-valid multiplier prices representably", () => {

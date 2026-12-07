@@ -72,6 +72,17 @@ export const enAdmin = {
       proAppLimitCurrent: "Effective for new Apps: {value}.",
       proAppLimitUnreadable:
         "The stored Pro App cap could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      billingGraceTitle: "Past-due grace",
+      billingGraceDescription:
+        "How long a tenant whose payment failed keeps access before the subscription expires. The deadline is pinned when a payment fails, so a change applies to later failures.",
+      billingGraceLabel: "Grace (hours)",
+      billingGraceRange: "Accepted range: {min}–{max} hours. A value outside it is refused.",
+      billingGraceSave: "Save",
+      billingGraceSaved: "Saved.",
+      billingGraceFailed: "Could not change the past-due grace window.",
+      billingGraceCurrent: "Pinned on the next past-due event: {hours} hours.",
+      billingGraceUnreadable:
+        "The stored past-due grace window could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       checkTitle: "Check budgets",
       checkDescription:
         "How long the review waits on its GitHub Check: the terminalize hook and the single terminal update. The review is never blocked past these bounds.",
@@ -399,6 +410,11 @@ export const enAdmin = {
       fieldBaseStandard: "Standard weight (RP)",
       fieldBaseDeep: "Deep weight (RP)",
       fieldRpPerCredit: "RP per credit",
+      fieldByokRate: "BYOK rate",
+      byokRateHint:
+        "A decimal from 0 to 0.15 with at most four decimal places — the share of a level weight a review on the workspace's own key is priced at.",
+      byokRatePrecision: "At most four decimal places: 0.0001 is the smallest positive rate a version can store.",
+      byokRateDomain: "Enter a decimal from 0 to 0.15.",
       fieldMonthlyRp: "Monthly RP · {plan}",
       monthlyRpHint: "Leave blank for no monthly limit.",
       detailsShowToggle: "v{version} — show the numbers this version publishes",
@@ -406,6 +422,7 @@ export const enAdmin = {
       detailsTitle: "What this version publishes",
       detailsWeights: "Level weights — quick {quick} · standard {standard} · deep {deep}",
       detailsRpPerCredit: "RP per credit: {value}",
+      detailsByokRate: "BYOK rate: {rate}",
       detailsCeiling: "{plan}: {ceiling} RP monthly",
       detailsUnlimited: "unlimited",
       detailsNotCovered: "{plan}: not covered by this version",

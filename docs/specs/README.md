@@ -4,6 +4,7 @@ These specifications describe current contracts; decision history lives in the A
 
 | Class | Specification |
 |---|---|
+| Architecture | [Billing and Credits](architecture/billing-and-credits.md) |
 | Architecture | [Entitlement and deployment modes](architecture/entitlement-and-deployment-modes.md) |
 | Architecture | [Operator admin surface](architecture/operator-admin-surface.md) |
 | Architecture | [GitHub review comment mapping](architecture/github-review-comment-mapping.md) |

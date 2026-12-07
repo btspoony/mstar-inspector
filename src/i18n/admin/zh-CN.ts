@@ -68,6 +68,17 @@ export const zhCNAdmin: AdminDictionary = {
       proAppLimitCurrent: "对新 App 生效的上限：{value}。",
       proAppLimitUnreadable:
         "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      billingGraceTitle: "逾期宽限期",
+      billingGraceDescription:
+        "付款失败的租户在订阅到期之前可继续使用的时长。宽限截止时间在付款失败时确定，因此修改只对之后的失败生效。",
+      billingGraceLabel: "宽限期（小时）",
+      billingGraceRange: "允许范围：{min}–{max} 小时。超出范围的值会被拒绝。",
+      billingGraceSave: "保存",
+      billingGraceSaved: "已保存。",
+      billingGraceFailed: "修改逾期宽限期失败。",
+      billingGraceCurrent: "下一次逾期事件生效值：{hours} 小时。",
+      billingGraceUnreadable:
+        "无法读取已存储的逾期宽限期，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       checkTitle: "检查预算",
       checkDescription:
         "审查等待其 GitHub Check 的时长：terminalize hook 与唯一一次终态 update。审查不会被这两个上限阻塞。",
@@ -385,6 +396,11 @@ export const zhCNAdmin: AdminDictionary = {
       fieldBaseStandard: "标准权重（RP）",
       fieldBaseDeep: "深度权重（RP）",
       fieldRpPerCredit: "每额度 RP",
+      fieldByokRate: "BYOK 费率",
+      byokRateHint:
+        "0 到 0.15 之间的小数，最多四位——工作区自有密钥上的审查按级别权重乘以该比例计价。",
+      byokRatePrecision: "最多四位小数：0.0001 是版本能存储的最小正费率。",
+      byokRateDomain: "请输入 0 到 0.15 之间的小数。",
       fieldMonthlyRp: "每月 RP · {plan}",
       monthlyRpHint: "留空表示不设月度上限。",
       detailsShowToggle: "v{version}——显示此版本发布的数值",
@@ -392,6 +408,7 @@ export const zhCNAdmin: AdminDictionary = {
       detailsTitle: "此版本发布的数值",
       detailsWeights: "级别权重——快速 {quick} · 标准 {standard} · 深度 {deep}",
       detailsRpPerCredit: "每额度 RP：{value}",
+      detailsByokRate: "BYOK 费率：{rate}",
       detailsCeiling: "{plan}：{ceiling} RP / 月",
       detailsUnlimited: "无上限",
       detailsNotCovered: "{plan}：此版本不覆盖",

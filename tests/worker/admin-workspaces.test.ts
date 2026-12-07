@@ -132,7 +132,7 @@ function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
 async function api(
   db: TestD1,
   init: {
-    method: "GET" | "PATCH";
+    method: "GET" | "PATCH" | "POST";
     path: string;
     body?: string;
     login?: string | null;
@@ -876,5 +876,162 @@ describe("GET /_internal_admin/api/workspaces paging", () => {
     expect(body.workspaces.map((row) => row.id)).toEqual(["ws-guild"]);
     expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
     expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+  });
+});
+
+describe("POST /_internal_admin/api/workspaces/:id/credit-grants", () => {
+  test("201 mints one audited comp lot and never a top-up purchase", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    const res = await api(db, {
+      method: "POST",
+      path: "/api/workspaces/ws-alpha/credit-grants",
+      body: JSON.stringify({
+        amountMicros: 25_000_000,
+        expiresAt: "2027-01-05T00:00:00.000Z",
+        reason: "support courtesy",
+      }),
+    });
+    expect(res.status).toBe(201);
+    type GrantResponse = { grantId: string; workspaceId: string; amountMicros: number; expiresAt: string | null };
+    const body = (await res.json()) as GrantResponse;
+    expect(Object.keys(body).sort()).toEqual(["amountMicros", "expiresAt", "grantId", "workspaceId"]);
+    expect(body.amountMicros).toBe(25_000_000);
+
+    const lots = db.raw
+      .prepare("SELECT id, source, granted_micros, remaining_micros, expires_at FROM billing_credit_lots")
+      .all() as Array<{ id: string; source: string; granted_micros: number; remaining_micros: number; expires_at: string | null }>;
+    expect(lots).toEqual([
+      {
+        id: `comp:${body.grantId}`,
+        source: "comp",
+        granted_micros: 25_000_000,
+        remaining_micros: 25_000_000,
+        expires_at: "2027-01-05T00:00:00.000Z",
+      },
+    ]);
+    expect(auditRows(db).map((row) => row.action)).toEqual(["workspace.credit.grant"]);
+  });
+
+  test("a malformed amount, a missing reason, a past expiry and an unknown workspace write nothing", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    const bodies: unknown[] = [
+      { reason: "no amount" },
+      { amountMicros: 0, reason: "zero" },
+      { amountMicros: -5, reason: "negative" },
+      { amountMicros: 1.5, reason: "fraction" },
+      { amountMicros: 1000 },
+      { amountMicros: 1000, reason: "   " },
+      { amountMicros: 1000, reason: "past", expiresAt: "2020-01-01T00:00:00.000Z" },
+      { amountMicros: 1000, reason: "junk", expiresAt: "not-a-time" },
+    ];
+    for (const body of bodies) {
+      const res = await api(db, {
+        method: "POST",
+        path: "/api/workspaces/ws-alpha/credit-grants",
+        body: JSON.stringify(body),
+      });
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+
+    const unknown = await api(db, {
+      method: "POST",
+      path: "/api/workspaces/ws-ghost/credit-grants",
+      body: JSON.stringify({ amountMicros: 1000, reason: "why" }),
+    });
+    expect(unknown.status).toBe(404);
+
+    // A reason the canonical contract refuses is a client error, never a 500.
+    const tooLong = await api(db, {
+      method: "POST",
+      path: "/api/workspaces/ws-alpha/credit-grants",
+      body: JSON.stringify({ amountMicros: 1000, reason: "x".repeat(501) }),
+    });
+    expect(tooLong.status).toBe(400);
+    expect(((await tooLong.json()) as { error: string }).error).toContain("invalid credit grant");
+
+    expect(count(db, "SELECT COUNT(*) AS n FROM billing_credit_lots")).toBe(0);
+    expect(count(db, "SELECT COUNT(*) AS n FROM billing_events")).toBe(0);
+    expect(auditRows(db)).toEqual([]);
+  });
+});
+
+describe("operator plan assignment resets the provider period", () => {
+  test("a refunded, past-due, canceled workspace starts current on the new plan and keeps its lots", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    insertWorkspace(db, { id: "ws-alpha", name: "Alpha", createdAt: STAMP });
+
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at, subscription_ref,
+           catalog_version_id, current_period_start, current_period_end,
+           cancel_at_period_end, payment_status, grace_until, refunded_cents
+         ) VALUES (?, 'pro', 'active', ?, ?, 'sub-1', NULL, ?, ?, 1, 'past_due', ?, 1500)`,
+      )
+      .run("ws-alpha", STAMP, STAMP, STAMP, liveFromNow(), liveFromNow());
+    for (const [id, source, remaining, sequence] of [
+      ["comp:kept", "comp", 400_000, 1],
+      ["subscription:sub-1", "subscription", 900_000, 2],
+      ["topup:kept", "top_up", 300_000, 3],
+    ] as const) {
+      db.raw
+        .prepare(
+          `INSERT INTO billing_credit_lots (
+             id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+             sequence, catalog_version_id, source_ref, created_at
+           ) VALUES (?, 'ws-alpha', ?, ?, ?, NULL, ?, NULL, NULL, ?)`,
+        )
+        .run(id, source, remaining, remaining, sequence, STAMP);
+    }
+
+    const res = await api(db, {
+      method: "PATCH",
+      path: "/api/workspaces/ws-alpha/plan",
+      body: JSON.stringify({ planId: "unlimited" }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ workspaceId: "ws-alpha", planId: "unlimited" });
+
+    const row = db.raw
+      .prepare(
+        `SELECT plan_id, status, subscription_ref, catalog_version_id, current_period_start,
+                current_period_end, cancel_at_period_end, payment_status, grace_until, refunded_cents
+           FROM workspace_subscriptions WHERE workspace_id = 'ws-alpha'`,
+      )
+      .get("ws-alpha");
+    expect(row).toEqual({
+      plan_id: "unlimited",
+      status: "active",
+      subscription_ref: null,
+      catalog_version_id: null,
+      current_period_start: null,
+      current_period_end: null,
+      cancel_at_period_end: 0,
+      payment_status: "current",
+      grace_until: null,
+      refunded_cents: 0,
+    });
+
+    // The replaced provider period's allowance is closed with it; comp and
+    // top-up lots stay spendable and every ledger row stays readable.
+    const lots = db.raw
+      .prepare("SELECT id, remaining_micros FROM billing_credit_lots ORDER BY id")
+      .all() as Array<{ id: string; remaining_micros: number }>;
+    expect(lots).toEqual([
+      { id: "comp:kept", remaining_micros: 400_000 },
+      { id: "subscription:sub-1", remaining_micros: 0 },
+      { id: "topup:kept", remaining_micros: 300_000 },
+    ]);
+    const expireEntry = db.raw
+      .prepare("SELECT kind, amount_micros FROM billing_credit_entries WHERE lot_id = 'subscription:sub-1'")
+      .get() as { kind: string; amount_micros: number } | null;
+    expect(expireEntry).toEqual({ kind: "expire", amount_micros: -900_000 });
   });
 });

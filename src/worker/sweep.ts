@@ -13,6 +13,7 @@ import { expireLapsedInvites } from "../dashboard/invite-store";
 import { getMaintenanceMode, getSweepSettings, maintenanceClosed, reviewRunState } from "../dashboard/runtime-config-store";
 import { retryMaintenanceReplay } from "../admin/maintenance-replay";
 import { pruneExpiredInflight } from "../store/inflight-store";
+import { expireCreditLots, releaseExpiredCreditHolds } from "../store/billing-credits";
 import {
   MAINTENANCE_DEFERRED_STAGE,
   PAGING_EXCLUDED_STAGES,
@@ -21,6 +22,7 @@ import {
 import { QUOTA_STAGE } from "../contracts/failure-stages";
 import { REVIEW_HALT_CODES } from "../contracts/failure-codes";
 import type { D1Like } from "../store/types";
+import type { DeploymentMode } from "./env";
 import type { WebhookStageWarnLog } from "./handlers";
 
 /**
@@ -113,6 +115,8 @@ export type SweepWarnFields = Omit<WebhookStageWarnLog, "event" | "reason"> & {
     | "ops_lifecycle_reconcile_failed"
     | "ops_check_reconcile_failed"
     | "ops_route_reconcile_failed"
+    | "ops_billing_due_reconcile_failed"
+    | "ops_billing_due_reconcile_capped"
     | "maintenance_skip";
 };
 
@@ -171,6 +175,17 @@ export type SweepInflightFields =
   | { event: "inflight_prune_failed"; detail: string };
 
 /**
+ * Credit-lot expiry and stale-hold release (billing schema 0142). Both are
+ * balance-shaped janitors: a quiet run logs nothing, and either failure is a
+ * warn that leaves the lane for the next tick instead of failing the sweep.
+ */
+export type SweepCreditFields =
+  | { event: "credit_lots_expired"; expired: number }
+  | { event: "credit_lots_expire_failed"; detail: string }
+  | { event: "credit_holds_released"; released: number }
+  | { event: "credit_holds_release_failed"; detail: string };
+
+/**
  * The sweep only ever warns: a quiet system logs nothing. A warn-only view
  * of the consumer log channel — the `msg` parameter type is derived from
  * `ConsumerLog["warn"]` so the call shape cannot drift; the field union is
@@ -189,6 +204,7 @@ export type SweepLog = {
       | SweepCommentClaimFields
       | SweepMaintenanceReplayFields
       | SweepInflightFields
+      | SweepCreditFields
       | CommentClaimSettingsLogFields,
     msg?: Parameters<ConsumerLog["warn"]>[1],
   ) => void;
@@ -239,6 +255,14 @@ export type SweepDeps = {
   fetchImpl?: typeof fetch;
   log?: SweepLog;
   queue?: Queue<ReviewJobPayload>;
+  /**
+   * The deployment shape the Credit lanes belong to. Billing tables exist in
+   * both shapes, but only a SaaS deployment meters Credits; self-hosted keeps
+   * the non-billing housekeeping and reads and writes no billing row at all.
+   * Defaults to `"saas"` so a unit caller that does not care keeps today's
+   * behaviour; the scheduled handler always passes the resolved mode.
+   */
+  mode?: DeploymentMode;
 };
 
 export type SweepResult = {
@@ -396,6 +420,35 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       { event: "inflight_prune_failed", detail: warnDetail(error, deps.alertUrl) },
       "review_inflight purge failed — continuing",
     );
+  }
+  // Credit housekeeping is SaaS-only: a self-hosted deployment runs no billing
+  // metering, so it must not read or write a billing row on its schedule. One
+  // instant serves both lanes so expiry and hold release agree on "now"; each is
+  // warn-only and capped, leaving the rest for the next tick.
+  if ((deps.mode ?? "saas") === "saas") {
+    const creditNow = new Date();
+    try {
+      const expired = await expireCreditLots(db, creditNow);
+      if (expired > 0) {
+        log.warn({ event: "credit_lots_expired", expired }, "billing Credit lot expiry sweep");
+      }
+    } catch (error) {
+      log.warn(
+        { event: "credit_lots_expire_failed", detail: warnDetail(error, deps.alertUrl) },
+        "billing Credit lot expiry sweep failed — continuing",
+      );
+    }
+    try {
+      const released = await releaseExpiredCreditHolds(db, creditNow);
+      if (released > 0) {
+        log.warn({ event: "credit_holds_released", released }, "billing stale Credit hold release");
+      }
+    } catch (error) {
+      log.warn(
+        { event: "credit_holds_release_failed", detail: warnDetail(error, deps.alertUrl) },
+        "billing stale Credit hold release failed — continuing",
+      );
+    }
   }
   if (deps.queue !== undefined) {
     const queue = deps.queue;

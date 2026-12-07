@@ -48,7 +48,14 @@
  * exactly how a writer and a reader drift apart. WRITERS apply it; READERS
  * accept a stored row under {@link isStoredRpPerCredit}, because a rate
  * authored before this bound existed must not turn the page into a load error.
+ *
+ * The BYOK rate is the profile's own-key factor in integer basis points: a
+ * review through the workspace's key is priced from a level weight scaled by
+ * `byokRateBps / 10_000`. Unlike the older columns it was born with its CHECK,
+ * so one domain serves writers and readers ({@link isByokRateBps}).
  */
+import { BYOK_RATE_MAX_BPS } from "./billing";
+
 export const RP_CEILING_MAX = 1_000_000_000;
 export const QUOTA_BASE_MAX = 300;
 export const BOT_MULTIPLIER_MAX = 1_000;
@@ -183,4 +190,19 @@ export function isRpPerCredit(value: unknown): value is number {
  */
 export function isStoredRpPerCredit(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+/**
+ * The domain of a profile's BYOK rate: integer basis points from 0 (a free
+ * own-key review) to `BYOK_RATE_MAX_BPS` (0.15). Writers and the stored-row
+ * CHECK apply the same bounds, so there is no wider read domain to drift from;
+ * fractions, negatives, non-numbers and values past the bound fail.
+ */
+export function isByokRateBps(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= BYOK_RATE_MAX_BPS
+  );
 }

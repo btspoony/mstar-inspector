@@ -5,6 +5,7 @@ import { defaultSweepLog, runSweep } from "./sweep";
 import { reconcileReviewLifecycle } from "./lifecycle-reconcile";
 import { reconcileReviewChecks } from "./check-reconcile";
 import { reconcileReviewRoute } from "../pipeline/route-reconcile";
+import { applyDueBillingEvents, BILLING_DUE_ROW_CAP } from "../store/billing-events";
 import { redactSecrets } from "../pipeline/redact";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import { IDEMPOTENCY_SECONDS } from "../contracts/idem";
@@ -69,9 +70,16 @@ import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
+import { billingApp } from "./billing-events";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
+/**
+ * The canonical billing-event intake rides the SaaS app BEFORE the SPA
+ * fallback and answers 404 on its own in self-hosted mode, so every other
+ * deployment shape is untouched.
+ */
+app.route("/", billingApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
@@ -1080,6 +1088,34 @@ const saasApp = new Hono<{ Bindings: Env }>()
  */
 export const CHECK_RECOVERY_CRON = "* * * * *";
 
+/**
+ * Apply the deferred billing events that have come due. SaaS only: a
+ * self-hosted deployment has no billing inbox, and the free workspace never
+ * needs one.
+ *
+ * ONE scan per tick, capped at `BILLING_DUE_ROW_CAP` rows: a backlog drains
+ * across ticks, and a row whose application keeps failing is retried on a
+ * later tick rather than being re-scanned in the same invocation. A failure is
+ * logged and swallowed — the rows keep their `applied_at` unset.
+ */
+async function reconcileDueBillingEvents(db: D1Database): Promise<void> {
+  const result = await applyDueBillingEvents(db, new Date(), BILLING_DUE_ROW_CAP);
+  if (result.examined === 0) return;
+  if (result.examined === BILLING_DUE_ROW_CAP) {
+    defaultSweepLog.warn(
+      {
+        event: "ops_billing_due_reconcile_capped",
+        detail: `row cap ${BILLING_DUE_ROW_CAP} reached — the next tick continues`,
+      },
+      "deferred billing events remain due past the row cap",
+    );
+  }
+  defaultSweepLog.info?.(
+    { event: "ops_billing_due_reconcile", ...result },
+    "deferred billing events reconciled",
+  );
+}
+
 async function runCheckReconcileStage(
   env: ScheduledEnv,
   waitUntil?: (promise: Promise<unknown>) => void,
@@ -1230,8 +1266,25 @@ export default {
       );
       return;
     }
+    if ((env as Env).DEPLOYMENT_MODE === "saas") {
+      try {
+        await reconcileDueBillingEvents(db);
+      } catch (error) {
+        defaultSweepLog.warn(
+          {
+            event: "ops_billing_due_reconcile_failed",
+            detail: redactSecrets(error instanceof Error ? error.message : String(error)),
+          },
+          "deferred billing reconciliation failed",
+        );
+      }
+    }
     try {
-      await runSweep(db, { alertUrl: env.ALERT_WEBHOOK_URL, queue: env.REVIEW_QUEUE });
+      await runSweep(db, {
+        alertUrl: env.ALERT_WEBHOOK_URL,
+        queue: env.REVIEW_QUEUE,
+        mode: (env as Env).DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted",
+      });
     } catch (error) {
       defaultSweepLog.warn(
         {

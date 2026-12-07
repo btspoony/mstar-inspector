@@ -532,3 +532,18 @@ describe("App/Bot IA contract keys (Task 4)", () => {
     }
   });
 });
+
+describe("admin quota BYOK rate copy", () => {
+  // The operator sets a decimal, the wire stores basis points; the decimal is
+  // the only form the console may print back.
+  test("both locales state the rate as a decimal within the 0.15 ceiling", () => {
+    for (const locale of LOCALES) {
+      expect(t(locale, "admin.quotaVersions.detailsByokRate", { rate: "0.05" })).toContain("0.05");
+      const hint = t(locale, "admin.quotaVersions.byokRateHint");
+      expect(hint).toContain("0.15");
+      // The smallest positive rate is the precision the console promises; 0 is
+      // a legal rate of its own and is not what this sentence bounds.
+      expect(t(locale, "admin.quotaVersions.byokRatePrecision")).toContain("0.0001");
+    }
+  });
+});

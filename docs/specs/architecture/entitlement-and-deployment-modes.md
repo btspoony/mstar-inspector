@@ -2,7 +2,7 @@
 
 ## Scope
 
-Plan catalogue, nullable seat limits, membership-based free slots, and SaaS/self-hosted boundaries.
+Plan catalogue, nullable seat limits, membership-based free slots, and SaaS/self-hosted boundaries. It also states the boundary between RP metering and SaaS Credit authorization; the commercial design behind that authorization is in [billing and Credits](billing-and-credits.md).
 
 ## Current state
 ### 1. Plan catalogue
@@ -271,6 +271,13 @@ executed it (`usage_events.bot_id`, migration `0117_usage_events_bot_id.sql`),
 written in the SAME statement that mints the row's `seq`, so the attempt
 ordinal, its charge and its bot can never disagree.
 
+Two paths produce that row. The **RP-only path** has no Credit authorization:
+`self-hosted`, the operator-assigned `unlimited` tier, and any charge that
+carries no authorization. The **commercial SaaS path** settles against a pinned
+Credit authorization. The bullets below state which path their month-binding
+and failure rules govern; where they do not say otherwise, the pricing fact is
+common to both.
+
 - **The price.** `rp = max(1, ceil(base(level) × multiplier))`. `base` is the
   judging profile's weight for the review level — 50 / 100 / 300 RP for
   Quick / Standard / Deep (`quota_profiles.base_quick`, `base_standard`,
@@ -288,8 +295,11 @@ ordinal, its charge and its bot can never disagree.
   is chosen from a fixed allow-list (`base_quick` / `base_standard` /
   `base_deep`), never from caller input.
 - **One price, two spellings.** `rpFor` (pure) answers the enqueue verdict and
-  every face; the metering batch spells the same rule in SQL because the
-  binding, the price and the row must commit together. Nothing carries a price
+  every face. The RP-only metering batch spells the same rule in SQL and binds
+  the month's profile, because the binding, the price and the row must commit
+  together. A commercial SaaS settlement prices RP from the authorization's
+  pinned profile in the same batch as its hold, Credit entries and usage row,
+  and writes no binding. Nothing carries a price
   on the queue message, so the charge always describes what actually ran. The
   strength is the target's `review_level` (`parseTargetReviewLevel`, falling
   back to the operator default only when the row states none — the same read
@@ -314,12 +324,13 @@ ordinal, its charge and its bot can never disagree.
   `source = 'shared'` rows. On top of it sits the bot's own ceiling:
   `bot_quota_overrides.monthly_rp` for that workspace when present, else
   `review_bots.monthly_rp`, else none. `null` is unlimited at either level.
-- **The month.** A workspace's month is pinned to one profile by
+- **The month binding is an RP-only fact.** On a charge with no Credit
+  authorization, a workspace's month is pinned to one profile by
   `workspace_quota_binding (workspace_id, month, profile_id)`, primary key
-  `(workspace_id, month)`. The metering batch is its ONE writer: the same batch
-  that appends a workspace's first usage row of a month inserts the binding for
-  the profile in force at that instant, `INSERT OR IGNORE`, so two racing first
-  meterings converge on one row. Every reader resolves through
+  `(workspace_id, month)`. The RP-only metering batch is its ONE writer: the
+  same batch that appends a workspace's first usage row of a month inserts the
+  binding for the profile in force at that instant, `INSERT OR IGNORE`, so two
+  racing first meterings converge on one row. Every reader resolves through
   `resolveWorkspaceQuotaProfile` and never writes — a binding answers, and with
   no binding the answer is the profile in force now. So a workspace created
   today uses the latest version at its first review, a workspace already
@@ -330,11 +341,19 @@ ordinal, its charge and its bot can never disagree.
   in progress was repriced. A ceiling compares against `SUM(rp)` over the UTC
   calendar month of `usage_events.occurred_at`, in a half-open window from
   `quotaMonth`.
-- **An own bot is metered but never refused.** A bot whose `workspace_id` is the
-  consuming workspace's bypasses both ceilings: the relay selects it by
-  ownership alone, BEFORE any profile read, month sum, ceiling read or
-  capability check. Its RP is still recorded per bot, for display. Metered is
-  not exempt, and a shared bot stays fully metered at both levels.
+- **A commercial settlement pins its profile instead.** `authorizeReviewExecution`
+  resolves the profile governing the workspace-month at the authorization
+  instant, pins it on the hold, and `chargeUsage` prices RP from that pin. The
+  commercial batch neither reads nor writes `workspace_quota_binding`: a
+  month's binding cannot override the authorization, and an authorization
+  cannot pin a month for later reviews.
+- **An own bot is metered but never refused for RP quota.** A bot whose
+  `workspace_id` is the consuming workspace's bypasses both ceilings: the relay
+  selects it by ownership alone, BEFORE any profile read, month sum, ceiling
+  read or capability check. Its RP is still recorded per bot, for display.
+  Metered is not exempt, and a shared bot stays fully metered at both levels.
+  This exemption is about the RP ceiling only: a commercial own-bot review still
+  needs its Credit authorization and can be refused for insufficient Credits.
 - **`0` is the pre-metering sentinel.** `rpFor` is `>= 1` by construction, so no
   metered row can hold 0: rows written before the column default to 0 and
   contribute nothing to any ceiling, and the column stays non-nullable with no
@@ -387,15 +406,18 @@ ordinal, its charge and its bot can never disagree.
   in force — the one an unbound workspace gets — so a gap inside a version some
   workspace is bound to is not reported there, and a gap in a version that
   neither judges now nor binds a workspace refuses nothing.
-- **Metering never refuses.** The consume-time charge is inside the same error
-  boundary as its insert: when the profile cannot be read there, the review
-  still runs to completion (no retry, no DLQ) and one `usage` failure row
-  records the attempt's token, the charged workspace and the source, so the lost
-  charge is reconcilable. This is the module's own rule — count, never refuse —
-  and it matters most on `self-hosted`, where no enqueue gate exists to have
-  caught the fault first.
+- **RP-only metering never refuses.** On a charge with no Credit
+  authorization, the consume-time charge is inside the same error boundary as
+  its insert: when the profile cannot be read there, the review still runs to
+  completion (no retry, no DLQ) and one `usage` failure row records the
+  attempt's token, the charged workspace and the source, so the lost charge is
+  reconcilable. This is the module's own rule — count, never refuse — and it
+  matters most on `self-hosted`, where no enqueue gate exists to have caught
+  the fault first. A commercial SaaS settlement is not in this rule: its
+  preflight, entitlement check and final debit are financial and fail-closed,
+  so a metering or settlement fault ends the attempt (see below).
 - **`self-hosted` meters, but never refuses for quota.** Started reviews use
-  the same bound-profile pricing and the same `usage_events` write as SaaS,
+  the same profile-based pricing and the same `usage_events` write as SaaS,
   including the charge-time `source` (`byok` or `shared`, migration
   `0065_usage_events_source.sql`). Metering faults follow the non-blocking
   boundary above. Separately, the mode resolves the unlimited plan constant
@@ -421,28 +443,66 @@ before its first read. An operator's `platform.pro_app_limit` change therefore
 reaches the next creation with no deploy, and a malformed stored value degrades
 to `5` rather than refusing App creation.
 
+## SaaS Credit authorization is separate from RP metering
+
+RP metering and commercial Credit authorization answer different questions and
+must not share a failure boundary. Metering records what an execution used;
+Credit authorization decides whether a SaaS review may start and what it costs.
+
+- **RP metering is usage accounting.** On the RP-only path, the enqueue ceiling
+  and the consume-time charge count and record. A metering fault after the
+  review started is logged and one `usage` failure row records the lost charge;
+  it never stops a review that is already running. This remains true on
+  `self-hosted` and on the operator-assigned `unlimited` tier, where no Credit
+  authorization exists.
+- **SaaS Credit authorization is financial.** A commercial execution must win
+  `authorizeReviewExecution` before its sandbox is provisioned, and its Credit
+  debit commits in the same batch as its `usage_events` row. An insufficient
+  balance, an unconfigured paid period, an unpriceable charge or an unproven
+  debit ends the attempt before a runner starts; it is never reported as a
+  degraded metering outcome. Those refusals land on the `quota` or `entitlement`
+  failure stage, not the non-blocking `usage` catch.
+- **The tiers stay distinct.** `self-hosted` is non-commercial: it performs no
+  billing read and debits no Credits. The operator `unlimited` tier is the same
+  non-commercial answer inside SaaS. A sold plan, including one whose review
+  uses the workspace's own bot, is commercial and consumes Credits.
+- **One RP fact, one Credit entry.** `usage_events.rp` remains the internal
+  review-level fact. A Credit consumption references that row through
+  `(review_id, seq)` and its `execution_token`; no token count or provider
+  usage payload enters either ledger. The commercial ledger, FEFO order,
+  refunds and grace are specified in
+  [billing and Credits](billing-and-credits.md).
+
 ## Invariants
 
 - Free slots count memberships, not ownership.
 - `usage_events.rp` is the ceiling's input: the ledger is metering AND the
   evidence the next enqueue is judged on. A row's `rp` is written by the same
   statement as its `seq`, and 0 marks a row that predates the column.
-- `workspace_quota_binding` has ONE writer: the metering batch that appends a
-  workspace's first usage row of the month, which binds that row's profile in
-  the same batch. A second metering in that month writes no binding even when a
-  newer version was published in between, and no reader writes one — a
-  workspace that only opens a quota face holds no binding row.
-- Every reader of a workspace's month goes through `resolveWorkspaceQuotaProfile`;
-  it answers the bound profile, or the profile in force now when the workspace
-  holds no binding, and never writes. Every such reader takes the instant it is
-  deciding for, never a fixed month boundary: that one input yields both the
-  month key and, with no binding for that month, the profile in force.
+- On the RP-only path, `workspace_quota_binding` has ONE writer: the metering
+  batch that appends a workspace's first usage row of the month, which binds
+  that row's profile in the same batch. A second metering in that month writes
+  no binding even when a newer version was published in between, and no reader
+  writes one — a workspace that only opens a quota face holds no binding row.
+  A commercial SaaS settlement neither reads nor writes the binding; its
+  profile is the one pinned on the Credit authorization.
+- Month resolution never writes. A binding answers first; with no binding the
+  answer is the profile in force at the instant the deciding caller passes
+  (`resolveWorkspaceQuotaProfile`, `resolveWorkspaceMonthlyQuota` and
+  `workspaceQuotaProfileWithPlansStatement` apply that shared precedence). The
+  RP-only metering batch instead joins the binding it writes, and a commercial
+  settlement uses the authorization's pin and neither reads nor writes the
+  binding.
 - The price is the executing bot's: `max(1, ceil(base(level) × multiplier))`,
-  with the bot's own `multiplier` and the bound profile's level weights and
-  `rp_per_credit`. No profile column and no key source scales a charge.
-- A workspace's own bot is metered and never refused: the plan month counts
-  `source = 'shared'` rows only, and the relay admits an own bot before any
-  quota read.
+  with the bot's own `multiplier` and the profile's level weights and
+  `rp_per_credit` — the month's bound profile on the RP-only path, the
+  authorization's pinned profile on a commercial settlement. No profile column
+  and no key source scales a charge.
+- A workspace's own bot is metered but never refused by the RP quota gate: the
+  plan month counts `source = 'shared'` rows only, and the relay admits an own
+  bot before any quota read. Commercial Credit authorization is a separate
+  gate: a SaaS own-bot review still needs its Credits and is refused when the
+  balance is insufficient.
 - Workspace soft deletion and `PLATFORM_OPERATORS` / `isPlatformOperator` parsing are unchanged.
 - Unlimited means `null`, never a numeric sentinel.
 - Every plan verdict is minted by `checkEntitlement` in
@@ -464,6 +524,8 @@ to `5` rather than refusing App creation.
 - `src/dashboard/index.ts`: members/invite routes, the target creation refusal (`targetCreateRoute`) and plan rendering.
 - `src/worker/env.ts`: `deploymentModeOf`.
 - `src/store/usage-store.ts`: `chargeUsage` (the one batch: the month's binding plus the priced row), `sumMonthlyRp` (a month's RP, whole or per bot), `readMonthlyRp` and `readMonthlyRpByWorkspace` (the month aggregate and its shared/own split).
+- `src/store/review-credits.ts`: `authorizeReviewExecution` (the pre-start commercial reservation) and `releaseCreditAuthorization`.
+- `src/pipeline/review-attempt-execution.ts`: `preflightPrepareCredit`, `InsufficientCreditsError` and `BillingAuthorizationError` (the financial split from the non-blocking metering boundary).
 - `src/store/quota-store.ts`: `resolveQuotaProfile` (the profile in force), `resolveWorkspaceQuotaProfile` (THE resolver over the binding), `resolveWorkspaceMonthlyQuota`, `readBotMultiplier`, `rpFor`, `quotaMonth`, `quotaSpent`, `quotaStartsOn`.
 - `src/worker/select-review-bot.ts`: `selectReviewBot` (the relay: chain order, own-bot shortcut, plan month then bot month), `readChain`, `readBotCeiling`.
 - `src/dashboard/quota-faces.ts`: the tenant quota face's read of the same resolver.
@@ -477,4 +539,4 @@ to `5` rather than refusing App creation.
 
 ## Change obligations
 
-Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together.
+Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, or which tiers are non-commercial — updates this page and [billing and Credits](billing-and-credits.md) together.

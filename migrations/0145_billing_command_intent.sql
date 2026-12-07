@@ -1,0 +1,32 @@
+-- 0145_billing_command_intent.sql — the client-owned identity of a command.
+--
+-- `billing_gateway_commands.command_id` is minted by the server, so it cannot
+-- express a browser retry: after a LOST response the client never learned an id
+-- and would mint a second financial command on retry. The client therefore owns
+-- an intent key, and the row is claimed under an id derived from
+-- `(workspace, kind, intent_key)` — the existing PRIMARY KEY becomes the atomic
+-- claim, so two simultaneous submissions collide in SQLite instead of in route
+-- logic.
+--
+-- `request_hash` is the hex SHA-256 of the CLIENT payload (not of the outbound
+-- command, which carries a server-resolved catalog snapshot). It is what makes
+-- the claim honest: resubmitting the same key with the same payload replays the
+-- recorded response, while a different payload under that key is a conflict
+-- rather than a second command.
+--
+-- `lease_token` + `lease_until` are the recovery half. A claim is committed as
+-- `pending` BEFORE the send, so a worker killed between those two steps would
+-- otherwise leave the intent in progress forever with no live sender. The lease
+-- names the sender that owns the attempt and when it may be presumed dead; an
+-- expired lease (or a `failed` row) is reclaimed by a compare-and-set, and every
+-- result write is fenced on the token that won it, so a stale sender can never
+-- overwrite the winner's answer. Reclaiming keeps the SAME `command_id` and
+-- resends the ORIGINAL persisted `request`, so a retry after a timeout cannot
+-- present the gateway new terms under an id it already saw.
+--
+-- All four columns are nullable: rows written before this migration were keyed
+-- by a random UUID, so they can never collide with a derived claim, need no
+-- backfill, and stay readable exactly as they were.
+ALTER TABLE billing_gateway_commands ADD COLUMN request_hash TEXT;
+ALTER TABLE billing_gateway_commands ADD COLUMN lease_token TEXT;
+ALTER TABLE billing_gateway_commands ADD COLUMN lease_until TEXT;

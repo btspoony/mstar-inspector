@@ -10,6 +10,7 @@ export type QuotaProfile = {
   effectiveFrom: string;
   base: Record<ReviewLevel, number>;
   rpPerCredit: number;
+  byokRateBps: number;
 };
 
 type QuotaProfileRow = {
@@ -20,6 +21,7 @@ type QuotaProfileRow = {
   base_standard: number;
   base_deep: number;
   rp_per_credit: number;
+  byok_rate_bps: number;
 };
 
 /**
@@ -39,6 +41,7 @@ function quotaProfile(row: QuotaProfileRow): QuotaProfile {
     effectiveFrom: row.effective_from,
     base: { quick: row.base_quick, default: row.base_standard, deep: row.base_deep },
     rpPerCredit: row.rp_per_credit,
+    byokRateBps: row.byok_rate_bps,
   };
 }
 
@@ -48,7 +51,8 @@ const PROFILE_COLUMNS = `id            AS id,
             base_quick    AS base_quick,
             base_standard AS base_standard,
             base_deep     AS base_deep,
-            rp_per_credit AS rp_per_credit`;
+            rp_per_credit AS rp_per_credit,
+            byok_rate_bps AS byok_rate_bps`;
 
 const PROFILE_COLUMNS_P = `p.id            AS id,
             p.version       AS version,
@@ -56,7 +60,8 @@ const PROFILE_COLUMNS_P = `p.id            AS id,
             p.base_quick    AS base_quick,
             p.base_standard AS base_standard,
             p.base_deep     AS base_deep,
-            p.rp_per_credit AS rp_per_credit`;
+            p.rp_per_credit AS rp_per_credit,
+            p.byok_rate_bps AS byok_rate_bps`;
 
 /** The one error an empty `quota_profiles` table produces, on every read path. */
 export const QUOTA_PROFILES_EMPTY_ERROR = "quota_profiles is empty; apply migration 0063_quota_profiles.sql";
@@ -295,7 +300,11 @@ export function planMonthlyRp(
  * the row was written by something else; the caller refuses the delivery rather
  * than metering an unrepresentable amount.
  */
-export function rpFor(level: ReviewLevel, multiplier: number, profile: QuotaProfile): number | null {
+export function rpFor(
+  level: ReviewLevel,
+  multiplier: number,
+  profile: Pick<QuotaProfile, "base">,
+): number | null {
   const rp = Math.max(1, Math.ceil(profile.base[level] * multiplier));
   return isRpPrice(rp) ? rp : null;
 }
@@ -369,6 +378,7 @@ export const QUOTA_PROFILES_SQL = `SELECT p.id            AS id,
               p.base_standard AS base_standard,
               p.base_deep     AS base_deep,
               p.rp_per_credit AS rp_per_credit,
+              p.byok_rate_bps AS byok_rate_bps,
               p.notes         AS notes,
               q.plan_id       AS plan_id,
               q.monthly_rp    AS monthly_rp

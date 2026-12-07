@@ -2,7 +2,7 @@
 
 ## Scope
 
-The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, platform settings, read lists, support grants and audit ledgers.
+The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, platform settings, billing grace and Credits grants, read lists, support grants and audit ledgers.
 
 ## Current state
 ### 1. Identity and authorization
@@ -292,9 +292,9 @@ ceiling row: `monthly_rp = NULL` means unlimited, not missing.
 
 | Route | Contract |
 |-------|----------|
-| `GET /_internal_admin/api/quota-versions` | Returns `judgingVersion`, `nextVersion`, `plans`, `versions` and `uncoveredPlanIds`. Each version includes its derived interval, `past`/`current`/`scheduled` state, pricing factors, notes and per-plan ceilings. |
-| `POST /_internal_admin/api/quota-versions/preview` | Accepts `{ effectiveFrom, monthlyRp }`; reads current UTC-month usage and returns `{ count, total, startsOn }` without writing. This is today's usage against the candidate ceilings, not a prediction of next month's spend. |
-| `POST /_internal_admin/api/quota-versions` | Accepts the candidate plus `base`, `source`, `rpPerCredit`, optional `notes` and the preview's `impact: { count, total, startsOn }`. Appends the profile, all per-plan ceilings and one audit row in a single batch; returns `201 { version, startsOn }`. |
+| `GET /_internal_admin/api/quota-versions` | Returns `judgingVersion`, `nextVersion`, `plans`, `versions` and `uncoveredPlanIds`. Each version includes its derived interval, `past`/`current`/`scheduled` state, pricing factors (including `byokRateBps`), notes and per-plan ceilings. |
+| `POST /_internal_admin/api/quota-versions/preview` | Accepts `{ effectiveFrom, monthlyRp, byokRateBps }`; reads current UTC-month usage and returns `{ count, total, startsOn, byokRateBps }` without writing. This is today's usage against the candidate ceilings, not a prediction of next month's spend. |
+| `POST /_internal_admin/api/quota-versions` | Accepts the candidate plus `base`, `source`, `rpPerCredit`, `byokRateBps`, optional `notes` and the preview's `impact: { count, total, startsOn, byokRateBps }`. Appends the profile, all per-plan ceilings and one audit row in a single batch; returns `201 { version, startsOn }`. |
 
 The GET uses two SELECTs in one batch: ordered profiles joined to their plan
 ceilings, and the plan catalogue. The judging profile, intervals, next ordinal
@@ -314,23 +314,72 @@ month's first day, a ceiling for every catalogue plan, positive integer pricing
 factors and positive integer or NULL ceilings. The rate divides every amount on
 every face, so the writer applies the bounded WRITE domain
 (`isRpPerCredit`): a rate above it would scale every real spend to `0.00`.
-Missing/invalid input or preview
-is 400. The handler recomputes impact: a changed result is 409 and requires a
-new preview. An already-used effective date is also 409. `version` is derived
-inside the insert as `MAX(version) + 1`, with unique constraints on version and
-effective date. Existing profiles are never rewritten.
+Missing/invalid input or preview is 400. The handler recomputes impact: a
+changed result is 409 and requires a new preview. An already-used effective date
+is also 409. `version` is derived inside the insert as `MAX(version) + 1`, with
+unique constraints on version and effective date. Existing profiles are never
+rewritten.
+
+`byokRateBps` is an additive, versioned pricing factor. It is a whole number of
+basis points in the inclusive range `0..1500` (`isByokRateBps`), where `0` is a
+free own-key review and `1500` is `0.15`; fractions, negatives, `NaN` and values
+past the bound are 400 and append nothing. A publish body that omits it is also
+400 — the client never relies on the column default. The migration default
+`500` (`0.05`) applies only to rows written before the column existed, so an
+existing version keeps its historical rate without a rewrite. The preview
+fingerprint carries the rate: publishing an impact whose `byokRateBps` no longer
+matches the fresh preview is 409 and requires a new preview, because the
+rate changes what every own-key review costs even when no ceiling moved.
 
 The write's audit action is `quota.profile.create`, with `target_type`
 `quota_profile`, the new profile id as `target_id`, and the candidate pricing,
 ceilings, effective date and notes in `detail_json`. GET and preview append no
 audit rows.
 
+### 3.8 Billing settings and Credits grants
+
+Two operator controls sit on the existing platform settings and audit surfaces. Neither reads or writes a payment provider.
+
+`PATCH /_internal_admin/api/runtime` accepts the single-setting body
+`{ billingPastDueGraceHours: number }` alongside its other single-setting
+bodies. The value is an integer in `1..720`; a missing, fractional,
+zero or out-of-range value is 400 and writes nothing. The stored key is
+`billing.past_due_grace_hours` in `review_runtime_settings`, written with its
+audit row in the same batch. `GET .../api/runtime` reports
+`billingPastDueGraceHours: { hours, min, max, degraded }`: an absent row reads
+`72`, and a malformed or out-of-range stored value reads the default and is
+marked degraded rather than refusing the console. The setting is read when a
+canonical `subscription.past_due` event is applied, which then pins that
+event's `grace_until`; a later setting change affects future events only.
+
+`POST /_internal_admin/api/workspaces/:id/credit-grants` accepts
+`{ amountMicros, expiresAt?, reason }`. The amount is a positive safe integer of
+micro-Credits, `expiresAt` when present is a future RFC3339 instant, and the
+reason must be non-empty. The handler applies one audited
+`credit.comp_granted` event: a `comp` lot, its grant entry, the projection
+refresh and a `platform_audit_events` row
+(`workspace.credit.grant`) in one batch, and answers
+`201 { grantId, workspaceId, amountMicros, expiresAt }`. An invalid payload is
+400; an unknown workspace is 404 before the store, or 409 if the store refuses
+it. This route can never create a `top_up` lot, so it cannot stand in for a
+paid top-up product.
+
+Workspace plan assignment now writes one audited `operator.plan_override`
+event (`workspace.plan.set`) instead of updating `workspace_subscriptions`
+directly. The override clears the paid period, pinned catalog and prior
+subscription allowance; a paid plan then refuses commercial review
+authorization until a canonical `subscription.started` or `subscription.renewed`
+event pins a period. The route keeps its existing response and validation.
+
 ### 4. Platform audit
 
 Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COLLATE NOCASE, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL)` with an index on `(created_at)`.
 
-Written for: flag toggles, workspace plan changes, quota publication
-(`quota.profile.create`, §3.7), and the two runtime
+Written for: flag toggles, workspace plan changes
+(`workspace.plan.set`, §3.8), quota publication
+(`quota.profile.create`, §3.7), Credits grants
+(`workspace.credit.grant`, §3.8), the billing grace setting
+(`runtime.billing_past_due_grace.set`, §3.8), and the two runtime
 decisions — `runtime.official_workspace.set` (`target_type` `runtime`,
 `target_id` `platform.official_workspace_id`, `detail_json`
 `{"before":<id>|null,"after":<id>|null}`) and `runtime.bot_scope.set`
@@ -388,7 +437,9 @@ string — the mode is a separate conjunct.
 
 ### 6. Non-goals
 
-- No billing, invoicing or payment integration.
+- No payment-provider integration, provider credentials, invoicing or top-up
+  purchase/refund. Commercial billing is business-owned; these routes configure
+  its rate, grace and comp grants only.
 - No `plans` catalogue editor.
 - No operator impersonation of a workspace member (support grant remains the only
   cross-workspace access path).
@@ -405,6 +456,8 @@ string — the mode is a separate conjunct.
   shape-checked, and an absent one means the runtime default.
 - No add-key status reaches the operator as one undifferentiated sentence, and
   no refusal face echoes the key, the body or the status code.
+- A billing grace change never rewrites an already pinned `grace_until`.
+- A comp grant creates a `comp` lot and can never create a `top_up` lot.
 
 ## Where it lives
 
@@ -420,7 +473,11 @@ string — the mode is a separate conjunct.
   `platform.official_workspace_id` and the key-domain registry.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
 - `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write.
+- `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` runtime setting and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
+- `src/store/billing-events.ts`: `applyOperatorPlanOverride` and `applyOperatorCreditGrant` (the two operator billing writers, each one audited canonical event).
+- `src/dashboard/runtime-config-store.ts`: `billing.past_due_grace_hours`, `parseBillingPastDueGrace`, `setBillingPastDueGrace`.
 - `src/store/quota-store.ts`: profile projection/decoding, judging selection and shared quota arithmetic.
+- `migrations/0142_billing_catalog_inbox_ledger.sql` and `migrations/0143_quota_byok_rate.sql`: the business billing schema and the versioned `byok_rate_bps` column.
 - `migrations/0063_quota_profiles.sql`: append-only profiles, per-plan ceilings and unique version/effective date constraints.
 - `src/spa/pages/provider-models-dialog.tsx`: the per-model size fields, the
   catalog pre-fill and the unknown-size sentence (§3.6).
@@ -429,4 +486,4 @@ string — the mode is a separate conjunct.
 
 ## Change obligations
 
-Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup.
+Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together.

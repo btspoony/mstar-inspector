@@ -1739,6 +1739,100 @@ export async function setProAppLimit(
 }
 
 /**
+ * PK of the past-due grace window: how long a `subscription.past_due` event
+ * keeps access before expiry. The canonical billing event reads this key, so
+ * the operator setting and the pinning rule cannot name two different keys.
+ */
+export const BILLING_PAST_DUE_GRACE_KEY = "billing.past_due_grace_hours";
+/** Absent row: a past-due tenant keeps access for 72 hours. */
+export const BILLING_PAST_DUE_GRACE_DEFAULT = 72;
+/** Range of a stored window: one hour at the floor, 30 days at the ceiling. */
+export const BILLING_PAST_DUE_GRACE_MIN = 1;
+export const BILLING_PAST_DUE_GRACE_MAX = 720;
+
+/** The past-due grace window and whether the stored row could be trusted. */
+export type BillingPastDueGraceRead = { hours: number; degraded: boolean; reason?: DegradedReason };
+
+/** The past-due grace window parsed from one settings read. */
+export function parseBillingPastDueGrace(settings: RuntimeSettings | null): BillingPastDueGraceRead {
+  if (settings === null) {
+    return { hours: BILLING_PAST_DUE_GRACE_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(BILLING_PAST_DUE_GRACE_KEY)) {
+    return { hours: BILLING_PAST_DUE_GRACE_DEFAULT, degraded: false };
+  }
+  const value = settings.get(BILLING_PAST_DUE_GRACE_KEY);
+  if (value === undefined) {
+    return { hours: BILLING_PAST_DUE_GRACE_DEFAULT, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(value, BILLING_PAST_DUE_GRACE_MIN, BILLING_PAST_DUE_GRACE_MAX);
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    // A present row that is not an in-range integer falls back to the default
+    // rather than pinning a deadline no operator asked for.
+    return { hours: BILLING_PAST_DUE_GRACE_DEFAULT, degraded: true, reason: "untrusted" };
+  }
+  return { hours: parsed, degraded: false };
+}
+
+/** The past-due grace window on its own. */
+export async function getBillingPastDueGrace(
+  db: SettingReadD1,
+): Promise<BillingPastDueGraceRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(BILLING_PAST_DUE_GRACE_KEY)
+      .first<RuntimeSettingRow>();
+    return parseBillingPastDueGrace(singleSetting(BILLING_PAST_DUE_GRACE_KEY, row));
+  } catch {
+    return parseBillingPastDueGrace(null);
+  }
+}
+
+const BILLING_PAST_DUE_GRACE_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.billing_past_due_grace.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", BILLING_PAST_DUE_GRACE_MIN, BILLING_PAST_DUE_GRACE_MAX)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the past-due grace window. A value outside its range refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned. Already-pinned
+ * `grace_until` deadlines are untouched: they belong to the event that pinned
+ * them.
+ */
+export async function setBillingPastDueGrace(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(value, BILLING_PAST_DUE_GRACE_MIN, BILLING_PAST_DUE_GRACE_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `past_due_grace_hours must be an integer in ${BILLING_PAST_DUE_GRACE_MIN}..${BILLING_PAST_DUE_GRACE_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(BILLING_PAST_DUE_GRACE_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        BILLING_PAST_DUE_GRACE_KEY,
+        value,
+        BILLING_PAST_DUE_GRACE_KEY,
+        now,
+      ),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(BILLING_PAST_DUE_GRACE_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
+/**
  * The platform's official workspace: the one tenant whose bots may be offered
  * platform-wide. It is a global parameter, not a switch and not a tenant
  * column, so it rides this table as `platform.official_workspace_id`. An
@@ -1754,7 +1848,7 @@ export const OFFICIAL_WORKSPACE_KEY = "platform.official_workspace_id";
  * Existing writers keep their constant keys; this registry is what stops the
  * next writer from turning the table into a general key/value store.
  */
-export const RUNTIME_SETTING_DOMAINS = ["review.", "platform."] as const;
+export const RUNTIME_SETTING_DOMAINS = ["review.", "platform.", "billing."] as const;
 
 const SETTING_SEGMENT = "[a-z0-9_]+";
 

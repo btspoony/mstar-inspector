@@ -1,0 +1,654 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import {
+  applyMigration,
+  createMigratedTestD1,
+  execMigrationScript,
+  migrationNumber,
+  migrationsAfter,
+  wrapDb,
+  type TestD1,
+} from "./helpers";
+
+const MIGRATION = "0142_billing_catalog_inbox_ledger.sql";
+const PREVIOUS = "0141_review_attempt_events_delivery_index.sql";
+const WORKSPACE = "default";
+const AT = "2026-12-01T00:00:00.000Z";
+
+function db(): TestD1 {
+  return createMigratedTestD1();
+}
+
+function columns(database: TestD1, table: string): string[] {
+  return (database.raw.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+    (column) => column.name,
+  );
+}
+
+function triggerNames(database: TestD1): string[] {
+  return (
+    database.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+      .all() as Array<{ name: string }>
+  ).map((row) => row.name);
+}
+
+function seedCatalog(database: TestD1, id = "cat-free-1"): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(id, "free", AT, 0, 5, 0, 0, 100_000_000, 0, 20, 500, AT);
+}
+
+function seedLot(database: TestD1, id = "lot-1", expiresAt: string | null = null): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES (?, ?, 'free', ?, ?, ?, ?, NULL, ?, ?)`,
+    )
+    .run(id, WORKSPACE, 1_000_000, 1_000_000, expiresAt, 1, "free:default:2026-12", AT);
+}
+
+function seedUsage(database: TestD1, reviewId = "review-1", seq = 1): void {
+  database.raw
+    .prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp)
+       VALUES (?, ?, ?, ?, ?, 10)`,
+    )
+    .run(reviewId, seq, `token-${reviewId}-${seq}`, WORKSPACE, AT);
+}
+
+describe("0142 billing schema applies after 0141", () => {
+  test("the migration is the next file after 0141 and the helper applies it", () => {
+    expect(migrationNumber(MIGRATION)).toBeGreaterThan(migrationNumber(PREVIOUS));
+    expect(migrationsAfter(141)).toContain(MIGRATION);
+
+    // The shared apply path is what every migrated fixture uses; a trigger
+    // body must not be split into "incomplete input" fragments there.
+    expect(triggerNames(db())).toContain("billing_credit_entries_no_delete");
+  });
+
+  test("the helper applies a trigger-bearing script as one program", () => {
+    const database = db();
+    execMigrationScript(
+      database.raw,
+      `CREATE TABLE trigger_probe (id TEXT PRIMARY KEY, n INTEGER NOT NULL);
+       CREATE TRIGGER trigger_probe_immutable
+       BEFORE UPDATE ON trigger_probe
+       BEGIN
+         SELECT RAISE(ABORT, 'trigger_probe is immutable');
+       END;
+       INSERT INTO trigger_probe (id, n) VALUES ('a', 1);`,
+    );
+
+    expect(() => database.raw.prepare("UPDATE trigger_probe SET n = 2").run()).toThrow(
+      /trigger_probe is immutable/,
+    );
+  });
+});
+
+describe("0142 table shape", () => {
+  test("catalog snapshots carry the frozen commercial terms", () => {
+    expect(columns(db(), "billing_catalog_versions")).toEqual([
+      "id",
+      "plan_id",
+      "effective_from",
+      "price_cents",
+      "included_members",
+      "apps_per_workspace",
+      "shared_bot_allowed",
+      "included_credit_micros",
+      "credits_unlimited",
+      "rp_per_credit",
+      "byok_rate_bps",
+      "created_at",
+    ]);
+  });
+
+  test("the inbox, lots, ledger, holds, commands and projection exist", () => {
+    const database = db();
+    expect(columns(database, "billing_events")).toEqual([
+      "source",
+      "source_event_id",
+      "workspace_id",
+      "sequence",
+      "type",
+      "occurred_at",
+      "effective_at",
+      "payload",
+      "payload_hash",
+      "outcome",
+      "received_at",
+    ]);
+    expect(columns(database, "billing_credit_lots")).toContain("remaining_micros");
+    expect(columns(database, "billing_credit_entries")).toEqual([
+      "id",
+      "workspace_id",
+      "lot_id",
+      "kind",
+      "amount_micros",
+      "review_id",
+      "seq",
+      "execution_token",
+      "catalog_version_id",
+      "created_at",
+    ]);
+    expect(columns(database, "billing_credit_holds")).toEqual([
+      "execution_token",
+      "workspace_id",
+      "amount_micros",
+      "status",
+      "catalog_version_id",
+      "review_id",
+      "quota_profile_id",
+      "level",
+      "source",
+      "multiplier",
+      "period_start",
+      "subscription_ref",
+      "created_at",
+      "expires_at",
+      "resolved_at",
+    ]);
+    // 0142's own columns, asserted as a contract rather than an exact list:
+    // later migrations add columns to this journal (0145 adds the intent
+    // identity and its lease), and a byte-exact list would make every such
+    // additive change look like a regression here.
+    expect(columns(database, "billing_gateway_commands")).toEqual(
+      expect.arrayContaining([
+        "command_id",
+        "workspace_id",
+        "kind",
+        "request",
+        "status",
+        "response",
+        "created_at",
+        "updated_at",
+      ]),
+    );
+    expect(columns(database, "workspace_billing_projection")).toEqual([
+      "workspace_id",
+      "plan_id",
+      "subscription_status",
+      "payment_status",
+      "current_period_start",
+      "current_period_end",
+      "cancel_at_period_end",
+      "grace_until",
+      "catalog_version_id",
+      "balance_micros",
+      "reserved_micros",
+      "included_remaining_micros",
+      "updated_at",
+    ]);
+  });
+
+  test("workspace_subscriptions gains the period facts without rewriting a row", () => {
+    const database = db();
+    expect(columns(database, "workspace_subscriptions")).toEqual([
+      "workspace_id",
+      "plan_id",
+      "status",
+      "created_at",
+      "updated_at",
+      "subscription_ref",
+      "catalog_version_id",
+      "current_period_start",
+      "current_period_end",
+      "cancel_at_period_end",
+      "payment_status",
+      "grace_until",
+      "refunded_cents",
+    ]);
+
+    database.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?, 'free', 'active', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    expect(
+      database.raw
+        .query(
+          `SELECT subscription_ref, current_period_start, current_period_end,
+                  cancel_at_period_end, payment_status, grace_until, refunded_cents
+             FROM workspace_subscriptions WHERE workspace_id = ?`,
+        )
+        .get(WORKSPACE),
+    ).toEqual({
+      subscription_ref: null,
+      current_period_start: null,
+      current_period_end: null,
+      cancel_at_period_end: 0,
+      payment_status: "current",
+      grace_until: null,
+      refunded_cents: 0,
+    });
+
+    expect(() =>
+      database.raw
+        .prepare("UPDATE workspace_subscriptions SET payment_status = 'delinquent' WHERE workspace_id = ?")
+        .run(WORKSPACE),
+    ).toThrow(/CHECK/);
+  });
+});
+
+describe("0142 immutable catalog snapshots", () => {
+  test("a snapshot can be inserted but never rewritten or deleted", () => {
+    const database = db();
+    seedCatalog(database);
+
+    expect(() => database.raw.prepare("UPDATE billing_catalog_versions SET price_cents = 1").run()).toThrow(
+      /billing_catalog_versions is immutable/,
+    );
+    expect(() => database.raw.prepare("DELETE FROM billing_catalog_versions").run()).toThrow(
+      /billing_catalog_versions is immutable/,
+    );
+  });
+
+  test("one plan has one snapshot per instant", () => {
+    const database = db();
+    seedCatalog(database);
+    expect(() => seedCatalog(database, "cat-free-2")).toThrow(/UNIQUE/);
+  });
+
+  test("a snapshotted plan is frozen against update and delete", () => {
+    const database = db();
+    seedCatalog(database);
+
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 900 WHERE id = 'free'").run(),
+    ).toThrow(/plans is frozen once a catalog snapshot references it/);
+    expect(() => database.raw.prepare("DELETE FROM plans WHERE id = 'free'").run()).toThrow(
+      /plans is frozen once a catalog snapshot references it/,
+    );
+    // The refusals wrote nothing.
+    const plan = database.raw
+      .query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'free'")
+      .get() as { price: number | null };
+    expect(plan.price).toBe(0);
+  });
+
+  test("a plan without a snapshot is still editable, so the first snapshot can capture it", () => {
+    const database = db();
+    seedCatalog(database);
+
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run(),
+    ).not.toThrow();
+  });
+
+  test("a NULL ceiling is the only unlimited state, and rates stay in range", () => {
+    const database = db();
+
+    expect(() =>
+      database.raw
+        .prepare(
+          `INSERT INTO billing_catalog_versions (
+             id, plan_id, effective_from, included_members, apps_per_workspace,
+             shared_bot_allowed, included_credit_micros, credits_unlimited,
+             rp_per_credit, byok_rate_bps, created_at
+           ) VALUES ('bad-finite-unlimited', 'free', ?, 5, 1, 0, 100, 1, 20, 500, ?)`,
+        )
+        .run(AT, AT),
+    ).toThrow(/CHECK/);
+
+    expect(() =>
+      database.raw
+        .prepare(
+          `INSERT INTO billing_catalog_versions (
+             id, plan_id, effective_from, included_members, apps_per_workspace,
+             shared_bot_allowed, included_credit_micros, credits_unlimited,
+             rp_per_credit, byok_rate_bps, created_at
+           ) VALUES ('bad-null-finite', 'free', ?, 5, 1, 0, NULL, 0, 20, 500, ?)`,
+        )
+        .run(AT, AT),
+    ).toThrow(/CHECK/);
+
+    expect(() =>
+      database.raw
+        .prepare(
+          `INSERT INTO billing_catalog_versions (
+             id, plan_id, effective_from, included_members, apps_per_workspace,
+             shared_bot_allowed, included_credit_micros, credits_unlimited,
+             rp_per_credit, byok_rate_bps, created_at
+           ) VALUES ('bad-rate', 'free', ?, 5, 1, 0, 100, 0, 20, 1501, ?)`,
+        )
+        .run(AT, AT),
+    ).toThrow(/CHECK/);
+  });
+});
+
+describe("0142 inbox identity", () => {
+  function seedEvent(
+    database: TestD1,
+    source: string,
+    sourceEventId: string,
+    sequence: number,
+  ): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_events (
+           source, source_event_id, workspace_id, sequence, type, occurred_at, effective_at,
+           payload, payload_hash, outcome, received_at
+         ) VALUES (?, ?, ?, ?, 'subscription.canceled', ?, ?, '{}', 'h', 'applied', ?)`,
+      )
+      .run(source, sourceEventId, WORKSPACE, sequence, AT, AT, AT);
+  }
+
+  test("a source event cannot be stored twice, but the same id under another source can", () => {
+    const database = db();
+    seedEvent(database, "gateway", "evt-1", 1);
+    expect(() => seedEvent(database, "gateway", "evt-1", 2)).toThrow(/UNIQUE/);
+    seedEvent(database, "operator", "evt-1", 2);
+  });
+
+  test("one workspace has one event per sequence", () => {
+    const database = db();
+    seedEvent(database, "gateway", "evt-1", 1);
+    expect(() => seedEvent(database, "operator", "evt-2", 1)).toThrow(/UNIQUE/);
+  });
+
+  test("the outcome vocabulary is closed", () => {
+    const database = db();
+    expect(() =>
+      database.raw
+        .prepare(
+          `INSERT INTO billing_events (
+             source, source_event_id, workspace_id, sequence, type, occurred_at, effective_at,
+             payload, payload_hash, outcome, received_at
+           ) VALUES ('gateway', 'evt-9', ?, 1, 'subscription.canceled', ?, ?, '{}', 'h', 'replayed', ?)`,
+        )
+        .run(WORKSPACE, AT, AT, AT),
+    ).toThrow(/CHECK/);
+  });
+
+  test("stored events are append-only", () => {
+    const database = db();
+    seedEvent(database, "gateway", "evt-1", 1);
+    expect(() =>
+      database.raw.prepare("UPDATE billing_events SET outcome = 'ignored_stale'").run(),
+    ).toThrow(/append-only/);
+    expect(() => database.raw.prepare("DELETE FROM billing_events").run()).toThrow(/append-only/);
+  });
+});
+
+describe("0142 credit ledger references", () => {
+  function seedEntry(
+    database: TestD1,
+    values: { id: string; lotId?: string | null; kind?: string; amount?: number; reviewId?: string | null; seq?: number | null; token?: string | null },
+  ): void {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_entries (
+           id, workspace_id, lot_id, kind, amount_micros, review_id, seq, execution_token, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        values.id,
+        WORKSPACE,
+        values.lotId === undefined ? "lot-1" : values.lotId,
+        values.kind ?? "consume",
+        values.amount ?? -100,
+        values.reviewId === undefined ? null : values.reviewId,
+        values.seq === undefined ? null : values.seq,
+        values.token === undefined ? null : values.token,
+        AT,
+      );
+  }
+
+  test("a lot's remaining balance can never exceed its grant or go negative", () => {
+    const database = db();
+    seedLot(database);
+    expect(() =>
+      database.raw.prepare("UPDATE billing_credit_lots SET remaining_micros = granted_micros + 1").run(),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      database.raw.prepare("UPDATE billing_credit_lots SET remaining_micros = -1").run(),
+    ).toThrow(/CHECK/);
+  });
+
+  test("an entry cannot reference a lot that does not exist", () => {
+    const database = db();
+    expect(() => seedEntry(database, { id: "entry-1", lotId: "missing" })).toThrow(/FOREIGN KEY/);
+  });
+
+  test("a consumption references the existing usage row, and (review_id, seq) move together", () => {
+    const database = db();
+    seedLot(database);
+
+    expect(() =>
+      seedEntry(database, { id: "entry-1", reviewId: "review-1", seq: 1, token: "token-1" }),
+    ).toThrow(/FOREIGN KEY/);
+
+    seedUsage(database, "review-1", 1);
+    seedEntry(database, { id: "entry-1", reviewId: "review-1", seq: 1, token: "token-1" });
+
+    expect(() => seedEntry(database, { id: "entry-2", reviewId: "review-2" })).toThrow(/CHECK/);
+    expect(() => seedEntry(database, { id: "entry-3", seq: 2 })).toThrow(/CHECK/);
+  });
+
+  test("a replayed grant, expiry or consumption cannot land twice", () => {
+    const database = db();
+    seedLot(database);
+    seedUsage(database);
+
+    seedEntry(database, { id: "grant-1", kind: "grant", amount: 1_000_000 });
+    expect(() =>
+      seedEntry(database, { id: "grant-2", kind: "grant", amount: 1_000_000 }),
+    ).toThrow(/UNIQUE/);
+
+    seedEntry(database, { id: "consume-1", reviewId: "review-1", seq: 1, token: "token-1" });
+    expect(() =>
+      seedEntry(database, { id: "consume-2", reviewId: "review-1", seq: 1, token: "token-1" }),
+    ).toThrow(/UNIQUE/);
+
+    seedEntry(database, { id: "expire-1", kind: "expire", amount: 1 });
+    expect(() => seedEntry(database, { id: "expire-2", kind: "expire", amount: 1 })).toThrow(/UNIQUE/);
+  });
+
+  test("a zero-rate consumption needs no lot; a priced one still does", () => {
+    const database = db();
+    seedUsage(database, "review-1", 1);
+
+    seedEntry(database, {
+      id: "zero-1",
+      lotId: null,
+      amount: 0,
+      reviewId: "review-1",
+      seq: 1,
+      token: "token-1",
+    });
+    expect(
+      database.raw
+        .query("SELECT lot_id, amount_micros FROM billing_credit_entries WHERE id = 'zero-1'")
+        .get(),
+    ).toEqual({ lot_id: null, amount_micros: 0 });
+
+    expect(() =>
+      seedEntry(database, {
+        id: "priced-1",
+        lotId: null,
+        amount: -100,
+        reviewId: "review-1",
+        seq: 1,
+        token: "token-2",
+      }),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      seedEntry(database, { id: "grant-null", lotId: null, kind: "grant", amount: 5 }),
+    ).toThrow(/CHECK/);
+  });
+
+  test("a no-lot zero-rate consumption is still one entry per execution", () => {
+    const database = db();
+    seedUsage(database);
+    seedEntry(database, {
+      id: "zero-1",
+      lotId: null,
+      amount: 0,
+      reviewId: "review-1",
+      seq: 1,
+      token: "token-1",
+    });
+    expect(() =>
+      seedEntry(database, {
+        id: "zero-2",
+        lotId: null,
+        amount: 0,
+        reviewId: "review-1",
+        seq: 1,
+        token: "token-1",
+      }),
+    ).toThrow(/UNIQUE/);
+  });
+
+  test("ledger entries are append-only", () => {
+    const database = db();
+    seedLot(database);
+    seedEntry(database, { id: "entry-1", kind: "grant", amount: 5 });
+    expect(() =>
+      database.raw.prepare("UPDATE billing_credit_entries SET amount_micros = 1").run(),
+    ).toThrow(/append-only/);
+    expect(() => database.raw.prepare("DELETE FROM billing_credit_entries").run()).toThrow(
+      /append-only/,
+    );
+  });
+
+  test("an active hold is unresolved; a resolved one is never active", () => {
+    const database = db();
+    seedCatalog(database);
+    const insert = database.raw.prepare(
+      `INSERT INTO billing_credit_holds (
+         execution_token, workspace_id, amount_micros, status, catalog_version_id,
+         quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, 'cat-free-1', 'quota-v1', 'default', 'shared', 1, ?, ?, ?)`,
+    );
+
+    expect(() => insert.run("token-1", WORKSPACE, 500, "active", AT, AT, AT)).toThrow(/CHECK/);
+    expect(() => insert.run("token-2", WORKSPACE, 500, "consumed", AT, AT, null)).toThrow(/CHECK/);
+    insert.run("token-3", WORKSPACE, 500, "active", AT, AT, null);
+    expect(() => insert.run("token-3", WORKSPACE, 500, "active", AT, AT, null)).toThrow(/UNIQUE|PRIMARY/);
+  });
+
+  test("a zero-rate hold is written and completed; a negative one is refused", () => {
+    const database = db();
+    seedCatalog(database);
+    const insert = database.raw.prepare(
+      `INSERT INTO billing_credit_holds (
+         execution_token, workspace_id, amount_micros, status, catalog_version_id,
+         quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, 'cat-free-1', 'quota-v1', 'default', 'shared', 1, ?, ?, ?)`,
+    );
+    const resolve = database.raw.prepare(
+      "UPDATE billing_credit_holds SET status = 'consumed', resolved_at = ? WHERE execution_token = ?",
+    );
+    const read = database.raw.prepare(
+      "SELECT amount_micros, status, resolved_at FROM billing_credit_holds WHERE execution_token = ?",
+    );
+
+    // A zero-rate BYOK preflight reserves nothing but keeps the identity.
+    insert.run("token-zero", WORKSPACE, 0, "active", AT, AT, null);
+    expect(read.get("token-zero")).toEqual({ amount_micros: 0, status: "active", resolved_at: null });
+    resolve.run(AT, "token-zero");
+    expect(read.get("token-zero")).toEqual({
+      amount_micros: 0,
+      status: "consumed",
+      resolved_at: AT,
+    });
+
+    // A priced preflight and its completion are unchanged.
+    insert.run("token-priced", WORKSPACE, 500, "active", AT, AT, null);
+    resolve.run(AT, "token-priced");
+    expect(read.get("token-priced")).toEqual({
+      amount_micros: 500,
+      status: "consumed",
+      resolved_at: AT,
+    });
+
+    expect(() => insert.run("token-negative", WORKSPACE, -1, "active", AT, AT, null)).toThrow(/CHECK/);
+  });
+});
+
+describe("0142 billing projection invariants", () => {
+  test("past due always pins a grace deadline, and bracket dates move together", () => {
+    const database = db();
+    const insert = database.raw.prepare(
+      `INSERT INTO workspace_billing_projection (
+         workspace_id, plan_id, subscription_status, payment_status, current_period_start,
+         current_period_end, cancel_at_period_end, grace_until, balance_micros,
+         reserved_micros, included_remaining_micros, updated_at
+       ) VALUES (?, 'free', ?, ?, ?, ?, 0, ?, 0, 0, 0, ?)`,
+    );
+
+    expect(() =>
+      insert.run(WORKSPACE, "active", "past_due", AT, AT, null, AT),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      insert.run(WORKSPACE, "active", "current", AT, null, null, AT),
+    ).toThrow(/CHECK/);
+    insert.run(WORKSPACE, "active", "past_due", AT, AT, AT, AT);
+  });
+});
+
+describe("0145 upgrades an existing command journal without touching its rows", () => {
+  /** The schema as it stood BEFORE 0145, built from the real files. */
+  function preUpgrade(): TestD1 {
+    const database = new Database(":memory:");
+    const through0144 = migrationsAfter(0).filter(
+      (name) => migrationNumber(name) <= migrationNumber("0144_billing_deferred_last_attempt.sql"),
+    );
+    applyMigration(database, through0144);
+    return wrapDb(database);
+  }
+
+  test("a populated pre-0145 row survives the upgrade with NULL identity columns", () => {
+    const database = preUpgrade();
+    // A journal row written by a release that predates the intent columns: the
+    // server minted a random UUID and no lease existed.
+    database.raw
+      .prepare(
+        `INSERT INTO billing_gateway_commands
+           (command_id, workspace_id, kind, request, status, response, created_at, updated_at)
+         VALUES ('legacy-uuid', ?, 'subscription.portal', '{"kind":"subscription.portal"}',
+                 'sent', '{"url":"https://gateway.example.com/legacy"}', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    // The schema really is the pre-upgrade one: no intent columns yet.
+    expect(columns(database, "billing_gateway_commands")).not.toContain("request_hash");
+
+    // Apply ONLY the upgrade.
+    applyMigration(database.raw, ["0145_billing_command_intent.sql"]);
+
+    expect(columns(database, "billing_gateway_commands")).toEqual(
+      expect.arrayContaining(["request_hash", "lease_token", "lease_until"]),
+    );
+    const row = database.raw
+      .query(
+        `SELECT command_id, request, status, response, request_hash, lease_token, lease_until
+           FROM billing_gateway_commands WHERE command_id = 'legacy-uuid'`,
+      )
+      .get() as Record<string, unknown>;
+
+    // Readable exactly as written: the response still replays, and the new
+    // identity columns are NULL rather than fabricated.
+    expect(row).toEqual({
+      command_id: "legacy-uuid",
+      request: '{"kind":"subscription.portal"}',
+      status: "sent",
+      response: '{"url":"https://gateway.example.com/legacy"}',
+      request_hash: null,
+      lease_token: null,
+      lease_until: null,
+    });
+  });
+});

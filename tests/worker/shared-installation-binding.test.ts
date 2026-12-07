@@ -551,7 +551,7 @@ describe("shared bot installations are bound to one workspace", () => {
         seedWorkspaceMember(db, WS_A, "alice", "owner"),
       ),
     ).toBe("bound");
-    expect(await deleteWorkspace(db, WS_A, new Date().toISOString())).toBe("deleted");
+    expect(await deleteWorkspace(db, WS_A, new Date().toISOString(), "saas")).toBe("deleted");
     stubGithub(world({ oauthUser: "bob", adminOf: ["org-a"] }));
     expect(
       (await bindThroughOAuth(db, WS_B, "bob", INSTALLATION_A)).status,

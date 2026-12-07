@@ -160,7 +160,12 @@ describe("workspace settings tabs", () => {
     try {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await act(async () => {});
-      expect(calls).toEqual(["/dashboard/ws_acme/api/settings/review-usage"]);
+      // The quota face owns two reads at first paint: the review usage and the
+      // SaaS Credits/subscription card.
+      expect(calls).toEqual([
+        "/dashboard/ws_acme/api/settings/review-usage",
+        "/dashboard/ws_acme/api/billing",
+      ]);
 
       const tabs = () => [...container.querySelectorAll('[role="tab"]')];
       await click(win, tabs()[1]);
@@ -241,6 +246,8 @@ describe("workspace settings tabs", () => {
       await act(async () => {});
 
       expect(calls).toContain("/dashboard/ws_beta/api/settings/review-usage");
+      expect(calls).toContain("/dashboard/ws_beta/api/billing");
+      expect(calls.filter((url) => url === "/dashboard/ws_beta/api/billing")).toHaveLength(1);
       expect(text()).toContain("40.00 / 100.00");
       expect(text()).toContain("30.00");
       expect(text()).not.toContain("37.50 / 100.00");
@@ -250,6 +257,37 @@ describe("workspace settings tabs", () => {
     } finally {
       globalThis.fetch = realFetch;
       cleanup();
+    }
+  });
+
+  test("the billing card rides the quota face only in SaaS, and self-hosted starts no billing read", async () => {
+    for (const [deploymentMode, present] of [
+      ["saas", true],
+      ["self-hosted", false],
+    ] as const) {
+      const { win, cleanup } = installDom(`http://localhost${PATH}`);
+      const realFetch = globalThis.fetch;
+      const calls: string[] = [];
+      globalThis.fetch = (async (input: unknown) => {
+        calls.push(String(input));
+        return json({ grants: [] });
+      }) as unknown as typeof fetch;
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () =>
+          root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, deploymentMode } })),
+        );
+        await act(async () => {});
+        const text = container.textContent ?? "";
+        expect(text.includes(t("en", "workspace.billingHeading")), deploymentMode).toBe(present);
+        expect(calls.includes("/dashboard/ws_acme/api/billing"), deploymentMode).toBe(present);
+      } finally {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      }
     }
   });
 });
