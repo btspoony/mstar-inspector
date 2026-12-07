@@ -85,6 +85,15 @@ An accepted `subscription.started` or `subscription.renewed` whose `periodStart`
 - A request carrying any body byte is refused `400 invalid_contract` before verification. The HMAC input covers neither method nor path, so a captured canonical event body must not be replayable as a GET body. The gate inspects only the declared content length or a bounded number of body chunks; an empty chunk is not EOF, and a body that neither ends nor shows bytes within that bound fails closed instead of being read without limit.
 - Responses carry `cache-control: no-store`, refusals included. Self-hosted answers `404` before any configuration, signature or database work; a missing gateway configuration or DB answers `503 billing_gateway_unconfigured`.
 
+### Local cross-repository verification
+
+`tests/integration/billing-gateway-roundtrip.test.ts` exercises this repository's side of the boundary offline: the tenant checkout, portal and cancel commands against an in-process gateway double that checks the outbound signature with an independent WebCrypto oracle, the signed catalog feed, and signed canonical deliveries into the real intake and store over a migrated in-memory D1. It proves checkout, portal, cancel, started/renewed/recovered, cancellation through expiry, full and cumulative partial refunds, duplicate, stale, conflict, replay after a refused delivery, and that every answer stays inside the canonical key set with no provider payload or credential.
+
+- The synthetic wire fixture in `tests/fixtures/billing-wire/` supplies the documented secret, timestamp and expected signature. Both repositories carry their own copy and compare it semantically (vectors and response keys); no test imports the other repository's production modules or needs a sibling checkout.
+- The public suite and the private gateway suite run independently, and neither repository's CI requires the other. When `PRIVATE_ROOT` names the private checkout explicitly, the Inspector test additionally spawns that checkout's named round-trip test; the paired run is an optional local proof, never a CI dependency.
+- A delivery refused after signature verification writes no inbox row, grant or ledger entry; replaying the identical signed bytes applies exactly one effect, and a second replay is a duplicate. A signature outside the five-minute window is refused, so a real retry must re-sign.
+- No live provider account, webhook, deployment or real credential participates. Checkout URLs are whatever the in-process double returns, so these tests cannot prove a provider session was created; that remains a deployed-environment check.
+
 ### Subscription and refund state machine
 
 The paid tenant has one `workspace_subscriptions` row. Canonical events are its only paid-entitlement writer; the non-paid Free creation row remains the workspace store's write.
@@ -249,6 +258,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `src/admin/quota-versions.ts` and `src/contracts/rp-limits.ts`: the quota-version `byokRateBps` field and `isByokRateBps`.
 - `src/admin/index.ts`: the runtime grace branch, the comp-grant route, and the plan-override route.
 - `src/spa/pages/WorkspaceBillingCard.tsx`, `src/spa/pages/data.ts`: the tenant card and its strict response parser and Credits formatter.
+- `tests/integration/billing-gateway-roundtrip.test.ts` and `tests/fixtures/billing-wire/request-response.json`: the local signed command/feed/intake round trip and the synthetic wire vectors it shares with the private adapter's own copy.
 - `migrations/0142_billing_catalog_inbox_ledger.sql`: catalog, inbox, deferral, lots, ledger, holds, command journal, projection and the additive subscription period columns, with their immutability and allocation triggers.
 - `migrations/0143_quota_byok_rate.sql`: `quota_profiles.byok_rate_bps`, `NOT NULL DEFAULT 500 CHECK (0..1500)`.
 - `migrations/0144_billing_deferred_last_attempt.sql`: the retry-attempt column behind the two-bucket due scan.
@@ -256,6 +266,6 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 
 ## Change obligations
 
-Update this page in the same change that alters a catalog field or resolution rule, an event type or payload, a subscription or refund transition, a price formula, the FEFO or expiry rule, a hold or settlement rule, a billing route or payload (including the gateway catalog feed), a failure mapping, or the self-hosted/commercial boundary.
+Update this page in the same change that alters a catalog field or resolution rule, an event type or payload, a subscription or refund transition, a price formula, the FEFO or expiry rule, a hold or settlement rule, a billing route or payload (including the gateway catalog feed), a failure mapping, or the self-hosted/commercial boundary. A change to the signed gateway wire also updates the shared synthetic fixture and the local round-trip test in both repositories.
 
 Numeric commercial rules are load-bearing: changing the micro-Credit scale, the BYOK basis-point domain, a rounding rule, or the grace bounds requires the migration, contract, store, route and test changes together, and a new catalog version rather than an edit to historical rows. The entitlement page states the RP/Credit boundary; the operator admin page states the operator controls. Keep all three linked and consistent.

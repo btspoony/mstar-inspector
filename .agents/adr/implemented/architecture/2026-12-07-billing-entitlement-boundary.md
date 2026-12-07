@@ -1,7 +1,7 @@
 # ADR: Keep billing authority in the business runtime and payment integration deployment-private
 
-Status: implemented — the business runtime now owns catalog snapshots, the canonical inbox, subscription periods, the Credit ledger, review authorization and the tenant/operator faces; the integration boundary carries only signed canonical commands and events
-Spec: docs/specs/architecture/billing-and-credits.md § Deployment boundary and ownership, docs/specs/architecture/billing-and-credits.md § Canonical event contract, docs/specs/architecture/billing-and-credits.md § Credit authorization and settlement, docs/specs/architecture/billing-and-credits.md § Self-hosted and non-commercial operation, docs/specs/architecture/entitlement-and-deployment-modes.md § SaaS Credit authorization is separate from RP metering
+Status: implemented — the business runtime now owns catalog snapshots, the canonical inbox, subscription periods, the Credit ledger, review authorization and the tenant/operator faces; the integration boundary carries only signed canonical commands and events, and the local round trip in `tests/integration/billing-gateway-roundtrip.test.ts` pins the signed command, catalog-feed and canonical-intake wire against an in-process gateway double and the shared synthetic fixture
+Spec: docs/specs/architecture/billing-and-credits.md § Deployment boundary and ownership, docs/specs/architecture/billing-and-credits.md § Canonical event contract, docs/specs/architecture/billing-and-credits.md § Credit authorization and settlement, docs/specs/architecture/billing-and-credits.md § Self-hosted and non-commercial operation, docs/specs/architecture/entitlement-and-deployment-modes.md § SaaS Credit authorization is separate from RP metering, docs/specs/architecture/billing-and-credits.md § Local cross-repository verification
 
 ## Problem
 
