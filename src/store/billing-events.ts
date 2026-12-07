@@ -45,14 +45,6 @@ const RETIREABLE_SQL = `EXISTS (
            SELECT 1 FROM review_runtime_settings s
             WHERE s.key = 'platform.official_workspace_id' AND s.value = ?1)`;
 
-const encoder = new TextEncoder();
-
-/** Lowercase hex SHA-256 of the UTF-8 input (workerd + bun compatible). */
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(input));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 /**
  * What one application did. `refused` is a configuration fault the batch could
  * not express (an unpriceable period, a missing snapshot); `rejected` is a
@@ -210,8 +202,10 @@ async function pastDueGraceHours(db: D1Like): Promise<number> {
     .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
     .bind(PAST_DUE_GRACE_KEY)
     .first<{ value: string }>();
-  const parsed = row === null ? Number.NaN : Number.parseInt(row.value, 10);
-  if (!Number.isInteger(parsed) || parsed < PAST_DUE_GRACE_MIN_HOURS || parsed > PAST_DUE_GRACE_MAX_HOURS) {
+  // A malformed or out-of-range stored value falls back to the default rather
+  // than pinning a deadline no reader can justify.
+  const parsed = row === null ? Number.NaN : Number(row.value);
+  if (!Number.isSafeInteger(parsed) || parsed < PAST_DUE_GRACE_MIN_HOURS || parsed > PAST_DUE_GRACE_MAX_HOURS) {
     return PAST_DUE_GRACE_DEFAULT_HOURS;
   }
   return parsed;
@@ -864,8 +858,21 @@ export async function workspaceRetirementBillingStatements(
   const subscription = await readSubscription(db, workspaceId);
   const subscriptionRef = subscription?.subscription_ref ?? workspaceId;
   const sequence = await nextSequence(db, workspaceId);
-  const payload = { subscriptionRef };
-  const payloadHash = await sha256Hex(JSON.stringify(["subscription.expired", payload]));
+  const event: BillingEventEnvelope = {
+    version: 1,
+    source: "system",
+    sourceEventId: `system:retire:${workspaceId}`,
+    workspaceId,
+    sequence,
+    type: "subscription.expired",
+    occurredAt: normalizeRfc3339(now) ?? now,
+    effectiveAt: normalizeRfc3339(now) ?? now,
+    payload: { subscriptionRef },
+  };
+  // The contract owns the payload hash; asking it here keeps the retirement
+  // row's idempotency identity byte-identical to an intake event's.
+  const parsed = await parseBillingEvent(event);
+  if (!parsed.ok) throw new Error(`retirement event is not canonical: ${parsed.code}/${parsed.field}`);
 
   return [
     stmt(
@@ -876,13 +883,16 @@ export async function workspaceRetirementBillingStatements(
        )
        SELECT 'system', ?2, ?1, ?3, 'subscription.expired', ?4, ?4, ?5, ?6, 'applied', ?4
         WHERE ${RETIREABLE_SQL}
+          AND EXISTS (
+            SELECT 1 FROM workspace_subscriptions
+             WHERE workspace_id = ?1 AND status IN ('active', 'canceled'))
        ON CONFLICT DO NOTHING`,
       workspaceId,
-      `system:retire:${workspaceId}`,
+      event.sourceEventId,
       sequence,
-      now,
-      JSON.stringify(payload),
-      payloadHash,
+      event.occurredAt,
+      JSON.stringify(event.payload),
+      parsed.payloadHash,
     ),
     stmt(
       db,
