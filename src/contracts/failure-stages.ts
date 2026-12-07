@@ -38,7 +38,10 @@ export const PAGING_EXCLUDED_STAGES = Object.freeze([
  * under. It joins the failure vocabulary (it is NOT a paging-excluded stage):
  * the delivery produced no review at all, which is exactly what the failure
  * face exists to explain, and the commit stays unblamed by the Check's
- * `neutral` conclusion rather than by hiding the row.
+ * `neutral` conclusion rather than by hiding the row. A pre-sandbox Credit
+ * preflight that cannot authorize the execution (entitlement, billing period or
+ * price) is recorded here too: nothing was charged and no container started, so
+ * the cause is the workspace's commercial state, not this month's consumption.
  */
 export const SHARED_BOT_ENTITLEMENT_STAGE = "entitlement";
 
@@ -65,7 +68,9 @@ export const SHARED_BOT_ENTITLEMENT_SKIP_REASON =
  * from infrastructure paging — one tenant's spent month is a commercial
  * ceiling, not a platform incident. The sweep re-admits the stage when the
  * window shows it in more than one workspace, because then the ceiling itself
- * is the incident.
+ * is the incident. A pre-sandbox Credit refusal for an exhausted balance is the
+ * same cause observed one step later, so it keeps this stage rather than
+ * inventing a second consumption vocabulary.
  */
 export const QUOTA_STAGE = "quota";
 

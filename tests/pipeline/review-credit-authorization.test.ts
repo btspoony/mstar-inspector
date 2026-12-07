@@ -1,0 +1,371 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import "../helpers/cloudflare-workers-mock";
+
+import {
+  RUNNER_CMDS,
+  SHA,
+  TEST_APP_ID,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+  createSeededTestD1,
+  registerGitOpsCommands,
+} from "../helpers/consumer-fixtures";
+import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
+import { QUOTA_STAGE, SHARED_BOT_ENTITLEMENT_STAGE } from "../../src/contracts/failure-stages";
+import { createArtifactStore } from "../../src/store/artifact-store";
+import { createFailureStore } from "../../src/store/failure-store";
+import { createTargetsStore } from "../../src/dashboard/targets-store";
+import {
+  failureCodeOf,
+  prepareAttempt,
+  settleAttemptFailure,
+  type AttemptRef,
+  type ProcessDeps,
+} from "../../src/pipeline/review-attempt-execution";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
+import type { ReviewLevel } from "../../packages/shared/src/runtime";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import type { TestD1 } from "../store/helpers";
+
+const ATTEMPT_ID = "attempt-credit-0001";
+const WORKSPACE = "default";
+
+let h = createConsumerHarness();
+beforeEach(() => {
+  h = createConsumerHarness();
+});
+
+/**
+ * The production-shaped schema plus the large-base profile this suite prices
+ * under. Its `effective_from` is one second ago, so it is always the profile in
+ * force at the attempt's own clock whatever the calendar day is, and the
+ * amounts stay 0.025 / 0.05 / 0.15 Credits at the default BYOK rate.
+ */
+async function newDatabase(): Promise<TestD1> {
+  const db = await createSeededTestD1();
+  const at = new Date(Date.now() - 1000).toISOString();
+  db.raw
+    .prepare(
+      `INSERT INTO quota_profiles (
+         id, version, effective_from, base_quick, base_standard, base_deep,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by
+       ) VALUES (
+         'quota-large-base', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+         ?, 10, 20, 60, 20, 500, 'fixture', ?, 'test')`,
+    )
+    .run(at, at);
+  db.raw
+    .prepare(
+      `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+         ('quota-large-base', 'free', 2000),
+         ('quota-large-base', 'pro', 20000),
+         ('quota-large-base', 'unlimited', NULL)`,
+    )
+    .run();
+  return db;
+}
+
+/** A paid period whose catalog is pinned but which holds NO Credit lot. */
+function seedUnfundedPaidWorkspace(db: TestD1): void {
+  const at = new Date().toISOString();
+  const periodStart = new Date(Date.now() - 86_400_000).toISOString();
+  const periodEnd = new Date(Date.now() + 86_400_000).toISOString();
+  db.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES ('cat-pro', 'pro', ?, 0, 5, 0, 0, 1, 0, 20, 500, ?)`,
+    )
+    .run(periodStart, at);
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (
+         workspace_id, plan_id, status, created_at, updated_at,
+         catalog_version_id, current_period_start, current_period_end
+       ) VALUES (?, 'pro', 'active', ?, ?, 'cat-pro', ?, ?)`,
+    )
+    .run(WORKSPACE, at, at, periodStart, periodEnd);
+}
+
+/**
+ * Tag every statement with the SQL it was prepared from, so a batch fault can
+ * be aimed at ONE kind of write (the usage insert) without touching the
+ * preflight's, the grant's or the release's batches.
+ */
+type TaggedStatement = D1StatementLike & { readonly sqlText: string };
+
+function taggedStatement(statement: D1StatementLike, sql: string): TaggedStatement {
+  return {
+    bind: (...values: unknown[]) => taggedStatement(statement.bind(...values), sql),
+    first: <T = Record<string, unknown>>() => statement.first<T>(),
+    all: <T = Record<string, unknown>>() => statement.all<T>(),
+    run: <T = Record<string, unknown>>() => statement.run<T>(),
+    sqlText: sql,
+  };
+}
+
+/** The database, with every batch containing `fragment` failing like a lost write. */
+function failingBatches(db: TestD1, fragment: string, message: string): D1Like {
+  return {
+    prepare: (sql: string) => taggedStatement(db.prepare(sql), sql),
+    batch: (statements) => {
+      if (statements.some((statement) => (statement as TaggedStatement).sqlText.includes(fragment))) {
+        return Promise.reject(new Error(message));
+      }
+      return db.batch(statements);
+    },
+  };
+}
+
+async function buildDeps(
+  db: TestD1,
+  options: { d1?: D1Like; deploymentMode?: string; onProvision?: () => void } = {},
+): Promise<ProcessDeps> {
+  const deps: ProcessDeps = {
+    env: await h.makeEnv({
+      DB: (options.d1 ?? db) as never,
+      ...(options.deploymentMode === undefined ? {} : { DEPLOYMENT_MODE: options.deploymentMode }),
+    }),
+    store: createArtifactStore(db as never),
+    targets: createTargetsStore(db as never),
+    failureStore: createFailureStore(db as never),
+    appCommenters: new Map(),
+    createAppCommenter: () => h.fakeCommenter,
+    log: h.testLog,
+    getSandbox: async (binding, id) => {
+      const sandbox = await h.overrides.getSandbox(binding, id);
+      const onProvision = options.onProvision;
+      if (onProvision === undefined) return sandbox;
+      return {
+        ...sandbox,
+        provision: async (marker, opts) => {
+          onProvision();
+          return sandbox.provision(marker, opts);
+        },
+      };
+    },
+    selectPrHead: async () => null,
+    findIncrementBase: async () => null,
+    attemptCapMs: 900_000,
+    runnerConfigs: new Map(),
+    checkSettlements: new Map(),
+    credentials: new Map(),
+  };
+  deps.appCommenters.set(TEST_APP_ID, {
+    commenter: h.fakeCommenter,
+    fingerprint: "test-fingerprint",
+    githubAppId: 424242,
+  });
+  deps.runnerConfigs.set(`${TEST_APP_ID}:${TEST_APP_ID}`, {
+    appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4-flash" },
+    modelOverrides: undefined,
+    customProviders: undefined,
+  });
+  return deps;
+}
+
+function makeRef(payload: ReviewJobPayload, level: ReviewLevel = "default"): AttemptRef {
+  return {
+    attemptId: ATTEMPT_ID,
+    payload,
+    level,
+    roundStartedAt: Date.now(),
+    budgetStartMs: Date.now(),
+    deadlineMs: Date.now() + 900_000,
+    githubAppId: 424242,
+    usageWorkspaceId: WORKSPACE,
+    usageSource: "byok",
+    checkBudgets: null,
+    checkClaimSha: null,
+    inflight: {
+      key: {
+        installation_id: 123,
+        owner: TEST_OWNER,
+        repo: TEST_REPO,
+        pr_number: TEST_PR_NUMBER,
+        workspace_id: WORKSPACE,
+      },
+      attemptId: ATTEMPT_ID,
+      ttlSeconds: 900,
+    },
+    attempts: 1,
+  };
+}
+
+function usageRows(db: TestD1): Array<Record<string, unknown>> {
+  return db.raw
+    .query("SELECT review_id, execution_token, rp, source FROM usage_events ORDER BY seq")
+    .all() as Array<Record<string, unknown>>;
+}
+
+function holdOf(db: TestD1, executionToken: string): Record<string, unknown> | null {
+  return db.raw
+    .query("SELECT amount_micros, status FROM billing_credit_holds WHERE execution_token = ?")
+    .get(executionToken) as Record<string, unknown> | null;
+}
+
+describe("prepareAttempt — a SaaS Credit refusal blocks before the sandbox", () => {
+  test("insufficient Credits ends the attempt on the quota stage and writes one failure", async () => {
+    const db = await newDatabase();
+    seedUnfundedPaidWorkspace(db);
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    const ref = makeRef(payload);
+
+    const step = await prepareAttempt(deps, ref);
+
+    expect(step.kind).toBe("failed");
+    if (step.kind !== "failed") throw new Error(`prepare did not fail: ${step.kind}`);
+    expect(step.failure.stage).toBe(QUOTA_STAGE);
+    expect(failureCodeOf(step.failure)).toBe("review.delivery.quota_exhausted");
+
+    // A workspace that cannot pay never gets a container or a runner.
+    expect(h.sandbox.provisionCalls).toBe(0);
+    expect(h.sandbox.calls).toHaveLength(0);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    expect(usageRows(db)).toHaveLength(0);
+
+    await settleAttemptFailure(deps, ref, step.failure, null);
+
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      stage: QUOTA_STAGE,
+      error_code: "review.delivery.quota_exhausted",
+      head_sha: SHA,
+    });
+    db.raw.close();
+  });
+
+  test("an unknown deployment shape performs no billing read at all", async () => {
+    const db = await newDatabase();
+    let billingReads = 0;
+    const counting: D1Like = {
+      prepare: (sql) => {
+        if (/billing_|workspace_subscriptions/.test(sql)) billingReads += 1;
+        return db.prepare(sql);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+    const deps = await buildDeps(db, { d1: counting });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    expect(billingReads).toBe(0);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — a SaaS debit that does not land is blocking", () => {
+  test("a lost settlement reply releases the hold and never degrades to 'review continues'", async () => {
+    const db = await newDatabase();
+    const failing = failingBatches(
+      db,
+      "INSERT INTO usage_events",
+      "D1 write reply lost during the Credit settlement",
+    );
+    const deps = await buildDeps(db, { d1: failing, deploymentMode: "saas" });
+    const payload = makePayload();
+    const ref = makeRef(payload);
+
+    const step = await prepareAttempt(deps, ref);
+
+    expect(step.kind).toBe("failed");
+    if (step.kind !== "failed") throw new Error(`prepare did not fail: ${step.kind}`);
+    expect(step.failure.class).toBe("failure");
+    expect(step.failure.stage).toBe(SHARED_BOT_ENTITLEMENT_STAGE);
+    // The debit is unproven, so the record must not claim a definitive outcome.
+    expect(failureCodeOf(step.failure)).toBe("review.internal.unclassified");
+
+    // The hold was released: an authorized-but-uncharged reservation never sits.
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({ status: "released" });
+    expect(usageRows(db)).toHaveLength(0);
+    expect(h.sandbox.calls.filter((call) => RUNNER_CMDS.has(call.cmd))).toHaveLength(0);
+    // The old non-blocking path logged this and let the review continue.
+    expect(h.logLines.some((line) => line.msg.includes("review continues"))).toBe(false);
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — self-hosted keeps the RP-only path", () => {
+  test("records RP on the unchanged path and starts no Credit reservation", async () => {
+    const db = await newDatabase();
+    const deps = await buildDeps(db, { deploymentMode: "self-hosted" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    const rows = usageRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ execution_token: `usage-attempt:${ATTEMPT_ID}`, source: "byok" });
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    db.raw.close();
+  });
+
+  test("an RP metering fault still continues the review", async () => {
+    const db = await newDatabase();
+    const failing = failingBatches(db, "INSERT INTO usage_events", "D1 write reply lost for the RP row");
+    const deps = await buildDeps(db, { d1: failing, deploymentMode: "self-hosted" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    expect(usageRows(db)).toHaveLength(0);
+    expect(h.logLines.some((line) => line.msg.includes("review continues"))).toBe(true);
+    const rows = failureRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ stage: "usage", error_code: "review.metering.unrecorded" });
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — own-bot levels pin their Credits before the sandbox", () => {
+  const CASES: Array<{ level: ReviewLevel; micros: number }> = [
+    { level: "quick", micros: 25_000 },
+    { level: "default", micros: 50_000 },
+    { level: "deep", micros: 150_000 },
+  ];
+
+  for (const { level, micros } of CASES) {
+    test(`${level} reserves ${micros} micro-Credits before provisioning`, async () => {
+      const db = await newDatabase();
+      const atProvision: Array<Record<string, unknown> | null> = [];
+      const deps = await buildDeps(db, {
+        deploymentMode: "saas",
+        onProvision: () => atProvision.push(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)),
+      });
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+
+      const step = await prepareAttempt(deps, makeRef(payload, level));
+
+      expect(step.kind).toBe("prepared");
+      // The reservation exists, with the level's own amount, before the container.
+      expect(atProvision).toHaveLength(1);
+      expect(atProvision[0]).toMatchObject({ amount_micros: micros, status: "active" });
+      // The charge then consumed it: the review paid exactly what it reserved.
+      expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toMatchObject({
+        amount_micros: micros,
+        status: "consumed",
+      });
+      expect(usageRows(db)).toHaveLength(1);
+      db.raw.close();
+    });
+  }
+});

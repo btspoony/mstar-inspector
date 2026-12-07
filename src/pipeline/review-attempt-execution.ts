@@ -5,6 +5,8 @@ import {
   classifyGithubRateLimit,
   GITHUB_PRIMARY_RATE_LIMIT_PREFIX,
   GITHUB_RATE_LIMIT_PREFIX,
+  QUOTA_STAGE,
+  SHARED_BOT_ENTITLEMENT_STAGE,
 } from "../contracts/failure-stages";
 import {
   idemKey,
@@ -38,8 +40,14 @@ import {
 import {
   hasUsageEventForExecutionToken,
   chargeUsage,
+  type AuthorizedCredit,
   type UsageSource,
 } from "../store/usage-store";
+import {
+  authorizeReviewExecution,
+  releaseCreditAuthorization,
+  type CreditAuthorization,
+} from "../store/review-credits";
 import { QUOTA_PROFILES_EMPTY_ERROR, quotaMonth, readBotMultiplier } from "../store/quota-store";
 import { computeFindingFingerprint } from "../store/fingerprint";
 import {
@@ -244,6 +252,12 @@ export type PipelineEnv = {
   IDEMPOTENCY_KV: KVNamespace;
   SANDBOX: unknown;
   DASHBOARD_ENCRYPTION_KEY?: string;
+  /**
+   * The deployment shape the delivery runs in. Absent reads as self-hosted, the
+   * same fallback the ops sweep uses: only the commercial shape ever authorizes
+   * Credits, and a deployment that never declared itself commercial is not one.
+   */
+  DEPLOYMENT_MODE?: string;
 };
 
 /**
@@ -2125,7 +2139,16 @@ export type PhaseFailure =
   | (PhaseFailureBase & { class: "moved-head"; phase: "prepare" })
   | (PhaseFailureBase & { class: "container-lost"; phase: "review" })
   | (PhaseFailureBase & { class: "config-unresolved" })
-  | (PhaseFailureBase & { class: "failure"; sendAttemptPublicationId: string | null });
+  | (PhaseFailureBase & {
+      class: "failure";
+      sendAttemptPublicationId: string | null;
+      /**
+       * A definitive classification the throw site already owns. Absent means
+       * the outcome is unproven, and `failureCodeOf` uses the closed set's
+       * unclassified record instead of inventing one.
+       */
+      code?: FailureCode;
+    });
 
 /** A phase wrapper's terminal return: the Workflow turns this into a signal. */
 export type PhaseFailureStep = { kind: "failed"; failure: PhaseFailure };
@@ -3240,6 +3263,29 @@ export function phaseFailureRecord(ctx: PhaseFailureContext, err: unknown): Phas
   if (err instanceof ConfigUnresolvedError) {
     return { ...base, class: "config-unresolved" };
   }
+  if (err instanceof InsufficientCreditsError) {
+    // Consumption refusal: the quota stage, reusing the delivery-time quota
+    // record's definitive "nothing was charged" classification.
+    return {
+      ...base,
+      class: "failure",
+      stage: QUOTA_STAGE,
+      code: "review.delivery.quota_exhausted",
+      sendAttemptPublicationId: null,
+    };
+  }
+  if (err instanceof BillingAuthorizationError) {
+    // Capability, billing-period or price refusal — or an unproven debit. The
+    // entitlement stage keeps it apart from consumption, and an absent `code`
+    // records an outcome this build cannot prove.
+    return {
+      ...base,
+      class: "failure",
+      stage: SHARED_BOT_ENTITLEMENT_STAGE,
+      ...(err.code === undefined ? {} : { code: err.code }),
+      sendAttemptPublicationId: null,
+    };
+  }
   if (err instanceof AttemptUnknownError || err instanceof AttemptRetiredError) {
     // `AttemptRetiredError` is a slot that can never start, so nothing paid can
     // be lost. For the rest, the code is the throw site's own classification,
@@ -3310,10 +3356,141 @@ async function readPaidExecution(deps: ProcessDeps, attemptId: string): Promise<
 }
 
 /**
+ * The workspace cannot pay for this execution. A FINANCIAL refusal, never a
+ * metering degrade: the attempt ends as a terminal `quota` failure and the
+ * sandbox is never provisioned.
+ */
+export class InsufficientCreditsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InsufficientCreditsError";
+  }
+}
+
+/**
+ * The commercial execution could not be authorized (entitlement, billing period
+ * or price) or its final debit could not be proven. Terminal `entitlement`
+ * failure. `code` names a definitive refusal; its absence means the outcome is
+ * unproven and the closed vocabulary's unclassified record is the honest one.
+ */
+export class BillingAuthorizationError extends Error {
+  constructor(
+    message: string,
+    readonly code?: FailureCode,
+  ) {
+    super(message);
+    this.name = "BillingAuthorizationError";
+  }
+}
+
+/**
+ * The one pre-start reservation a prepare owns. `authorization` is the pinned
+ * Credit hold, `consumed` whether the final charge settled it, and the identity
+ * beside them (`reviewId`, `executionToken`, `usageNow`, `multiplier`) is what
+ * the preflight priced — so the charge settles exactly that pin instead of
+ * re-deriving a second price.
+ */
+type PrepareCredit = {
+  reviewId: string;
+  executionToken: string;
+  usageNow: Date;
+  multiplier: number | null;
+  authorization: AuthorizedCredit | null;
+  consumed: boolean;
+};
+
+/**
+ * Reserve this execution's Credits BEFORE the sandbox exists, or refuse.
+ *
+ * Self-hosted (and an undeclared deployment shape) performs no billing read at
+ * all: the operator's non-commercial mode records RP on the unchanged path. The
+ * SaaS preflight prices from server-pinned state only and its refusals are
+ * typed, so `phaseFailureRecord` can land them on the `quota` / `entitlement`
+ * stages instead of the non-blocking usage catch.
+ */
+async function preflightPrepareCredit(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  credit: PrepareCredit,
+): Promise<void> {
+  if (deps.env.DEPLOYMENT_MODE !== "saas") return;
+  const { payload, level, usageWorkspaceId, usageSource } = ref;
+  // The pinned price factor: read once here so the authorization and the final
+  // charge settle the same multiplier even if the bot's row changes meanwhile.
+  const multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
+  if (multiplier === null) {
+    throw new BillingAuthorizationError(
+      `no live review bot '${payload.botRef.botId}' prices this execution`,
+      "review.config.unresolved",
+    );
+  }
+  credit.multiplier = multiplier;
+  let decision: CreditAuthorization;
+  try {
+    decision = await authorizeReviewExecution(deps.env.DB, {
+      mode: "saas",
+      workspaceId: usageWorkspaceId,
+      reviewId: credit.reviewId,
+      executionToken: credit.executionToken,
+      level,
+      source: usageSource,
+      multiplier,
+      now: credit.usageNow,
+    });
+  } catch (err) {
+    // A preflight that cannot answer (a store or catalogue fault) is a refusal:
+    // a financial fail-closed execution may not start unpaid.
+    throw new BillingAuthorizationError(
+      `the Credit preflight could not answer: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (decision.kind === "authorized") {
+    credit.authorization = decision;
+    return;
+  }
+  if (decision.kind === "refused") {
+    if (decision.refusal === "insufficient-credits") {
+      throw new InsufficientCreditsError(`the workspace has no Credits left for this ${level} review`);
+    }
+    throw new BillingAuthorizationError(
+      `the workspace's commercial state does not authorize this ${level} review (${decision.refusal})`,
+      "review.config.unresolved",
+    );
+  }
+  // `unlimited` is the operator's non-commercial tier: RP only, no reservation,
+  // no debit — the unchanged path the charge below still takes.
+}
+
+/**
+ * Surrender a reservation the prepare never charged. Only an `active` hold is
+ * flipped, so a consumed reservation is untouched and a repeat is a no-op; a
+ * failed release is left to the sweep's TTL rather than masking the outcome.
+ */
+async function releaseUnconsumedCredit(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  credit: PrepareCredit,
+): Promise<void> {
+  if (credit.authorization === null || credit.consumed) return;
+  try {
+    await releaseCreditAuthorization(deps.env.DB, credit.executionToken);
+  } catch (err) {
+    deps.log.warn(
+      { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId },
+      `Credit hold release failed (the sweep surrenders it at its TTL): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
  * Phase 1 — prepare. Container, purpose-scoped credential and the
  * authoritative checkout, then the dedupe/journal/usage gates, the lifecycle
  * context, the trusted diff evidence and the ONE derived round budget. Every
  * early exit here is a settlement: the attempt owes nothing more.
+ *
+ * The Credit preflight runs BEFORE any of that: a workspace that cannot pay
+ * must never provision a container, and every exit that did not consume the
+ * reservation releases it in `finally`.
  */
 export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promise<PrepareStep> {
   const progress = beginProgress();
@@ -3321,8 +3498,23 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
     headSha: null,
     runnerEffectiveBudgetMs: undefined,
   };
+  const credit: PrepareCredit = {
+    reviewId: idemKey({
+      installation_id: ref.payload.installation_id,
+      owner: ref.payload.owner,
+      repo: ref.payload.repo,
+      pr_number: ref.payload.pr_number,
+      head_sha: ref.payload.head_sha || "no-sha",
+    }),
+    executionToken: `usage-attempt:${ref.attemptId}`,
+    usageNow: new Date(),
+    multiplier: null,
+    authorization: null,
+    consumed: false,
+  };
   try {
-    return await preparePhase(deps, ref, progress, observed);
+    await preflightPrepareCredit(deps, ref, credit);
+    return await preparePhase(deps, ref, progress, observed, credit);
   } catch (err) {
     const failure = phaseFailureRecord(
       {
@@ -3360,6 +3552,8 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
       );
     }
     return { kind: "failed", failure };
+  } finally {
+    await releaseUnconsumedCredit(deps, ref, credit);
   }
 }
 
@@ -3368,6 +3562,7 @@ async function preparePhase(
   ref: AttemptRef,
   progress: ReviewAttemptProgress,
   observed: { headSha: string | null; runnerEffectiveBudgetMs: number | undefined },
+  credit: PrepareCredit,
 ): Promise<PrepareStep> {
   const {
     payload,
@@ -3589,16 +3784,16 @@ async function preparePhase(
     await check.begin(lifecycleScope, githubAppId, headSha);
   }
 
-  const reviewId = idemKey({
-    ...key,
-    head_sha: payload.head_sha || "no-sha",
-  });
+  const { reviewId, executionToken, authorization } = credit;
   const usageNow = new Date();
-  const executionToken = `usage-attempt:${attemptId}`;
   const usageOccurredAt = usageNow.toISOString();
   const usageMonth = quotaMonth(usageNow);
   try {
-    const multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
+    // A SaaS execution settles the multiplier the preflight pinned, so a bot
+    // row that changed while the container was provisioned cannot split the
+    // reservation from the charge that must settle it.
+    const multiplier =
+      credit.multiplier ?? (await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId));
     if (multiplier === null) {
       throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
     }
@@ -3612,8 +3807,19 @@ async function preparePhase(
       multiplier,
       source: usageSource,
       botId: payload.botRef.botId,
+      ...(authorization === null ? {} : { creditAuthorization: authorization }),
     });
     if (!charged) {
+      if (authorization !== null && refused !== undefined) {
+        // A settlement that did not land is a FINANCIAL answer: it blocks here
+        // instead of degrading to the RP-only "review continues" rule.
+        throw refused === "insufficient-credits"
+          ? new InsufficientCreditsError(`the workspace's Credits no longer cover this ${level} review`)
+          : new BillingAuthorizationError(
+              `the Credit charge was refused for this ${level} review (${refused})`,
+              "review.config.unresolved",
+            );
+      }
       if (refused === "price-out-of-domain") {
         throw new Error(
           `charge refused: bot '${payload.botRef.botId}' prices this ${level} review outside the RP domain`,
@@ -3631,7 +3837,20 @@ async function preparePhase(
         reason: "already_charged",
       });
     }
+    // The usage fact holds (this charge or a replay), so the reservation is
+    // settled: `prepareAttempt`'s `finally` must not surrender it.
+    if (authorization !== null) credit.consumed = true;
   } catch (err) {
+    if (authorization !== null) {
+      // Financial fail-closed: a refused or unproven SaaS debit ends the
+      // attempt terminally. The hold is surrendered by `prepareAttempt`'s
+      // `finally`, and nothing here may log a degraded usage row.
+      throw err instanceof InsufficientCreditsError || err instanceof BillingAuthorizationError
+        ? err
+        : new BillingAuthorizationError(
+            `the Credit charge could not be settled: ${err instanceof Error ? err.message : String(err)}`,
+          );
+    }
     const detail = err instanceof Error ? err.message : String(err);
     const applied: true | false | "unknown" = await hasUsageEventForExecutionToken(
       deps.env.DB,
@@ -5855,6 +6074,8 @@ export function failureCodeOf(failure: PhaseFailure): FailureCode {
       return "review.config.unresolved";
     case "unknown":
       return failure.code;
+    case "failure":
+      return failure.code ?? "review.internal.unclassified";
     default:
       return "review.internal.unclassified";
   }
