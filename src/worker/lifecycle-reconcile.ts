@@ -1238,14 +1238,15 @@ async function absenceCertificateOf(
   };
 }
 
-/** The dispatch fact a send attempt durably proved (§3.2). A response the
- *  Worker RECEIVED (any status, a 502 included) is a completed exchange — it
- *  is quiescent but still says nothing about whether the comment exists. An
- *  aborted/timed-out request is the timeout proof. Anything else may have
- *  reached GitHub, which is possibly-sent. */
+/** The dispatch fact a send attempt durably proved (§3.2). Only a response the
+ *  Worker RECEIVED (any status, a 502 included) proves a completed exchange:
+ *  quiescent, but still no statement about whether the comment exists. Every
+ *  other failure is `possibly-sent`. An error NAME is not an explicit
+ *  per-request termination proof, so no failed send is classified `timeout`
+ *  (that state is reserved for a future transport-level proof bound to the
+ *  request); guessing here would re-open blind resends. */
 function dispatchFactOfSendFailure(error: unknown): { state: PublicationDispatchState; evidence: string } {
   const message = error instanceof Error ? error.message : String(error);
-  const name = error instanceof Error ? error.name : "";
   let status: number | null = null;
   let current: unknown = error;
   for (let depth = 0; depth < 4 && status === null; depth += 1) {
@@ -1261,13 +1262,7 @@ function dispatchFactOfSendFailure(error: unknown): { state: PublicationDispatch
     current = "cause" in current ? current.cause : undefined;
   }
   if (status !== null) return { state: "completed", evidence: `HTTP ${status}: ${message}` };
-  // Only the transport's OWN termination proof (the abort/timeout error type)
-  // is quiescent. Message text is not a proof: a plain Error that merely says
-  // "timed out" leaves the request possibly in flight.
-  if (name === "AbortError" || name === "TimeoutError") {
-    return { state: "timeout", evidence: `transport abort/timeout (${name}): ${message}` };
-  }
-  return { state: "possibly-sent", evidence: `no response observed: ${message}` };
+  return { state: "possibly-sent", evidence: `no completed exchange observed: ${message}` };
 }
 
 /**

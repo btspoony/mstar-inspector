@@ -538,8 +538,29 @@ export type ReviewComment = {
   id: number;
   body?: string | null;
   user?: { type?: string; login?: string } | null;
-  performedViaGithubApp?: { id?: number } | null;
+  /** The provider's `performed_via_github_app.id`, normalized from the raw REST
+   *  response. It is the ONLY exact App fact GitHub states per comment; a login
+   *  claim cannot override it. */
+  performedViaGithubAppId?: number | null;
 };
+
+/**
+ * Normalize one raw `issues.listComments` item. REST states the authoring App
+ * as the snake_case `performed_via_github_app.id`; keeping it (instead of
+ * dropping the field) is what lets an adoption prove the EXACT App rather than
+ * trusting a bot login that another App can share.
+ */
+function normalizedComment(raw: ReviewComment | { performed_via_github_app?: { id?: unknown } | null }): ReviewComment {
+  const stated = "performed_via_github_app" in raw ? raw.performed_via_github_app?.id : undefined;
+  const comment = raw as ReviewComment;
+  const appId = typeof stated === "number" ? stated : comment.performedViaGithubAppId;
+  return {
+    id: comment.id,
+    body: comment.body,
+    user: comment.user,
+    ...(appId === undefined ? {} : { performedViaGithubAppId: appId }),
+  };
+}
 
 /**
  * Find OUR review comment in an issues.listComments response (qc2 F-002):
@@ -987,12 +1008,13 @@ async function scanCommentsWithOctokit(octokit: PostOctokit, target: CommentTarg
       `octokit is missing rest.issues comment methods / paginate — cannot upsert the ${surface} comment; check the injected auth surface`,
     );
   }
-  return octokit.paginate(issues.listComments, {
+  const comments = await octokit.paginate(issues.listComments, {
     owner: target.owner,
     repo: target.repo,
     issue_number: target.prNumber,
     per_page: 100,
   });
+  return comments.map(normalizedComment);
 }
 
 /**
@@ -1220,9 +1242,11 @@ function adoptionIsVerifiable(
   ) {
     return false;
   }
-  const statedAppId = comment.performedViaGithubApp?.id;
-  if (input.githubAppId !== undefined && typeof statedAppId === "number") {
-    return statedAppId === input.githubAppId;
+  const statedAppId = comment.performedViaGithubAppId;
+  if (typeof statedAppId === "number") {
+    // The provider stated the authoring App: a matching login never rescues a
+    // different App id (another App can share a bot login pattern).
+    return input.githubAppId !== undefined && statedAppId === input.githubAppId;
   }
   const login = comment.user?.login;
   if (input.appLogin !== undefined && typeof login === "string") return login === input.appLogin;

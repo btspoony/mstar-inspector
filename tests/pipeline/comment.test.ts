@@ -1521,7 +1521,8 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
     id: number;
     body?: string | null;
     user?: { type?: string; login?: string } | null;
-    performedViaGithubApp?: { id?: number } | null;
+    /** The RAW REST shape the provider returns (snake_case). */
+    performed_via_github_app?: { id?: number } | null;
   };
 
   function mockOctok(comments: MockComment[], updateError?: unknown, scanDelayMs = 0) {
@@ -1608,8 +1609,14 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
   });
 
   test("send: an exact body from a FOREIGN App is never adopted — nothing sent, no proof", async () => {
+    // Same bot login, DIFFERENT raw App id: the id wins and the adoption refuses.
     const { calls, octokit } = mockOctok([
-      { id: 7, body: preparedBody, user: { type: "Bot" }, performedViaGithubApp: { id: 2002 } },
+      {
+        id: 7,
+        body: preparedBody,
+        user: { type: "Bot", login: "acme-inspector[bot]" },
+        performed_via_github_app: { id: 2002 },
+      },
     ]);
     const failure = await postPreparedReviewWithOctokit(octokit, sendInput).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(PublicationAuthorityUnavailable);
@@ -1621,6 +1628,33 @@ describe("prepared publication wiring (mock octokit, SG-001 — spec §7.7)", ()
   test("send: an exact body with NO verifiable App identity is never adopted", async () => {
     const { calls, octokit } = mockOctok([{ id: 7, body: preparedBody, user: { type: "Bot" } }]);
     const failure = await postPreparedReviewWithOctokit(octokit, { ...sendInput, githubAppId: undefined, appLogin: undefined }).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(PublicationAuthorityUnavailable);
+    expect(calls.updateParams).toBeUndefined();
+    expect(calls.createParams).toBeUndefined();
+  });
+
+  test("send: the raw performed_via_github_app id alone authorizes an adoption", async () => {
+    // A different login is irrelevant when the provider states OUR App id.
+    const { calls, octokit } = mockOctok([
+      {
+        id: 7,
+        body: preparedBody,
+        user: { type: "Bot", login: "renamed-installer[bot]" },
+        performed_via_github_app: { id: 1001 },
+      },
+    ]);
+    await expect(postPreparedReviewWithOctokit(octokit, sendInput)).resolves.toEqual({ commentId: 7 });
+    expect(calls.updateParams).toBeUndefined();
+    expect(calls.createParams).toBeUndefined();
+  });
+
+  test("send: a stated App id with no expected App id is unverifiable, so no adoption", async () => {
+    const { calls, octokit } = mockOctok([
+      { id: 7, body: preparedBody, user: { type: "Bot", login: "acme-inspector[bot]" }, performed_via_github_app: { id: 1001 } },
+    ]);
+    const failure = await postPreparedReviewWithOctokit(octokit, { ...sendInput, githubAppId: undefined }).catch(
       (error: unknown) => error,
     );
     expect(failure).toBeInstanceOf(PublicationAuthorityUnavailable);

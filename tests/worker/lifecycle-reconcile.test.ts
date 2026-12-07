@@ -3907,7 +3907,7 @@ describe("dispatch quiescence is never reused across an authorization (L2)", () 
     ).toBe("possibly-sent");
   });
 
-  test("only the transport's own abort/timeout error type is recorded as quiescent", async () => {
+  test("a named abort/timeout error is still only possibly-sent — no name guessing", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);
     await seedPrepared(db, "pub-1", degradedPayload(SCOPE), 120_000);
@@ -3924,7 +3924,7 @@ describe("dispatch quiescence is never reused across an authorization (L2)", () 
     expect(
       (db.raw.prepare(`SELECT dispatch_state FROM review_publications WHERE id = 'pub-1'`).get() as { dispatch_state: string })
         .dispatch_state,
-    ).toBe("timeout");
+    ).toBe("possibly-sent");
   });
 });
 
