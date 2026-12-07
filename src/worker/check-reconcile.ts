@@ -1251,6 +1251,7 @@ async function reopenTerminalCheck(
     review: reviewRead.value,
     executor: await readCheckExecutor(db, scope, row.executorBotId),
   });
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   if (!(await reopenTerminalCorrection(db, attemptId, publicationId, owed.desired, now()))) {
     // The CAS can refuse because the row no longer carries the unconfirmed
     // failure this correction targets: if it already concludes what the proof
@@ -1262,6 +1263,7 @@ async function reopenTerminalCheck(
     }
     return "undetermined";
   }
+  if (outOfOrdinaryTime(budget, now())) return "undetermined";
   log.info(
     { event: "ops_check_terminal_correction_reopened", attempt_id: attemptId, publication_id: publicationId },
     "terminal Check reopened for its own publication's confirmed outcome — one revision",
@@ -1462,6 +1464,9 @@ async function reconcileCheckAttempt(
       failure_status: owned.terminalFailureStatus,
       conclusion_unproven: null,
     }, events);
+    // Stop evidence is the last read this pass may START: past the debt window
+    // the intent stays unfrozen (nothing was derived yet) and the lease expires.
+    if (outOfOrdinaryTime(budget, now())) return;
     if (evidence.kind === "unreadable") {
       // Unvalidated evidence is not absence: leave the intent unfrozen and let
       // the recovery lane retry rather than freeze a generic conclusion.
@@ -1501,6 +1506,7 @@ async function reconcileCheckAttempt(
       });
       return;
     }
+    if (outOfOrdinaryTime(budget, now())) return;
     if (!(await replaceCheckCorrection(db, attemptId, lease, conclusion, now()))) {
       await releaseCheckClaim(db, attemptId, lease, now());
       return;
@@ -1546,6 +1552,7 @@ async function reconcileCheckAttempt(
   if (stopDerived) {
     // The intent is derived from stop evidence: freeze it only while that
     // exact evidence is unchanged, so a rival launch or a late fact wins.
+    if (outOfOrdinaryTime(budget, now())) return;
     intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
       db,
       attemptId,
@@ -1556,6 +1563,9 @@ async function reconcileCheckAttempt(
       stopSnapshot,
       { recovery: true },
     );
+    // A frozen intent is durable and recoverable: stop here rather than judging
+    // it or starting another read inside the debt's window.
+    if (outOfOrdinaryTime(budget, now())) return;
     if (!intentFrozen) {
       // The storage boundary refused: the evidence changed between the read and
       // the freeze. Re-evaluate under the SAME recovery lease; an unreadable
@@ -1566,6 +1576,7 @@ async function reconcileCheckAttempt(
         failure_status: owned.terminalFailureStatus,
         conclusion_unproven: null,
       }, events);
+      if (outOfOrdinaryTime(budget, now())) return;
       if (late.kind === "read") {
         conclusion = terminalConclusion(owned, proof, gate, review, executor, late.stop);
         intentFrozen = await setCheckDesiredIfStopEvidenceUnchanged(
@@ -1578,10 +1589,13 @@ async function reconcileCheckAttempt(
           late.snapshot,
           { recovery: true },
         );
+        if (outOfOrdinaryTime(budget, now())) return;
       }
     }
   } else {
+    if (outOfOrdinaryTime(budget, now())) return;
     intentFrozen = await setCheckDesired(db, attemptId, lease, conclusion, intentPublicationId, now(), { recovery: true });
+    if (outOfOrdinaryTime(budget, now())) return;
   }
   const intent = await getCheckOwnership(db, attemptId, lease, now());
   if (outOfOrdinaryTime(budget, now())) return;

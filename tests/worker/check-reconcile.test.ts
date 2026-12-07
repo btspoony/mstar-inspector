@@ -7594,4 +7594,47 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(row.next_attempt_ms).toBeNull();
     expect(debtRow(db).resolved_ms).not.toBeNull();
   });
+  test("QC3-04 stop evidence past the window leaves the intent unfrozen", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedWatermark(db);
+    seedDebt(db);
+    const { attempt } = await claim(db);
+    for (const [key, value] of [
+      ["platform.reconcile.check.max_requests", "12"],
+      ["platform.reconcile.check.per_request_ms", "500"],
+      ["platform.reconcile.check.run_budget_ms", "3000"],
+    ] as const) {
+      db.raw.prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, 'now')").run(key, value);
+    }
+    const before = await rawRow(db, attempt.identity.attemptId);
+    let clock = T0;
+    let stopReads = 0;
+    // The stop-evidence read is the last read the ordinary pass may start: it
+    // crosses the debt window, so nothing may freeze after it.
+    const dbProxy = {
+      prepare: (sql: string) => {
+        if (sql.includes("AS launches") && sql.includes("AS leaf_type")) {
+          stopReads += 1;
+          clock = T0 + 600;
+        }
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as ScheduledEnv["DB"];
+
+    await reconcileReviewChecks(
+      { ...asEnv(db), DB: dbProxy },
+      { log: SILENT_LOG, now: () => clock, credentials: scriptedCredentials(db, agreeingScript(db)) },
+    );
+    expect(stopReads).toBe(1);
+    const row = await rawRow(db, attempt.identity.attemptId);
+    // Nothing was frozen, deferred or rewritten: the intent is still open and
+    // the claim is left to expire for a later pass.
+    expect(row.desired).toBe("in_progress");
+    // The claim's own stamp is the last write; no freeze landed after it.
+    expect(row.updated_ms).toBe(T0);
+    expect(row.next_attempt_ms).toBe(before.next_attempt_ms);
+    expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
 });
