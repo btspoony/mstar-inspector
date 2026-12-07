@@ -24,13 +24,27 @@ ALTER TABLE review_publications ADD COLUMN send_authorized_ms INTEGER NULL;
 
 ALTER TABLE review_publications ADD COLUMN adoption_candidate_ms INTEGER NULL;
 
--- Conservative backfill from the single-column era: a pending terminal
--- candidate proves this certificate was authorized (a create was sent), and an
--- 'adopted' outcome is an adoption candidate.
+-- Backfill ONLY the states the single-column era PROVES. Before this
+-- migration `republished` was written by the send authorization and nothing
+-- else wrote it before proof, so `republished` + no proof + a stored
+-- certificate is exactly the pre-send authorization.
+--
+-- `adopted` is NOT evidence of a send: the old candidate write REPLACED the
+-- authorization, so those rows cannot be reconstructed. They keep
+-- `send_authorized_ms` NULL and must re-earn the right from a fresh,
+-- authorizing certificate — a migrated row is never granted a claim it cannot
+-- prove.
 UPDATE review_publications
-   SET send_authorized_ms = action_evidence_ms
- WHERE action_success IS NOT NULL AND send_authorized_ms IS NULL;
+   SET send_authorized_ms = COALESCE(action_ms, action_evidence_ms, updated_ms)
+ WHERE action_success = 'republished'
+   AND proof_json IS NULL
+   AND action_evidence_digest IS NOT NULL
+   AND send_authorized_ms IS NULL;
 
+-- An 'adopted' outcome without proof is the adoption candidate itself: a
+-- separate fact, recorded as such, never promoted into a send authorization.
 UPDATE review_publications
-   SET adoption_candidate_ms = updated_ms
- WHERE action_success = 'adopted' AND adoption_candidate_ms IS NULL;
+   SET adoption_candidate_ms = COALESCE(action_ms, updated_ms)
+ WHERE action_success = 'adopted'
+   AND proof_json IS NULL
+   AND adoption_candidate_ms IS NULL;

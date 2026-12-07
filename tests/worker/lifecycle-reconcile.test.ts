@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { RECONCILE_DEFAULTS, RECONCILE_LIMITS, RECONCILE_REQUEST_ESTIMATES } from "../../src/contracts/reconcile-settings";
 import { describe, expect, test } from "bun:test";
 import type { MstarReviewFinding, MstarReviewV1 } from "@mstar-harness/engine";
@@ -4209,6 +4210,120 @@ describe("an update whose target still shows the verified previous round (L2)", 
             evidence: observationEvidence({
               target: { commentId: null, state: "not-applicable", bodySha256: null },
               exactCandidateIds: [9500],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBe(true);
+  });
+
+  test("an unauthorized certificate with a candidate and no proof cannot claim a new id (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: absence certified, the send refused BEFORE dispatch — the
+    // certificate remains but no send was authorized (the refund cleared it).
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new PreparedSendRejected("refused before dispatch");
+        },
+      }),
+    });
+    // Discovery wrote the candidate for the comment it found; its proof never
+    // landed (the claim was released by the crash) and the row was migrated.
+    const orphan = (await claimPublicationRecovery(db, {
+      publicationId: "pub-1",
+      holder: "crashed-discovery",
+      nowMs: T0 + 1000,
+    }))!;
+    expect(await markPublicationAdoptionCandidate(db, "pub-1", orphan.lease, T0 + 1100)).toBe(true);
+    db.raw.prepare(`UPDATE review_publications SET holder = NULL, lease_until_ms = NULL WHERE id = 'pub-1'`).run();
+    const migrated = db.raw
+      .prepare(`SELECT send_authorized_ms, adoption_candidate_ms FROM review_publications WHERE id = 'pub-1'`)
+      .get() as { send_authorized_ms: number | null; adoption_candidate_ms: number | null };
+    expect(migrated).toEqual({ send_authorized_ms: null, adoption_candidate_ms: T0 + 1100 });
+
+    // The next discovery must NOT claim the found id as its own create.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "conflict",
+            reason: "target-mismatch",
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9700],
+            }),
+          };
+        },
+      }),
+    });
+    expect(observed[0]?.authorizedCreate).toBeUndefined();
+  });
+
+  test("a migrated row whose authorization is provable keeps claiming its create (A3)", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedQuiescent(db);
+
+    // Pass 1: an authorized create whose response was lost.
+    await reconcile(db, {
+      now: () => T0,
+      reviewer: okReviewer({
+        observePublication: async () => ({
+          kind: "absent",
+          evidence: observationEvidence({ target: { commentId: null, state: "not-applicable", bodySha256: null } }),
+        }),
+        postPreparedDegraded: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    });
+
+    // The PRE-0144 row shape: the authorization existed only in action_success.
+    db.raw
+      .prepare(
+        `UPDATE review_publications
+            SET send_authorized_ms = NULL, adoption_candidate_ms = NULL,
+                action_success = 'republished', action_ms = ?, updated_ms = ?
+          WHERE id = 'pub-1'`,
+      )
+      .run(T0 + 1000, T0 + 1000);
+    const backfill = readFileSync(
+      new URL("../../migrations/0144_publication_send_authority.sql", import.meta.url),
+      "utf8",
+    ).match(/UPDATE[\s\S]*?;/g) ?? [];
+    for (const statement of backfill) db.raw.run(statement);
+    expect(
+      (db.raw.prepare(`SELECT send_authorized_ms FROM review_publications WHERE id = 'pub-1'`).get() as {
+        send_authorized_ms: number | null;
+      }).send_authorized_ms,
+    ).not.toBeNull();
+
+    // The next discovery still resumes the authorized create.
+    const observed: Array<Record<string, unknown>> = [];
+    await reconcile(db, {
+      now: () => T0 + 600_000,
+      reviewer: okReviewer({
+        observePublication: async (input) => {
+          observed.push({ ...input });
+          return {
+            kind: "found",
+            commentId: 9800,
+            evidence: observationEvidence({
+              target: { commentId: null, state: "not-applicable", bodySha256: null },
+              exactCandidateIds: [9800],
             }),
           };
         },
