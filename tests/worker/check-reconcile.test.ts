@@ -6842,6 +6842,101 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(checkRowsForHead(db)).toHaveLength(1);
   });
 
+  test("a contradictory proof with an unavailable App keeps the debt and corrects after recovery", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db, {
+      headSha: SHA,
+      executionDeadlineMs: CLAIM_AT + CHECK_LEASE_MS,
+    });
+    const attemptId = attempt.identity.attemptId;
+    await attachProvenRun(db, attemptId, lease, CLAIM_AT + 1);
+    const journalId = seedJournal(db, SCOPE, SHA, "sending", CLAIM_AT + 500);
+    let clock = CLAIM_AT + 1_000;
+    const lifecycle = terminalizeHarness(db, () => clock, []);
+    await lifecycle.terminalize({
+      handle: { attemptId, scope: SCOPE, githubAppId: NUMERIC_APP, headSha: SHA, lease },
+      publicationId: journalId,
+      outcome: "publication-unknown",
+    });
+    db.raw
+      .prepare(`UPDATE review_publications SET payload_json = ? WHERE id = ?`)
+      .run(JSON.stringify(reviewPayload(SCOPE, SHA, "ship it", 96)), journalId);
+    const confirmedAt = clock + 60_000;
+    const proofLease = await claimPublication(db as never, journalId, "proof-lane", confirmedAt, "sending");
+    if (proofLease === null) throw new Error("fixture: the proof claim was refused");
+    expect(
+      await recordPublicationProof(
+        db as never,
+        journalId,
+        proofLease,
+        {
+          publicationId: journalId,
+          scope: SCOPE,
+          headSha: SHA,
+          kind: "review",
+          round: 3,
+          commentId: 9001,
+          bodySha256: "a".repeat(64),
+          confirmedMs: confirmedAt,
+        },
+        { atMs: confirmedAt },
+      ),
+    ).toBe(true);
+    seedDebt(db, "comment:9001", {
+      cause: "link-failed",
+      checkAttemptId: attemptId,
+      publicationId: journalId,
+    });
+    db.raw
+      .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
+      .run(CLAIM_AT);
+    // The App cannot act: proof is readable, but no conclusion is decided.
+    db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = ?").run(SCOPE.appId);
+    clock = confirmedAt + 1_000;
+    await run(db, { now: () => clock, credentials: maybeCreate(db) });
+    let debt = debtRow(db);
+    expect(debt.resolved_ms).toBeNull();
+    expect(debt.alert).toContain("could not decide");
+
+    // Recovery: the App is usable again; the same row corrects from the proof.
+    db.raw.prepare("UPDATE github_apps SET status = 'active' WHERE id = ?").run(SCOPE.appId);
+    const replayAt = clock + 120_000;
+    db.raw
+      .prepare("UPDATE check_recovery_owed SET next_attempt_ms = ? WHERE trigger_id = 'comment:9001'")
+      .run(clock);
+    const pushed: CheckConclusion[] = [];
+    const fetchStub = stubFetch();
+    try {
+      await run(db, {
+        now: () => replayAt,
+        credentials: scriptedCredentials(db, {
+          adopt: async () => ({ kind: "absent" }),
+          begin: async (identity) => ({
+            kind: "ready",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          fetch: async (identity) => ({
+            kind: "found",
+            remote: remoteFor(identity, { status: "in_progress", conclusion: null }),
+          }),
+          complete: async (identity, _id, conclusion) => {
+            pushed.push(conclusion);
+            return {
+              kind: "completed",
+              remote: remoteFor(identity, { conclusion: conclusion.desired, summary: conclusion.summary }),
+            };
+          },
+        }),
+      });
+    } finally {
+      fetchStub.restore();
+    }
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]!.desired).toBe("success");
+    debt = debtRow(db);
+    expect(debt.resolved_ms).not.toBeNull();
+  });
+
   test("a terminal Check whose head cannot be proven keeps the debt visible and blocked", async () => {
     const db = seededDb();
     seedPublicationWithoutProof(db);
