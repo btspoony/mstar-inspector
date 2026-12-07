@@ -3367,4 +3367,206 @@ describe("bootstrap authority keeps each quota segment's real terms", () => {
       database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE workspace_id = 'ws-before'").get(),
     ).toEqual({ n: 0 });
   });
+
+  test("a scheduled change before the deferred period covers a late start", async () => {
+    const database = db();
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
+    const futureStart = new Date(NOW.getTime() + 4 * 60_000).toISOString();
+    const changeAt = new Date(NOW.getTime() + 60_000).toISOString();
+    seedQuotaProfile(database, "quota-midnight", 103, changeAt, 10);
+
+    expect(
+      await applyOn(database, started({ periodStart: futureStart, periodEnd: PERIOD_END })),
+    ).toMatchObject({ kind: "deferred", dueAt: futureStart });
+    // The scheduled boundary between bootstrap and the period is materialized.
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE id = ?")
+        .get(`pro:${changeAt}`),
+    ).toEqual({ n: 1 });
+
+    // A start exactly at that boundary, delivered seven minutes later, keeps
+    // the midnight terms instead of the pre-change row.
+    seedWorkspace(database, "ws-mid");
+    const deliveredAt = new Date(Date.parse(changeAt) + 7 * 60_000);
+    expect(
+      await applyOn(
+        database,
+        started({
+          workspaceId: "ws-mid",
+          sourceEventId: "evt-mid",
+          periodStart: changeAt,
+          periodEnd: PERIOD_END,
+        }),
+        { now: deliveredAt },
+      ),
+    ).toEqual({ kind: "applied", sequence: 1, type: "subscription.started" });
+    expect(
+      database.raw
+        .query("SELECT remaining_micros, catalog_version_id FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:ws-mid:sub-1:${changeAt}`),
+    ).toEqual({ remaining_micros: 2_000_000_000, catalog_version_id: `pro:${changeAt}` });
+
+    // The authority floor is unchanged: an older start still fails closed.
+    seedWorkspace(database, "ws-pre");
+    const pre = new Date(NOW.getTime() - 6 * 60_000).toISOString();
+    expect(
+      (
+        await applyOn(
+          database,
+          started({
+            workspaceId: "ws-pre",
+            sourceEventId: "evt-pre",
+            periodStart: pre,
+            periodEnd: PERIOD_END,
+          }),
+          { now: deliveredAt },
+        )
+      ).kind,
+    ).toBe("refused");
+  });
+
+  test("an unreadable scheduled segment refuses the bootstrap without writing authority", async () => {
+    const database = db();
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
+    const futureStart = new Date(NOW.getTime() + 4 * 60_000).toISOString();
+    const changeAt = new Date(NOW.getTime() + 60_000).toISOString();
+    // The profile is scheduled but publishes no Pro ceiling, so its segment
+    // cannot be built.
+    database.raw
+      .prepare(
+        `INSERT INTO quota_profiles (
+           id, version, effective_from, base_quick, base_standard, base_deep,
+           rp_per_credit, byok_rate_bps, notes, created_at, created_by
+         ) VALUES ('quota-broken', 104, ?, 1, 2, 6, 10, 500, NULL, ?, 'test')`,
+      )
+      .run(changeAt, AT);
+    const bootstrap = started({ periodStart: futureStart, periodEnd: PERIOD_END });
+
+    expect((await applyOn(database, bootstrap)).kind).toBe("refused");
+    // Nothing was published, frozen or recorded.
+    for (const table of ["billing_catalog_versions", "billing_deferred_events"]) {
+      expect(database.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 0 });
+    }
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE source = 'gateway'").get(),
+    ).toEqual({ n: 0 });
+    // The failed bootstrap did not freeze the plan row.
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET monthly_price_cents = 3000 WHERE id = 'pro'").run(),
+    ).not.toThrow();
+
+    // Publishing the missing ceiling makes the same delivery admissible.
+    database.raw
+      .prepare("INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES ('quota-broken', 'pro', 20000)")
+      .run();
+    expect(await applyOn(database, bootstrap)).toMatchObject({ kind: "deferred", dueAt: futureStart });
+    expect(
+      database.raw
+        .query("SELECT rp_per_credit FROM billing_catalog_versions WHERE id = ?")
+        .get(`pro:${changeAt}`),
+    ).toEqual({ rp_per_credit: 10 });
+  });
+});
+
+describe("an exact stored catalog key is authoritative on retry", () => {
+  test("the earlier winner prices a later-profile retry without waiting for history", async () => {
+    const database = db();
+    const boundary = PERIOD_END;
+    const at = new Date(Date.parse(boundary) + 60_000);
+    await applyOn(database, started());
+    seedQuotaProfile(database, "quota-p1", 101, new Date(Date.parse(boundary) - 2_000).toISOString(), 15);
+
+    const aEvent = started({
+      sourceEventId: "evt-a",
+      type: "subscription.renewed",
+      sequence: 2,
+      periodStart: boundary,
+      periodEnd: NEXT_END,
+    });
+    /**
+     * Prepare a delivery without committing: the batch is captured and the
+     * apply rejects, so the statements can be committed in a chosen order.
+     */
+    const prepare = async (event: Record<string, unknown>): Promise<D1StatementLike[]> => {
+      const captured: D1StatementLike[] = [];
+      const proxy = new Proxy(database, {
+        get(target, prop) {
+          if (prop === "batch") {
+            return async (statements: D1StatementLike[]) => {
+              captured.push(...statements);
+              throw new Error("captured");
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as TestD1;
+      await expect(applyOn(proxy, event, { now: at })).rejects.toThrow("captured");
+      return captured;
+    };
+
+    const preparedA = await prepare(aEvent);
+    // P2 is published after A prepared under P1.
+    seedQuotaProfile(database, "quota-p2", 102, new Date(Date.parse(boundary) - 1_000).toISOString(), 10);
+    seedWorkspace(database, "ws-b");
+    const bEvent = started({
+      workspaceId: "ws-b",
+      sourceEventId: "evt-b",
+      periodStart: boundary,
+      periodEnd: NEXT_END,
+    });
+    const preparedB = await prepare(bEvent);
+
+    // A commits first, so the exact key belongs to P1.
+    await database.batch(preparedA);
+    // B's prepared P2 row conflicts, and the fence aborts its batch whole.
+    await expect(database.batch(preparedB)).rejects.toThrow();
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_events WHERE workspace_id = 'ws-b'").get(),
+    ).toEqual({ n: 0 });
+
+    const stored = database.raw
+      .query("SELECT rp_per_credit, included_credit_micros FROM billing_catalog_versions WHERE id = ?")
+      .get(`pro:${boundary}`) as { rp_per_credit: number; included_credit_micros: number };
+    expect(stored).toEqual({ rp_per_credit: 15, included_credit_micros: 1_333_333_333 });
+
+    // The immediate retry uses the exact stored key even though P2 is live.
+    expect(await applyOn(database, bEvent, { now: at })).toEqual({
+      kind: "applied",
+      sequence: 1,
+      type: "subscription.started",
+    });
+    expect(
+      database.raw
+        .query("SELECT remaining_micros, catalog_version_id FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:ws-b:sub-1:${boundary}`),
+    ).toEqual({ remaining_micros: stored.included_credit_micros, catalog_version_id: `pro:${boundary}` });
+
+    // P2 materializes at a different instant, not under the frozen key.
+    const later = new Date(Date.parse(boundary) + 1_000).toISOString();
+    expect(
+      await applyOn(
+        database,
+        started({
+          workspaceId: "ws-b",
+          sourceEventId: "evt-b2",
+          sequence: 2,
+          periodStart: later,
+          periodEnd: NEXT_END,
+        }),
+        { now: new Date(Date.parse(later) + 60_000) },
+      ),
+    ).toEqual({ kind: "applied", sequence: 2, type: "subscription.started" });
+    expect(
+      database.raw
+        .query("SELECT rp_per_credit, included_credit_micros FROM billing_catalog_versions WHERE id = ?")
+        .get(`pro:${later}`),
+    ).toEqual({ rp_per_credit: 10, included_credit_micros: 2_000_000_000 });
+    expect(
+      database.raw
+        .query("SELECT remaining_micros FROM billing_credit_lots WHERE id = ?")
+        .get(`subscription:ws-b:sub-1:${later}`),
+    ).toEqual({ remaining_micros: 2_000_000_000 });
+  });
 });

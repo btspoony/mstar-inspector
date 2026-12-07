@@ -371,11 +371,14 @@ function frozenPlanTerms(row: CatalogRow): PlanTerms {
  * - No snapshot exists yet: `at` may create the initial one from `plans` and
  *   the quota profile, but only within {@link INITIAL_SNAPSHOT_CLOCK_SKEW_MS}
  *   of `now`. Anything older is a backfill and fails closed.
- * - A future first period also freezes the CURRENT authority over that same
- *   allowance, one row per quota segment actually in force inside it. A quote
- *   timestamp or a first period that began seconds before this bootstrap is
- *   therefore admissible under its own real terms, while a period before the
- *   allowance still has no authority and fails closed.
+ * - A future first period also freezes the CURRENT authority from that same
+ *   allowance floor up to the pinned period start, one row per scheduled quota
+ *   segment. A quote timestamp or a first period that began seconds before this
+ *   bootstrap is therefore admissible under its own real terms, including a
+ *   segment change scheduled between the bootstrap and the future start; a
+ *   period before the allowance still has no authority and fails closed. A
+ *   scheduled segment whose terms cannot be built fails the whole resolution —
+ *   an earlier row is never allowed to cover an unreadable segment.
  * - A snapshot exists and `at` is now, or earlier within
  *   INITIAL_SNAPSHOT_CLOCK_SKEW_MS (5 minutes): it is the CURRENT period — a
  *   renewal whose `periodStart` was minted seconds ago still lands here. The
@@ -432,20 +435,16 @@ export async function planBillingCatalogSnapshot(
       const boundaries = await db
         .prepare(
           `SELECT effective_from FROM quota_profiles
-            WHERE effective_from > ?1 AND effective_from <= ?2
+            WHERE effective_from > ?1 AND effective_from < ?2
             ORDER BY effective_from`,
         )
-        .bind(authorityFrom, nowIso)
+        .bind(authorityFrom, instant)
         .all<{ effective_from: string }>();
       for (const authorityInstant of [authorityFrom, ...boundaries.results.map((row) => row.effective_from)]) {
-        let quota: QuotaTerms;
-        try {
-          quota = await deriveQuotaTerms(db, planId, authorityInstant);
-        } catch {
-          // The older profile publishes no ceiling for this plan, so there is
-          // no authority for that segment and a resolution in it fails closed.
-          continue;
-        }
+        // A scheduled segment whose terms cannot be built must fail the whole
+        // resolution: silently skipping it would let an earlier row cover the
+        // gap with the wrong allowance.
+        const quota = await deriveQuotaTerms(db, planId, authorityInstant);
         statements.push(
           snapshotInsertStatement(db, planId, authorityInstant, { ...planTerms, ...quota }, nowIso),
         );
@@ -480,6 +479,13 @@ export async function planBillingCatalogSnapshot(
     throw new Error(
       `billing catalog has no snapshot covering plan '${planId}' at ${instant}; mutable plans are not a historical price source, so this period needs an explicit catalogVersionId`,
     );
+  }
+
+  // An exact row for this period start IS the authority: a later profile
+  // publication may materialize a new version at a different instant, but it
+  // can never reprice a period whose key is already frozen.
+  if (covering.effective_from === instant) {
+    return { version: catalogVersion(covering), statements: [], conflictFence: null };
   }
 
   const quota = await deriveQuotaTerms(db, planId, instant);
