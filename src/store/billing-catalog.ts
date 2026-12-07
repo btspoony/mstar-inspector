@@ -317,8 +317,28 @@ export async function ensureBillingCatalogSnapshot(
         `billing catalog has no snapshot for plan '${planId}' and ${instant} is ${Math.round(skewMs / 1000)}s from the write clock; the first snapshot may only be derived within ${INITIAL_SNAPSHOT_CLOCK_SKEW_MS / 60_000} minutes — backfill needs an explicit catalogVersionId`,
       );
     }
-    const terms = { ...(await derivePlanTerms(db, planId)), ...(await deriveQuotaTerms(db, planId, instant)) };
-    return insertSnapshot(db, planId, instant, terms, nowIso);
+    const planTerms = await derivePlanTerms(db, planId);
+    if (Date.parse(instant) > now.getTime()) {
+      // A first snapshot pinned to a FUTURE period would leave the plan with
+      // no snapshot covering the write clock, so every current quote would
+      // fail until that period begins. Freeze the current authority first;
+      // the future period keeps its own row under the quota terms in force at
+      // its start. Both derive from the same not-yet-frozen plans row.
+      await insertSnapshot(
+        db,
+        planId,
+        nowIso,
+        { ...planTerms, ...(await deriveQuotaTerms(db, planId, nowIso)) },
+        nowIso,
+      );
+    }
+    return insertSnapshot(
+      db,
+      planId,
+      instant,
+      { ...planTerms, ...(await deriveQuotaTerms(db, planId, instant)) },
+      nowIso,
+    );
   }
 
   const covering = await coveringSnapshot(db, planId, instant);

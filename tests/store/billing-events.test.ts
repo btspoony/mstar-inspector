@@ -9,6 +9,8 @@ import {
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
 import { setWorkspacePlan } from "../../src/admin/workspaces";
+import { deleteWorkspace } from "../../src/dashboard/workspace-store";
+import { quoteBillingPlan } from "../../src/store/billing-catalog";
 import { creditDebitStatements, expireCreditLots, readCreditBalance } from "../../src/store/billing-credits";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
@@ -2862,6 +2864,198 @@ describe("a deferred period proves its price before it is acknowledged", () => {
         )
         .get(PERIOD_END),
     ).toEqual({ rp_per_credit: 10, byok_rate_bps: 900, included_credit_micros: 2_000_000_000 });
+  });
+});
+
+describe("a retirement committed before the write is terminal", () => {
+  /**
+   * A database whose next batch first commits a workspace retirement, so the
+   * delivery being applied has already passed every pre-read.
+   */
+  function retireBeforeBatch(database: TestD1): TestD1 {
+    let injected = false;
+    return new Proxy(database, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1StatementLike[]) => {
+            if (!injected) {
+              injected = true;
+              expect(
+                await deleteWorkspace(
+                  database,
+                  WORKSPACE,
+                  new Date(NOW.getTime() + 3_600_000).toISOString(),
+                  "saas",
+                ),
+              ).toBe("deleted");
+            }
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as TestD1;
+  }
+
+  test("an in-flight live renewal cannot write a receipt or reactivate the subscription", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const renewalStart = new Date(NOW.getTime() + 24 * 3_600_000).toISOString();
+    const renewalEnd = new Date(Date.parse(renewalStart) + 31 * 24 * 3_600_000).toISOString();
+
+    const outcome = await applyOn(
+      retireBeforeBatch(database),
+      started({
+        sourceEventId: "evt-renew",
+        type: "subscription.renewed",
+        sequence: 3,
+        periodStart: renewalStart,
+        periodEnd: renewalEnd,
+      }),
+      { now: new Date(NOW.getTime() + 2 * 24 * 3_600_000) },
+    );
+
+    expect(outcome.kind).toBe("refused");
+    // The retirement's own sequence is the last receipt: no row for the
+    // renewal exists, and the subscription stayed terminal.
+    expect(facts.inbox()).toEqual([
+      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
+      { source_event_id: "system:retire:default", sequence: 2, outcome: "applied" },
+    ]);
+    expect(facts.subscription()).toMatchObject({
+      status: "expired",
+      subscription_ref: "sub-1",
+      current_period_start: AT,
+      current_period_end: PERIOD_END,
+    });
+    expect(
+      facts.lots().some((lot) => lot.id === `subscription:${WORKSPACE}:sub-1:${renewalStart}`),
+    ).toBe(false);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_deferred_events").get(),
+    ).toEqual({ n: 0 });
+  });
+
+  test("an in-flight early delivery cannot schedule a new deferral", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+
+    const outcome = await applyOn(
+      retireBeforeBatch(database),
+      started({
+        sourceEventId: "evt-early",
+        type: "subscription.renewed",
+        sequence: 3,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+    );
+
+    expect(outcome.kind).toBe("refused");
+    expect(facts.inbox()).toEqual([
+      { source_event_id: "evt-1", sequence: 1, outcome: "applied" },
+      { source_event_id: "system:retire:default", sequence: 2, outcome: "applied" },
+    ]);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_deferred_events").get(),
+    ).toEqual({ n: 0 });
+    expect(facts.subscription()).toMatchObject({ status: "expired", current_period_start: AT });
+  });
+});
+
+describe("an accepted deferral keeps its admission pricing", () => {
+  test("later quota publication cannot change the terms at activation", async () => {
+    for (const activationDelayMs of [60_000, 15 * 60_000]) {
+      const database = db();
+      await applyOn(database, started());
+      const initial = database.raw
+        .query("SELECT id FROM billing_catalog_versions WHERE plan_id = 'pro' ORDER BY effective_from DESC LIMIT 1")
+        .get() as { id: string };
+
+      expect(
+        await applyOn(
+          database,
+          started({
+            sourceEventId: "evt-early",
+            type: "subscription.renewed",
+            sequence: 2,
+            periodStart: PERIOD_END,
+            periodEnd: NEXT_END,
+          }),
+        ),
+      ).toEqual({ kind: "deferred", sequence: 2, dueAt: PERIOD_END });
+
+      // The admission-resolved snapshot travels with the deferral.
+      expect(
+        database.raw.query("SELECT catalog_version_id FROM billing_deferred_events").get(),
+      ).toEqual({ catalog_version_id: initial.id });
+
+      // A different quota profile is published AFTER acknowledgement.
+      database.raw
+        .prepare(
+          `INSERT INTO quota_profiles (
+             id, version, effective_from, base_quick, base_standard, base_deep,
+             rp_per_credit, byok_rate_bps, notes, created_at, created_by
+           ) VALUES ('quota-after', 100, ?, 1, 2, 6, 10, 900, NULL, ?, 'test')`,
+        )
+        .run(PERIOD_END, AT);
+      database.raw
+        .prepare("INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES ('quota-after', 'pro', 20000)")
+        .run();
+
+      expect(
+        await applyDueBillingEvents(database, new Date(Date.parse(PERIOD_END) + activationDelayMs)),
+      ).toEqual({ examined: 1, applied: 1, superseded: 0, stillDeferred: 0 });
+
+      // Both timings price the accepted period under the same snapshot, and
+      // activation never invents a new one.
+      expect(
+        database.raw
+          .query("SELECT catalog_version_id, current_period_start FROM workspace_subscriptions WHERE workspace_id = ?")
+          .get(WORKSPACE),
+      ).toEqual({ catalog_version_id: initial.id, current_period_start: PERIOD_END });
+      expect(
+        database.raw
+          .query("SELECT catalog_version_id, remaining_micros FROM billing_credit_lots WHERE id = ?")
+          .get(`subscription:${WORKSPACE}:sub-1:${PERIOD_END}`),
+      ).toEqual({ catalog_version_id: initial.id, remaining_micros: INCLUDED_MICROS });
+      expect(
+        database.raw
+          .query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?")
+          .get(PERIOD_END),
+      ).toEqual({ n: 0 });
+    }
+  });
+});
+
+describe("a future first period does not block the current catalogue", () => {
+  test("another current quote still resolves after a future first sale is accepted", async () => {
+    const database = db();
+    const start = new Date(NOW.getTime() + 3 * 60_000).toISOString();
+    // Pro ships unpriced; price it before the first snapshot freezes the row.
+    database.raw.prepare("UPDATE plans SET monthly_price_cents = 2900 WHERE id = 'pro'").run();
+
+    expect(await applyOn(database, started({ periodStart: start }))).toMatchObject({
+      kind: "deferred",
+      dueAt: start,
+    });
+
+    // The write clock has its own authority, so a current checkout quote for
+    // any tenant still resolves to the present terms.
+    const quote = await quoteBillingPlan(database, "pro", NOW.toISOString(), NOW);
+    expect(quote).not.toBeNull();
+    expect(quote?.effectiveFrom).toBe(NOW.toISOString());
+    expect(quote?.rpPerCredit).toBe(20);
+
+    // The accepted future period keeps the exact row admission pinned.
+    expect(
+      database.raw
+        .query("SELECT COUNT(*) AS n FROM billing_catalog_versions WHERE plan_id = 'pro' AND effective_from = ?")
+        .get(start),
+    ).toEqual({ n: 1 });
   });
 });
 

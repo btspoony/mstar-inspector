@@ -153,8 +153,9 @@ function includedGrantMicros(snapshot: BillingCatalogVersion): number | null {
 }
 
 /**
- * The snapshot a period is sold under. An explicit id must belong to the plan
- * and cover the period start, and is returned verbatim; otherwise the server
+ * The snapshot a period is sold under. A pinned id (the one admission recorded
+ * with a deferral) or the event's own explicit id must belong to the plan and
+ * cover the period start, and is returned verbatim; otherwise the server
  * resolves the immutable snapshot at that instant, which never reads mutable
  * plan terms.
  */
@@ -162,8 +163,10 @@ async function resolveCatalogVersion(
   db: D1Like,
   event: BillingEventEnvelope & { type: "subscription.started" | "subscription.renewed" },
   now: Date,
+  pinnedCatalogVersionId?: string | null,
 ): Promise<BillingCatalogVersion> {
-  const { planId, periodStart, catalogVersionId } = event.payload;
+  const { planId, periodStart } = event.payload;
+  const catalogVersionId = pinnedCatalogVersionId ?? event.payload.catalogVersionId;
   if (typeof catalogVersionId === "string") {
     const row = await db
       .prepare(
@@ -376,9 +379,10 @@ function expireAllSubscriptionStatements(
  * The inbox row: append-only evidence of what this application decided.
  *
  * `ordered` is the write-time ordering fence: the row lands only while the
- * workspace has no event at or past this sequence. A concurrent writer that
- * committed a later sequence first therefore makes this row a no-op instead of
- * letting a lower sequence overwrite the newer state; {@link inboxGuardStatement}
+ * workspace has no event at or past this sequence AND is still live. A
+ * concurrent writer that committed a later sequence first, or a retirement that
+ * committed before this batch, therefore makes this row a no-op instead of
+ * letting a delivery reactivate a retired tenant; {@link inboxGuardStatement}
  * then aborts the batch. `ignoreConflict` is for the `ignored_stale` receipt,
  * which carries no effects and may lose its slot to another stale record.
  */
@@ -393,7 +397,10 @@ function inboxStatement(
   const where = options.ordered
     ? ` WHERE NOT EXISTS (
           SELECT 1 FROM billing_events
-           WHERE workspace_id = ?3 AND sequence >= ?4)`
+           WHERE workspace_id = ?3 AND sequence >= ?4)
+        AND EXISTS (
+          SELECT 1 FROM workspaces w
+           WHERE w.id = ?3 AND w.deleted_at IS NULL)`
     : "";
   const conflict = options.ignoreConflict ? " ON CONFLICT DO NOTHING" : "";
   return stmt(
@@ -676,11 +683,19 @@ const AUDIT_INSERT_SQL = `
   VALUES (?1, ?2, ?3, 'workspace', ?4, ?5, ?6)`;
 
 /**
+ * A future period admission accepted. `catalogVersionId` is the snapshot
+ * admission resolved; the deferral stores it and activation uses it verbatim,
+ * so later quota publication cannot change an accepted delivery's terms.
+ */
+type DeferredPeriod = { kind: "deferred"; catalogVersionId: string };
+
+/**
  * The statements an ACCEPTED event contributes beyond its inbox row: the
  * validated subscription transition, its derived grant/revocation entries and
- * the operator audit row. Returns `"deferred"` when the event names a period
- * that has not started yet, and `"ignored_stale"` when it names a subscription
- * or period that is no longer live — neither contributes a statement.
+ * the operator audit row. Returns the pinned snapshot when the event names a
+ * period that has not started yet, and `"ignored_stale"` when it names a
+ * subscription or period that is no longer live — neither contributes a
+ * statement.
  *
  * Split out of {@link applyBillingEvent} so an intake event and a deferred
  * event applied by {@link applyDueBillingEvents} run exactly the same rules.
@@ -690,10 +705,10 @@ const AUDIT_INSERT_SQL = `
 async function subscriptionTransitionStatements(
   db: D1Like,
   event: BillingEventEnvelope,
-  input: { actorLogin?: string; carryPaymentAtWrite?: boolean },
+  input: { actorLogin?: string; carryPaymentAtWrite?: boolean; catalogVersionId?: string | null },
   now: Date,
   nowIso: string,
-): Promise<D1StatementLike[] | "deferred" | "ignored_stale"> {
+): Promise<D1StatementLike[] | DeferredPeriod | "ignored_stale"> {
   const statements: D1StatementLike[] = [];
   const subscription = await readSubscription(db, event.workspaceId);
   // The canonical period currently in force. A lifecycle event that names any
@@ -727,8 +742,10 @@ async function subscriptionTransitionStatements(
         // repairable by the sender: a future quota profile is pinned into its
         // own snapshot here, and a period whose terms cannot be resolved is
         // refused instead of being acknowledged as an unpriceable deferral.
-        await resolveCatalogVersion(db, event, now);
-        return "deferred";
+        // The resolved id travels with the deferral so activation uses exactly
+        // these terms, whatever later quota publication or scan timing brings.
+        const snapshot = await resolveCatalogVersion(db, event, now);
+        return { kind: "deferred", catalogVersionId: snapshot.id };
       }
 
       const lotId = subscriptionLotId(event.workspaceId, subscriptionRef, periodStart);
@@ -768,7 +785,7 @@ async function subscriptionTransitionStatements(
 
       let snapshot: BillingCatalogVersion;
       try {
-        snapshot = await resolveCatalogVersion(db, event, now);
+        snapshot = await resolveCatalogVersion(db, event, now, input.catalogVersionId);
       } catch (err) {
         throw new Error(err instanceof Error ? err.message : "billing catalog refused the period");
       }
@@ -1188,25 +1205,28 @@ export async function applyBillingEvent(
     inboxStatement(db, event, parsed.payloadHash, "applied", nowIso, { ordered: true }),
     inboxGuardStatement(db, event),
   ];
-  let transition: D1StatementLike[] | "deferred" | "ignored_stale";
+  let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
   try {
     transition = await subscriptionTransitionStatements(db, event, input, now, nowIso);
   } catch (err) {
     return { kind: "refused", reason: err instanceof Error ? err.message : "the event could not be applied" };
   }
-  if (transition === "deferred") {
+  if (!Array.isArray(transition) && transition !== "ignored_stale") {
     // The accepted period's start is the only deferral reason, and the payload
     // carries it.
     const dueAt = event.type === "subscription.started" || event.type === "subscription.renewed"
       ? event.payload.periodStart
       : nowIso;
     statements[0] = inboxStatement(db, event, parsed.payloadHash, "deferred", nowIso, { ordered: true });
-    statements.push(deferStatement(db, event, dueAt));
+    statements.push(deferStatement(db, event, dueAt, transition.catalogVersionId));
     try {
       await db.batch(statements);
     } catch (err) {
       const raced = await classifyInboxRace(db, event, parsed.payloadHash);
       if (raced !== null) return raced;
+      if (!(await workspaceExists(db, event.workspaceId))) {
+        return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
+      }
       throw err;
     }
     return { kind: "deferred", sequence: event.sequence, dueAt };
@@ -1229,6 +1249,9 @@ export async function applyBillingEvent(
     // sender retries instead of being told a dropped event succeeded.
     const raced = await classifyInboxRace(db, event, parsed.payloadHash);
     if (raced !== null) return raced;
+    if (!(await workspaceExists(db, event.workspaceId))) {
+      return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
+    }
     throw err;
   }
 
@@ -1239,13 +1262,22 @@ export async function applyBillingEvent(
  * Schedule an accepted-but-not-yet-due event. The primary key is the inbox
  * identity, so a repeated early delivery (which is itself a duplicate before it
  * reaches here) can never schedule a second row, and the row cannot exist
- * without its inbox evidence.
+ * without its inbox evidence. `catalogVersionId` is the snapshot admission
+ * resolved: it prices the period at activation, whatever later publication or
+ * scan timing brings.
  */
-function deferStatement(db: D1Like, event: BillingEventEnvelope, dueAt: string): D1StatementLike {
+function deferStatement(
+  db: D1Like,
+  event: BillingEventEnvelope,
+  dueAt: string,
+  catalogVersionId: string,
+): D1StatementLike {
   return stmt(
     db,
-    `INSERT INTO billing_deferred_events (source, source_event_id, workspace_id, due_at, applied_at)
-     SELECT ?1, ?2, ?3, ?4, NULL
+    `INSERT INTO billing_deferred_events (
+       source, source_event_id, workspace_id, due_at, catalog_version_id, applied_at
+     )
+     SELECT ?1, ?2, ?3, ?4, ?5, NULL
       WHERE EXISTS (
         SELECT 1 FROM billing_events WHERE source = ?1 AND source_event_id = ?2)
      ON CONFLICT (source, source_event_id) DO NOTHING`,
@@ -1253,6 +1285,7 @@ function deferStatement(db: D1Like, event: BillingEventEnvelope, dueAt: string):
     event.sourceEventId,
     event.workspaceId,
     dueAt,
+    catalogVersionId,
   );
 }
 
@@ -1276,7 +1309,8 @@ export const BILLING_DUE_ROW_CAP = 100;
  * when the other is empty (a quiet tick that just has a big backlog).
  */
 const dueBucketSql = (condition: string) => `
-      SELECT d.source, d.source_event_id, d.workspace_id, d.due_at, e.payload, e.sequence,
+      SELECT d.source, d.source_event_id, d.workspace_id, d.due_at,
+              d.catalog_version_id, e.payload, e.sequence,
               json_extract(e.payload, '$.subscriptionRef') AS subscription_ref
          FROM billing_deferred_events d
          JOIN billing_events e ON e.source = d.source AND e.source_event_id = d.source_event_id
@@ -1412,6 +1446,7 @@ export async function applyDueBillingEvents(
     source_event_id: string;
     workspace_id: string;
     due_at: string;
+    catalog_version_id: string | null;
     payload: string;
     sequence: number;
     subscription_ref: string | null;
@@ -1515,12 +1550,12 @@ export async function applyDueBillingEvents(
     // batch (`carryPaymentAtWrite`), so a `past_due` or `recovered` committed
     // after this scan's reads can neither be reverted nor reinstated by a
     // renewal prepared from stale evidence.
-    let transition: D1StatementLike[] | "deferred" | "ignored_stale";
+    let transition: D1StatementLike[] | DeferredPeriod | "ignored_stale";
     try {
       transition = await subscriptionTransitionStatements(
         db,
         event,
-        { carryPaymentAtWrite: true },
+        { carryPaymentAtWrite: true, catalogVersionId: row.catalog_version_id },
         now,
         nowIso,
       );
@@ -1536,7 +1571,7 @@ export async function applyDueBillingEvents(
       );
       return "stillDeferred";
     }
-    if (transition === "deferred") {
+    if (!Array.isArray(transition) && transition !== "ignored_stale") {
       return "stillDeferred";
     }
 
