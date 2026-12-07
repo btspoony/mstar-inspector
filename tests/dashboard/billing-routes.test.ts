@@ -661,6 +661,8 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     const commandId = `ws-acme:subscription.portal:${INTENT}`;
     // Every actual outbound body, so both sends can be compared field for field.
     const bodies: Array<{ commandId: string; workspaceId: string; command: unknown }> = [];
+    // Whether each call REUSED an already-recorded outcome or created it.
+    const outcomeSource: Array<"created" | "replayed"> = [];
     let calls = 0;
     let entered: () => void = () => {};
     const firstEntered = new Promise<void>((resolve) => {
@@ -671,8 +673,9 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
       releaseFirst = resolve;
     });
 
-    // An IDEMPOTENT gateway: the recorded result is keyed by command id, so a
-    // second delivery of the same command returns the original outcome.
+    // An IDEMPOTENT gateway: the outcome is recorded by command id BEFORE the
+    // answer is delivered, so a second delivery finds it and returns it. The
+    // first call's record is created while its response is still lost.
     const recorded = new Map<string, string>();
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
       calls += 1;
@@ -682,13 +685,18 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
         command: unknown;
       };
       bodies.push(body);
+
+      // PROCESS the request first: record its outcome before anyone waits.
+      const existing = recorded.get(body.commandId);
+      const url = existing ?? "https://gateway.example.com/checkout";
+      recorded.set(body.commandId, url);
+      outcomeSource.push(existing === undefined ? "created" : "replayed");
+
       if (calls === 1) {
+        // Processed and recorded, but the answer never reaches the route.
         entered();
-        // Processed, but the answer never reaches the route: the worker is dead.
         await firstHeld;
       }
-      const url = recorded.get(body.commandId) ?? "https://gateway.example.com/checkout";
-      recorded.set(body.commandId, url);
       return new Response(JSON.stringify({ commandId: body.commandId, url }), {
         headers: { "content-type": "application/json" },
       });
@@ -698,6 +706,9 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     // The stub, not a sleep, says the first attempt is inside the gateway.
     await firstEntered;
     expect(calls).toBe(1);
+    // Attempt 1 already recorded the outcome, even though its answer is lost.
+    expect(recorded.get(commandId)).toBe("https://gateway.example.com/checkout");
+    expect(outcomeSource).toEqual(["created"]);
     expect(db.raw.query("SELECT status FROM billing_gateway_commands").get()).toEqual({ status: "pending" });
 
     // The lease expires while attempt 1 is still hanging.
@@ -713,6 +724,8 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     expect(takeover.status).toBe(200);
     expect(await takeover.json()).toMatchObject({ url: "https://gateway.example.com/checkout" });
     expect(calls).toBe(2);
+    // The takeover FOUND the outcome the first call recorded; it did not create it.
+    expect(outcomeSource).toEqual(["created", "replayed"]);
 
     // Both actual sends carry the SAME command id and the SAME payload.
     expect(bodies).toHaveLength(2);
@@ -726,6 +739,8 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     releaseFirst();
     const late = await firstAttempt;
     expect(late.status).toBe(200);
+    // It replays the recorded outcome too: it never rewrote it.
+    expect(await late.json()).toMatchObject({ url: "https://gateway.example.com/checkout" });
 
     const settled = db.raw
       .query("SELECT status, response, lease_token FROM billing_gateway_commands WHERE command_id = ?")
@@ -738,6 +753,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/*", () => {
     const after = await post(db, "portal", { intentKey: INTENT });
     expect(await after.json()).toMatchObject({ url: "https://gateway.example.com/checkout" });
     expect(calls).toBe(2);
+    expect(outcomeSource).toEqual(["created", "replayed"]);
   });
 
   test("a late first attempt cannot overwrite a DIFFERENT recorded answer", async () => {
