@@ -253,6 +253,44 @@ async function unusedSubscriptionLots(
 }
 
 /**
+ * Expire only the unused subscription lots whose period already CLOSED at or
+ * before `cutoff` — the normal-renewal case. A lot that has not expired yet is
+ * the live paid allowance and is left alone; it keeps running to its own
+ * `expires_at`.
+ */
+function expireClosedSubscriptionStatements(
+  db: D1Like,
+  workspaceId: string,
+  cutoff: string,
+  nowIso: string,
+): D1StatementLike[] {
+  return [
+    stmt(
+      db,
+      `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+       SELECT 'expire:' || id, workspace_id, id, 'expire', -remaining_micros, ?3
+         FROM billing_credit_lots
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+          AND expires_at IS NOT NULL AND expires_at <= ?2
+          AND NOT EXISTS (
+            SELECT 1 FROM billing_credit_entries e
+             WHERE e.lot_id = billing_credit_lots.id AND e.kind = 'expire')`,
+      workspaceId,
+      cutoff,
+      nowIso,
+    ),
+    stmt(
+      db,
+      `UPDATE billing_credit_lots SET remaining_micros = 0
+        WHERE workspace_id = ?1 AND source = 'subscription' AND remaining_micros > 0
+          AND expires_at IS NOT NULL AND expires_at <= ?2`,
+      workspaceId,
+      cutoff,
+    ),
+  ];
+}
+
+/**
  * Expire every unused subscription lot, regardless of its expiry instant, with
  * the same optional single-subscription pin and statement-local guard.
  */
@@ -512,6 +550,47 @@ export async function applyBillingEvent(
   switch (event.type) {
     case "subscription.started":
     case "subscription.renewed": {
+      const { subscriptionRef, planId, periodStart, periodEnd } = event.payload;
+      const startMs = Date.parse(periodStart);
+      const storedStartMs =
+        subscription?.current_period_start === null || subscription?.current_period_start === undefined
+          ? null
+          : Date.parse(subscription.current_period_start);
+
+      // An event for a period the tenant has already moved past changes no
+      // subscription state and has no financial effect, even at a higher
+      // sequence: a late delivery must not rewind the live period.
+      const olderPeriod = storedStartMs !== null && startMs < storedStartMs;
+      // A period that has not started yet is recorded and applied later by its
+      // own renewal. Acting now would revoke the paid allowance the tenant is
+      // still using, so today's balance is left exactly as it is.
+      const futurePeriod = startMs > now.getTime();
+      if (olderPeriod || futurePeriod) {
+        await inboxStatement(db, event, parsed.payloadHash, "ignored_stale", nowIso).run();
+        return { kind: "ignored_stale", sequence: event.sequence };
+      }
+
+      const lotId = `subscription:${subscriptionRef}:${periodStart}`;
+      const grantApplied =
+        (await db
+          .prepare(`SELECT 1 AS present FROM billing_credit_lots WHERE id = ?1`)
+          .bind(lotId)
+          .first<{ present: number }>()) !== null;
+
+      // Same subscription, same period, and its grant already exists: nothing
+      // about the sale changed, so only the period end and the write clock move.
+      if (
+        subscription !== null &&
+        subscription.subscription_ref === subscriptionRef &&
+        storedStartMs === startMs &&
+        grantApplied
+      ) {
+        statements.push(
+          stmt(db, SUBSCRIPTION_REANNOUNCE_SQL, event.workspaceId, periodEnd, nowIso, subscriptionRef, periodStart),
+        );
+        break;
+      }
+
       let snapshot: BillingCatalogVersion;
       try {
         snapshot = await resolveCatalogVersion(db, event, now);
@@ -521,17 +600,12 @@ export async function applyBillingEvent(
           reason: err instanceof Error ? err.message : "billing catalog refused the period",
         };
       }
-      const { subscriptionRef, planId, periodStart, periodEnd } = event.payload;
-      const reannouncement =
+
+      const replacement =
         subscription !== null &&
-        subscription.subscription_ref === subscriptionRef &&
-        subscription.current_period_start === periodStart;
-      if (reannouncement) {
-        statements.push(
-          stmt(db, SUBSCRIPTION_REANNOUNCE_SQL, event.workspaceId, periodEnd, nowIso, subscriptionRef, periodStart),
-        );
-        break;
-      }
+        subscription.subscription_ref !== null &&
+        subscription.subscription_ref !== subscriptionRef;
+
       statements.push(
         stmt(
           db,
@@ -545,13 +619,18 @@ export async function applyBillingEvent(
           periodEnd,
         ),
       );
-      // New sale: whatever allowance the replaced subscription still held is
-      // closed with it, so no lot outlives the subscription that granted it.
-      // Top-up and comp lots are not a period allowance and are never selected.
-      statements.push(...expireAllSubscriptionStatements(db, event.workspaceId, nowIso));
+      if (replacement) {
+        // A different subscription replaces the old one: its remaining
+        // allowance was never sold for this sale, so it closes with it.
+        statements.push(...expireAllSubscriptionStatements(db, event.workspaceId, nowIso));
+      } else {
+        // A normal renewal only closes the lots whose period already ended;
+        // the live paid allowance keeps running to its own `expires_at`.
+        statements.push(...expireClosedSubscriptionStatements(db, event.workspaceId, periodStart, nowIso));
+      }
+
       const granted = includedGrantMicros(snapshot);
       if (granted !== null) {
-        const lotId = `subscription:${subscriptionRef}:${periodStart}`;
         statements.push(
           grantLotStatement(db, {
             lotId,

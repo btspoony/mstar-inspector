@@ -7,6 +7,10 @@ import {
   type BillingEventOutcome,
 } from "../../src/store/billing-events";
 import { setWorkspacePlan } from "../../src/admin/workspaces";
+import {
+  readWorkspaceBillingProjection,
+  rebuildWorkspaceBillingProjection,
+} from "../../src/store/billing-projection";
 
 // Fixed instants: migration 0121 seeds a quota version from the database clock,
 // so the fixture removes it and the profile in force is the one 0063 wrote.
@@ -102,8 +106,16 @@ function refund(
   };
 }
 
-function applyOn(db: TestD1, event: Record<string, unknown>, actorLogin?: string): Promise<BillingEventOutcome> {
-  return applyBillingEvent(db, { event, ...(actorLogin === undefined ? {} : { actorLogin }) }, NOW);
+function applyOn(
+  db: TestD1,
+  event: Record<string, unknown>,
+  options: { actorLogin?: string; now?: Date } = {},
+): Promise<BillingEventOutcome> {
+  return applyBillingEvent(
+    db,
+    { event, ...(options.actorLogin === undefined ? {} : { actorLogin: options.actorLogin }) },
+    options.now ?? NOW,
+  );
 }
 
 type SubscriptionFacts = {
@@ -162,6 +174,17 @@ function factsOf(db: TestD1): {
       db.raw.query<AuditFacts, []>("SELECT action, detail_json FROM platform_audit_events ORDER BY rowid").all(),
     count: (sql) => (db.raw.prepare(sql).get() as { n: number }).n,
   };
+}
+
+/**
+ * The projection's live balance: the read model every display surface uses.
+ * Asserting on it (not only on lot rows) is what proves an event changed — or
+ * did not change — the balance a tenant actually has.
+ */
+async function liveBalance(database: TestD1): Promise<{ balanceMicros: number; includedRemainingMicros: number }> {
+  const stored = await readWorkspaceBillingProjection(database, WORKSPACE);
+  if (stored === null) throw new Error("the projection was not written");
+  return { balanceMicros: stored.balanceMicros, includedRemainingMicros: stored.includedRemainingMicros };
 }
 
 describe("the canonical inbox is idempotent and ordered", () => {
@@ -232,6 +255,7 @@ describe("the subscription state machine derives grants and revocations", () => 
         periodStart: PERIOD_END,
         periodEnd: NEXT_END,
       }),
+      { now: new Date(PERIOD_END) },
     );
     expect(renewed).toEqual({ kind: "applied", sequence: 2, type: "subscription.renewed" });
 
@@ -426,6 +450,7 @@ describe("refunds select only subscription lots", () => {
         periodStart: PERIOD_END,
         periodEnd: NEXT_END,
       }),
+      { now: new Date(PERIOD_END) },
     );
     const before = { subscription: facts.subscription(), lots: facts.lots(), entries: facts.entries() };
 
@@ -558,6 +583,168 @@ describe("refunds select only subscription lots", () => {
 
 });
 
+describe("only an accepted period transition mints or expires Credits", () => {
+  test("an older-period event at a higher sequence leaves the subscription and the live balance alone", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-renew",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+      { now: new Date(PERIOD_END) },
+    );
+    const before = {
+      subscription: facts.subscription(),
+      lots: facts.lots(),
+      entries: facts.entries(),
+      balance: await liveBalance(database),
+    };
+
+    // A LATER sequence number describing the FIRST period: ordering alone is
+    // not permission to rewind a period the tenant has moved past.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-old-period",
+          sequence: 9,
+          type: "subscription.started",
+          periodStart: AT,
+          periodEnd: PERIOD_END,
+        }),
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 9 });
+
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(facts.lots()).toEqual(before.lots);
+    expect(facts.entries()).toEqual(before.entries);
+    expect(await liveBalance(database)).toEqual(before.balance);
+  });
+
+  test("an early future renewal leaves the current paid allowance spendable", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    const before = {
+      subscription: facts.subscription(),
+      lots: facts.lots(),
+      entries: facts.entries(),
+      balance: await liveBalance(database),
+    };
+    expect(before.balance.includedRemainingMicros).toBe(INCLUDED_MICROS);
+
+    // The next period has not started yet: applying it now would revoke the
+    // allowance the tenant is still using for the current one.
+    expect(
+      await applyOn(
+        database,
+        started({
+          sourceEventId: "evt-early",
+          type: "subscription.renewed",
+          sequence: 2,
+          periodStart: PERIOD_END,
+          periodEnd: NEXT_END,
+        }),
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 2 });
+
+    expect(facts.subscription()).toEqual(before.subscription);
+    expect(facts.lots()).toEqual(before.lots);
+    expect(facts.entries()).toEqual(before.entries);
+    // The current lot is still whole and still expires at its own period end.
+    expect(await liveBalance(database)).toEqual(before.balance);
+    expect(facts.lots()[0]?.remaining_micros).toBe(INCLUDED_MICROS);
+  });
+
+  test("a normal renewal expires only the prior lots that already ended", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    // A lot from a period that closed early, plus one that is already expired:
+    // both are closed, the live lot is not.
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('subscription:sub-1:old', ?, 'subscription', 200000000, 200000000, ?, 90, NULL, 'sub-1', ?)`,
+      )
+      .run(WORKSPACE, PERIOD_END, AT);
+
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-renew",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+      { now: new Date(PERIOD_END) },
+    );
+
+    // The prior lot ended exactly at the new period start, so it is closed; the
+    // new period's lot is live.
+    expect(facts.lots()).toEqual([
+      { id: `subscription:sub-1:${AT}`, source: "subscription", remaining_micros: 0 },
+      { id: `subscription:sub-1:${PERIOD_END}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+      { id: "subscription:sub-1:old", source: "subscription", remaining_micros: 0 },
+    ]);
+    const closed = await liveBalance(database);
+    // Only the new period's allowance is spendable.
+    expect(closed.balanceMicros).toBe(INCLUDED_MICROS);
+    expect(closed.includedRemainingMicros).toBe(INCLUDED_MICROS);
+  });
+
+  test("a renewal whose prior period has not ended yet keeps that allowance live", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    await applyOn(database, started());
+    // A lot still inside its own period at the renewal instant.
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('subscription:sub-1:live', ?, 'subscription', 100000000, 100000000, ?, 90, NULL, 'sub-1', ?)`,
+      )
+      .run(WORKSPACE, NEXT_END, AT);
+    // A raw seed writes no projection; rebuild once so `before` is the real
+    // balance the tenant sees rather than the stale pre-seed row.
+    await rebuildWorkspaceBillingProjection(database, WORKSPACE, NOW);
+    const before = await liveBalance(database);
+    expect(before.balanceMicros).toBe(INCLUDED_MICROS + 100_000_000);
+
+    await applyOn(
+      database,
+      started({
+        sourceEventId: "evt-renew",
+        type: "subscription.renewed",
+        sequence: 2,
+        periodStart: PERIOD_END,
+        periodEnd: NEXT_END,
+      }),
+      { now: new Date(PERIOD_END) },
+    );
+
+    // Not closed yet, so it is NOT revoked early; the new grant joins it while
+    // the period that did end is closed.
+    expect(facts.lots().find((lot) => lot.id === "subscription:sub-1:live")?.remaining_micros).toBe(100_000_000);
+    const after = await liveBalance(database);
+    // The 100 000 000 lot survived; the expired period's 1 000 000 000 closed
+    // and the new period's 1 000 000 000 replaced it, so the live balance is
+    // unchanged in total and still includes the surviving lot.
+    expect(after.balanceMicros).toBe(INCLUDED_MICROS + 100_000_000);
+    expect(after.includedRemainingMicros).toBe(INCLUDED_MICROS + 100_000_000);
+  });
+});
+
 describe("lifecycle events only touch the subscription they name", () => {
   /** One workspace whose provider subscription has been replaced by a second. */
   async function replaced(): Promise<{ database: TestD1; facts: ReturnType<typeof factsOf> }> {
@@ -575,6 +762,7 @@ describe("lifecycle events only touch the subscription they name", () => {
         periodStart: PERIOD_END,
         periodEnd: NEXT_END,
       }),
+      { now: new Date(PERIOD_END) },
     );
     return { database, facts };
   }
@@ -782,6 +970,7 @@ describe("same-period events preserve the period's provider state", () => {
         periodStart: PERIOD_END,
         periodEnd: NEXT_END,
       }),
+      { now: new Date(PERIOD_END) },
     );
 
     expect(facts.subscription()).toMatchObject({
