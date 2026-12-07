@@ -2,6 +2,7 @@ import { useState, type SubmitEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import { Button, CardContent, CardHeader, cn, Input } from "@design-system";
 import { quotaStartsOn } from "../../store/quota-store";
+import { isByokRateBps } from "../../contracts/rp-limits";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { PageHeader } from "../components/PageHeader";
@@ -32,12 +33,31 @@ function wholeNumber(raw: string): number | null {
   return /^\d+$/.test(raw.trim()) && Number(raw) > 0 ? Number(raw) : null;
 }
 
+/**
+ * The rate the operator types is a decimal fraction of the level weight; the
+ * wire carries basis points. The digits convert without floating point, so
+ * `0.05` is exactly 500, and a fifth decimal is refused rather than rounded.
+ */
+function basisPoints(raw: string): number | null {
+  const match = /^(\d+)(?:\.(\d{1,4}))?$/.exec(raw.trim().replace(/^\./, "0."));
+  if (match === null) return null;
+  const bps = Number(match[1]) * 10_000 + Number((match[2] ?? "").padEnd(4, "0"));
+  return isByokRateBps(bps) ? bps : null;
+}
+
+/** Basis points back to the decimal the operator reads and types. */
+function decimalRate(bps: number): string {
+  const fraction = String(bps % 10_000).padStart(4, "0").replace(/0+$/, "");
+  return fraction.length === 0 ? String(Math.floor(bps / 10_000)) : `${Math.floor(bps / 10_000)}.${fraction}`;
+}
+
 type Drafts = {
   effectiveFrom: string;
   quick: string;
   standard: string;
   deep: string;
   rpPerCredit: string;
+  byokRate: string;
   notes: string;
   ceilings: Record<string, string>;
 };
@@ -55,6 +75,7 @@ function seedDrafts(data: QuotaVersionsData): Drafts {
     standard: String(current?.base.default ?? ""),
     deep: String(current?.base.deep ?? ""),
     rpPerCredit: String(current?.rpPerCredit ?? ""),
+    byokRate: current === undefined ? "" : decimalRate(current.byokRateBps),
     notes: "",
     ceilings,
   };
@@ -67,6 +88,8 @@ function candidateOf(drafts: Drafts, data: QuotaVersionsData): QuotaCandidate | 
   const rpPerCredit = wholeNumber(drafts.rpPerCredit);
   if (quick === null || standard === null || deep === null) return null;
   if (rpPerCredit === null) return null;
+  const byokRateBps = basisPoints(drafts.byokRate);
+  if (byokRateBps === null) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(drafts.effectiveFrom)) return null;
   const monthlyRp: Record<string, number | null> = {};
   for (const plan of data.plans) {
@@ -83,6 +106,7 @@ function candidateOf(drafts: Drafts, data: QuotaVersionsData): QuotaCandidate | 
     effectiveFrom: drafts.effectiveFrom,
     base: { quick, default: standard, deep },
     rpPerCredit,
+    byokRateBps,
     monthlyRp,
   };
 }
@@ -208,6 +232,9 @@ function QuotaVersionDetails({
       </p>
       <p className="text-sm tabular-nums">
         {t(locale, "admin.quotaVersions.detailsRpPerCredit", { value: row.rpPerCredit })}
+      </p>
+      <p className="text-sm tabular-nums">
+        {t(locale, "admin.quotaVersions.detailsByokRate", { rate: decimalRate(row.byokRateBps) })}
       </p>
       <ul className="flex flex-col gap-0.5">
         {plans.map((plan) => {
@@ -389,6 +416,7 @@ function CreateQuotaVersionForm({
             {field("quota-base-standard", t(locale, "admin.quotaVersions.fieldBaseStandard"), drafts.standard, (next) => patch({ standard: next }), { inputMode: "numeric" })}
             {field("quota-base-deep", t(locale, "admin.quotaVersions.fieldBaseDeep"), drafts.deep, (next) => patch({ deep: next }), { inputMode: "numeric" })}
             {field("quota-rp-per-credit", t(locale, "admin.quotaVersions.fieldRpPerCredit"), drafts.rpPerCredit, (next) => patch({ rpPerCredit: next }), { inputMode: "numeric" })}
+            {field("quota-byok-rate", t(locale, "admin.quotaVersions.fieldByokRate"), drafts.byokRate, (next) => patch({ byokRate: next }), { hint: t(locale, "admin.quotaVersions.byokRateHint") })}
           </div>
           <div className="flex flex-wrap items-end gap-3">
             {data.plans.map((plan) =>

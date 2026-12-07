@@ -399,6 +399,9 @@ export const enAdmin = {
       fieldBaseStandard: "Standard weight (RP)",
       fieldBaseDeep: "Deep weight (RP)",
       fieldRpPerCredit: "RP per credit",
+      fieldByokRate: "BYOK rate",
+      byokRateHint:
+        "A decimal from 0 to 0.15 — the share of a level weight a review on the workspace's own key is priced at.",
       fieldMonthlyRp: "Monthly RP · {plan}",
       monthlyRpHint: "Leave blank for no monthly limit.",
       detailsShowToggle: "v{version} — show the numbers this version publishes",
@@ -406,6 +409,7 @@ export const enAdmin = {
       detailsTitle: "What this version publishes",
       detailsWeights: "Level weights — quick {quick} · standard {standard} · deep {deep}",
       detailsRpPerCredit: "RP per credit: {value}",
+      detailsByokRate: "BYOK rate: {rate}",
       detailsCeiling: "{plan}: {ceiling} RP monthly",
       detailsUnlimited: "unlimited",
       detailsNotCovered: "{plan}: not covered by this version",

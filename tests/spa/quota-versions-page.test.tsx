@@ -88,16 +88,20 @@ const DATA = {
       state: "current",
       base: { quick: 1, default: 2, deep: 6 },
       rpPerCredit: 20,
+      byokRateBps: 500,
       notes: "v1 baseline",
       monthlyRp: { free: 2000, pro: 20000, unlimited: null },
     },
   ],
 };
 
-const IMPACT = { count: 2, total: 12, startsOn: "2026-12-01" };
+const IMPACT = { count: 2, total: 12, startsOn: "2026-12-01", byokRateBps: 500 };
 
 const publishButton = (surface: Surface): DomElement | null =>
   surface.container.querySelector('button[type="submit"]');
+
+const rateValue = (surface: Surface): string | undefined =>
+  (surface.container.querySelector("#quota-byok-rate") as unknown as { value: string } | null)?.value;
 
 // The preview action is the only button reading "Check impact"; the version
 // rows' expand toggles are `<button type="button">` too, so a bare type
@@ -165,6 +169,7 @@ describe("console quota versions page", () => {
       effectiveFrom: "2027-03-18",
       base: { quick: 1, default: 2, deep: 6 },
       rpPerCredit: 20,
+      byokRateBps: 500,
       monthlyRp: { free: 2000, pro: 20000, unlimited: null },
     });
     expect(surface.text()).toContain(
@@ -194,7 +199,7 @@ describe("console quota versions page", () => {
     const publish = surface.sent.find(
       (request) => request.method === "POST" && request.url.endsWith("/quota-versions"),
     );
-    expect(publish?.body).toMatchObject({ impact: IMPACT, notes: null });
+    expect(publish?.body).toMatchObject({ impact: IMPACT, notes: null, byokRateBps: 500 });
     expect(surface.text()).toContain(t("en", "admin.quotaVersions.published", { version: 2 }));
     expect(surface.sent.filter((request) => request.method === "GET").length).toBeGreaterThan(1);
     await surface.close();
@@ -214,6 +219,67 @@ describe("console quota versions page", () => {
     expect(surface.text()).not.toContain(
       t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
     );
+    await surface.click(publishButton(surface));
+    expect(
+      surface.sent.filter(
+        (request) => request.method === "POST" && request.url.endsWith("/quota-versions"),
+      ),
+    ).toEqual([]);
+    await surface.close();
+  });
+
+  test("the form seeds the current version's stored rate as a decimal", async () => {
+    const surface = await mount(() => json(DATA));
+    expect(rateValue(surface)).toBe("0.05");
+    expect(surface.text()).toContain(t("en", "admin.quotaVersions.byokRateHint"));
+    await surface.close();
+  });
+
+  test("the rate travels as basis points: 0 and 0.15 are the two ends of the domain", async () => {
+    for (const [typed, bps] of [
+      ["0", 0],
+      [".05", 500],
+      ["0.15", 1500],
+    ] as const) {
+      const surface = await mount((request) =>
+        request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
+      );
+      await surface.type("#quota-byok-rate", typed);
+      await surface.click(previewButton(surface));
+
+      const preview = surface.sent.find((request) =>
+        request.url.endsWith("/quota-versions/preview"),
+      );
+      expect(preview?.body).toMatchObject({ byokRateBps: bps });
+      expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+      await surface.close();
+    }
+  });
+
+  test("a rate above 0.15 cannot be previewed or published", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
+    );
+    await surface.type("#quota-byok-rate", "0.151");
+
+    expect(previewButton(surface)?.hasAttribute("disabled")).toBe(true);
+    await surface.click(previewButton(surface));
+    expect(surface.sent.filter((request) => request.method === "POST")).toEqual([]);
+    expect(publishButton(surface)?.hasAttribute("disabled")).toBe(true);
+    await surface.close();
+  });
+
+  test("editing only the rate invalidates the preview it was shown", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
+    );
+    await surface.click(previewButton(surface));
+    expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+
+    await surface.type("#quota-byok-rate", "0.1");
+
+    expect(publishButton(surface)?.hasAttribute("disabled")).toBe(true);
+    expect(surface.text()).toContain(t("en", "admin.quotaVersions.previewRequired"));
     await surface.click(publishButton(surface));
     expect(
       surface.sent.filter(
@@ -282,6 +348,8 @@ describe("console quota versions page", () => {
     expect(body).toContain("1");
     expect(body).toContain("2");
     expect(body).toContain("6");
+    // Stored as 500 basis points, shown as the decimal an operator sets.
+    expect(body).toContain(t("en", "admin.quotaVersions.detailsByokRate", { rate: "0.05" }));
     expect(body).toContain(
       t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
     );
@@ -412,6 +480,7 @@ describe("console quota versions page", () => {
           state: "past",
           base: { quick: 3, default: 4, deep: 8 },
           rpPerCredit: 10,
+          byokRateBps: 1000,
           notes: null,
           monthlyRp: { free: 1000, pro: 10000, unlimited: null },
         },

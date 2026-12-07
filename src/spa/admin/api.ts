@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type ReconcileValues } from "../../contracts/reconcile-settings";
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
+import { isByokRateBps } from "../../contracts/rp-limits";
 import { ApiError, fetchJson } from "../api";
 const BASE = "/_internal_admin/api";
 export type FlagRow = { key: string; enabled: boolean };
@@ -1046,6 +1047,8 @@ export type QuotaVersionRow = {
   state: "current" | "scheduled" | "past";
   base: { quick: number; default: number; deep: number };
   rpPerCredit: number;
+  /** Basis points: the fraction of a level weight the own-key path is priced at. */
+  byokRateBps: number;
   notes: string | null;
   monthlyRp: Record<string, number | null>;
 };
@@ -1061,12 +1064,30 @@ export type QuotaCandidate = {
   effectiveFrom: string;
   base: { quick: number; default: number; deep: number };
   rpPerCredit: number;
+  /** Basis points, never the decimal the operator typed. */
+  byokRateBps: number;
   monthlyRp: Record<string, number | null>;
 };
-export type QuotaImpact = { count: number; total: number; startsOn: string };
+/**
+ * The preview's answer, echoed back by the publish: `byokRateBps` is the rate
+ * the numbers were computed with, so a publish that changed it is refused.
+ */
+export type QuotaImpact = { count: number; total: number; startsOn: string; byokRateBps: number };
 function planIds(value: unknown): string[] {
   if (!Array.isArray(value) || !value.every((id): id is string => typeof id === "string")) {
     throw new Error("admin API: uncoveredPlanIds must be a list of plan ids");
+  }
+  return value;
+}
+/**
+ * The BYOK rate in the one domain writers and readers share: a whole number of
+ * basis points from 0 to 1500. A response outside it is a server defect, not a
+ * rate to publish.
+ */
+function basisPoints(row: Json, key: string): number {
+  const value = row[key];
+  if (!isByokRateBps(value)) {
+    throw new Error(`admin API: ${key} is neither a whole number nor within the rate domain`);
   }
   return value;
 }
@@ -1101,6 +1122,7 @@ export async function readQuotaVersions(): Promise<QuotaVersionsData> {
         state,
         base: { quick: num(base, "quick"), default: num(base, "default"), deep: num(base, "deep") },
         rpPerCredit: num(row, "rpPerCredit"),
+        byokRateBps: basisPoints(row, "byokRateBps"),
         notes: maybeText(row, "notes"),
         monthlyRp: quotaCeilings(row.monthlyRp, "monthlyRp"),
       };
@@ -1113,7 +1135,12 @@ export async function previewQuotaVersion(candidate: QuotaCandidate): Promise<Qu
     await write("POST", "/quota-versions/preview", candidate),
     "quota impact response",
   );
-  return { count: num(body, "count"), total: num(body, "total"), startsOn: text(body, "startsOn") };
+  return {
+    count: num(body, "count"),
+    total: num(body, "total"),
+    startsOn: text(body, "startsOn"),
+    byokRateBps: basisPoints(body, "byokRateBps"),
+  };
 }
 /**
  * Publish one version, answering the ordinal the server minted. The preview is
