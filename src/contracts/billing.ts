@@ -202,6 +202,7 @@ export type CreditHold = {
   /** Also the durable attempt identity: one hold per execution, replay-safe. */
   executionToken: string;
   workspaceId: string;
+  /** Zero for a zero-rate BYOK preflight; never negative. */
   amountMicros: number;
   status: BillingHoldStatus;
   catalogVersionId: string;

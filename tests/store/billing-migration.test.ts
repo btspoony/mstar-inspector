@@ -492,6 +492,44 @@ describe("0142 credit ledger references", () => {
     insert.run("token-3", WORKSPACE, 500, "active", AT, AT, null);
     expect(() => insert.run("token-3", WORKSPACE, 500, "active", AT, AT, null)).toThrow(/UNIQUE|PRIMARY/);
   });
+
+  test("a zero-rate hold is written and completed; a negative one is refused", () => {
+    const database = db();
+    seedCatalog(database);
+    const insert = database.raw.prepare(
+      `INSERT INTO billing_credit_holds (
+         execution_token, workspace_id, amount_micros, status, catalog_version_id,
+         created_at, expires_at, resolved_at
+       ) VALUES (?, ?, ?, ?, 'cat-free-1', ?, ?, ?)`,
+    );
+    const resolve = database.raw.prepare(
+      "UPDATE billing_credit_holds SET status = 'consumed', resolved_at = ? WHERE execution_token = ?",
+    );
+    const read = database.raw.prepare(
+      "SELECT amount_micros, status, resolved_at FROM billing_credit_holds WHERE execution_token = ?",
+    );
+
+    // A zero-rate BYOK preflight reserves nothing but keeps the identity.
+    insert.run("token-zero", WORKSPACE, 0, "active", AT, AT, null);
+    expect(read.get("token-zero")).toEqual({ amount_micros: 0, status: "active", resolved_at: null });
+    resolve.run(AT, "token-zero");
+    expect(read.get("token-zero")).toEqual({
+      amount_micros: 0,
+      status: "consumed",
+      resolved_at: AT,
+    });
+
+    // A priced preflight and its completion are unchanged.
+    insert.run("token-priced", WORKSPACE, 500, "active", AT, AT, null);
+    resolve.run(AT, "token-priced");
+    expect(read.get("token-priced")).toEqual({
+      amount_micros: 500,
+      status: "consumed",
+      resolved_at: AT,
+    });
+
+    expect(() => insert.run("token-negative", WORKSPACE, -1, "active", AT, AT, null)).toThrow(/CHECK/);
+  });
 });
 
 describe("0142 billing projection invariants", () => {

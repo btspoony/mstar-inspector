@@ -163,11 +163,14 @@ END;
 -- the durable `execution_token`, which is why the token is the primary key
 -- and a replay cannot open a second hold. `active` means unresolved and only
 -- `active` holds subtract from the available balance; the CHECK keeps the
--- status and its resolution instant from disagreeing.
+-- status and its resolution instant from disagreeing. A zero-rate BYOK
+-- preflight still opens a hold with amount 0 so the execution identity and
+-- refusal path are the same as a priced one, so zero is valid and a negative
+-- reservation is not.
 CREATE TABLE billing_credit_holds (
   execution_token    TEXT    PRIMARY KEY,
   workspace_id       TEXT    NOT NULL REFERENCES workspaces(id),
-  amount_micros      INTEGER NOT NULL CHECK (amount_micros > 0),
+  amount_micros      INTEGER NOT NULL CHECK (amount_micros >= 0),
   status             TEXT    NOT NULL CHECK (status IN ('active', 'consumed', 'released')),
   catalog_version_id TEXT    NOT NULL REFERENCES billing_catalog_versions(id),
   review_id          TEXT,
