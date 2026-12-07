@@ -1,0 +1,7 @@
+{
+  "description": "Semantic digest pin for request-response.json. Both repositories derive this digest from their own copy: request, signature (timestamp, signedInput, expectedSignature) and response (status, contentType, cacheControl, version, generatedAt, supportedCurrencies, plans). The digest excludes the fixture's prose description, so format-only edits do not move it.",
+  "algorithm": "SHA-256",
+  "encoding": "lowercase hex",
+  "canonicalization": "UTF-8 JSON of the semantic projection, object keys in the order written by tests/integration/billing-gateway-roundtrip.test.ts#semanticView: request; signature{timestamp,signedInput,expectedSignature}; response{status,contentType,cacheControl,body{version,generatedAt,supportedCurrencies,plans}}",
+  "digest": "a73468caff42d1e39fb93a94f079a4af5993e47798a872c3fb5e2ec2f0d0c1bc"
+}
