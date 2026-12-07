@@ -3027,6 +3027,69 @@ describe("runtime lifecycle selection", () => {
     expect(threadRow(db, "headroom-association").resolution_state).not.toBe("local-error");
   });
 
+  test("a parked row cannot starve a newly due one, and terminal rows are never selected", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    for (let index = 0; index < 3; index += 1) {
+      await seedPrepared(db, `old-${index}`, reviewPayload({ ...SCOPE, prNumber: 300 + index }), 500_000);
+      db.raw.prepare("UPDATE review_publications SET attempts = 2, phase = 'unknown' WHERE id = ?").run(`old-${index}`);
+    }
+    await seedPrepared(db, "fresh-1", reviewPayload({ ...SCOPE, prNumber: 400 }), 100);
+    db.raw
+      .prepare("UPDATE review_publications SET phase = 'superseded', recovery_state = 'done' WHERE id = 'old-0'")
+      .run();
+    db.raw
+      .prepare("UPDATE review_publications SET phase = 'failed' WHERE id = 'old-1'")
+      .run();
+
+    const selected = await listPublicationRecovery(db, T0, 2, 5);
+    const ids = selected.map((row) => row.id);
+    // Reserved slot: one never-attempted row joins the batch even though the
+    // older deferred rows are due first; terminal phases never appear.
+    expect(ids).toContain("fresh-1");
+    expect(ids).not.toContain("old-0");
+    expect(ids).not.toContain("old-1");
+    expect(ids).toEqual(["old-2", "fresh-1"]);
+    db.raw.close();
+  });
+
+  test("a scan reservation that cannot fit leaves the row unclaimed and spends no attempt", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedPrepared(db, "scan-a", reviewPayload(SCOPE, { round: 1 }), 120_000);
+    await seedPrepared(db, "scan-b", reviewPayload({ ...SCOPE, prNumber: 43 }, { round: 1 }), 120_000);
+    db.raw.prepare("UPDATE review_publications SET phase = 'unknown' WHERE id IN ('scan-a','scan-b')").run();
+    // The lane's minimum allowance cannot also hold the credential probe plus
+    // one complete scan, so discovery must never claim either row.
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('platform.reconcile.lifecycle.publication_lane_max_requests', ?, 'now')")
+      .run(String(RECONCILE_LIMITS.lifecyclePublicationLaneMaxRequests.min));
+
+    let reviewerCalls = 0;
+    let discussions = 0;
+    const summary = await reconcile(db, {
+      now: () => T0,
+      reviewer: async (input) => {
+        reviewerCalls += 1;
+        await meterRequests(input.transport!, 4);
+        return okResolution({
+          listDiscussion: async () => {
+            discussions += 1;
+            throw new Error("discovery must not start without scan headroom");
+          },
+        });
+      },
+    });
+
+    expect(discussions).toBe(0);
+    expect(reviewerCalls).toBe(1);
+    expect(summary.examined).toBe(2);
+    for (const id of ["scan-a", "scan-b"]) {
+      expect(pubRow(db, id)).toMatchObject({ phase: "unknown", attempts: 0, lease_until_ms: null, recovery_state: "pending" });
+    }
+    db.raw.close();
+  });
+
   test("configured selection limit and attempt cap bound a pass with one snapshot", async () => {
     const db = createMigratedTestD1();
     seedApp(db, APP);

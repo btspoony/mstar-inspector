@@ -8,6 +8,8 @@ export const RECONCILE_FIELDS = [
   "lifecyclePublicationLaneMaxRequests",
   "lifecycleSelectLimit",
   "lifecycleMaxAttempts",
+  "lifecycleTriggerMaxAttempts",
+  "lifecycleTriggerCooldownMs",
   "checkMaxRequests",
   "checkRunBudgetMs",
   "checkPerRequestMs",
@@ -57,6 +59,8 @@ export const RECONCILE_RULES = {
   lifecyclePublicationLaneMaxRequests: { key: "platform.reconcile.lifecycle.publication_lane_max_requests", fallback: 40, min: PUBLICATION_MIN_REQUESTS, max: RECONCILE_REQUEST_HARD_MAX },
   lifecycleSelectLimit: { key: "platform.reconcile.lifecycle.select_limit", fallback: 10, min: 1, max: RECONCILE_SELECT_HARD_MAX },
   lifecycleMaxAttempts: { key: "platform.reconcile.lifecycle.max_attempts", fallback: 5, min: 1, max: RECONCILE_ATTEMPTS_HARD_MAX },
+  lifecycleTriggerMaxAttempts: { key: "platform.reconcile.lifecycle.trigger_max_attempts", fallback: 2, min: 1, max: RECONCILE_ATTEMPTS_HARD_MAX },
+  lifecycleTriggerCooldownMs: { key: "platform.reconcile.lifecycle.trigger_cooldown_ms", fallback: 300_000, min: 60_000, max: 3_600_000 },
   checkMaxRequests: { key: "platform.reconcile.check.max_requests", fallback: 100, min: CHECK_ROW_MIN_REQUESTS, max: RECONCILE_REQUEST_HARD_MAX },
   checkRunBudgetMs: { key: "platform.reconcile.check.run_budget_ms", fallback: 60_000, min: CHECK_RUN_MIN_MS, max: RECONCILE_RUN_HARD_MAX_MS },
   checkPerRequestMs: { key: "platform.reconcile.check.per_request_ms", fallback: 5_000, min: REQUEST_MIN_MS, max: RECONCILE_REQUEST_HARD_MAX_MS },
@@ -71,6 +75,29 @@ export const RECONCILE_LIMITS = Object.fromEntries(RECONCILE_FIELDS.map((field) 
 })) as ReconcileLimits;
 
 export const RECONCILE_DEFAULTS = Object.fromEntries(RECONCILE_FIELDS.map((field) => [field, RECONCILE_RULES[field].fallback])) as ReconcileValues;
+
+/**
+ * A complete authoritative absence scan re-reads every page twice (the walk
+ * and its stability re-pass) plus one direct target read. Discovery must fit
+ * this BEFORE it claims the row: a claim spends an attempt, and a scan that
+ * cannot finish is a budget refusal, never a failed attempt (§8.1).
+ */
+export function publicationScanReservationRequests(pages: number): number {
+  return Math.max(1, pages) * 2 + 1;
+}
+
+/** The pre-claim reservation for an unknown page count: one page's full walk. */
+export const PUBLICATION_SCAN_RESERVED_PAGES = 1;
+
+/** The explicit-user retry lane's bounds, resolved from operator settings. */
+export type PublicationTriggerBudget = { maxAttempts: number; cooldownMs: number };
+
+export function publicationTriggerBudgetOf(values: ReconcileValues): PublicationTriggerBudget {
+  return {
+    maxAttempts: values.lifecycleTriggerMaxAttempts,
+    cooldownMs: values.lifecycleTriggerCooldownMs,
+  };
+}
 
 export function invalidReconcileRelations(values: ReconcileValues): ReconcileField[] {
   const invalid: ReconcileField[] = [];
